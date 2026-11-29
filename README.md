@@ -283,7 +283,7 @@ Full catalog with feature flags in **[docs/elements.md](docs/elements.md)**. Sum
 | **Timing** | `Delay`, `Timeout`, `Debounce`, `Throttle`, `RateLimiter` |
 | **Metadata** | `SequenceNumber`, `Timestamper`, `MetadataInject`/`MetadataExtract`, `TimestampDebug`, `KlvEncoder` (STANAG 4609/MISB) |
 | **Mux/Demux** | `TsMux`/`TsMuxElement`, `TsDemux`, `Mp4Mux`/`Mp4FileSink`, `Mp4Demux`, `StreamIdDemux` |
-| **Codecs** | H.264 (OpenH264), AV1 encode (rav1e) / decode (dav1d), VP8/VP9 decode (libvpx), Opus, AAC (FDK encode, Symphonia decode), E-AC-3, FLAC/MP3/Vorbis (Symphonia), JPEG (zune-jpeg), PNG. Hardware decode via VA-API — H.264, VP8, VP9, with zero-copy dma-buf display |
+| **Codecs** | H.264 (OpenH264), AV1 encode (rav1e) / decode (dav1d), VP8/VP9 decode (libvpx), Opus, AAC (FDK encode, Symphonia decode), AC-3/E-AC-3, FLAC/MP3/Vorbis (Symphonia), JPEG (zune-jpeg), PNG. Hardware decode via VA-API — H.264, VP8, VP9, with zero-copy dma-buf display |
 | **Devices** | `V4l2Src` (DMA-BUF export), `LibCameraSrc`, `PipeWireSrc`/`PipeWireSink`, `ScreenCaptureSrc` (XDG portal), `AlsaSrc`/`AlsaSink` (provides hardware clock) |
 | **Streaming out** | `HlsSink` (TS segments + M3U8, ABR variants), `DashSink` (fMP4 + MPD, live & VOD) |
 | **IPC** | `IpcSrc`/`IpcSink` (zero-copy cross-process over a shm descriptor ring) |
@@ -331,7 +331,7 @@ Default features are **empty** — everything below is opt-in.
 | `audio-codecs` | FLAC+MP3+AAC+Vorbis decoders (Symphonia, pure Rust) | — |
 | `audio-flac` / `audio-mp3` / `audio-aac` / `audio-vorbis` | Individual Symphonia decoders | — |
 | `opus` | Opus encode/decode | libopus |
-| `eac3` | E-AC-3 decode (pure Rust) | — |
+| `eac3` | AC-3 / E-AC-3 decode (pure Rust) | — |
 | `aac-encode` | AAC encoder (FDK-AAC — **license restrictions**) | libfdk-aac |
 | **Images** | | |
 | `image-codecs` | JPEG decode (zune-jpeg) + PNG encode/decode — pure Rust | — |

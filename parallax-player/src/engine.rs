@@ -138,8 +138,11 @@ pub enum AudioCodecKind {
     Opus,
     /// Vorbis.
     Vorbis,
-    /// AC-3 / E-AC-3.
+    /// E-AC-3 (Dolby Digital Plus).
     Eac3,
+    /// AC-3 (Dolby Digital) — the same decoder as E-AC-3, named apart so
+    /// the track list says what the file holds.
+    Ac3,
     /// Something with no decoder in this tree.
     Other(String),
 }
@@ -151,6 +154,7 @@ impl std::fmt::Display for AudioCodecKind {
             AudioCodecKind::Opus => write!(f, "Opus"),
             AudioCodecKind::Vorbis => write!(f, "Vorbis"),
             AudioCodecKind::Eac3 => write!(f, "E-AC-3"),
+            AudioCodecKind::Ac3 => write!(f, "AC-3"),
             AudioCodecKind::Other(s) => write!(f, "{s}"),
         }
     }
@@ -188,6 +192,7 @@ impl From<&MkvCodec> for AudioCodecKind {
             MkvCodec::Opus => AudioCodecKind::Opus,
             MkvCodec::Vorbis => AudioCodecKind::Vorbis,
             MkvCodec::Eac3 => AudioCodecKind::Eac3,
+            MkvCodec::Ac3 => AudioCodecKind::Ac3,
             other => AudioCodecKind::Other(other.to_string()),
         }
     }
@@ -475,6 +480,8 @@ fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescrip
                 codec: match t.codec {
                     Mp4Codec::Aac => AudioCodecKind::Aac,
                     Mp4Codec::Opus => AudioCodecKind::Opus,
+                    Mp4Codec::Ac3 => AudioCodecKind::Ac3,
+                    Mp4Codec::Eac3 => AudioCodecKind::Eac3,
                     other => AudioCodecKind::Other(other.to_string()),
                 },
                 sample_rate: info.sample_rate,
@@ -668,8 +675,8 @@ fn audio_branch(opts: &Options, audio: Option<&AudioStream>) -> Option<(AudioDec
                 }
             }
         }
-        AudioCodecKind::Eac3 => {
-            // The decoder folds 5.1 down to stereo internally (spec LoRo
+        AudioCodecKind::Eac3 | AudioCodecKind::Ac3 => {
+            // One decoder takes both bitstreams (#311). It folds 5.1 down to stereo internally (spec LoRo
             // matrix), so ALSA always gets 2 channels here.
             match Eac3Decoder::stereo(stream.sample_rate) {
                 Ok(d) => (

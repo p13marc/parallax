@@ -37,7 +37,7 @@ The host decides when to show it, because only the host knows when the next
 vertical blank is.
 
 MP4/MOV and MKV/WebM, with H.264, VP8, VP9 and AV1 video and AAC, Opus, Vorbis
-and E-AC-3 audio. VA-API is tried first for H.264/VP8/VP9 and falls back to
+and AC-3/E-AC-3 audio. VA-API is tried first for H.264/VP8/VP9 and falls back to
 software without comment when the driver has not got it.
 
 ## The interface

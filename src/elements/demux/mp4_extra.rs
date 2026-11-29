@@ -8,7 +8,8 @@
 //! retained anywhere reachable. This walker re-reads just enough of the
 //! `moov` tree from the raw reader *before* `Mp4Reader::read_header` to
 //! recover, per track: the first sample-entry fourcc, the Opus `dOps`
-//! configuration, and the AV1 `av1C` configuration record.
+//! configuration, the AV1 `av1C` configuration record, and the rate and
+//! channel count of an audio entry the crate drops (`Opus`, `ac-3`, `ec-3`).
 
 use crate::error::{Error, Result};
 use std::io::{Read, Seek, SeekFrom};
@@ -30,6 +31,63 @@ pub(crate) struct StsdExtra {
     /// Pixel aspect ratio from the `pasp` box, and rotation from the `tkhd`
     /// display matrix (#266). `None` when neither said anything.
     pub display: Option<crate::format::DisplayGeometry>,
+    /// Rate and channel count of an audio entry the crate drops (#311).
+    ///
+    /// For AC-3 and E-AC-3 these come from the `dac3`/`dec3` box: ETSI
+    /// TS 102 366 Annex F has readers *ignore* the entry's own ChannelCount,
+    /// and before this every such track was reported as 44.1 kHz stereo,
+    /// which is the wrong device rate for nearly all of them.
+    pub audio: Option<AudioEntry>,
+}
+
+/// What an audio sample entry says about its stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AudioEntry {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Channels per AC-3 `acmod` (A/52 Table 5.8), before the LFE: 1+1 dual
+/// mono, 1/0, 2/0, 3/0, 2/1, 3/1, 2/2, 3/2.
+const ACMOD_CHANNELS: [u16; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+
+/// The AC-3 `fscod` sample rates; 3 is reserved.
+fn ac3_rate(fscod: u32) -> Option<u32> {
+    match fscod {
+        0 => Some(48_000),
+        1 => Some(44_100),
+        2 => Some(32_000),
+        _ => None,
+    }
+}
+
+/// `dac3` (AC3SpecificBox, TS 102 366 §F.4): fscod(2) bsid(5) bsmod(3)
+/// acmod(3) lfeon(1) bit_rate_code(5) reserved(5).
+fn parse_dac3(p: &[u8]) -> Option<AudioEntry> {
+    let bits = u32::from_be_bytes([0, *p.first()?, *p.get(1)?, *p.get(2)?]);
+    let acmod = (bits >> 11) & 0x7;
+    let lfeon = (bits >> 10) & 0x1;
+    Some(AudioEntry {
+        sample_rate: ac3_rate(bits >> 22)?,
+        channels: ACMOD_CHANNELS[acmod as usize] + lfeon as u16,
+    })
+}
+
+/// `dec3` (EC3SpecificBox, TS 102 366 §F.6): data_rate(13) num_ind_sub(3),
+/// then per independent substream fscod(2) bsid(5) reserved(1) asvc(1)
+/// bsmod(3) acmod(3) lfeon(1) reserved(3) num_dep_sub(4) and a 9-bit
+/// chan_loc when there are dependent substreams.
+///
+/// The first independent substream is the programme. Dependent substreams
+/// (7.1 is carried as one) add channels this does not count: `None` for the
+/// channel count then, and the caller falls back to the sample entry.
+fn parse_dec3(p: &[u8]) -> Option<(u32, Option<u16>)> {
+    let bits = u32::from_be_bytes([0, *p.get(2)?, *p.get(3)?, *p.get(4)?]);
+    let acmod = (bits >> 9) & 0x7;
+    let lfeon = (bits >> 8) & 0x1;
+    let num_dep_sub = (bits >> 1) & 0xF;
+    let channels = (num_dep_sub == 0).then(|| ACMOD_CHANNELS[acmod as usize] + lfeon as u16);
+    Some((ac3_rate(bits >> 22)?, channels))
 }
 
 /// Sample-entry fourccs that are `VisualSampleEntry`s.
@@ -491,22 +549,72 @@ fn scan_trak<R: Read + Seek>(
                 rotation: rotation.unwrap_or_default(),
             });
         }
-    } else if &fourcc == b"Opus" {
-        // AudioSampleEntry: 6 reserved + 2 dref + 20 bytes of fixed
-        // fields before the child boxes (§12.2.3).
-        {
-            let children = entry_payload + 6 + 2 + 20;
-            if let Some((dops, dops_end)) = find_child(r, b"dOps", children, entry_end)? {
-                let raw = read_bytes(r, dops, (dops_end - dops) as usize)?;
-                if raw.len() >= 11 {
-                    extra.dops = Some(DopsInfo {
-                        channels: raw[1],
-                        pre_skip: u16::from_be_bytes([raw[2], raw[3]]),
-                        input_sample_rate: u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]),
-                        raw,
-                    });
+    } else if matches!(&fourcc, b"Opus" | b"ac-3" | b"ec-3") {
+        // AudioSampleEntry (§12.2.3): 6 reserved + 2 dref, then 20 bytes of
+        // fixed fields — 8 reserved (the first 2 are QuickTime's sound
+        // description version), channelcount(16), samplesize(16),
+        // pre_defined(16), reserved(16), samplerate(16.16) — before the child
+        // boxes. QuickTime's version 1 adds 16 bytes and version 2 36, and
+        // version 2 moves the rate elsewhere, so only version 0's fields are
+        // read.
+        let fixed = read_bytes(r, entry_payload + 8, 20)?;
+        let version = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let children = entry_payload
+            + 6
+            + 2
+            + 20
+            + match version {
+                1 => 16,
+                2 => 36,
+                _ => 0,
+            };
+        let entry = (version == 0)
+            .then(|| AudioEntry {
+                channels: u16::from_be_bytes([fixed[8], fixed[9]]),
+                sample_rate: u32::from(u16::from_be_bytes([fixed[16], fixed[17]])),
+            })
+            .filter(|e| e.channels > 0 && e.sample_rate > 0);
+
+        match &fourcc {
+            b"Opus" => {
+                if let Some((dops, dops_end)) = find_child(r, b"dOps", children, entry_end)? {
+                    let raw = read_bytes(r, dops, (dops_end - dops) as usize)?;
+                    if raw.len() >= 11 {
+                        extra.dops = Some(DopsInfo {
+                            channels: raw[1],
+                            pre_skip: u16::from_be_bytes([raw[2], raw[3]]),
+                            input_sample_rate: u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                            raw,
+                        });
+                    }
                 }
+                extra.audio = entry;
             }
+            b"ac-3" => {
+                extra.audio = match find_child(r, b"dac3", children, entry_end)? {
+                    Some((dac3, end)) => parse_dac3(&read_bytes(r, dac3, (end - dac3) as usize)?),
+                    None => None,
+                }
+                .or(entry);
+            }
+            b"ec-3" => {
+                let dec3 = match find_child(r, b"dec3", children, entry_end)? {
+                    Some((dec3, end)) => parse_dec3(&read_bytes(r, dec3, (end - dec3) as usize)?),
+                    None => None,
+                };
+                extra.audio = match (dec3, entry) {
+                    (Some((sample_rate, Some(channels))), _) => Some(AudioEntry {
+                        sample_rate,
+                        channels,
+                    }),
+                    (Some((sample_rate, None)), entry) => Some(AudioEntry {
+                        sample_rate,
+                        channels: entry.map_or(2, |e| e.channels),
+                    }),
+                    (None, entry) => entry,
+                };
+            }
+            _ => {}
         }
     }
 
@@ -886,5 +994,75 @@ mod tests {
             bytes.push(b[0]);
         }
         assert_eq!(bytes, [8, 9, 0xAA, 0xAA, 0xAA, 0xAA, 14, 15]);
+    }
+
+    /// 48 kHz, 3/2 + LFE: fscod 0, bsid 8, bsmod 0, acmod 7, lfeon 1.
+    #[test]
+    fn dac3_gives_the_rate_and_the_channel_layout() {
+        let bits: u32 = (8 << 17) | (7 << 11) | (1 << 10) | (15 << 5);
+        let p = &bits.to_be_bytes()[1..];
+        assert_eq!(
+            parse_dac3(p),
+            Some(AudioEntry {
+                sample_rate: 48_000,
+                channels: 6
+            })
+        );
+        // 44.1 kHz stereo, no LFE.
+        let bits: u32 = (1 << 22) | (8 << 17) | (2 << 11);
+        assert_eq!(
+            parse_dac3(&bits.to_be_bytes()[1..]),
+            Some(AudioEntry {
+                sample_rate: 44_100,
+                channels: 2
+            })
+        );
+        assert_eq!(parse_dac3(&[0xC0, 0, 0]), None, "fscod 3 is reserved");
+        assert_eq!(parse_dac3(&[0, 0]), None, "truncated");
+    }
+
+    #[test]
+    fn dec3_reads_the_first_independent_substream() {
+        // data_rate 192, one independent substream; 48 kHz 3/2 + LFE.
+        let head = ((192u16) << 3).to_be_bytes();
+        let sub: u32 = (16 << 17) | (7 << 9) | (1 << 8);
+        let mut p = head.to_vec();
+        p.extend_from_slice(&sub.to_be_bytes()[1..]);
+        assert_eq!(parse_dec3(&p), Some((48_000, Some(6))));
+
+        // A dependent substream (7.1) adds channels the box cannot count
+        // without the chan_loc table: the rate stays, the count defers.
+        let sub: u32 = (16 << 17) | (7 << 9) | (1 << 8) | (1 << 1);
+        let mut p = head.to_vec();
+        p.extend_from_slice(&sub.to_be_bytes()[1..]);
+        p.push(0);
+        assert_eq!(parse_dec3(&p), Some((48_000, None)));
+    }
+
+    #[test]
+    fn an_ac3_entry_is_described_by_its_dac3_box() {
+        // AudioSampleEntry claiming 2 ch / 44.1 kHz (readers must ignore the
+        // count) with a dac3 for 48 kHz 3/2 + LFE.
+        let bits: u32 = (8 << 17) | (7 << 11) | (1 << 10);
+        let dac3 = boxed(b"dac3", &bits.to_be_bytes()[1..]);
+        let mut payload = vec![0u8; 6 + 2];
+        payload.extend_from_slice(&[0u8; 8]);
+        payload.extend_from_slice(&2u16.to_be_bytes());
+        payload.extend_from_slice(&16u16.to_be_bytes());
+        payload.extend_from_slice(&[0u8; 4]);
+        payload.extend_from_slice(&((44_100u32) << 16).to_be_bytes());
+        payload.extend_from_slice(&dac3);
+        let entry = boxed(b"ac-3", &payload);
+        let file = file_with_entry(&entry, &[0u8; 36]);
+        let extras = scan(&mut Cursor::new(file)).unwrap();
+        let (_, extra) = &extras[0];
+        assert_eq!(&extra.fourcc, b"ac-3");
+        assert_eq!(
+            extra.audio,
+            Some(AudioEntry {
+                sample_rate: 48_000,
+                channels: 6
+            })
+        );
     }
 }

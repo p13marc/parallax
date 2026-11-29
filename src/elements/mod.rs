@@ -295,14 +295,17 @@ pub use codec::VorbisDecoder;
 #[cfg(feature = "eac3")]
 pub use codec::Eac3Decoder;
 
-// Audio codec traits and wrappers (always available when any audio codec is enabled)
+// Audio codec traits and wrappers (always available when any audio codec is
+// enabled — `eac3` was missing, so an `eac3`-only build had `Eac3Decoder` but
+// not the trait its `decode` lives on)
 #[cfg(any(
     feature = "audio-flac",
     feature = "audio-mp3",
     feature = "audio-aac",
     feature = "audio-vorbis",
     feature = "opus",
-    feature = "aac-encode"
+    feature = "aac-encode",
+    feature = "eac3"
 ))]
 pub use codec::{
     AudioDecoder, AudioDecoderElement, AudioEncoder, AudioEncoderElement, AudioSampleFormat,

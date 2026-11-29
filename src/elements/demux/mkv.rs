@@ -322,10 +322,11 @@ impl MkvCodec {
             Self::Aac => AudioCodec::Aac,
             Self::Opus => AudioCodec::Opus,
             Self::Vorbis => AudioCodec::Vorbis,
-            Self::Eac3 => AudioCodec::Eac3,
+            // `AudioCodec::Eac3` covers plain AC-3 as well (one decoder takes
+            // both bitstreams); leaving AC-3 undeclared is what made it play
+            // silently (#311).
+            Self::Eac3 | Self::Ac3 => AudioCodec::Eac3,
             Self::Mp3 => AudioCodec::Mp3,
-            // No `Ac3` variant in the pipeline's vocabulary; leave it
-            // undeclared rather than calling it E-AC-3.
             _ => return None,
         })
     }

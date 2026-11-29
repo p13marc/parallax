@@ -300,8 +300,8 @@ impl TsStreamType {
         Some(match self {
             Self::AacAdts | Self::AacLatm => AudioCodec::Aac,
             Self::MpegAudio => AudioCodec::Mp3,
-            // `Ac3` proper has no variant; `Eac3` is a different codec and
-            // claiming it would be worse than saying nothing.
+            // `AudioCodec::Eac3` covers plain AC-3 as well (#311).
+            Self::Ac3 => AudioCodec::Eac3,
             _ => return None,
         })
     }

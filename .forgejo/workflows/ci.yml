@@ -35,7 +35,9 @@ env:
   # clippy and doc jobs, a test covering that code compiled and never ran.
   SENSOR_FEATURES: zenoh,h264,v4l2,rtp,rtsp,image-jpeg,hotplug,zenoh-unstable
   # Pure-Rust media/container combo (no system libs needed; http = ureq/rustls)
-  MEDIA_FEATURES: mp4-demux,mkv-demux,mpeg-ts,audio-aac,audio-vorbis,http
+  # `eac3` rides along because `tests/ac3_tests.rs` needs a demuxer *and* the
+  # decoder (#311): no other job that runs tests enables both.
+  MEDIA_FEATURES: mp4-demux,mkv-demux,mpeg-ts,audio-aac,audio-vorbis,http,eac3
   # shared compiler cache: sccache (mounted from the runner VM) -> garage S3
   # on vm-runner-01; S3 endpoint+credentials come from the runner's env_file
   RUSTC_WRAPPER: /srv/cache/bin/sccache

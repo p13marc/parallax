@@ -10,6 +10,19 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **AC-3 plays** (#311). `MkvDemux` recognised `A_AC3` and declared no
+  format for it, and the player mapped only E-AC-3 to a decoder, so the most
+  common audio track in disc rips played as silence. AC-3 is now declared as
+  `AudioCodec::Eac3` (one decoder takes both bitstreams) by the MKV, MP4 and
+  MPEG-TS demuxers. MP4 recognises the `ac-3`/`ec-3` sample entries the mp4
+  crate drops — new `Mp4Codec::Ac3`/`Eac3` (**breaking** for exhaustive
+  matches) — and reads the rate and layout from `dac3`/`dec3`; it reported
+  every such track as 44.1 kHz, which opened the device at the wrong rate.
+  The player names AC-3 apart from E-AC-3 in its track list. With only the
+  `eac3` feature, `parallax::elements` now exports the `AudioDecoder` trait
+  `Eac3Decoder` implements. Fixtures `tiny_h264_ac3.{mkv,mp4}` and
+  `tiny_h264_eac3.mp4`.
+
 - **`PipeWireSink` plays what it is given** (#321). It connected with no
   format at all and copied `min(buffer, quantum)` per cycle, dropping the
   rest of every pipeline buffer — three quarters of each 4096-frame buffer

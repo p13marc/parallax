@@ -13,6 +13,7 @@
 //! | Video | AV1 | `av01` recovered by the stsd side-scan; samples are plain OBUs |
 //! | Audio | AAC | Most common |
 //! | Audio | Opus | `Opus`/`dOps` recovered by the stsd side-scan; raw Opus packets |
+//! | Audio | AC-3 / E-AC-3 | `ac-3`/`ec-3` recovered by the stsd side-scan, rate and layout from `dac3`/`dec3`; raw syncframes |
 //!
 //! # Example
 //!
@@ -68,6 +69,12 @@ pub enum Mp4Codec {
     Aac,
     /// Opus audio (`Opus` sample entry, recovered by the stsd scan).
     Opus,
+    /// AC-3 / Dolby Digital (`ac-3` sample entry, recovered by the stsd
+    /// scan, #311).
+    Ac3,
+    /// E-AC-3 / Dolby Digital Plus (`ec-3` sample entry, recovered by the
+    /// stsd scan).
+    Eac3,
     /// TTML/TTXT subtitles.
     Ttxt,
     /// Unknown codec.
@@ -96,6 +103,9 @@ impl Mp4Codec {
         Some(match self {
             Self::Aac => AudioCodec::Aac,
             Self::Opus => AudioCodec::Opus,
+            // `AudioCodec::Eac3` covers plain AC-3 as well: one decoder takes
+            // both bitstreams.
+            Self::Ac3 | Self::Eac3 => AudioCodec::Eac3,
             _ => return None,
         })
     }
@@ -110,7 +120,10 @@ impl Mp4Codec {
 
     /// Returns true if this is an audio codec.
     pub fn is_audio(&self) -> bool {
-        matches!(self, Mp4Codec::Aac | Mp4Codec::Opus)
+        matches!(
+            self,
+            Mp4Codec::Aac | Mp4Codec::Opus | Mp4Codec::Ac3 | Mp4Codec::Eac3
+        )
     }
 
     /// Returns true if this is a subtitle codec.
@@ -128,6 +141,8 @@ impl std::fmt::Display for Mp4Codec {
             Mp4Codec::Av1 => write!(f, "AV1"),
             Mp4Codec::Aac => write!(f, "AAC"),
             Mp4Codec::Opus => write!(f, "Opus"),
+            Mp4Codec::Ac3 => write!(f, "AC-3"),
+            Mp4Codec::Eac3 => write!(f, "E-AC-3"),
             Mp4Codec::Ttxt => write!(f, "TTXT"),
             Mp4Codec::Unknown => write!(f, "Unknown"),
         }
@@ -754,6 +769,8 @@ impl<R: Read + Seek> Mp4Demux<R> {
                 codec = match &extra.fourcc {
                     b"av01" => Mp4Codec::Av1,
                     b"Opus" => Mp4Codec::Opus,
+                    b"ac-3" => Mp4Codec::Ac3,
+                    b"ec-3" => Mp4Codec::Eac3,
                     _ => Mp4Codec::Unknown,
                 };
             }
@@ -829,23 +846,33 @@ impl<R: Read + Seek> Mp4Demux<R> {
                     .and_then(|mp4a| mp4a.esds.as_ref())
                     .map(|esds| &esds.es_desc.dec_config.dec_specific);
                 let dops = extra.and_then(|e| e.dops.as_ref());
+                // What the raw scan read off an entry the crate drops. For
+                // AAC the crate's own esds reading stays authoritative.
+                let entry = extra
+                    .and_then(|e| e.audio)
+                    .filter(|_| matches!(codec, Mp4Codec::Ac3 | Mp4Codec::Eac3));
                 Some(Mp4AudioInfo {
-                    // Opus always decodes at 48 kHz regardless of the
-                    // original input rate the dOps box records.
-                    sample_rate: if codec == Mp4Codec::Opus {
-                        48_000
-                    } else {
-                        track
+                    sample_rate: match codec {
+                        // Opus always decodes at 48 kHz regardless of the
+                        // original input rate the dOps box records.
+                        Mp4Codec::Opus => 48_000,
+                        // The esds-derived rate below means nothing for these
+                        // — it defaulted every AC-3 track to 44.1 kHz (#311).
+                        Mp4Codec::Ac3 | Mp4Codec::Eac3 => entry.map_or(48_000, |e| e.sample_rate),
+                        _ => track
                             .sample_freq_index()
                             .map(|i| Self::sample_rate_from_index(i))
-                            .unwrap_or(44100)
+                            .unwrap_or(44100),
                     },
-                    channels: dops.map(|d| d.channels as u16).unwrap_or_else(|| {
-                        track
-                            .channel_config()
-                            .map(|c| Self::channel_count(c))
-                            .unwrap_or(2)
-                    }),
+                    channels: dops
+                        .map(|d| d.channels as u16)
+                        .or(entry.map(|e| e.channels))
+                        .unwrap_or_else(|| {
+                            track
+                                .channel_config()
+                                .map(|c| Self::channel_count(c))
+                                .unwrap_or(2)
+                        }),
                     object_type: dec_specific.map(|d| d.profile),
                     freq_index: dec_specific.map(|d| d.freq_index),
                     channel_config: dec_specific.map(|d| d.chan_conf),
@@ -1927,6 +1954,8 @@ mod tests {
         assert!(!Mp4Codec::Aac.is_video());
 
         assert!(Mp4Codec::Aac.is_audio());
+        assert!(Mp4Codec::Ac3.is_audio());
+        assert!(Mp4Codec::Eac3.is_audio());
         assert!(!Mp4Codec::H264.is_audio());
 
         assert!(Mp4Codec::Ttxt.is_subtitle());
