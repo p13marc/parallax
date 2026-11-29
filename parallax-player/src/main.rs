@@ -311,6 +311,7 @@ fn stats_line(position: ClockTime, dropped: u64, stats: &parallax::video::FrameS
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "parallax-player",
+    version,
     about = "A video player built on parallax and Iced"
 )]
 struct Args {
@@ -3412,5 +3413,33 @@ mod tests {
         let args = Args::try_parse_from(["parallax-player", "--repeat"]).unwrap();
         let (player, _) = Player::boot(args, Some(saved));
         assert_eq!(player.playlist.repeat, playlist::Repeat::One);
+    }
+
+    /// The app store page, `--version` and the crate all name the same
+    /// release (#309): the metainfo had stopped at 0.9.0 while the workspace
+    /// was at 0.10.1, and `--version` printed nothing at all.
+    #[test]
+    fn every_place_that_names_the_release_agrees() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let metainfo = include_str!("../../flatpak/com.github.p13marc.ParallaxPlayer.metainfo.xml");
+        let newest = metainfo
+            .split("<release version=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the metainfo lists a release");
+        assert_eq!(newest, ours, "the newest metainfo release is this version");
+        let engine = include_str!("../../Cargo.toml");
+        let engine_version = engine
+            .split("[package]")
+            .nth(1)
+            .and_then(|pkg| pkg.lines().find_map(|l| l.strip_prefix("version = \"")))
+            .and_then(|v| v.strip_suffix('"'))
+            .expect("the engine names its version");
+        assert_eq!(
+            engine_version, ours,
+            "the player is released with the engine"
+        );
+        let help = Args::try_parse_from(["parallax-player", "--version"]).unwrap_err();
+        assert!(help.to_string().contains(ours), "--version prints {ours}");
     }
 }

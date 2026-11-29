@@ -24,6 +24,15 @@ jobs:
           git fetch --force origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null || true
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
           echo "RELEASE_SHA=$(git rev-parse "$tag^{commit}")" >> "$GITHUB_ENV"
+      - name: The tag names the crate's version
+        # A tag that disagrees with Cargo.toml publishes a release whose
+        # crate and notes describe another version (#309).
+        run: |
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$version" != "$RELEASE_TAG" ]; then
+            echo "::error::tag $RELEASE_TAG does not match Cargo.toml's version $version"
+            exit 1
+          fi
       - name: Build release artifacts
         run: |
           mkdir -p dist/release

@@ -13,7 +13,7 @@
 //! - **Multi-process pipelines**: memfd + Unix socket IPC (SCM_RIGHTS)
 //! - **Hybrid scheduling**: Tokio tasks + dedicated real-time threads
 //! - **rkyv serialization**: Zero-copy deserialization at network boundaries
-//! - **Linux-only**: memfd_create, huge pages, eventfd, DMA-BUF
+//! - **Linux-only**: memfd_create, eventfd, DMA-BUF
 //!
 //! ## Quick Start
 //!
@@ -43,6 +43,8 @@
 //! // result: [20, 40]
 //! ```
 
+// docs.rs: label every feature-gated item with the feature it needs.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 #![deny(unsafe_op_in_unsafe_fn)]

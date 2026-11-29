@@ -5,8 +5,9 @@
 //!
 //! - `vaapi` — the path that runs on commodity Intel and AMD graphics
 //!   today, and the one validated on this project's reference device
-//!   (Comet Lake Gen9.5). H.264, HEVC, VP8 and VP9 decode, each checked
-//!   bit-exact against its software counterpart where one exists.
+//!   (Comet Lake Gen9.5). H.264, VP8 and VP9 decode, each checked
+//!   bit-exact against its software counterpart where one exists. HEVC is
+//!   not built: the `cros-codecs` release does not compile with it (#200).
 //! - `vulkan` — Vulkan Video, targeting newer hardware (Gen12+ / RADV).
 //!   H.264 decode is fully wired (real command submission, POC/DPB
 //!   reference management, RAII GPU memory) but **unvalidated on silicon**;

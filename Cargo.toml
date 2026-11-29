@@ -24,7 +24,7 @@ default-members = ["."]
 # Package is `parallax-pipeline` on crates.io (the bare name is squatted);
 # the lib target below keeps the import name `parallax`.
 name = "parallax-pipeline"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.97"
 description = "Parallax: a Rust-native streaming pipeline engine with zero-copy multi-process support"
@@ -32,7 +32,46 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/p13marc/parallax"
 documentation = "https://docs.rs/parallax-pipeline"
 keywords = ["streaming", "pipeline", "zero-copy", "dataflow"]
-categories = ["multimedia", "asynchronous", "data-structures"]
+categories = ["multimedia", "asynchronous"]
+# What a user of the crate needs and nothing else: `plans/`, `docs/research`,
+# CLAUDE.md, the flatpak and CI files were all being published (#309). Tests
+# stay in the repository — their fixtures are binary and only CI runs them.
+include = [
+    "/src",
+    "/examples",
+    "/benches",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
+
+# docs.rs builds no features by default, which left the codecs, demuxers,
+# network elements and the display sink documented nowhere (#309). This is
+# the pure-Rust set: everything in it builds with no system library.
+[package.metadata.docs.rs]
+features = [
+    "mp4-demux",
+    "mkv-demux",
+    "mpeg-ts",
+    "audio-aac",
+    "audio-vorbis",
+    "audio-flac",
+    "audio-mp3",
+    "eac3",
+    "http",
+    "websocket",
+    "zenoh",
+    "zenoh-unstable",
+    "rtp",
+    "rtsp",
+    "image-jpeg",
+    "image-png",
+    "macros",
+    "display",
+]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
 name = "parallax"

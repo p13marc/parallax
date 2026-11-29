@@ -30,6 +30,16 @@
   <url type="bugtracker">https://github.com/p13marc/parallax/issues</url>
   <url type="vcs-browser">https://github.com/p13marc/parallax</url>
   <content_rating type="oars-1.1" />
+  <screenshots>
+    <screenshot type="default">
+      <caption>A film playing, with the controls up</caption>
+      <image>https://raw.githubusercontent.com/p13marc/parallax/master/flatpak/screenshots/playing.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The start page, with what was played recently</caption>
+      <image>https://raw.githubusercontent.com/p13marc/parallax/master/flatpak/screenshots/start-page.png</image>
+    </screenshot>
+  </screenshots>
   <branding>
     <color type="primary" scheme_preference="light">#26a269</color>
     <color type="primary" scheme_preference="dark">#1a7048</color>
@@ -54,6 +64,31 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.11.0" date="2026-11-29">
+      <description>
+        <p>A new interface, and a player that behaves like one.</p>
+        <ul>
+          <li>A borderless window with the picture edge to edge and controls that fade away</li>
+          <li>Repeat one file or the whole list, without a gap</li>
+          <li>Resume a film where you left it</li>
+          <li>Drag and drop on Wayland, and one window for every file you open</li>
+          <li>The screen stays awake while a film plays</li>
+          <li>Subtitle files next to a film are offered, and can be dropped or loaded</li>
+          <li>AC-3 audio plays</li>
+          <li>Volume, speed and the other settings are remembered</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.10.1" date="2026-08-30">
+      <description>
+        <p>Packaging fix: the Flatpak builds again.</p>
+      </description>
+    </release>
+    <release version="0.10.0" date="2026-08-29">
+      <description>
+        <p>The player ships as a Flatpak.</p>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-08-28">
       <description>
         <p>First flatpak packaging of the player.</p>

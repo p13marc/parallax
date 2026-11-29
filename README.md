@@ -10,7 +10,7 @@ A Rust-native streaming pipeline engine with zero-copy, multi-process shared mem
 
 Parallax lets you build media and data pipelines the way GStreamer does — sources, transforms, sinks, connected into a graph — but with a design that is Rust-first throughout: memfd-backed buffers that are always ready for cross-process sharing, reference counts stored *in* shared memory so they work across processes, a hybrid Tokio + real-time-thread executor inspired by PipeWire, and a typed pipeline API with compile-time type checking.
 
-> **Status:** Parallax is a young project (v0.8, pre-1.0). The core engine — memory, pipelines, executor, elements, caps negotiation, plugins — is implemented and covered by 1500+ tests on a default build and 1800+ with the media and network features enabled. Some subsystems are still scaffolding (see [Project status](#project-status)). Expect API churn before 1.0.
+> **Status:** Parallax is a young project (v0.11, pre-1.0). The core engine — memory, pipelines, executor, elements, caps negotiation, plugins — is implemented and covered by 1700+ tests on a default build and 2200+ with the media and network features enabled. Some subsystems are still scaffolding (see [Project status](#project-status)). Expect API churn before 1.0.
 
 **Requirements:** Linux only (memfd_create, SCM_RIGHTS, eventfd) · Rust **1.97+** (edition 2024)
 
@@ -21,7 +21,7 @@ Parallax lets you build media and data pipelines the way GStreamer does — sour
 - **Hybrid scheduling** — the executor runs I/O-bound elements as Tokio tasks and RT-safe, low-latency elements on dedicated real-time threads (optionally `SCHED_FIFO`), connected by lock-free SPSC bridges with eventfd wakeup. Strategy is chosen automatically from element-declared `ExecutionHints`.
 - **Progressive typing** — build pipelines dynamically from strings (`Pipeline::parse`) or programmatically, or use the typed API (`pipeline(src) >> map(..) >> filter(..)`) with compile-time type checking.
 - **Caps negotiation** — elements declare multiple format+memory capabilities in preference order; the pipeline negotiates per link, including DMA-BUF vs CPU memory selection, and can auto-insert converters (opt-in).
-- **Batteries included** — 100+ built-in elements: file/TCP/UDP/Unix/HTTP/WebSocket/Zenoh I/O, RTP/RTCP/RTSP, MPEG-TS and MP4 mux/demux, HLS/DASH output, V4L2/libcamera/PipeWire/ALSA/screen capture, codecs (H.264, AV1, VP8/VP9, Opus, AAC, E-AC-3, FLAC/MP3/Vorbis, JPEG/PNG) with VA-API hardware decode, KLV/STANAG metadata, and a rich set of flow/timing/transform utilities.
+- **Batteries included** — 100+ built-in elements: file/TCP/UDP/Unix/HTTP/WebSocket/Zenoh I/O, RTP/RTCP/RTSP, MPEG-TS and MP4 mux/demux, HLS/DASH output, V4L2/libcamera/PipeWire/ALSA/screen capture, codecs (H.264, AV1, VP8/VP9, Opus, AAC, AC-3/E-AC-3, FLAC/MP3/Vorbis, JPEG/PNG) with VA-API hardware decode, KLV/STANAG metadata, and a rich set of flow/timing/transform utilities.
 - **Hardware decode that stays zero-copy** — VA-API decodes H.264/VP8/VP9 on the GPU's video engine and the decoded dma-buf goes straight to the display without a copy. Measured against the software path at 1080p H.264: 0.54 → 0.12 CPU cores, 88 MB → 34 MB of arena.
 - **Pure Rust where possible** — rav1e, Symphonia, zune-jpeg, png, mp4, mpeg2ts-reader; C libraries only where unavoidable (OpenH264, dav1d, libopus, FDK-AAC).
 - **Observability** — pipeline bus (GStreamer-style messages), pad probes, latency/framerate/drop tracers, `metrics`/`tracing` integration, DOT graph export.
@@ -30,7 +30,7 @@ Parallax lets you build media and data pipelines the way GStreamer does — sour
 
 ```toml
 [dependencies]
-parallax-pipeline = "0.8"   # lib name is `parallax`: code writes `use parallax::...`
+parallax-pipeline = "0.11"  # lib name is `parallax`: code writes `use parallax::...`
 ```
 
 ### Parse a pipeline from a string
@@ -208,7 +208,7 @@ let handle = executor.start(&mut pipeline)?;  // synchronous; returns a Pipeline
 handle.wait().await?;                         // or: executor.run(&mut pipeline).await
 ```
 
-Presets: `ExecutorConfig::low_latency_audio()`, `ExecutorConfig::video(fps)`, `ExecutorConfig::hybrid()`.
+Presets: `ExecutorConfig::low_latency_audio()`, `ExecutorConfig::video(fps)`, `ExecutorConfig::hybrid()`, `ExecutorConfig::live_video()` (camera-to-network: async, shallow links).
 
 ## Memory model
 
@@ -218,9 +218,8 @@ All CPU memory is **memfd-backed** (`memfd_create` + `MAP_SHARED`): zero overhea
 |---------|----------|--------------|
 | `SharedArena` | Default arena; cross-process refcounting, lock-free release | Yes (memfd) |
 | `FixedBufferPool` | Pipeline-level pool on top of `SharedArena`, blocking backpressure | Yes |
-| `DmaBufSegment` / `DmaBufBuffer` | Zero-copy GPU/device path (V4L2 export, DRM, …) | Yes (DMA-BUF fd) |
-| `MappedFileSegment` | Persistent, file-backed buffers | By path |
-| `HugePageSegment` | 2 MB / 1 GB pages for TLB-heavy workloads | Not currently |
+| `DmaBufSegment` / `DmaBufSlot` | Zero-copy device path (V4L2 export, VA-API surfaces); a buffer carries it as `MemoryHandle::DmaBuf` | Yes (DMA-BUF fd) |
+| `ExternalSlot` | Codec-owned memory riding the pipeline without a copy (a dav1d picture, libvpx frame buffers), read-only | No (in-process) |
 
 ### Cross-process reference counting
 
@@ -275,14 +274,14 @@ Full catalog with feature flags in **[docs/elements.md](docs/elements.md)**. Sum
 |----------|----------|
 | **I/O** | `FileSrc`/`FileSink`, `FdSrc`/`FdSink`, `ConsoleSink` |
 | **Testing** | `TestSrc`, `VideoTestSrc`, `DataSrc`, `NullSource`, `NullSink` |
-| **App integration** | `AppSrc`/`AppSink` (+ handles), `AutoVideoSink` (display window) |
+| **App integration** | `AppSrc`/`AppSink` (+ handles), `AutoVideoSink` (display window), `AppVideoSink` (frames to a host's own renderer through a `FrameMailbox`), `AppSubtitleSink` (timed text to a `CueTrack`) |
 | **Network** | TCP/UDP/Unix src+sink (sync & async), UDP multicast, `HttpSrc` (byte-seekable via HTTP `Range`)/`HttpSink`, `WebSocketSrc`/`WebSocketSink`, Zenoh pub/sub/query |
 | **RTP/RTSP** | `RtpSrc`/`RtpSink`, jitter buffer, `RtcpHandler`, payloaders/depayloaders for H.264/H.265/VP8/VP9 (+ Opus depay), `RtspSrc` client (Annex-B or length-prefixed framing, URL credentials, per-op timeouts). See `examples/57_rtsp_capture.rs` and `examples/58_rtsp_display.rs`; `just rtsp-server` serves a local test stream |
 | **Flow** | `Queue2` (stream/download/timeshift buffering), `Inspect` (passthrough counter), `Funnel`, `InputSelector`/`OutputSelector`, `Concat`, `Valve` — plain queueing is a *link* property: capacity + `LinkPolicy` + `Pipeline::monitor_link` |
 | **Transforms** | `Map`, `Filter`, `FilterMap`, `FlatMap`, `Chunk`, `Batch`/`Unbatch`, buffer trim/slice/pad/split/join/concat, dedup/range/regex filters, `Gain`, `VideoScale`, `VideoConvertElement`, `AudioConvertElement`, `AudioResampleElement` |
 | **Timing** | `Delay`, `Timeout`, `Debounce`, `Throttle`, `RateLimiter` |
 | **Metadata** | `SequenceNumber`, `Timestamper`, `MetadataInject`/`MetadataExtract`, `TimestampDebug`, `KlvEncoder` (STANAG 4609/MISB) |
-| **Mux/Demux** | `TsMux`/`TsMuxElement`, `TsDemux`, `Mp4Mux`/`Mp4FileSink`, `Mp4Demux`, `StreamIdDemux` |
+| **Mux/Demux** | `TsMux`/`TsMuxElement`, `TsDemux`/`TsDemuxElement`, `Mp4Mux`/`Mp4FileSink`, `Mp4Demux`/`Mp4DemuxSource`, `MkvDemux` (Matroska/WebM), `StreamIdDemux` |
 | **Codecs** | H.264 (OpenH264), AV1 encode (rav1e) / decode (dav1d), VP8/VP9 decode (libvpx), Opus, AAC (FDK encode, Symphonia decode), AC-3/E-AC-3, FLAC/MP3/Vorbis (Symphonia), JPEG (zune-jpeg), PNG. Hardware decode via VA-API — H.264, VP8, VP9, with zero-copy dma-buf display |
 | **Devices** | `V4l2Src` (DMA-BUF export), `LibCameraSrc`, `PipeWireSrc`/`PipeWireSink`, `ScreenCaptureSrc` (XDG portal), `AlsaSrc`/`AlsaSink` (provides hardware clock) |
 | **Streaming out** | `HlsSink` (TS segments + M3U8, ABR variants), `DashSink` (fMP4 + MPD, live & VOD) |
@@ -354,7 +353,7 @@ Default features are **empty** — everything below is opt-in.
 
 ## Examples
 
-45 numbered examples, one concept each (`cargo run --example <name> [--features ...]`):
+46 numbered examples, one concept each (`cargo run --example <name> [--features ...]`):
 
 | Range | Topic |
 |-------|-------|
@@ -367,6 +366,7 @@ Default features are **empty** — everything below is opt-in.
 | `57`–`59` | RTSP capture/display (`rtsp`), window events (`display`) |
 | `60` | Two-process zero-copy IPC over the shm descriptor ring |
 | `62`–`63` | Zenoh pub/sub across processes (`zenoh`), consuming the `@media` plane (`zenoh,h264`) |
+| `64` | `AppVideoSink`: drawing the video yourself — the smallest host draining a frame mailbox |
 
 (Numbers 12, 19, 21, 27–40 and 61 are retired/unassigned.)
 

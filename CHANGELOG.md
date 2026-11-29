@@ -10,6 +10,56 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-11-29
+
+A cleanup release with breaking changes throughout — see the **Breaking**
+entries; the plugin ABI is now **15**, and `parallax-pipeline-macros` is
+**0.2.0** (publish it first). The headline fixes are `PipeWireSink`
+actually playing what it is given, AC-3 audio, MP4 composition-time
+timestamps, and a `parallax-player` that behaves like a desktop video
+player.
+
+- **`LoopControl`: the gapless loop is a live switch** (`956abc6`).
+  `Mp4DemuxSource::with_loop`/`MkvDemux::with_loop` were construction-time
+  flags; both demuxers now implement `Controllable`, and `control()` hands out
+  a `LoopControl` (cloned before `start()`) that can be flipped while the file
+  plays. It is read only at end of file: switched off mid-lap, the lap plays
+  out and the stream ends; switched on after EOS, that run is over. No ABI
+  change.
+
+- **`parallax-player`'s interface, after GNOME Showtime** (`6889a4f`). A
+  borderless window with the picture edge to edge and a fading chrome
+  (top-corner controls with the band between them as the title bar, ±10 s
+  and play/pause in the middle, title, repeat, volume, settings and a
+  full-width seek bar along the bottom); menus for volume, playback speed,
+  audio language, subtitles and output; a keyboard-shortcuts sheet built from
+  the tested key map. **Repeat** cycles off / all / one, and *one* switches
+  the demuxer's loop through `LoopControl`, so a repeating video rewinds in
+  place. **Resume** offers to pick a file up where it was left, holding the
+  pipeline paused so the opening is never heard. **Show in Files** goes
+  through the portal, and **drag-and-drop works on Wayland**, which winit
+  does not implement: the player runs its own data device on the window's
+  connection, renewed on keyboard focus changes because mutter routes a drag
+  to the first device in its list.
+
+- **Packaging** (#309). docs.rs now builds the pure-Rust feature set with
+  `doc_cfg` labels (it built no features, so codecs, demuxers, network and
+  display were undocumented there); the crate ships `src`, `examples`,
+  `benches` and the top-level docs only (it carried `plans/`, CLAUDE.md, the
+  flatpak and CI files); the `data-structures` category is gone.
+  `parallax-player --version` works, the player and `parallax-iced` are
+  versioned with the engine, the AppStream data lists every release and has
+  screenshots, and the release workflow refuses a tag that disagrees with
+  `Cargo.toml`.
+
+- **CI covers what it claimed to** (#320, #300). The real player window runs
+  under a headless weston on lavapipe, `parallax-iced`'s render tests fail
+  rather than skip without an adapter, the desktop file and AppStream data
+  are validated, `libcamera,hotplug` and the PipeWire tests run, and the
+  media job enables `eac3`. #300's "flaky under load" test was in fact
+  exhausting its arena: a pusher that lost the serialized `reclaim()` race
+  found no slot and died (713 of 800 = one pusher after its 13th buffer).
+
 - **`parallax-player` remembers, shows and says** (#317). Volume, mute,
   speed, subtitle size, repeat and window size persist in
   `$XDG_STATE_HOME/parallax-player/settings` (command-line flags win), and
@@ -1268,5 +1318,11 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.11.0...HEAD
+[0.11.0]: https://github.com/p13marc/parallax/releases/tag/0.11.0
+[0.10.1]: https://github.com/p13marc/parallax/releases/tag/0.10.1
+[0.10.0]: https://github.com/p13marc/parallax/releases/tag/0.10.0
+[0.9.0]: https://github.com/p13marc/parallax/releases/tag/0.9.0
+[0.8.0]: https://github.com/p13marc/parallax/releases/tag/0.8.0
 [0.7.0]: https://github.com/p13marc/parallax/releases/tag/0.7.0
 [0.6.0]: https://github.com/p13marc/parallax/releases/tag/0.6.0
