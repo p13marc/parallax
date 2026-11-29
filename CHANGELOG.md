@@ -10,6 +10,26 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **Toolchain 1.100, and the dependency round Renovate could not land**
+  (#310). The pin moves to Rust 1.100 (`rust-toolchain.toml`, CI's
+  `RUST_VERSION`, and now `publish-crates.yml` too — `tests/toolchain_pin.rs`
+  checks all three); the MSRV stays 1.97. `dav1d` 0.12.1 (0.12.0's
+  `Dav1dPicture` binding omitted `n_itut_t35`, shifting every field after
+  it), `libcamera` 0.8 (bindings for the system 0.7.1/0.7.2 the hosts ship),
+  `oxideav-ac3` 0.0.12, and `h264-reader` 0.9 — whose scaling lists are now
+  raw `next_scale` syntax rather than resolved values, so the Vulkan SPS/PPS
+  marshalling resolves them itself (a list that freezes part-way repeats its
+  last value). `retina` already used 0.9, so the duplicate 0.8 is gone. `lru`
+  and `opus` 0.4 stay declined, now as Renovate rules, and Renovate no longer
+  touches the toolchain at all — a lone pin bump is exactly the drift the pin
+  exists to stop.
+  Rust 1.100's cargo reports unused dependencies: `anyhow` is gone,
+  `tracing-subscriber` is only built with `cli` (a library must not install
+  a subscriber), and `define_plugin!` now expands through
+  `parallax::plugin::paste` — it used to name `paste` directly, which
+  resolved in the *plugin's* crate and made every plugin author add `paste`
+  to their own manifest.
+
 - **MP4: files whose sample entry has its configuration box second now
   open** (#305). mp4 0.14 takes the first child of `avc1`, `hev1`, `vp09`
   and `mp4a` for its `avcC`/`hvcC`/`vpcC`/`esds`, and rejected the whole

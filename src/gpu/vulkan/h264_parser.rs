@@ -393,8 +393,8 @@ impl H264ParameterSets {
             .map_err(|e| VulkanError::DecodeError(format!("Bad NAL header: {e:?}")))?;
 
         let mut reader = BitReader::new(&nal_data[1..]);
-        let (header, sps, pps) = SliceHeader::from_bits(&self.context, &mut reader, nal_header)
-            .map_err(|e| {
+        let (header, sps, pps) =
+            SliceHeader::from_bits(&self.context, &mut reader, nal_header, None).map_err(|e| {
                 VulkanError::DecodeError(format!("Failed to parse slice header: {e:?}"))
             })?;
 

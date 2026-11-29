@@ -367,7 +367,7 @@ macro_rules! define_plugin {
     ) => {
         // Element name constants
         $(
-            paste::paste! {
+            $crate::plugin::paste::paste! {
                 static [<ELEM_NAME_ $elem_name:upper>]: &[u8] = concat!($elem_name, "\0").as_bytes();
                 static [<ELEM_DESC_ $elem_name:upper>]: &[u8] = concat!($elem_desc, "\0").as_bytes();
 
@@ -387,7 +387,7 @@ macro_rules! define_plugin {
         static PLUGIN_DESC: &[u8] = concat!($desc, "\0").as_bytes();
 
         // Element descriptors array
-        paste::paste! {
+        $crate::plugin::paste::paste! {
             static ELEMENT_DESCRIPTORS: &[$crate::plugin::ElementDescriptor] = &[
                 $(
                     $crate::plugin::ElementDescriptor {

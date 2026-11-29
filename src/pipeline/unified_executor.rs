@@ -4077,7 +4077,7 @@ fn spawn_sink_task(
             position.store(pts.nanos(), Ordering::Release);
             return;
         }
-        let _ = position.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let _ = position.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             (cur == u64::MAX || pts.nanos() > cur).then_some(pts.nanos())
         });
     }

@@ -45,3 +45,9 @@ pub use descriptor::{
 };
 pub use loader::{Plugin, PluginError, PluginLoader};
 pub use registry::PluginRegistry;
+
+/// Re-exported for `define_plugin!`: a `macro_rules!` macro expands in the
+/// *caller's* crate, so a bare `paste::paste!` in it would make every plugin
+/// author add `paste` to their own manifest just to build.
+#[doc(hidden)]
+pub use paste;

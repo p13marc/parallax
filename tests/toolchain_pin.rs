@@ -21,6 +21,7 @@
 
 const TOOLCHAIN_TOML: &str = include_str!("../rust-toolchain.toml");
 const CI_YML: &str = include_str!("../.forgejo/workflows/ci.yml");
+const PUBLISH_YML: &str = include_str!("../.forgejo/workflows/publish-crates.yml");
 const CARGO_TOML: &str = include_str!("../Cargo.toml");
 
 /// The value of `key = "value"` on the first uncommented line that sets it.
@@ -47,6 +48,20 @@ fn the_pin_and_ci_name_the_same_toolchain() {
          Whichever is right, both have to say it — a developer whose clippy is \
          not CI's clippy cannot reproduce a red build, which is the whole \
          reason the pin exists."
+    );
+}
+
+/// The crates.io publish workflow builds and tests the crate it uploads, with
+/// its own spelled-out toolchain — so a third copy of the number, and the one
+/// whose drift costs most: a release verified on a compiler nobody develops on.
+#[test]
+fn the_publish_workflow_uses_the_pin() {
+    let pinned = scalar(TOOLCHAIN_TOML, "channel").expect("rust-toolchain.toml has a channel");
+    let publish = scalar(PUBLISH_YML, "toolchain").expect("publish-crates.yml names a toolchain");
+
+    assert_eq!(
+        pinned, publish,
+        "rust-toolchain.toml pins {pinned} but publish-crates.yml installs {publish}"
     );
 }
 

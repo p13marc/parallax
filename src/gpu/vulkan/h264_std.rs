@@ -65,11 +65,12 @@ pub fn std_sps(
     std_video::StdVideoH264SequenceParameterSet,
     Option<Box<std_video::StdVideoH264ScalingLists>>,
 )> {
-    let scaling_lists = sps
-        .chroma_info
-        .scaling_matrix
-        .as_ref()
-        .map(|m| Box::new(std_scaling_lists(&m.scaling_list4x4, &m.scaling_list8x8)));
+    let scaling_lists = sps.chroma_info.scaling_matrix.as_ref().map(|m| {
+        Box::new(std_scaling_lists(
+            &m.scaling_lists4x4.0,
+            lists_8x8(&m.scaling_lists8x8),
+        ))
+    });
 
     let mut flags: std_video::StdVideoH264SpsFlags = unsafe { std::mem::zeroed() };
     flags.set_seq_scaling_matrix_present_flag(scaling_lists.is_some().into());
@@ -210,8 +211,8 @@ pub fn std_pps(
         .and_then(|e| e.pic_scaling_matrix.as_ref())
         .map(|m| {
             Box::new(std_scaling_lists(
-                &m.scaling_list4x4,
-                m.scaling_list8x8.as_deref().unwrap_or(&[]),
+                &m.scaling_lists4x4.0,
+                m.scaling_lists8x8.as_ref().map_or(&[][..], lists_8x8),
             ))
         });
 
@@ -253,50 +254,68 @@ pub fn std_pps(
     Ok((pps_struct, scaling_lists))
 }
 
+/// The 8x8 lists as a slice: two for 4:2:0/4:2:2 (luma only), six for 4:4:4.
+fn lists_8x8(lists: &h264_reader::nal::sps::ScalingLists8x8) -> &[Option<[u8; 64]>] {
+    use h264_reader::nal::sps::ScalingLists8x8;
+    match lists {
+        ScalingLists8x8::Y(lists) => lists,
+        ScalingLists8x8::YCbCr(lists) => lists,
+    }
+}
+
+/// One coded list's values, from h264-reader's raw `next_scale` entries — or
+/// `None` when the bitstream asked for the default matrix instead.
+///
+/// h264-reader (0.9) keeps the syntax, not the result: entry `j` is the
+/// `nextScale` of 7.3.2.1.1.1. A 0 in position 0 is
+/// `useDefaultScalingMatrixFlag`; a 0 later means the list froze there, and
+/// the spec's `scalingList[j] = (nextScale == 0) ? lastScale : nextScale`
+/// repeats the last value to the end. The std struct wants those resolved
+/// values, as h264-reader 0.8's `ScalingList::List` used to hand them over.
+fn coded_values<const N: usize>(next_scale: &[u8; N]) -> Option<[u8; N]> {
+    if next_scale[0] == 0 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let mut last = next_scale[0];
+    for (value, &next) in out.iter_mut().zip(next_scale) {
+        if next != 0 {
+            last = next;
+        }
+        *value = last;
+    }
+    Some(out)
+}
+
 /// Marshal parsed scaling lists into the std struct.
 ///
 /// Bits 0–5 of each mask are the six 4x4 lists, bits 6–11 the six 8x8 lists,
 /// mirroring the bitstream's `*_scaling_list_present_flag[i]` /
-/// `use_default_scaling_matrix_flag[i]`. Entries beyond the coded vectors
-/// keep their mask bits clear ("not present in the bitstream"); applying the
-/// Table 7-2 fall-back rules from the masks is the driver's job.
+/// `use_default_scaling_matrix_flag[i]`. Lists absent from the bitstream keep
+/// their mask bits clear; applying the Table 7-2 fall-back rules from the
+/// masks is the driver's job, which is why the resolving helpers h264-reader
+/// also offers are not used here — they would fold the fall-back in.
 fn std_scaling_lists(
-    list4x4: &[h264_reader::nal::sps::ScalingList<16>],
-    list8x8: &[h264_reader::nal::sps::ScalingList<64>],
+    list4x4: &[Option<[u8; 16]>],
+    list8x8: &[Option<[u8; 64]>],
 ) -> std_video::StdVideoH264ScalingLists {
-    use h264_reader::nal::sps::ScalingList;
-
     let mut out: std_video::StdVideoH264ScalingLists = unsafe { std::mem::zeroed() };
 
     for (i, list) in list4x4.iter().enumerate().take(6) {
-        match list {
-            ScalingList::NotPresent => {}
-            ScalingList::UseDefault => {
-                out.scaling_list_present_mask |= 1 << i;
-                out.use_default_scaling_matrix_mask |= 1 << i;
-            }
-            ScalingList::List(values) => {
-                out.scaling_list_present_mask |= 1 << i;
-                for (j, v) in values.iter().enumerate() {
-                    out.ScalingList4x4[i][j] = v.get();
-                }
-            }
+        let Some(next_scale) = list else { continue };
+        out.scaling_list_present_mask |= 1 << i;
+        match coded_values(next_scale) {
+            Some(values) => out.ScalingList4x4[i] = values,
+            None => out.use_default_scaling_matrix_mask |= 1 << i,
         }
     }
 
     for (i, list) in list8x8.iter().enumerate().take(6) {
-        match list {
-            ScalingList::NotPresent => {}
-            ScalingList::UseDefault => {
-                out.scaling_list_present_mask |= 1 << (6 + i);
-                out.use_default_scaling_matrix_mask |= 1 << (6 + i);
-            }
-            ScalingList::List(values) => {
-                out.scaling_list_present_mask |= 1 << (6 + i);
-                for (j, v) in values.iter().enumerate() {
-                    out.ScalingList8x8[i][j] = v.get();
-                }
-            }
+        let Some(next_scale) = list else { continue };
+        out.scaling_list_present_mask |= 1 << (6 + i);
+        match coded_values(next_scale) {
+            Some(values) => out.ScalingList8x8[i] = values,
+            None => out.use_default_scaling_matrix_mask |= 1 << (6 + i),
         }
     }
 
@@ -380,21 +399,28 @@ mod tests {
         assert!(std.pSequenceParameterSetVui.is_null());
     }
 
+    /// `next_scale` entries for a 4x4 list coded as 1..=16.
+    fn coded_4x4() -> [u8; 16] {
+        std::array::from_fn(|i| i as u8 + 1)
+    }
+
     #[test]
     fn sps_with_scaling_matrix_is_marshalled() {
-        use h264_reader::nal::sps::{ScalingList, SeqScalingMatrix};
-        use std::num::NonZeroU8;
+        use h264_reader::nal::sps::{ScalingLists4x4, ScalingLists8x8, SeqScalingMatrix};
 
         let mut sps = test_sps();
-        let coded: [NonZeroU8; 16] = std::array::from_fn(|i| NonZeroU8::new(i as u8 + 1).unwrap());
-        sps.chroma_info.scaling_matrix = Some(SeqScalingMatrix {
-            scaling_list4x4: vec![
-                ScalingList::List(coded),
-                ScalingList::UseDefault,
-                ScalingList::NotPresent,
-            ],
-            scaling_list8x8: vec![ScalingList::UseDefault],
-        });
+        sps.chroma_info.scaling_matrix = Some(Box::new(SeqScalingMatrix {
+            // Coded, default (next_scale 0 at position 0), not present.
+            scaling_lists4x4: ScalingLists4x4([
+                Some(coded_4x4()),
+                Some([0; 16]),
+                None,
+                None,
+                None,
+                None,
+            ]),
+            scaling_lists8x8: ScalingLists8x8::Y([Some([0; 64]), None]),
+        }));
 
         let (std, lists) = std_sps(&sps).expect("marshalled, not rejected");
         let lists = lists.expect("scaling lists come back owned");
@@ -413,15 +439,34 @@ mod tests {
         );
     }
 
+    /// A list that freezes part-way repeats its last value to the end —
+    /// `scalingList[j] = lastScale` once `nextScale` reaches 0.
     #[test]
-    fn short_scaling_vectors_leave_high_entries_not_present() {
-        use h264_reader::nal::sps::{ScalingList, SeqScalingMatrix};
+    fn a_frozen_list_repeats_its_last_value() {
+        let mut next_scale = [0u8; 16];
+        next_scale[..3].copy_from_slice(&[6, 13, 20]);
+        let values = coded_values(&next_scale).expect("coded, not default");
+        assert_eq!(&values[..3], &[6, 13, 20]);
+        assert!(values[3..].iter().all(|&v| v == 20), "{values:?}");
+        assert_eq!(coded_values(&[0u8; 16]), None, "0 first means default");
+    }
+
+    #[test]
+    fn absent_lists_leave_their_bits_clear() {
+        use h264_reader::nal::sps::{ScalingLists4x4, ScalingLists8x8, SeqScalingMatrix};
 
         let mut sps = test_sps();
-        sps.chroma_info.scaling_matrix = Some(SeqScalingMatrix {
-            scaling_list4x4: vec![ScalingList::UseDefault, ScalingList::UseDefault],
-            scaling_list8x8: vec![],
-        });
+        sps.chroma_info.scaling_matrix = Some(Box::new(SeqScalingMatrix {
+            scaling_lists4x4: ScalingLists4x4([
+                Some([0; 16]),
+                Some([0; 16]),
+                None,
+                None,
+                None,
+                None,
+            ]),
+            scaling_lists8x8: ScalingLists8x8::Y([None, None]),
+        }));
 
         let (_, lists) = std_sps(&sps).expect("marshalled");
         let lists = lists.unwrap();
@@ -432,15 +477,15 @@ mod tests {
     #[test]
     fn pps_with_scaling_matrix_is_marshalled() {
         use h264_reader::nal::pps::{PicParameterSetExtra, PicScalingMatrix};
-        use h264_reader::nal::sps::ScalingList;
+        use h264_reader::nal::sps::ScalingLists4x4;
 
         let mut pps = test_pps();
         pps.extension = Some(PicParameterSetExtra {
             transform_8x8_mode_flag: true,
-            pic_scaling_matrix: Some(PicScalingMatrix {
-                scaling_list4x4: vec![ScalingList::UseDefault; 6],
-                scaling_list8x8: None,
-            }),
+            pic_scaling_matrix: Some(Box::new(PicScalingMatrix {
+                scaling_lists4x4: ScalingLists4x4([Some([0; 16]); 6]),
+                scaling_lists8x8: None,
+            })),
             second_chroma_qp_index_offset: 0,
         });
 

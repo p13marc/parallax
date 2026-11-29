@@ -605,12 +605,6 @@ dependencies = [
 
 [[package]]
 name = "bitstream-io"
-version = "2.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6099cdc01846bc367c4e7dd630dc5966dccf36b652fae7a74e17b640411a91b2"
-
-[[package]]
-name = "bitstream-io"
 version = "4.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7eff00be299a18769011411c9def0d827e8f2d7bf0c3dbf53633147a8867fd1f"
@@ -1506,9 +1500,9 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dav1d"
-version = "0.11.1"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ee89cb860616069c67520dcd66cacdb900b57c799f634a0eb6d91f6e2a82b61"
+checksum = "cf85b83c90fbff47fb6492cb6df4df72dcb26cf14e33e79840f8ccda82bb4674"
 dependencies = [
  "av-data",
  "bitflags 2.13.2",
@@ -1518,12 +1512,12 @@ dependencies = [
 
 [[package]]
 name = "dav1d-sys"
-version = "0.8.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3c91aea6668645415331133ed6f8ddf0e7f40160cd97a12d59e68716a58704b"
+checksum = "10a6d658b9c1a80d8ea5d574eb71d1ce6bd4949cd81994a625729d3874786a96"
 dependencies = [
  "libc",
- "system-deps",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -1912,7 +1906,6 @@ name = "example-plugin"
 version = "0.1.0"
 dependencies = [
  "parallax-pipeline",
- "paste",
 ]
 
 [[package]]
@@ -2424,28 +2417,15 @@ dependencies = [
 
 [[package]]
 name = "h264-reader"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "036a78b2620d92f0ec57690bc792b3bb87348632ee5225302ba2e66a48021c6c"
-dependencies = [
- "bitstream-io 2.6.0",
- "hex-slice",
- "log",
- "memchr",
- "rfc6381-codec 0.2.0",
-]
-
-[[package]]
-name = "h264-reader"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "131aec76030da5ef1abb6cc2690e6a003d99ab1a4a75abb1c30974c76d900e79"
 dependencies = [
- "bitstream-io 4.10.0",
+ "bitstream-io",
  "hex-slice",
  "log",
  "memchr",
- "rfc6381-codec 0.3.0",
+ "rfc6381-codec",
 ]
 
 [[package]]
@@ -3372,9 +3352,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libcamera"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0af3de3417824209a2f1619bce9c2b19aca5bdeb4233376208fcea87e6104f36"
+checksum = "edeabdbd58d648d818e8254bd4a98af73a8417071a60cb7250dd177003fa2f04"
 dependencies = [
  "bitflags 2.13.2",
  "drm-fourcc",
@@ -3389,9 +3369,9 @@ dependencies = [
 
 [[package]]
 name = "libcamera-sys"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb33a6d621530b7d10c25d8871d86615e84249854d8e5974812ca77458df9253"
+checksum = "3e902fef56603fd2fe12265e82448a53c2e7377017e91dc505081bc111c01ceb"
 dependencies = [
  "bindgen 0.70.1",
  "cc",
@@ -3459,7 +3439,7 @@ dependencies = [
  "libspa-sys",
  "nom 8.0.0",
  "rustix 1.1.6",
- "system-deps",
+ "system-deps 7.0.8",
 ]
 
 [[package]]
@@ -3470,7 +3450,7 @@ checksum = "3b6e17bdaf63ed0d5e4144022624032b41fd9733112e8c74ac26fc9bf1291924"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
- "system-deps",
+ "system-deps 7.0.8",
 ]
 
 [[package]]
@@ -3738,15 +3718,6 @@ dependencies = [
 
 [[package]]
 name = "mp4ra-rust"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdbc3d3867085d66ac6270482e66f3dd2c5a18451a3dc9ad7269e94844a536b7"
-dependencies = [
- "four-cc 0.4.0",
-]
-
-[[package]]
-name = "mp4ra-rust"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50e73e22289737589d1575517eefead53c7bbd7e11546437f97b3859694c1a08"
@@ -3765,12 +3736,6 @@ dependencies = [
  "log",
  "smptera-format-identifiers-rust",
 ]
-
-[[package]]
-name = "mpeg4-audio-const"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96a1fe2275b68991faded2c80aa4a33dba398b77d276038b8f50701a22e55918"
 
 [[package]]
 name = "mpeg4-audio-const"
@@ -4589,9 +4554,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-ac3"
-version = "0.0.11"
+version = "0.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efb5f931133bf47e30ed9d809ae1cc6b2c95f5643a73b39fc75fffc0329184be"
+checksum = "635118d86d2da8451863432e7325865cff2a6c15c3a7771d684ce6bfa4160d26"
 dependencies = [
  "oxideav-core",
 ]
@@ -4634,7 +4599,6 @@ name = "parallax-pipeline"
 version = "0.10.1"
 dependencies = [
  "alsa",
- "anyhow",
  "ash",
  "ashpd",
  "bytes",
@@ -4649,7 +4613,7 @@ dependencies = [
  "env-libvpx-sys",
  "fdk-aac",
  "futures",
- "h264-reader 0.8.0",
+ "h264-reader",
  "jpeg-encoder",
  "libc",
  "libcamera",
@@ -4980,7 +4944,7 @@ checksum = "9ce653f53e63e5b93853218092ee9a8906a5d082c92f3f1db26316955dd63ce0"
 dependencies = [
  "bindgen 0.72.1",
  "libspa-sys",
- "system-deps",
+ "system-deps 7.0.8",
 ]
 
 [[package]]
@@ -5531,7 +5495,7 @@ dependencies = [
  "arrayvec",
  "av-scenechange",
  "av1-grain",
- "bitstream-io 4.10.0",
+ "bitstream-io",
  "built",
  "cfg-if",
  "interpolate_name",
@@ -5758,11 +5722,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d28bd1d1f3c477d6a98ae9f62862e505124da7b71575a8d351cefd7b1cbfc55"
 dependencies = [
  "base64 0.22.1",
- "bitstream-io 4.10.0",
+ "bitstream-io",
  "bytes",
  "derive_more",
  "futures",
- "h264-reader 0.9.0",
+ "h264-reader",
  "hex",
  "http-auth",
  "jiff 0.2.46",
@@ -5780,22 +5744,12 @@ dependencies = [
 
 [[package]]
 name = "rfc6381-codec"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed54c20f5c3ec82eab6d998b313dc75ec5d5650d4f57675e61d72489040297fd"
-dependencies = [
- "mp4ra-rust 0.3.0",
- "mpeg4-audio-const 0.2.0",
-]
-
-[[package]]
-name = "rfc6381-codec"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b15c8fb4f251c208093b36c763c5b455303c9297033b1c3e4d7e92c6aba3c579"
 dependencies = [
- "mp4ra-rust 0.6.0",
- "mpeg4-audio-const 0.3.0",
+ "mp4ra-rust",
+ "mpeg4-audio-const",
 ]
 
 [[package]]
@@ -7016,6 +6970,19 @@ name = "system-deps"
 version = "7.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "396a35feb67335377e0251fcbc1092fc85c484bd4e3a7a54319399da127796e7"
+dependencies = [
+ "cfg-expr",
+ "heck",
+ "pkg-config",
+ "toml 1.2.2+spec-1.1.0",
+ "version-compare",
+]
+
+[[package]]
+name = "system-deps"
+version = "9.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db551ad38aac61d5e0343e0eeeb0163be3115c4e23b6a025959570ee0c03c67d"
 dependencies = [
  "cfg-expr",
  "heck",

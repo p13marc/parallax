@@ -14,4 +14,3 @@ crate-type = ["cdylib"]
 # Package renamed to parallax-pipeline; the lib name is still `parallax`,
 # so `use parallax::...` works unchanged.
 parallax-pipeline = { path = "../.." }
-paste = "1.0"

@@ -1,4 +1,29 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["local>marcpardo/myserver//renovate/default"]
+  "extends": [
+    "local>marcpardo/myserver//renovate/default"
+  ],
+  "packageRules": [
+    {
+      "description": "The Rust toolchain moves by hand, together with ci.yml's RUST_VERSION and publish-crates.yml (tests/toolchain_pin.rs) — never as a lone Renovate bump (#310, #308)",
+      "matchFileNames": [
+        "rust-toolchain.toml"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "lru stays on Iced's major: 0.17+ would put two copies in the player (cryoglyph pins 0.16)",
+      "matchPackageNames": [
+        "lru"
+      ],
+      "allowedVersions": "<0.17"
+    },
+    {
+      "description": "opus 0.4 swaps the system libopus for a bundled cmake build (opusic-sys); declined in 0.10.x, again in #310",
+      "matchPackageNames": [
+        "opus"
+      ],
+      "allowedVersions": "<0.4"
+    }
+  ]
 }
