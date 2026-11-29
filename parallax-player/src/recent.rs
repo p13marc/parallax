@@ -1,13 +1,65 @@
-//! The files opened lately.
+//! The files opened lately, and where each was left.
 //!
-//! A newline-separated list under `$XDG_STATE_HOME`, newest first. Parallax
-//! is Linux-only by design principle, so resolving that by hand costs five
-//! lines and no dependency — and the result is a file that `cat` explains.
+//! A list under `$XDG_STATE_HOME`, newest first, one file per line: the path,
+//! or — for a file left part-way through — the position in milliseconds, a
+//! tab, then the path. Parallax is Linux-only by design principle, so
+//! resolving that by hand costs five lines and no dependency, and the result
+//! is a file that `cat` explains.
 
 use std::path::{Path, PathBuf};
 
+use parallax::clock::ClockTime;
+
 /// How many are remembered. A list long enough to scroll is a file manager.
 const LIMIT: usize = 10;
+
+/// Less than this far in, a file was only started: asking whether to resume
+/// would cost the user more than the ten seconds it saves.
+const RESUME_FLOOR_NS: u64 = 10_000_000_000;
+
+/// Past this share of the length, the file was finished, not interrupted —
+/// the credits are not a place anyone wants to be taken back to.
+const RESUME_CEILING: f64 = 0.95;
+
+/// One remembered file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Where it is.
+    pub path: PathBuf,
+    /// Where it was left, when that is worth offering to resume.
+    pub position_ms: Option<u64>,
+}
+
+impl Entry {
+    fn line(&self) -> String {
+        match self.position_ms {
+            Some(ms) => format!("{ms}\t{}\n", self.path.display()),
+            None => format!("{}\n", self.path.display()),
+        }
+    }
+
+    /// A line read back. A line with no numeric field before a tab is a bare
+    /// path — which is also what every line of the older, path-only format
+    /// is, so a list written before positions existed still loads.
+    fn parse(line: &str) -> Option<Self> {
+        if line.trim().is_empty() {
+            return None;
+        }
+        if let Some((ms, path)) = line.split_once('\t')
+            && let Ok(ms) = ms.parse::<u64>()
+            && !path.is_empty()
+        {
+            return Some(Self {
+                path: PathBuf::from(path),
+                position_ms: Some(ms),
+            });
+        }
+        Some(Self {
+            path: PathBuf::from(line),
+            position_ms: None,
+        })
+    }
+}
 
 /// Where the list lives.
 ///
@@ -28,31 +80,21 @@ fn store() -> Option<PathBuf> {
 ///
 /// A missing or unreadable list is an empty one: this is a convenience, and
 /// failing to open a file nobody asked for is not worth a message.
-pub fn load() -> Vec<PathBuf> {
+pub fn load() -> Vec<Entry> {
     let Some(path) = store() else {
         return Vec::new();
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(PathBuf::from)
-        .take(LIMIT)
-        .collect()
+    text.lines().filter_map(Entry::parse).take(LIMIT).collect()
 }
 
-/// Record that a file was opened, moving it to the front.
-pub fn remember(path: &Path) {
+fn save(entries: &[Entry]) {
     let Some(store) = store() else {
         return;
     };
-    let updated = promote(&load(), path);
-    let text: String = updated
-        .iter()
-        .map(|path| format!("{}\n", path.display()))
-        .collect();
-
+    let text: String = entries.iter().map(Entry::line).collect();
     if let Some(dir) = store.parent()
         && let Err(e) = std::fs::create_dir_all(dir)
     {
@@ -64,14 +106,63 @@ pub fn remember(path: &Path) {
     }
 }
 
+/// Record that a file was opened, moving it to the front. Where it was left
+/// is kept: opening a file is not the same as finishing it.
+pub fn remember(path: &Path) {
+    save(&promote(&load(), path));
+}
+
+/// Record where a file was left — or, with `None`, that there is nothing to
+/// resume. A file not in the list is added at the front.
+pub fn set_position(path: &Path, position_ms: Option<u64>) {
+    let mut entries = load();
+    match entries.iter_mut().find(|entry| entry.path == path) {
+        Some(entry) => entry.position_ms = position_ms,
+        None => {
+            entries = promote(&entries, path);
+            entries[0].position_ms = position_ms;
+        }
+    }
+    save(&entries);
+}
+
+/// Where `path` was left, in milliseconds, if it is worth resuming.
+pub fn position_of(entries: &[Entry], path: &Path) -> Option<u64> {
+    entries
+        .iter()
+        .find(|entry| entry.path == path)
+        .and_then(|entry| entry.position_ms)
+}
+
+/// Whether stopping at `position_ns` of a file `duration` long left anything
+/// to come back to — and if so, the position to keep, in milliseconds.
+///
+/// An unknown duration keeps any position past the floor: a live stream or a
+/// length-less MKV is still somewhere the user was.
+pub fn worth_resuming(position_ns: u64, duration: ClockTime) -> Option<u64> {
+    if position_ns < RESUME_FLOOR_NS {
+        return None;
+    }
+    if let Some(total) = duration.to_option()
+        && position_ns as f64 >= total.nanos() as f64 * RESUME_CEILING
+    {
+        return None;
+    }
+    Some(position_ns / 1_000_000)
+}
+
 /// `path` at the front, whatever it was before, capped at [`LIMIT`].
-fn promote(existing: &[PathBuf], path: &Path) -> Vec<PathBuf> {
+fn promote(existing: &[Entry], path: &Path) -> Vec<Entry> {
+    let kept = existing.iter().find(|entry| entry.path == path).cloned();
     let mut out = Vec::with_capacity(existing.len() + 1);
-    out.push(path.to_path_buf());
+    out.push(kept.unwrap_or_else(|| Entry {
+        path: path.to_path_buf(),
+        position_ms: None,
+    }));
     out.extend(
         existing
             .iter()
-            .filter(|other| other.as_path() != path)
+            .filter(|other| other.path.as_path() != path)
             .cloned(),
     );
     out.truncate(LIMIT);
@@ -82,41 +173,88 @@ fn promote(existing: &[PathBuf], path: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    fn entry(path: &str, position_ms: Option<u64>) -> Entry {
+        Entry {
+            path: PathBuf::from(path),
+            position_ms,
+        }
+    }
+
+    fn paths(entries: &[Entry]) -> Vec<&str> {
+        entries.iter().map(|e| e.path.to_str().unwrap()).collect()
+    }
+
     #[test]
     fn the_newest_goes_first_and_is_not_listed_twice() {
-        let existing = vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")];
+        let existing = vec![entry("a.mp4", None), entry("b.mp4", None)];
         let after = promote(&existing, Path::new("c.mp4"));
-        assert_eq!(
-            after,
-            vec![
-                PathBuf::from("c.mp4"),
-                PathBuf::from("a.mp4"),
-                PathBuf::from("b.mp4")
-            ]
-        );
+        assert_eq!(paths(&after), ["c.mp4", "a.mp4", "b.mp4"]);
 
         // Re-opening something already in the list moves it rather than
         // adding a second copy.
         let again = promote(&after, Path::new("b.mp4"));
-        assert_eq!(
-            again,
-            vec![
-                PathBuf::from("b.mp4"),
-                PathBuf::from("c.mp4"),
-                PathBuf::from("a.mp4")
-            ]
-        );
+        assert_eq!(paths(&again), ["b.mp4", "c.mp4", "a.mp4"]);
+    }
+
+    #[test]
+    fn reopening_a_file_keeps_where_it_was_left() {
+        let existing = vec![entry("a.mp4", None), entry("b.mp4", Some(61_000))];
+        let after = promote(&existing, Path::new("b.mp4"));
+        assert_eq!(after[0], entry("b.mp4", Some(61_000)));
+        assert_eq!(position_of(&after, Path::new("b.mp4")), Some(61_000));
+        assert_eq!(position_of(&after, Path::new("a.mp4")), None);
     }
 
     #[test]
     fn the_list_stops_growing() {
-        let existing: Vec<PathBuf> = (0..LIMIT)
-            .map(|i| PathBuf::from(format!("{i}.mp4")))
+        let existing: Vec<Entry> = (0..LIMIT)
+            .map(|i| entry(&format!("{i}.mp4"), None))
             .collect();
         let after = promote(&existing, Path::new("new.mp4"));
         assert_eq!(after.len(), LIMIT);
-        assert_eq!(after[0], PathBuf::from("new.mp4"));
+        assert_eq!(after[0].path, PathBuf::from("new.mp4"));
         // The oldest fell off the end.
-        assert!(!after.contains(&PathBuf::from(format!("{}.mp4", LIMIT - 1))));
+        assert!(!paths(&after).contains(&format!("{}.mp4", LIMIT - 1).as_str()));
+    }
+
+    #[test]
+    fn a_line_round_trips_with_or_without_a_position() {
+        for original in [
+            entry("/films/a b.mkv", Some(754_321)),
+            entry("/films/plain.mp4", None),
+        ] {
+            let line = original.line();
+            assert_eq!(Entry::parse(line.trim_end_matches('\n')), Some(original));
+        }
+    }
+
+    #[test]
+    fn the_older_path_only_list_still_loads() {
+        assert_eq!(
+            Entry::parse("/home/someone/clip.webm"),
+            Some(entry("/home/someone/clip.webm", None))
+        );
+        // A tab inside a path with no number in front is part of the path.
+        assert_eq!(
+            Entry::parse("odd\tname.mp4"),
+            Some(entry("odd\tname.mp4", None))
+        );
+        assert_eq!(Entry::parse("   "), None);
+    }
+
+    #[test]
+    fn only_an_interrupted_file_is_worth_resuming() {
+        let film = ClockTime::from_secs(600);
+        // Barely started.
+        assert_eq!(worth_resuming(9_000_000_000, film), None);
+        // Part-way.
+        assert_eq!(worth_resuming(120_000_000_000, film), Some(120_000));
+        // Into the credits.
+        assert_eq!(worth_resuming(580_000_000_000, film), None);
+        // No known length: past the floor is enough.
+        assert_eq!(
+            worth_resuming(120_000_000_000, ClockTime::NONE),
+            Some(120_000)
+        );
     }
 }

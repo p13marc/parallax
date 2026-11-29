@@ -143,12 +143,27 @@ impl Playlist {
         false
     }
 
+    /// Whether the file playing now is also the one that plays next.
+    ///
+    /// When it is, the player switches the demuxer's gapless loop on, so the
+    /// file rewinds in place instead of ending and being rebuilt — no black
+    /// frame, no audio gap. That is `Repeat::One`, and `Repeat::All` over a
+    /// list of one.
+    pub fn loops_current(&self) -> bool {
+        match self.repeat {
+            Repeat::One => true,
+            Repeat::All => self.entries.len() == 1,
+            Repeat::Off => false,
+        }
+    }
+
     /// Where to go when the current file ends by itself.
     ///
-    /// `Repeat::One` answers the same index, which is how repeat-one works
-    /// at this level: the pipeline is rebuilt. The demuxer's own `--repeat`
-    /// is a different mechanism — it suppresses end-of-stream entirely, so
-    /// this is never asked.
+    /// `Repeat::One` answers the same index. Usually the demuxer's gapless
+    /// loop ([`loops_current`](Self::loops_current)) means the file never
+    /// ends, so this is the fallback for the race where repeat was switched
+    /// on just after the demuxer had already finished: the pipeline is
+    /// rebuilt from the start instead.
     pub fn advance(&mut self) -> Option<usize> {
         let current = self.current?;
         let next = match self.repeat {
@@ -187,6 +202,28 @@ impl Playlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_demuxer_loops_only_when_the_next_file_is_this_one() {
+        let mut one = list(1);
+        let mut three = list(3);
+        for (repeat, single, several) in [
+            (Repeat::Off, false, false),
+            (Repeat::All, true, false),
+            (Repeat::One, true, true),
+        ] {
+            one.repeat = repeat;
+            three.repeat = repeat;
+            assert_eq!(one.loops_current(), single, "{repeat:?} over one file");
+            assert_eq!(three.loops_current(), several, "{repeat:?} over three");
+        }
+        // Nothing queued: nothing to loop, whatever the mode says.
+        let empty = Playlist {
+            repeat: Repeat::All,
+            ..Playlist::default()
+        };
+        assert!(!empty.loops_current());
+    }
 
     fn list(count: usize) -> Playlist {
         let mut playlist = Playlist::default();

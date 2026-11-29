@@ -17,6 +17,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 
 use parallax::clock::ClockTime;
+use parallax::control::Controllable;
 use parallax::elements::transform::AudioDownmix;
 use parallax::elements::{
     AacDecoder, AlsaFormat, AlsaSampleFormat, AlsaSink, AppVideoSink, AudioDecoderElement,
@@ -43,12 +44,14 @@ pub struct Options {
     pub hwdec: HwDec,
     /// Play the audio track, when there is one.
     pub audio: bool,
-    /// Loop inside the demuxer — gapless, and cheaper than a rebuild.
+    /// Start with the demuxer's gapless loop switched on.
     ///
-    /// Named for the mechanism rather than the intent, because it is not the
-    /// playlist's repeat: it suppresses end-of-stream entirely, so a player
-    /// built with it never learns that a file finished and never advances.
-    pub gapless_loop: bool,
+    /// Only the starting position: the loop is a live switch
+    /// ([`Engine::set_looping`]), which the windowed player keeps in step
+    /// with the playlist's repeat mode. While it is on the demuxer rewinds
+    /// instead of ending, so the player never sees end-of-stream — which is
+    /// exactly why it is on only when the next file would be this one again.
+    pub looping: bool,
     /// Finished frames the decoder may run ahead of the screen.
     pub decode_ahead: usize,
     /// dav1d thread count; 0 picks by resolution.
@@ -81,7 +84,7 @@ impl Default for Options {
         Self {
             hwdec: HwDec::Auto,
             audio: true,
-            gapless_loop: false,
+            looping: false,
             decode_ahead: 4,
             dav1d_threads: 0,
             frame_delay: 0,
@@ -250,8 +253,6 @@ pub struct SourceDescription {
     pub audio: Option<AudioStream>,
     /// Duration, or `ClockTime::NONE` when the container did not say.
     pub duration: ClockTime,
-    /// Subtitle tracks present but not rendered (#279).
-    pub subtitles: usize,
     /// Every track the container holds, for the picker (#278).
     pub tracks: Vec<TrackChoice>,
 }
@@ -486,11 +487,6 @@ fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescrip
         video,
         audio,
         duration: ClockTime::from_nanos(demux.duration_ns()),
-        subtitles: demux
-            .tracks()
-            .iter()
-            .filter(|t| t.track_type == Mp4TrackType::Subtitle)
-            .count(),
         tracks: demux
             .tracks()
             .iter()
@@ -554,11 +550,6 @@ fn describe_mkv(path: &Path, demux: &MkvDemux<BufReader<File>>) -> SourceDescrip
             .duration_ns()
             .map(ClockTime::from_nanos)
             .unwrap_or(ClockTime::NONE),
-        subtitles: demux
-            .tracks()
-            .iter()
-            .filter(|t| t.track_type == MkvTrackType::Subtitle)
-            .count(),
         tracks: demux
             .tracks()
             .iter()
@@ -766,6 +757,8 @@ pub struct Engine {
     pub decoder: String,
     /// The graph as GraphViz, captured before `start` moved the elements.
     dot: String,
+    /// The demuxer's gapless-loop switch, cloned before `start`.
+    looping: parallax::control::LoopControl,
 }
 
 impl Engine {
@@ -791,6 +784,8 @@ impl Engine {
             .tracer_registry()
             .add(Box::new(DropCounter(Arc::clone(&dropped))));
 
+        // Assigned by whichever demuxer arm runs: both hand out the switch.
+        let looping;
         // Without an audio branch the video-only source keeps the audio pad
         // from existing at all, so nothing warns about an unlinked pad.
         let src = match source {
@@ -808,7 +803,8 @@ impl Engine {
                 } else {
                     selected.drop_audio()
                 }
-                .with_loop(opts.gapless_loop);
+                .with_loop(opts.looping);
+                looping = s.control();
                 pipeline.add_demuxer("demux", s)
             }
             ProbedSource::Mkv(demux) => {
@@ -829,7 +825,9 @@ impl Engine {
                     }
                     None => selected,
                 };
-                pipeline.add_demuxer("demux", selected.with_loop(opts.gapless_loop))
+                let selected = selected.with_loop(opts.looping);
+                looping = selected.control();
+                pipeline.add_demuxer("demux", selected)
             }
         };
 
@@ -979,6 +977,7 @@ impl Engine {
             dropped,
             decoder,
             dot,
+            looping,
         })
     }
 
@@ -1013,6 +1012,15 @@ impl Engine {
     /// The running graph as GraphViz, for `to_dot` dumps.
     pub fn dot(&self) -> &str {
         &self.dot
+    }
+
+    /// Switch the demuxer's gapless loop on or off while it plays.
+    ///
+    /// Read by the demuxer only at the end of the file: off lets the current
+    /// lap finish, and on after the stream already ended changes nothing —
+    /// the player's end-of-stream path replays the file in that case.
+    pub fn set_looping(&self, on: bool) {
+        self.looping.set_enabled(on);
     }
 
     /// Whether this run has audio at all.

@@ -46,6 +46,10 @@ iced = { version = "0.14", default-features = false, features = [
     # parallax and hands over raw RGBA, so the `image` crate's own format
     # readers would be dead weight in the binary.
     "image-without-codecs",
+    # The transport's icons (Material Symbols, `assets/icons/`). Rasterised by
+    # resvg into textures; it is not Iced's tiny-skia *renderer* backend, which
+    # stays off so a wgpu failure is loud rather than a black pane.
+    "svg",
 ] }
 # The file dialog, through the XDG portal. Not `rfd`: parallax already
 # depends on ashpd for the screencast portal, and rfd would pull a second
@@ -53,7 +57,17 @@ iced = { version = "0.14", default-features = false, features = [
 ashpd = { version = "0.14", default-features = false, features = [
     "tokio",
     "file_chooser",
+    # "Show in Files": the portal opens the folder with the file selected.
+    "open_uri",
 ] }
+# Drag-and-drop on Wayland (`src/dnd.rs`), which winit does not implement: a
+# data device of our own on the window's connection. Both are already in the
+# tree at these versions — sctk 0.20 through Iced's clipboard, wayland-backend
+# with `client_system` through winit — so this adds no crate, only a use.
+sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false }
+wayland-backend = { version = "0.3", default-features = false, features = ["client_system"] }
+# The window's display handle, to find that connection.
+raw-window-handle = "0.6"
 # The portal answers in URIs, and a path with a space in it comes back
 # percent-encoded.
 percent-encoding = "2"

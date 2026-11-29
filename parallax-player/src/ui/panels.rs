@@ -1,0 +1,346 @@
+//! Everything over the video that is not the transport: the notices, the
+//! statistics, the queue, the shortcuts, the resume prompt, and the drop
+//! target.
+
+use iced::widget::{Space, button, center, column, container, row, scrollable, text};
+use iced::{Alignment, Element, Font, Length, font};
+
+use parallax::clock::ClockTime;
+
+use super::{icons, style, timecode};
+use crate::{Level, Message, Notice, Player, SHORTCUTS};
+
+const BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::DEFAULT
+};
+
+/// One thing the pipeline said, with a way to make it go away.
+///
+/// A warning fades on its own; an error waits to be dismissed, because the
+/// run is over and a message nobody read is the same as no message.
+pub fn toast(index: usize, notice: &Notice) -> Element<'_, Message> {
+    let body = row![
+        text(notice.text.clone()).size(14).width(Length::Fill),
+        button(style::icon(&icons::CLOSE, 16.0, iced::Color::WHITE))
+            .on_press(Message::Dismiss(index))
+            .padding(4)
+            .style(style::osd_button(1.0, false)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    container(body)
+        .padding([8, 14])
+        .width(Length::Fill)
+        .style(style::toast(notice.level == Level::Error))
+        .into()
+}
+
+/// What is queued. Toggled with `p`, or the main menu.
+///
+/// Scrollable and capped in height: a playlist is allowed to be long, and the
+/// video is what the window is for.
+pub fn playlist(player: &Player) -> Element<'_, Message> {
+    let mut rows = column![].spacing(2);
+    for (index, entry) in player.playlist.entries().iter().enumerate() {
+        let current = player.playlist.current() == Some(index);
+        let mut label = entry.label();
+        if entry.failed {
+            // Marked rather than removed: a file the user put in the list is
+            // still something they chose, and silently dropping it looks
+            // like the drop never happened.
+            label.push_str("  (could not be opened)");
+        }
+        let mark: Element<'_, Message> = if current {
+            style::icon(&icons::PLAY, 16.0, style::ACCENT).into()
+        } else {
+            Space::new()
+                .width(Length::Fixed(16.0))
+                .height(Length::Fixed(16.0))
+                .into()
+        };
+        rows = rows.push(
+            row![
+                mark,
+                button(text(label).size(13))
+                    .on_press(Message::PlayIndex(index))
+                    .padding([4, 6])
+                    .width(Length::Fill)
+                    .style(style::menu_row),
+                button(style::icon(&icons::CLOSE, 14.0, style::white(0.7)))
+                    .on_press(Message::Remove(index))
+                    .padding(4)
+                    .style(style::menu_row),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let body: Element<'_, Message> = if player.playlist.is_empty() {
+        text("Nothing queued — open a file, or pass one on the command line")
+            .size(13)
+            .color(style::white(0.7))
+            .into()
+    } else {
+        scrollable(rows).height(Length::Shrink).into()
+    };
+
+    let controls = row![
+        button(text("Previous").size(13))
+            .on_press(Message::Previous)
+            .padding([4, 10])
+            .style(style::flat),
+        button(text("Next").size(13))
+            .on_press(Message::Next)
+            .padding([4, 10])
+            .style(style::flat),
+        Space::new().width(Length::Fill),
+        button(text(player.playlist.repeat.label()).size(13))
+            .on_press(Message::CycleRepeat)
+            .padding([4, 10])
+            .style(if player.playlist.repeat == crate::playlist::Repeat::Off {
+                style::flat
+            } else {
+                style::selected
+            }),
+    ]
+    .spacing(6);
+
+    container(
+        column![
+            text("Queue").size(15).font(BOLD),
+            container(body).max_height(220),
+            controls
+        ]
+        .spacing(8),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(style::panel)
+    .into()
+}
+
+/// Every key the player answers, from the same table `shortcut()` is tested
+/// against — so the panel cannot advertise a key that does nothing.
+pub fn shortcuts<'a>() -> Element<'a, Message> {
+    let mut sections = row![].spacing(28);
+    // Two columns: the groups are short, and one tall column would run off
+    // a small window.
+    let half = SHORTCUTS.len().div_ceil(2);
+    for chunk in SHORTCUTS.chunks(half) {
+        let mut col = column![].spacing(4).width(Length::Fill);
+        for (group, entries) in chunk {
+            col = col.push(
+                container(text(*group).size(13).font(BOLD))
+                    .padding(iced::Padding::new(0.0).top(6.0).bottom(2.0)),
+            );
+            for (keys, action) in *entries {
+                let keys = keys
+                    .iter()
+                    .map(|k| k.label())
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                col = col.push(
+                    row![
+                        container(text(keys).size(13))
+                            .padding([1, 6])
+                            .width(Length::Fixed(110.0))
+                            .style(|_| {
+                                container::background(style::white(0.1))
+                                    .border(iced::border::rounded(5))
+                            }),
+                        text(*action).size(13).color(style::white(0.85)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        sections = sections.push(col);
+    }
+
+    container(
+        column![
+            row![
+                text("Keyboard Shortcuts")
+                    .size(16)
+                    .font(BOLD)
+                    .width(Length::Fill),
+                button(style::icon(&icons::CLOSE, 16.0, iced::Color::WHITE))
+                    .on_press(Message::ToggleShortcuts)
+                    .padding(4)
+                    .style(style::osd_button(1.0, false)),
+            ]
+            .align_y(Alignment::Center),
+            sections,
+        ]
+        .spacing(6),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(style::panel)
+    .into()
+}
+
+/// What the pipeline is actually doing. Toggled with `i`, or the main menu.
+///
+/// Everything here is read from something that already existed — the mailbox
+/// counters, the bus, the pipeline handle. Choosing tracks and outputs lives
+/// in the ⚙ menu; this panel only reports.
+pub fn stats(player: &Player) -> Element<'_, Message> {
+    let line = |s: String| text(s).size(12).color(style::white(0.9));
+    let mut lines = column![text(player.status.clone()).size(13)].spacing(2);
+
+    // Why the seek bar has no previews (#282). A limit worth surfacing rather
+    // than hiding: "no cue table" is a fact about the file, and a user seeing
+    // nothing above the bar has no other way to learn it.
+    if let Some(why) = player.previews.refusal() {
+        lines = lines.push(line(format!("no seek previews — {why}")));
+    }
+
+    if let Some(engine) = player.engine() {
+        let frames = engine.mailbox.stats();
+        lines = lines
+            .push(line(format!(
+                "presented {} · queued {}/{} · dropped {} late, {} stale, {} host-too-slow",
+                frames.presented,
+                frames.queued,
+                engine.mailbox.capacity(),
+                frames.dropped_late,
+                frames.dropped_stale,
+                frames.dropped_full,
+            )))
+            .push(line(format!(
+                "pipeline dropped {} · clipped {} · {}",
+                engine.dropped(),
+                frames.clipped,
+                match engine.mailbox.end_reason() {
+                    Some(reason) => format!("ended: {reason:?}"),
+                    None => "playing".into(),
+                }
+            )));
+        if let Some(latency) = engine.handle().latency() {
+            lines = lines.push(line(format!("declared latency: {:?}", latency.max)));
+        }
+        if frames.worst_late_ns > 0 {
+            lines = lines.push(line(format!(
+                "worst lateness: {:.1} ms",
+                frames.worst_late_ns as f64 / 1e6
+            )));
+        }
+        // Which decoder actually won, which is the question `--hwdec auto`
+        // leaves open.
+        lines = lines.push(line(format!("decode: {}", engine.decoder)));
+    }
+
+    let diagnostics = &player.diagnostics;
+    // Presentation is stated rather than queried: `wgpu::Device` cannot name
+    // its own adapter, and the custom-primitive path is handed nothing else,
+    // so Iced's own answer is the only honest one — and the upload-vs-import
+    // half is a fact about this build, not about the machine (#269).
+    let path = match &diagnostics.graphics {
+        Some((adapter, backend)) => format!("present: upload · {backend} · {adapter}"),
+        None => "present: upload".into(),
+    };
+    lines = lines.push(line(path));
+
+    if let Some(clock) = &diagnostics.clock {
+        lines = lines.push(line(format!("clock: {clock}")));
+    }
+    if let Some(percent) = diagnostics.buffering {
+        lines = lines.push(line(format!("buffering: {percent}%")));
+    }
+    if let Some((have, total)) = diagnostics.downloaded {
+        let total = match total {
+            Some(total) => format!(" of {:.1} MB", total as f64 / 1e6),
+            None => String::new(),
+        };
+        lines = lines.push(line(format!(
+            "downloaded: {:.1} MB{total}",
+            have as f64 / 1e6
+        )));
+    }
+    if let Some((proportion, jitter_ns)) = diagnostics.qos {
+        // 1.0 is keeping up; 2.0 means only half the frames were presentable
+        // in time. Saying so beats printing a bare number.
+        lines = lines.push(line(format!(
+            "qos: {proportion:.2}× required ({:.1} ms late)",
+            jitter_ns as f64 / 1e6
+        )));
+    }
+
+    lines = lines.push(
+        button(text("Write graph (d)").size(12))
+            .on_press(Message::DumpGraph)
+            .padding([4, 10])
+            .style(style::flat),
+    );
+
+    container(column![text("Statistics").size(15).font(BOLD), lines].spacing(6))
+        .padding(14)
+        .width(Length::Fill)
+        .style(style::panel)
+        .into()
+}
+
+/// "Resume" or "Start Again", for a file left part-way through last time.
+///
+/// Asked while the pipeline is held paused at its very start, so nothing has
+/// been heard yet whichever way the answer goes.
+pub fn resume(player: &Player, at_ns: u64) -> Element<'_, Message> {
+    let tile = |handle, label: String, message| {
+        button(
+            column![
+                style::icon(handle, 40.0, iced::Color::WHITE),
+                text(label).size(14).center(),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fixed(150.0))
+        .padding([22, 12])
+        .style(style::tile)
+        .on_press(message)
+    };
+    let at = timecode(ClockTime::from_nanos(at_ns), player.duration());
+    let tiles = row![
+        tile(
+            &icons::PLAY,
+            format!("Resume from {at}"),
+            Message::Resume(true)
+        ),
+        tile(
+            &icons::RESTART,
+            "Start Again".into(),
+            Message::Resume(false)
+        ),
+    ]
+    .spacing(24);
+
+    center(tiles).into()
+}
+
+/// "Drop Video to Play", while a file is dragged over the window.
+///
+/// Raised by winit's hover events on X11 and by `dnd.rs` on Wayland — only
+/// for a drag that carries files, so dragging text over the window does not
+/// promise a drop that would do nothing.
+pub fn drop_target<'a>() -> Element<'a, Message> {
+    container(
+        center(
+            column![
+                style::icon(&icons::DOWNLOAD, 64.0, iced::Color::WHITE),
+                text("Drop Video to Play").size(24).font(BOLD),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .style(style::drop_target),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}

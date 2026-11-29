@@ -9,6 +9,7 @@
 //! ```
 
 mod dialog;
+mod dnd;
 mod engine;
 mod headless;
 mod playlist;
@@ -23,9 +24,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use iced::keyboard::{self, Key, key::Named};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{center, container, stack};
-use iced::{Element, Subscription, Task, Theme};
+use iced::{Animation, Element, Size, Subscription, Task, Theme};
 
 use parallax::clock::ClockTime;
 use parallax::event::{SeekEvent, SeekFlags};
@@ -51,9 +52,30 @@ const SEEK_SUPERSEDE: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(50);
 
 /// How long the controls stay up after the last thing the user did.
-const CONTROLS_LINGER: Duration = Duration::from_secs(3);
+const CONTROLS_LINGER: Duration = Duration::from_secs(2);
 
-/// The speeds `s` cycles through, and the buttons the transport offers.
+/// How long the chrome takes to fade in or out — quick enough to read as a
+/// response to the pointer, not as an animation to sit through.
+const CHROME_FADE: Duration = Duration::from_millis(150);
+
+/// The window the player opens with, and the smallest it may be made — 16:9,
+/// and wide enough that the bottom bar's buttons still fit beside a title.
+const WINDOW_SIZE: Size = Size::new(1280.0, 720.0);
+const WINDOW_MIN: Size = Size::new(360.0, 202.0);
+
+/// A popover the chrome can open. One at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    /// Mute and level, from the speaker button.
+    Volume,
+    /// Speed, language, subtitles and output, from ⚙.
+    Options,
+    /// Open, queue, snapshot, statistics and the rest, from ☰.
+    Main,
+}
+
+/// The speeds `s` cycles through, in that order; the ⚙ menu shows them
+/// sorted.
 ///
 /// No reverse: an `INSTANT_RATE_CHANGE` cannot flip the sign — that needs a
 /// real seek, and no demuxer in the tree plays backwards.
@@ -106,6 +128,11 @@ struct Request {
     seq: u64,
     index: usize,
     path: PathBuf,
+    /// Whether to offer to resume where the file was left last time.
+    ///
+    /// Only when the user chose this file: an auto-advance or a rebuild for
+    /// a track change must not stop and ask a question.
+    offer: bool,
 }
 
 /// Where the open chain is.
@@ -281,10 +308,11 @@ struct Args {
     #[arg(long)]
     no_audio: bool,
 
-    /// Loop the file, gaplessly, inside the demuxer.
+    /// Start with repeat set to "one": the file loops, gaplessly.
     ///
-    /// `--loop` is kept as an alias: it is what the crossterm player called
-    /// this, and scripts outlive rewrites.
+    /// The same mode the repeat button and `r` cycle through — it is only the
+    /// starting position. `--loop` is kept as an alias: it is what the
+    /// crossterm player called this, and scripts outlive rewrites.
     #[arg(long = "repeat", alias = "loop")]
     repeat: bool,
 
@@ -359,7 +387,7 @@ impl Args {
         Options {
             hwdec: self.hwdec,
             audio: !self.no_audio,
-            gapless_loop: self.repeat,
+            looping: self.repeat,
             decode_ahead: self.decode_ahead,
             dav1d_threads: self.dav1d_threads,
             frame_delay: self.frame_delay,
@@ -412,7 +440,19 @@ fn main() -> anyhow::Result<()> {
     // The argument type is annotated because Iced's `ThemeFn` is
     // higher-ranked over the state's lifetime and cannot infer it from `_`.
     .theme(|_: &Player| Theme::Dark)
-    .window_size((1280.0, 720.0))
+    .window(iced::window::Settings {
+        size: WINDOW_SIZE,
+        min_size: Some(WINDOW_MIN),
+        // Borderless, as Showtime is: the picture runs to the window's edge,
+        // and the top band of the chrome is the title bar — it drags, it
+        // maximises, it closes (`ui::chrome::top`), and thin grips along the
+        // edges resize (`ui::chrome::resize_edges`).
+        decorations: false,
+        // Closing goes through `Message::Quit`, which saves where the file
+        // was left first.
+        exit_on_close_request: false,
+        ..iced::window::Settings::default()
+    })
     .run()?;
     Ok(())
 }
@@ -429,6 +469,9 @@ enum Message {
     TornDown,
     /// Add files to the playlist, playing the first if nothing is.
     Enqueue(Vec<PathBuf>),
+    /// Add files to the playlist and play the first of them now — what
+    /// "Open…" and a drop mean, whatever is already playing.
+    Open(Vec<PathBuf>),
     /// Play the playlist entry at this index.
     PlayIndex(usize),
     /// Drop the playlist entry at this index.
@@ -497,6 +540,45 @@ enum Message {
     CycleSpeed,
     /// Set the playback speed directly.
     SpeedTo(f64),
+    /// A frame of the chrome's fade.
+    Animate(Instant),
+    /// Open this popover, or close it if it is the one open.
+    OpenMenu(Menu),
+    /// Close whatever popover is open.
+    CloseMenu,
+    /// A menu entry was chosen: close the menu, then do this.
+    FromMenu(Box<Message>),
+    /// The pointer entered or left the bottom bar.
+    ChromeHover(bool),
+    /// Show the length, or what is left of it.
+    ToggleRemaining,
+    /// Start moving the window — the borderless window's title bar.
+    WindowDrag,
+    /// Start resizing the window from this edge or corner.
+    WindowResize(iced::window::Direction),
+    /// Maximise, or restore.
+    ToggleMaximize,
+    /// The compositor's window menu, as a title bar's right-click offers.
+    WindowMenu,
+    /// The window changed size.
+    Resized(Size),
+    /// The window opened, at this size.
+    WindowOpened(Size),
+    /// The window's Wayland display, when it is on Wayland (drops need it).
+    WaylandDisplay(Option<dnd::Display>),
+    /// Show no track of this kind.
+    TrackOff(engine::TrackKind),
+    /// Show or hide the keyboard shortcuts.
+    ToggleShortcuts,
+    /// A file is being dragged over the window, or stopped being.
+    DropHover(bool),
+    /// Open the playing file's folder in the file manager.
+    ShowInFiles,
+    /// The file manager was asked, for better or worse.
+    ShownInFiles(Result<(), String>),
+    /// Answer the resume prompt: from where it was left (`true`), or from the
+    /// start.
+    Resume(bool),
     /// Quit.
     Quit,
 }
@@ -546,8 +628,9 @@ struct Player {
     failures: usize,
     /// Whether the playlist panel is on screen.
     show_playlist: bool,
-    /// Files opened lately, newest first — the empty screen's only content.
-    recent: Vec<PathBuf>,
+    /// Files opened lately, newest first, with where each was left — the
+    /// empty screen's only content, and the resume prompt's memory.
+    recent: Vec<recent::Entry>,
     /// The cues on screen right now, re-read on the tick (#279).
     ///
     /// Polled rather than pushed: `VideoView::update` deliberately never
@@ -581,8 +664,35 @@ struct Player {
 
     fullscreen: bool,
     show_stats: bool,
+    /// Whether the keyboard shortcuts are on screen.
+    show_shortcuts: bool,
     /// When the user last did anything, for the auto-hiding controls.
     last_activity: Instant,
+    /// The chrome's fade. Its target is `chrome_shown`.
+    chrome: Animation<bool>,
+    /// Whether the chrome is (heading to be) on screen.
+    chrome_shown: bool,
+    /// The instant the view interpolates the fade at — updated on every
+    /// message, so `view()` stays a pure function of state.
+    now: Instant,
+    /// The open popover.
+    menu: Option<Menu>,
+    /// Whether the pointer is over the bottom bar, which holds the chrome up.
+    chrome_hovered: bool,
+    /// Whether the end label shows what is left rather than the length.
+    show_remaining: bool,
+    /// Whether a file is being dragged over the window.
+    drop_hover: bool,
+    /// The window's Wayland connection, once known — the drop listener runs
+    /// on it (`dnd.rs`). `None` on X11, where winit delivers drops itself.
+    wayland: Option<dnd::Display>,
+    /// The window's size, for the bar's margins.
+    window_size: Size,
+    /// The point the resume prompt is offering, while it is on screen.
+    resume_offer: Option<u64>,
+    /// A resume seek in flight: playback starts when its `SeekDone` lands,
+    /// or after `SEEK_SUPERSEDE` if it never does.
+    resume_after: Option<(u64, Instant)>,
     status: String,
     /// What the pipeline has said lately, newest last.
     notices: VecDeque<Notice>,
@@ -599,12 +709,16 @@ struct Player {
 
 impl Player {
     fn boot(args: Args) -> (Self, Task<Message>) {
+        let mut playlist = Playlist::default();
+        if args.repeat {
+            playlist.repeat = playlist::Repeat::One;
+        }
         let player = Self {
             options: args.options(),
             engine: None,
             stage: Stage::Idle,
             seq: 0,
-            playlist: Playlist::default(),
+            playlist,
             failures: 0,
             show_playlist: false,
             recent: recent::load(),
@@ -620,7 +734,19 @@ impl Player {
             muted: false,
             fullscreen: false,
             show_stats: false,
+            show_shortcuts: false,
             last_activity: Instant::now(),
+            chrome: Animation::new(true).duration(CHROME_FADE),
+            chrome_shown: true,
+            now: Instant::now(),
+            menu: None,
+            chrome_hovered: false,
+            show_remaining: false,
+            drop_hover: false,
+            wayland: None,
+            window_size: WINDOW_SIZE,
+            resume_offer: None,
+            resume_after: None,
             status: "no file open".into(),
             notices: VecDeque::new(),
             diagnostics: Diagnostics::default(),
@@ -653,18 +779,107 @@ impl Player {
         self.engine.as_ref().is_some_and(|e| e.has_audio())
     }
 
+    /// Keep the demuxer's gapless loop in step with the repeat mode.
+    ///
+    /// On exactly when the next file would be this one again, so repeating a
+    /// single video rewinds in place instead of tearing the pipeline down.
+    fn sync_loop(&self) {
+        if let Some(engine) = &self.engine {
+            engine.set_looping(self.playlist.loops_current());
+        }
+    }
+
     /// Keep the controls up for a while longer.
     fn activity(&mut self) {
         self.last_activity = Instant::now();
     }
 
     /// Whether the transport is on screen.
+    ///
+    /// Also held up while a menu is open, while the pointer rests on the
+    /// bottom bar, and while the resume prompt waits for an answer — each is
+    /// the user in the middle of using it.
     fn controls_visible(&self) -> bool {
         controls_visible(
             self.engine.is_some(),
             self.paused,
             self.last_activity.elapsed(),
-        )
+        ) || self.menu.is_some()
+            || self.chrome_hovered
+            || self.resume_offer.is_some()
+    }
+
+    /// How opaque the chrome is right now: 0 is gone (and unmounted), 1 is
+    /// fully up.
+    fn chrome_alpha(&self) -> f32 {
+        self.chrome.interpolate(0.0, 1.0, self.now)
+    }
+
+    /// Point the fade at whatever `controls_visible` says now.
+    ///
+    /// Run after every message, so a pointer movement brings the chrome back
+    /// at once rather than on the next tick.
+    fn refresh_chrome(&mut self) {
+        let now = Instant::now();
+        self.now = now;
+        let shown = self.controls_visible();
+        if shown != self.chrome_shown {
+            self.chrome_shown = shown;
+            self.chrome.go_mut(shown, now);
+        }
+    }
+
+    /// What the bottom bar calls the file: its name, without the extension.
+    fn media_title(&self) -> String {
+        self.source()
+            .map(|source| {
+                source
+                    .path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| source.path.display().to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    /// The output devices, read the first time anyone looks.
+    ///
+    /// Enumerating opens no PCM — it walks ALSA's hint list — but it is still
+    /// work nobody who never opens the menu should pay for.
+    fn ensure_audio_devices(&mut self) {
+        if self.audio_devices.is_empty() {
+            self.audio_devices =
+                parallax::elements::AlsaSink::enumerate_devices().unwrap_or_default();
+        }
+    }
+
+    /// Remember where the playing file was left, for the resume prompt.
+    ///
+    /// Not while the prompt is still asking: the pipeline is held at zero
+    /// then, and saving zero would forget the very point on offer.
+    fn save_position(&mut self) {
+        if self.resume_offer.is_some() {
+            return;
+        }
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let at = self
+            .seek
+            .target()
+            .or_else(|| self.position.to_option().map(|p| p.nanos()));
+        let keep = at.and_then(|at| recent::worth_resuming(at, self.duration()));
+        recent::set_position(&engine.source.path, keep);
+        self.recent = recent::load();
+    }
+
+    /// Start playing after the resume seek, now that it has landed.
+    fn release_resume(&mut self) {
+        self.resume_after = None;
+        if let Some(engine) = &self.engine {
+            engine.handle().resume();
+        }
+        self.paused = false;
     }
 
     fn source(&self) -> Option<&SourceDescription> {
@@ -709,25 +924,62 @@ impl Player {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.refresh_chrome();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
+        // Anything that moves the transport answers the resume prompt as
+        // "no, thanks": the user has started using the file.
+        if self.resume_offer.is_some()
+            && matches!(
+                message,
+                Message::SeekBy(_) | Message::SeekTo(_) | Message::StepBy(_)
+            )
+        {
+            self.resume_offer = None;
+        }
         match message {
             Message::Enqueue(paths) => {
                 self.activity();
+                // A drop ends the drag: no separate "left" event follows it.
+                self.drop_hover = false;
                 let first = self.playlist.extend(paths);
+                // A second file turns "repeat all" from a loop into a cycle.
+                self.sync_loop();
                 // Adding to an idle player starts it; adding to a playing one
                 // queues, which is what a drop onto a running film should do.
                 match (first, self.playlist.current()) {
-                    (Some(index), None) => self.play(index),
+                    (Some(index), None) => self.open(index),
                     _ => Task::none(),
+                }
+            }
+            Message::Open(paths) => {
+                self.activity();
+                self.drop_hover = false;
+                // Played now rather than queued: opening a file while another
+                // plays and seeing nothing change looks like the open failed.
+                // Anything already queued stays queued, before it.
+                match self.playlist.extend(paths) {
+                    Some(index) => {
+                        self.failures = 0;
+                        self.sync_loop();
+                        self.open(index)
+                    }
+                    None => Task::none(),
                 }
             }
             Message::PlayIndex(index) => {
                 self.activity();
                 self.failures = 0;
-                self.play(index)
+                self.open(index)
             }
             Message::Remove(index) => {
                 self.activity();
-                if self.playlist.remove(index) {
+                let removed_current = self.playlist.remove(index);
+                self.sync_loop();
+                if removed_current {
                     // What was playing is gone; stop rather than jump to
                     // whatever slid into its index.
                     self.stop_playback()
@@ -739,7 +991,7 @@ impl Player {
                 self.activity();
                 self.failures = 0;
                 match self.playlist.next() {
-                    Some(index) => self.play(index),
+                    Some(index) => self.open(index),
                     None => Task::none(),
                 }
             }
@@ -747,22 +999,14 @@ impl Player {
                 self.activity();
                 self.failures = 0;
                 match self.playlist.previous() {
-                    Some(index) => self.play(index),
+                    Some(index) => self.open(index),
                     None => Task::none(),
                 }
             }
             Message::CycleRepeat => {
                 self.activity();
                 self.playlist.repeat = self.playlist.repeat.next();
-                if self.options.gapless_loop {
-                    // `--repeat` loops inside the demuxer, which never emits
-                    // end-of-stream — so nothing here will ever be consulted.
-                    // Saying so beats a control that silently does nothing.
-                    self.note(
-                        Level::Warning,
-                        "--repeat loops inside the demuxer, so the playlist never advances",
-                    );
-                }
+                self.sync_loop();
                 Task::none()
             }
             Message::TogglePlaylist => {
@@ -775,13 +1019,23 @@ impl Player {
                 let slot = match kind {
                     engine::TrackKind::Video => &mut self.options.video_track,
                     engine::TrackKind::Audio => &mut self.options.audio_track,
-                    // #279 wires the subtitle pad; until then there is
-                    // nothing to select one *into*.
                     engine::TrackKind::Subtitle => &mut self.options.subtitle_track,
                 };
                 // Choosing the track already playing turns it off, which is
                 // how "no subtitles" is reachable without a separate control.
                 *slot = if *slot == Some(id) { None } else { Some(id) };
+                self.reopen_current()
+            }
+            Message::TrackOff(kind) => {
+                self.activity();
+                let slot = match kind {
+                    engine::TrackKind::Video => &mut self.options.video_track,
+                    engine::TrackKind::Audio => &mut self.options.audio_track,
+                    engine::TrackKind::Subtitle => &mut self.options.subtitle_track,
+                };
+                if slot.take().is_none() {
+                    return Task::none();
+                }
                 self.reopen_current()
             }
             Message::AudioDevice(device) => {
@@ -810,6 +1064,9 @@ impl Player {
             Message::Frame => Task::none(),
             Message::TogglePause => {
                 self.activity();
+                if self.resume_offer.is_some() {
+                    return self.handle(Message::Resume(false));
+                }
                 if let Some(engine) = &self.engine {
                     if self.paused {
                         engine.handle().resume();
@@ -891,7 +1148,7 @@ impl Player {
             Message::OpenDialog => {
                 self.activity();
                 Task::perform(dialog::open_files(), |result| match result {
-                    Ok(paths) => Message::Enqueue(paths),
+                    Ok(paths) => Message::Open(paths),
                     // The portal is missing or the user cancelled; either way
                     // there is nothing to open and something to say.
                     Err(reason) => Message::DialogFailed(reason),
@@ -903,10 +1160,19 @@ impl Player {
             }
             Message::Escape => {
                 self.activity();
-                if self.fullscreen {
-                    return self.update(Message::ToggleFullscreen);
+                // The nearest thing first: an open menu, then the shortcuts
+                // sheet, then fullscreen — and only then the window itself.
+                if self.menu.take().is_some() {
+                    return Task::none();
                 }
-                iced::exit()
+                if self.show_shortcuts {
+                    self.show_shortcuts = false;
+                    return Task::none();
+                }
+                if self.fullscreen {
+                    return self.handle(Message::ToggleFullscreen);
+                }
+                self.handle(Message::Quit)
             }
             Message::ToggleStats => {
                 self.activity();
@@ -914,13 +1180,6 @@ impl Player {
                 // Ask once, the first time anyone looks. It is a round trip
                 // through the runtime, and a player that never opens the
                 // panel should never pay for it.
-                if self.show_stats && self.audio_devices.is_empty() {
-                    // Enumerating opens no PCM — it walks ALSA's hint list —
-                    // but it is still work nobody who never opens the panel
-                    // should pay for.
-                    self.audio_devices =
-                        parallax::elements::AlsaSink::enumerate_devices().unwrap_or_default();
-                }
                 if self.show_stats && self.diagnostics.graphics.is_none() {
                     return iced::system::information()
                         .map(|info| Message::Graphics(Box::new(info)));
@@ -984,7 +1243,109 @@ impl Player {
                 }
                 Task::none()
             }
-            Message::Quit => iced::exit(),
+            Message::Animate(at) => {
+                self.now = at;
+                Task::none()
+            }
+            Message::OpenMenu(menu) => {
+                self.activity();
+                if self.menu == Some(menu) {
+                    self.menu = None;
+                } else {
+                    if menu == Menu::Options {
+                        self.ensure_audio_devices();
+                    }
+                    self.menu = Some(menu);
+                }
+                Task::none()
+            }
+            Message::CloseMenu => {
+                self.activity();
+                self.menu = None;
+                Task::none()
+            }
+            Message::FromMenu(message) => {
+                self.menu = None;
+                self.handle(*message)
+            }
+            Message::ChromeHover(over) => {
+                self.chrome_hovered = over;
+                self.activity();
+                Task::none()
+            }
+            Message::ToggleRemaining => {
+                self.activity();
+                self.show_remaining = !self.show_remaining;
+                Task::none()
+            }
+            Message::WindowDrag => iced::window::latest().and_then(iced::window::drag),
+            Message::WindowResize(direction) => {
+                iced::window::latest().and_then(move |id| iced::window::drag_resize(id, direction))
+            }
+            Message::ToggleMaximize => {
+                iced::window::latest().and_then(iced::window::toggle_maximize)
+            }
+            Message::WindowMenu => iced::window::latest().and_then(iced::window::show_system_menu),
+            Message::Resized(size) => {
+                self.window_size = size;
+                Task::none()
+            }
+            Message::WindowOpened(size) => {
+                self.window_size = size;
+                wayland_display()
+            }
+            Message::WaylandDisplay(display) => {
+                self.wayland = display;
+                Task::none()
+            }
+            Message::ToggleShortcuts => {
+                self.activity();
+                self.show_shortcuts = !self.show_shortcuts;
+                Task::none()
+            }
+            Message::DropHover(over) => {
+                self.drop_hover = over;
+                Task::none()
+            }
+            Message::ShowInFiles => {
+                self.activity();
+                let Some(path) = self.source().map(|s| s.path.clone()) else {
+                    return Task::none();
+                };
+                Task::perform(dialog::show_in_files(path), Message::ShownInFiles)
+            }
+            Message::ShownInFiles(result) => {
+                if let Err(reason) = result {
+                    self.note(Level::Warning, reason);
+                }
+                Task::none()
+            }
+            Message::Resume(from_there) => {
+                self.activity();
+                let Some(at) = self.resume_offer.take() else {
+                    return Task::none();
+                };
+                if from_there {
+                    // Seek while still held, and play once it lands: resuming
+                    // first would play the opening of the file for as long as
+                    // the seek takes to reach the demuxer.
+                    self.seek.pending = Some(at);
+                    self.seek.due = None;
+                    self.seek.accurate = false;
+                    self.dispatch_seek();
+                    match self.seek.in_flight {
+                        Some((seqnum, _)) => self.resume_after = Some((seqnum, Instant::now())),
+                        None => self.release_resume(),
+                    }
+                } else {
+                    self.release_resume();
+                }
+                Task::none()
+            }
+            Message::Quit => {
+                self.save_position();
+                iced::exit()
+            }
         }
     }
 
@@ -1005,6 +1366,18 @@ impl Player {
     /// `view()` shows the placeholder immediately rather than the last frame
     /// of the previous file.
     fn play(&mut self, index: usize) -> Task<Message> {
+        self.play_with(index, false)
+    }
+
+    /// Play the entry at `index` because the user chose it — which is when
+    /// the resume prompt may ask.
+    fn open(&mut self, index: usize) -> Task<Message> {
+        self.play_with(index, true)
+    }
+
+    fn play_with(&mut self, index: usize, offer: bool) -> Task<Message> {
+        // Whatever is playing is being left: remember where.
+        self.save_position();
         let Some(path) = self.playlist.select(index) else {
             return Task::none();
         };
@@ -1013,6 +1386,7 @@ impl Player {
             seq: self.seq,
             index,
             path,
+            offer,
         };
         self.status = format!("opening {}…", request.path.display());
         self.reset_transport();
@@ -1101,6 +1475,9 @@ impl Player {
             }
         };
 
+        // The loop is a live switch, but the demuxer is built with it in the
+        // right position so a short file cannot end before the first sync.
+        self.options.looping = self.playlist.loops_current();
         match Engine::build(probed, &self.options) {
             Ok(engine) => {
                 self.status = engine.source.summary();
@@ -1114,10 +1491,20 @@ impl Player {
                 // the second demuxer costs another index parse, and a file
                 // nobody scrubs should not pay it (#282).
                 self.previews.open(request.path.clone());
+                let left_at = recent::position_of(&self.recent, &request.path);
                 recent::remember(&request.path);
                 self.recent = recent::load();
                 if let Some(at) = self.resume_at.take() {
                     self.aim(at);
+                } else if request.offer
+                    && let Some(at) = left_at
+                    && let Some(engine) = &self.engine
+                {
+                    // Held at the very start while the user decides, so
+                    // nothing is heard either way.
+                    engine.handle().pause();
+                    self.paused = true;
+                    self.resume_offer = Some(at * 1_000_000);
                 }
                 // The transport's state belongs to the *player*, not to the
                 // pipeline that happens to be running: a rate set before a
@@ -1244,6 +1631,11 @@ impl Player {
         self.position = ClockTime::ZERO;
         self.paused = false;
         self.seek = SeekState::default();
+        self.resume_offer = None;
+        self.resume_after = None;
+        // The bar that reported the hover is about to be unmounted, and an
+        // unmounted widget sends no `on_exit`.
+        self.chrome_hovered = false;
         // Dropping the thumbnailer here is what "closing the player leaves no
         // orphaned decoder" means (#282): it owns a `File`, a demuxer index
         // and a decoder with its arena, none of which the next file wants.
@@ -1277,6 +1669,7 @@ impl Player {
         self.cues = engine.cues.active(now);
 
         let mut ended = false;
+        let mut resumed = false;
         let messages = engine.poll_bus();
         for message in &messages {
             match &message.kind {
@@ -1284,6 +1677,9 @@ impl Player {
                     if self.seek.in_flight.map(|(s, _)| s) == Some(*seqnum) {
                         self.seek.in_flight = None;
                         self.seek.sent = None;
+                    }
+                    if self.resume_after.map(|(s, _)| s) == Some(*seqnum) {
+                        resumed = true;
                     }
                 }
                 MessageKind::Error { error, .. } => {
@@ -1347,6 +1743,16 @@ impl Player {
 
         self.dispatch_seek();
 
+        // The resume seek landed — or never reported back, and the user has
+        // waited long enough.
+        if resumed
+            || self
+                .resume_after
+                .is_some_and(|(_, at)| at.elapsed() >= SEEK_SUPERSEDE)
+        {
+            self.release_resume();
+        }
+
         if ended && matches!(self.stage, Stage::Playing) {
             return self.advance();
         }
@@ -1373,6 +1779,7 @@ impl Player {
 
     /// Stop playing, without opening anything else.
     fn stop_playback(&mut self) -> Task<Message> {
+        self.save_position();
         self.status = "no file open".into();
         self.reset_transport();
         match std::mem::replace(&mut self.stage, Stage::Idle) {
@@ -1621,17 +2028,24 @@ impl Player {
             // overrides an interaction the content reported as `None`, which
             // is what `shader` reports, so the video surface is the only
             // place this applies — a button still shows a pointer.
-            .interaction(if self.controls_visible() {
+            .interaction(if self.chrome_shown {
                 iced::mouse::Interaction::None
             } else {
                 iced::mouse::Interaction::Hidden
             });
 
+        // Black behind a film; the desktop's dark grey behind the start page,
+        // which is a window like any other rather than a screen.
+        let backdrop = if self.engine.is_some() {
+            iced::Color::BLACK
+        } else {
+            iced::Color::from_rgb8(0x1e, 0x1e, 0x20)
+        };
         let mut layers = stack![
             container(video)
                 .width(iced::Fill)
                 .height(iced::Fill)
-                .style(|_| container::background(iced::Color::BLACK)),
+                .style(move |_| container::background(backdrop)),
         ];
         // Subtitles sit above the picture and *below* the transport, so a cue
         // can never occlude the controls (#279). Mounted only when a cue is
@@ -1650,30 +2064,72 @@ impl Player {
             keyboard::listen()
                 .with(())
                 .filter_map(|(_, event)| match event {
-                    keyboard::Event::KeyPressed { key, .. } => shortcut(&key),
+                    keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                        shortcut_with(&key, modifiers)
+                    }
                     _ => None,
                 }),
+            // The window manager's close (Alt+F4, the dock) goes through the
+            // same exit as `q`, so the position is saved on the way out.
+            iced::window::close_requests().map(|_| Message::Quit),
         ];
+        // Frames only while the chrome is actually fading: the fade is the
+        // one thing that needs redraws the video does not already cause.
+        if self.chrome.is_animating(self.now) {
+            subs.push(iced::window::frames().map(Message::Animate));
+        }
         // Only while there is a stream: the recipe is keyed on the mailbox's
         // id, so a rebuild swaps it and frames from the old file cannot reach
         // the new interface.
         // Files dropped onto the window. Iced emits one event per file, so a
         // multi-file drop enqueues naturally.
         //
-        // Wayland does not deliver these at all — `window::Event::FileDropped`
+        // winit delivers these on X11 only — `window::Event::FileDropped`
         // says so in its own documentation, and this player enables both
-        // backends. It works on X11; the file dialog and the playlist are
-        // what actually have to carry opening a file.
+        // backends — so Wayland drops come from `dnd.rs` below.
         subs.push(iced::window::events().filter_map(|(_, event)| match event {
-            iced::window::Event::FileDropped(path) => Some(Message::Enqueue(vec![path])),
+            iced::window::Event::FileDropped(path) => Some(Message::Open(vec![path])),
+            iced::window::Event::FileHovered(_) => Some(Message::DropHover(true)),
+            iced::window::Event::FilesHoveredLeft => Some(Message::DropHover(false)),
+            iced::window::Event::Opened { size, .. } => Some(Message::WindowOpened(size)),
+            iced::window::Event::Resized(size) => Some(Message::Resized(size)),
             _ => None,
         }));
+        // ...and on Wayland, where winit delivers none, our own listener.
+        if let Some(display) = self.wayland {
+            subs.push(
+                Subscription::run_with(display, dnd::events).map(|event| match event {
+                    dnd::DragEvent::Hover(over) => Message::DropHover(over),
+                    dnd::DragEvent::Dropped(files) => Message::Open(files),
+                }),
+            );
+        }
 
         if let Some(mailbox) = self.mailbox() {
             subs.push(parallax_iced::frames(mailbox).map(|_| Message::Frame));
         }
         Subscription::batch(subs)
     }
+}
+
+/// The window's Wayland display, or `None` on X11.
+///
+/// Read through `window::run`, the only place Iced hands out the window
+/// itself; the address is all that crosses back.
+fn wayland_display() -> Task<Message> {
+    iced::window::latest()
+        .and_then(|id| {
+            iced::window::run(id, |window| {
+                use raw_window_handle::RawDisplayHandle;
+                match window.display_handle().map(|handle| handle.as_raw()) {
+                    Ok(RawDisplayHandle::Wayland(handle)) => {
+                        Some(dnd::Display(handle.display.as_ptr() as usize))
+                    }
+                    _ => None,
+                }
+            })
+        })
+        .map(Message::WaylandDisplay)
 }
 
 /// The key map. Deliberately the one the old player had, plus the diagnostics
@@ -1706,12 +2162,140 @@ fn shortcut(key: &Key) -> Option<Message> {
             "b" => Some(Message::Previous),
             "r" => Some(Message::CycleRepeat),
             "s" => Some(Message::CycleSpeed),
+            "?" => Some(Message::ToggleShortcuts),
             " " => Some(Message::TogglePause),
             _ => None,
         },
+        Key::Named(Named::F1) => Some(Message::ToggleShortcuts),
         _ => None,
     }
 }
+
+/// The key map, with the one binding that needs a modifier: Shift+F10, the
+/// desktop's "open the context menu", opens ⚙.
+fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    match key {
+        Key::Named(Named::F10) if modifiers.shift() => Some(Message::OpenMenu(Menu::Options)),
+        _ => shortcut(key),
+    }
+}
+
+/// A key, as the shortcuts sheet names it and as [`shortcut_with`] matches
+/// it.
+#[derive(Debug, Clone, Copy)]
+pub enum Hotkey {
+    /// A named key.
+    Named(Named),
+    /// A character key.
+    Char(&'static str),
+    /// A named key with Shift held.
+    Shift(Named),
+}
+
+impl Hotkey {
+    /// How the sheet writes it.
+    pub fn label(self) -> String {
+        fn named(key: Named) -> String {
+            match key {
+                Named::Space => "Space".into(),
+                Named::ArrowLeft => "←".into(),
+                Named::ArrowRight => "→".into(),
+                Named::ArrowUp => "↑".into(),
+                Named::ArrowDown => "↓".into(),
+                Named::Escape => "Esc".into(),
+                other => format!("{other:?}"),
+            }
+        }
+        match self {
+            Self::Named(key) => named(key),
+            Self::Char(c) => c.to_uppercase(),
+            Self::Shift(key) => format!("Shift+{}", named(key)),
+        }
+    }
+
+    /// The key event it is.
+    #[cfg(test)]
+    fn event(self) -> (Key, Modifiers) {
+        match self {
+            Self::Named(key) => (Key::Named(key), Modifiers::empty()),
+            Self::Char(c) => (Key::Character(c.into()), Modifiers::empty()),
+            Self::Shift(key) => (Key::Named(key), Modifiers::SHIFT),
+        }
+    }
+}
+
+/// One group of the shortcuts sheet: its name, then `(keys, what they do)`.
+type ShortcutGroup = (&'static str, &'static [(&'static [Hotkey], &'static str)]);
+
+/// Every key the player answers, as the shortcuts sheet (`?`) lists them.
+///
+/// A test runs each through [`shortcut_with`], so the sheet cannot advertise
+/// a key that does nothing.
+pub const SHORTCUTS: &[ShortcutGroup] = &[
+    (
+        "Playback",
+        &[
+            (&[Hotkey::Named(Named::Space)], "Play / pause"),
+            (
+                &[
+                    Hotkey::Named(Named::ArrowLeft),
+                    Hotkey::Named(Named::ArrowRight),
+                ],
+                "Back / forward 10 seconds",
+            ),
+            (
+                &[Hotkey::Char(","), Hotkey::Char(".")],
+                "Previous / next frame",
+            ),
+            (&[Hotkey::Char("s")], "Next playback speed"),
+            (&[Hotkey::Char("r")], "Repeat: off, all, one"),
+            (
+                &[Hotkey::Char("b"), Hotkey::Char("n")],
+                "Previous / next file",
+            ),
+        ],
+    ),
+    (
+        "Sound",
+        &[
+            (
+                &[
+                    Hotkey::Named(Named::ArrowUp),
+                    Hotkey::Named(Named::ArrowDown),
+                ],
+                "Volume up / down",
+            ),
+            (&[Hotkey::Char("m")], "Mute"),
+        ],
+    ),
+    (
+        "View",
+        &[
+            (&[Hotkey::Char("f")], "Fullscreen"),
+            (&[Hotkey::Named(Named::Escape)], "Close, leave fullscreen"),
+            (
+                &[Hotkey::Char("+"), Hotkey::Char("-")],
+                "Larger / smaller subtitles",
+            ),
+            (&[Hotkey::Shift(Named::F10)], "Playback options"),
+            (&[Hotkey::Char("p")], "Queue"),
+            (&[Hotkey::Char("i")], "Statistics"),
+            (
+                &[Hotkey::Char("?"), Hotkey::Named(Named::F1)],
+                "Keyboard shortcuts",
+            ),
+        ],
+    ),
+    (
+        "General",
+        &[
+            (&[Hotkey::Char("o")], "Open…"),
+            (&[Hotkey::Char("c")], "Take snapshot"),
+            (&[Hotkey::Char("d")], "Write the pipeline graph"),
+            (&[Hotkey::Char("q")], "Quit"),
+        ],
+    ),
+];
 
 /// Whether the transport should be on screen.
 ///
@@ -1748,9 +2332,63 @@ mod tests {
     fn an_unknown_duration_reads_as_unknown_not_as_zero() {
         // The distinction matters beyond cosmetics: clamping a seek against a
         // zero duration sends every one of them to the start.
-        assert_eq!(ui::timecode(ClockTime::NONE), "--:--");
-        assert_eq!(ui::timecode(ClockTime::ZERO), "00:00");
-        assert_eq!(ui::timecode(ClockTime::from_millis(125_500)), "02:05");
+        assert_eq!(ui::timecode(ClockTime::NONE, ClockTime::NONE), "--:--");
+        assert_eq!(ui::timecode(ClockTime::ZERO, ClockTime::NONE), "0:00");
+        let short = ClockTime::from_secs(7 * 60);
+        assert_eq!(ui::timecode(ClockTime::from_millis(125_500), short), "2:05");
+    }
+
+    #[test]
+    fn a_clock_grows_an_hours_field_for_a_long_file() {
+        let film = ClockTime::from_secs(2 * 3600);
+        // Both labels share the long format, so neither changes width when
+        // the hour turns.
+        assert_eq!(ui::timecode(ClockTime::from_secs(65), film), "0:01:05");
+        assert_eq!(ui::timecode(film, film), "2:00:00");
+        // An hour in with no known length still needs the hours.
+        assert_eq!(
+            ui::timecode(ClockTime::from_secs(3725), ClockTime::NONE),
+            "1:02:05"
+        );
+    }
+
+    #[test]
+    fn the_speed_menu_spells_rates_like_showtime() {
+        assert_eq!(ui::speed_label(1.0), "1.0×");
+        assert_eq!(ui::speed_label(0.5), "0.5×");
+        assert_eq!(ui::speed_label(1.25), "1.25×");
+        assert_eq!(ui::speed_label(2.0), "2.0×");
+    }
+
+    /// The sheet is built from the same table the keys are matched against,
+    /// so it cannot advertise a key that does nothing.
+    #[test]
+    fn every_key_on_the_shortcuts_sheet_does_something() {
+        for (group, entries) in SHORTCUTS {
+            for (keys, action) in *entries {
+                for hotkey in *keys {
+                    let (key, modifiers) = hotkey.event();
+                    assert!(
+                        shortcut_with(&key, modifiers).is_some(),
+                        "{group}: {} ({action}) is listed but unbound",
+                        hotkey.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_f10_opens_the_options_and_plain_f10_does_not() {
+        assert!(matches!(
+            shortcut_with(&Key::Named(Named::F10), Modifiers::SHIFT),
+            Some(Message::OpenMenu(Menu::Options))
+        ));
+        assert!(shortcut_with(&Key::Named(Named::F10), Modifiers::empty()).is_none());
+        assert!(matches!(
+            shortcut_with(&Key::Character("?".into()), Modifiers::SHIFT),
+            Some(Message::ToggleShortcuts)
+        ));
     }
 
     #[test]
@@ -1901,6 +2539,7 @@ mod tests {
             seq,
             index: 0,
             path: PathBuf::from("f.mp4"),
+            offer: false,
         }
     }
 
@@ -1979,6 +2618,94 @@ mod tests {
         // An inertial flick is clamped rather than swinging the whole range.
         assert_eq!(volume_step(ScrollDelta::Pixels { x: 0.0, y: 5000.0 }), 6.0);
         assert_eq!(volume_step(ScrollDelta::Lines { x: 0.0, y: -40.0 }), -6.0);
+    }
+
+    /// A player with nothing open, as the window starts.
+    fn idle_player() -> Player {
+        let args = Args::try_parse_from(["parallax-player"]).expect("no arguments parse");
+        Player::boot(args).0
+    }
+
+    #[test]
+    fn a_menu_button_opens_its_menu_and_closes_it_again() {
+        let mut player = idle_player();
+        let _ = player.update(Message::OpenMenu(Menu::Main));
+        assert_eq!(player.menu, Some(Menu::Main));
+        // Pressing the same button again is how a popover is put away.
+        let _ = player.update(Message::OpenMenu(Menu::Main));
+        assert_eq!(player.menu, None);
+        // Another button swaps one menu for the other: one at a time.
+        let _ = player.update(Message::OpenMenu(Menu::Main));
+        let _ = player.update(Message::OpenMenu(Menu::Volume));
+        assert_eq!(player.menu, Some(Menu::Volume));
+        let _ = player.update(Message::CloseMenu);
+        assert_eq!(player.menu, None);
+    }
+
+    #[test]
+    fn choosing_a_menu_entry_closes_the_menu_and_does_it() {
+        let mut player = idle_player();
+        let _ = player.update(Message::OpenMenu(Menu::Main));
+        let _ = player.update(Message::FromMenu(Box::new(Message::ToggleShortcuts)));
+        assert_eq!(player.menu, None);
+        assert!(player.show_shortcuts);
+    }
+
+    /// Escape takes away the nearest thing first: the menu, then the
+    /// shortcuts sheet — and only then leaves (or quits).
+    #[test]
+    fn escape_closes_the_nearest_thing_first() {
+        let mut player = idle_player();
+        let _ = player.update(Message::ToggleShortcuts);
+        let _ = player.update(Message::OpenMenu(Menu::Main));
+
+        let _ = player.update(Message::Escape);
+        assert_eq!(player.menu, None, "the menu goes first");
+        assert!(player.show_shortcuts, "the sheet is still up");
+
+        let _ = player.update(Message::Escape);
+        assert!(!player.show_shortcuts, "then the sheet");
+    }
+
+    /// "Open…" and a drop play what they were given; they do not queue it
+    /// behind what is playing — which looked exactly like the dialog failing.
+    #[test]
+    fn opening_plays_the_file_rather_than_queueing_it() {
+        let mut player = idle_player();
+        let _ = player.update(Message::Enqueue(vec!["a.mp4".into()]));
+        assert_eq!(player.playlist.current(), Some(0));
+
+        let _ = player.update(Message::Open(vec!["b.mp4".into(), "c.mp4".into()]));
+        assert_eq!(player.playlist.current(), Some(1), "b plays now");
+        assert_eq!(player.playlist.entries().len(), 3, "c is queued after it");
+        assert!(!player.drop_hover, "a drop ends the drag highlight");
+    }
+
+    #[test]
+    fn the_remaining_time_is_a_toggle() {
+        let mut player = idle_player();
+        assert!(!player.show_remaining, "the length is the default");
+        let _ = player.update(Message::ToggleRemaining);
+        assert!(player.show_remaining);
+        let _ = player.update(Message::ToggleRemaining);
+        assert!(!player.show_remaining);
+    }
+
+    #[test]
+    fn repeat_starts_at_one_when_asked_on_the_command_line() {
+        let args = Args::try_parse_from(["parallax-player", "--repeat"]).unwrap();
+        assert_eq!(Player::boot(args).0.playlist.repeat, playlist::Repeat::One);
+        assert_eq!(idle_player().playlist.repeat, playlist::Repeat::Off);
+    }
+
+    /// Moving the transport answers the resume prompt: the user has started
+    /// using the file, so the question is withdrawn rather than left hanging.
+    #[test]
+    fn seeking_withdraws_the_resume_offer() {
+        let mut player = idle_player();
+        player.resume_offer = Some(45_000_000_000);
+        let _ = player.update(Message::SeekBy(10));
+        assert_eq!(player.resume_offer, None);
     }
 
     /// Escape leaves fullscreen; it does not enter it (#274).

@@ -734,3 +734,54 @@ by value across the plugin boundary, unlike `MediaFormat`), a
 the pause-gate change in (2) if smoothness is wanted. Backward stepping stays
 out: it needs decode-order buffering the engine does not do, and a backward
 *seek* already covers the use case at a hitch's cost.
+
+## The Showtime-style interface (2026-11-29)
+
+The chrome was rebuilt after GNOME Showtime: a borderless window with the
+picture edge to edge; fullscreen / ☰ / close in the top corners (the band
+between them is the title bar — drag, double-click to maximise, right-click for
+the window menu — and 6 px grips resize, since a borderless client gets no
+frame from the compositor); −10 s / play-pause / +10 s centred; and the title,
+a full-width seek bar and elapsed / length-or-remaining along the bottom. It
+fades as one (`iced::Animation`, alpha threaded into every style closure —
+Iced has no subtree opacity) and is still unmounted once faded. Menus are
+`stack` layers over an `opaque` click-away backdrop: volume, ⚙ (speed,
+language, subtitles + size, output — moved out of the statistics panel) and ☰.
+Plus: a repeat button (off / all / one), a resume prompt for files left
+part-way (held paused before the first frame, the seek lands while paused,
+playback starts on its `SeekDone`), Show in Files (portal `OpenDirectory`), a
+shortcuts sheet generated from the same table the keys are tested against, and
+a drop highlight. Icons are Material Symbols (Apache 2.0) through
+Iced's `svg` feature; the tree still holds one wgpu and one ashpd.
+
+Repeat-one is gapless because `with_loop` became a live switch:
+`LoopControl` (`Mp4DemuxSource` / `MkvDemux` `control()`), read only at end of
+file. The player keeps it equal to `Playlist::loops_current()` (repeat one, or
+repeat all over a list of one), so `--repeat` and the playlist's repeat mode
+are no longer two mechanisms that contradict each other.
+
+Verified under a private headless gnome-shell (`dbus-run-session`, the window
+captured through `org.gnome.Shell.Screenshot.ScreenshotWindow` after owning an
+allowlisted bus name) — native Wayland, the real presented buffer. Two capture
+paths mislead and should not be trusted for this: Iced's own
+`window::screenshot` drops any text whose content changed since it was first
+shaped, and an X11 grab of a rootful Xwayland caught frames with the overlay
+(or just its text) missing — partial frames that native Wayland never showed.
+Whether an X11 session really flickers is unverified.
+
+**Follow-up the same day.** Drag-and-drop now works on Wayland too:
+`parallax-player/src/dnd.rs` attaches a `wl_data_device` of its own to the
+window's connection (`Backend::from_foreign_display` on the handle from
+`window::run`, its own queue on its own thread — the pattern smithay-clipboard
+uses), accepts `text/uri-list`, and reads the drop on a helper thread before
+`finish`. Mutter offers a drag to one data device per client — the first in its list
+(`meta_wayland_drag_grab_set_focus`) — and Iced's clipboard makes one that
+never accepts. A new device goes to the front, but every keyboard focus change
+moves the client's devices between two lists in bulk, which can put the
+clipboard's back in front (clicking the file manager to start a drag is such a
+change; the first build missed this and drops did nothing). So the worker
+holds a `wl_keyboard` of its own only to hear `enter`/`leave`, and renews its
+device on each — verified under headless mutter with a RemoteDesktop virtual
+keyboard: the clipboard's device appears, ours is recreated after it. "Open…" and drops now *play* the first file instead of
+queueing it behind whatever is playing — queueing looked like the dialog had
+failed. The chrome lingers 2 s and fades in 150 ms.

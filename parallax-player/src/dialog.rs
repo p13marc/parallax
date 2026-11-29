@@ -5,9 +5,9 @@
 //! chooser crate would bring a second copy of it. The portal is also the only
 //! thing that works from a sandbox.
 //!
-//! Drag-and-drop is the other way in, and it is the *garnish*:
-//! `window::Event::FileDropped` says "**Wayland:** Not implemented" in its own
-//! documentation, and this player enables both backends.
+//! Drag-and-drop is the other way in: winit delivers drops on X11, and
+//! `dnd.rs` listens for them on Wayland, where winit does not. Both end up in
+//! [`path_of`], since a drop is a list of URIs too.
 
 use std::path::PathBuf;
 
@@ -48,12 +48,29 @@ pub async fn open_files() -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
+/// Open the folder holding `path` in the file manager, with the file
+/// selected — through the same portal, which is also what works from the
+/// Flatpak sandbox.
+///
+/// The portal takes an open descriptor, not a path: it learns the file from
+/// the descriptor, so a sandboxed caller cannot point it somewhere it could
+/// not itself open.
+pub async fn show_in_files(path: PathBuf) -> Result<(), String> {
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    ashpd::desktop::open_uri::OpenDirectoryRequest::default()
+        .send(&file)
+        .await
+        .map_err(|e| format!("no file manager available ({e})"))?;
+    Ok(())
+}
+
 /// The local path a `file://` URI names.
 ///
 /// Anything else — a `http://` URI from a portal backend that offers remote
 /// locations — is skipped rather than mangled into a path that does not
 /// exist.
-fn path_of(uri: &str) -> Option<PathBuf> {
+pub fn path_of(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     // `file:///path` after the authority, which is empty for local files.
     let (_authority, path) = rest.split_once('/')?;

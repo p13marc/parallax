@@ -9,12 +9,18 @@ cargo run -p parallax-player --release -- one.mp4 two.mkv three.webm
 ```
 
 Several files are a playlist: it plays through them and stops, or repeats one
-or all (`r`). A file that will not open is marked and skipped rather than
-stopping the list. Files can also be added with `o` — the XDG portal's dialog,
-so it works from a sandbox — or by dropping them on the window, which Iced
-does not implement on Wayland. Note that `--repeat` is a *different* thing — it loops
-inside the demuxer, gaplessly and without a rebuild, which means the pipeline
-never reaches end-of-stream and the playlist never advances.
+or all (the repeat button, or `r`). A file that will not open is marked and
+skipped rather than stopping the list. Files can also be opened with `o` — the
+XDG portal's dialog, so it works from a sandbox — or by dropping them on the
+window; either way the first of them plays at once. winit only delivers drops
+on X11, so on Wayland the player listens for them itself (`src/dnd.rs`: a data
+device of its own on the window's connection).
+
+Repeating a single file is gapless: whenever the next file would be this one
+again — repeat **one**, or repeat **all** over a list of one — the player
+switches the demuxer's loop on through its `LoopControl`, and the file rewinds
+in place instead of ending and being rebuilt. It is a live switch, so the
+button works mid-film; `--repeat` only sets where it starts.
 
 The engine does the hard parts — demux, decode, A/V sync, seeking — and this
 is the front end: a window, a video surface, and the transport.
@@ -33,6 +39,32 @@ vertical blank is.
 MP4/MOV and MKV/WebM, with H.264, VP8, VP9 and AV1 video and AAC, Opus, Vorbis
 and E-AC-3 audio. VA-API is tried first for H.264/VP8/VP9 and falls back to
 software without comment when the driver has not got it.
+
+## The interface
+
+Modelled on GNOME Showtime. The window is borderless and the picture runs to
+its edges; everything else is drawn over it and fades out after two idle
+seconds (and stays while the pointer rests on the bottom bar or a menu is
+open):
+
+- **top corners** — fullscreen on the left; the main menu (☰) and close on
+  the right. The band between them is the title bar: drag to move,
+  double-click to maximise, right-click for the window menu. Thin grips along
+  the edges resize.
+- **centre** — back 10 s, play / pause, forward 10 s.
+- **bottom** — the title, then repeat (off / all / one), volume (a popover
+  with mute and level) and ⚙ (playback speed, audio language, subtitles and
+  their size, audio output); a full-width seek bar; elapsed time on the left
+  and the length on the right — click it for the time remaining.
+- **☰** — open, queue, snapshot, show in files, statistics, keyboard
+  shortcuts, quit.
+
+A file left part-way through (more than 10 s in, less than 95 % of the way)
+is remembered, and opening it again offers **Resume** or **Start Again**
+before anything plays. The position lives beside the recent-files list in
+`$XDG_STATE_HOME/parallax-player/recent`.
+
+The icons are Material Symbols (Apache 2.0), embedded from `assets/icons/`.
 
 ## Seek previews
 
@@ -59,11 +91,13 @@ this far — the player will not open it at all.
 | `↑` `↓`, wheel | volume |
 | `m` | mute |
 | `f`, double-click | fullscreen |
-| `Esc` | leave fullscreen, else quit |
+| `Esc` | close a menu or the shortcuts, else leave fullscreen, else quit |
 | `o` | open files |
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
 | `s` | playback speed |
+| `Shift+F10` | playback options (⚙) |
+| `?`, `F1` | keyboard shortcuts |
 | `i` | diagnostics |
 | `p` | playlist |
 | `n` `b` | next / previous file |
@@ -83,7 +117,7 @@ therefore the video, at wall rate.
 | | |
 |---|---|
 | `--no-audio` | video only |
-| `--repeat` (`--loop`) | loop gaplessly inside the demuxer |
+| `--repeat` (`--loop`) | start with repeat set to *one* — gapless |
 | `--hwdec auto\|off` | whether to try the GPU video engine |
 | `--decode-ahead N` | finished frames the decoder may run ahead |
 | `--dav1d-threads N` | 0 picks by resolution |
