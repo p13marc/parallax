@@ -1,0 +1,1223 @@
+//! `PipeWireSink`: audio playback through a PipeWire stream (#321).
+//!
+//! The sink used to be a stub with three defects: it connected with no format
+//! at all, so PipeWire never learned the rate, channel count or sample format;
+//! its process callback copied `min(buffer, quantum)` and dropped the rest of
+//! every pipeline buffer, so any buffer larger than the graph quantum played as
+//! gaps; and it took no part in negotiation, latency or rate changes.
+//!
+//! The stream is now described by **the audio itself**. Every decoder stamps
+//! `MediaFormat::AudioRaw` on what it emits, and a PipeWire stream adapts any
+//! interleaved format the graph does not run at (its adapter converts rate,
+//! channels and sample format on the daemon side), so the sink connects on the
+//! first buffer in that buffer's own format and reconnects if it changes.
+//! [`PipeWireSink::with_format`] pins one instead — for a payload that declares
+//! nothing, or to have negotiation insert converters in front of the sink.
+//!
+//! Audio is carried across quanta in a [`Fifo`]: the process callback takes
+//! whole frames from it and pads an underrun with silence, so a pipeline buffer
+//! of any size plays every sample exactly once. The FIFO holds at most
+//! [`QUEUE_LATENCY`] of audio; `consume` waits for space, which is where the
+//! pipeline's back-pressure comes from.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::io::Cursor;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use pipewire as pw;
+use pw::spa;
+use tokio::sync::{Notify, oneshot};
+
+use crate::clock::ClockTime;
+use crate::element::{AsyncSink, ConsumeContext, ExecutionHints};
+use crate::error::Result;
+use crate::event::{Event, EventResult, SeekFlags, SegmentEvent, SegmentFormat};
+use crate::format::{
+    AudioFormat, AudioFormatCaps, CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap,
+    MediaFormat, MemoryCaps, SampleFormat,
+};
+use crate::pipeline::EndReason;
+use crate::pipeline::seek::LatencyRange;
+use crate::pipeline::sync::{clip_to_segment, frames_at_rate};
+
+use crate::elements::device::DeviceError;
+
+/// How much audio the sink queues ahead of the device.
+///
+/// This is the latency a pipeline buffer adds on top of the graph's quantum,
+/// and the depth back-pressure is measured against: `consume` waits while the
+/// queue holds more.
+const QUEUE_LATENCY: Duration = Duration::from_millis(100);
+
+/// The quantum asked of the graph (`node.latency`), as a duration; rounded up
+/// to a power-of-two frame count at the stream's rate.
+const QUANTUM_TARGET: Duration = Duration::from_millis(20);
+
+/// How long `consume` waits for space between checks for a dead stream.
+const SPACE_POLL: Duration = Duration::from_millis(250);
+
+/// How long the device may take nothing before the sink says so.
+const STALL_WARNING: Duration = Duration::from_secs(5);
+
+/// Connecting to the daemon, and connecting a stream.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a format change waits for the old stream to play out.
+const RECONFIGURE_DRAIN: Duration = Duration::from_secs(2);
+
+/// The format assumed for latency before anything is known.
+const DEFAULT_RATE: u32 = 48_000;
+
+// ============================================================================
+// The FIFO between the pipeline and the device
+// ============================================================================
+
+/// Audio queued for the device, carried across quanta.
+///
+/// A byte stream of whole frames: `consume` only pushes whole frames, so
+/// taking any whole number of frames leaves it aligned.
+#[derive(Debug, Default)]
+struct Fifo {
+    chunks: VecDeque<Vec<u8>>,
+    /// Bytes of the front chunk already handed to the device.
+    head: usize,
+    /// Bytes queued and not yet handed over.
+    queued: usize,
+}
+
+impl Fifo {
+    fn push(&mut self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        self.queued += data.len();
+        self.chunks.push_back(data);
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.head = 0;
+        self.queued = 0;
+    }
+
+    /// Copy queued audio into `out`, front first; returns how many bytes.
+    fn take_into(&mut self, out: &mut [u8]) -> usize {
+        let mut written = 0;
+        while written < out.len() {
+            let Some(front) = self.chunks.front() else {
+                break;
+            };
+            let n = (front.len() - self.head).min(out.len() - written);
+            out[written..written + n].copy_from_slice(&front[self.head..self.head + n]);
+            written += n;
+            self.head += n;
+            if self.head == front.len() {
+                self.chunks.pop_front();
+                self.head = 0;
+            }
+        }
+        self.queued -= written;
+        written
+    }
+}
+
+/// What one quantum put in the device buffer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Fill {
+    /// Bytes to report as the chunk size.
+    size: usize,
+    /// Of those, bytes of real audio (the rest is silence).
+    audio: usize,
+}
+
+/// Fill one device quantum: queued audio first, then — when `pad` — silence
+/// for the rest of `out`.
+///
+/// `out` must already be a whole number of frames. Without `pad` (draining)
+/// the chunk ends where the audio does, so the last buffer of a stream is not
+/// followed by a quantum of silence before the drain completes.
+fn fill_quantum(fifo: &mut Fifo, out: &mut [u8], silence: u8, pad: bool) -> Fill {
+    let audio = fifo.take_into(out);
+    if pad {
+        out[audio..].fill(silence);
+        Fill {
+            size: out.len(),
+            audio,
+        }
+    } else {
+        Fill { size: audio, audio }
+    }
+}
+
+/// Frames to write this cycle: what the graph asked for, within the buffer.
+///
+/// `requested` is 0 when the graph does not say (older daemons, or a driver
+/// that does not set it); then the whole buffer is used.
+fn frames_this_cycle(capacity: usize, requested: usize) -> usize {
+    if requested > 0 {
+        requested.min(capacity)
+    } else {
+        capacity
+    }
+}
+
+// ============================================================================
+// Format description
+// ============================================================================
+
+/// The SPA sample format for one of ours. Interleaved, little-endian — the
+/// layout every parallax audio buffer has.
+fn spa_format(format: SampleFormat) -> spa::param::audio::AudioFormat {
+    use spa::param::audio::AudioFormat as Spa;
+    match format {
+        SampleFormat::S16 => Spa::S16LE,
+        SampleFormat::S32 => Spa::S32LE,
+        SampleFormat::F32 => Spa::F32LE,
+        SampleFormat::U8 => Spa::U8,
+    }
+}
+
+/// The byte that encodes silence: the midpoint for unsigned samples, zero
+/// otherwise.
+fn silence_byte(format: SampleFormat) -> u8 {
+    match format {
+        SampleFormat::U8 => 0x80,
+        SampleFormat::S16 | SampleFormat::S32 | SampleFormat::F32 => 0,
+    }
+}
+
+/// Speaker positions for `channels` interleaved channels.
+///
+/// Parallax buffers carry a channel *count*, not a map, so this is the
+/// conventional layout for each count (WAVE order, which is the order the
+/// decoders emit); past eight channels they are auxiliary and unpositioned.
+fn channel_positions(channels: u16) -> [u32; spa::param::audio::MAX_CHANNELS] {
+    use spa::sys::*;
+    let layout: &[u32] = match channels {
+        1 => &[SPA_AUDIO_CHANNEL_MONO],
+        2 => &[SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR],
+        3 => &[
+            SPA_AUDIO_CHANNEL_FL,
+            SPA_AUDIO_CHANNEL_FR,
+            SPA_AUDIO_CHANNEL_LFE,
+        ],
+        4 => &[
+            SPA_AUDIO_CHANNEL_FL,
+            SPA_AUDIO_CHANNEL_FR,
+            SPA_AUDIO_CHANNEL_RL,
+            SPA_AUDIO_CHANNEL_RR,
+        ],
+        5 => &[
+            SPA_AUDIO_CHANNEL_FL,
+            SPA_AUDIO_CHANNEL_FR,
+            SPA_AUDIO_CHANNEL_FC,
+            SPA_AUDIO_CHANNEL_RL,
+            SPA_AUDIO_CHANNEL_RR,
+        ],
+        6 => &[
+            SPA_AUDIO_CHANNEL_FL,
+            SPA_AUDIO_CHANNEL_FR,
+            SPA_AUDIO_CHANNEL_FC,
+            SPA_AUDIO_CHANNEL_LFE,
+            SPA_AUDIO_CHANNEL_RL,
+            SPA_AUDIO_CHANNEL_RR,
+        ],
+        7 => &[
+            SPA_AUDIO_CHANNEL_FL,
+            SPA_AUDIO_CHANNEL_FR,
+            SPA_AUDIO_CHANNEL_FC,
+            SPA_AUDIO_CHANNEL_LFE,
+            SPA_AUDIO_CHANNEL_RC,
+            SPA_AUDIO_CHANNEL_SL,
+            SPA_AUDIO_CHANNEL_SR,
+        ],
+        8 => &[
+            SPA_AUDIO_CHANNEL_FL,
+            SPA_AUDIO_CHANNEL_FR,
+            SPA_AUDIO_CHANNEL_FC,
+            SPA_AUDIO_CHANNEL_LFE,
+            SPA_AUDIO_CHANNEL_RL,
+            SPA_AUDIO_CHANNEL_RR,
+            SPA_AUDIO_CHANNEL_SL,
+            SPA_AUDIO_CHANNEL_SR,
+        ],
+        _ => &[],
+    };
+    let mut positions = [0u32; spa::param::audio::MAX_CHANNELS];
+    for (i, slot) in positions.iter_mut().enumerate().take(usize::from(channels)) {
+        *slot = layout
+            .get(i)
+            .copied()
+            .unwrap_or(SPA_AUDIO_CHANNEL_AUX0 + i as u32);
+    }
+    positions
+}
+
+/// Why a format cannot be played, if it cannot.
+fn unplayable(format: &AudioFormat) -> Option<String> {
+    if format.sample_rate == 0 {
+        Some("a sample rate of 0".to_string())
+    } else if format.channels == 0 {
+        Some("no channels".to_string())
+    } else if usize::from(format.channels) > spa::param::audio::MAX_CHANNELS {
+        Some(format!(
+            "{} channels (PipeWire takes at most {})",
+            format.channels,
+            spa::param::audio::MAX_CHANNELS
+        ))
+    } else {
+        None
+    }
+}
+
+/// The `EnumFormat` pod that tells PipeWire what this stream carries.
+fn format_pod(format: &AudioFormat) -> std::result::Result<Vec<u8>, String> {
+    if let Some(why) = unplayable(format) {
+        return Err(format!("cannot play {why}"));
+    }
+    let mut info = spa::param::audio::AudioInfoRaw::new();
+    info.set_format(spa_format(format.sample_format));
+    info.set_rate(format.sample_rate);
+    info.set_channels(u32::from(format.channels));
+    info.set_position(channel_positions(format.channels));
+    let (cursor, _) = spa::pod::serialize::PodSerializer::serialize(
+        Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(spa::pod::Object {
+            type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+            id: spa::param::ParamType::EnumFormat.as_raw(),
+            properties: info.into(),
+        }),
+    )
+    .map_err(|e| format!("serializing the stream format: {e:?}"))?;
+    Ok(cursor.into_inner())
+}
+
+/// The quantum asked of the graph at `rate`, in frames.
+fn quantum_frames(rate: u32) -> u32 {
+    let frames = u64::from(rate) * QUANTUM_TARGET.as_millis() as u64 / 1000;
+    (frames.max(1) as u32).next_power_of_two()
+}
+
+/// The FIFO depth, in bytes, for `format`.
+fn queue_limit(format: &AudioFormat) -> usize {
+    let frames = u64::from(format.sample_rate) * QUEUE_LATENCY.as_millis() as u64 / 1000;
+    frames as usize * format.bytes_per_frame()
+}
+
+/// How long `bytes` of `format` take to play.
+fn duration_of(bytes: usize, format: &AudioFormat) -> Duration {
+    let frame = format.bytes_per_frame().max(1);
+    let frames = (bytes / frame) as u64;
+    Duration::from_nanos(frames * 1_000_000_000 / u64::from(format.sample_rate.max(1)))
+}
+
+/// The caps for a pinned format: all three axes fixed, like `AlsaSink`'s, so
+/// the solver inserts a converter in front of a mismatched upstream.
+fn pinned_caps(format: &AudioFormat) -> ElementMediaCaps {
+    ElementMediaCaps::new(vec![FormatMemoryCap::new(
+        FormatCaps::AudioRaw(AudioFormatCaps {
+            sample_rate: CapsValue::Fixed(format.sample_rate),
+            channels: CapsValue::Fixed(format.channels),
+            sample_format: CapsValue::Fixed(format.sample_format),
+        }),
+        MemoryCaps::cpu_only(),
+    )])
+}
+
+/// The caps for an unpinned sink: raw audio in any of the formats it can
+/// describe to PipeWire, at any rate and channel count — the stream adapts.
+fn open_caps() -> ElementMediaCaps {
+    ElementMediaCaps::new(vec![FormatMemoryCap::new(
+        FormatCaps::AudioRaw(AudioFormatCaps {
+            sample_rate: CapsValue::Any,
+            channels: CapsValue::Any,
+            sample_format: CapsValue::List(vec![
+                SampleFormat::F32,
+                SampleFormat::S16,
+                SampleFormat::S32,
+                SampleFormat::U8,
+            ]),
+        }),
+        MemoryCaps::cpu_only(),
+    )])
+}
+
+// ============================================================================
+// The playback thread
+// ============================================================================
+
+/// What the sink and the playback thread share.
+#[derive(Default)]
+struct Shared {
+    fifo: Mutex<Fifo>,
+    /// Rung whenever the device takes audio, and on a fault.
+    space: Notify,
+    /// Paused: the device is fed silence and the queue is held.
+    paused: AtomicBool,
+    /// End of stream: the queue plays out without padding, then the stream
+    /// drains.
+    draining: AtomicBool,
+    /// The first fault the stream reported after start-up.
+    fault: Mutex<Option<String>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn fail(&self, message: String) {
+        tracing::error!("pipewiresink: {message}");
+        let mut fault = lock(&self.fault);
+        if fault.is_none() {
+            *fault = Some(message);
+        }
+        drop(fault);
+        self.space.notify_one();
+    }
+}
+
+/// Requests from the sink to its thread, over a channel the PipeWire loop
+/// polls.
+enum Command {
+    /// (Re)connect the stream in this format; the reply says whether it
+    /// connected.
+    Configure(
+        AudioFormat,
+        oneshot::Sender<std::result::Result<(), String>>,
+    ),
+    /// Play out the queue and answer when the device has played it.
+    Drain(oneshot::Sender<()>),
+    Terminate,
+}
+
+/// What the stream callbacks read and write, on the playback thread.
+#[derive(Default)]
+struct Local {
+    format: Cell<Option<AudioFormat>>,
+    flush_requested: Cell<bool>,
+    drain_reply: RefCell<Option<oneshot::Sender<()>>>,
+}
+
+impl Local {
+    fn answer_drain(&self) {
+        if let Some(reply) = self.drain_reply.borrow_mut().take() {
+            let _ = reply.send(());
+        }
+    }
+}
+
+/// The playback thread's state: one stream per format.
+struct Player {
+    core: pw::core::CoreRc,
+    device: Option<String>,
+    shared: Arc<Shared>,
+    local: Rc<Local>,
+    stream: RefCell<Option<(pw::stream::StreamRc, pw::stream::StreamListener<()>)>>,
+}
+
+impl Player {
+    fn configure(&self, format: AudioFormat) -> std::result::Result<(), String> {
+        // A new format is a new stream. Dropping the old one disconnects it;
+        // the sink waited for its queue to play out first.
+        self.stream.borrow_mut().take();
+        self.local.format.set(None);
+        self.local.flush_requested.set(false);
+
+        let pod = format_pod(&format)?;
+        let latency = format!(
+            "{}/{}",
+            quantum_frames(format.sample_rate),
+            format.sample_rate
+        );
+        let mut props = pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Playback",
+            *pw::keys::MEDIA_ROLE => "Music",
+        };
+        props.insert(*pw::keys::NODE_LATENCY, latency.as_str());
+        // #284: the device used to be accepted and dropped. `target.object`
+        // takes a node name or a serial, which is what `enumerate_audio_nodes`
+        // returns — and a device that was named and is absent leaves the
+        // stream unlinked rather than playing on whatever the session manager
+        // picks instead.
+        if let Some(target) = &self.device {
+            props.insert(*pw::keys::TARGET_OBJECT, target.as_str());
+            props.insert("node.dont-fallback", "true");
+            tracing::debug!("pipewiresink: targeting '{target}'");
+        }
+
+        let stream = pw::stream::StreamRc::new(self.core.clone(), "parallax-playback", props)
+            .map_err(|e| format!("creating the playback stream: {e}"))?;
+
+        let listener = stream
+            .add_local_listener_with_user_data(())
+            .state_changed({
+                let shared = Arc::clone(&self.shared);
+                move |_, _, old, new| {
+                    tracing::debug!("pipewiresink: stream {old:?} -> {new:?}");
+                    if let pw::stream::StreamState::Error(message) = new {
+                        shared.fail(format!("the playback stream failed: {message}"));
+                    }
+                }
+            })
+            .param_changed({
+                let shared = Arc::clone(&self.shared);
+                move |_, _, id, param| {
+                    if let Some(granted) = granted_format(id, param)
+                        && granted != (format.sample_rate, u32::from(format.channels), spa_format(format.sample_format))
+                    {
+                        shared.fail(format!(
+                            "PipeWire granted {} Hz × {} ch {:?} to a stream that asked for {} Hz × {} ch {:?}",
+                            granted.0, granted.1, granted.2,
+                            format.sample_rate, format.channels, format.sample_format,
+                        ));
+                    }
+                }
+            })
+            .process({
+                let shared = Arc::clone(&self.shared);
+                let local = Rc::clone(&self.local);
+                move |stream, _| process(stream, &shared, &local)
+            })
+            .drained({
+                let local = Rc::clone(&self.local);
+                move |_, _| local.answer_drain()
+            })
+            .register()
+            .map_err(|e| format!("registering the stream listener: {e}"))?;
+
+        let mut params = [spa::pod::Pod::from_bytes(&pod)
+            .ok_or_else(|| "the stream format did not parse back".to_string())?];
+        stream
+            .connect(
+                spa::utils::Direction::Output,
+                None,
+                pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+                &mut params,
+            )
+            .map_err(|e| format!("connecting the playback stream: {e}"))?;
+
+        self.local.format.set(Some(format));
+        *self.stream.borrow_mut() = Some((stream, listener));
+        Ok(())
+    }
+
+    fn drain(&self, reply: oneshot::Sender<()>) {
+        if self.stream.borrow().is_none() {
+            let _ = reply.send(());
+            return;
+        }
+        *self.local.drain_reply.borrow_mut() = Some(reply);
+        self.shared.draining.store(true, Ordering::Release);
+    }
+}
+
+/// The format a `Format` param settled on, as (rate, channels, format).
+fn granted_format(
+    id: u32,
+    param: Option<&spa::pod::Pod>,
+) -> Option<(u32, u32, spa::param::audio::AudioFormat)> {
+    if id != spa::param::ParamType::Format.as_raw() {
+        return None;
+    }
+    let param = param?;
+    let (media_type, media_subtype) = spa::param::format_utils::parse_format(param).ok()?;
+    if media_type != spa::param::format::MediaType::Audio
+        || media_subtype != spa::param::format::MediaSubtype::Raw
+    {
+        return None;
+    }
+    let mut info = spa::param::audio::AudioInfoRaw::new();
+    info.parse(param).ok()?;
+    Some((info.rate(), info.channels(), info.format()))
+}
+
+/// One graph cycle: hand the device a quantum of audio.
+fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
+    let Some(format) = local.format.get() else {
+        return;
+    };
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return;
+    };
+    let requested = buffer.requested() as usize;
+    let frame_size = format.bytes_per_frame();
+    let silence = silence_byte(format.sample_format);
+    let draining = shared.draining.load(Ordering::Acquire);
+    let paused = shared.paused.load(Ordering::Acquire);
+
+    let Some(data) = buffer.datas_mut().first_mut() else {
+        return;
+    };
+    let (fill, empty) = match data.data() {
+        Some(slice) => {
+            let frames = frames_this_cycle(slice.len() / frame_size, requested);
+            let out = &mut slice[..frames * frame_size];
+            if paused {
+                // Pause holds the queue: the device hears silence and the
+                // audio it would have played is still there on resume.
+                out.fill(silence);
+                (
+                    Fill {
+                        size: out.len(),
+                        audio: 0,
+                    },
+                    false,
+                )
+            } else {
+                let mut fifo = lock(&shared.fifo);
+                let fill = fill_quantum(&mut fifo, out, silence, !draining);
+                (fill, fifo.queued == 0)
+            }
+        }
+        None => (Fill::default(), false),
+    };
+    let chunk = data.chunk_mut();
+    *chunk.offset_mut() = 0;
+    *chunk.stride_mut() = frame_size as i32;
+    *chunk.size_mut() = fill.size as u32;
+    drop(buffer);
+
+    if fill.audio > 0 {
+        shared.space.notify_one();
+    }
+    if draining && empty && !local.flush_requested.replace(true) {
+        // The last of the audio is in the device's hands: ask to be told
+        // when it has been heard.
+        if let Err(e) = stream.flush(true) {
+            tracing::debug!("pipewiresink: drain request failed: {e}");
+            local.answer_drain();
+        }
+    }
+}
+
+fn playback_thread(
+    device: Option<String>,
+    commands: pw::channel::Receiver<Command>,
+    shared: Arc<Shared>,
+    ready: std_mpsc::SyncSender<std::result::Result<(), String>>,
+) {
+    let main_loop = match pw::main_loop::MainLoopRc::new(None) {
+        Ok(main_loop) => main_loop,
+        Err(e) => {
+            let _ = ready.send(Err(format!("creating the PipeWire main loop: {e}")));
+            return;
+        }
+    };
+    let context = match pw::context::ContextRc::new(&main_loop, None) {
+        Ok(context) => context,
+        Err(e) => {
+            let _ = ready.send(Err(format!("creating the PipeWire context: {e}")));
+            return;
+        }
+    };
+    let core = match context.connect_rc(None) {
+        Ok(core) => core,
+        Err(e) => {
+            let _ = ready.send(Err(format!("connecting to the PipeWire daemon: {e}")));
+            return;
+        }
+    };
+
+    let player = Rc::new(Player {
+        core,
+        device,
+        shared,
+        local: Rc::new(Local::default()),
+        stream: RefCell::new(None),
+    });
+    let _attached = commands.attach(main_loop.loop_(), {
+        let player = Rc::clone(&player);
+        let main_loop = main_loop.clone();
+        move |command| match command {
+            Command::Configure(format, reply) => {
+                let _ = reply.send(player.configure(format));
+            }
+            Command::Drain(reply) => player.drain(reply),
+            Command::Terminate => main_loop.quit(),
+        }
+    });
+    let _ = ready.send(Ok(()));
+
+    main_loop.run();
+
+    // Disconnect before the core and the loop go.
+    player.stream.borrow_mut().take();
+    player.local.answer_drain();
+}
+
+// ============================================================================
+// The element
+// ============================================================================
+
+/// PipeWire audio playback sink.
+///
+/// Plays raw interleaved audio in whatever format its buffers declare
+/// (`MediaFormat::AudioRaw`), connecting a stream on the first buffer and a
+/// new one if the format changes. Seeks flush the queue, out-of-segment audio
+/// is clipped sample-accurately, pause holds the queue and feeds the device
+/// silence, an instant rate change mutes playback the way `AlsaSink` does,
+/// and end of stream waits until the device has played the last sample.
+///
+/// It provides no clock: a pipeline playing through it paces against the
+/// system clock.
+pub struct PipeWireSink {
+    commands: pw::channel::Sender<Command>,
+    thread: Option<thread::JoinHandle<()>>,
+    shared: Arc<Shared>,
+    /// The format for undeclared buffers, and the caps it advertises.
+    pinned: Option<AudioFormat>,
+    /// The format the stream is connected in.
+    configured: Option<AudioFormat>,
+    /// The Time segment in force, for clipping out-of-segment audio.
+    segment: Option<SegmentEvent>,
+    /// The rate last announced on the bus, so a change is said once.
+    announced_rate: f64,
+    stall_warned: bool,
+}
+
+impl PipeWireSink {
+    /// Create an audio playback sink.
+    ///
+    /// `device` is a node name or serial (see `enumerate_audio_nodes`), or
+    /// `None` for the default output. Connects to the PipeWire daemon here, so
+    /// a missing daemon is an error now rather than silence later; the stream
+    /// itself connects on the first buffer, in that buffer's format.
+    pub fn audio(device: Option<&str>) -> Result<Self> {
+        pw::init();
+
+        let shared = Arc::new(Shared::default());
+        let (commands, receiver) = pw::channel::channel::<Command>();
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+        let thread = {
+            let shared = Arc::clone(&shared);
+            let device = device.map(str::to_owned);
+            thread::Builder::new()
+                .name("pipewire-playback".into())
+                .spawn(move || playback_thread(device, receiver, shared, ready_tx))
+                .map_err(|e| DeviceError::PipeWire(format!("starting the playback thread: {e}")))?
+        };
+        match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(DeviceError::PipeWire(e).into()),
+            Err(_) => {
+                let _ = commands.send(Command::Terminate);
+                return Err(DeviceError::PipeWire(format!(
+                    "the PipeWire daemon did not answer within {CONNECT_TIMEOUT:?}"
+                ))
+                .into());
+            }
+        }
+
+        Ok(Self {
+            commands,
+            thread: Some(thread),
+            shared,
+            pinned: None,
+            configured: None,
+            segment: None,
+            announced_rate: 1.0,
+            stall_warned: false,
+        })
+    }
+
+    /// Fix the format this sink accepts.
+    ///
+    /// The caps then pin all three axes, so negotiation inserts an
+    /// `audioconvert`/`audioresample` in front of a mismatched upstream (or
+    /// fails `prepare()` under the default `ConverterPolicy::Deny`), and a
+    /// buffer that declares no format is played in this one. A buffer that
+    /// *does* declare a format is still played in its own: the declaration
+    /// describes the bytes.
+    pub fn with_format(mut self, format: AudioFormat) -> Self {
+        self.pinned = Some(format);
+        self
+    }
+
+    /// The stream's fault, or the thread's death, as an error.
+    fn check(&self) -> Result<()> {
+        if let Some(fault) = lock(&self.shared.fault).clone() {
+            return Err(DeviceError::PipeWire(fault).into());
+        }
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            return Err(DeviceError::PipeWire("the playback thread exited".into()).into());
+        }
+        Ok(())
+    }
+
+    /// Wait until the queue has played out, within `limit`.
+    async fn wait_until_played(&self, limit: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if lock(&self.shared.fifo).queued == 0 {
+                return Ok(());
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let _ = tokio::time::timeout(
+                (deadline - now).min(SPACE_POLL),
+                self.shared.space.notified(),
+            )
+            .await;
+            self.check()?;
+        }
+    }
+
+    /// Connect the stream in `format`, replacing one in another format.
+    async fn configure(&mut self, format: AudioFormat) -> Result<()> {
+        if let Some(why) = unplayable(&format) {
+            return Err(DeviceError::PipeWire(format!("pipewiresink: cannot play {why}")).into());
+        }
+        if self.configured.is_some() {
+            // What the old stream holds is in the old format; it plays out
+            // before the stream is replaced.
+            self.wait_until_played(RECONFIGURE_DRAIN).await?;
+            lock(&self.shared.fifo).clear();
+        }
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::Configure(format, reply))
+            .is_err()
+        {
+            return Err(DeviceError::PipeWire("the playback thread is gone".into()).into());
+        }
+        match tokio::time::timeout(CONNECT_TIMEOUT, answer).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => return Err(DeviceError::PipeWire(e).into()),
+            Ok(Err(_)) => {
+                return Err(DeviceError::PipeWire("the playback thread exited".into()).into());
+            }
+            Err(_) => {
+                return Err(DeviceError::PipeWire(format!(
+                    "the playback stream did not connect within {CONNECT_TIMEOUT:?}"
+                ))
+                .into());
+            }
+        }
+        tracing::debug!(
+            "pipewiresink: playing {} Hz × {} ch {:?}",
+            format.sample_rate,
+            format.channels,
+            format.sample_format
+        );
+        self.configured = Some(format);
+        Ok(())
+    }
+
+    /// Queue `data` for the device, waiting while the queue is full.
+    async fn enqueue(
+        &mut self,
+        ctx: &ConsumeContext<'_>,
+        format: &AudioFormat,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let limit = queue_limit(format);
+        let mut waited = Duration::ZERO;
+        loop {
+            {
+                let mut fifo = lock(&self.shared.fifo);
+                if fifo.queued < limit {
+                    fifo.push(data);
+                    self.stall_warned = false;
+                    return Ok(());
+                }
+            }
+            // `notify_one` leaves a permit, so a quantum taken between the
+            // check and this await is not missed.
+            if tokio::time::timeout(SPACE_POLL, self.shared.space.notified())
+                .await
+                .is_err()
+            {
+                self.check()?;
+                waited += SPACE_POLL;
+                if waited >= STALL_WARNING && !self.stall_warned && !self.paused() {
+                    self.stall_warned = true;
+                    let message = format!(
+                        "pipewiresink: the device has taken no audio for {waited:?} — is the \
+                         stream linked to an output?"
+                    );
+                    tracing::warn!("{message}");
+                    if let Some(bus) = ctx.bus() {
+                        bus.post_warning(message, None);
+                    }
+                }
+            } else {
+                self.check()?;
+            }
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
+    }
+
+    /// Say once, on the bus and in the log, that playback is muted because
+    /// the rate is not 1 — or that it is audible again. `AlsaSink`'s rule
+    /// (#280).
+    fn announce_rate(&mut self, ctx: &ConsumeContext<'_>, rate: f64) {
+        if rate == self.announced_rate {
+            return;
+        }
+        self.announced_rate = rate;
+        let message = if rate == 1.0 {
+            "pipewiresink: playing at 1x again; audio is audible".to_string()
+        } else {
+            format!(
+                "pipewiresink: playing at {rate}x — audio is muted (silence is queued at the \
+                 running-time rate so the branches stay in step); there is no pitch-preserving \
+                 time-stretch"
+            )
+        };
+        tracing::info!("{message}");
+        if let Some(bus) = ctx.bus() {
+            bus.post_warning(message, None);
+        }
+    }
+}
+
+impl Drop for PipeWireSink {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Terminate);
+    }
+}
+
+impl AsyncSink for PipeWireSink {
+    async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+        self.check()?;
+        let declared = match ctx.metadata().format.as_ref() {
+            Some(MediaFormat::AudioRaw(af)) => Some(*af),
+            _ => None,
+        };
+        let Some(format) = declared.or(self.pinned) else {
+            return Err(DeviceError::PipeWire(
+                "pipewiresink: the buffer declares no raw audio format; give the sink one with \
+                 `with_format` (or `rate`/`channels`/`format` in a pipeline string)"
+                    .into(),
+            )
+            .into());
+        };
+        if self.configured != Some(format) {
+            self.configure(format).await?;
+        }
+
+        let frame_size = format.bytes_per_frame();
+        let input = ctx.input();
+        let frames = input.len() / frame_size;
+        // Out-of-segment pre-roll, clipped as `AlsaSink` clips it: a seek
+        // lands the audio track at or before the reference track's keyframe.
+        let (skip, keep) = match &self.segment {
+            Some(seg) => clip_to_segment(seg, ctx.metadata().pts, frames, format.sample_rate),
+            None => (0, frames),
+        };
+        if keep == 0 {
+            return Ok(());
+        }
+
+        // A rate other than 1 queues `frames / |rate|` frames of silence in
+        // place of the audio — the running time those frames occupy — so the
+        // device consumes media at the rate the picture plays it (#280).
+        let rate = self.segment.as_ref().map_or(1.0, |seg| seg.rate.abs());
+        let data = if rate != 1.0 && rate > 0.0 {
+            self.announce_rate(ctx, rate);
+            let frames = frames_at_rate(keep, rate);
+            if frames == 0 {
+                return Ok(());
+            }
+            vec![silence_byte(format.sample_format); frames * frame_size]
+        } else {
+            self.announce_rate(ctx, 1.0);
+            input[skip * frame_size..(skip + keep) * frame_size].to_vec()
+        };
+        self.enqueue(ctx, &format, data).await
+    }
+
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        match &self.pinned {
+            Some(format) => pinned_caps(format),
+            None => open_caps(),
+        }
+    }
+
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::io_bound()
+    }
+
+    /// The queue plus one graph quantum sit between a consumed sample and a
+    /// heard one.
+    fn latency(&self) -> Option<LatencyRange> {
+        let rate = self
+            .configured
+            .or(self.pinned)
+            .map_or(DEFAULT_RATE, |f| f.sample_rate)
+            .max(1);
+        let quantum =
+            Duration::from_nanos(u64::from(quantum_frames(rate)) * 1_000_000_000 / u64::from(rate));
+        Some(LatencyRange::up_to(ClockTime::from_nanos(
+            (QUEUE_LATENCY + quantum).as_nanos() as u64,
+        )))
+    }
+
+    /// An instant rate change bends this sink's mapping, as it bends
+    /// `AlsaSink`'s; a direction change declines (reverse needs a real seek).
+    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+        let Event::Seek(seek) = event else {
+            return EventResult::NotHandled;
+        };
+        if !seek.flags.contains(SeekFlags::INSTANT_RATE_CHANGE) {
+            return EventResult::NotHandled;
+        }
+        let Some(seg) = self.segment.as_mut() else {
+            return EventResult::NotHandled;
+        };
+        if seek.rate == 0.0 || seek.rate.signum() != seg.rate.signum() {
+            tracing::warn!(
+                "pipewiresink: instant rate {} rejected (direction change from {})",
+                seek.rate,
+                seg.rate
+            );
+            return EventResult::NotHandled;
+        }
+        seg.rate = seek.rate;
+        EventResult::Handled { position: None }
+    }
+
+    /// #265: a flushing seek drops the queue — it belongs to the position
+    /// the seek abandoned.
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        match &event {
+            Event::FlushStart => {
+                lock(&self.shared.fifo).clear();
+                self.shared.space.notify_one();
+                self.segment = None;
+            }
+            Event::Segment(seg) if seg.format == SegmentFormat::Time => {
+                self.segment = Some(seg.clone());
+            }
+            Event::Pause => self.shared.paused.store(true, Ordering::Release),
+            Event::Resume => self.shared.paused.store(false, Ordering::Release),
+            _ => {}
+        }
+        Some(event)
+    }
+
+    /// End of stream waits until the device has played the last sample; an
+    /// abandoned run drops what is queued.
+    async fn finish(&mut self, reason: EndReason) -> Result<()> {
+        let Some(format) = self.configured else {
+            return Ok(());
+        };
+        if !matches!(reason, EndReason::Eos) {
+            lock(&self.shared.fifo).clear();
+            return Ok(());
+        }
+        // A paused pipeline that is told to stop is not going to play its
+        // queue out.
+        self.shared.paused.store(false, Ordering::Release);
+        let queued = lock(&self.shared.fifo).queued;
+        let (reply, drained) = oneshot::channel();
+        if self.commands.send(Command::Drain(reply)).is_err() {
+            return Ok(());
+        }
+        let bound = duration_of(queued, &format) + QUANTUM_TARGET * 4 + Duration::from_millis(250);
+        if tokio::time::timeout(bound, drained).await.is_err() {
+            tracing::debug!("pipewiresink: the device did not finish within {bound:?}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fifo_of(chunks: &[&[u8]]) -> Fifo {
+        let mut fifo = Fifo::default();
+        for chunk in chunks {
+            fifo.push(chunk.to_vec());
+        }
+        fifo
+    }
+
+    /// The bug this replaces: a buffer larger than the quantum lost
+    /// everything past the first quantum. Every byte must come out, in order,
+    /// whatever the quantum.
+    #[test]
+    fn a_buffer_larger_than_the_quantum_plays_in_full() {
+        let audio: Vec<u8> = (0..=255u8).cycle().take(4 * 1000).collect();
+        let mut fifo = fifo_of(&[&audio]);
+        let mut heard = Vec::new();
+        let mut out = vec![0u8; 4 * 64];
+        while fifo.queued > 0 {
+            let fill = fill_quantum(&mut fifo, &mut out, 0, true);
+            heard.extend_from_slice(&out[..fill.audio]);
+        }
+        assert_eq!(heard, audio);
+    }
+
+    #[test]
+    fn audio_is_carried_across_chunk_and_quantum_boundaries() {
+        let mut fifo = fifo_of(&[&[1, 1, 2, 2], &[3, 3], &[4, 4, 5, 5, 6, 6]]);
+        let mut out = [0u8; 6];
+        assert_eq!(
+            fill_quantum(&mut fifo, &mut out, 0, true),
+            Fill { size: 6, audio: 6 }
+        );
+        assert_eq!(out, [1, 1, 2, 2, 3, 3]);
+        assert_eq!(
+            fill_quantum(&mut fifo, &mut out, 0, true),
+            Fill { size: 6, audio: 6 }
+        );
+        assert_eq!(out, [4, 4, 5, 5, 6, 6]);
+        assert_eq!(fifo.queued, 0);
+        assert!(fifo.chunks.is_empty());
+    }
+
+    #[test]
+    fn an_underrun_is_padded_with_silence() {
+        let mut fifo = fifo_of(&[&[7, 7]]);
+        let mut out = [0xAAu8; 6];
+        let fill = fill_quantum(&mut fifo, &mut out, 0x80, true);
+        assert_eq!(fill, Fill { size: 6, audio: 2 });
+        assert_eq!(out, [7, 7, 0x80, 0x80, 0x80, 0x80]);
+    }
+
+    /// Draining reports only the audio: the last buffer is not followed by a
+    /// quantum of silence the drain would have to wait out.
+    #[test]
+    fn a_draining_quantum_ends_where_the_audio_does() {
+        let mut fifo = fifo_of(&[&[9, 9]]);
+        let mut out = [0u8; 6];
+        assert_eq!(
+            fill_quantum(&mut fifo, &mut out, 0, false),
+            Fill { size: 2, audio: 2 }
+        );
+        assert_eq!(
+            fill_quantum(&mut fifo, &mut out, 0, false),
+            Fill { size: 0, audio: 0 }
+        );
+    }
+
+    #[test]
+    fn clearing_drops_a_partly_played_chunk() {
+        let mut fifo = fifo_of(&[&[1, 2, 3, 4]]);
+        let mut out = [0u8; 2];
+        fill_quantum(&mut fifo, &mut out, 0, true);
+        fifo.clear();
+        assert_eq!(fifo.queued, 0);
+        fifo.push(vec![5, 6]);
+        fill_quantum(&mut fifo, &mut out, 0, true);
+        assert_eq!(out, [5, 6], "nothing of the cleared chunk survives");
+    }
+
+    #[test]
+    fn the_graph_decides_how_much_a_cycle_takes() {
+        assert_eq!(frames_this_cycle(2048, 1024), 1024);
+        assert_eq!(frames_this_cycle(512, 1024), 512, "never past the buffer");
+        assert_eq!(frames_this_cycle(2048, 0), 2048, "0 = not said");
+    }
+
+    #[test]
+    fn the_quantum_is_a_power_of_two_near_twenty_milliseconds() {
+        assert_eq!(quantum_frames(48_000), 1024);
+        assert_eq!(quantum_frames(44_100), 1024);
+        assert_eq!(quantum_frames(8_000), 256);
+        assert_eq!(quantum_frames(192_000), 4096);
+    }
+
+    #[test]
+    fn the_queue_holds_a_hundred_milliseconds() {
+        let format = AudioFormat::new(48_000, 2, SampleFormat::S16);
+        assert_eq!(queue_limit(&format), 4800 * 4);
+        assert_eq!(
+            duration_of(queue_limit(&format), &format),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn channel_positions_follow_the_count() {
+        use spa::sys::*;
+        assert_eq!(channel_positions(1)[0], SPA_AUDIO_CHANNEL_MONO);
+        assert_eq!(
+            channel_positions(2)[..3],
+            [SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, 0]
+        );
+        assert_eq!(channel_positions(6)[3], SPA_AUDIO_CHANNEL_LFE);
+        assert_eq!(channel_positions(8)[7], SPA_AUDIO_CHANNEL_SR);
+        // Past 7.1 there is no convention: every channel is auxiliary.
+        let wide = channel_positions(10);
+        assert_eq!(wide[0], SPA_AUDIO_CHANNEL_AUX0);
+        assert_eq!(wide[9], SPA_AUDIO_CHANNEL_AUX0 + 9);
+        assert_eq!(wide[10], 0, "nothing past the channel count");
+    }
+
+    #[test]
+    fn silence_is_the_midpoint_of_unsigned_samples() {
+        assert_eq!(silence_byte(SampleFormat::U8), 0x80);
+        assert_eq!(silence_byte(SampleFormat::S16), 0);
+        assert_eq!(silence_byte(SampleFormat::F32), 0);
+    }
+
+    /// The pod is what PipeWire reads the stream's format from; parsing it
+    /// back the way the daemon does proves it says what we meant.
+    #[test]
+    fn the_format_pod_describes_the_stream() {
+        let format = AudioFormat::new(44_100, 6, SampleFormat::F32);
+        let bytes = format_pod(&format).expect("a playable format");
+        let pod = spa::pod::Pod::from_bytes(&bytes).expect("a pod");
+        let (media_type, media_subtype) =
+            spa::param::format_utils::parse_format(pod).expect("a format pod");
+        assert_eq!(media_type, spa::param::format::MediaType::Audio);
+        assert_eq!(media_subtype, spa::param::format::MediaSubtype::Raw);
+        let mut info = spa::param::audio::AudioInfoRaw::new();
+        info.parse(pod).expect("raw audio info");
+        assert_eq!(info.rate(), 44_100);
+        assert_eq!(info.channels(), 6);
+        assert_eq!(info.format(), spa::param::audio::AudioFormat::F32LE);
+    }
+
+    #[test]
+    fn an_unplayable_format_is_refused_before_the_daemon_sees_it() {
+        assert!(format_pod(&AudioFormat::new(0, 2, SampleFormat::S16)).is_err());
+        assert!(format_pod(&AudioFormat::new(48_000, 0, SampleFormat::S16)).is_err());
+        assert!(format_pod(&AudioFormat::new(48_000, 65, SampleFormat::S16)).is_err());
+    }
+
+    #[test]
+    fn a_pinned_format_pins_every_axis() {
+        let caps = pinned_caps(&AudioFormat::new(44_100, 1, SampleFormat::F32));
+        let pair = caps.preferred().expect("one pair");
+        let FormatCaps::AudioRaw(audio) = &pair.format else {
+            panic!("raw audio expected, got {:?}", pair.format);
+        };
+        assert_eq!(audio.sample_rate, CapsValue::Fixed(44_100));
+        assert_eq!(audio.channels, CapsValue::Fixed(1));
+        assert_eq!(audio.sample_format, CapsValue::Fixed(SampleFormat::F32));
+    }
+
+    #[test]
+    fn an_open_sink_takes_any_rate_and_layout() {
+        let caps = open_caps();
+        let pair = caps.preferred().expect("one pair");
+        let FormatCaps::AudioRaw(audio) = &pair.format else {
+            panic!("raw audio expected, got {:?}", pair.format);
+        };
+        assert_eq!(audio.sample_rate, CapsValue::Any);
+        assert_eq!(audio.channels, CapsValue::Any);
+        assert!(matches!(&audio.sample_format, CapsValue::List(formats) if formats.len() == 4));
+    }
+}

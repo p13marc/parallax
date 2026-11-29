@@ -211,9 +211,38 @@ fn create_pipewiresrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 fn create_pipewiresink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::element::AsyncSinkAdapter;
     use crate::elements::device::pipewire::PipeWireSink;
+    use crate::error::Error;
+    use crate::format::{AudioFormat, SampleFormat};
 
     let device = props.get_str("device");
-    let sink = PipeWireSink::audio(device.as_deref())?;
+    let mut sink = PipeWireSink::audio(device.as_deref())?;
+    // Unset, the sink plays each buffer in the format the buffer declares.
+    // Any of the three pins a format — the others take their defaults —
+    // which fixes the caps and covers undeclared payloads.
+    let rate = props.get_u32("rate")?;
+    let channels = props.get_u32("channels")?;
+    let format = props.get_enum(
+        "format",
+        &[
+            ("s16", SampleFormat::S16),
+            ("s32", SampleFormat::S32),
+            ("f32", SampleFormat::F32),
+            ("u8", SampleFormat::U8),
+        ],
+    )?;
+    if rate.is_some() || channels.is_some() || format.is_some() {
+        let channels = match channels {
+            Some(ch) => u16::try_from(ch).map_err(|_| {
+                Error::Parse(format!("pipewiresink: channels={ch} is out of range"))
+            })?,
+            None => 2,
+        };
+        sink = sink.with_format(AudioFormat::new(
+            rate.unwrap_or(48_000),
+            channels,
+            format.unwrap_or(SampleFormat::S16),
+        ));
+    }
     Ok(DynAsyncElement::new_box(AsyncSinkAdapter::new(sink)))
 }
 

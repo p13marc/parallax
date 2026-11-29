@@ -10,6 +10,23 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **`PipeWireSink` plays what it is given** (#321). It connected with no
+  format at all and copied `min(buffer, quantum)` per cycle, dropping the
+  rest of every pipeline buffer — three quarters of each 4096-frame buffer
+  at a 1024-frame quantum. It now connects in the format the buffer declares
+  (`MediaFormat::AudioRaw`; a new stream on a format change; `with_format`
+  pins one and fixes the caps — **breaking** only in that an undeclared
+  payload with no pinned format is now an error instead of noise), carries
+  audio across quanta and pads underruns with silence, queues at most
+  100 ms (that is the back-pressure), declares that latency, holds its queue
+  through a pause, mutes at rate ≠ 1 the way `AlsaSink` does (#280), and at
+  end of stream waits until the device has played the last sample. A
+  missing daemon fails construction; a named `device` that is absent fails
+  the run rather than falling back to the default output. The factory takes
+  `rate`/`channels`/`format`. Verified against a PipeWire null sink: a 2 s
+  tone records as 2.000 s with no gap or discontinuity, and a 1 s pause
+  loses nothing. It does not provide a clock yet (#330).
+
 - **Breaking — honest error variants** (#314). `Error::InvalidSegment`
   ("invalid memory segment: …") was what most *pipeline* errors were built
   as: state-machine misuse, bad links, `validate()`, negotiation failures, a

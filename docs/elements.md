@@ -58,7 +58,7 @@ Feature-gated:
 | `v4l2src` | `v4l2` | `device` (default /dev/video0), `width`+`height`, `format` (fourcc, default YUYV), `buffer-count`, `framerate`, `dmabuf-export` |
 | `alsasrc` / `alsasink` | `alsa` | `device` (default "default"), `rate` (48000), `channels` (2), `format` = s16\|s32\|f32\|u8, `buffer-frames`, `period-frames` |
 | `screencapsrc` | `screen-capture` | `source-type` = monitor\|window\|any, `cursor` (bool), `max-frames` |
-| `pipewiresrc` / `pipewiresink` | `pipewire` | `device` (audio only — video needs a portal target) |
+| `pipewiresrc` / `pipewiresink` | `pipewire` | `device` (audio only — video needs a portal target); the sink also takes `rate`/`channels`/`format` (`s16`/`s32`/`f32`/`u8`) to pin a format — unset, it plays each buffer in the format the buffer declares |
 | `libcamerasrc` | `libcamera` | `camera` (id) |
 | `httpsrc` / `httpsink` | `http` | src: `location` (req), `chunk-size`, `timeout-ms`; sink: `location` (req), `method` = post\|put, `content-type`, `timeout-ms` |
 | `httpcachesrc` | `http` | `location` (req), `cache-file`, `chunk-size`, `timeout-ms` |
@@ -551,7 +551,7 @@ Gated by any of `pipewire`, `libcamera`, `v4l2`, `alsa`. Backend detection/enume
 |---------|---------|--------------|
 | `V4l2Src` | `v4l2` | Camera capture; **DMA-BUF flow-through** (#145: `dmabuf_export: true` + a downstream link that negotiated DmaBuf → zero-copy `MemoryHandle::DmaBuf` buffers, explicit QBUF/DQBUF with release-hook recycling; otherwise CPU copy); configurable frame rate (`framerate: Some((30, 1))`, clamped rate read back via `framerate()`) |
 | `LibCameraSrc` | `libcamera` | Modern camera API (Raspberry Pi, embedded, UVC); configurable frame rate via `FrameDurationLimits` (best-effort — UVC pipelines may ignore it); PTS from `SensorTimestamp` |
-| `PipeWireSrc` / `PipeWireSink` | `pipewire` | Audio/video via PipeWire; PTS from `spa_meta_header` |
+| `PipeWireSrc` / `PipeWireSink` | `pipewire` | Audio/video via PipeWire; PTS from `spa_meta_header`. The sink connects in the stream's own declared format (`with_format` pins one), queues ≤100 ms, clips to the segment, pauses, drains at EOS; a named `device` that is absent is an error, never a fallback. No clock yet (#330) |
 | `ScreenCaptureSrc` | `screen-capture` | XDG portal ScreenCast (Wayland-safe); cursor modes, session restore tokens |
 | `AlsaSrc` / `AlsaSink` | `alsa` | Audio capture/playback in S16/S32/F32/U8, each pinned in the element's caps so a mismatched upstream gets an `audioconvert` (or a clear `prepare()` error). `AlsaSink` **provides a hardware clock** (priority 150) that the pipeline auto-selects: its time base is frames the device actually consumed (`snd_pcm_delay`), so it stops when the device stalls and never runs backwards across an underrun. At a playback rate other than 1x (#280) it writes `frames / |rate|` frames of silence instead of the audio: it plays at the hardware rate and has no pitch-preserving time-stretch, but its clock is its own write cursor, so advancing that cursor at the running-time rate is what keeps the video branch locked. A bus warning says so once per change |
 
