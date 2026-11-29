@@ -50,9 +50,39 @@ pub struct Entry {
     /// something the user put in the list, and silently dropping it looks
     /// like the drop never happened.
     pub failed: bool,
+    /// SubRip files that go with it (#316): found beside it, dropped onto it,
+    /// or loaded from the subtitles menu. They belong to the entry, not to
+    /// the process — `--sub` used to show one file over every entry.
+    pub sidecars: Vec<PathBuf>,
+    /// The one on screen, if any.
+    pub subtitle: Option<PathBuf>,
 }
 
 impl Entry {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            failed: false,
+            sidecars: Vec::new(),
+            subtitle: None,
+        }
+    }
+
+    /// Offer `sidecars` for this entry, keeping any it already has.
+    pub fn offer(&mut self, sidecars: impl IntoIterator<Item = PathBuf>) {
+        for path in sidecars {
+            if !self.sidecars.contains(&path) {
+                self.sidecars.push(path);
+            }
+        }
+    }
+
+    /// Add `sidecar` and show it.
+    pub fn attach(&mut self, sidecar: PathBuf) {
+        self.offer([sidecar.clone()]);
+        self.subtitle = Some(sidecar);
+    }
+
     /// What to show for it — the file name, not the whole path.
     pub fn label(&self) -> String {
         self.path
@@ -99,12 +129,24 @@ impl Playlist {
     pub fn extend<I: IntoIterator<Item = PathBuf>>(&mut self, paths: I) -> Option<usize> {
         let first = self.entries.len();
         for path in paths {
-            self.entries.push(Entry {
-                path,
-                failed: false,
-            });
+            self.entries.push(Entry::new(path));
         }
         (self.entries.len() > first).then_some(first)
+    }
+
+    /// The entry at `index`.
+    pub fn entry_mut(&mut self, index: usize) -> Option<&mut Entry> {
+        self.entries.get_mut(index)
+    }
+
+    /// The entry playing, if any.
+    pub fn current_entry(&self) -> Option<&Entry> {
+        self.entries.get(self.current?)
+    }
+
+    /// The entry playing, if any.
+    pub fn current_entry_mut(&mut self) -> Option<&mut Entry> {
+        self.entries.get_mut(self.current?)
     }
 
     /// Mark the entry playing, whatever it is.

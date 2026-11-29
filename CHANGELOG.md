@@ -10,6 +10,27 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **`parallax-player`: playback states and subtitles from the interface**
+  (#315, #316).
+  - The end of the last file is a state, not a dead end: Play shows, the
+    chrome stays up, Space or a seek rebuilds the file at the target (a seek
+    used to be sent to a finished pipeline: "this source cannot seek"), Esc
+    goes back to the start page.
+  - A track or output-device change resumes through the resume prompt's
+    hold → seek → release, so no moment of the opening is seen or heard, and
+    a paused film stays paused.
+  - A recent file on the start page opens even after a failed open (it was
+    queued behind the failed entry).
+  - Subtitles: a dropped or opened `.srt` attaches to the film playing
+    instead of stopping it; `film.srt`/`film.*.srt` beside a film are
+    offered in ⚙ → Subtitles, which also gains *Load from File…*; sidecars
+    belong to playlist entries (`--sub` attaches to the first). A sidecar is
+    no longer pushed into the engine's cue store: it is parsed off the
+    interface thread and looked up by media position, which fixes three bugs
+    the store had for a whole file — a 64-cue cap, drift after a seek or a
+    rate change, and no re-show on a backward seek. Latin-1 files load
+    (lossily) instead of failing.
+
 - **`parallax-player` keeps the screen awake and behaves as one application**
   (#312, #313). It holds an XDG-portal idle inhibition while a film plays
   (released on pause, at the end, on close) — anything longer than the blank

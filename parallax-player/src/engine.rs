@@ -75,8 +75,6 @@ pub struct Options {
     /// the right default, and the container's "default subtitle" flag is a
     /// hint about a language preference the player does not have (#279).
     pub subtitle_track: Option<u64>,
-    /// A `.srt` file to show instead of a container track.
-    pub sidecar: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -94,7 +92,6 @@ impl Default for Options {
             video_track: None,
             audio_track: None,
             subtitle_track: None,
-            sidecar: None,
         }
     }
 }
@@ -906,23 +903,6 @@ impl Engine {
                 LinkPolicy::DropNewest,
                 Some(8),
             )?;
-        }
-        if let Some(path) = &opts.sidecar {
-            match std::fs::read_to_string(path)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .and_then(|text| {
-                    parallax::subtitle::srt::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))
-                }) {
-                Ok(parsed) => {
-                    tracing::info!("{} cues from {}", parsed.len(), path.display());
-                    for cue in parsed {
-                        cues.push(cue);
-                    }
-                }
-                // A missing or malformed sidecar loses the subtitles, not the
-                // film.
-                Err(e) => tracing::warn!("{}: {e}", path.display()),
-            }
         }
 
         // Deep branch links decouple the two consumers: the demuxer emits in

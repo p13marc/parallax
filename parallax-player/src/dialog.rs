@@ -65,6 +65,29 @@ pub async fn show_in_files(path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// Ask for a subtitle file, for the film that is playing (#316).
+pub async fn open_subtitles() -> Result<Vec<PathBuf>, String> {
+    let request = OpenFileRequest::default()
+        .title("Load subtitles")
+        .multiple(false)
+        .modal(true)
+        .filter(FileFilter::new("SubRip subtitles").glob("*.srt"))
+        .filter(FileFilter::new("All files").glob("*"));
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("no file dialog available ({e})"))?
+        .response()
+        .map_err(|e| format!("the file dialog was closed ({e})"))?;
+
+    Ok(response
+        .uris()
+        .iter()
+        .filter_map(|uri| path_of(uri.as_str()))
+        .collect())
+}
+
 /// The local path a `file://` URI names.
 ///
 /// Anything else — a `http://` URI from a portal backend that offers remote

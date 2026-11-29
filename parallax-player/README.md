@@ -59,6 +59,18 @@ open):
 - **☰** — open, queue, snapshot, show in files, statistics, keyboard
   shortcuts, quit.
 
+At the end of the last file the picture stays up with Play showing: Space
+plays it again, a seek or a click on the bar starts it from there, Esc goes
+back to the start page. A track or output change rebuilds the pipeline where
+it was — paused if it was paused — without a moment of the opening.
+
+**Subtitles.** A SubRip file next to the film (`film.srt`, `film.en.srt`) is
+offered in ⚙ → Subtitles; opening or dropping a `.srt` while a film plays
+attaches it to that film and shows it; ⚙ → Subtitles → *Load from File…*
+asks for one. `--sub FILE.srt` attaches to the first file on the command
+line. A sidecar is timed against the film's own position, so seeking, speed
+and going backwards keep it in step.
+
 A file left part-way through (more than 10 s in, less than 95 % of the way)
 is remembered, and opening it again offers **Resume** or **Start Again**
 before anything plays. The position lives beside the recent-files list in
@@ -137,7 +149,7 @@ therefore the video, at wall rate.
 | `--video-track ID` | video track to play, by container id |
 | `--audio-track ID` | audio track to play, by container id |
 | `--subtitle-track ID` | subtitle track to show; none by default |
-| `--sub FILE.srt` | a SubRip file to show alongside the video |
+| `--sub FILE.srt` | a SubRip file to show over the first file |
 | `--exit-after N` | quit after N seconds, printing the summary |
 | `--new-window` | a separate player, rather than handing the files to the running one |
 

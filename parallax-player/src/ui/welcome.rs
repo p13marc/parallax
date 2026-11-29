@@ -70,7 +70,9 @@ pub fn welcome(player: &Player) -> Element<'_, Message> {
                     .spacing(12)
                     .align_y(Alignment::Center),
                 )
-                .on_press(Message::Enqueue(vec![entry.path.clone()]))
+                // Open, not Enqueue: after a failed open the playlist has a
+                // current entry, and an enqueue onto it started nothing (#315).
+                .on_press(Message::Open(vec![entry.path.clone()]))
                 .padding([6, 10])
                 .width(Length::Fill)
                 .style(style::menu_row),

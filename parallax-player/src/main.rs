@@ -16,11 +16,12 @@ mod inhibit;
 mod instance;
 mod playlist;
 mod recent;
+mod sidecar;
 mod snapshot;
 mod thumbnail;
 mod ui;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -408,7 +409,6 @@ impl Args {
             video_track: self.video_track,
             audio_track: self.audio_track,
             subtitle_track: self.subtitle_track,
-            sidecar: self.sidecar.clone(),
         }
     }
 }
@@ -613,6 +613,14 @@ enum Message {
     WaylandDisplay(Option<dnd::Display>),
     /// Another launch asked this instance to come to the front.
     Raise,
+    /// A sidecar finished parsing (#316).
+    SidecarLoaded(PathBuf, Result<Arc<sidecar::Sidecar>, String>),
+    /// Show this sidecar over the current entry.
+    ShowSidecar(PathBuf),
+    /// ⚙ → Subtitles → Load from File….
+    LoadSubtitles,
+    /// The subtitle dialog answered.
+    SubtitlesChosen(Result<Vec<PathBuf>, String>),
     /// Show no track of this kind.
     TrackOff(engine::TrackKind),
     /// Show or hide the keyboard shortcuts.
@@ -662,6 +670,13 @@ impl SeekState {
     }
 }
 
+/// Where a rebuilt pipeline picks up, and whether it plays from there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResumeAt {
+    at: u64,
+    play: bool,
+}
+
 struct Player {
     options: Options,
     engine: Option<Engine>,
@@ -694,7 +709,18 @@ struct Player {
     /// Changing the output device means building a new pipeline, and a
     /// pipeline that restarted from the beginning would be a worse answer
     /// than not offering the choice.
-    resume_at: Option<u64>,
+    resume_at: Option<ResumeAt>,
+    /// The file played to its end and nothing follows (#315): the engine is
+    /// kept so the last frame stays up, the transport shows Play, and Space
+    /// or a seek rebuilds it at the target.
+    ended: bool,
+    /// A paused rebuild resumes for one frame so the picture at the target
+    /// is on screen, then pauses again: this is the presented count to wait
+    /// past. The sound is hushed meanwhile (`hushed`).
+    repause_from: Option<u64>,
+    hushed: bool,
+    /// Parsed sidecars, by path (#316).
+    sidecars: HashMap<PathBuf, Arc<sidecar::Sidecar>>,
 
     position: ClockTime,
     paused: bool,
@@ -773,6 +799,10 @@ impl Player {
             subtitle_size: 22.0,
             audio_devices: Vec::new(),
             resume_at: None,
+            ended: false,
+            repause_from: None,
+            hushed: false,
+            sidecars: HashMap::new(),
             position: ClockTime::ZERO,
             paused: false,
             speed: 1.0,
@@ -802,10 +832,14 @@ impl Player {
                 .exit_after
                 .map(|s| Instant::now() + Duration::from_secs(s)),
         };
-        let task = if args.files.is_empty() {
+        // `--sub` goes through the same routing as a dropped `.srt`: it
+        // attaches to the first film on the command line.
+        let mut files = args.files;
+        files.extend(args.sidecar);
+        let task = if files.is_empty() {
             Task::none()
         } else {
-            Task::done(Message::Enqueue(args.files))
+            Task::done(Message::Enqueue(files))
         };
         (player, task)
     }
@@ -925,8 +959,111 @@ impl Player {
         self.resume_after = None;
         if let Some(engine) = &self.engine {
             engine.handle().resume();
+            // The rebuild was paused: run just long enough to put the frame
+            // at the target on screen — a paused sink holds the first fresh
+            // buffer rather than presenting it — and keep it quiet.
+            if self.repause_from.is_some() {
+                self.repause_from = Some(engine.mailbox.stats().presented);
+                self.hushed = true;
+                self.apply_volume_to(engine);
+            }
         }
         self.paused = false;
+    }
+
+    /// Hold the new pipeline, seek it to `at`, and start it only once the
+    /// seek has landed — so nothing of the opening is seen or heard. `play`
+    /// false pauses it again after one frame. The resume prompt and every
+    /// rebuild go through here (#315).
+    fn seek_held(&mut self, at: u64, play: bool) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        engine.handle().pause();
+        self.paused = true;
+        self.repause_from = (!play).then_some(0);
+        if at == 0 {
+            self.release_resume();
+            return;
+        }
+        self.seek.pending = Some(at);
+        self.seek.due = None;
+        self.seek.accurate = false;
+        self.dispatch_seek();
+        match self.seek.in_flight {
+            Some((seqnum, _)) => self.resume_after = Some((seqnum, Instant::now())),
+            None => self.release_resume(),
+        }
+    }
+
+    /// After the end, a seek rebuilds at its target instead of being sent to
+    /// a pipeline whose tasks have finished ("this source cannot seek").
+    fn restart_if_ended(&mut self, play: bool) -> Task<Message> {
+        if !self.ended {
+            return Task::none();
+        }
+        let Some(at) = self.seek.pending.take() else {
+            return Task::none();
+        };
+        self.seek = SeekState::default();
+        self.restart_at(at, play)
+    }
+
+    /// Rebuild the file that ended, at `at` (#315).
+    fn restart_at(&mut self, at: u64, play: bool) -> Task<Message> {
+        let Some(index) = self.playlist.current() else {
+            return Task::none();
+        };
+        self.ended = false;
+        self.resume_at = Some(ResumeAt { at, play });
+        self.play(index)
+    }
+
+    /// Parse `path` off the interface thread, unless it already is.
+    fn load_sidecar(&mut self, path: PathBuf) -> Task<Message> {
+        if self.sidecars.contains_key(&path) {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                let parsed = {
+                    let path = path.clone();
+                    tokio::task::spawn_blocking(move || sidecar::load(&path))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("the subtitle reader panicked: {e}")))
+                };
+                (path, parsed)
+            },
+            |(path, parsed)| Message::SidecarLoaded(path, parsed),
+        )
+    }
+
+    /// Route the subtitle files out of `paths` (#315, #316): attached to the
+    /// entry at `target` — the first new film, else the one playing — and
+    /// shown. What is left are films.
+    fn attach_subtitles(&mut self, paths: Vec<PathBuf>, target: Option<usize>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for path in paths {
+            let index = target.or(self.playlist.current());
+            match index.and_then(|i| self.playlist.entry_mut(i)) {
+                Some(entry) => {
+                    entry.attach(path.clone());
+                    // A container track and a sidecar at once would draw
+                    // both; the sidecar is what was just asked for.
+                    if self.options.subtitle_track.take().is_some()
+                        && index == self.playlist.current()
+                    {
+                        tasks.push(self.reopen_current());
+                    }
+                    tasks.push(self.load_sidecar(path));
+                }
+                None => self.note(
+                    Level::Warning,
+                    format!("{}: open a video first, then its subtitles", path.display()),
+                ),
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn source(&self) -> Option<&SourceDescription> {
@@ -999,31 +1136,77 @@ impl Player {
                 self.activity();
                 // A drop ends the drag: no separate "left" event follows it.
                 self.drop_hover = false;
-                let first = self.playlist.extend(paths);
+                let (subtitles, films): (Vec<_>, Vec<_>) =
+                    paths.into_iter().partition(|p| sidecar::is_subtitle(p));
+                let first = self.playlist.extend(films);
+                let attached = self.attach_subtitles(subtitles, first);
                 // A second file turns "repeat all" from a loop into a cycle.
                 self.sync_loop();
                 // Adding to an idle player starts it; adding to a playing one
                 // queues, which is what a drop onto a running film should do.
-                match (first, self.playlist.current()) {
+                let opened = match (first, self.playlist.current()) {
                     (Some(index), None) => self.open(index),
                     _ => Task::none(),
-                }
+                };
+                Task::batch([attached, opened])
             }
             Message::Open(paths) => {
                 self.activity();
                 self.drop_hover = false;
+                // Subtitles first, before anything is torn down: a dropped
+                // `.srt` used to stop the film and then fail to probe (#315).
+                let (subtitles, films): (Vec<_>, Vec<_>) =
+                    paths.into_iter().partition(|p| sidecar::is_subtitle(p));
                 // Played now rather than queued: opening a file while another
                 // plays and seeing nothing change looks like the open failed.
                 // Anything already queued stays queued, before it.
-                match self.playlist.extend(paths) {
+                let first = self.playlist.extend(films);
+                let attached = self.attach_subtitles(subtitles, first);
+                let opened = match first {
                     Some(index) => {
                         self.failures = 0;
                         self.sync_loop();
                         self.open(index)
                     }
                     None => Task::none(),
-                }
+                };
+                Task::batch([attached, opened])
             }
+            Message::SidecarLoaded(path, parsed) => {
+                match parsed {
+                    Ok(sidecar) => {
+                        tracing::info!("{} cues from {}", sidecar.len(), path.display());
+                        self.sidecars.insert(path, sidecar);
+                    }
+                    // A missing or malformed sidecar loses the subtitles, not
+                    // the film.
+                    Err(reason) => {
+                        self.note(Level::Warning, reason);
+                        if let Some(entry) = self.playlist.current_entry_mut()
+                            && entry.subtitle.as_ref() == Some(&path)
+                        {
+                            entry.subtitle = None;
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ShowSidecar(path) => {
+                self.activity();
+                self.menu = None;
+                self.attach_subtitles(vec![path], None)
+            }
+            Message::LoadSubtitles => {
+                self.menu = None;
+                Task::perform(dialog::open_subtitles(), Message::SubtitlesChosen)
+            }
+            Message::SubtitlesChosen(result) => match result {
+                Ok(paths) => self.attach_subtitles(paths, None),
+                Err(reason) => {
+                    self.note(Level::Warning, reason);
+                    Task::none()
+                }
+            },
             Message::PlayIndex(index) => {
                 self.activity();
                 self.failures = 0;
@@ -1078,6 +1261,11 @@ impl Player {
                 // Choosing the track already playing turns it off, which is
                 // how "no subtitles" is reachable without a separate control.
                 *slot = if *slot == Some(id) { None } else { Some(id) };
+                if kind == engine::TrackKind::Subtitle
+                    && let Some(entry) = self.playlist.current_entry_mut()
+                {
+                    entry.subtitle = None;
+                }
                 self.reopen_current()
             }
             Message::TrackOff(kind) => {
@@ -1087,7 +1275,13 @@ impl Player {
                     engine::TrackKind::Audio => &mut self.options.audio_track,
                     engine::TrackKind::Subtitle => &mut self.options.subtitle_track,
                 };
-                if slot.take().is_none() {
+                let had_track = slot.take().is_some();
+                if kind == engine::TrackKind::Subtitle
+                    && let Some(entry) = self.playlist.current_entry_mut()
+                {
+                    entry.subtitle = None;
+                }
+                if !had_track {
                     return Task::none();
                 }
                 self.reopen_current()
@@ -1121,6 +1315,9 @@ impl Player {
                 if self.resume_offer.is_some() {
                     return self.handle(Message::Resume(false));
                 }
+                if self.ended {
+                    return self.restart_at(0, true);
+                }
                 if let Some(engine) = &self.engine {
                     if self.paused {
                         engine.handle().resume();
@@ -1134,10 +1331,22 @@ impl Player {
             Message::SeekBy(secs) => {
                 self.activity();
                 self.seek_relative(secs);
-                Task::none()
+                self.restart_if_ended(true)
             }
             Message::StepBy(frames) => {
                 self.activity();
+                if self.ended {
+                    // A step is a paused gesture, after the end too.
+                    let Some(frame) = self
+                        .source()
+                        .and_then(|s| s.video.as_ref())
+                        .and_then(|v| v.frame_duration())
+                    else {
+                        return Task::none();
+                    };
+                    let target = step_target(self.step_origin(), frame, frames, self.duration());
+                    return self.restart_at(target, false);
+                }
                 self.step(frames)
             }
             Message::SeekTo(fraction) => {
@@ -1146,7 +1355,7 @@ impl Player {
                     let target = (fraction.clamp(0.0, 1.0) as f64 * total.nanos() as f64) as u64;
                     self.aim(target);
                 }
-                Task::none()
+                self.restart_if_ended(true)
             }
             Message::VolumeTo(db) => {
                 self.activity();
@@ -1225,6 +1434,11 @@ impl Player {
                 }
                 if self.fullscreen {
                     return self.handle(Message::ToggleFullscreen);
+                }
+                // After the end there is a nearer thing than the window: the
+                // start page, with the recent files (#315).
+                if self.ended {
+                    return self.stop_playback();
                 }
                 self.handle(Message::Quit)
             }
@@ -1386,14 +1600,7 @@ impl Player {
                     // Seek while still held, and play once it lands: resuming
                     // first would play the opening of the file for as long as
                     // the seek takes to reach the demuxer.
-                    self.seek.pending = Some(at);
-                    self.seek.due = None;
-                    self.seek.accurate = false;
-                    self.dispatch_seek();
-                    match self.seek.in_flight {
-                        Some((seqnum, _)) => self.resume_after = Some((seqnum, Instant::now())),
-                        None => self.release_resume(),
-                    }
+                    self.seek_held(at, true);
                 } else {
                     self.release_resume();
                 }
@@ -1551,8 +1758,17 @@ impl Player {
                 let left_at = recent::position_of(&self.recent, &request.path);
                 recent::remember(&request.path);
                 self.recent = recent::load();
-                if let Some(at) = self.resume_at.take() {
-                    self.aim(at);
+                // Subtitle files beside the film are offered in the menu, not
+                // shown: the film may well carry its own (#316).
+                let mut load = Task::none();
+                if let Some(entry) = self.playlist.entry_mut(request.index) {
+                    entry.offer(sidecar::detect(&request.path));
+                    if let Some(shown) = entry.subtitle.clone() {
+                        load = self.load_sidecar(shown);
+                    }
+                }
+                if let Some(ResumeAt { at, play }) = self.resume_at.take() {
+                    self.seek_held(at, play);
                 } else if request.offer
                     && let Some(at) = left_at
                     && let Some(engine) = &self.engine
@@ -1571,7 +1787,7 @@ impl Player {
                     let rate = self.speed;
                     self.set_speed(rate);
                 }
-                Task::none()
+                load
             }
             Err(e) => {
                 self.note(Level::Error, format!("{e:#}"));
@@ -1615,6 +1831,10 @@ impl Player {
             Some(next) => self.play(next),
             None => {
                 self.status = "end of playlist".into();
+                self.save_position();
+                self.ended = true;
+                // What the transport shows: Play, with the chrome up.
+                self.paused = true;
                 Task::none()
             }
         }
@@ -1687,6 +1907,9 @@ impl Player {
     fn reset_transport(&mut self) {
         self.position = ClockTime::ZERO;
         self.paused = false;
+        self.ended = false;
+        self.repause_from = None;
+        self.hushed = false;
         self.seek = SeekState::default();
         self.resume_offer = None;
         self.resume_after = None;
@@ -1724,6 +1947,28 @@ impl Player {
             .map(|clock| clock.now())
             .unwrap_or(ClockTime::NONE);
         self.cues = engine.cues.active(now);
+        if let Some(from) = self.repause_from
+            && engine.mailbox.stats().presented > from
+            && self.resume_after.is_none()
+        {
+            engine.handle().pause();
+            self.paused = true;
+            self.repause_from = None;
+            self.hushed = false;
+            // Fields, not `apply_volume_to`: `engine` borrows `self.engine`.
+            engine.set_volume(volume_factor(self.muted, self.volume_db));
+        }
+        // A sidecar is the whole file up front, so it is looked up against
+        // the media position — which a seek, a rate change and going
+        // backwards all keep honest (#316). Running time drifts from it.
+        if let Some(sidecar) = self
+            .playlist
+            .current_entry()
+            .and_then(|entry| entry.subtitle.as_ref())
+            .and_then(|path| self.sidecars.get(path))
+        {
+            self.cues = sidecar.active(self.position);
+        }
 
         let mut ended = false;
         let mut resumed = false;
@@ -1826,11 +2071,15 @@ impl Player {
         let Some(index) = self.playlist.current() else {
             return Task::none();
         };
-        self.resume_at = self
+        let at = self
             .seek
             .target()
             .or_else(|| self.position.to_option().map(|p| p.nanos()))
-            .filter(|at| *at > 0);
+            .unwrap_or(0);
+        // A paused film stays paused across a track or device change, and
+        // nothing of its opening is seen or heard on the way (#315).
+        let play = !self.paused && !self.ended;
+        self.resume_at = (at > 0 || !play).then_some(ResumeAt { at, play });
         self.play(index)
     }
 
@@ -2058,12 +2307,7 @@ impl Player {
     }
 
     fn apply_volume_to(&self, engine: &Engine) {
-        let factor = if self.muted {
-            0.0
-        } else {
-            10f32.powf(self.volume_db / 20.0)
-        };
-        engine.set_volume(factor);
+        engine.set_volume(volume_factor(self.muted || self.hushed, self.volume_db));
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -2367,6 +2611,15 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
 /// Always, unless something is actually playing: there is nothing to get out
 /// of the way of otherwise, and a paused player is a player someone is about
 /// to touch.
+/// The gain for a volume in dB, or silence.
+fn volume_factor(silent: bool, volume_db: f32) -> f32 {
+    if silent {
+        0.0
+    } else {
+        10f32.powf(volume_db / 20.0)
+    }
+}
+
 fn controls_visible(playing: bool, paused: bool, idle: Duration) -> bool {
     !playing || paused || idle < CONTROLS_LINGER
 }
@@ -2875,5 +3128,112 @@ mod tests {
                 .expect("--loop still parses")
                 .repeat
         );
+    }
+
+    /// #315: a dropped `.srt` stopped the film, then failed to probe.
+    #[test]
+    fn a_subtitle_file_attaches_to_the_film_instead_of_replacing_it() {
+        let mut player = idle_player();
+        let _ = player.update(Message::Open(vec!["film.mkv".into()]));
+        let seq = player.seq;
+        let _ = player.update(Message::Open(vec!["film.en.srt".into()]));
+        assert_eq!(
+            player.playlist.entries().len(),
+            1,
+            "no playlist entry for it"
+        );
+        assert_eq!(player.playlist.current(), Some(0));
+        assert_eq!(player.seq, seq, "nothing was torn down or re-probed");
+        let entry = player.playlist.current_entry().unwrap();
+        assert_eq!(
+            entry.subtitle.as_deref(),
+            Some(std::path::Path::new("film.en.srt"))
+        );
+        assert_eq!(entry.sidecars.len(), 1);
+    }
+
+    /// #316: `--sub` belonged to the process and showed over every entry.
+    #[test]
+    fn a_command_line_sub_attaches_to_the_first_film_only() {
+        let args = Args::try_parse_from(["parallax-player", "a.mp4", "b.mp4", "--sub", "a.srt"])
+            .expect("arguments parse");
+        let (mut player, _) = Player::boot(args.clone());
+        let mut files = args.files;
+        files.extend(args.sidecar);
+        let _ = player.update(Message::Enqueue(files));
+        let entries = player.playlist.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].subtitle.as_deref(),
+            Some(std::path::Path::new("a.srt"))
+        );
+        assert_eq!(entries[1].subtitle, None);
+    }
+
+    #[test]
+    fn a_subtitle_with_no_film_is_refused_and_said_so() {
+        let mut player = idle_player();
+        let _ = player.update(Message::Open(vec!["lonely.srt".into()]));
+        assert!(player.playlist.entries().is_empty());
+        assert!(
+            player
+                .notices
+                .iter()
+                .any(|n| n.text.contains("open a video first")),
+            "the user is told why nothing happened"
+        );
+    }
+
+    /// The end of the list with repeat off was a dead end: a Pause icon, a
+    /// seek that "cannot seek", no way back to the start page (#315).
+    #[test]
+    fn the_end_of_the_list_is_a_state_with_ways_out() {
+        let mut player = idle_player();
+        player.playlist.extend([PathBuf::from("a.mp4")]);
+        player.playlist.select(0);
+        let _ = player.advance();
+        assert!(player.ended);
+        assert!(player.paused, "the transport shows Play");
+        assert!(player.controls_visible(), "the chrome stays up");
+        assert!(!player.keeps_screen_awake());
+
+        // Space plays it again, from the start.
+        let _ = player.update(Message::TogglePause);
+        assert!(!player.ended);
+        assert!(matches!(player.stage, Stage::Probing(_)), "rebuilt");
+        assert_eq!(player.resume_at, Some(ResumeAt { at: 0, play: true }));
+    }
+
+    #[test]
+    fn seeking_after_the_end_rebuilds_at_the_target() {
+        let mut player = idle_player();
+        player.playlist.extend([PathBuf::from("a.mp4")]);
+        player.playlist.select(0);
+        let _ = player.advance();
+        player.position = ClockTime::from_secs(60);
+        let _ = player.update(Message::SeekBy(-10));
+        assert!(!player.ended);
+        assert_eq!(
+            player.resume_at,
+            Some(ResumeAt {
+                at: 50_000_000_000,
+                play: true
+            })
+        );
+        assert!(
+            player.seek.pending.is_none(),
+            "not sent to the finished pipeline"
+        );
+    }
+
+    #[test]
+    fn escape_after_the_end_goes_back_to_the_start_page() {
+        let mut player = idle_player();
+        player.playlist.extend([PathBuf::from("a.mp4")]);
+        player.playlist.select(0);
+        let _ = player.advance();
+        let _ = player.update(Message::Escape);
+        assert!(matches!(player.stage, Stage::Idle));
+        assert!(!player.ended);
     }
 }

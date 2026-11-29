@@ -169,12 +169,16 @@ pub fn options(player: &Player) -> Element<'_, Message> {
             .iter()
             .filter(|t| t.kind == TrackKind::Subtitle)
             .collect();
-        if !subtitles.is_empty() || player.options.sidecar.is_some() {
+        // Always offered: "Load from File…" has to be reachable for a film
+        // that has no subtitles of its own (#316).
+        {
             list = list.push(separator()).push(heading("Subtitles"));
             let current = player.options.subtitle_track;
+            let entry = player.playlist.current_entry();
+            let sidecar = entry.and_then(|e| e.subtitle.as_ref());
             list = list.push(choice(
                 "Off".into(),
-                current.is_none(),
+                current.is_none() && sidecar.is_none(),
                 Message::TrackOff(TrackKind::Subtitle),
             ));
             for track in subtitles {
@@ -184,6 +188,20 @@ pub fn options(player: &Player) -> Element<'_, Message> {
                     Message::SelectTrack(TrackKind::Subtitle, track.id),
                 ));
             }
+            for path in entry.map(|e| e.sidecars.as_slice()).unwrap_or_default() {
+                list = list.push(choice(
+                    crate::sidecar::label(path, entry.map(|e| e.path.as_path())),
+                    sidecar == Some(path),
+                    Message::ShowSidecar(path.clone()),
+                ));
+            }
+            list = list.push(
+                button(text("Load from File…").size(14))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(style::menu_row)
+                    .on_press(Message::LoadSubtitles),
+            );
             list = list.push(
                 row![
                     text("Text Size").size(14).width(Length::Fill),
