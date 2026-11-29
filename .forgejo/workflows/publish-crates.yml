@@ -1,6 +1,17 @@
 name: Publish crates
 on:
   workflow_dispatch:
+    inputs:
+      crate:
+        # The macros crate is a separate package, and the engine's manifest
+        # pins its version: a release that bumps it has to publish it first,
+        # and this lane could only ever publish the engine (#309).
+        description: which package to publish (the macros crate goes first when both changed)
+        type: choice
+        options:
+          - parallax-pipeline
+          - parallax-pipeline-macros
+        default: parallax-pipeline
 
 jobs:
   publish:
@@ -12,4 +23,4 @@ jobs:
         with:
           toolchain: "1.100"
       - run: cargo test --locked
-      - run: cargo publish --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - run: cargo publish -p "${{ inputs.crate || 'parallax-pipeline' }}" --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
