@@ -1415,7 +1415,7 @@ pub struct Mp4DemuxSource<R: Read + Seek + Send> {
     pending: Vec<Option<Mp4Sample>>,
     primed: bool,
     /// Restart from the top at EOS instead of ending (see [`with_loop`](Self::with_loop)).
-    looping: bool,
+    looping: crate::control::LoopControl,
     /// A Segment staged for the executor to emit on every pad before the
     /// next buffer (#265). The `with_loop` rewind is not a seek, so nothing
     /// else re-establishes the timeline at the lap boundary.
@@ -1467,7 +1467,7 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             reported: false,
             pending,
             primed: false,
-            looping: false,
+            looping: crate::control::LoopControl::new(false),
             staged_segment: None,
             trick_rate: 1.0,
             stop_ns: None,
@@ -1600,9 +1600,16 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
     /// from the bus instead (respond to `MessageKind::SegmentDone` with a
     /// non-flushing SEGMENT seek back to the start, #165).
     ///
+    /// The flag is also a live switch: [`control()`](crate::control::Controllable::control)
+    /// hands out a [`LoopControl`](crate::control::LoopControl) — clone it
+    /// before `start()` — that turns the loop on or off while the pipeline
+    /// runs. It is read only at the end of the file, so switching it off lets
+    /// the current lap finish, and switching it on after the demuxer has
+    /// already ended the stream changes nothing.
+    ///
     /// [`PipelineHandle::stop`]: crate::pipeline::PipelineHandle::stop
-    pub fn with_loop(mut self, looping: bool) -> Self {
-        self.looping = looping;
+    pub fn with_loop(self, looping: bool) -> Self {
+        self.looping.set_enabled(looping);
         self
     }
 
@@ -1652,6 +1659,15 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             video_pad,
             sample.buffer,
         )))
+    }
+}
+
+impl<R: Read + Seek + Send> crate::control::Controllable for Mp4DemuxSource<R> {
+    type Control = crate::control::LoopControl;
+
+    /// The live switch for [`with_loop`](Self::with_loop).
+    fn control(&self) -> Self::Control {
+        self.looping.clone()
     }
 }
 
@@ -1721,7 +1737,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
             .map(|(i, _)| i);
 
         let Some(i) = next else {
-            if self.looping {
+            if self.looping.is_enabled() {
                 // Rewind and keep going — one keyframe-snapped seek to zero,
                 // then re-prime the read-ahead on the next call.
                 self.demux.seek_all_to_time(0, SeekSnap::Before)?;

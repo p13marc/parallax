@@ -431,6 +431,7 @@ Every controllable element implements `Controllable`, so the accessor is always 
 | `ThrottleControl` | `Throttle::control()` | `set_rate(fps)`, `set_min_interval(d)` |
 | `JpegQualityControl` | `JpegEncoder::control()` | `set_quality(1..=100)` |
 | `ValveControl` | `Valve::control()` | `open()` / `close()` |
+| `LoopControl` | `Mp4DemuxSource::control()`, `MkvDemux::control()` `[mp4-demux]`/`[mkv-demux]` | `set_enabled(bool)`, `is_enabled()` — the `with_loop` gapless rewind, switchable while running. Read only at end of file: off mid-lap finishes the lap, on after the demuxer already ended changes nothing |
 | `GainControl` | `Gain::control()` | `set_factor(f)` / `set_db(db)`, `factor()` / `db()` |
 | `FlowStateHandle` | `Pipeline::monitor_link` | backpressure signalling to live sources |
 | `ZenohSinkHandle` | `ZenohSink::control()` `[zenoh]` | *read-only* except `request_keyframe()`: `has_viewers`, rise/fall edge counters, `samples_offered`/`bytes_offered` + their rates, `keyframes_sent`, `publish_errors` + its rate |

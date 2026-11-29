@@ -329,6 +329,82 @@ async fn mp4_demux_source_loops_at_eos() {
     handle.wait().await.unwrap();
 }
 
+/// The loop is a live switch: `LoopControl`, cloned before the run, turns it
+/// on mid-file (the stream carries on past the end) and off mid-lap (that lap
+/// finishes, then the stream ends). Driven through the `Demuxer` trait
+/// directly, so lap boundaries are exact rather than timing-dependent.
+#[cfg(feature = "mp4-demux")]
+#[test]
+fn mp4_demux_source_loop_switches_at_runtime() {
+    use parallax::control::Controllable;
+    use parallax::elements::Mp4DemuxSource;
+    use parallax::elements::demux::Mp4Demux;
+    use parallax::elements::mux::{Mp4Mux, Mp4MuxConfig, Mp4VideoTrackConfig};
+    use std::io::Cursor;
+
+    let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+    let sps = vec![0x67, 0x42, 0x00, 0x1f];
+    let pps = vec![0x68, 0xce, 0x3c, 0x80];
+    let video = mux
+        .add_video_track(Mp4VideoTrackConfig::h264(320, 240, &sps, &pps))
+        .unwrap();
+    for i in 0..4u64 {
+        mux.write_video_sample(
+            video,
+            &[0x00, 0x00, 0x00, 0x02, 0x65, 0xAA],
+            i * 100,
+            100,
+            true,
+        )
+        .unwrap();
+    }
+    let mp4_data = mux.finish().unwrap().into_inner();
+    let demux = Mp4Demux::new(Cursor::new(mp4_data.clone()), mp4_data.len() as u64).unwrap();
+    let mut source = Mp4DemuxSource::video_only(demux);
+    let control = source.control();
+    assert!(!control.is_enabled(), "off unless asked for");
+
+    /// Up to `limit` buffers' PTS in ms, and whether the stream ended.
+    fn pull(source: &mut impl Demuxer, limit: usize) -> (Vec<u64>, bool) {
+        let mut pts = Vec::new();
+        while pts.len() < limit {
+            match source.produce().expect("produce") {
+                DemuxerProduce::Routed(routed) => {
+                    for (_, buffer) in routed {
+                        pts.push(buffer.metadata().pts.nanos() / 1_000_000);
+                    }
+                }
+                DemuxerProduce::Eos => return (pts, true),
+                DemuxerProduce::WouldBlock => panic!("Mp4DemuxSource never blocks"),
+            }
+        }
+        (pts, false)
+    }
+
+    let (first, ended) = pull(&mut source, 2);
+    assert_eq!(first, [0, 100]);
+    assert!(!ended);
+
+    // On before the end: the 4-sample file keeps producing.
+    control.set_enabled(true);
+    let (looped, ended) = pull(&mut source, 10);
+    assert!(!ended, "a switched-on loop does not end: {looped:?}");
+    assert!(
+        looped.windows(2).filter(|w| w[1] < w[0]).count() >= 2,
+        "PTS wrapped at least twice: {looped:?}"
+    );
+
+    // Off mid-lap: the current lap plays out, then the stream ends.
+    control.set_enabled(false);
+    let (tail, ended) = pull(&mut source, 100);
+    assert!(ended, "a switched-off loop ends: {tail:?}");
+    assert!(tail.len() <= 4, "at most the rest of one lap: {tail:?}");
+    assert!(
+        tail.windows(2).all(|w| w[0] < w[1]),
+        "no further rewind once switched off: {tail:?}"
+    );
+}
+
 /// Runtime seek reaches a source-style demuxer: PipelineHandle::seek lands
 /// Mp4DemuxSource on the target GOP's keyframe and playback continues from
 /// there to EOS.

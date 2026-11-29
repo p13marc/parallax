@@ -24,6 +24,7 @@
 //! | [`EncoderControl`] | `H264Encoder`, `EncoderElement` | bitrate, GOP, QP, rate-control mode, frame skipping, keyframe requests |
 //! | [`EncoderStatsHandle`] | `H264Encoder`, `EncoderElement` | *read-only*: frames, bytes and rate-control drops, each as a counter **and** a rate, plus an encode-latency distribution |
 //! | [`KeyframeHandle`] | `…::keyframe_handle()` | force the next frame to be an IDR |
+//! | [`LoopControl`] | `Mp4DemuxSource`, `MkvDemux` | gapless loop at end of file, on / off |
 //! | [`ScaleControl`] | `VideoScale` | target resolution (`set_max_height`, `passthrough`) |
 //! | [`ThrottleControl`] | `Throttle` | framerate (drop-based; also auto-degrades on `Event::Qos` underflow, #184 — recovery stays app-driven through this handle) |
 //! | `JpegQualityControl` | `JpegEncoder` | JPEG quality 1..=100 |
@@ -127,6 +128,39 @@ impl KeyframeHandle {
     /// Custom encoder elements outside this crate may use it the same way.
     pub fn take(&self) -> bool {
         self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Cloneable switch for a file demuxer's gapless loop.
+///
+/// `Mp4DemuxSource` and `MkvDemux` read it at the end of the file: on, they
+/// rewind and keep producing (see their `with_loop`); off, they end the stream.
+/// It is read *only* there, so the two edges behave differently:
+///
+/// - switching it **off** mid-lap lets the current lap play out, then ends;
+/// - switching it **on** after the demuxer has already returned end-of-stream
+///   does nothing — that run is over, and the application decides what comes
+///   next (a player replays the file).
+///
+/// `with_loop(bool)` sets the initial value; the handle is how a running
+/// pipeline changes it — a repeat button, rather than a command-line flag.
+#[derive(Clone, Debug, Default)]
+pub struct LoopControl(Arc<AtomicBool>);
+
+impl LoopControl {
+    /// A switch starting in the given position.
+    pub fn new(enabled: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(enabled)))
+    }
+
+    /// Turn the loop on or off.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.0.store(enabled, Ordering::Release);
+    }
+
+    /// Whether the demuxer will rewind when it next reaches the end.
+    pub fn is_enabled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
 }
 

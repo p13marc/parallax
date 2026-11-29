@@ -437,7 +437,7 @@ pub struct MkvDemux<R: Read + Seek> {
     subtitle_pick: Option<u64>,
     /// Reusable frame to avoid a fresh allocation per block.
     frame: Frame,
-    looping: bool,
+    looping: crate::control::LoopControl,
     /// A Segment staged for the executor to emit on every pad before the
     /// next buffer (#265). The `with_loop` rewind is not a seek, so nothing
     /// else re-establishes the timeline at the lap boundary.
@@ -586,7 +586,7 @@ impl<R: Read + Seek> MkvDemux<R> {
             reported: false,
             subtitle_pick: None,
             frame: Frame::default(),
-            looping: false,
+            looping: crate::control::LoopControl::new(false),
             staged_segment: None,
             trick_rate: 1.0,
             video_resync: false,
@@ -709,8 +709,15 @@ impl<R: Read + Seek> MkvDemux<R> {
     /// [`SeekFlags::SEGMENT`](crate::event::SeekFlags::SEGMENT) seek loop
     /// from the bus instead (respond to `MessageKind::SegmentDone` with a
     /// non-flushing SEGMENT seek back to the start, #165).
-    pub fn with_loop(mut self, looping: bool) -> Self {
-        self.looping = looping;
+    ///
+    /// The flag is also a live switch: [`control()`](crate::control::Controllable::control)
+    /// hands out a [`LoopControl`](crate::control::LoopControl) — clone it
+    /// before `start()` — that turns the loop on or off while the pipeline
+    /// runs. It is read only at the end of the file, so switching it off lets
+    /// the current lap finish, and switching it on after the demuxer has
+    /// already ended the stream changes nothing.
+    pub fn with_loop(self, looping: bool) -> Self {
+        self.looping.set_enabled(looping);
         self
     }
 
@@ -1280,6 +1287,15 @@ impl<R: Read + Seek> MkvDemux<R> {
     }
 }
 
+impl<R: Read + Seek> crate::control::Controllable for MkvDemux<R> {
+    type Control = crate::control::LoopControl;
+
+    /// The live switch for [`with_loop`](Self::with_loop).
+    fn control(&self) -> Self::Control {
+        self.looping.clone()
+    }
+}
+
 impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
     fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
         self.bus = Some(bus);
@@ -1341,7 +1357,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
                 .next_frame(&mut self.frame)
                 .map_err(|e| Error::Config(format!("MKV read error: {e:?}")))?;
             if !more {
-                if self.looping {
+                if self.looping.is_enabled() {
                     self.file
                         .seek(0)
                         .map_err(|e| Error::Config(format!("MKV rewind failed: {e:?}")))?;

@@ -326,6 +326,62 @@ async fn mkv_video_only_loops_at_eos() {
     handle.wait().await.unwrap();
 }
 
+/// The loop is a live switch: `LoopControl`, cloned before the run, turns it
+/// on mid-file (the stream carries on past the end) and off mid-lap (that lap
+/// finishes, then the stream ends). Driven through the `Demuxer` trait
+/// directly, so lap boundaries are exact rather than timing-dependent.
+#[test]
+fn mkv_loop_switches_at_runtime() {
+    use parallax::control::Controllable;
+    use parallax::element::{Demuxer, DemuxerProduce};
+
+    /// Up to `limit` buffers' PTS in ms, and whether the stream ended.
+    fn pull(demux: &mut impl Demuxer, limit: usize) -> (Vec<u64>, bool) {
+        let mut pts = Vec::new();
+        for _ in 0..10_000 {
+            if pts.len() >= limit {
+                return (pts, false);
+            }
+            match demux.produce().expect("produce") {
+                DemuxerProduce::Routed(routed) => {
+                    for (_, buffer) in routed {
+                        pts.push(buffer.metadata().pts.nanos() / 1_000_000);
+                    }
+                }
+                DemuxerProduce::Eos => return (pts, true),
+                DemuxerProduce::WouldBlock => panic!("MkvDemux never blocks"),
+            }
+        }
+        panic!("produce() made no progress");
+    }
+
+    let mut demux = open(VP9_OPUS_WEBM).video_only();
+    let control = demux.control();
+    assert!(!control.is_enabled(), "off unless asked for");
+
+    let (_, ended) = pull(&mut demux, 3);
+    assert!(!ended);
+
+    // On before the end: the 10-frame file keeps producing.
+    control.set_enabled(true);
+    let (looped, ended) = pull(&mut demux, 25);
+    assert!(!ended, "a switched-on loop does not end: {looped:?}");
+    assert!(
+        looped.windows(2).any(|w| w[1] < w[0]),
+        "PTS wrapped: {looped:?}"
+    );
+
+    // Off mid-lap: the current lap plays out, then the stream ends.
+    control.set_enabled(false);
+    let (tail, ended) = pull(&mut demux, 100);
+    assert!(ended, "a switched-off loop ends: {tail:?}");
+    assert!(tail.len() <= 10, "at most the rest of one lap: {tail:?}");
+    assert!(
+        !tail.windows(2).any(|w| w[1] < w[0]),
+        "no further rewind once switched off: {tail:?}"
+    );
+}
+
 // ============================================================================
 // Cue-indexed seek (#158) — driving the Demuxer trait directly, so the
 // assertions are deterministic (no pipeline, no wall clock).

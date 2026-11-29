@@ -86,8 +86,8 @@ pub mod prelude {
     // clone-before-`start()` invariant that governs every handle here.
     pub use crate::control::{
         Controllable, EncodeLatency, EncoderControl, EncoderParams, EncoderStats,
-        EncoderStatsHandle, KeyframeHandle, RateControlMode, ScaleControl, ThrottleControl,
-        ValveControl,
+        EncoderStatsHandle, KeyframeHandle, LoopControl, RateControlMode, ScaleControl,
+        ThrottleControl, ValveControl,
     };
     pub use crate::element::{
         AsyncElementDyn, AsyncSink, AsyncSource, AsyncTransform, DynAsyncElement, Element, Output,
