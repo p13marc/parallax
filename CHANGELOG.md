@@ -10,6 +10,19 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **`parallax-player` keeps the screen awake and behaves as one application**
+  (#312, #313). It holds an XDG-portal idle inhibition while a film plays
+  (released on pause, at the end, on close) — anything longer than the blank
+  timeout used to go dark mid-scene. The window now has an application id
+  (`com.github.p13marc.ParallaxPlayer`: the Wayland `app_id`, the X11
+  `WM_CLASS`, and `StartupWMClass`), so the desktop matches it to its desktop
+  file — it was empty, giving a wrong icon and a second dock entry. A second
+  launch hands its files to the running player over the session bus
+  (`org.freedesktop.Application`) and exits, instead of opening another
+  window; `--new-window` opts out. The desktop file takes `%F` (one process
+  for a multi-file selection, not one per file) and adds
+  `video/quicktime`/`video/x-m4v`. The recent-files list is saved atomically.
+
 - **AC-3 plays** (#311). `MkvDemux` recognised `A_AC3` and declared no
   format for it, and the player mapped only E-AC-3 to a decoder, so the most
   common audio track in disc rips played as silence. AC-3 is now declared as

@@ -12,6 +12,8 @@ mod dialog;
 mod dnd;
 mod engine;
 mod headless;
+mod inhibit;
+mod instance;
 mod playlist;
 mod recent;
 mod snapshot;
@@ -380,6 +382,15 @@ struct Args {
     /// the run, so a headless box can prove playback works and measure it.
     #[arg(long)]
     exit_after: Option<u64>,
+
+    /// Open a separate player rather than handing the files to the one
+    /// already running.
+    ///
+    /// By default a second launch passes its files to the first over the
+    /// session bus and exits (#313) — what the file manager's "Open" expects.
+    /// `--exit-after` implies this: a timed run must measure itself.
+    #[arg(long)]
+    new_window: bool,
 }
 
 impl Args {
@@ -428,6 +439,33 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // The session bus and the idle portal want a runtime that lives as long
+    // as the window, and the name has to be settled *before* there is one:
+    // a launch that hands its files over must not flash a window first.
+    // Iced brings its own runtime, but only once `run` is called. One worker
+    // is plenty — this carries a handful of D-Bus messages.
+    let bus_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("player-bus")
+        .enable_all()
+        .build()?;
+    let _instance = if args.new_window || args.exit_after.is_some() {
+        None
+    } else {
+        match instance::claim(&bus_runtime, &args.files) {
+            instance::Claim::Primary(connection) => Some(connection),
+            instance::Claim::Forwarded => {
+                tracing::info!("handed over to the running player");
+                return Ok(());
+            }
+            instance::Claim::Alone(why) => {
+                tracing::debug!("running on our own: {why}");
+                None
+            }
+        }
+    };
+    inhibit::start(&bus_runtime);
+
     // `view` goes through a closure: as a bare method reference its elided
     // lifetime does not satisfy Iced's higher-ranked `ViewFn` bound.
     iced::application(
@@ -451,6 +489,13 @@ fn main() -> anyhow::Result<()> {
         // Closing goes through `Message::Quit`, which saves where the file
         // was left first.
         exit_on_close_request: false,
+        // Without it the Wayland `app_id` and the X11 `WM_CLASS` were empty
+        // and the desktop could not match the window to its desktop file:
+        // wrong icon, a second dock entry (#313).
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: instance::APP_ID.to_string(),
+            ..Default::default()
+        },
         ..iced::window::Settings::default()
     })
     .run()?;
@@ -566,6 +611,8 @@ enum Message {
     WindowOpened(Size),
     /// The window's Wayland display, when it is on Wayland (drops need it).
     WaylandDisplay(Option<dnd::Display>),
+    /// Another launch asked this instance to come to the front.
+    Raise,
     /// Show no track of this kind.
     TrackOff(engine::TrackKind),
     /// Show or hide the keyboard shortcuts.
@@ -926,7 +973,14 @@ impl Player {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         self.refresh_chrome();
+        inhibit::want(self.keeps_screen_awake());
         task
+    }
+
+    /// Whether a film is actually playing: not paused, not waiting on the
+    /// resume prompt, not between files (#312).
+    fn keeps_screen_awake(&self) -> bool {
+        matches!(self.stage, Stage::Playing) && !self.paused && self.resume_offer.is_none()
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -1298,6 +1352,9 @@ impl Player {
                 self.wayland = display;
                 Task::none()
             }
+            // Best effort: Wayland compositors refuse focus to a window that
+            // asks for it unprompted, and show it as wanting attention.
+            Message::Raise => iced::window::latest().and_then(iced::window::gain_focus),
             Message::ToggleShortcuts => {
                 self.activity();
                 self.show_shortcuts = !self.show_shortcuts;
@@ -2108,6 +2165,14 @@ impl Player {
         if let Some(mailbox) = self.mailbox() {
             subs.push(parallax_iced::frames(mailbox).map(|_| Message::Frame));
         }
+        // Files another launch handed over (#313). Ends at once in a player
+        // that is not the session's instance.
+        subs.push(
+            Subscription::run(instance::requests).map(|request| match request {
+                instance::Request::Open(files) => Message::Open(files),
+                instance::Request::Activate => Message::Raise,
+            }),
+        );
         Subscription::batch(subs)
     }
 }

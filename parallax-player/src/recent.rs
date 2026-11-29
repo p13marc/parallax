@@ -101,9 +101,21 @@ fn save(entries: &[Entry]) {
         tracing::debug!("could not create {}: {e}", dir.display());
         return;
     }
-    if let Err(e) = std::fs::write(&store, text) {
+    if let Err(e) = write_atomically(&store, text.as_bytes()) {
         tracing::debug!("could not write {}: {e}", store.display());
     }
+}
+
+/// Replace `path` with `bytes` so that a reader sees the old list or the new
+/// one, never half of either (#313): `fs::write` truncates first, so a player
+/// that loaded while another saved could read an empty list and save *that*.
+/// The temporary is per-process, so two writers never share one.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Record that a file was opened, moving it to the front. Where it was left

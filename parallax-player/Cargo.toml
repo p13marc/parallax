@@ -59,7 +59,12 @@ ashpd = { version = "0.14", default-features = false, features = [
     "file_chooser",
     # "Show in Files": the portal opens the folder with the file selected.
     "open_uri",
+    # Keeping the screen awake while a film plays (#312).
+    "inhibit",
 ] }
+# One player per session (#313): serving `org.freedesktop.Application`. The
+# same zbus ashpd already builds, with the same features — no new crate.
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
 # Drag-and-drop on Wayland (`src/dnd.rs`), which winit does not implement: a
 # data device of our own on the window's connection. Both are already in the
 # tree at these versions — sctk 0.20 through Iced's clipboard, wayland-backend

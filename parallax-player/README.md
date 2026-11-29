@@ -64,6 +64,14 @@ is remembered, and opening it again offers **Resume** or **Start Again**
 before anything plays. The position lives beside the recent-files list in
 `$XDG_STATE_HOME/parallax-player/recent`.
 
+There is one player per session. A second launch — opening files from the
+file manager while it plays — hands them to the running player over the
+session bus (`org.freedesktop.Application` at
+`com.github.p13marc.ParallaxPlayer`, the window's app id too) and exits;
+`--new-window` and `--exit-after` opt out. While a film plays the player holds
+an idle inhibition through the XDG portal, so the screen does not blank; it
+is released on pause, at the end and on close.
+
 The icons are Material Symbols (Apache 2.0), embedded from `assets/icons/`.
 
 ## Seek previews
@@ -131,6 +139,7 @@ therefore the video, at wall rate.
 | `--subtitle-track ID` | subtitle track to show; none by default |
 | `--sub FILE.srt` | a SubRip file to show alongside the video |
 | `--exit-after N` | quit after N seconds, printing the summary |
+| `--new-window` | a separate player, rather than handing the files to the running one |
 
 ## The machine-readable summary
 

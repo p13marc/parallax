@@ -4696,6 +4696,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wayland-backend",
+ "zbus",
 ]
 
 [[package]]
