@@ -625,23 +625,39 @@ fn hw_decoder(
 /// The decoder's output format decides the ALSA configuration, so no
 /// conversion sits in between. The sink also provides the pipeline clock at
 /// priority 150 — once this branch exists, video paces off audio hardware.
-fn audio_branch(opts: &Options, audio: Option<&AudioStream>) -> Option<(AudioDec, AlsaSink)> {
+/// The audio decoder and sink for `audio`, if it is to be heard.
+///
+/// `Ok(None)` is "no sound was asked for, or the file has none"; `Err` is
+/// "there is a track and it cannot be played", with the reason — which the
+/// player shows, because a film that plays silently with the cause in a log
+/// nobody reads looks like a broken player (#317).
+fn audio_branch(
+    opts: &Options,
+    audio: Option<&AudioStream>,
+) -> Result<Option<(AudioDec, AlsaSink)>, String> {
     if !opts.audio {
-        return None;
+        return Ok(None);
     }
-    let stream = audio?;
+    let Some(stream) = audio else {
+        return Ok(None);
+    };
 
     let (decoder, alsa_sample_format) = match &stream.codec {
         AudioCodecKind::Aac => {
-            let asc = stream.extradata.as_ref()?;
+            let asc = stream
+                .extradata
+                .as_ref()
+                .ok_or("the AAC track has no decoder configuration")?;
             match AacDecoder::from_asc(asc) {
                 Ok(d) => (
                     AudioDec::Aac(AudioDecoderElement::new(d)),
                     AlsaSampleFormat::F32LE,
                 ),
                 Err(e) => {
-                    tracing::warn!("audio decoder unavailable ({e}) — video only");
-                    return None;
+                    return Err(format!(
+                        "the {} decoder could not start ({e})",
+                        stream.codec
+                    ));
                 }
             }
         }
@@ -654,21 +670,28 @@ fn audio_branch(opts: &Options, audio: Option<&AudioStream>) -> Option<(AudioDec
                     AlsaSampleFormat::S16LE,
                 ),
                 Err(e) => {
-                    tracing::warn!("audio decoder unavailable ({e}) — video only");
-                    return None;
+                    return Err(format!(
+                        "the {} decoder could not start ({e})",
+                        stream.codec
+                    ));
                 }
             }
         }
         AudioCodecKind::Vorbis => {
-            let private = stream.extradata.as_ref()?;
+            let private = stream
+                .extradata
+                .as_ref()
+                .ok_or("the Vorbis track has no codec headers")?;
             match VorbisDecoder::from_codec_private(private) {
                 Ok(d) => (
                     AudioDec::Vorbis(AudioDecoderElement::new(d)),
                     AlsaSampleFormat::F32LE,
                 ),
                 Err(e) => {
-                    tracing::warn!("audio decoder unavailable ({e}) — video only");
-                    return None;
+                    return Err(format!(
+                        "the {} decoder could not start ({e})",
+                        stream.codec
+                    ));
                 }
             }
         }
@@ -681,15 +704,14 @@ fn audio_branch(opts: &Options, audio: Option<&AudioStream>) -> Option<(AudioDec
                     AlsaSampleFormat::S16LE,
                 ),
                 Err(e) => {
-                    tracing::warn!("audio decoder unavailable ({e}) — video only");
-                    return None;
+                    return Err(format!(
+                        "the {} decoder could not start ({e})",
+                        stream.codec
+                    ));
                 }
             }
         }
-        other => {
-            tracing::warn!("audio track is {other} — decode not wired up yet, video only");
-            return None;
-        }
+        other => return Err(format!("{other} audio is not supported")),
     };
 
     let (sample_rate, channels) = match decoder {
@@ -706,14 +728,11 @@ fn audio_branch(opts: &Options, audio: Option<&AudioStream>) -> Option<(AudioDec
         ..AlsaFormat::default()
     };
     match AlsaSink::new(&opts.audio_device, format) {
-        Ok(sink) => Some((decoder, sink)),
-        Err(e) => {
-            tracing::warn!(
-                "audio device '{}' unavailable ({e}) — video only",
-                opts.audio_device
-            );
-            None
-        }
+        Ok(sink) => Ok(Some((decoder, sink))),
+        Err(e) => Err(format!(
+            "the audio device '{}' is unavailable ({e})",
+            opts.audio_device
+        )),
     }
 }
 
@@ -748,10 +767,13 @@ pub struct Engine {
     dropped: Arc<AtomicU64>,
     /// The subtitle cues on screen, for the host to draw (#279).
     ///
-    /// Always present, even with no subtitle track: a sidecar `.srt` fills
-    /// the same store, and a host that had to ask whether it exists would
-    /// have two code paths for one job.
+    /// Always present, even with no subtitle track, so the host has one code
+    /// path. Sidecar files do not come through here since #316: the player
+    /// looks them up by media position itself.
     pub cues: Arc<parallax::subtitle::CueTrack>,
+    /// Why the file plays without sound, when it has a track that cannot be
+    /// heard — for the player to say (#317).
+    pub audio_problem: Option<String>,
     /// Which decoder actually won — hardware or software, and which one.
     ///
     /// The choice is made once and then consumed by `add_filter`, so it has
@@ -777,11 +799,16 @@ impl Engine {
             source,
             description,
         } = probed;
-        let audio = audio_branch(opts, description.audio.as_ref());
+        let (audio, audio_problem) = match audio_branch(opts, description.audio.as_ref()) {
+            Ok(audio) => (audio, None),
+            Err(why) => {
+                tracing::warn!("{why} — video only");
+                (None, Some(why))
+            }
+        };
 
         let mut pipeline = Pipeline::new();
-        // Set when a container track is routed to the subtitle pad; a sidecar
-        // file fills the same store without one.
+        // Set when a container track is routed to the subtitle pad.
         let mut subtitle_routed = false;
         let dropped = Arc::new(AtomicU64::new(0));
         pipeline
@@ -886,8 +913,7 @@ impl Engine {
         let snk = pipeline.add_async_sink("display", sink);
 
         // Subtitles (#279). The branch exists only when a track was asked
-        // for; the cue store exists either way, because a sidecar `.srt`
-        // fills the same one.
+        // for; the cue store exists either way, so the host reads one.
         let subtitles = parallax::elements::AppSubtitleSink::new();
         let cues = subtitles.cues();
         if subtitle_routed {
@@ -959,6 +985,7 @@ impl Engine {
             bus,
             mailbox,
             cues,
+            audio_problem,
             volume,
             source,
             dropped,

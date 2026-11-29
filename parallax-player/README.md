@@ -74,7 +74,11 @@ and going backwards keep it in step.
 A file left part-way through (more than 10 s in, less than 95 % of the way)
 is remembered, and opening it again offers **Resume** or **Start Again**
 before anything plays. The position lives beside the recent-files list in
-`$XDG_STATE_HOME/parallax-player/recent`.
+`$XDG_STATE_HOME/parallax-player/recent`, and is written every 30 s while a
+film plays, so a crash or a logout does not lose it. Volume, mute, speed,
+subtitle size, repeat and the window's size are remembered in `settings`
+in the same directory; a command-line flag wins over what was remembered.
+A key that changes one of them leaves a short readout on screen.
 
 There is one player per session. A second launch — opening files from the
 file manager while it plays — hands them to the running player over the

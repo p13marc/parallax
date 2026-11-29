@@ -26,7 +26,6 @@ use parallax::clock::ClockTime;
 use crate::{Message, Player};
 
 pub use chrome::TOP_STRIP;
-#[cfg(test)]
 pub use menus::speed_label;
 pub use welcome::welcome;
 
@@ -94,6 +93,9 @@ pub fn overlay(player: &Player) -> Element<'_, Message> {
     }
     if player.drop_hover {
         layers = layers.push(panels::drop_target());
+    }
+    if let Some(label) = player.osd_label() {
+        layers = layers.push(panels::osd(label));
     }
     // Topmost, so an edge is an edge whatever is drawn under it.
     if !player.fullscreen {

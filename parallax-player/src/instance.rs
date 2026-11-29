@@ -168,6 +168,44 @@ async fn forward(connection: &zbus::Connection, files: &[PathBuf]) -> zbus::Resu
     Ok(())
 }
 
+/// Tell the desktop that the player could not start (#317).
+///
+/// Launched from the dock, stderr goes nowhere and a failure looks like
+/// nothing happened. Skipped when stderr is a terminal: whoever is there has
+/// already read the error.
+pub fn notify_failure(runtime: &Runtime, summary: &str, body: &str) {
+    use std::io::IsTerminal;
+    if std::io::stderr().is_terminal() {
+        return;
+    }
+    let sent = runtime.block_on(async {
+        let connection = zbus::Connection::session().await?;
+        let hints: HashMap<&str, Variant<'_>> = HashMap::new();
+        connection
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "Parallax Player",
+                    0u32,
+                    APP_ID,
+                    summary,
+                    body,
+                    Vec::<&str>::new(),
+                    hints,
+                    -1i32,
+                ),
+            )
+            .await?;
+        zbus::Result::Ok(())
+    });
+    if let Err(e) = sent {
+        tracing::debug!("could not post the failure notification: {e}");
+    }
+}
+
 /// A `file://` URI for `path`, made absolute against this process's
 /// working directory. The inverse of [`crate::dialog::path_of`].
 pub fn file_uri(path: &Path) -> String {

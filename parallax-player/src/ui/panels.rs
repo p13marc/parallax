@@ -344,3 +344,21 @@ pub fn drop_target<'a>() -> Element<'a, Message> {
     .height(Length::Fill)
     .into()
 }
+
+/// The transient readout a key press leaves (#317): "Volume 70 %",
+/// "1.5×", "Repeat one". Under the top strip, centred, out of the way of the
+/// transport.
+pub fn osd(label: &str) -> Element<'_, Message> {
+    container(
+        container(text(label.to_owned()).size(18))
+            .padding([10, 18])
+            .style(style::toast(false)),
+    )
+    .padding(iced::Padding {
+        top: 72.0,
+        ..iced::Padding::ZERO
+    })
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .into()
+}

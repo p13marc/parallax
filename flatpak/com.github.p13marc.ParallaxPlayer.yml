@@ -30,6 +30,9 @@ finish-args:
   # snapshots (#283) as a PNG *beside the source file*, so it needs real,
   # writable access to where media lives.
   - --filesystem=home
+  # A startup failure is a desktop notification, not only a line on a stderr
+  # nobody reads when the player is launched from the dock (#317).
+  - --talk-name=org.freedesktop.Notifications
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin

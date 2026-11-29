@@ -10,6 +10,18 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **`parallax-player` remembers, shows and says** (#317). Volume, mute,
+  speed, subtitle size, repeat and window size persist in
+  `$XDG_STATE_HOME/parallax-player/settings` (command-line flags win), and
+  the resume point is written every 30 s while playing rather than only on
+  quit or a switch. Volume, mute, speed, repeat and subtitle-size keys leave
+  a transient readout. A film that plays without sound says why ("No sound:
+  the audio device 'x' is unavailable", "No sound: … audio is not
+  supported") instead of only logging it. The window title is the film's
+  name, then "Parallax Player", not codec details. A player that cannot open
+  its window posts a desktop notification when not started from a terminal
+  (the Flatpak gains `--talk-name=org.freedesktop.Notifications` for it).
+
 - **`parallax-player`: playback states and subtitles from the interface**
   (#315, #316).
   - The end of the last file is a state, not a dead end: Play shows, the

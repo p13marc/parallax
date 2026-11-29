@@ -16,6 +16,7 @@ mod inhibit;
 mod instance;
 mod playlist;
 mod recent;
+mod settings;
 mod sidecar;
 mod snapshot;
 mod thumbnail;
@@ -64,6 +65,15 @@ const CHROME_FADE: Duration = Duration::from_millis(150);
 /// The window the player opens with, and the smallest it may be made — 16:9,
 /// and wide enough that the bottom bar's buttons still fit beside a title.
 const WINDOW_SIZE: Size = Size::new(1280.0, 720.0);
+
+/// How long a key's readout stays on screen.
+const OSD_FOR: Duration = Duration::from_millis(1200);
+
+/// How long the settings must be still before they are written.
+const SETTINGS_SETTLE: Duration = Duration::from_secs(1);
+
+/// How often the resume point is written while a film plays.
+const POSITION_SAVE_EVERY: Duration = Duration::from_secs(30);
 const WINDOW_MIN: Size = Size::new(360.0, 202.0);
 
 /// A popover the chrome can open. One at a time.
@@ -465,11 +475,16 @@ fn main() -> anyhow::Result<()> {
         }
     };
     inhibit::start(&bus_runtime);
+    let saved = settings::load();
+    let window_size = saved
+        .window
+        .map(|(w, h)| Size::new(w, h))
+        .unwrap_or(WINDOW_SIZE);
 
     // `view` goes through a closure: as a bare method reference its elided
     // lifetime does not satisfy Iced's higher-ranked `ViewFn` bound.
-    iced::application(
-        move || Player::boot(args.clone()),
+    let run = iced::application(
+        move || Player::boot(args.clone(), Some(saved.clone())),
         Player::update,
         Player::view,
     )
@@ -479,7 +494,7 @@ fn main() -> anyhow::Result<()> {
     // higher-ranked over the state's lifetime and cannot infer it from `_`.
     .theme(|_: &Player| Theme::Dark)
     .window(iced::window::Settings {
-        size: WINDOW_SIZE,
+        size: window_size,
         min_size: Some(WINDOW_MIN),
         // Borderless, as Showtime is: the picture runs to the window's edge,
         // and the top band of the chrome is the title bar — it drags, it
@@ -498,7 +513,17 @@ fn main() -> anyhow::Result<()> {
         },
         ..iced::window::Settings::default()
     })
-    .run()?;
+    .run();
+    if let Err(e) = run {
+        // From the dock, stderr goes nowhere: a player that cannot open a
+        // window must say so somewhere a person will see (#317).
+        instance::notify_failure(
+            &bus_runtime,
+            "Parallax Player could not start",
+            &format!("{e}"),
+        );
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -714,6 +739,21 @@ struct Player {
     /// kept so the last frame stays up, the transport shows Play, and Space
     /// or a seek rebuilds it at the target.
     ended: bool,
+    /// The transient readout a key press leaves, and when (#317).
+    osd: Option<(String, Instant)>,
+    /// Whether this player remembers its settings; off in the tests.
+    persist: bool,
+    /// The settings as last observed, saved and changed — saving waits until
+    /// they have been still for `SETTINGS_SETTLE`, so dragging the volume or
+    /// the window writes once, not per tick.
+    settings_seen: settings::Settings,
+    settings_saved: settings::Settings,
+    settings_touched: Instant,
+    /// The window's size the last time it was a window, not fullscreen.
+    windowed_size: Option<Size>,
+    /// When the resume position was last written; it is written every
+    /// `POSITION_SAVE_EVERY` while playing, not only on quit (#317).
+    position_saved: Instant,
     /// A paused rebuild resumes for one frame so the picture at the target
     /// is on screen, then pauses again: this is the presented count to wait
     /// past. The sound is hushed meanwhile (`hushed`).
@@ -781,8 +821,14 @@ struct Player {
 }
 
 impl Player {
-    fn boot(args: Args) -> (Self, Task<Message>) {
+    /// `saved` is what the last run left (#317); `None` is a player that
+    /// neither reads nor writes it, which is what the tests use.
+    fn boot(args: Args, saved: Option<settings::Settings>) -> (Self, Task<Message>) {
+        let persist = saved.is_some();
+        let saved = saved.unwrap_or_default();
         let mut playlist = Playlist::default();
+        playlist.repeat = saved.repeat;
+        // The command line wins over what was remembered.
         if args.repeat {
             playlist.repeat = playlist::Repeat::One;
         }
@@ -796,19 +842,26 @@ impl Player {
             show_playlist: false,
             recent: recent::load(),
             cues: Vec::new(),
-            subtitle_size: 22.0,
+            subtitle_size: saved.subtitle_size,
             audio_devices: Vec::new(),
             resume_at: None,
             ended: false,
+            osd: None,
+            persist,
+            settings_seen: saved.clone(),
+            settings_saved: saved.clone(),
+            settings_touched: Instant::now(),
+            windowed_size: saved.window.map(|(w, h)| Size::new(w, h)),
+            position_saved: Instant::now(),
             repause_from: None,
             hushed: false,
             sidecars: HashMap::new(),
             position: ClockTime::ZERO,
             paused: false,
-            speed: 1.0,
+            speed: saved.speed,
             seek: SeekState::default(),
-            volume_db: 0.0,
-            muted: false,
+            volume_db: saved.volume_db,
+            muted: saved.muted,
             fullscreen: false,
             show_stats: false,
             show_shortcuts: false,
@@ -844,10 +897,67 @@ impl Player {
         (player, task)
     }
 
+    /// The film's name, then the application's — not codec details (#317).
     fn title(&self) -> String {
         match &self.engine {
-            Some(engine) => format!("{} — parallax", engine.source.summary()),
-            None => "parallax".into(),
+            Some(_) => format!("{} — Parallax Player", self.media_title()),
+            None => "Parallax Player".into(),
+        }
+    }
+
+    /// The readout on screen now, if one is.
+    pub fn osd_label(&self) -> Option<&str> {
+        let (label, at) = self.osd.as_ref()?;
+        (self.now.saturating_duration_since(*at) < OSD_FOR).then_some(label.as_str())
+    }
+
+    fn flash(&mut self, label: impl Into<String>) {
+        self.osd = Some((label.into(), Instant::now()));
+    }
+
+    fn flash_volume(&mut self) {
+        let label = if self.muted {
+            "Muted".to_string()
+        } else {
+            format!(
+                "Volume {:.0} %",
+                volume_factor(false, self.volume_db) * 100.0
+            )
+        };
+        self.flash(label);
+    }
+
+    /// What the next run starts from.
+    fn settings(&self) -> settings::Settings {
+        settings::Settings {
+            volume_db: self.volume_db,
+            muted: self.muted,
+            speed: self.speed,
+            subtitle_size: self.subtitle_size,
+            repeat: self.playlist.repeat,
+            window: self.windowed_size.map(|s| (s.width, s.height)),
+        }
+    }
+
+    /// Save the settings once they have stopped changing — or now, on the
+    /// way out.
+    fn remember_settings(&mut self, now: bool) {
+        if !self.persist {
+            return;
+        }
+        let current = self.settings();
+        if current != self.settings_seen {
+            self.settings_seen = current.clone();
+            self.settings_touched = Instant::now();
+            if !now {
+                return;
+            }
+        }
+        if current != self.settings_saved
+            && (now || self.settings_touched.elapsed() >= SETTINGS_SETTLE)
+        {
+            settings::save(&current);
+            self.settings_saved = current;
         }
     }
 
@@ -1244,6 +1354,7 @@ impl Player {
                 self.activity();
                 self.playlist.repeat = self.playlist.repeat.next();
                 self.sync_loop();
+                self.flash(self.playlist.repeat.label());
                 Task::none()
             }
             Message::TogglePlaylist => {
@@ -1300,6 +1411,16 @@ impl Player {
             Message::TornDown => self.torn_down(),
             Message::Probed(seq, result) => self.build(seq, result),
             Message::Tick => {
+                self.remember_settings(false);
+                // A crash or a logout used to lose where the film was: the
+                // position was written only on quit or on a switch (#317).
+                if matches!(self.stage, Stage::Playing)
+                    && !self.paused
+                    && self.position_saved.elapsed() >= POSITION_SAVE_EVERY
+                {
+                    self.position_saved = Instant::now();
+                    self.save_position();
+                }
                 let task = self.poll();
                 if self.deadline.is_some_and(|at| Instant::now() >= at) {
                     self.report();
@@ -1375,12 +1496,14 @@ impl Player {
                 // hear it.
                 self.muted = false;
                 self.apply_volume();
+                self.flash_volume();
                 Task::none()
             }
             Message::ToggleMute => {
                 self.activity();
                 self.muted = !self.muted;
                 self.apply_volume();
+                self.flash_volume();
                 Task::none()
             }
             Message::ToggleFullscreen => {
@@ -1401,6 +1524,7 @@ impl Player {
                     .find(|s| *s > self.speed + 1e-6)
                     .unwrap_or(SPEEDS[0]);
                 self.set_speed(next);
+                self.flash(format!("Speed {}", ui::speed_label(next)));
                 Task::none()
             }
             Message::SpeedTo(rate) => {
@@ -1467,6 +1591,7 @@ impl Player {
             Message::SubtitleSize(delta) => {
                 self.activity();
                 self.subtitle_size = (self.subtitle_size + delta).clamp(12.0, 64.0);
+                self.flash(format!("Subtitle size {:.0}", self.subtitle_size));
                 Task::none()
             }
             Message::ScrubHover(x) => {
@@ -1556,6 +1681,10 @@ impl Player {
             Message::WindowMenu => iced::window::latest().and_then(iced::window::show_system_menu),
             Message::Resized(size) => {
                 self.window_size = size;
+                // Fullscreen is not a size to come back to.
+                if !self.fullscreen {
+                    self.windowed_size = Some(size);
+                }
                 Task::none()
             }
             Message::WindowOpened(size) => {
@@ -1608,6 +1737,7 @@ impl Player {
             }
             Message::Quit => {
                 self.save_position();
+                self.remember_settings(true);
                 iced::exit()
             }
         }
@@ -1747,6 +1877,9 @@ impl Player {
                 self.status = engine.source.summary();
                 if !engine.has_audio() {
                     self.status.push_str(" · video only");
+                }
+                if let Some(why) = &engine.audio_problem {
+                    self.note(Level::Warning, format!("No sound: {why}"));
                 }
                 self.apply_volume_to(&engine);
                 self.engine = Some(engine);
@@ -2941,7 +3074,7 @@ mod tests {
     /// A player with nothing open, as the window starts.
     fn idle_player() -> Player {
         let args = Args::try_parse_from(["parallax-player"]).expect("no arguments parse");
-        Player::boot(args).0
+        Player::boot(args, None).0
     }
 
     #[test]
@@ -3012,7 +3145,10 @@ mod tests {
     #[test]
     fn repeat_starts_at_one_when_asked_on_the_command_line() {
         let args = Args::try_parse_from(["parallax-player", "--repeat"]).unwrap();
-        assert_eq!(Player::boot(args).0.playlist.repeat, playlist::Repeat::One);
+        assert_eq!(
+            Player::boot(args, None).0.playlist.repeat,
+            playlist::Repeat::One
+        );
         assert_eq!(idle_player().playlist.repeat, playlist::Repeat::Off);
     }
 
@@ -3157,7 +3293,7 @@ mod tests {
     fn a_command_line_sub_attaches_to_the_first_film_only() {
         let args = Args::try_parse_from(["parallax-player", "a.mp4", "b.mp4", "--sub", "a.srt"])
             .expect("arguments parse");
-        let (mut player, _) = Player::boot(args.clone());
+        let (mut player, _) = Player::boot(args.clone(), None);
         let mut files = args.files;
         files.extend(args.sidecar);
         let _ = player.update(Message::Enqueue(files));
@@ -3235,5 +3371,46 @@ mod tests {
         let _ = player.update(Message::Escape);
         assert!(matches!(player.stage, Stage::Idle));
         assert!(!player.ended);
+    }
+
+    /// #317: ↑/↓, `m`, `s`, `r` changed state with nothing on screen.
+    #[test]
+    fn a_key_leaves_a_readout_of_what_it_changed() {
+        let mut player = idle_player();
+        let _ = player.update(Message::VolumeBy(-6.0));
+        assert_eq!(player.osd_label(), Some("Volume 50 %"));
+        let _ = player.update(Message::ToggleMute);
+        assert_eq!(player.osd_label(), Some("Muted"));
+        let _ = player.update(Message::CycleRepeat);
+        assert_eq!(player.osd_label(), Some(player.playlist.repeat.label()));
+        let _ = player.update(Message::CycleSpeed);
+        assert!(player.osd_label().unwrap().starts_with("Speed "));
+        // And it goes away on its own.
+        player.now = Instant::now() + OSD_FOR;
+        assert_eq!(player.osd_label(), None);
+    }
+
+    #[test]
+    fn the_title_is_the_application_until_a_film_plays() {
+        assert_eq!(idle_player().title(), "Parallax Player");
+    }
+
+    #[test]
+    fn remembered_settings_apply_and_the_command_line_wins() {
+        let saved = settings::Settings {
+            volume_db: -12.0,
+            muted: true,
+            speed: 1.5,
+            subtitle_size: 30.0,
+            repeat: playlist::Repeat::All,
+            window: Some((900.0, 600.0)),
+        };
+        let args = Args::try_parse_from(["parallax-player"]).unwrap();
+        let (player, _) = Player::boot(args, Some(saved.clone()));
+        assert_eq!(player.settings(), saved, "everything remembered comes back");
+
+        let args = Args::try_parse_from(["parallax-player", "--repeat"]).unwrap();
+        let (player, _) = Player::boot(args, Some(saved));
+        assert_eq!(player.playlist.repeat, playlist::Repeat::One);
     }
 }

@@ -66,14 +66,19 @@ impl Entry {
 /// `PARALLAX_PLAYER_STATE_DIR` overrides it, which is how the round-trip test
 /// avoids touching a real home directory.
 fn store() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("recent"))
+}
+
+/// The player's state directory, shared with `settings` (#317).
+pub(crate) fn state_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("PARALLAX_PLAYER_STATE_DIR") {
-        return Some(PathBuf::from(dir).join("recent"));
+        return Some(PathBuf::from(dir));
     }
     let base = match std::env::var("XDG_STATE_HOME") {
         Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => PathBuf::from(std::env::var("HOME").ok()?).join(".local/state"),
     };
-    Some(base.join("parallax-player").join("recent"))
+    Some(base.join("parallax-player"))
 }
 
 /// The files opened lately, newest first.
@@ -110,7 +115,7 @@ fn save(entries: &[Entry]) {
 /// one, never half of either (#313): `fs::write` truncates first, so a player
 /// that loaded while another saved could read an empty list and save *that*.
 /// The temporary is per-process, so two writers never share one.
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
