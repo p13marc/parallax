@@ -419,8 +419,26 @@ mod tests {
         // Recycle: the arena is shared across this module and has 128 slots, so
         // without this a test that pushes more buffers than that fails on
         // `acquire()` returning None rather than on what it is testing.
-        arena.reclaim();
-        let slot = arena.acquire().expect("test arena slot");
+        //
+        // And retry: `reclaim` is serialized, and a caller that loses the race
+        // returns at once. With pushers on several threads, a reclaimer that is
+        // preempted while holding the lock leaves every released slot stranded
+        // in the queue, and the free ones run out in well under a millisecond —
+        // `None` then means "someone else is mid-reclaim", not "full". That
+        // killed a pusher of `concurrent_pushers_against_one_slot_all_make_progress`
+        // after its 13th buffer, which is #300's "drained only 713 of 800".
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let slot = loop {
+            arena.reclaim();
+            if let Some(slot) = arena.acquire() {
+                break slot;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the test arena stayed exhausted for 5 s"
+            );
+            thread::yield_now();
+        };
         let handle = MemoryHandle::with_len(slot, 100);
         Buffer::new(handle, Metadata::from_sequence(seq))
     }
@@ -637,11 +655,17 @@ mod tests {
     async fn concurrent_pushers_against_one_slot_all_make_progress() {
         const PUSHERS: u64 = 8;
         const EACH: u64 = 100;
+        const TOTAL: u64 = PUSHERS * EACH;
+        // A stall, not a budget: the test used to fail once 30 s of wall time
+        // had passed, stuck or not, and a loaded CI runner got there while
+        // still making progress (#300). It now fails only when nothing has
+        // been drained for this long — a real lost wakeup still fails fast.
+        const STALL: Duration = Duration::from_secs(10);
 
         let mut src = AppSrc::with_max_buffers(1);
         let handle = src.handle();
 
-        let pushers: Vec<_> = (0..PUSHERS)
+        let mut pushers: Vec<_> = (0..PUSHERS)
             .map(|p| {
                 let h = handle.clone();
                 tokio::spawn(async move {
@@ -653,24 +677,45 @@ mod tests {
             })
             .collect();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = vec![false; TOTAL as usize];
         let mut drained = 0u64;
-        while drained < PUSHERS * EACH {
+        let mut last_progress = std::time::Instant::now();
+        while drained < TOTAL {
             match produce_buffer(&mut src).unwrap() {
-                ProduceResult::OwnBuffer(_) => drained += 1,
-                _ => tokio::task::yield_now().await,
+                ProduceResult::OwnBuffer(buffer) => {
+                    let seq = buffer.metadata().sequence as usize;
+                    assert!(
+                        !std::mem::replace(&mut seen[seq], true),
+                        "buffer {seq} delivered twice"
+                    );
+                    drained += 1;
+                    last_progress = std::time::Instant::now();
+                    continue;
+                }
+                ProduceResult::WouldBlock => {}
+                other => panic!("unexpected {other:?}"),
+            }
+            // A pusher that failed must say so now, not surface later as a
+            // stall with a misleading count.
+            if let Some(i) = pushers.iter().position(|p| p.is_finished()) {
+                pushers
+                    .swap_remove(i)
+                    .await
+                    .expect("pusher task panicked")
+                    .expect("push_buffer errored");
             }
             assert!(
-                std::time::Instant::now() < deadline,
-                "drained only {drained} of {}",
-                PUSHERS * EACH
+                last_progress.elapsed() < STALL,
+                "nothing drained for {STALL:?}: {drained} of {TOTAL}"
             );
+            tokio::task::yield_now().await;
         }
 
+        // Every buffer arrived, so every push has returned: no timeout here —
+        // one could only fail spuriously.
         for pusher in pushers {
-            tokio::time::timeout(Duration::from_secs(5), pusher)
+            pusher
                 .await
-                .expect("a pusher never finished")
                 .expect("pusher task panicked")
                 .expect("push_buffer errored");
         }

@@ -159,13 +159,21 @@ jobs:
       - uses: https://github.com/taiki-e/install-action@v2.90.8
         with:
           tool: cargo-nextest
-      - run: cargo clippy --all-targets --features libcamera -- -D warnings
+      # `libcamera,hotplug` rather than `libcamera` alone: the device monitor
+      # (a `hotplug` module) carries ten `cfg(feature = "libcamera")` blocks
+      # that no other combination compiles (#320).
+      - run: cargo clippy --all-targets --features libcamera,hotplug -- -D warnings
       # #170: pipewire/screen-capture had no compiling job, which is how the
       # libspa 0.8 breakage (and before it, the e1f345b shutdown bug) went
       # unnoticed. Folded in here rather than a new job so the runner disk
       # carries one fedora target dir, not two (#176).
       - run: cargo clippy --all-targets --features pipewire,screen-capture -- -D warnings
-      - run: cargo nextest run --features libcamera -E 'test(libcamera) | test(monitor)'
+      # `/device::monitor/`, not `monitor`: the bare word matched the link-flow
+      # monitor tests and never the device monitor's (#320).
+      - run: cargo nextest run --features libcamera,hotplug -E 'test(libcamera) | test(/device::monitor/)'
+      # PipeWire's tests need no daemon (`is_available` builds a local main
+      # loop) — they were only ever clippied (#320).
+      - run: cargo nextest run --features pipewire,screen-capture -E 'test(/pipewire|screen_capture/)'
 
   # Compile-check the Vulkan Video GPU path (no runner has a capable GPU, so
   # tests would only green-skip — this at least keeps the code from rotting
@@ -418,7 +426,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev fonts-dejavu-core libasound2-dev libva-dev libdav1d-dev libopus-dev libvpx-dev libudev-dev g++ libclang-dev pkg-config
+      # weston + mesa-vulkan-drivers (lavapipe): the real widget under a real
+      # compositor, and render tests that run instead of skipping. The
+      # validators check the desktop file and metainfo the Flatpak ships (#320).
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev fonts-dejavu-core libasound2-dev libva-dev libdav1d-dev libopus-dev libvpx-dev libudev-dev g++ libclang-dev pkg-config weston mesa-vulkan-drivers desktop-file-utils appstream
       - uses: https://github.com/dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -430,7 +441,11 @@ jobs:
       - uses: https://github.com/taiki-e/install-action@nextest
       - run: cargo clippy -p parallax-iced --all-targets -- -D warnings
       - run: cargo clippy -p parallax-player --all-targets -- -D warnings
+      # Lavapipe is installed, so a missing adapter is a broken job, not a
+      # reason to skip: the render tests fail instead of green-skipping.
       - run: cargo nextest run -p parallax-iced
+        env:
+          PARALLAX_ICED_REQUIRE_ADAPTER: "1"
       - run: cargo nextest run -p parallax-player
       - name: exactly one wgpu, and one ashpd
         run: |
@@ -446,6 +461,21 @@ jobs:
           cargo build -p parallax-player
           ./target/debug/parallax-player --headless --exit-after=5 tests/fixtures/tiny_h264_aac.mkv \
             | tee /dev/stderr | grep -qE 'presented=[1-9]'
+      # The same, through the real widget: a window on a headless weston, the
+      # shader on lavapipe, the swapchain — what `--headless` cannot reach.
+      - name: the player plays in a window
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"; chmod 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless --renderer=pixman --width=1280 --height=720 \
+            --socket=wayland-ci --idle-time=0 > weston.log 2>&1 &
+          for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break; sleep 0.2; done
+          WAYLAND_DISPLAY=wayland-ci ./target/debug/parallax-player --no-audio --exit-after=5 \
+            tests/fixtures/tiny_h264_aac.mkv | tee /dev/stderr | grep -qE 'presented=[1-9]' \
+            || { cat weston.log; exit 1; }
+      - name: the desktop file and metainfo validate
+        run: |
+          desktop-file-validate flatpak/com.github.p13marc.ParallaxPlayer.desktop
+          appstreamcli validate --no-net --explain flatpak/com.github.p13marc.ParallaxPlayer.metainfo.xml
 
   docs:
     runs-on: ubuntu-24.04

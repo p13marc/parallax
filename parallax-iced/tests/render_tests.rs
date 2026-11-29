@@ -25,6 +25,21 @@ use parallax_iced::{VideoPipeline, VideoPrimitive};
 
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Set (CI's `iced` job, which installs lavapipe) to make a missing adapter a
+/// failure: a skipped render test reports green, which is how these went
+/// unrun in CI for months (#320).
+const REQUIRE_ADAPTER: &str = "PARALLAX_ICED_REQUIRE_ADAPTER";
+
+/// No adapter here: skip — unless this run promised one.
+fn skip(reason: String) -> Option<(wgpu::Device, wgpu::Queue)> {
+    assert!(
+        std::env::var_os(REQUIRE_ADAPTER).is_none(),
+        "{REQUIRE_ADAPTER} is set but {reason}"
+    );
+    eprintln!("skipping: {reason}");
+    None
+}
+
 /// A device, or `None` → skip. Software adapters are welcome: this is a
 /// correctness test, not a performance one.
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -36,10 +51,7 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     }));
     let adapter = match adapter {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("skipping: no wgpu adapter ({e})");
-            return None;
-        }
+        Err(e) => return skip(format!("no wgpu adapter ({e})")),
     };
     match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("parallax-iced-test"),
@@ -50,10 +62,7 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
     })) {
         Ok(pair) => Some(pair),
-        Err(e) => {
-            eprintln!("skipping: no wgpu device ({e})");
-            None
-        }
+        Err(e) => skip(format!("no wgpu device ({e})")),
     }
 }
 
