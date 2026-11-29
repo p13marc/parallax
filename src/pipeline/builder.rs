@@ -221,10 +221,10 @@ impl PipelineBuilder<HasSource> {
             .add_node(&name, DynAsyncElement::new_box(adapter));
 
         // Link to previous element
-        if let Some(prev) = self.current_node {
-            self.pipeline
-                .link(prev, node_id)
-                .expect("failed to link elements");
+        if let Some(prev) = self.current_node
+            && let Err(e) = self.pipeline.link(prev, node_id)
+        {
+            self.pipeline.defer_error(e);
         }
 
         self.current_node = Some(node_id);
@@ -250,10 +250,10 @@ impl PipelineBuilder<HasSource> {
             .pipeline
             .add_node(&name, DynAsyncElement::new_box(adapter));
 
-        if let Some(prev) = self.current_node {
-            self.pipeline
-                .link(prev, node_id)
-                .expect("failed to link elements");
+        if let Some(prev) = self.current_node
+            && let Err(e) = self.pipeline.link(prev, node_id)
+        {
+            self.pipeline.defer_error(e);
         }
 
         self.current_node = Some(node_id);
@@ -289,10 +289,10 @@ impl PipelineBuilder<HasSource> {
             .pipeline
             .add_node(&name, DynAsyncElement::new_box(adapter));
 
-        if let Some(prev) = self.current_node {
-            self.pipeline
-                .link(prev, node_id)
-                .expect("failed to link elements");
+        if let Some(prev) = self.current_node
+            && let Err(e) = self.pipeline.link(prev, node_id)
+        {
+            self.pipeline.defer_error(e);
         }
 
         PipelineBuilder {
@@ -324,10 +324,10 @@ impl PipelineBuilder<HasSource> {
             .pipeline
             .add_node(&name, DynAsyncElement::new_box(adapter));
 
-        if let Some(prev) = self.current_node {
-            self.pipeline
-                .link(prev, node_id)
-                .expect("failed to link elements");
+        if let Some(prev) = self.current_node
+            && let Err(e) = self.pipeline.link(prev, node_id)
+        {
+            self.pipeline.defer_error(e);
         }
 
         PipelineBuilder {
@@ -383,10 +383,10 @@ impl PipelineBuilder<HasSource> {
             .add_node(&junction_name, DynAsyncElement::new_box(adapter));
 
         // Link previous element to the junction
-        if let Some(prev) = self.current_node {
-            self.pipeline
-                .link(prev, junction_id)
-                .expect("failed to link to fan-out junction");
+        if let Some(prev) = self.current_node
+            && let Err(e) = self.pipeline.link(prev, junction_id)
+        {
+            self.pipeline.defer_error(e);
         }
 
         // Build branches
@@ -415,10 +415,27 @@ impl PipelineBuilder<HasSource> {
 }
 
 impl PipelineBuilder<Complete> {
+    /// The pipeline, construction errors and all: they surface from
+    /// `prepare()`/`run()` instead. For the `>>` operators, whose `Output`
+    /// cannot be a `Result` without making every chain end in `?`.
+    fn into_pipeline_unchecked(self) -> Pipeline {
+        self.pipeline
+    }
+
     /// Build the pipeline.
     ///
     /// Returns the constructed pipeline ready for execution.
+    ///
+    /// # Errors
+    ///
+    /// A construction mistake made along the way — a link that could not be
+    /// made, a node name used twice. The builder chains by value, so it cannot
+    /// fail at the step that went wrong; it reports here instead (it used to
+    /// panic, #322).
     pub fn build(self) -> Result<Pipeline> {
+        if !self.pipeline.construction_errors_is_empty() {
+            self.pipeline.validate()?;
+        }
         Ok(self.pipeline)
     }
 
@@ -490,9 +507,9 @@ impl<'a> BranchBuilder<'a, Empty> {
             .pipeline
             .add_node(&name, DynAsyncElement::new_box(adapter));
 
-        self.pipeline
-            .link(self.current_node, node_id)
-            .expect("failed to link branch element");
+        if let Err(e) = self.pipeline.link(self.current_node, node_id) {
+            self.pipeline.defer_error(e);
+        }
 
         *self.name_counter += 1;
 
@@ -514,9 +531,9 @@ impl<'a> BranchBuilder<'a, Empty> {
             .pipeline
             .add_node(&name, DynAsyncElement::new_box(adapter));
 
-        self.pipeline
-            .link(self.current_node, node_id)
-            .expect("failed to link branch sink");
+        if let Err(e) = self.pipeline.link(self.current_node, node_id) {
+            self.pipeline.defer_error(e);
+        }
 
         *self.name_counter += 1;
 
@@ -546,9 +563,9 @@ impl<'a> BranchBuilder<'a, HasSource> {
             .pipeline
             .add_node(&name, DynAsyncElement::new_box(adapter));
 
-        self.pipeline
-            .link(self.current_node, node_id)
-            .expect("failed to link branch element");
+        if let Err(e) = self.pipeline.link(self.current_node, node_id) {
+            self.pipeline.defer_error(e);
+        }
 
         self.current_node = node_id;
         *self.name_counter += 1;
@@ -563,9 +580,9 @@ impl<'a> BranchBuilder<'a, HasSource> {
             .pipeline
             .add_node(&name, DynAsyncElement::new_box(adapter));
 
-        self.pipeline
-            .link(self.current_node, node_id)
-            .expect("failed to link branch sink");
+        if let Err(e) = self.pipeline.link(self.current_node, node_id) {
+            self.pipeline.defer_error(e);
+        }
 
         *self.name_counter += 1;
 
@@ -659,8 +676,7 @@ impl<S: Source + 'static, T: Transform + 'static, Sk: Sink + 'static> std::ops::
             .source(self.source)
             .then(self.transform)
             .sink(sink.0)
-            .build()
-            .expect("failed to build pipeline");
+            .into_pipeline_unchecked();
 
         BuiltPipeline { pipeline }
     }
@@ -684,8 +700,7 @@ impl<S: Source + 'static, T1: Transform + 'static, T2: Transform + 'static, Sk: 
             .then(self.transform1)
             .then(self.transform2)
             .sink(sink.0)
-            .build()
-            .expect("failed to build pipeline");
+            .into_pipeline_unchecked();
 
         BuiltPipeline { pipeline }
     }

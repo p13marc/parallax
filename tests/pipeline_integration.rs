@@ -174,19 +174,41 @@ async fn test_pipeline_validation_errors() {
     // Empty pipeline should fail
     let pipeline = Pipeline::new();
     let result = pipeline.validate();
-    assert!(matches!(result, Err(Error::InvalidSegment(_))));
+    assert!(matches!(result, Err(Error::Pipeline(_))));
 
     // Pipeline with only source (no sink) should fail
     let mut pipeline = Pipeline::new();
     pipeline.add_source("src", NullSource::new(10));
     let result = pipeline.validate();
-    assert!(matches!(result, Err(Error::InvalidSegment(_))));
+    assert!(matches!(result, Err(Error::Pipeline(_))));
 
     // Pipeline with only sink (no source) should fail
     let mut pipeline = Pipeline::new();
     pipeline.add_sink("sink", NullSink::new());
     let result = pipeline.validate();
-    assert!(matches!(result, Err(Error::InvalidSegment(_))));
+    assert!(matches!(result, Err(Error::Pipeline(_))));
+}
+
+/// A second node under a taken name used to replace the first in every name
+/// lookup, silently. It is now a construction error the pipeline will not
+/// start with (#322).
+#[tokio::test]
+async fn a_node_name_used_twice_fails_validation() {
+    use parallax::error::Error;
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("twin", NullSource::new(10));
+    let sink = pipeline.add_sink("twin", NullSink::new());
+    pipeline.link(src, sink).unwrap();
+
+    match pipeline.validate() {
+        Err(Error::Pipeline(msg)) => assert!(msg.contains("'twin' is used twice"), "{msg}"),
+        other => panic!("expected a construction error, got {other:?}"),
+    }
+    assert!(
+        pipeline.prepare().is_err(),
+        "and it cannot be prepared either"
+    );
 }
 
 /// Test that cycles are detected and rejected.
@@ -325,7 +347,8 @@ async fn test_parse_pipeline_with_transform() {
 #[tokio::test]
 async fn test_parse_long_pipeline() {
     let mut pipeline =
-        Pipeline::parse("nullsource count=3 ! passthrough ! tee ! passthrough ! nullsink").unwrap();
+        Pipeline::parse("nullsource count=3 ! passthrough ! inspect ! passthrough ! nullsink")
+            .unwrap();
     assert_eq!(pipeline.node_count(), 5);
 
     let executor = Executor::new();
@@ -867,7 +890,7 @@ fn test_element_factory_list_elements() {
     assert!(elements.contains(&"nullsource".to_string()));
     assert!(elements.contains(&"nullsink".to_string()));
     assert!(elements.contains(&"passthrough".to_string()));
-    assert!(elements.contains(&"tee".to_string()));
+    assert!(elements.contains(&"inspect".to_string()));
     assert!(elements.contains(&"filesrc".to_string()));
     assert!(elements.contains(&"filesink".to_string()));
 }
@@ -905,7 +928,9 @@ fn test_plugin_abi_version() {
     // 14: MediaFormat/FormatCaps grew a Text variant (#279) — caps cross the
     //     boundary by value, so an old plugin could be handed a discriminant
     //     it has no arm for
-    assert_eq!(PARALLAX_ABI_VERSION, 14);
+    // 15: ExecutionHints lost its isolation fields (#322) — returned by value
+    //     from execution_hints(), so its layout is part of the vtable contract
+    assert_eq!(PARALLAX_ABI_VERSION, 15);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.

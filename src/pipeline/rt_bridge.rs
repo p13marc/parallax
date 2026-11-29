@@ -158,7 +158,7 @@ impl RingBuffer {
     /// Capacity must be a power of 2.
     fn new(capacity: usize) -> Result<Self> {
         if !capacity.is_power_of_two() {
-            return Err(Error::InvalidSegment(
+            return Err(Error::Config(
                 "Ring buffer capacity must be a power of 2".into(),
             ));
         }

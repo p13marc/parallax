@@ -11,7 +11,7 @@ One executor (`parallax::pipeline::Executor`) runs every pipeline. Each element 
 | `Async` | Tokio task | I/O-bound elements (network, file), anything without RT requirements |
 | `RealTime` | dedicated RT data thread | RT-safe, low-latency processing (audio mixing, decode loops) |
 
-There is no per-element thread spawning beyond this, and no process isolation (an isolated-process strategy was prototyped and removed — `ExecutionHints::trust_level` is currently informational).
+There is no per-element thread spawning beyond this, and no process isolation (an isolated-process strategy was prototyped and removed, and its `ExecutionHints` fields with it in 0.11).
 
 ### Automatic strategy (`auto_strategy: true`, the default)
 
@@ -20,16 +20,13 @@ Elements describe themselves with `ExecutionHints`:
 ```rust
 pub struct ExecutionHints {
     pub rt_safe: bool,                 // no allocation/blocking in the hot path
-    pub trust_level: TrustLevel,       // Trusted | SemiTrusted | Untrusted (informational)
-    pub crash_safe: bool,
-    pub uses_native_code: bool,        // FFI / unsafe (informational)
     pub processing: ProcessingHint,    // Unknown | CpuBound | IoBound | MemoryBound
     pub latency: LatencyHint,          // UltraLow | Low | Normal | Relaxed
     pub memory: MemoryHint,            // Normal | Low | High | Streaming
 }
 ```
 
-Profiles: `ExecutionHints::rt_safe()`, `io_bound()`, `cpu_intensive()`, `low_latency()`, `trusted()`, `native()`, `untrusted()`.
+Profiles: `ExecutionHints::rt_safe()`, `io_bound()`, `cpu_intensive()`, `low_latency()`.
 
 The decision rule is deliberately simple:
 

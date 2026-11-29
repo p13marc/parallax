@@ -137,8 +137,8 @@ pub use rtp::{
 #[cfg(feature = "rtsp")]
 pub use rtp::{
     MediaType, RtspConfig, RtspCredentials, RtspFrame, RtspFrameFormat, RtspReconnect,
-    RtspSenderReport, RtspSession, RtspSrc, RtspStats, RtspStreamInfoHandle, RtspTransport,
-    RtspUnknownRtcpSsrc, StreamInfo, StreamSelection,
+    RtspSenderReport, RtspSession, RtspSrc, RtspStats, RtspStreamInfoHandle, RtspTeardown,
+    RtspTransport, RtspUnknownRtcpSsrc, StreamInfo, StreamSelection,
 };
 
 // Runtime control.
@@ -159,8 +159,8 @@ pub use io::{ConsoleFormat, ConsoleSink, FdSink, FdSrc, FileSink, FileSrc};
 
 // Testing
 pub use testing::{
-    AsyncVideoTestSrc, DataSrc, NullSink, NullSource, PixelFormat, TestPattern, TestSrc,
-    VideoPattern, VideoTestSrc,
+    AsyncVideoTestSrc, DataSrc, NullSink, NullSource, TestPattern, TestSrc, VideoPattern,
+    VideoTestSrc,
 };
 
 // Flow control
@@ -237,7 +237,7 @@ pub use util::{Identity, IdentityStats, PassThrough};
 
 // Video codecs - common types
 #[cfg(any(feature = "av1-encode", feature = "av1-decode"))]
-pub use codec::{PixelFormat as CodecPixelFormat, VideoFrame, VideoFrameRef};
+pub use codec::{VideoFrame, VideoFrameRef};
 
 // Video codecs - H.264
 #[cfg(feature = "h264")]
@@ -273,7 +273,7 @@ pub use codec::{Rav1eConfig, Rav1eEncoder};
     feature = "audio-aac",
     feature = "audio-vorbis"
 ))]
-pub use codec::{AudioFormat, AudioFrameInfo, SampleFormat, SymphoniaDecoder};
+pub use codec::{AudioFrameInfo, SymphoniaDecoder, SymphoniaFormat};
 
 // Audio codecs - Opus
 #[cfg(feature = "opus")]

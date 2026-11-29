@@ -483,6 +483,11 @@ pub struct Pipeline {
     graph: Dag<Node, Link>,
     /// Name-to-NodeId mapping for quick lookup.
     nodes_by_name: HashMap<String, NodeId>,
+    /// Construction mistakes that could not be reported where they happened —
+    /// `add_*` returns a bare `NodeId`, and the builder chains by value — so
+    /// they are kept here and returned by [`validate`](Self::validate), which
+    /// `prepare()` and `PipelineBuilder::build` both reach (#322).
+    construction_errors: Vec<String>,
     /// Current state of the pipeline.
     state: PipelineState,
     /// Auto-incrementing counter for anonymous node names.
@@ -515,6 +520,7 @@ impl Pipeline {
         Self {
             graph: Dag::new(),
             nodes_by_name: HashMap::new(),
+            construction_errors: Vec::new(),
             state: PipelineState::Suspended,
             name_counter: 0,
             negotiation: None,
@@ -534,6 +540,7 @@ impl Pipeline {
         Self {
             graph: Dag::new(),
             nodes_by_name: HashMap::new(),
+            construction_errors: Vec::new(),
             state: PipelineState::Suspended,
             name_counter: 0,
             negotiation: None,
@@ -804,10 +811,10 @@ impl Pipeline {
                 // Already prepared, no-op
                 Ok(())
             }
-            PipelineState::Running => Err(Error::InvalidSegment(
+            PipelineState::Running => Err(Error::Pipeline(
                 "cannot prepare while running, pause first".into(),
             )),
-            PipelineState::Error => Err(Error::InvalidSegment(
+            PipelineState::Error => Err(Error::Pipeline(
                 "cannot prepare from error state, reset first".into(),
             )),
         }
@@ -815,9 +822,7 @@ impl Pipeline {
 
     /// Build a helpful error message when converters are needed but policy is Deny.
     fn build_converter_needed_error(&self, pending: &[ConverterInsertion]) -> Error {
-        let mut msg = String::from(
-            "Format negotiation failed: converters are needed but policy is Deny.\n\n",
-        );
+        let mut msg = String::from("converters are needed but policy is Deny.\n\n");
 
         for conv in pending {
             writeln!(msg, "  - Link {}: {}", conv.link_id, conv.reason).unwrap();
@@ -830,7 +835,7 @@ impl Pipeline {
             "  3. Use pipeline.prepare_with_auto_converters() for one-time auto-insertion\n",
         );
 
-        Error::InvalidSegment(msg)
+        Error::Negotiation(msg)
     }
 
     /// Transition from Idle to Running (start processing).
@@ -847,10 +852,10 @@ impl Pipeline {
                 // Already running, no-op
                 Ok(())
             }
-            PipelineState::Suspended => Err(Error::InvalidSegment(
+            PipelineState::Suspended => Err(Error::Pipeline(
                 "cannot activate from suspended, call prepare() first".into(),
             )),
-            PipelineState::Error => Err(Error::InvalidSegment(
+            PipelineState::Error => Err(Error::Pipeline(
                 "cannot activate from error state, reset first".into(),
             )),
         }
@@ -869,12 +874,10 @@ impl Pipeline {
                 // Already paused, no-op
                 Ok(())
             }
-            PipelineState::Suspended => Err(Error::InvalidSegment(
-                "cannot pause from suspended state".into(),
-            )),
-            PipelineState::Error => Err(Error::InvalidSegment(
-                "cannot pause from error state".into(),
-            )),
+            PipelineState::Suspended => {
+                Err(Error::Pipeline("cannot pause from suspended state".into()))
+            }
+            PipelineState::Error => Err(Error::Pipeline("cannot pause from error state".into())),
         }
     }
 
@@ -893,7 +896,7 @@ impl Pipeline {
                 // Already suspended, no-op
                 Ok(())
             }
-            PipelineState::Running => Err(Error::InvalidSegment(
+            PipelineState::Running => Err(Error::Pipeline(
                 "cannot suspend while running, pause first".into(),
             )),
             PipelineState::Error => {
@@ -943,8 +946,31 @@ impl Pipeline {
         let node = Node::new(name.clone(), element);
         let idx = self.graph.add_node(node);
         let id = NodeId(idx);
-        self.nodes_by_name.insert(name, id);
+        // A second node under a taken name used to *replace* the first in every
+        // name lookup — `get_element`, probes, the stats — silently. The first
+        // keeps the name and the pipeline refuses to validate.
+        match self.nodes_by_name.entry(name) {
+            std::collections::hash_map::Entry::Occupied(taken) => {
+                self.construction_errors.push(format!(
+                    "node name '{}' is used twice — every node needs its own name",
+                    taken.key()
+                ));
+            }
+            std::collections::hash_map::Entry::Vacant(free) => {
+                free.insert(id);
+            }
+        }
         id
+    }
+
+    /// Whether no construction error has been recorded.
+    pub(crate) fn construction_errors_is_empty(&self) -> bool {
+        self.construction_errors.is_empty()
+    }
+
+    /// Record a construction error to be returned by [`validate`](Self::validate).
+    pub(crate) fn defer_error(&mut self, error: Error) {
+        self.construction_errors.push(error.to_string());
     }
 
     /// Add a node with an auto-generated name (internal use).
@@ -1472,10 +1498,10 @@ impl Pipeline {
         let src_node = self
             .graph
             .node_weight(src.0)
-            .ok_or_else(|| Error::InvalidSegment("source node not found".into()))?;
+            .ok_or_else(|| Error::Pipeline("source node not found".into()))?;
 
         if !src_node.output_pads.iter().any(|p| p.name() == src_pad) {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Pipeline(format!(
                 "source node '{}' has no output pad '{}'",
                 src_node.name, src_pad
             )));
@@ -1485,10 +1511,10 @@ impl Pipeline {
         let sink_node = self
             .graph
             .node_weight(sink.0)
-            .ok_or_else(|| Error::InvalidSegment("sink node not found".into()))?;
+            .ok_or_else(|| Error::Pipeline("sink node not found".into()))?;
 
         if !sink_node.input_pads.iter().any(|p| p.name() == sink_pad) {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Pipeline(format!(
                 "sink node '{}' has no input pad '{}'",
                 sink_node.name, sink_pad
             )));
@@ -1506,7 +1532,7 @@ impl Pipeline {
                 .next()
                 .is_some();
             if already_fed {
-                return Err(Error::InvalidSegment(format!(
+                return Err(Error::Pipeline(format!(
                     "'{}' already has an input link; only muxers accept multiple inputs — \
                      a {:?} reads a single input and the extra branch would be silently \
                      dropped. Use a Muxer to merge streams.",
@@ -1524,7 +1550,7 @@ impl Pipeline {
         let edge = self
             .graph
             .add_edge(src.0, sink.0, link)
-            .map_err(|_| Error::InvalidSegment("linking would create a cycle".into()))?;
+            .map_err(|_| Error::Pipeline("linking would create a cycle".into()))?;
 
         // Invalidate negotiation since the graph has changed
         self.negotiation = None;
@@ -1860,19 +1886,22 @@ impl Pipeline {
     /// - There is at least one source and one sink
     /// - No dangling pads
     pub fn validate(&self) -> Result<()> {
+        if !self.construction_errors.is_empty() {
+            return Err(Error::Pipeline(self.construction_errors.join("; ")));
+        }
         if self.is_empty() {
-            return Err(Error::InvalidSegment("pipeline is empty".into()));
+            return Err(Error::Pipeline("pipeline is empty".into()));
         }
 
         let sources = self.sources();
         let sinks = self.sinks();
 
         if sources.is_empty() {
-            return Err(Error::InvalidSegment("pipeline has no source nodes".into()));
+            return Err(Error::Pipeline("pipeline has no source nodes".into()));
         }
 
         if sinks.is_empty() {
-            return Err(Error::InvalidSegment("pipeline has no sink nodes".into()));
+            return Err(Error::Pipeline("pipeline has no sink nodes".into()));
         }
 
         // Verify all source nodes can actually act as sources. Demuxers are
@@ -1884,7 +1913,7 @@ impl Pipeline {
                 node.element_type(),
                 ElementType::Source | ElementType::Demuxer
             ) {
-                return Err(Error::InvalidSegment(format!(
+                return Err(Error::Pipeline(format!(
                     "node '{}' has no inputs but is not a Source element",
                     node.name()
                 )));
@@ -1895,7 +1924,7 @@ impl Pipeline {
         for sink_id in &sinks {
             let node = self.get_node(*sink_id).unwrap();
             if node.element_type() != ElementType::Sink {
-                return Err(Error::InvalidSegment(format!(
+                return Err(Error::Pipeline(format!(
                     "node '{}' has no outputs but is not a Sink element",
                     node.name()
                 )));
@@ -2029,7 +2058,7 @@ impl Pipeline {
         let link = self
             .graph
             .edge_weight_mut(id.0)
-            .ok_or_else(|| Error::InvalidSegment("link not found".into()))?;
+            .ok_or_else(|| Error::Pipeline("link not found".into()))?;
         let state = link
             .flow_state
             .get_or_insert_with(crate::pipeline::flow::new_flow_state);
@@ -2047,7 +2076,7 @@ impl Pipeline {
             let link = self
                 .graph
                 .edge_weight_mut(id.0)
-                .ok_or_else(|| Error::InvalidSegment("link not found".into()))?;
+                .ok_or_else(|| Error::Pipeline("link not found".into()))?;
             link.watermarks = Some(marks);
         }
         self.monitor_link(id)
@@ -2175,7 +2204,7 @@ impl Pipeline {
         // Run negotiation
         let result = solver
             .solve()
-            .map_err(|e| Error::InvalidSegment(format!("Negotiation failed: {}", e)))?;
+            .map_err(|e| Error::Negotiation(e.to_string()))?;
 
         self.negotiation = Some(result);
         Ok(())
@@ -2242,7 +2271,7 @@ impl Pipeline {
                 self.graph.remove_edge(edge_idx);
             }
 
-            let cycle = |_| Error::InvalidSegment("converter insertion would create cycle".into());
+            let cycle = |_| Error::Negotiation("converter insertion would create a cycle".into());
 
             let mut upstream = src_idx;
             let mut upstream_pad = link.src_pad.clone();
@@ -2354,17 +2383,15 @@ impl Pipeline {
     pub fn add_output_pad(&mut self, node_id: NodeId, pad: Pad) -> Result<()> {
         let node = self
             .get_node_mut(node_id)
-            .ok_or_else(|| Error::InvalidSegment(format!("Node {:?} not found", node_id)))?;
+            .ok_or_else(|| Error::Pipeline(format!("Node {:?} not found", node_id)))?;
 
         if !pad.is_output() {
-            return Err(Error::InvalidSegment(
-                "Cannot add input pad as output pad".into(),
-            ));
+            return Err(Error::Pipeline("Cannot add input pad as output pad".into()));
         }
 
         // Check for duplicate pad name
         if node.get_output_pad(pad.name()).is_some() {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Pipeline(format!(
                 "Output pad '{}' already exists on node '{}'",
                 pad.name(),
                 node.name()
@@ -2389,17 +2416,15 @@ impl Pipeline {
     pub fn add_input_pad(&mut self, node_id: NodeId, pad: Pad) -> Result<()> {
         let node = self
             .get_node_mut(node_id)
-            .ok_or_else(|| Error::InvalidSegment(format!("Node {:?} not found", node_id)))?;
+            .ok_or_else(|| Error::Pipeline(format!("Node {:?} not found", node_id)))?;
 
         if !pad.is_input() {
-            return Err(Error::InvalidSegment(
-                "Cannot add output pad as input pad".into(),
-            ));
+            return Err(Error::Pipeline("Cannot add output pad as input pad".into()));
         }
 
         // Check for duplicate pad name
         if node.get_input_pad(pad.name()).is_some() {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Pipeline(format!(
                 "Input pad '{}' already exists on node '{}'",
                 pad.name(),
                 node.name()
@@ -2424,7 +2449,7 @@ impl Pipeline {
 
         let node = self
             .get_node_mut(node_id)
-            .ok_or_else(|| Error::InvalidSegment(format!("Node {:?} not found", node_id)))?;
+            .ok_or_else(|| Error::Pipeline(format!("Node {:?} not found", node_id)))?;
 
         let pad = node.remove_output_pad(pad_name);
 
@@ -2446,7 +2471,7 @@ impl Pipeline {
 
         let node = self
             .get_node_mut(node_id)
-            .ok_or_else(|| Error::InvalidSegment(format!("Node {:?} not found", node_id)))?;
+            .ok_or_else(|| Error::Pipeline(format!("Node {:?} not found", node_id)))?;
 
         let pad = node.remove_input_pad(pad_name);
 

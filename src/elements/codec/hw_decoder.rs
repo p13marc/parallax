@@ -253,7 +253,7 @@ impl<D: HwVideoDecoder + 'static> Transform for HwDecoderElement<D> {
     fn execution_hints(&self) -> ExecutionHints {
         // Hardware decoders use native code (Vulkan driver)
         // They should be isolated for safety
-        ExecutionHints::native()
+        ExecutionHints::cpu_intensive()
     }
 }
 

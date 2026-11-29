@@ -36,7 +36,7 @@ value      := "double-quoted" | 'single-quoted' | integer | float
 - No branching — `tee name=t ! ... t. ! ...` style pad references don't exist. The grammar produces one **strictly linear chain**; [fan-out](#fan-out) requires the programmatic API or `PipelineBuilder`.
 - No bins/parentheses.
 
-**Built-in factory names**: `nullsource`, `nullsink`, `passthrough`, `inspect` (`tee` is a deprecated alias — it never fanned out), `filesrc` (`location`, `chunk-size`), `filesink` (`location`), `videotestsrc` (`pattern`, `width`, `height`, `num-buffers`, `framerate`; output is RGBA), `videoconvert`, plus `autovideosink` (feature `display`) and `v4l2src` (feature `v4l2`). Plugin-provided elements become parseable via `Pipeline::parse_with_factory(desc, &factory)` with an `ElementFactory` that has a `PluginRegistry` attached.
+**Built-in factory names**: `nullsource`, `nullsink`, `passthrough`, `inspect` (a counter, not a fan-out — the old `tee` alias is gone), `filesrc` (`location`, `chunk-size`), `filesink` (`location`), `videotestsrc` (`pattern`, `width`, `height`, `num-buffers`, `framerate`; output is RGBA), `videoconvert`, plus `autovideosink` (feature `display`) and `v4l2src` (feature `v4l2`). Plugin-provided elements become parseable via `Pipeline::parse_with_factory(desc, &factory)` with an `ElementFactory` that has a `PluginRegistry` attached.
 
 ### Programmatically
 

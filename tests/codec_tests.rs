@@ -337,8 +337,9 @@ mod audio_tests {
     #[cfg(feature = "audio-mp3")]
     #[test]
     fn test_symphonia_decoder_real_mp3() {
-        let mut decoder = SymphoniaDecoder::for_format(parallax::elements::codec::AudioFormat::Mp3)
-            .expect("Should create decoder");
+        let mut decoder =
+            SymphoniaDecoder::for_format(parallax::elements::codec::SymphoniaFormat::Mp3)
+                .expect("Should create decoder");
         let data = include_bytes!("fixtures/sine.mp3");
 
         let output = decoder.decode_chunk(data).expect("decode should not error");

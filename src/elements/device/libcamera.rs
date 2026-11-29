@@ -512,8 +512,15 @@ impl LibCameraSrc {
         };
 
         // Get stream and the actually-applied parameters
-        let stream = cam_config.get(0).unwrap().stream().unwrap();
-        let stream_config = cam_config.get(0).unwrap();
+        // A device fault reaches the caller as an error through `startup_tx`,
+        // like every other failure here; these used to `unwrap()` and take the
+        // capture thread down with a panic (#322).
+        let stream_config = cam_config
+            .get(0)
+            .ok_or_else(|| DeviceError::LibCamera("configuration has no stream".into()))?;
+        let stream = stream_config.stream().ok_or_else(|| {
+            DeviceError::LibCamera("stream configuration has no stream assigned".into())
+        })?;
         let negotiated = NegotiatedInfo {
             width: stream_config.get_size().width,
             height: stream_config.get_size().height,
@@ -529,19 +536,27 @@ impl LibCameraSrc {
         // Create memory-mapped buffers
         let buffers: Vec<MemoryMappedFrameBuffer<FrameBuffer>> = buffers
             .into_iter()
-            .map(|buf| MemoryMappedFrameBuffer::new(buf).unwrap())
-            .collect();
+            .map(|buf| {
+                MemoryMappedFrameBuffer::new(buf).map_err(|e| {
+                    DeviceError::LibCamera(format!("cannot map a frame buffer: {e:?}"))
+                })
+            })
+            .collect::<std::result::Result<_, _>>()?;
 
         // Create requests
         let requests: Vec<_> = buffers
             .into_iter()
             .enumerate()
             .map(|(i, buf)| {
-                let mut request = camera.create_request(Some(i as u64)).unwrap();
-                request.add_buffer(&stream, buf).unwrap();
-                request
+                let mut request = camera.create_request(Some(i as u64)).ok_or_else(|| {
+                    DeviceError::LibCamera(format!("cannot create capture request {i}"))
+                })?;
+                request.add_buffer(&stream, buf).map_err(|e| {
+                    DeviceError::LibCamera(format!("cannot attach a buffer to request {i}: {e}"))
+                })?;
+                Ok(request)
             })
-            .collect();
+            .collect::<std::result::Result<_, DeviceError>>()?;
 
         // Subscribe to completion events before anything can complete
         let completed_rx = camera.subscribe_request_completed();

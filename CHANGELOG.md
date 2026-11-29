@@ -10,6 +10,54 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **Breaking — honest error variants** (#314). `Error::InvalidSegment`
+  ("invalid memory segment: …") was what most *pipeline* errors were built
+  as: state-machine misuse, bad links, `validate()`, negotiation failures, a
+  dav1d decode error. It is gone. `Error::Memory` covers the arena/IPC/
+  mapping faults it was named for, the new `Error::Negotiation` covers caps
+  negotiation (including converters needed under `ConverterPolicy::Deny`),
+  graph and executor errors are `Error::Pipeline`, codec failures
+  `Error::Element`, unsupported pixel formats `Error::InvalidCaps`.
+
+- **Breaking — the pre-0.11 API cleanup** (#322). Plugin ABI **14 → 15**.
+  - `elements::AudioFormat` → `SymphoniaFormat` (`#[non_exhaustive]`, no
+    `Pcm`): its variants are feature-gated, so enabling `audio-flac` anywhere
+    in a graph broke downstream matches, and it shared a name with the
+    prelude's `format::AudioFormat`.
+  - One pixel-format type for frames: `codec::common::PixelFormat` (exported
+    as `elements::CodecPixelFormat`) and `testing::videotestsrc::PixelFormat`
+    (exported as a bare `elements::PixelFormat`, with its own `Rgba32`
+    spelling) are folded into `format::PixelFormat`. `VideoTestSrc::with_pixel_format`
+    takes it and returns `Result` (it draws Rgb24/Rgba/Bgr24/Bgra). The codec
+    `SampleFormat` is folded into `format::SampleFormat` the same way.
+  - Deleted: the deprecated zenoh `samples_sent`/`bytes_sent` shims, the `tee`
+    parse alias (an unknown-element error now says where it went),
+    `HwEncoderElement` and the `HwVideoEncoder` trait (no implementation ever
+    existed), `Dav1dDecoder::with_settings` (use `with_operating_point`,
+    `with_all_layers`, `with_frame_size_limit`, new), and `ExecutionHints`'
+    `trust_level`/`crash_safe`/`uses_native_code` with `TrustLevel`,
+    `trusted()`, `native()`, `untrusted()` — process isolation was removed long
+    ago and nothing read them.
+  - `memorycopy` no longer registers CPU↔GPU converters that passed buffers
+    through untouched: such a mismatch is now a negotiation error, and a
+    `MemoryCopy` asked for a direction it cannot do refuses the buffer.
+  - Third-party types out of signatures: `RtspConfig::teardown` is an
+    `RtspTeardown`, `ZenohSink::with_encoding` takes a string, and the zenoh
+    crate is re-exported as `parallax::zenoh` for session sharing.
+  - A node name used twice is a construction error (`validate`/`prepare`) —
+    the second node used to replace the first in every name lookup, silently.
+    `PipelineBuilder` no longer panics on a link failure: `build()` returns it,
+    and the `>>` chains surface it from `run()`.
+  - `LibCameraSrc` reports device faults (mapping a buffer, creating or
+    filling a request) as errors instead of panicking its capture thread.
+  - **The `macros` feature works**: `parallax::macros::{pipeline_element,
+    plugin}`. The proc-macros generated code naming a trait that no longer
+    existed and `#[no_mangle]` (rejected by edition 2024), and the feature
+    re-exported nothing. They now pick the adapter from `element_type`
+    (`Element` default, `Transform`, `Source`, `Sink`) and are compiled by
+    `tests/proc_macros.rs`. `parallax-pipeline-macros` goes to **0.2.0** and
+    must be published before this crate.
+
 - **Toolchain 1.100, and the dependency round Renovate could not land**
   (#310). The pin moves to Rust 1.100 (`rust-toolchain.toml`, CI's
   `RUST_VERSION`, and now `publish-crates.yml` too — `tests/toolchain_pin.rs`

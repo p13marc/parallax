@@ -112,7 +112,7 @@
 
 // Common types (video frames, pixel formats)
 mod common;
-pub use common::{PixelFormat, VideoFrame, VideoFrameRef};
+pub use common::{VideoFrame, VideoFrameRef};
 
 // Runtime control handles. These live in `crate::control` — the one module that
 // documents the clone-before-start invariant — and are re-exported here so the
@@ -152,11 +152,7 @@ pub use vaapi::VaapiDecoder;
 #[cfg(feature = "vulkan-video")]
 mod hw_decoder;
 #[cfg(feature = "vulkan-video")]
-mod hw_encoder;
-#[cfg(feature = "vulkan-video")]
 pub use hw_decoder::HwDecoderElement;
-#[cfg(feature = "vulkan-video")]
-pub use hw_encoder::HwEncoderElement;
 
 // Audio element wrappers
 mod audio_decoder_element;
@@ -216,7 +212,7 @@ mod audio;
     feature = "audio-aac",
     feature = "audio-vorbis"
 ))]
-pub use audio::{AudioFormat, AudioFrameInfo, SampleFormat, SymphoniaDecoder};
+pub use audio::{AudioFrameInfo, SymphoniaDecoder, SymphoniaFormat};
 
 // Opus audio codec (encode + decode)
 #[cfg(feature = "opus")]

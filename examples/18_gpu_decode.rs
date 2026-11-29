@@ -290,7 +290,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  ✓ H.264 SPS/PPS parsing");
     println!("  ✓ Decode command buffer recording");
     println!("  ✓ HwDecoderElement pipeline wrapper");
-    println!("  ✓ HwEncoderElement pipeline wrapper");
     println!();
     println!("In Progress:");
     println!("  - Slice header parsing");

@@ -255,6 +255,17 @@ impl ElementFactory {
             )));
         }
 
+        // `tee` was a deprecated alias for `inspect` until 0.11 (#322); say
+        // where it went rather than leave an old pipeline string guessing.
+        if parsed.name == "tee" {
+            return Err(Error::Parse(
+                "unknown element: tee — it was never a fan-out, and its alias is gone: \
+                 use `inspect` for the counter, and link one src pad to several sinks \
+                 (programmatic API) to fan out"
+                    .into(),
+            ));
+        }
+
         Err(Error::Parse(format!("unknown element: {}", parsed.name)))
     }
 
@@ -329,8 +340,8 @@ mod tests {
         assert!(factory.is_registered("passthrough"));
         assert!(factory.is_registered("inspect"));
         assert!(
-            factory.is_registered("tee"),
-            "deprecated alias still parses"
+            !factory.is_registered("tee"),
+            "the deprecated alias is gone (#322)"
         );
         assert!(factory.is_registered("filesrc"));
         assert!(factory.is_registered("filesink"));

@@ -70,6 +70,6 @@ pub use jitter_buffer::{
 #[cfg(feature = "rtsp")]
 pub use rtsp::{
     MediaType, RtspConfig, RtspCredentials, RtspFrame, RtspFrameFormat, RtspReconnect,
-    RtspSenderReport, RtspSession, RtspSrc, RtspStats, RtspStreamInfoHandle, RtspTransport,
-    RtspUnknownRtcpSsrc, StreamInfo, StreamSelection,
+    RtspSenderReport, RtspSession, RtspSrc, RtspStats, RtspStreamInfoHandle, RtspTeardown,
+    RtspTransport, RtspUnknownRtcpSsrc, StreamInfo, StreamSelection,
 };

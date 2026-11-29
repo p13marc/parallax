@@ -414,7 +414,7 @@ impl OutputArena {
             return Ok(None);
         };
         if slot.len() < len {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Memory(format!(
                 "{element}: output slot is {} bytes but the frame needs {len} — the arena was \
                  built for a smaller payload; call reset() on a geometry change, or \
                  grow_to_fit() if the size follows the input",
@@ -674,7 +674,7 @@ mod tests {
 
         assert!(matches!(
             out.try_acquire(1024 * 1024, "t"),
-            Err(Error::InvalidSegment(_))
+            Err(Error::Memory(_))
         ));
     }
 

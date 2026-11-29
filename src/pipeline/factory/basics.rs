@@ -16,9 +16,6 @@ pub(super) fn register(f: &mut ElementFactory) {
     f.register("passthrough", create_passthrough);
     f.register("identity", create_identity);
     f.register("inspect", create_inspect);
-    // Deprecated alias: "tee" never fanned out — it is a passthrough counter.
-    // Kept so existing pipeline strings keep parsing.
-    f.register("tee", create_inspect);
     f.register("filesrc", create_filesrc);
     f.register("filesink", create_filesink);
     f.register("fdsrc", create_fdsrc);

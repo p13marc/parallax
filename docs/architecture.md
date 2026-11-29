@@ -93,7 +93,7 @@ One executor, two element strategies:
 
 With `auto_strategy` (default), the executor analyzes hints, partitions the graph, inserts `AsyncRtBridge`s (lock-free SPSC ring + eventfd) at async↔RT boundaries, and runs RT cycles paced by a `TimerDriver` (or a hardware/manual driver) using PipeWire-style activation records. RT threads can request `SCHED_FIFO` priority.
 
-All execution is in-process. (A process-isolation strategy for untrusted elements was prototyped and removed; `trust_level` hints are currently informational.)
+All execution is in-process. (A process-isolation strategy for untrusted elements was prototyped and removed, and so — in 0.11 — were the `trust_level`/`uses_native_code` hints that once asked for it.)
 
 Details: [scheduling.md](scheduling.md).
 

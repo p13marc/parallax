@@ -20,4 +20,4 @@ pub use externalsrc::{
 };
 pub use null::{NullSink, NullSource};
 pub use testsrc::{TestPattern, TestSrc};
-pub use videotestsrc::{AsyncVideoTestSrc, PixelFormat, VideoPattern, VideoTestSrc};
+pub use videotestsrc::{AsyncVideoTestSrc, VideoPattern, VideoTestSrc};

@@ -47,7 +47,8 @@ const SAMPLE_FORMATS: &[(&str, SampleFormat)] = &[
 ];
 
 fn create_videotestsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    use crate::elements::testing::{PixelFormat, VideoPattern, VideoTestSrc};
+    use crate::elements::testing::{VideoPattern, VideoTestSrc};
+    use crate::format::PixelFormat;
 
     let mut src = VideoTestSrc::new();
 
@@ -88,14 +89,14 @@ fn create_videotestsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
         .get_enum(
             "format",
             &[
-                ("rgba", PixelFormat::Rgba32),
+                ("rgba", PixelFormat::Rgba),
                 ("rgb", PixelFormat::Rgb24),
-                ("bgra", PixelFormat::Bgra32),
+                ("bgra", PixelFormat::Bgra),
                 ("bgr", PixelFormat::Bgr24),
             ],
         )?
-        .unwrap_or(PixelFormat::Rgba32);
-    src = src.with_pixel_format(format);
+        .unwrap_or(PixelFormat::Rgba);
+    src = src.with_pixel_format(format)?;
 
     Ok(DynAsyncElement::new_box(SourceAdapter::new(src)))
 }

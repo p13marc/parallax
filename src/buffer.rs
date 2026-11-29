@@ -506,7 +506,7 @@ impl<T> Buffer<T> {
         let mut slot = arena.acquire().ok_or(crate::error::Error::PoolExhausted)?;
         let data = self.as_bytes();
         if data.len() > slot.len() {
-            return Err(crate::error::Error::InvalidSegment(format!(
+            return Err(crate::error::Error::Memory(format!(
                 "arena slot too small: need {} bytes, slot is {}",
                 data.len(),
                 slot.len()

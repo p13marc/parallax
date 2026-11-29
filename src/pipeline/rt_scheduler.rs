@@ -431,7 +431,7 @@ impl RtScheduler {
         for node_id in pipeline.node_ids() {
             let node = pipeline
                 .get_node(node_id)
-                .ok_or_else(|| Error::InvalidSegment("node not found".into()))?;
+                .ok_or_else(|| Error::Pipeline("node not found".into()))?;
 
             if self.should_run_rt(node) {
                 partition.rt_nodes.push(node_id);

@@ -330,7 +330,7 @@ impl IpcChannel {
         let stat = rustix::fs::fstat(&ring)?;
         let file_size = stat.st_size as usize;
         if file_size < std::mem::size_of::<SegmentHeader>() {
-            return Err(Error::InvalidSegment(
+            return Err(Error::Memory(
                 "ipc ring segment too small for header".into(),
             ));
         }
@@ -345,23 +345,23 @@ impl IpcChannel {
             )
         };
         if magic != IPC_RING_MAGIC {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Memory(format!(
                 "invalid ipc ring magic: expected {IPC_RING_MAGIC:x}, got {magic:x}"
             )));
         }
         if version != IPC_RING_VERSION {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Memory(format!(
                 "unsupported ipc ring version: expected {IPC_RING_VERSION}, got {version}"
             )));
         }
         if capacity == 0 || !capacity.is_power_of_two() || capacity > MAX_IPC_RING_CAPACITY {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Memory(format!(
                 "ipc ring declares invalid capacity {capacity}"
             )));
         }
         let (expected_total, _, _) = layout(capacity);
         if file_size != expected_total {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Memory(format!(
                 "ipc ring size {file_size} disagrees with capacity {capacity} (expected {expected_total})"
             )));
         }
@@ -497,7 +497,7 @@ impl IpcChannel {
     /// peer; a full ring means the sink broke its in-flight bound.
     pub fn try_push_ack(&self, seq: u64) -> Result<()> {
         if !self.ack.try_push(seq) {
-            return Err(Error::InvalidSegment(
+            return Err(Error::Memory(
                 "ipc ack ring full — peer exceeded its in-flight bound".into(),
             ));
         }

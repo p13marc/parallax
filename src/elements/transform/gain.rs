@@ -246,7 +246,7 @@ impl Element for Gain {
             rt_safe: true,
             processing: ProcessingHint::CpuBound,
             latency: LatencyHint::Low,
-            ..ExecutionHints::trusted()
+            ..ExecutionHints::default()
         }
     }
 }

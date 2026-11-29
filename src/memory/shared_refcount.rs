@@ -440,14 +440,14 @@ impl ArenaHeader {
     fn validate(&self) -> Result<()> {
         let magic = self.magic.load(Ordering::Acquire);
         if magic != ARENA_MAGIC {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Memory(format!(
                 "invalid arena magic: expected {:x}, got {:x}",
                 ARENA_MAGIC, magic
             )));
         }
         let version = self.version.load(Ordering::Acquire);
         if version != ARENA_VERSION {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Memory(format!(
                 "unsupported arena version: expected {}, got {}",
                 ARENA_VERSION, version
             )));
@@ -980,7 +980,7 @@ impl SharedArena {
         let total_size = stat.st_size as usize;
 
         if total_size < std::mem::size_of::<ArenaHeader>() {
-            return Err(Error::InvalidSegment("arena too small for header".into()));
+            return Err(Error::Memory("arena too small for header".into()));
         }
 
         // Map the region
@@ -1041,7 +1041,7 @@ impl SharedArena {
                 header.as_ref().refcount.fetch_sub(1, Ordering::AcqRel);
                 let _ = rustix::mm::munmap(base.as_ptr().cast(), total_size);
             }
-            Error::InvalidSegment(msg)
+            Error::Memory(msg)
         };
 
         if align == 0 || !align.is_power_of_two() {

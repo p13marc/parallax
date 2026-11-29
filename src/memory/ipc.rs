@@ -37,10 +37,10 @@ pub const MAX_FDS_PER_MESSAGE: usize = 4;
 /// ```
 pub fn send_fds<Fd: AsFd>(socket: &UnixStream, fds: &[Fd], data: &[u8]) -> Result<()> {
     if fds.is_empty() {
-        return Err(Error::InvalidSegment("no file descriptors to send".into()));
+        return Err(Error::Memory("no file descriptors to send".into()));
     }
     if fds.len() > MAX_FDS_PER_MESSAGE {
-        return Err(Error::InvalidSegment(format!(
+        return Err(Error::Memory(format!(
             "too many fds: {} > {}",
             fds.len(),
             MAX_FDS_PER_MESSAGE
@@ -59,7 +59,7 @@ pub fn send_fds<Fd: AsFd>(socket: &UnixStream, fds: &[Fd], data: &[u8]) -> Resul
 
     // Add the file descriptors
     if !ancillary.push(SendAncillaryMessage::ScmRights(&borrowed_fds)) {
-        return Err(Error::InvalidSegment(
+        return Err(Error::Memory(
             "failed to add fds to ancillary buffer".into(),
         ));
     }
@@ -98,7 +98,7 @@ pub fn send_fds<Fd: AsFd>(socket: &UnixStream, fds: &[Fd], data: &[u8]) -> Resul
 pub fn recv_fds(socket: &UnixStream, data_buf: &mut [u8]) -> Result<(usize, Vec<OwnedFd>)> {
     // Ensure we have at least one byte for the mandatory data
     if data_buf.is_empty() {
-        return Err(Error::InvalidSegment("data buffer cannot be empty".into()));
+        return Err(Error::Memory("data buffer cannot be empty".into()));
     }
 
     // Create the ancillary data buffer for receiving with MaybeUninit
@@ -132,7 +132,7 @@ pub fn recv_fds_nonblocking(
     data_buf: &mut [u8],
 ) -> Result<Option<(usize, Vec<OwnedFd>)>> {
     if data_buf.is_empty() {
-        return Err(Error::InvalidSegment("data buffer cannot be empty".into()));
+        return Err(Error::Memory("data buffer cannot be empty".into()));
     }
 
     let mut ancillary_space: [MaybeUninit<u8>; 64] = [const { MaybeUninit::uninit() }; 64];
@@ -176,7 +176,7 @@ pub fn recv_segment_handle(socket: &UnixStream) -> Result<(OwnedFd, usize)> {
     let (bytes_read, fds) = recv_fds(socket, &mut size_buf)?;
 
     if bytes_read != size_buf.len() {
-        return Err(Error::InvalidSegment(format!(
+        return Err(Error::Memory(format!(
             "expected {} bytes for size, got {}",
             size_buf.len(),
             bytes_read
@@ -184,10 +184,7 @@ pub fn recv_segment_handle(socket: &UnixStream) -> Result<(OwnedFd, usize)> {
     }
 
     if fds.len() != 1 {
-        return Err(Error::InvalidSegment(format!(
-            "expected 1 fd, got {}",
-            fds.len()
-        )));
+        return Err(Error::Memory(format!("expected 1 fd, got {}", fds.len())));
     }
 
     let size = usize::from_le_bytes(size_buf);

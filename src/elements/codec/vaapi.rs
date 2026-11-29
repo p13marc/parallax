@@ -733,7 +733,7 @@ impl Element for VaapiDecoder {
     }
 
     fn execution_hints(&self) -> crate::element::ExecutionHints {
-        crate::element::ExecutionHints::native()
+        crate::element::ExecutionHints::cpu_intensive()
     }
 }
 

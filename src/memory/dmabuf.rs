@@ -92,13 +92,11 @@ impl DmaBufSegment {
                 &fd,
                 0,
             )
-            .map_err(|e| {
-                crate::error::Error::InvalidSegment(format!("mmap DMA-BUF failed: {}", e))
-            })?
+            .map_err(|e| crate::error::Error::Memory(format!("mmap DMA-BUF failed: {}", e)))?
         };
 
         let ptr = NonNull::new(ptr.cast::<u8>())
-            .ok_or_else(|| crate::error::Error::InvalidSegment("mmap returned null".into()))?;
+            .ok_or_else(|| crate::error::Error::Memory("mmap returned null".into()))?;
 
         Ok(Self {
             fd,
@@ -127,13 +125,11 @@ impl DmaBufSegment {
                 &fd,
                 0,
             )
-            .map_err(|e| {
-                crate::error::Error::InvalidSegment(format!("mmap DMA-BUF failed: {}", e))
-            })?
+            .map_err(|e| crate::error::Error::Memory(format!("mmap DMA-BUF failed: {}", e)))?
         };
 
         let ptr = NonNull::new(ptr.cast::<u8>())
-            .ok_or_else(|| crate::error::Error::InvalidSegment("mmap returned null".into()))?;
+            .ok_or_else(|| crate::error::Error::Memory("mmap returned null".into()))?;
 
         Ok(Self {
             fd,

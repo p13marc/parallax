@@ -253,7 +253,7 @@ impl<D: AudioDecoder + 'static> Transform for AudioDecoderElement<D> {
 
     fn execution_hints(&self) -> ExecutionHints {
         // Audio decoders typically use native code (libopus, etc.)
-        ExecutionHints::native()
+        ExecutionHints::cpu_intensive()
     }
 }
 

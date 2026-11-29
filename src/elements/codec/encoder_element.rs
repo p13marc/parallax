@@ -327,18 +327,14 @@ impl<E: VideoEncoder> super::Controllable for EncoderElement<E> {
     }
 }
 
-/// Map a caps-level pixel format to the codec-level one.
+/// The pixel formats an encoder can take as input.
 ///
 /// Only planar/semi-planar YUV layouts are representable as encoder input;
 /// packed YUV, RGB and grayscale need a `VideoConvert` upstream.
-fn map_pixel_format(format: crate::format::PixelFormat) -> Result<super::common::PixelFormat> {
+fn map_pixel_format(format: crate::format::PixelFormat) -> Result<crate::format::PixelFormat> {
     use crate::format::PixelFormat as Caps;
     Ok(match format {
-        Caps::I420 => super::common::PixelFormat::I420,
-        Caps::I420_10Le => super::common::PixelFormat::I420p10,
-        Caps::I422 => super::common::PixelFormat::I422,
-        Caps::I444 => super::common::PixelFormat::I444,
-        Caps::Nv12 => super::common::PixelFormat::Nv12,
+        Caps::I420 | Caps::I420_10Le | Caps::I422 | Caps::I444 | Caps::Nv12 => format,
         other => {
             return Err(Error::InvalidCaps(format!(
                 "encoder cannot take {other:?} input; insert VideoConvert upstream"

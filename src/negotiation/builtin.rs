@@ -43,8 +43,12 @@ use std::sync::Arc;
 /// source — visibly, as a graph node, the GStreamer way. A buffer that is
 /// already CPU passes through untouched.
 ///
-/// The GPU directions remain pass-through stubs (PLAN-11, #62): no GPU
-/// memory backing exists to copy into yet.
+/// There are no GPU directions: no `GpuDevice` memory backing exists to copy
+/// into (PLAN-11, #62). They used to be registered converters that passed the
+/// buffer through untouched, so negotiation "succeeded" into a no-op; a
+/// `Cpu`↔`GpuDevice` mismatch is now an honest negotiation error, and a
+/// `MemoryCopy` built by hand for a direction it cannot do refuses its first
+/// buffer (#322).
 pub struct MemoryCopy {
     /// Source memory type.
     source_type: MemoryType,
@@ -63,16 +67,6 @@ impl MemoryCopy {
             output: crate::memory::OutputArena::new(crate::memory::defaults::TRANSFORM_SLOT_COUNT)
                 .grow_to_fit(),
         }
-    }
-
-    /// Create a CPU to GPU uploader.
-    pub fn cpu_to_gpu() -> Self {
-        Self::new(MemoryType::Cpu, MemoryType::GpuDevice)
-    }
-
-    /// Create a GPU to CPU downloader.
-    pub fn gpu_to_cpu() -> Self {
-        Self::new(MemoryType::GpuDevice, MemoryType::Cpu)
     }
 
     /// Create a DMA-BUF to CPU copier (#145).
@@ -151,8 +145,17 @@ impl Element for MemoryCopy {
             let handle = crate::buffer::MemoryHandle::with_len(slot, data.len());
             return Ok(Some(Buffer::new(handle, buffer.metadata().clone())));
         }
-        // PLAN-11: GPU transfers (see plans/11_GPU_CODEC_FRAMEWORK.md).
-        Ok(Some(buffer))
+        // Already in the memory the edge asked for.
+        if buffer.memory_type() == self.target_type {
+            return Ok(Some(buffer));
+        }
+        // GPU transfers do not exist (PLAN-11): say so rather than hand a CPU
+        // buffer to a consumer that negotiated GPU memory.
+        Err(crate::error::Error::Element(format!(
+            "memorycopy: no copy from {:?} to {:?} exists",
+            buffer.memory_type(),
+            self.target_type
+        )))
     }
 
     fn name(&self) -> &str {
@@ -371,30 +374,6 @@ pub fn builtin_registry() -> ConverterRegistry {
         }),
     });
 
-    // CPU to GPU upload.
-    registry.register(ConverterSpec {
-        name: "memorycopy",
-        from_format: FormatType::Any,
-        to_format: FormatType::Any,
-        from_memory: MemoryType::Cpu,
-        to_memory: MemoryType::GpuDevice,
-        axes: ConvertAxes::MEMORY,
-        cost: 20,
-        factory: Arc::new(|_request: &ConversionRequest| Box::new(MemoryCopy::cpu_to_gpu())),
-    });
-
-    // GPU to CPU download.
-    registry.register(ConverterSpec {
-        name: "memorycopy",
-        from_format: FormatType::Any,
-        to_format: FormatType::Any,
-        from_memory: MemoryType::GpuDevice,
-        to_memory: MemoryType::Cpu,
-        axes: ConvertAxes::MEMORY,
-        cost: 20,
-        factory: Arc::new(|_request: &ConversionRequest| Box::new(MemoryCopy::gpu_to_cpu())),
-    });
-
     // DMA-BUF to CPU copy (#145): the bridge behind a dmabuf-emitting
     // source for CPU-only consumers.
     registry.register(ConverterSpec {
@@ -563,11 +542,30 @@ mod tests {
 
     #[test]
     fn memory_copy_creation() {
-        let uploader = MemoryCopy::cpu_to_gpu();
-        assert_eq!(uploader.converter_name(), "memorycopy");
-        assert_eq!(uploader.input_memory(), MemoryType::Cpu);
-        assert_eq!(uploader.output_memory(), MemoryType::GpuDevice);
-        assert_eq!(uploader.cost(), 20);
+        let copier = MemoryCopy::dmabuf_to_cpu();
+        assert_eq!(copier.converter_name(), "memorycopy");
+        assert_eq!(copier.input_memory(), MemoryType::DmaBuf);
+        assert_eq!(copier.output_memory(), MemoryType::Cpu);
+        assert_eq!(copier.cost(), 20);
+    }
+
+    /// No converter bridges CPU and GPU memory: there is no GPU backing to
+    /// copy into, and a registered pass-through used to make negotiation
+    /// "succeed" into a no-op (#322).
+    #[test]
+    fn no_converter_claims_the_gpu_directions() {
+        let registry = builtin_registry();
+        for (from, to) in [
+            (MemoryType::Cpu, MemoryType::GpuDevice),
+            (MemoryType::GpuDevice, MemoryType::Cpu),
+        ] {
+            assert!(
+                registry
+                    .find_direct(FormatType::Any, FormatType::Any, from, to)
+                    .is_none(),
+                "{from:?} -> {to:?} is registered"
+            );
+        }
     }
 
     #[test]

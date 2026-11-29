@@ -28,15 +28,16 @@ use std::sync::Arc;
 ///
 /// The executor derives the strategy automatically:
 /// - `rt_safe + low latency` → RT thread
-/// - `io_bound` → Tokio async task
-/// - `untrusted / native` → isolated process
 /// - everything else → Tokio async task (default)
 ///
 /// Use the profile constructors for common patterns:
 /// - `ExecutionHints::rt_safe()` — RT-safe transforms (Gain, filters, PassThrough)
 /// - `ExecutionHints::io_bound()` — I/O devices (ALSA, PipeWire, network)
-/// - `ExecutionHints::native()` — FFI/native code (codecs wrapping C libraries)
-/// - `ExecutionHints::untrusted()` — Untrusted input handlers (must be isolated)
+/// - `ExecutionHints::cpu_intensive()` — heavy CPU work (codecs)
+///
+/// There is no isolation hint: process isolation was removed (da6df59), and
+/// the `trust_level`/`crash_safe`/`uses_native_code` fields that asked for it
+/// were read by nothing until they were deleted too (#322).
 ///
 /// # Example
 ///
@@ -60,14 +61,6 @@ pub struct ExecutionHints {
     /// Default: `false` (conservative).
     pub rt_safe: bool,
 
-    // === Isolation ===
-    /// Trust level of the data being processed.
-    pub trust_level: TrustLevel,
-    /// Whether the element might crash on bad input.
-    pub crash_safe: bool,
-    /// Whether the element uses native code (FFI).
-    pub uses_native_code: bool,
-
     // === Performance characteristics ===
     /// Processing characteristics (CPU vs I/O bound).
     pub processing: ProcessingHint,
@@ -81,22 +74,14 @@ impl Default for ExecutionHints {
     fn default() -> Self {
         Self {
             rt_safe: false,
-            trust_level: TrustLevel::Trusted,
             processing: ProcessingHint::Unknown,
             latency: LatencyHint::Normal,
-            crash_safe: true,
-            uses_native_code: false,
             memory: MemoryHint::Normal,
         }
     }
 }
 
 impl ExecutionHints {
-    /// Create hints for a trusted, lightweight element (same as default).
-    pub fn trusted() -> Self {
-        Self::default()
-    }
-
     /// RT-safe transform: CPU-bound, low latency, trusted.
     ///
     /// For elements like Gain, PassThrough, filters — no allocations,
@@ -117,26 +102,6 @@ impl ExecutionHints {
     pub fn io_bound() -> Self {
         Self {
             processing: ProcessingHint::IoBound,
-            ..Self::default()
-        }
-    }
-
-    /// Native/FFI element: may crash, should be isolated.
-    ///
-    /// For codecs wrapping C libraries.
-    pub fn native() -> Self {
-        Self {
-            uses_native_code: true,
-            crash_safe: false,
-            ..Self::default()
-        }
-    }
-
-    /// Untrusted input handler: must be isolated.
-    pub fn untrusted() -> Self {
-        Self {
-            trust_level: TrustLevel::Untrusted,
-            crash_safe: false,
             ..Self::default()
         }
     }
@@ -162,29 +127,11 @@ impl ExecutionHints {
         self.rt_safe
     }
 
-    /// Whether this element should be isolated.
-    pub fn should_isolate(&self) -> bool {
-        self.trust_level == TrustLevel::Untrusted || (self.uses_native_code && !self.crash_safe)
-    }
-
     /// Builder: set the RT-safe flag.
     pub fn with_rt_safe(mut self, rt_safe: bool) -> Self {
         self.rt_safe = rt_safe;
         self
     }
-}
-
-/// Trust level of the data being processed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum TrustLevel {
-    /// Data comes from a trusted source (e.g., internal pipeline).
-    #[default]
-    Trusted,
-    /// Data comes from a semi-trusted source (e.g., local file).
-    SemiTrusted,
-    /// Data comes from an untrusted source (e.g., network, user input).
-    /// Elements handling untrusted data should be isolated.
-    Untrusted,
 }
 
 /// Hint about the processing characteristics.

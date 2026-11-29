@@ -238,7 +238,7 @@ impl Rav1eEncoder {
 
         let planes: Vec<_> = (0..3).filter_map(|i| source.plane(i)).collect();
         let [y_plane, u_plane, v_plane] = planes.as_slice() else {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::Element(format!(
                 "Input buffer too small: {}x{} I420 does not fit in {} bytes",
                 width,
                 height,
@@ -256,7 +256,7 @@ impl Rav1eEncoder {
         // Send frame to encoder
         self.context_mut()?
             .send_frame(frame)
-            .map_err(|e| Error::InvalidSegment(format!("rav1e send_frame failed: {:?}", e)))?;
+            .map_err(|e| Error::Element(format!("rav1e send_frame failed: {:?}", e)))?;
 
         // Try to receive encoded packet
         match self.context_mut()?.receive_packet() {
@@ -269,10 +269,7 @@ impl Rav1eEncoder {
                 // Frame was encoded but no packet ready yet
                 Ok(None)
             }
-            Err(e) => Err(Error::InvalidSegment(format!(
-                "rav1e encode failed: {:?}",
-                e
-            ))),
+            Err(e) => Err(Error::Element(format!("rav1e encode failed: {:?}", e))),
         }
     }
 
@@ -295,10 +292,7 @@ impl Rav1eEncoder {
                 Err(rav1e::EncoderStatus::Encoded) => continue,
                 Err(rav1e::EncoderStatus::NeedMoreData) => continue,
                 Err(e) => {
-                    return Err(Error::InvalidSegment(format!(
-                        "rav1e flush failed: {:?}",
-                        e
-                    )));
+                    return Err(Error::Element(format!("rav1e flush failed: {:?}", e)));
                 }
             }
         }
@@ -405,7 +399,7 @@ impl VideoEncoder for Rav1eEncoder {
     fn encode(&mut self, frame: VideoFrameRef<'_>) -> Result<Vec<Self::Packet>> {
         // Validate frame format
         if frame.format != PixelFormat::I420 {
-            return Err(Error::InvalidSegment(format!(
+            return Err(Error::InvalidCaps(format!(
                 "Rav1eEncoder only supports I420, got {:?}",
                 frame.format
             )));

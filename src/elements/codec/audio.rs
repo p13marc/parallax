@@ -16,20 +16,28 @@
 //! # Example
 //!
 //! ```rust,ignore
-//! use parallax::elements::codec::{SymphoniaDecoder, AudioFormat};
+//! use parallax::elements::codec::{SymphoniaDecoder, SymphoniaFormat};
 //!
 //! // Create a decoder that auto-detects format
 //! let decoder = SymphoniaDecoder::new()?;
 //!
 //! // Or specify format explicitly
-//! let decoder = SymphoniaDecoder::for_format(AudioFormat::Mp3)?;
+//! let decoder = SymphoniaDecoder::for_format(SymphoniaFormat::Mp3)?;
 //! ```
 
 use crate::error::{Error, Result};
+use crate::format::SampleFormat;
 
-/// Supported audio formats.
+/// The container/codec hint [`SymphoniaDecoder::for_format`] probes with.
+///
+/// Named for what it is — a Symphonia probe hint — rather than `AudioFormat`,
+/// which is what `format::AudioFormat` (the raw-audio caps struct, in the
+/// prelude) is called. `#[non_exhaustive]` because its variants are
+/// feature-gated: without it, enabling `audio-flac` anywhere in a dependency
+/// graph broke every exhaustive `match` downstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AudioFormat {
+#[non_exhaustive]
+pub enum SymphoniaFormat {
     /// FLAC lossless audio
     #[cfg(feature = "audio-flac")]
     Flac,
@@ -42,29 +50,6 @@ pub enum AudioFormat {
     /// Vorbis (Ogg Vorbis)
     #[cfg(feature = "audio-vorbis")]
     Vorbis,
-    /// Raw PCM samples
-    Pcm,
-}
-
-/// Sample format for audio data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SampleFormat {
-    /// 16-bit signed integer
-    S16,
-    /// 32-bit signed integer
-    S32,
-    /// 32-bit float
-    F32,
-}
-
-impl SampleFormat {
-    /// Bytes per sample.
-    pub fn bytes_per_sample(&self) -> usize {
-        match self {
-            Self::S16 => 2,
-            Self::S32 | Self::F32 => 4,
-        }
-    }
 }
 
 /// Audio frame metadata.
@@ -85,7 +70,7 @@ pub struct AudioFrameInfo {
 impl AudioFrameInfo {
     /// Calculate total frame size in bytes.
     pub fn frame_size(&self) -> usize {
-        self.samples_per_channel * self.channels as usize * self.sample_format.bytes_per_sample()
+        self.samples_per_channel * self.channels as usize * self.sample_format.bytes()
     }
 }
 
@@ -143,18 +128,18 @@ mod symphonia_decoder {
         }
 
         /// Create a decoder for a specific format.
-        pub fn for_format(format: AudioFormat) -> Result<Self> {
+        pub fn for_format(format: SymphoniaFormat) -> Result<Self> {
             let hint = match format {
                 #[cfg(feature = "audio-flac")]
-                AudioFormat::Flac => Some("flac".to_string()),
+                SymphoniaFormat::Flac => "flac",
                 #[cfg(feature = "audio-mp3")]
-                AudioFormat::Mp3 => Some("mp3".to_string()),
+                SymphoniaFormat::Mp3 => "mp3",
                 #[cfg(feature = "audio-aac")]
-                AudioFormat::Aac => Some("aac".to_string()),
+                SymphoniaFormat::Aac => "aac",
                 #[cfg(feature = "audio-vorbis")]
-                AudioFormat::Vorbis => Some("ogg".to_string()),
-                _ => None,
+                SymphoniaFormat::Vorbis => "ogg",
             };
+            let hint = Some(hint.to_string());
 
             Ok(Self {
                 hint,
@@ -295,9 +280,9 @@ mod tests {
 
     #[test]
     fn test_sample_format_bytes() {
-        assert_eq!(SampleFormat::S16.bytes_per_sample(), 2);
-        assert_eq!(SampleFormat::S32.bytes_per_sample(), 4);
-        assert_eq!(SampleFormat::F32.bytes_per_sample(), 4);
+        assert_eq!(SampleFormat::S16.bytes(), 2);
+        assert_eq!(SampleFormat::S32.bytes(), 4);
+        assert_eq!(SampleFormat::F32.bytes(), 4);
     }
 
     #[test]

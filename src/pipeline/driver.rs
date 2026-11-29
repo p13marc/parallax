@@ -494,7 +494,7 @@ impl RtTimerDriverHandle {
         if let Some(thread) = self.thread.take() {
             thread
                 .join()
-                .map_err(|_| Error::InvalidSegment("driver thread panicked".into()))?;
+                .map_err(|_| Error::Pipeline("driver thread panicked".into()))?;
         }
         Ok(())
     }

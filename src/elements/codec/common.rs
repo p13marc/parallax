@@ -47,62 +47,12 @@ impl SegmentClip {
     }
 }
 
-/// Pixel format for video frames.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PixelFormat {
-    /// Planar YUV 4:2:0, 8-bit
-    I420,
-    /// Planar YUV 4:2:0, 10-bit
-    I420p10,
-    /// Planar YUV 4:2:2, 8-bit
-    I422,
-    /// Planar YUV 4:4:4, 8-bit
-    I444,
-    /// NV12 (Y plane + interleaved UV)
-    Nv12,
-}
-
-impl From<PixelFormat> for crate::format::PixelFormat {
-    fn from(pf: PixelFormat) -> Self {
-        use crate::format::PixelFormat as Caps;
-        match pf {
-            PixelFormat::I420 => Caps::I420,
-            PixelFormat::I420p10 => Caps::I420_10Le,
-            PixelFormat::I422 => Caps::I422,
-            PixelFormat::I444 => Caps::I444,
-            PixelFormat::Nv12 => Caps::Nv12,
-        }
-    }
-}
-
-impl PixelFormat {
-    /// Get bytes per pixel component.
-    pub fn bytes_per_component(&self) -> usize {
-        match self {
-            Self::I420p10 => 2,
-            _ => 1,
-        }
-    }
-
-    /// Calculate frame size in bytes.
-    pub fn frame_size(&self, width: usize, height: usize) -> usize {
-        let bpc = self.bytes_per_component();
-        match self {
-            Self::I420 | Self::I420p10 | Self::Nv12 => {
-                // Y plane + UV planes (half resolution each dimension)
-                width * height * bpc + 2 * (width / 2) * (height / 2) * bpc
-            }
-            Self::I422 => {
-                // Y plane + UV planes (half width)
-                width * height + 2 * (width / 2) * height
-            }
-            Self::I444 => {
-                // Y plane + UV planes (full resolution)
-                width * height * 3
-            }
-        }
-    }
-}
+/// A decoded or to-be-encoded frame's pixel format is the caps-level
+/// [`format::PixelFormat`](crate::format::PixelFormat) itself — there used to
+/// be a five-variant codec copy beside it, exported as `elements::CodecPixelFormat`,
+/// with a `From` bridge and its own `frame_size`. One type now: a codec that
+/// cannot handle a format says so where it maps the format (#322).
+pub(crate) use crate::format::PixelFormat;
 
 /// A decoded video frame.
 #[derive(Clone, Debug)]
@@ -125,7 +75,8 @@ pub struct VideoFrame {
 impl VideoFrame {
     /// Create a new video frame with allocated buffer.
     pub fn new(width: u32, height: u32, format: PixelFormat) -> Self {
-        let size = format.frame_size(width as usize, height as usize);
+        let layout = PlaneLayout::packed(format, width, height);
+        let size = layout.required_len(format, width, height);
 
         Self {
             width,
@@ -133,7 +84,7 @@ impl VideoFrame {
             format,
             pts: 0,
             data: vec![0u8; size],
-            layout: PlaneLayout::packed(format.into(), width, height),
+            layout,
         }
     }
 
@@ -225,7 +176,7 @@ impl<'a> VideoFrameRef<'a> {
     pub fn plane(&self, index: usize) -> Option<FramePlane<'a>> {
         let p = self
             .layout
-            .resolved(self.format.into(), self.width, self.height)
+            .resolved(self.format, self.width, self.height)
             .nth(index)?;
         let end = p.offset + p.stride * p.rows;
         Some(FramePlane {
@@ -248,12 +199,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pixel_format_size() {
+    fn a_new_frame_is_sized_by_its_packed_layout() {
         assert_eq!(
-            PixelFormat::I420.frame_size(1920, 1080),
+            VideoFrame::new(1920, 1080, PixelFormat::I420).data.len(),
             1920 * 1080 * 3 / 2
         );
-        assert_eq!(PixelFormat::I444.frame_size(1920, 1080), 1920 * 1080 * 3);
+        assert_eq!(
+            VideoFrame::new(1920, 1080, PixelFormat::I444).data.len(),
+            1920 * 1080 * 3
+        );
+        // 10-bit: two bytes a sample.
+        assert_eq!(
+            VideoFrame::new(64, 64, PixelFormat::I420_10Le).data.len(),
+            64 * 64 * 3
+        );
     }
 
     #[test]

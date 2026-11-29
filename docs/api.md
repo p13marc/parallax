@@ -45,7 +45,7 @@ brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `
 | `ProduceContext`, `ConsumeContext`, `ProcessContext`, `ElementContext` | Contexts: pooled buffers, metadata setters, clock access, bus posting |
 | `ProduceResult` | `Produced(n)` / `Eos` / `OwnBuffer` / `WouldBlock` |
 | `Output`, `ProcessOutput`, `SourceResult` | Multi-output enums |
-| `ExecutionHints`, `TrustLevel`, `ProcessingHint`, `LatencyHint`, `MemoryHint` | Scheduling hints (profiles: `rt_safe()`, `io_bound()`, …) |
+| `ExecutionHints`, `ProcessingHint`, `LatencyHint`, `MemoryHint` | Scheduling hints (profiles: `rt_safe()`, `io_bound()`, …) |
 | `*Adapter` (Source/Sink/Element/Transform/Muxer/…) | Wrap author traits into `DynAsyncElement` |
 | `muxer::{MuxerSyncState, MuxerSyncConfig, SyncMode, PadInfo, StreamType, CollectedInput}` | PTS-based N-to-1 synchronization |
 | `pad::{Pad, PadTemplate, PadDirection, PadPresence}` | Pad descriptions |
@@ -122,7 +122,7 @@ conversion is provided), `TemporalJoin`, `AlignmentStrategy`, `Lerp`.
 
 ### `parallax::gpu` (feature `vulkan-video`)
 
-`Codec`/`VideoProfile`/`ChromaFormat`, `GpuFrame`/`GpuPixelFormat`, traits `GpuMemory`/`HwVideoDecoder`/`HwVideoEncoder`, `vulkan::{VulkanContext, VulkanH264Decoder, VideoSession, Dpb, VulkanGpuMemory}`. H.264 decode really submits work; **hardware-unvalidated** (see #3), no encode/H.265/AV1.
+`Codec`/`VideoProfile`/`ChromaFormat`, `GpuFrame`/`GpuPixelFormat`, traits `GpuMemory`/`HwVideoDecoder`, `vulkan::{VulkanContext, VulkanH264Decoder, VideoSession, Dpb, VulkanGpuMemory}`. H.264 decode really submits work; **hardware-unvalidated** (see #3), no encode/H.265/AV1.
 
 ### `parallax::error`
 
@@ -132,7 +132,8 @@ pub enum Error {
     PoolExhausted,
     BufferPool(String),
     AllocationFailed(String),
-    InvalidSegment(String),
+    Memory(String),
+    Negotiation(String),
     ValidationFailed(String),
     InvalidCaps(String),
     Config(String),

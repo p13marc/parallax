@@ -545,7 +545,7 @@ impl Element for VpxDecoder {
     }
 
     fn execution_hints(&self) -> ExecutionHints {
-        ExecutionHints::native() // Native code (FFI), might crash on bad input
+        ExecutionHints::cpu_intensive() // Native code (FFI), might crash on bad input
     }
 }
 

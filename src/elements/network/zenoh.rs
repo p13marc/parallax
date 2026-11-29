@@ -1493,28 +1493,6 @@ impl ZenohSinkHandle {
         self.counters.bytes_offered.total()
     }
 
-    /// Samples published.
-    #[deprecated(
-        since = "0.8.0",
-        note = "renamed to `samples_offered` (#289): \
-        under `CongestionControl::Drop` this counts what was handed to zenoh, \
-        not what reached the wire"
-    )]
-    pub fn samples_sent(&self) -> u64 {
-        self.samples_offered()
-    }
-
-    /// Payload bytes published.
-    #[deprecated(
-        since = "0.8.0",
-        note = "renamed to `bytes_offered` (#289): \
-        under `CongestionControl::Drop` this counts what was handed to zenoh, \
-        not what reached the wire"
-    )]
-    pub fn bytes_sent(&self) -> u64 {
-        self.bytes_offered()
-    }
-
     /// Samples offered per second, smoothed over
     /// [`RATE_WINDOW`](crate::control::RATE_WINDOW).
     ///
@@ -1875,11 +1853,14 @@ impl ZenohSink {
         self
     }
 
-    /// Override the sample encoding. By default it is derived from each
-    /// buffer's media format (e.g. `video/h264`), falling back to
-    /// `zenoh/bytes`.
-    pub fn with_encoding(mut self, encoding: impl Into<zenoh::bytes::Encoding>) -> Self {
-        self.encoding = Some(encoding.into());
+    /// Override the sample encoding, as a MIME-like string (`"video/h264"`,
+    /// `"application/octet-stream;profile=x"`). By default it is derived from
+    /// each buffer's media format, falling back to `zenoh/bytes`.
+    ///
+    /// A string rather than zenoh's `Encoding`, so a zenoh bump is not a
+    /// breaking change here (#322).
+    pub fn with_encoding(mut self, encoding: impl Into<String>) -> Self {
+        self.encoding = Some(zenoh::bytes::Encoding::from(encoding.into()));
         self
     }
 
@@ -1936,18 +1917,6 @@ impl ZenohSink {
     /// [`ZenohSinkHandle::samples_offered`].
     pub fn samples_offered(&self) -> u64 {
         self.counters.samples_offered.total()
-    }
-
-    /// Get the number of bytes sent.
-    #[deprecated(since = "0.8.0", note = "renamed to `bytes_offered` (#289)")]
-    pub fn bytes_sent(&self) -> u64 {
-        self.bytes_offered()
-    }
-
-    /// Get the number of samples sent.
-    #[deprecated(since = "0.8.0", note = "renamed to `samples_offered` (#289)")]
-    pub fn samples_sent(&self) -> u64 {
-        self.samples_offered()
     }
 
     /// Get statistics.

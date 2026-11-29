@@ -28,9 +28,17 @@ pub enum Error {
     #[error("memory allocation failed: {0}")]
     AllocationFailed(String),
 
-    /// Invalid memory segment operation.
-    #[error("invalid memory segment: {0}")]
-    InvalidSegment(String),
+    /// A memory, arena or IPC-ring operation failed: a slot or mapping that
+    /// is not what it claims, a descriptor that does not fit, a handle from
+    /// the wrong process.
+    #[error("memory error: {0}")]
+    Memory(String),
+
+    /// Caps negotiation could not connect the graph: no common format on a
+    /// link, converters needed under `ConverterPolicy::Deny`, or a converter
+    /// chain that would close a cycle.
+    #[error("negotiation failed: {0}")]
+    Negotiation(String),
 
     /// Pipeline-description parse or element-construction error.
     #[error("{0}")]

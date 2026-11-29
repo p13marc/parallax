@@ -234,6 +234,33 @@ impl RtspReconnect {
     }
 }
 
+/// Whether to send `TEARDOWN` when the session closes.
+///
+/// Parallax's own copy of retina's `TeardownPolicy`, so the RTSP client
+/// library can be bumped without that being a breaking change here (#322).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RtspTeardown {
+    /// Tear down where it is safe and useful: always over UDP and against
+    /// servers known to keep sending on a stale connection, otherwise one
+    /// attempt on the existing TCP connection.
+    #[default]
+    Auto,
+    /// Always send `TEARDOWN`, retrying until it succeeds or expires.
+    Always,
+    /// Never send `TEARDOWN`.
+    Never,
+}
+
+impl From<RtspTeardown> for retina::client::TeardownPolicy {
+    fn from(policy: RtspTeardown) -> Self {
+        match policy {
+            RtspTeardown::Auto => Self::Auto,
+            RtspTeardown::Always => Self::Always,
+            RtspTeardown::Never => Self::Never,
+        }
+    }
+}
+
 /// Configuration for RtspSrc.
 #[derive(Debug, Clone)]
 pub struct RtspConfig {
@@ -250,7 +277,7 @@ pub struct RtspConfig {
     /// User agent string.
     pub user_agent: String,
     /// Whether to send TEARDOWN on close.
-    pub teardown: retina::client::TeardownPolicy,
+    pub teardown: RtspTeardown,
     /// Connection timeout.
     pub connect_timeout: Duration,
     /// Maximum timestamp jump in seconds before resync.
@@ -278,7 +305,7 @@ impl Default for RtspConfig {
             stream_selection: StreamSelection::default(),
             frame_format: RtspFrameFormat::default(),
             user_agent: "Parallax RTSP Client".into(),
-            teardown: retina::client::TeardownPolicy::Auto,
+            teardown: RtspTeardown::Auto,
             connect_timeout: Duration::from_secs(10),
             max_timestamp_jump_secs: 10,
             skip_until_keyframe: true,
@@ -662,7 +689,7 @@ impl RtspSrc {
     }
 
     /// Set the teardown policy.
-    pub fn with_teardown(mut self, policy: retina::client::TeardownPolicy) -> Self {
+    pub fn with_teardown(mut self, policy: RtspTeardown) -> Self {
         self.config.teardown = policy;
         self
     }
@@ -867,7 +894,7 @@ impl RtspSession {
         // Build session options
         let mut session_opts = SessionOptions::default()
             .user_agent(config.user_agent.clone())
-            .teardown(config.teardown);
+            .teardown(config.teardown.into());
 
         if let Some(creds) = credentials {
             session_opts = session_opts.creds(Some(creds.into()));

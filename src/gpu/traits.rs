@@ -222,42 +222,6 @@ pub trait HwVideoDecoder: Send {
     }
 }
 
-/// Hardware video encoder trait.
-///
-/// Encodes raw video frames to compressed packets.
-pub trait HwVideoEncoder: Send {
-    /// Encoded packet type.
-    type Packet: AsRef<[u8]> + Send;
-
-    /// Encode a GPU frame.
-    ///
-    /// Returns zero or more encoded packets. Due to B-frame reordering
-    /// and rate control, output may not be immediate.
-    fn encode(&mut self, frame: &GpuFrame) -> Result<Vec<Self::Packet>>;
-
-    /// Flush any buffered packets at end-of-stream.
-    fn flush(&mut self) -> Result<Vec<Self::Packet>>;
-
-    /// Force an IDR frame on next encode.
-    fn force_keyframe(&mut self);
-
-    /// Reset encoder state.
-    fn reset(&mut self) -> Result<()>;
-
-    /// Get the codec this encoder produces.
-    fn codec(&self) -> Codec;
-
-    /// Get codec-specific header data (SPS/PPS for H.264, VPS/SPS/PPS for H.265).
-    fn codec_data(&self) -> Option<Vec<u8>> {
-        None
-    }
-
-    /// Check if encoder has buffered frames.
-    fn has_pending(&self) -> bool {
-        false
-    }
-}
-
 /// Video decode capabilities for a specific codec.
 #[derive(Debug, Clone)]
 pub struct DecodeCapabilities {

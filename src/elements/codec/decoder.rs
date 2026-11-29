@@ -107,22 +107,6 @@ impl Dav1dDecoder {
         Self::build(dav1d::Settings::new())
     }
 
-    /// Create a decoder with custom settings.
-    ///
-    /// Prefer the `with_*` builders for the common knobs — they keep the
-    /// caller off the `dav1d` crate.
-    pub fn with_settings(settings: &dav1d::Settings) -> Result<Self> {
-        // dav1d::Settings is not Clone; round-trip the values we expose.
-        let mut own = dav1d::Settings::new();
-        own.set_n_threads(settings.get_n_threads());
-        own.set_max_frame_delay(settings.get_max_frame_delay());
-        own.set_apply_grain(settings.get_apply_grain());
-        own.set_operating_point(settings.get_operating_point());
-        own.set_all_layers(settings.get_all_layers());
-        own.set_frame_size_limit(settings.get_frame_size_limit());
-        Self::build(own)
-    }
-
     fn build(settings: dav1d::Settings) -> Result<Self> {
         let decoder = dav1d::Decoder::with_settings(&settings)
             .map_err(|e| Error::Config(format!("Failed to create dav1d decoder: {:?}", e)))?;
@@ -187,6 +171,27 @@ impl Dav1dDecoder {
         self.reconfigure()
     }
 
+    /// Select the operating point of a scalable (multi-layer) stream (0–31,
+    /// default 0). Most AV1 has one operating point and ignores this.
+    pub fn with_operating_point(mut self, operating_point: u32) -> Result<Self> {
+        self.settings.set_operating_point(operating_point);
+        self.reconfigure()
+    }
+
+    /// Output every spatial layer of a scalable stream rather than only the
+    /// highest (default on, dav1d's own default).
+    pub fn with_all_layers(mut self, all_layers: bool) -> Result<Self> {
+        self.settings.set_all_layers(all_layers);
+        self.reconfigure()
+    }
+
+    /// Refuse frames larger than this many pixels (`0`, the default, is no
+    /// limit) — a guard against a hostile stream asking for a huge allocation.
+    pub fn with_frame_size_limit(mut self, pixels: u32) -> Result<Self> {
+        self.settings.set_frame_size_limit(pixels);
+        self.reconfigure()
+    }
+
     /// Get the number of frames decoded.
     pub fn frame_count(&self) -> u64 {
         self.frame_count
@@ -203,10 +208,7 @@ impl Dav1dDecoder {
                 Ok(true)
             }
             Err(dav1d::Error::Again) => Ok(false),
-            Err(e) => Err(Error::InvalidSegment(format!(
-                "dav1d decode failed: {:?}",
-                e
-            ))),
+            Err(e) => Err(Error::Element(format!("dav1d decode failed: {:?}", e))),
         }
     }
 
@@ -236,14 +238,11 @@ impl Dav1dDecoder {
                     result = self.decoder.send_pending_data();
                 }
                 Err(e) => {
-                    return Err(Error::InvalidSegment(format!(
-                        "dav1d send_data failed: {:?}",
-                        e
-                    )));
+                    return Err(Error::Element(format!("dav1d send_data failed: {:?}", e)));
                 }
             }
         }
-        Err(Error::InvalidSegment(
+        Err(Error::Element(
             "dav1d refused input without releasing output".into(),
         ))
     }
@@ -352,7 +351,7 @@ impl Dav1dDecoder {
         metadata.pts = ClockTime::from_nanos(pts as u64);
         metadata.sequence = self.frames_out;
         self.frames_out += 1;
-        metadata.set_video_planes(dims.0, dims.1, format.into(), layout);
+        metadata.set_video_planes(dims.0, dims.1, format, layout);
         // Same merge as the packed path (#265): both are the same frame.
         let inherited = metadata.color_info().unwrap_or_default();
         metadata.set_color_info(picture_color(picture).or(inherited));
@@ -372,11 +371,11 @@ impl Dav1dDecoder {
         let bit_depth = picture.bit_depth();
         let format = match (picture.pixel_layout(), bit_depth) {
             (dav1d::PixelLayout::I420, 8) => PixelFormat::I420,
-            (dav1d::PixelLayout::I420, 10) => PixelFormat::I420p10,
+            (dav1d::PixelLayout::I420, 10) => PixelFormat::I420_10Le,
             (dav1d::PixelLayout::I422, 8) => PixelFormat::I422,
             (dav1d::PixelLayout::I444, 8) => PixelFormat::I444,
             _ => {
-                return Err(Error::InvalidSegment(format!(
+                return Err(Error::InvalidCaps(format!(
                     "Unsupported pixel format: {:?} {}bit",
                     picture.pixel_layout(),
                     bit_depth
@@ -443,7 +442,7 @@ impl Dav1dDecoder {
         metadata.pts = ClockTime::from_nanos(pts as u64);
         metadata.sequence = self.frames_out;
         self.frames_out += 1;
-        metadata.set_video_dims(dims.0, dims.1, format.into());
+        metadata.set_video_dims(dims.0, dims.1, format);
         // What the sequence header said, filled in from what the container
         // said where AV1 left an axis unspecified (#265). The input metadata
         // came from `claim_meta_for`, so the container's answer is already
@@ -580,6 +579,6 @@ impl Element for Dav1dDecoder {
     }
 
     fn execution_hints(&self) -> ExecutionHints {
-        ExecutionHints::native() // Native code (FFI), might crash on bad input
+        ExecutionHints::cpu_intensive() // Native code (FFI), might crash on bad input
     }
 }

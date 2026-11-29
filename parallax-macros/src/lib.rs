@@ -1,7 +1,12 @@
 //! Procedural macros for the Parallax streaming pipeline engine.
 //!
-//! This crate provides the `#[pipeline_plugin]` attribute macro for easily
-//! creating Parallax plugins from Rust elements.
+//! `#[pipeline_element]` exposes one element through the plugin ABI and
+//! `plugin!` collects them into a loadable plugin. Use them through
+//! `parallax::macros` (cargo feature `macros`): the expansions name `::parallax`,
+//! so the crate that invokes them must depend on parallax anyway.
+//!
+//! The generated code is compiled by parallax's `tests/proc_macros.rs` — it went
+//! uncompiled for long enough to name a trait that no longer existed (#322).
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -10,15 +15,24 @@ use syn::{ItemStruct, LitStr, parse_macro_input};
 /// Attribute macro for marking an element as a plugin element.
 ///
 /// This macro generates the necessary boilerplate to expose an element
-/// through the plugin system.
+/// through the plugin system. The struct must implement `Default`, and the
+/// trait named by `element_type`:
+///
+/// | `element_type` | trait | adapter |
+/// |---|---|---|
+/// | `"Element"` (default) | `Element` | `ElementAdapter` |
+/// | `"Transform"` | `Transform` | `TransformAdapter` |
+/// | `"Source"` | `Source` | `SourceAdapter` |
+/// | `"Sink"` | `Sink` | `SinkAdapter` |
 ///
 /// # Example
 ///
 /// ```ignore
 /// use parallax::prelude::*;
-/// use parallax_macros::pipeline_element;
+/// use parallax::macros::pipeline_element;
 ///
 /// #[pipeline_element(name = "myfilter", description = "A custom filter")]
+/// #[derive(Default)]
 /// pub struct MyFilter {
 ///     // fields
 /// }
@@ -41,7 +55,7 @@ pub fn pipeline_element(attr: TokenStream, item: TokenStream) -> TokenStream {
     let element_desc = args
         .description
         .unwrap_or_else(|| format!("{} element", struct_name));
-    let element_type = args.element_type.unwrap_or_else(|| "Transform".to_string());
+    let element_type = args.element_type.unwrap_or_else(|| "Element".to_string());
 
     let create_fn_name = format_ident!("__parallax_create_{}", element_name.replace('-', "_"));
     let name_const = format_ident!(
@@ -53,10 +67,21 @@ pub fn pipeline_element(attr: TokenStream, item: TokenStream) -> TokenStream {
         element_name.to_uppercase().replace('-', "_")
     );
 
-    let element_type_value = match element_type.as_str() {
-        "Source" => 0i32,
-        "Sink" => 2i32,
-        _ => 1i32, // Transform
+    let (element_type_value, adapter) = match element_type.as_str() {
+        "Source" => (0i32, quote! { ::parallax::element::SourceAdapter }),
+        "Sink" => (2i32, quote! { ::parallax::element::SinkAdapter }),
+        "Transform" => (1i32, quote! { ::parallax::element::TransformAdapter }),
+        "Element" => (1i32, quote! { ::parallax::element::ElementAdapter }),
+        other => {
+            return syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!(
+                    "unknown element_type \"{other}\": expected \"Element\", \"Transform\", \"Source\" or \"Sink\""
+                ),
+            )
+            .to_compile_error()
+            .into();
+        }
     };
 
     let expanded = quote! {
@@ -69,20 +94,21 @@ pub fn pipeline_element(attr: TokenStream, item: TokenStream) -> TokenStream {
         static #desc_const: &[u8] = concat!(#element_desc, "\0").as_bytes();
 
         #[doc(hidden)]
-        #[no_mangle]
-        pub unsafe extern "C" fn #create_fn_name() -> *mut std::ffi::c_void {
-            let element: Box<dyn parallax::element::ElementDyn> =
-                Box::new(parallax::element::ElementAdapter::new(#struct_name::default()));
-            parallax::plugin::element_to_raw(element)
+        #[unsafe(no_mangle)]
+        pub extern "C" fn #create_fn_name() -> *mut ::std::ffi::c_void {
+            let element = ::parallax::element::DynAsyncElement::new_box(
+                #adapter::new(<#struct_name as ::std::default::Default>::default()),
+            );
+            ::parallax::plugin::element_to_raw(element)
         }
 
         impl #struct_name {
             /// Get the element descriptor for this element.
             #[doc(hidden)]
-            pub const fn __parallax_element_descriptor() -> parallax::plugin::ElementDescriptor {
-                parallax::plugin::ElementDescriptor {
-                    name: #name_const.as_ptr() as *const std::ffi::c_char,
-                    description: #desc_const.as_ptr() as *const std::ffi::c_char,
+            pub const fn __parallax_element_descriptor() -> ::parallax::plugin::ElementDescriptor {
+                ::parallax::plugin::ElementDescriptor {
+                    name: #name_const.as_ptr() as *const ::std::ffi::c_char,
+                    description: #desc_const.as_ptr() as *const ::std::ffi::c_char,
                     element_type: #element_type_value,
                     create: #create_fn_name,
                     destroy: None,
@@ -150,7 +176,7 @@ impl syn::parse::Parse for ElementArgs {
 /// # Example
 ///
 /// ```ignore
-/// use parallax_macros::plugin;
+/// use parallax::macros::plugin;
 ///
 /// plugin! {
 ///     name: "my_plugin",
@@ -189,25 +215,25 @@ pub fn plugin(input: TokenStream) -> TokenStream {
         static __PARALLAX_PLUGIN_DESC: &[u8] = concat!(#description, "\0").as_bytes();
 
         #[doc(hidden)]
-        static __PARALLAX_ELEMENT_DESCRIPTORS: &[parallax::plugin::ElementDescriptor] = &[
+        static __PARALLAX_ELEMENT_DESCRIPTORS: &[::parallax::plugin::ElementDescriptor] = &[
             #(#element_descriptors),*
         ];
 
         #[doc(hidden)]
-        static __PARALLAX_PLUGIN_DESCRIPTOR: parallax::plugin::PluginDescriptor =
-            parallax::plugin::PluginDescriptor {
-                abi_version: parallax::plugin::PARALLAX_ABI_VERSION,
-                name: __PARALLAX_PLUGIN_NAME.as_ptr() as *const std::ffi::c_char,
-                version: __PARALLAX_PLUGIN_VERSION.as_ptr() as *const std::ffi::c_char,
-                author: __PARALLAX_PLUGIN_AUTHOR.as_ptr() as *const std::ffi::c_char,
-                description: __PARALLAX_PLUGIN_DESC.as_ptr() as *const std::ffi::c_char,
+        static __PARALLAX_PLUGIN_DESCRIPTOR: ::parallax::plugin::PluginDescriptor =
+            ::parallax::plugin::PluginDescriptor {
+                abi_version: ::parallax::plugin::PARALLAX_ABI_VERSION,
+                name: __PARALLAX_PLUGIN_NAME.as_ptr() as *const ::std::ffi::c_char,
+                version: __PARALLAX_PLUGIN_VERSION.as_ptr() as *const ::std::ffi::c_char,
+                author: __PARALLAX_PLUGIN_AUTHOR.as_ptr() as *const ::std::ffi::c_char,
+                description: __PARALLAX_PLUGIN_DESC.as_ptr() as *const ::std::ffi::c_char,
                 num_elements: #num_elements,
                 elements: __PARALLAX_ELEMENT_DESCRIPTORS.as_ptr(),
             };
 
         /// Plugin entry point.
-        #[no_mangle]
-        pub extern "C" fn parallax_plugin_descriptor() -> *const parallax::plugin::PluginDescriptor {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn parallax_plugin_descriptor() -> *const ::parallax::plugin::PluginDescriptor {
             &__PARALLAX_PLUGIN_DESCRIPTOR
         }
     };

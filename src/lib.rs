@@ -68,6 +68,22 @@ pub mod negotiation;
 pub mod observability;
 pub mod pipeline;
 pub mod plugin;
+
+/// The zenoh crate this build links, for sharing a `Session` or `Config` with
+/// the zenoh elements (`with_session`). Those *are* zenoh's own types — a
+/// wrapper would only hide that a zenoh bump is a parallax bump — so code that
+/// touches them should name zenoh through here and stay on the same version.
+#[cfg(feature = "zenoh")]
+pub use zenoh;
+
+/// Plugin-authoring proc-macros (cargo feature `macros`):
+/// `#[pipeline_element]` and `plugin!`, the attribute-based alternative to
+/// [`define_plugin!`](crate::define_plugin). Before 0.11 the feature pulled the
+/// macro crate in and exported nothing, so it could not be used at all (#322).
+#[cfg(feature = "macros")]
+pub mod macros {
+    pub use parallax_macros::{pipeline_element, plugin};
+}
 pub mod subtitle;
 pub mod temporal;
 pub mod typed;

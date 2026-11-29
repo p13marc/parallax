@@ -142,7 +142,7 @@ const _: () = assert!(std::mem::align_of::<IpcDescriptor>() == 8);
 fn bad_wire(what: String) -> Error {
     // Unreachable when the version gate holds: both sides run the same
     // descriptor lineage. Reaching this means segment corruption.
-    Error::InvalidSegment(format!("ipc descriptor: unknown {what}"))
+    Error::Memory(format!("ipc descriptor: unknown {what}"))
 }
 
 impl IpcDescriptor {

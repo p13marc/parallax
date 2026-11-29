@@ -183,7 +183,7 @@ The `define_plugin!` macro generates this automatically.
 With the `macros` feature, the `parallax-macros` crate offers an attribute-based path instead of `define_plugin!`:
 
 ```rust
-use parallax_macros::{pipeline_element, plugin};
+use parallax::macros::{pipeline_element, plugin};
 
 #[pipeline_element(name = "doubler", description = "Doubles values", element_type = "Transform")]
 #[derive(Default)]

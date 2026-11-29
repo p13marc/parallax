@@ -209,13 +209,13 @@ mod jpeg_codec {
             let mut decoder = ZuneJpegDecoder::new(std::io::Cursor::new(input));
 
             // Decode header to get dimensions
-            decoder.decode_headers().map_err(|e| {
-                Error::InvalidSegment(format!("JPEG header decode failed: {:?}", e))
-            })?;
+            decoder
+                .decode_headers()
+                .map_err(|e| Error::Element(format!("JPEG header decode failed: {:?}", e)))?;
 
             let info = decoder
                 .info()
-                .ok_or_else(|| Error::InvalidSegment("Failed to get JPEG info".to_string()))?;
+                .ok_or_else(|| Error::Element("Failed to get JPEG info".to_string()))?;
 
             let width = info.width as u32;
             let height = info.height as u32;
@@ -223,7 +223,7 @@ mod jpeg_codec {
             // Decode pixels
             let pixels = decoder
                 .decode()
-                .map_err(|e| Error::InvalidSegment(format!("JPEG decode failed: {:?}", e)))?;
+                .map_err(|e| Error::Element(format!("JPEG decode failed: {:?}", e)))?;
 
             let pixel_format = match info.components {
                 1 => crate::format::PixelFormat::Gray8,
@@ -420,7 +420,7 @@ mod jpeg_codec {
 
             let expected_size = width as usize * height as usize * color_type.bytes_per_pixel();
             if input.len() < expected_size {
-                return Err(Error::InvalidSegment(format!(
+                return Err(Error::Element(format!(
                     "Input buffer too small: {} < {} ({width}x{height} {color_type:?})",
                     input.len(),
                     expected_size
@@ -439,7 +439,7 @@ mod jpeg_codec {
                     height as u16,
                     Self::to_jpeg_color_type(color_type)?,
                 )
-                .map_err(|e| Error::InvalidSegment(format!("JPEG encode failed: {:?}", e)))?;
+                .map_err(|e| Error::Element(format!("JPEG encode failed: {:?}", e)))?;
             // A preview branch is a real per-viewer cost, and quality is the
             // knob operators reach for — so bytes-per-frame and encode time
             // need to be readable while the pipeline runs, not just after.
@@ -549,15 +549,15 @@ mod png_codec {
             let decoder = png::Decoder::new(std::io::Cursor::new(input));
             let mut reader = decoder
                 .read_info()
-                .map_err(|e| Error::InvalidSegment(format!("PNG header decode failed: {:?}", e)))?;
+                .map_err(|e| Error::Element(format!("PNG header decode failed: {:?}", e)))?;
 
-            let buffer_size = reader.output_buffer_size().ok_or_else(|| {
-                Error::InvalidSegment("PNG output buffer size overflow".to_string())
-            })?;
+            let buffer_size = reader
+                .output_buffer_size()
+                .ok_or_else(|| Error::Element("PNG output buffer size overflow".to_string()))?;
             let mut pixels = vec![0u8; buffer_size];
             let info = reader
                 .next_frame(&mut pixels)
-                .map_err(|e| Error::InvalidSegment(format!("PNG decode failed: {:?}", e)))?;
+                .map_err(|e| Error::Element(format!("PNG decode failed: {:?}", e)))?;
 
             // Truncate to actual size
             pixels.truncate(info.buffer_size());
@@ -603,7 +603,7 @@ mod png_codec {
             (ColorType::Grayscale, BitDepth::Eight) => Ok(Pf::Gray8),
             (ColorType::Rgb, BitDepth::Eight) => Ok(Pf::Rgb24),
             (ColorType::Rgba, BitDepth::Eight) => Ok(Pf::Rgba),
-            _ => Err(Error::InvalidSegment(format!(
+            _ => Err(Error::InvalidCaps(format!(
                 "PNG is {color_type:?}/{bit_depth:?}, which has no raw-video pixel format \
                  parallax can describe (supported: 8-bit Grayscale, Rgb, Rgba)"
             ))),
@@ -711,7 +711,7 @@ mod png_codec {
             // Expected input size
             let expected_size = width as usize * height as usize * color_type.bytes_per_pixel();
             if input.len() < expected_size {
-                return Err(Error::InvalidSegment(format!(
+                return Err(Error::Element(format!(
                     "Input buffer too small: {} < {} ({width}x{height} {color_type:?})",
                     input.len(),
                     expected_size
@@ -726,13 +726,13 @@ mod png_codec {
                 encoder.set_color(Self::to_png_color_type(color_type));
                 encoder.set_depth(png::BitDepth::Eight);
 
-                let mut writer = encoder.write_header().map_err(|e| {
-                    Error::InvalidSegment(format!("PNG header write failed: {:?}", e))
-                })?;
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| Error::Element(format!("PNG header write failed: {:?}", e)))?;
 
                 writer
                     .write_image_data(&input[..expected_size])
-                    .map_err(|e| Error::InvalidSegment(format!("PNG encode failed: {:?}", e)))?;
+                    .map_err(|e| Error::Element(format!("PNG encode failed: {:?}", e)))?;
             }
             // Same rationale as JpegEncoder: the element is moved into its
             // executor task at start, so per-frame cost has to be readable

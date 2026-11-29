@@ -17,6 +17,10 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// bump is not a compatibility inconvenience — it is undefined behaviour.
 ///
 /// History:
+/// - **15**: `ExecutionHints` lost `trust_level`/`crash_safe`/
+///   `uses_native_code` (#322) — `execution_hints()` returns it by value, so
+///   its layout is part of the vtable contract. Nothing ever read them:
+///   process isolation was removed long before.
 /// - **14**: `MediaFormat` and `FormatCaps` grew a `Text` variant (#279).
 ///   Caps cross the boundary by value, so a plugin compiled against the old
 ///   enum could be handed a discriminant it has no arm for — the same reason
@@ -55,7 +59,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// - **3**: `AsyncElementDyn::process_demux` (demuxer routing).
 /// - **2**: `AsyncElementDyn::set_output_budget` (executor-sized output arenas).
 /// - **1**: initial hand-rolled `#[repr(C)]` descriptor ABI.
-pub const PARALLAX_ABI_VERSION: u32 = 14;
+pub const PARALLAX_ABI_VERSION: u32 = 15;
 
 /// Function pointer type for creating element instances.
 ///
@@ -429,8 +433,9 @@ mod tests {
         // Pinned so a vtable change to AsyncElementDyn has to be a decision.
         // 2: set_output_budget. 10: retained_buffers (#189). 12: finish
         // (#221). 13: set_clock takes a shared SyncBase (#265). 14: a Text
-        // arm on MediaFormat/FormatCaps (#279).
-        assert_eq!(PARALLAX_ABI_VERSION, 14);
+        // arm on MediaFormat/FormatCaps (#279). 15: ExecutionHints lost its
+        // isolation fields (#322).
+        assert_eq!(PARALLAX_ABI_VERSION, 15);
     }
 
     #[test]

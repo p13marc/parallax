@@ -2205,14 +2205,14 @@ impl Executor {
 
         let node = pipeline
             .get_node_mut(node_id)
-            .ok_or_else(|| Error::InvalidSegment("node not found".into()))?;
+            .ok_or_else(|| Error::Pipeline("node not found".into()))?;
 
         let element_type = node.element_type();
         let node_name = node.name().to_string();
 
-        let mut element = node.take_element().ok_or_else(|| {
-            Error::InvalidSegment(format!("element '{}' already taken", node_name))
-        })?;
+        let mut element = node
+            .take_element()
+            .ok_or_else(|| Error::Pipeline(format!("element '{}' already taken", node_name)))?;
 
         // Hand every element the pipeline clock, exactly as `set_bus` below
         // does. This used to be gated on `ElementType::Source`, which meant a

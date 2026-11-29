@@ -241,7 +241,7 @@ where
     {
         tokio::task::spawn_blocking(|| self.run())
             .await
-            .map_err(|e| crate::error::Error::InvalidSegment(format!("join error: {}", e)))?
+            .map_err(|e| crate::error::Error::Pipeline(format!("join error: {}", e)))?
     }
 }
 
