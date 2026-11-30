@@ -711,7 +711,7 @@ impl TsMux {
 
         // Write PTS
         if let Some(pts_time) = pts {
-            let pts_90khz = pts_time.nanos() * CLOCK_90KHZ / 1_000_000_000;
+            let pts_90khz = to_90khz(pts_time);
             if has_dts {
                 // PTS with DTS flag (0011)
                 pes.extend(encode_timestamp(pts_90khz, 0x03));
@@ -725,7 +725,7 @@ impl TsMux {
         if let Some(dts_time) = dts
             && has_pts
         {
-            let dts_90khz = dts_time.nanos() * CLOCK_90KHZ / 1_000_000_000;
+            let dts_90khz = to_90khz(dts_time);
             pes.extend(encode_timestamp(dts_90khz, 0x01));
         }
 
@@ -952,6 +952,21 @@ pub(crate) fn pes_timestamps(
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/// A pipeline timestamp in 90 kHz PES ticks, **rounded to the nearest**.
+///
+/// A tick is 11 111.1 ns, so most tick counts are not a whole number of
+/// nanoseconds, and a demuxer has to truncate when it converts one back. If
+/// the muxer truncates as well, the two errors add instead of cancelling:
+/// 1920 ticks reads back as 21 333 333 ns, which floors to 1919 on the way
+/// out again. Every `tsdemux → tsmux` pass moved every timestamp one tick
+/// earlier (#342). Rounding here makes the round trip exact.
+///
+/// Wraps at 33 bits, as the field does.
+fn to_90khz(time: ClockTime) -> u64 {
+    let ticks = (time.nanos() as u128 * CLOCK_90KHZ as u128 + 500_000_000) / 1_000_000_000;
+    ticks as u64 & 0x1_FFFF_FFFF
+}
 
 /// Encode a 33-bit timestamp for PES header.
 fn encode_timestamp(ts: u64, marker: u8) -> [u8; 5] {
@@ -1442,6 +1457,16 @@ mod tests {
             assert_eq!(p.flags.map(|f| f & 0x40), Some(0x40));
         }
         assert_eq!(elementary(&ts, AUDIO), [0xFF; 640]);
+    }
+
+    /// A timestamp that came out of a TS goes back in as the same tick.
+    #[test]
+    fn pes_timestamps_round_trip_through_nanoseconds() {
+        for ticks in [0u64, 1, 1919, 1920, 90_000, 123_456_789, (1 << 33) - 1] {
+            // What a demuxer hands on: ticks → ns, truncated.
+            let ns = (ticks as u128 * 1_000_000_000 / 90_000) as u64;
+            assert_eq!(to_90khz(ClockTime::from_nanos(ns)), ticks);
+        }
     }
 
     /// The PCR follows the decode clock. With reordering the PTS leads the

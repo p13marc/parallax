@@ -121,6 +121,51 @@ The plugin ABI is now **16**.
   an `Element` in its own right, was already correct; this is the generic
   wrapper `V4l2M2mH264Encoder` runs in.
 
+- **AAC plays out of MPEG-TS** (#342). A transport stream carries AAC as
+  ADTS — every frame behind its own header, several frames to a PES, one
+  timestamp per PES. `TsDemux` handed that PES on whole, and `AacDecoder`
+  needed an `AudioSpecificConfig` at construction and bare access units, so
+  `TsDemuxElement → AudioDecoderElement(AacDecoder)` could not be built: no
+  `.ts` file's audio could be decoded by anything in the tree.
+  - `codec::adts`, always compiled like `annexb`: `AdtsHeader::parse`, a
+    frame iterator, `find_sync`, `AdtsConfig::audio_specific_config`, and
+    the header writer, moved from `mp4.rs` so one module owns both
+    directions.
+  - **`TsDemux` emits one buffer per ADTS frame**, header on, stamped from
+    the PES timestamp plus a sample count (not a sum of rounded durations),
+    with `dts = pts` and a duration. A frame split across two PES packets is
+    carried over.
+  - **`AacDecoder::adts()`** configures itself from the first header and
+    rebuilds when the configuration changes mid-stream — an ad break
+    switching 44.1 ↔ 48 kHz. `AudioDecoderElement` stamps the new `AudioRaw`
+    on the first frame after. LATM is refused by name. HE-AAC in ADTS is
+    signalled implicitly and decodes its LC core only.
+  - **Breaking, in behaviour**: an `AacAdts` PID's buffers are frames now,
+    not PES payloads, and bytes on such a PID that are not ADTS are skipped
+    with a warning rather than passed through.
+
+- **`TsDemux` returns every access unit** (#342). Two losses, both silent:
+  - The last access unit on each PID. A PES has no end marker — the parser
+    learns one is complete when the next starts — and `TsDemux::flush`
+    drained the output queue without the one still being assembled. Every
+    stream lost its final video frame and its final audio frame.
+  - Everything past the arena's free slots. A slot was taken per frame, all
+    frames from one input are alive at once before the first is routed, and
+    the collector's answer to an exhausted arena was to drop the access unit.
+    64 KiB of 128 kbit/s audio is some 190 frames. Frames from one call now share
+    one arena slot, sliced; with none free they wait for the next call.
+  Also: a PES with no timestamp leaves `pts = NONE` rather than zero.
+
+- **`TsMux` rounds timestamps to the nearest 90 kHz tick** (#342). It
+  truncated, and so does a demuxer converting ticks back to nanoseconds — so
+  the two errors added, and every `tsdemux → tsmux` pass moved every
+  timestamp one tick earlier.
+
+- **`Mp4Demux::with_adts_aac` no longer mislabels what ADTS cannot say**
+  (#342). The header's profile field is two bits; the old writer masked the
+  object type into them, so an explicitly signalled HE-AAC track (object type
+  5) got a header claiming AAC Main. Such a sample now goes out without one.
+
 - **A source with its own arena no longer starves after `slot_count` buffers**
   (#351). `SourceAdapter::with_arena` — what `Pipeline::add_source_with_arena`
   builds — took slots with `SharedArena::acquire` and never called `reclaim`,

@@ -626,11 +626,23 @@ async fn ts_demux_element_routes_av_branches() {
             .add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video())
             .add_track(TsMuxTrack::new(257, TsMuxStreamType::AacAdts).audio()),
     );
+    // The audio PID is declared AAC/ADTS, so it has to carry ADTS: the
+    // demuxer splits that stream into frames by its headers (#342). This used
+    // to push sixteen bare 0x41 bytes and get them back, which pinned the
+    // demuxer treating an ADTS PES as an opaque blob.
+    let adts = parallax::codec::adts::AdtsConfig {
+        object_type: 2,
+        frequency_index: 3,
+        channel_configuration: 2,
+    };
+    let mut audio_frame = adts.header(16).unwrap().to_vec();
+    audio_frame.extend_from_slice(&[0x41u8; 16]);
+
     let mut ts_bytes = Vec::new();
     for i in 0..4u64 {
         let pts = Some(ClockTime::from_millis(i * 40));
         ts_bytes.extend(mux.write_pes(256, &[0x56u8; 32], pts, pts).unwrap());
-        ts_bytes.extend(mux.write_pes(257, &[0x41u8; 16], pts, pts).unwrap());
+        ts_bytes.extend(mux.write_pes(257, &audio_frame, pts, pts).unwrap());
     }
 
     let mut pipeline = Pipeline::new();
@@ -673,8 +685,11 @@ async fn ts_demux_element_routes_av_branches() {
     }
     handle.wait().await.unwrap();
 
-    assert!(!video_frames.is_empty(), "video frames arrived");
-    assert!(!audio_frames.is_empty(), "audio frames arrived");
+    // All four of each, the last included: a PES has no end marker, so the
+    // final access unit on a PID is only complete when the stream ends, and
+    // the demuxer used to drop it there (#342).
+    assert_eq!(video_frames.len(), 4, "every video frame arrived");
+    assert_eq!(audio_frames.len(), 4, "every audio frame arrived");
     // Each branch carries its own payload, byte for byte, and none of the
     // other's. This used to be a `starts_with`: the mux padded a short PES
     // with 0xFF *after* the payload whenever its packet also carried a PCR,
@@ -685,7 +700,7 @@ async fn ts_demux_element_routes_av_branches() {
         assert_eq!(b.metadata().stream_id, 256);
     }
     for b in &audio_frames {
-        assert_eq!(b.as_bytes(), [0x41; 16], "audio payload intact");
+        assert_eq!(b.as_bytes(), audio_frame, "audio frame intact, header on");
         assert_eq!(b.metadata().stream_id, 257);
     }
 }

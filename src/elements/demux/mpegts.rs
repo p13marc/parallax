@@ -24,7 +24,7 @@
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::event::{
     Event, EventResult, SeekEvent, SeekFlags, SeekPosition, SeekType, SegmentFormat,
 };
@@ -413,113 +413,353 @@ pub struct TsDemuxStats {
 // Output Queue (shared between demuxer and consumers)
 // ============================================================================
 
-/// Shared output queue for extracted frames.
-type OutputQueue = Arc<Mutex<VecDeque<TsFrame>>>;
-type SharedStats = Arc<Mutex<TsDemuxStats>>;
-/// The demuxer's per-instance output arena, shared with its frame collectors.
+/// Access units extracted by the collectors, not yet turned into buffers.
 ///
-/// This used to be a process-wide `static OnceLock<SharedArena>`: every
-/// `TsDemux` in the process drew from the same 64 slots and none could be
-/// sized for its own stream (#95). `Arc<Mutex<..>>` because the collectors
-/// live inside mpeg2ts_reader's demultiplexer state, out of reach of a plain
-/// borrow.
-type SharedOutput = Arc<Mutex<OutputArena>>;
+/// A collector does not allocate. It appends each access unit's bytes to
+/// `bytes` and records where they are; [`TsDemux::take_frames`] then copies
+/// the whole run into **one** arena slot and hands every frame out as a slice
+/// of it — the same shape the RTP payloaders use, for the same reason.
+///
+/// One input buffer routinely holds dozens of access units: 64 KiB of
+/// 128 kbit/s audio is four seconds, some 190 frames. With a slot per frame, all
+/// of them are alive at once before the first is routed, and the arena — 64
+/// slots standalone, or the executor's budget, which counts buffers *in
+/// flight downstream* and knows nothing of a batch — ran out mid-call. The
+/// collector's answer to an exhausted arena was to drop the access unit
+/// without a word. Splitting ADTS into one buffer per frame (#342) made that
+/// four times as likely, which is how it was found. A slot per call is
+/// within the budget by construction: every live buffer pins at most one.
+///
+/// Two costs are accepted for that, knowingly. Every access unit is copied
+/// **twice** — collector to `bytes`, `bytes` to the slot — where there used
+/// to be one copy; for audio that is nothing, for high-bitrate video it
+/// doubles the demuxer's memcpy, and reserving the slot before the
+/// collectors run would win it back if a profile ever points here. And a
+/// slot is shared by **every PID** in the call, so one audio frame held
+/// downstream keeps the video access unit that arrived beside it alive: the
+/// number of slots pinned is bounded, the bytes behind each are whatever the
+/// call brought.
+#[derive(Default)]
+struct Staging {
+    bytes: Vec<u8>,
+    frames: VecDeque<StagedFrame>,
+}
+
+/// One access unit in [`Staging::bytes`], with everything known about it.
+struct StagedFrame {
+    start: usize,
+    len: usize,
+    pid: u16,
+    stream_type: TsStreamType,
+    pts: Option<ClockTime>,
+    dts: Option<ClockTime>,
+    metadata: Metadata,
+}
+
+type OutputQueue = Arc<Mutex<Staging>>;
+type SharedStats = Arc<Mutex<TsDemuxStats>>;
 
 // ============================================================================
 // Elementary Stream Consumer Implementation
 // ============================================================================
 
 /// Consumer that collects PES data into frames.
+///
+/// A thin handle: the state lives behind an `Arc` the demuxer also holds, so
+/// [`TsDemux::flush`] can reach the access unit a collector is still
+/// assembling. mpeg2ts_reader ends a PES only when the *next* one on the same
+/// PID starts, so without that the last access unit of every stream was never
+/// emitted (#342).
 pub struct FrameCollector {
+    state: SharedCollector,
+}
+
+/// A collector's state, shared with the demuxer that owns the parser.
+type SharedCollector = Arc<Mutex<CollectorState>>;
+
+/// The 90 kHz PES clock in nanoseconds.
+fn ticks_to_ns(ticks: u64) -> u64 {
+    (ticks as u128 * 1_000_000_000 / 90_000) as u64
+}
+
+struct CollectorState {
     pid: u16,
     stream_type: TsStreamType,
     output: OutputQueue,
     stats: SharedStats,
-    arena: SharedOutput,
     current_data: Vec<u8>,
     current_pts: Option<u64>,
     current_dts: Option<u64>,
+    /// ADTS framing state; only used for [`TsStreamType::AacAdts`].
+    adts: AdtsSplitter,
 }
 
-impl FrameCollector {
-    fn new(
-        pid: u16,
-        stream_type: TsStreamType,
-        output: OutputQueue,
-        stats: SharedStats,
-        arena: SharedOutput,
-    ) -> Self {
-        Self {
-            pid,
-            stream_type,
-            output,
-            stats,
-            arena,
-            current_data: Vec::new(),
-            current_pts: None,
-            current_dts: None,
+/// What it takes to turn ADTS PES packets into one buffer per frame (#342).
+///
+/// An ADTS PES is not an access unit: it routinely carries several frames,
+/// each behind its own header, under one PES timestamp — and a frame may
+/// start in one PES and end in the next.
+#[derive(Default)]
+struct AdtsSplitter {
+    /// The head of a frame that did not finish in the previous PES.
+    carry: Vec<u8>,
+    /// PTS (ns) of the frame `samples` counts from. `None` until a PES
+    /// brings a timestamp, and again after lost sync.
+    anchor: Option<u64>,
+    /// Samples emitted since the anchor, at `rate`. Frame timestamps are
+    /// derived from this count, never by adding up rounded durations: at
+    /// 44.1 kHz a frame is 23.2199546… ms, and accumulating the truncated
+    /// value drifts a millisecond every ~20 seconds of audio.
+    samples: u64,
+    /// The sampling frequency `samples` is counted in; 0 before any frame.
+    rate: u32,
+    /// Rate-limits the lost-sync warning.
+    resyncs: u64,
+}
+
+impl AdtsSplitter {
+    /// The longest frame the 13-bit length field can describe. A carry past
+    /// this is not the head of a frame.
+    const MAX_FRAME: usize = 0x1FFF;
+
+    /// Forget the stream position: the next frames are unstamped until a PES
+    /// timestamp re-anchors them.
+    fn reset(&mut self) {
+        self.carry.clear();
+        self.lose_time();
+    }
+
+    fn lose_time(&mut self) {
+        self.anchor = None;
+        self.samples = 0;
+    }
+
+    /// Restart the count at a PES timestamp, when the PES has one. A PES
+    /// without a timestamp continues the running count.
+    fn reanchor(&mut self, pes_pts: Option<u64>) {
+        if let Some(pts) = pes_pts {
+            self.anchor = Some(pts);
+            self.samples = 0;
         }
     }
 
-    fn flush_frame(&mut self) {
-        if self.current_data.is_empty() {
-            return;
-        }
-
-        // Create buffer from collected data
-        if let Ok(buffer) = self.create_buffer() {
-            let pts = self.current_pts.map(|v| {
-                // PTS is in 90kHz units
-                ClockTime::from_nanos((v as u128 * 1_000_000_000 / 90_000) as u64)
-            });
-            let dts = self
-                .current_dts
-                .map(|v| ClockTime::from_nanos((v as u128 * 1_000_000_000 / 90_000) as u64));
-
-            let frame = TsFrame {
-                buffer,
-                pid: self.pid,
-                stream_type: self.stream_type,
-                pts,
-                dts,
-            };
-
-            self.output.lock().unwrap().push_back(frame);
-            self.stats.lock().unwrap().pes_packets += 1;
-
-            if self.stream_type.is_video() {
-                self.stats.lock().unwrap().video_frames += 1;
-            } else if self.stream_type.is_audio() {
-                self.stats.lock().unwrap().audio_frames += 1;
+    /// Stamp the next frame and advance the count by it.
+    fn stamp(&mut self, header: &crate::codec::adts::AdtsHeader) -> Option<u64> {
+        let rate = header.config.sample_rate();
+        if rate != self.rate {
+            // Samples at two rates do not add: fold what was counted at the
+            // old one into the anchor and count from here at the new one.
+            if let Some(anchor) = self.anchor
+                && self.rate != 0
+            {
+                self.anchor = Some(anchor + self.samples * 1_000_000_000 / u64::from(self.rate));
             }
+            self.rate = rate;
+            self.samples = 0;
         }
+        let stamp = self
+            .anchor
+            .map(|anchor| anchor + self.samples * 1_000_000_000 / u64::from(rate));
+        self.samples += u64::from(header.samples());
+        stamp
+    }
+}
 
+impl FrameCollector {
+    fn new(pid: u16, stream_type: TsStreamType, output: OutputQueue, stats: SharedStats) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(CollectorState {
+                pid,
+                stream_type,
+                output,
+                stats,
+                current_data: Vec::new(),
+                current_pts: None,
+                current_dts: None,
+                adts: AdtsSplitter::default(),
+            })),
+        }
+    }
+
+    /// The handle the demuxer keeps, to flush this collector at end of stream.
+    fn shared(&self) -> SharedCollector {
+        self.state.clone()
+    }
+}
+
+impl CollectorState {
+    fn discard(&mut self) {
         self.current_data.clear();
         self.current_pts = None;
         self.current_dts = None;
     }
 
-    fn create_buffer(&self) -> Result<Buffer> {
-        let data = &self.current_data;
-        if data.is_empty() {
-            return Err(Error::Element("Empty buffer data".into()));
+    /// The PES being assembled is complete: turn it into output.
+    fn flush_frame(&mut self) {
+        if self.current_data.is_empty() {
+            return;
+        }
+        self.stats.lock().unwrap().pes_packets += 1;
+
+        if self.stream_type == TsStreamType::AacAdts {
+            self.flush_adts();
+        } else {
+            let pts = self.current_pts.map(ticks_to_ns);
+            let dts = self.current_dts.map(ticks_to_ns);
+            let data = std::mem::take(&mut self.current_data);
+            self.emit(&data, pts, dts, None);
+            // Keep the allocation for the next access unit.
+            self.current_data = data;
+        }
+        self.discard();
+    }
+
+    /// Split a finished ADTS PES into its frames, one buffer each.
+    ///
+    /// The PES timestamp belongs to the first frame that *starts* in the PES
+    /// (ISO/IEC 13818-1 §2.4.3.7). So a frame completed here out of the
+    /// previous PES's tail is stamped from the old anchor, and the count
+    /// restarts at the PES timestamp for the frame after it.
+    ///
+    /// The ADTS header **stays on the buffer**. It is how a transport stream
+    /// carries AAC — `TsMuxElement` takes the same bytes back, so
+    /// `tsdemux → tsmux` remuxes without re-wrapping — and it is the only
+    /// place the stream's configuration is written down, which is what lets
+    /// that configuration change mid-stream.
+    fn flush_adts(&mut self) {
+        use crate::codec::adts::{self, AdtsHeader};
+
+        let pes_pts = self.current_pts.map(ticks_to_ns);
+        let mut data = std::mem::take(&mut self.adts.carry);
+        // Where this PES's own bytes begin. The PES timestamp belongs to the
+        // first frame that *starts* at or after here (§2.4.3.7) — decided by
+        // where a frame starts, not by how the loop got to it: a frame found
+        // inside the carried bytes started in the previous PES whatever
+        // happened on the way.
+        let boundary = data.len();
+        let mut anchored = false;
+        data.extend_from_slice(&self.current_data);
+
+        let mut at = 0;
+        loop {
+            let rest = &data[at..];
+            match AdtsHeader::parse(rest) {
+                Some(header) if rest.len() >= header.frame_len => {
+                    if !anchored && at >= boundary {
+                        self.adts.reanchor(pes_pts);
+                        anchored = true;
+                    }
+                    let pts = self.adts.stamp(&header);
+                    self.emit(
+                        &rest[..header.frame_len],
+                        pts,
+                        pts,
+                        Some(header.duration_ns()),
+                    );
+                    at += header.frame_len;
+                }
+                // A whole header whose frame runs past this PES, or too few
+                // bytes to hold a header at all: the head of the next frame.
+                Some(_) => break,
+                None if rest.len() < adts::HEADER_LEN
+                    && rest.first().is_none_or(|b| *b == 0xFF) =>
+                {
+                    break;
+                }
+                // Not a frame boundary: the stream lost bytes, or this is not
+                // ADTS. Skip to the next header that leads somewhere.
+                None => {
+                    self.adts.resyncs += 1;
+                    let resyncs = self.adts.resyncs;
+                    if resyncs == 1 || resyncs.is_power_of_two() {
+                        let what = if adts::is_loas(rest) {
+                            "this looks like LATM/LOAS framing, which is not supported"
+                        } else {
+                            "resynchronising"
+                        };
+                        tracing::warn!(
+                            "tsdemux: PID {} is declared AAC/ADTS but lost ADTS sync \
+                             ({resyncs} time(s)); {what}",
+                            self.pid
+                        );
+                    }
+                    // Bytes are missing, so the count no longer says where in
+                    // time the stream is. Lost among the carried bytes, the
+                    // PES timestamp is still good for the first frame that
+                    // starts in this PES. Lost among this PES's own, it is
+                    // not: what was skipped may have been that frame, and
+                    // nothing after the gap can be placed until the next PES
+                    // brings a timestamp.
+                    self.adts.lose_time();
+                    if at >= boundary {
+                        anchored = true;
+                    }
+                    match adts::find_sync(&rest[1..]) {
+                        Some(skip) => at += 1 + skip,
+                        None => {
+                            at = data.len();
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
-        let mut arena = self.arena.lock().unwrap();
-        let mut slot = arena.acquire(data.len(), "tsdemux")?;
-        slot.data_mut()[..data.len()].copy_from_slice(data);
+        let tail = &data[at..];
+        if tail.len() <= AdtsSplitter::MAX_FRAME {
+            self.adts.carry.extend_from_slice(tail);
+        }
+    }
 
-        let handle = MemoryHandle::with_len(slot, data.len());
+    /// Stage one access unit for [`TsDemux::take_frames`].
+    fn emit(&mut self, data: &[u8], pts: Option<u64>, dts: Option<u64>, duration: Option<u64>) {
+        if data.is_empty() {
+            return;
+        }
+        let metadata = self.describe(data, pts, dts, duration);
+        {
+            let mut staging = self.output.lock().unwrap();
+            let start = staging.bytes.len();
+            staging.bytes.extend_from_slice(data);
+            staging.frames.push_back(StagedFrame {
+                start,
+                len: data.len(),
+                pid: self.pid,
+                stream_type: self.stream_type,
+                pts: pts.map(ClockTime::from_nanos),
+                dts: dts.map(ClockTime::from_nanos),
+                metadata,
+            });
+        }
 
-        // Build metadata
+        let mut stats = self.stats.lock().unwrap();
+        if self.stream_type.is_video() {
+            stats.video_frames += 1;
+        } else if self.stream_type.is_audio() {
+            stats.audio_frames += 1;
+        }
+    }
+
+    /// The metadata an access unit leaves with.
+    fn describe(
+        &self,
+        data: &[u8],
+        pts: Option<u64>,
+        dts: Option<u64>,
+        duration: Option<u64>,
+    ) -> Metadata {
         let mut metadata = Metadata::new();
         metadata.stream_id = self.pid as u32;
 
-        if let Some(pts) = self.current_pts {
-            metadata.pts = ClockTime::from_nanos((pts as u128 * 1_000_000_000 / 90_000) as u64);
+        // No timestamp is `NONE`, not the default zero: zero is a time, and
+        // an audio decoder downstream would place an unstamped frame at the
+        // start of the stream instead of continuing from the one before it.
+        metadata.pts = pts.map_or(ClockTime::NONE, ClockTime::from_nanos);
+        if let Some(dts) = dts {
+            metadata.dts = ClockTime::from_nanos(dts);
         }
-        if let Some(dts) = self.current_dts {
-            metadata.dts = ClockTime::from_nanos((dts as u128 * 1_000_000_000 / 90_000) as u64);
+        if let Some(duration) = duration {
+            metadata.duration = ClockTime::from_nanos(duration);
         }
 
         // Declare the codec (#238). Unlike MKV and MP4 there is no geometry to
@@ -544,21 +784,22 @@ impl FrameCollector {
             metadata.format = Some(crate::format::MediaFormat::Audio(codec));
         }
 
-        Ok(Buffer::new(handle, metadata))
+        metadata
     }
 }
 
 impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
     fn start_stream(&mut self, _ctx: &mut Ctx) {
         // Stream started, clear any partial data
-        self.current_data.clear();
-        self.current_pts = None;
-        self.current_dts = None;
+        let mut state = self.state.lock().unwrap();
+        state.discard();
+        state.adts.reset();
     }
 
     fn begin_packet(&mut self, _ctx: &mut Ctx, header: PesHeader<'_>) {
+        let mut state = self.state.lock().unwrap();
         // Flush previous frame if any
-        self.flush_frame();
+        state.flush_frame();
 
         // Extract timestamps and payload
         match header.contents() {
@@ -567,47 +808,53 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
                 if let Ok(pts_dts) = parsed.pts_dts() {
                     match pts_dts {
                         pes::PtsDts::PtsOnly(Ok(pts)) => {
-                            self.current_pts = Some(pts.value());
+                            state.current_pts = Some(pts.value());
                         }
                         pes::PtsDts::Both {
                             pts: Ok(pts),
                             dts: Ok(dts),
                         } => {
-                            self.current_pts = Some(pts.value());
-                            self.current_dts = Some(dts.value());
+                            state.current_pts = Some(pts.value());
+                            state.current_dts = Some(dts.value());
                         }
                         _ => {}
                     }
                 }
 
                 // Append payload
-                self.current_data.extend_from_slice(parsed.payload());
+                state.current_data.extend_from_slice(parsed.payload());
             }
             PesContents::Parsed(None) => {
                 // No parsed content
             }
             PesContents::Payload(payload) => {
                 // Raw payload without header
-                self.current_data.extend_from_slice(payload);
+                state.current_data.extend_from_slice(payload);
             }
         }
     }
 
     fn continue_packet(&mut self, _ctx: &mut Ctx, data: &[u8]) {
         // Continuation of PES packet
-        self.current_data.extend_from_slice(data);
+        self.state
+            .lock()
+            .unwrap()
+            .current_data
+            .extend_from_slice(data);
     }
 
     fn end_packet(&mut self, _ctx: &mut Ctx) {
         // Packet complete, flush the frame
-        self.flush_frame();
+        self.state.lock().unwrap().flush_frame();
     }
 
     fn continuity_error(&mut self, _ctx: &mut Ctx) {
-        // Continuity error, discard partial data
-        self.current_data.clear();
-        self.current_pts = None;
-        self.current_dts = None;
+        // Continuity error, discard partial data. Packets are missing, so
+        // whatever an ADTS frame was waiting for is not coming either, and
+        // the sample count no longer says where in time the stream is.
+        let mut state = self.state.lock().unwrap();
+        state.discard();
+        state.adts.reset();
     }
 }
 
@@ -650,37 +897,33 @@ pub struct TsDemuxContext {
     output: OutputQueue,
     /// Statistics.
     stats: SharedStats,
-    /// Per-instance output arena, handed to each new frame collector.
-    arena: SharedOutput,
     /// Stream type filter (None = accept all).
     stream_filter: Option<Vec<TsStreamType>>,
     /// Filter changeset for dynamic filter updates.
     changeset: FilterChangeset<TsPacketFilter>,
+    /// Every collector this context built, so the demuxer can flush the
+    /// access unit each is still holding when the stream ends.
+    collectors: Vec<SharedCollector>,
 }
 
 impl TsDemuxContext {
-    fn new(output: OutputQueue, stats: SharedStats, arena: SharedOutput) -> Self {
+    fn new(output: OutputQueue, stats: SharedStats) -> Self {
         Self {
             output,
             stats,
-            arena,
             stream_filter: None,
             changeset: FilterChangeset::default(),
+            collectors: Vec::new(),
         }
     }
 
-    fn with_filter(
-        output: OutputQueue,
-        stats: SharedStats,
-        arena: SharedOutput,
-        filter: Vec<TsStreamType>,
-    ) -> Self {
+    fn with_filter(output: OutputQueue, stats: SharedStats, filter: Vec<TsStreamType>) -> Self {
         Self {
             output,
             stats,
-            arena,
             stream_filter: Some(filter),
             changeset: FilterChangeset::default(),
+            collectors: Vec::new(),
         }
     }
 
@@ -689,6 +932,34 @@ impl TsDemuxContext {
             Some(filter) => filter.contains(&stream_type),
             None => true,
         }
+    }
+}
+
+impl TsDemuxContext {
+    /// Keep `collector`, in place of the one this PID had before.
+    ///
+    /// The parser builds a new filter for every stream each time the PMT's
+    /// version changes, and drops the old one without ending the PES it was
+    /// assembling. A list that only grew therefore kept every collector the
+    /// parser had ever replaced: one more per PID per PMT change for the
+    /// life of a live stream, and at end of stream `flush` emitted whatever
+    /// each abandoned one had been holding — an access unit from minutes
+    /// ago, after everything that followed it.
+    ///
+    /// What the old collector holds is the last unit of the old programme,
+    /// and this is the moment it ends: it is emitted now, in order, and the
+    /// collector goes.
+    fn register(&mut self, collector: SharedCollector) {
+        let pid = collector.lock().unwrap().pid;
+        self.collectors.retain(|old| {
+            let mut old = old.lock().unwrap();
+            if old.pid != pid {
+                return true;
+            }
+            old.flush_frame();
+            false
+        });
+        self.collectors.push(collector);
     }
 }
 
@@ -719,8 +990,8 @@ impl DemuxContext for TsDemuxContext {
                         ts_type,
                         self.output.clone(),
                         self.stats.clone(),
-                        self.arena.clone(),
                     );
+                    self.register(collector.shared());
                     TsPacketFilter::Pes(pes::PesPacketFilter::new(collector))
                 } else {
                     TsPacketFilter::Null(NullPacketFilter::default())
@@ -751,8 +1022,13 @@ pub struct TsDemux {
     output: OutputQueue,
     /// Statistics.
     stats: SharedStats,
-    /// Per-instance output arena (see [`SharedOutput`]).
-    arena: SharedOutput,
+    /// Per-instance output arena: one slot per [`take_frames`](Self::take_frames)
+    /// call, shared by every frame that call returns (see [`Staging`]). Per
+    /// instance since #95 — it used to be a process-wide static every
+    /// `TsDemux` drew from.
+    arena: OutputArena,
+    /// Rate-limits the "arena exhausted, frames held back" warning.
+    held_back: u64,
     /// Partial packet buffer for handling non-aligned input.
     partial_packet: Vec<u8>,
     /// Absolute byte offset of the next byte to be consumed, in the *source's*
@@ -767,14 +1043,9 @@ pub struct TsDemux {
 impl TsDemux {
     /// Create a new TS demuxer.
     pub fn new() -> Self {
-        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let output = OutputQueue::default();
         let stats = Arc::new(Mutex::new(TsDemuxStats::default()));
-        let arena = Arc::new(Mutex::new(
-            OutputArena::new(defaults::TS_DEMUX_SLOT_COUNT)
-                .with_min_slot_size(defaults::DEMUX_MIN_SLOT_SIZE)
-                .grow_to_fit(),
-        ));
-        let mut ctx = TsDemuxContext::new(output.clone(), stats.clone(), arena.clone());
+        let mut ctx = TsDemuxContext::new(output.clone(), stats.clone());
         let demux = demultiplex::Demultiplex::new(&mut ctx);
 
         Self {
@@ -782,7 +1053,8 @@ impl TsDemux {
             ctx,
             output,
             stats,
-            arena,
+            arena: Self::output_arena(),
+            held_back: 0,
             partial_packet: Vec::new(),
             stream_pos: 0,
             index: TsByteIndex::default(),
@@ -791,15 +1063,9 @@ impl TsDemux {
 
     /// Create a demuxer that only extracts specific stream types.
     pub fn with_stream_filter(stream_types: Vec<TsStreamType>) -> Self {
-        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let output = OutputQueue::default();
         let stats = Arc::new(Mutex::new(TsDemuxStats::default()));
-        let arena = Arc::new(Mutex::new(
-            OutputArena::new(defaults::TS_DEMUX_SLOT_COUNT)
-                .with_min_slot_size(defaults::DEMUX_MIN_SLOT_SIZE)
-                .grow_to_fit(),
-        ));
-        let mut ctx =
-            TsDemuxContext::with_filter(output.clone(), stats.clone(), arena.clone(), stream_types);
+        let mut ctx = TsDemuxContext::with_filter(output.clone(), stats.clone(), stream_types);
         let demux = demultiplex::Demultiplex::new(&mut ctx);
 
         Self {
@@ -807,11 +1073,75 @@ impl TsDemux {
             ctx,
             output,
             stats,
-            arena,
+            arena: Self::output_arena(),
+            held_back: 0,
             partial_packet: Vec::new(),
             stream_pos: 0,
             index: TsByteIndex::default(),
         }
+    }
+
+    fn output_arena() -> OutputArena {
+        OutputArena::new(defaults::TS_DEMUX_SLOT_COUNT)
+            .with_min_slot_size(defaults::DEMUX_MIN_SLOT_SIZE)
+            .grow_to_fit()
+    }
+
+    /// Turn what the collectors staged into buffers: one arena slot for the
+    /// whole run, each frame a slice of it.
+    ///
+    /// With no slot free the frames **stay staged** and come out of a later
+    /// call — nothing is dropped. In a pipeline that cannot happen in steady
+    /// state (the budget covers every buffer in flight and each pins at most
+    /// one slot); it is what a standalone caller holding on to more batches
+    /// than the arena has slots sees.
+    fn take_frames(&mut self) -> Vec<TsFrame> {
+        let mut staging = self.output.lock().unwrap();
+        if staging.frames.is_empty() {
+            staging.bytes.clear();
+            return Vec::new();
+        }
+
+        let total = staging.bytes.len();
+        let mut slot = match self.arena.acquire(total, "tsdemux") {
+            Ok(slot) => slot,
+            Err(e) => {
+                self.held_back += 1;
+                if self.held_back == 1 || self.held_back.is_power_of_two() {
+                    tracing::warn!(
+                        "tsdemux: no output slot free ({e}); {} access unit(s) held back \
+                         until one is — the consumer is holding more than the arena has",
+                        staging.frames.len()
+                    );
+                }
+                return Vec::new();
+            }
+        };
+        slot.data_mut()[..total].copy_from_slice(&staging.bytes);
+        let run = MemoryHandle::with_len(slot, total);
+
+        let frames = staging
+            .frames
+            .drain(..)
+            .map(|f| TsFrame {
+                buffer: Buffer::new(run.slice(f.start, f.len), f.metadata),
+                pid: f.pid,
+                stream_type: f.stream_type,
+                pts: f.pts,
+                dts: f.dts,
+            })
+            .collect();
+        staging.bytes.clear();
+        frames
+    }
+
+    /// Whether extracted access units are waiting for an output slot.
+    ///
+    /// True only after [`push`](Self::push) or [`flush`](Self::flush) found
+    /// no slot free and returned fewer frames than the stream held. Nothing
+    /// is lost: they come out of the next call that finds one.
+    pub fn has_staged_frames(&self) -> bool {
+        !self.output.lock().unwrap().frames.is_empty()
     }
 
     /// Create a demuxer for video streams only.
@@ -838,7 +1168,7 @@ impl TsDemux {
     /// Called by the executor through [`TsDemuxElement`]; standalone users
     /// fall back to [`defaults::TS_DEMUX_SLOT_COUNT`].
     pub fn set_output_budget(&mut self, budget: OutputBudget) {
-        self.arena.lock().unwrap().set_budget(budget);
+        self.arena.set_budget(budget);
     }
 
     /// Get current statistics.
@@ -874,7 +1204,7 @@ impl TsDemux {
                 let keep = to_process.len().saturating_sub(TS_PACKET_SIZE * 3);
                 self.stream_pos += keep as u64;
                 self.partial_packet = to_process[keep..].to_vec();
-                return Ok(self.output.lock().unwrap().drain(..).collect());
+                return Ok(self.take_frames());
             }
         };
         if start > 0 {
@@ -912,16 +1242,27 @@ impl TsDemux {
         }
 
         // Collect extracted frames
-        let frames: Vec<TsFrame> = self.output.lock().unwrap().drain(..).collect();
-        Ok(frames)
+        Ok(self.take_frames())
     }
 
-    /// Flush any remaining partial data.
+    /// End of stream: emit the access unit each PID is still assembling.
     ///
-    /// Call this at end of stream to ensure all frames are extracted.
+    /// A PES packet has no end marker of its own — the parser learns that
+    /// one is complete when the next starts on the same PID. So the last
+    /// access unit of every elementary stream is still being held when the
+    /// bytes run out, and this used to drain the output queue without it:
+    /// every `TsDemux` lost its final video frame and its final audio frame
+    /// (#342).
+    ///
+    /// **Only at end of stream**, or before a [`reset_parser`](Self::reset_parser):
+    /// what it emits is closed, so data pushed afterwards that continues the
+    /// same PES is not part of anything.
     pub fn flush(&mut self) -> Vec<TsFrame> {
         self.partial_packet.clear();
-        self.output.lock().unwrap().drain(..).collect()
+        for collector in &self.ctx.collectors {
+            collector.lock().unwrap().flush_frame();
+        }
+        self.take_frames()
     }
 
     /// The time-to-byte index built so far; see [`TsByteIndex`].
@@ -966,7 +1307,7 @@ impl TsDemux {
     /// timeline state.
     pub fn reset_parser(&mut self) {
         self.partial_packet.clear();
-        self.output.lock().unwrap().clear();
+        *self.output.lock().unwrap() = Staging::default();
         self.rebuild();
     }
 
@@ -982,7 +1323,7 @@ impl TsDemux {
     /// `video_only()` demuxer into one that accepted everything.
     pub fn reset(&mut self) {
         self.partial_packet.clear();
-        self.output.lock().unwrap().clear();
+        *self.output.lock().unwrap() = Staging::default();
         *self.stats.lock().unwrap() = TsDemuxStats::default();
         self.index = TsByteIndex::default();
         self.stream_pos = 0;
@@ -993,15 +1334,10 @@ impl TsDemux {
     /// built with.
     fn rebuild(&mut self) {
         self.ctx = match self.ctx.stream_filter.clone() {
-            Some(filter) => TsDemuxContext::with_filter(
-                self.output.clone(),
-                self.stats.clone(),
-                self.arena.clone(),
-                filter,
-            ),
-            None => {
-                TsDemuxContext::new(self.output.clone(), self.stats.clone(), self.arena.clone())
+            Some(filter) => {
+                TsDemuxContext::with_filter(self.output.clone(), self.stats.clone(), filter)
             }
+            None => TsDemuxContext::new(self.output.clone(), self.stats.clone()),
         };
         self.demux = demultiplex::Demultiplex::new(&mut self.ctx);
     }

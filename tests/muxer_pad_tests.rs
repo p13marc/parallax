@@ -403,22 +403,14 @@ async fn the_mpegts_example_runs_to_eos() {
         .expect("the pipeline must reach EOS")
         .expect("and reach it cleanly");
 
-    // Read it back a little at a time, counting and letting go: the
-    // standalone demuxer has a small arena of its own.
+    // Read it back: every frame of each track, the last included.
     let mut demux = TsDemux::new();
-    let (mut video, mut data) = (0u64, 0u64);
-    let mut count = |frames: Vec<parallax::elements::TsFrame>| {
-        video += frames.iter().filter(|f| f.pid == 256).count() as u64;
-        data += frames.iter().filter(|f| f.pid == 257).count() as u64;
-    };
-    for chunk in ts.chunks(188 * 8) {
-        count(demux.push(chunk).unwrap());
-    }
-    count(demux.flush());
-    // A cold demuxer cannot return a PID's last PES — it ends when the next
-    // one starts — so one short of each is the whole stream.
-    assert!(video >= FRAMES - 1, "{video} of {FRAMES} video frames");
-    assert!(data >= FRAMES - 1, "{data} of {FRAMES} data packets");
+    let mut frames = demux.push(&ts).unwrap();
+    frames.extend(demux.flush());
+    let video = frames.iter().filter(|f| f.pid == 256).count() as u64;
+    let data = frames.iter().filter(|f| f.pid == 257).count() as u64;
+    assert_eq!(video, FRAMES, "video frames");
+    assert_eq!(data, FRAMES, "data packets");
 }
 
 /// A link to a pad the muxer does not have is refused when it is made, and
@@ -559,8 +551,8 @@ async fn ts_mux_element_runs_in_a_pipeline() {
     frames.extend(demux.flush());
     let video: Vec<_> = frames.iter().filter(|f| f.pid == 256).collect();
     let data: Vec<_> = frames.iter().filter(|f| f.pid == 257).collect();
-    assert!(video.len() >= 24, "{} video access units", video.len());
-    assert!(data.len() >= 24, "{} data packets", data.len());
+    assert_eq!(video.len(), 25, "every video access unit");
+    assert_eq!(data.len(), 25, "every data packet");
     for frame in &video {
         assert_eq!(frame.stream_type, TsStreamType::H264);
         assert!(frame.buffer.as_bytes().starts_with(&[0, 0, 0, 1, 0x41]));

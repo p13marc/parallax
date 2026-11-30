@@ -1,14 +1,24 @@
 //! Streaming AAC decoder (symphonia, pure Rust).
 //!
-//! Decodes raw AAC access units — the form [`Mp4Demux`] emits them in — one
-//! packet at a time, unlike [`SymphoniaDecoder`], which re-probes its input as
-//! a *container* on every call and therefore cannot decode a demuxed
-//! elementary stream at all.
+//! Decodes AAC access units one packet at a time, unlike
+//! [`SymphoniaDecoder`], which re-probes its input as a *container* on every
+//! call and therefore cannot decode a demuxed elementary stream at all.
+//!
+//! AAC reaches a decoder in two shapes, and this takes both:
+//!
+//! - **Raw access units with the configuration out of band** — what
+//!   [`Mp4Demux`] and `MkvDemux` emit. The container states the
+//!   `AudioSpecificConfig` once; build with [`AacDecoder::from_asc`].
+//! - **ADTS**, where every frame carries its own header — what
+//!   `TsDemuxElement` emits for MPEG-TS, and so what HLS audio is. There is
+//!   no configuration to hand over up front, and it can change mid-stream;
+//!   build with [`AacDecoder::adts`].
 //!
 //! [`Mp4Demux`]: crate::elements::demux::Mp4Demux
 //! [`SymphoniaDecoder`]: crate::elements::codec::SymphoniaDecoder
 
 use super::audio_traits::{AudioDecoder, AudioSampleFormat, AudioSamples};
+use crate::codec::adts::{self, AdtsConfig};
 use crate::error::{Error, Result};
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
@@ -34,13 +44,18 @@ use symphonia::core::units::{Duration, Timestamp};
 /// ```
 ///
 /// Scope matches symphonia's AAC support: AAC-LC, mono or stereo, 1024-sample
-/// frames. HE-AAC (SBR) and multichannel configurations error at
-/// construction.
+/// frames. HE-AAC (SBR) and multichannel configurations error — at
+/// construction for [`from_asc`](Self::from_asc), on the first frame for
+/// [`adts`](Self::adts).
 ///
 /// [`Mp4AudioInfo::audio_specific_config`]: crate::elements::demux::Mp4AudioInfo::audio_specific_config
 /// [`AudioDecoderElement`]: crate::elements::codec::AudioDecoderElement
 pub struct AacDecoder {
-    inner: Box<dyn SymphoniaAudioDecoder>,
+    /// `None` only for an ADTS decoder that has not seen its first frame.
+    inner: Option<Box<dyn SymphoniaAudioDecoder>>,
+    /// `Some` for an ADTS decoder: the configuration `inner` was built for
+    /// (`None` inside until the first header arrives).
+    adts: Option<Option<AdtsConfig>>,
     sample_rate: u32,
     channels: u32,
     /// Scratch for the interleaved f32 samples of one decoded frame.
@@ -62,6 +77,74 @@ impl AacDecoder {
         params.codec = CODEC_ID_AAC;
         params.extra_data = Some(asc.into());
         Self::from_params(params)
+    }
+
+    /// Create a decoder for AAC in **ADTS** framing — MPEG-TS, HLS, RTSP.
+    ///
+    /// There is nothing to configure it from: an ADTS stream states its
+    /// object type, sampling frequency and channel configuration in every
+    /// frame's header and nowhere else. So the decoder is built on the first
+    /// frame, and **rebuilt whenever those three fields change** — an ad
+    /// break spliced into a live stream can switch 44.1 ↔ 48 kHz or stereo ↔
+    /// mono between two frames, and the frame after the splice says so. The
+    /// output format changes with it; [`AudioDecoderElement`] stamps each
+    /// buffer from the samples it actually got, so a downstream
+    /// `audioresample` and the sink see the change on the first frame after.
+    ///
+    /// Each input buffer is one ADTS frame, header included, which is what
+    /// `TsDemuxElement` emits. Several frames in one buffer are decoded in
+    /// order and returned together, provided they share a configuration.
+    ///
+    /// # What comes out of an HE-AAC stream
+    ///
+    /// ADTS has two bits of profile and cannot name SBR, so HE-AAC is
+    /// signalled *implicitly*: the header says AAC-LC at half the output
+    /// rate, and the SBR data rides inside the frame. This decoder is
+    /// LC-only, so such a stream decodes its **core**: correct speed and
+    /// pitch, at half the sampling rate, with no top octave. It does not
+    /// error — there is nothing in the header to error on.
+    ///
+    /// AAC in LATM framing (MPEG-TS stream type `0x11`, DVB) is a different
+    /// transport and is refused by name.
+    ///
+    /// [`AudioDecoderElement`]: crate::elements::codec::AudioDecoderElement
+    pub fn adts() -> Self {
+        Self {
+            inner: None,
+            adts: Some(None),
+            sample_rate: 0,
+            channels: 0,
+            samples: Vec::new(),
+            recycled: Vec::new(),
+            packets_in: 0,
+        }
+    }
+
+    /// (Re)build the symphonia decoder for an ADTS configuration.
+    fn configure(&mut self, config: AdtsConfig) -> Result<()> {
+        let built = Self::from_asc(&config.audio_specific_config()).map_err(|e| {
+            Error::Config(format!(
+                "AAC/ADTS stream declares object type {}, {} Hz, channel configuration {} — {e}",
+                config.object_type,
+                config.sample_rate(),
+                config.channel_configuration
+            ))
+        })?;
+        if let Some(Some(old)) = self.adts {
+            tracing::info!(
+                "aacdec: ADTS configuration changed mid-stream ({} Hz / {} ch → {} Hz / {} ch), \
+                 decoder rebuilt",
+                old.sample_rate(),
+                self.channels,
+                built.sample_rate,
+                built.channels
+            );
+        }
+        self.inner = built.inner;
+        self.sample_rate = built.sample_rate;
+        self.channels = built.channels;
+        self.adts = Some(Some(config));
+        Ok(())
     }
 
     fn from_params(params: AudioCodecParameters) -> Result<Self> {
@@ -86,7 +169,8 @@ impl AacDecoder {
         }
 
         Ok(Self {
-            inner,
+            inner: Some(inner),
+            adts: None,
             sample_rate,
             channels,
             samples: Vec::new(),
@@ -101,11 +185,16 @@ impl AacDecoder {
     }
 }
 
-impl AudioDecoder for AacDecoder {
-    fn decode(&mut self, packet: &[u8]) -> Result<AudioSamples> {
-        let packet_ref = PacketRef::new(0, Timestamp::ZERO, Duration::ZERO, packet);
-        let decoded = self
+impl AacDecoder {
+    /// Decode one raw access unit, appending its interleaved f32 samples to
+    /// `data`. Returns the frame count.
+    fn decode_access_unit(&mut self, access_unit: &[u8], data: &mut Vec<u8>) -> Result<usize> {
+        let inner = self
             .inner
+            .as_mut()
+            .ok_or_else(|| Error::Element("AAC decoder used before it was configured".into()))?;
+        let packet_ref = PacketRef::new(0, Timestamp::ZERO, Duration::ZERO, access_unit);
+        let decoded = inner
             .decode_ref(&packet_ref)
             .map_err(|e| Error::Element(format!("AAC decode error: {e}")))?;
 
@@ -115,14 +204,90 @@ impl AudioDecoder for AacDecoder {
         let frames = decoded.frames();
 
         decoded.copy_to_vec_interleaved(&mut self.samples);
-        // Pack into the recycled Vec with an exact reserve — the flat_map
-        // collect this replaces grew by repeated realloc (#143).
-        let mut data = std::mem::take(&mut self.recycled);
-        data.clear();
         data.reserve(self.samples.len() * 4);
         for s in &self.samples {
             data.extend_from_slice(&s.to_le_bytes());
         }
+        Ok(frames)
+    }
+
+    /// Decode every ADTS frame in `packet`, (re)configuring from the headers.
+    fn decode_adts(&mut self, packet: &[u8], data: &mut Vec<u8>) -> Result<usize> {
+        let mut frames = adts::frames(packet);
+        let mut decoded = 0;
+        let mut count = 0;
+        for frame in frames.by_ref() {
+            // ADTS lets one frame carry up to four raw data blocks behind one
+            // header. Its payload is then several access units — with their
+            // positions and CRCs in between, when the frame is protected —
+            // and handing that to the decoder as one decodes the first block
+            // and drops the rest, while everything that counted samples from
+            // the header counted all of them. No encoder in circulation
+            // writes more than one; say so rather than play a quarter of it.
+            if frame.header.blocks > 1 {
+                return Err(Error::Element(format!(
+                    "ADTS frame with {} raw data blocks — only one block per frame is supported",
+                    frame.header.blocks
+                )));
+            }
+            let current = self.adts.flatten();
+            if current != Some(frame.header.config) {
+                // One buffer has one format. A configuration change *inside*
+                // a buffer would return samples at two rates as one run.
+                if count > 0 {
+                    return Err(Error::Element(
+                        "AAC/ADTS configuration changes inside one buffer — \
+                         feed one frame per buffer"
+                            .into(),
+                    ));
+                }
+                self.configure(frame.header.config)?;
+            }
+            decoded += self.decode_access_unit(frame.payload(), data)?;
+            count += 1;
+        }
+
+        if count == 0 {
+            return Err(Error::Element(if adts::is_loas(packet) {
+                "AAC in LATM/LOAS framing (MPEG-TS stream type 0x11) is not supported — \
+                 this decoder takes ADTS"
+                    .into()
+            } else if adts::AdtsHeader::parse(packet).is_some() {
+                format!("truncated ADTS frame ({} bytes)", packet.len())
+            } else {
+                "not an ADTS frame: no syncword at the start of the buffer".into()
+            }));
+        }
+        if !frames.remainder().is_empty() {
+            tracing::debug!(
+                "aacdec: {} trailing byte(s) after the last whole ADTS frame ignored",
+                frames.remainder().len()
+            );
+        }
+        Ok(decoded)
+    }
+}
+
+impl AudioDecoder for AacDecoder {
+    fn decode(&mut self, packet: &[u8]) -> Result<AudioSamples> {
+        // Pack into the recycled Vec with an exact reserve — the flat_map
+        // collect this replaces grew by repeated realloc (#143).
+        let mut data = std::mem::take(&mut self.recycled);
+        data.clear();
+
+        let decoded = if self.adts.is_some() {
+            self.decode_adts(packet, &mut data)
+        } else {
+            self.decode_access_unit(packet, &mut data)
+        };
+        let frames = match decoded {
+            Ok(frames) => frames,
+            Err(e) => {
+                // Keep the allocation for the next packet.
+                self.recycled = data;
+                return Err(e);
+            }
+        };
 
         self.packets_in += 1;
 
@@ -146,7 +311,9 @@ impl AudioDecoder for AacDecoder {
     }
 
     fn reset(&mut self) {
-        self.inner.reset();
+        if let Some(inner) = &mut self.inner {
+            inner.reset();
+        }
     }
 
     fn output_sample_rate(&self) -> u32 {
@@ -217,6 +384,117 @@ mod tests {
         );
         assert!(out.data.iter().all(|b| *b == 0), "silence decodes to zeros");
         assert_eq!(dec.packets_in(), 1);
+    }
+
+    fn mono(frequency_index: u8) -> AdtsConfig {
+        AdtsConfig {
+            object_type: 2,
+            frequency_index,
+            channel_configuration: 1,
+        }
+    }
+
+    /// The silent mono frame behind an ADTS header for `config`.
+    fn adts_frame(config: AdtsConfig) -> Vec<u8> {
+        let mut frame = config.header(SILENT_MONO_FRAME.len()).unwrap().to_vec();
+        frame.extend_from_slice(&SILENT_MONO_FRAME);
+        frame
+    }
+
+    /// An ADTS decoder has nothing to be built from until a frame arrives —
+    /// and then everything it needs is in the header.
+    #[test]
+    fn adts_configures_itself_from_the_first_header() {
+        let mut dec = AacDecoder::adts();
+        assert_eq!(dec.output_sample_rate(), 0, "nothing known yet");
+
+        let out = dec.decode(&adts_frame(mono(3))).unwrap();
+        assert_eq!(out.sample_rate, 48_000);
+        assert_eq!(out.channels, 1);
+        assert_eq!(out.samples_per_channel, 1024);
+        assert!(out.data.iter().all(|b| *b == 0), "silence decodes to zeros");
+        assert_eq!(dec.output_sample_rate(), 48_000);
+    }
+
+    /// An ad break switches 48 kHz to 44.1 kHz between two frames. The frame
+    /// after the splice says so, and the output follows it.
+    #[test]
+    fn adts_rebuilds_when_the_configuration_changes() {
+        let mut dec = AacDecoder::adts();
+        for (frequency_index, rate) in [(3u8, 48_000u32), (3, 48_000), (4, 44_100), (4, 44_100)] {
+            let out = dec.decode(&adts_frame(mono(frequency_index))).unwrap();
+            assert_eq!(out.sample_rate, rate);
+            assert_eq!(out.samples_per_channel, 1024);
+        }
+        // And back.
+        assert_eq!(
+            dec.decode(&adts_frame(mono(3))).unwrap().sample_rate,
+            48_000
+        );
+        assert_eq!(dec.packets_in(), 5);
+    }
+
+    /// One frame per buffer is the contract, but a buffer holding a whole
+    /// PES — several frames back to back — decodes too.
+    #[test]
+    fn adts_decodes_every_frame_in_a_buffer() {
+        let mut dec = AacDecoder::adts();
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            run.extend(adts_frame(mono(3)));
+        }
+        let out = dec.decode(&run).unwrap();
+        assert_eq!(out.samples_per_channel, 3 * 1024);
+        assert_eq!(out.data.len(), 3 * 1024 * 4);
+
+        // …unless the configuration changes inside it: one buffer, one format.
+        let mut mixed = adts_frame(mono(3));
+        mixed.extend(adts_frame(mono(4)));
+        assert!(dec.decode(&mixed).is_err());
+    }
+
+    #[test]
+    fn adts_refuses_what_is_not_adts_and_says_what_it_is() {
+        let mut dec = AacDecoder::adts();
+
+        // LATM/LOAS, by name: stream type 0x11, a different transport.
+        let latm = dec
+            .decode(&[0x56, 0xE0, 0x10, 0x00, 0x00])
+            .unwrap_err()
+            .to_string();
+        assert!(latm.contains("LATM"), "{latm}");
+
+        // A raw access unit — what `from_asc` takes — has no header.
+        let raw = dec.decode(&SILENT_MONO_FRAME).unwrap_err().to_string();
+        assert!(raw.contains("ADTS"), "{raw}");
+
+        // A header whose frame is not all there.
+        let whole = adts_frame(mono(3));
+        let cut = dec
+            .decode(&whole[..whole.len() - 1])
+            .unwrap_err()
+            .to_string();
+        assert!(cut.contains("truncated"), "{cut}");
+
+        // None of that was terminal.
+        assert_eq!(dec.decode(&whole).unwrap().samples_per_channel, 1024);
+    }
+
+    /// A configuration the LC-only decoder cannot take is an error that says
+    /// what the stream declared, not a decode error on some later packet.
+    #[test]
+    fn adts_names_a_configuration_it_cannot_decode() {
+        let mut dec = AacDecoder::adts();
+        let five_point_one = AdtsConfig {
+            object_type: 2,
+            frequency_index: 3,
+            channel_configuration: 6,
+        };
+        let err = dec
+            .decode(&adts_frame(five_point_one))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("channel configuration 6"), "{err}");
     }
 
     #[test]

@@ -6,5 +6,6 @@
 //! packet over the network must be able to ask whether it is a keyframe without
 //! linking an encoder.
 
+pub mod adts;
 pub mod annexb;
 pub mod vpx;

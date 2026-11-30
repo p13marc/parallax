@@ -279,14 +279,10 @@ async fn a_real_encoder_pipeline_writes_segments_that_decode_on_their_own() {
     // 7 s: 2+2+2+1.
     assert_eq!(segments.len(), 4);
 
-    // Nothing fell between the segments. A cold demuxer cannot return the last
-    // access unit of a file — a PES ends when the next one starts — so each
-    // segment may be one short, and no more.
+    // Nothing fell between the segments: every frame the source made is in
+    // exactly one of them.
     let frames: usize = segments.iter().map(|s| s.video.len()).sum();
-    assert!(
-        (FRAMES as usize - segments.len()..=FRAMES as usize).contains(&frames),
-        "{frames} of {FRAMES} frames came back"
-    );
+    assert_eq!(frames, FRAMES as usize);
 
     // And the claim in this test's name, taken literally: every segment goes
     // through a decoder that has seen nothing else, and every access unit in

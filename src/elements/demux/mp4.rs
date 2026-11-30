@@ -311,29 +311,25 @@ impl Mp4AudioInfo {
     /// [`adts_header`](Self::adts_header) from the bare esds fields — lets
     /// `read_sample` keep per-track Copy state instead of cloning the whole
     /// track (config Vecs included) per sample (#144).
+    ///
+    /// The header itself is [`codec::adts`](crate::codec::adts)'s, which owns
+    /// both directions of the format since #342. It refuses what ADTS cannot
+    /// say — the profile field is two bits, so object types past 4 (HE-AAC's
+    /// 5 and 29 among them) have no header. This used to mask the object
+    /// type into those two bits and write one anyway, labelling an SBR
+    /// stream AAC Main.
     pub(crate) fn adts_header_from(
         object_type: u8,
         freq_index: u8,
         chan_conf: u8,
         frame_len: usize,
     ) -> Option<[u8; 7]> {
-        let full_len = frame_len.checked_add(7)?;
-        if full_len > 0x1FFF || object_type == 0 {
-            return None;
+        crate::codec::adts::AdtsConfig {
+            object_type,
+            frequency_index: freq_index,
+            channel_configuration: chan_conf,
         }
-        let len = full_len as u16;
-        // ADTS profile is the object type minus one, two bits wide.
-        let profile = (object_type - 1) & 0x3;
-
-        Some([
-            0xFF, // syncword
-            0xF1, // syncword end, MPEG-4, layer 0, no CRC
-            (profile << 6) | ((freq_index & 0xF) << 2) | ((chan_conf >> 2) & 0x1),
-            ((chan_conf & 0x3) << 6) | ((len >> 11) as u8 & 0x3),
-            (len >> 3) as u8,
-            (((len & 0x7) as u8) << 5) | 0x1F, // buffer fullness: VBR
-            0xFC,                              // buffer fullness end, 1 AAC frame
-        ])
+        .header(frame_len)
     }
 }
 

@@ -252,7 +252,10 @@ async fn ts_declares_the_codec_and_finds_its_entry_points() {
     }
     handle.wait().await.unwrap();
 
-    assert!(frames.len() > 20, "got {} frames", frames.len());
+    // All of them. This was `> 20`: a PES has no end marker, the demuxer
+    // dropped whatever it was still assembling when the bytes ran out, and
+    // the loose bound hid the missing last frame (#342).
+    assert_eq!(frames.len(), FRAMES as usize);
     for (codec, _, dims) in &frames {
         assert_eq!(*codec, Some(VideoCodec::H264));
         assert_eq!(
