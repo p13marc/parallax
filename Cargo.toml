@@ -322,6 +322,7 @@ image-png = ["dep:png"]
 # Color space conversion (SIMD-accelerated)
 simd-colorspace = ["dep:yuv"]
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]  # HTTP client, source/sink elements
+hls = ["http", "mpeg-ts", "dep:url"]  # HLS client source (HlsSrc); the HLS/DASH sinks need no feature
 websocket = ["tungstenite"]  # WebSocket source/sink elements
 zenoh = ["dep:zenoh", "dep:ciborium"] # Zenoh pub/sub elements
 zenoh-unstable = ["zenoh", "zenoh/unstable"] # reliability control + matching listeners
@@ -540,6 +541,10 @@ name = "64_appvideosink"
 [[example]]
 name = "62_zenoh"
 required-features = ["zenoh"]
+
+[[example]]
+name = "65_hls_play"
+required-features = ["hls"]
 
 [[example]]
 name = "63_media_consume"

@@ -12,6 +12,65 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **`HlsSrc`: an HLS client** (#345, feature `hls` = `http` + `mpeg-ts`).
+  Plays a master or media playlist, live or on demand, as one continuous
+  MPEG-TS byte stream — it is a *source*, not a demuxer, so the graph behind
+  it is the one a `.ts` file plays through
+  (`HlsSrc → TsDemuxElement → decoders`) and everything `TsDemuxElement`
+  learned in #342/#343 applies unchanged.
+  - Variant selection at construction (`VariantSelect::{Best, Lowest,
+    MaxHeight, MaxBandwidth, Named}`), among the variants this build can
+    decode — and among those with a picture: an audio-only variant is the
+    lowest of every menu it is on, and is played when asked for by name; the menu is posted as a `StreamCollection`. No mid-stream
+    adaptation: a different variant can be a different codec, hence a
+    different graph.
+  - The live loop of RFC 8216 §6.3.4: joins three segments back from the
+    end (`HlsStart::Beginning` instead plays a recording that is still
+    being written from its first segment), reloads one segment duration after a load that brought something
+    and half a target duration after one that did not (the rule of the
+    RFC's successor draft, and of every deployed player — the RFC's own
+    "a target duration" turns 2 s segments under a 6 s target into bursts
+    of three), follows the media sequence, ends at `#EXT-X-ENDLIST`. One
+    segment downloads ahead of the one being fed to the pipeline. A window
+    that slides past the read position, and a segment that cannot be
+    fetched, are skipped with a bus warning and a `DISCONT` on the next
+    buffer; on demand a missing segment is an error instead.
+  - Falling out of the live window resumes at the oldest segment still
+    listed, or with `HlsRejoin::LiveEdge` near the live edge. A source that
+    was not read from for longer than its playlist covers — a paused
+    pipeline — reloads the playlist first instead of requesting, one 404 at
+    a time, the segments the origin has discarded since.
+  - `#EXT-X-DISCONTINUITY` becomes `BufferFlags::DISCONT` on the first
+    buffer of its segment, which is what `TsDemuxElement` re-anchors on.
+  - `HlsSrcHandle` (`control()`): variant, media sequence, segment and
+    reload counters, bit rate, and `live_latency()` from
+    `EXT-X-PROGRAM-DATE-TIME`. `with_url_refresher` supplies a new playlist
+    URL when a signed one expires mid-session.
+  - `elements::streaming::m3u8` — the playlist parser, public and
+    unfeatured. `HlsSink`'s playlists are round-tripped through it.
+  - Factory name `hlssrc` (`parse_async`); `examples/65_hls_play.rs`.
+  - Not yet: seeking (#346), low-latency parts (#347), fMP4 segments
+    (#348). Encrypted playlists are refused by name.
+- **Fixed — `TsDemux` took a video PES packet for an access unit.** It is
+  one in most streams and the format does not promise it: a PES timestamp
+  refers to the first access unit that *commences* in the packet. A muxer
+  that puts its packet boundaries late — each packet opening with the tail
+  of the previous picture — produced a stream in which not one frame
+  decoded. H.264 and H.265 access units are now cut at their delimiters
+  once a stream has shown one (the tail ahead of a packet's first delimiter
+  finishes the unit before; the packet's timestamp goes to the unit the
+  delimiter opens), and a stream with no delimiters is one unit per PES as
+  before.
+- **Fixed — `TsDemux` lost an access unit per stream at every HLS segment
+  join.** A packager that writes each segment with a fresh muxer restarts
+  every PID's continuity counter, and the demuxer read the jump as packet
+  loss and dropped the unit it was assembling — which at a join is the last
+  one of the old segment, and whole. Measured on a public test stream: one
+  video frame and seven audio frames per join. A counter jump on a packet
+  that *starts* a PES now closes the unit before it as complete, unless that
+  unit declared a length and falls short of it; a jump in the middle of a
+  unit drops it, as before.
+
 - **Breaking — the HTTP elements are async, on `reqwest`** (#341). `ureq`
   arrived when every element was synchronous, and the tree has since moved
   the other way: `HttpSrc` and `HttpCacheSrc` were the last built-in sources

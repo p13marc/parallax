@@ -285,6 +285,7 @@ Full catalog with feature flags in **[docs/elements.md](docs/elements.md)**. Sum
 | **Codecs** | H.264 (OpenH264), AV1 encode (rav1e) / decode (dav1d), VP8/VP9 decode (libvpx), Opus, AAC (FDK encode, Symphonia decode), AC-3/E-AC-3, FLAC/MP3/Vorbis (Symphonia), JPEG (zune-jpeg), PNG. Hardware decode via VA-API — H.264, VP8, VP9, with zero-copy dma-buf display |
 | **Devices** | `V4l2Src` (DMA-BUF export), `LibCameraSrc`, `PipeWireSrc`/`PipeWireSink`, `ScreenCaptureSrc` (XDG portal), `AlsaSrc`/`AlsaSink` (provides hardware clock) |
 | **Streaming out** | `HlsSink` (TS segments + M3U8, ABR variants), `DashSink` (fMP4 + MPD, live & VOD) |
+| **Streaming in** | `HlsSrc` (HLS client: master/media playlists, live window following, discontinuities, variant selection; MPEG-TS segments), `m3u8` playlist parser |
 | **IPC** | `IpcSrc`/`IpcSink` (zero-copy cross-process over a shm descriptor ring) |
 
 ## Infrastructure at a glance
@@ -309,6 +310,7 @@ Default features are **empty** — everything below is opt-in.
 | `cli` | `parallax-launch`, the gst-launch-style pipeline runner | — |
 | **Network** | | |
 | `http` | HTTP client, source/sink (reqwest, rustls + ring) | — |
+| `hls` | HLS client source, live and on demand (`HlsSrc`; implies `http` + `mpeg-ts`) | — |
 | `websocket` | WebSocket source/sink (tungstenite) | — |
 | `zenoh` | Zenoh pub/sub + query elements | — |
 | `zenoh-unstable` | Reliability control + matching listeners (demand signalling) | — |
@@ -367,6 +369,7 @@ Default features are **empty** — everything below is opt-in.
 | `60` | Two-process zero-copy IPC over the shm descriptor ring |
 | `62`–`63` | Zenoh pub/sub across processes (`zenoh`), consuming the `@media` plane (`zenoh,h264`) |
 | `64` | `AppVideoSink`: drawing the video yourself — the smallest host draining a frame mailbox |
+| `65` | Playing an HLS stream, live or on demand (`hls`) |
 
 (Numbers 12, 19, 21, 27–40 and 61 are retired/unassigned.)
 

@@ -78,18 +78,30 @@
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! # Feature flags: there are none
+//! # Feature flags: one, for the client
 //!
-//! This module compiles unconditionally. It used to advertise `hls`, `dash`
-//! and `streaming-protocols`; **none of those features exist in
-//! `Cargo.toml`** and none ever did. The segmenters are pure byte arithmetic
-//! over already-encoded data, so there is nothing to gate: producing the
-//! *input* needs `mpeg-ts` or `mp4-demux`, and that is where the gate is.
+//! The *sinks* compile unconditionally, and so does the playlist parser
+//! ([`m3u8`]). The segmenters are pure byte arithmetic over already-encoded
+//! data and the parser is text, so there is nothing to gate: producing the
+//! sinks' *input* needs `mpeg-ts` or `mp4-demux`, and that is where the gate
+//! is. (This module once advertised `hls`, `dash` and `streaming-protocols`
+//! features that did not exist in `Cargo.toml`.)
+//!
+//! `HlsSrc`, the HLS **client**, is behind `hls` (= `http` + `mpeg-ts`): it
+//! is the one thing here that needs a network stack.
 
 mod dash;
 mod hls;
+#[cfg(feature = "hls")]
+mod hls_src;
+pub mod m3u8;
 mod segment;
 
 pub use dash::{DashAdaptationSet, DashConfig, DashRepresentation, DashSink, DashStats};
 pub use hls::{HlsConfig, HlsSink, HlsStats, HlsVariant};
+#[cfg(feature = "hls")]
+pub use hls_src::{
+    HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, HlsVariantInfo, UrlRefresher,
+    VariantSelect,
+};
 pub use segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter};

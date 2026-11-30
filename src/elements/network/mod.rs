@@ -8,17 +8,20 @@
 //! - `WebSocketSrc`, `WebSocketSink`: WebSocket (requires `websocket` feature)
 //! - `ZenohSrc`, `ZenohSink`: Zenoh pub/sub (requires `zenoh` feature)
 
+// Used by the two things that reconnect: the RTSP session and the HLS source.
+#[cfg(any(feature = "rtsp", feature = "hls"))]
+pub(crate) mod backoff;
 mod multicast;
 mod tcp;
 mod udp;
 mod unix;
 
 #[cfg(feature = "http")]
-mod http;
+pub(crate) mod http;
 #[cfg(feature = "http")]
 mod http_cache;
 #[cfg(feature = "http")]
-mod http_client;
+pub(crate) mod http_client;
 
 #[cfg(feature = "websocket")]
 mod websocket;

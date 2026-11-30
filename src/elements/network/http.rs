@@ -803,7 +803,103 @@ pub(crate) mod testserver {
         (server.addr, server.requests)
     }
 
+    /// What a handler is told about a request.
+    pub(crate) struct Request {
+        /// The request target: path and query, as sent.
+        pub(crate) path: String,
+        /// `Range: bytes=N-`, when present.
+        pub(crate) range_start: Option<u64>,
+    }
+
+    /// What a handler answers.
+    pub(crate) struct Response {
+        pub(crate) status: u16,
+        pub(crate) headers: Vec<(String, String)>,
+        pub(crate) body: Vec<u8>,
+        /// Send `Content-Length`. Without it the body is delimited by
+        /// closing the connection.
+        pub(crate) length: bool,
+        /// Send this much of the body, then go silent with the connection
+        /// held open.
+        pub(crate) stall_after: Option<usize>,
+    }
+
+    impl Response {
+        pub(crate) fn ok(body: impl Into<Vec<u8>>) -> Self {
+            Self::status(200, body)
+        }
+
+        pub(crate) fn status(status: u16, body: impl Into<Vec<u8>>) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: body.into(),
+                length: true,
+                stall_after: None,
+            }
+        }
+
+        pub(crate) fn not_found() -> Self {
+            Self::status(404, "not found")
+        }
+
+        pub(crate) fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+            self.headers.push((name.to_string(), value.into()));
+            self
+        }
+
+        pub(crate) fn stalling_after(mut self, sent: usize) -> Self {
+            self.stall_after = Some(sent);
+            self
+        }
+    }
+
+    /// One resource at every path, with [`ServerOpts`]' failure modes.
     pub(crate) fn serve(body: Vec<u8>, opts: ServerOpts) -> TestServer {
+        serve_with(move |request| {
+            if opts.status != 200 {
+                return Response::status(opts.status, "error");
+            }
+            let mut response = match (request.range_start, opts.support_range) {
+                (Some(start), true) => {
+                    // 206 with the requested suffix. An out-of-range start
+                    // yields an empty body (tests seek-to-end).
+                    let start = start.min(body.len() as u64) as usize;
+                    let part = &body[start..];
+                    let total = if opts.send_length {
+                        body.len().to_string()
+                    } else {
+                        "*".to_string()
+                    };
+                    let range = format!(
+                        "bytes {}-{}/{}",
+                        start,
+                        (start + part.len()).saturating_sub(1),
+                        total
+                    );
+                    Response::status(206, part).header("Content-Range", range)
+                }
+                // Plain 200 from the start (Range absent or unsupported).
+                _ => {
+                    let mut response = Response::ok(body.clone());
+                    if opts.advertise_accept_ranges {
+                        response = response.header("Accept-Ranges", "bytes");
+                    }
+                    response.length = opts.send_length;
+                    response
+                }
+            };
+            response.stall_after = opts.stall_after;
+            response
+        })
+    }
+
+    /// A server whose every answer comes from `handler` — for tests that
+    /// need more than one resource, or one that changes: a directory of
+    /// segments, a playlist whose window slides.
+    pub(crate) fn serve_with(
+        handler: impl Fn(&Request) -> Response + Send + Sync + 'static,
+    ) -> TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = TestServer {
             addr: listener.local_addr().unwrap(),
@@ -816,14 +912,14 @@ pub(crate) mod testserver {
             server.connections.clone(),
             server.bodies.clone(),
         );
-        let body = Arc::new(body);
+        let handler: Arc<dyn Fn(&Request) -> Response + Send + Sync> = Arc::new(handler);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
                 connections.fetch_add(1, Ordering::SeqCst);
-                let (body, opts) = (body.clone(), opts.clone());
+                let handler = handler.clone();
                 let (requests, bodies) = (requests.clone(), bodies.clone());
-                thread::spawn(move || connection(stream, &body, &opts, &requests, &bodies));
+                thread::spawn(move || connection(stream, &*handler, &requests, &bodies));
             }
         });
         server
@@ -832,8 +928,7 @@ pub(crate) mod testserver {
     /// Serve requests on one connection until the client goes away.
     fn connection(
         mut stream: TcpStream,
-        body: &[u8],
-        opts: &ServerOpts,
+        handler: &(dyn Fn(&Request) -> Response + Send + Sync),
         requests: &AtomicU64,
         bodies: &Mutex<Vec<Vec<u8>>>,
     ) {
@@ -857,10 +952,17 @@ pub(crate) mod testserver {
                         .then(|| value.trim().to_string())
                 })
             };
-            let range_start: Option<u64> = header("range").and_then(|value| {
-                let spec = value.strip_prefix("bytes=")?;
-                spec.split_once('-')?.0.parse().ok()
-            });
+            let request = Request {
+                path: head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string(),
+                range_start: header("range").and_then(|value| {
+                    let spec = value.strip_prefix("bytes=")?;
+                    spec.split_once('-')?.0.parse().ok()
+                }),
+            };
             if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok())
                 && len > 0
             {
@@ -871,58 +973,27 @@ pub(crate) mod testserver {
                 bodies.lock().unwrap().push(sent);
             }
 
-            let mut response = Vec::new();
-            // Without a length the body is delimited by closing.
-            let mut close = false;
-            let payload: &[u8] = if opts.status != 200 {
-                let msg = b"error";
-                write!(
-                    response,
-                    "HTTP/1.1 {} Error\r\nContent-Length: {}\r\n\r\n",
-                    opts.status,
-                    msg.len()
-                )
-                .unwrap();
-                msg
-            } else if let (Some(start), true) = (range_start, opts.support_range) {
-                // 206 with the requested suffix. An out-of-range start
-                // yields an empty body (tests seek-to-end).
-                let start = start.min(body.len() as u64) as usize;
-                let part = &body[start..];
-                let total = if opts.send_length {
-                    body.len().to_string()
-                } else {
-                    "*".to_string()
-                };
-                write!(
-                    response,
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\n\
-                     Content-Length: {}\r\n\r\n",
-                    start,
-                    (start + part.len()).saturating_sub(1),
-                    total,
-                    part.len()
-                )
-                .unwrap();
-                part
-            } else {
-                // Plain 200 from the start (Range absent or unsupported).
-                write!(response, "HTTP/1.1 200 OK\r\n").unwrap();
-                if opts.advertise_accept_ranges {
-                    write!(response, "Accept-Ranges: bytes\r\n").unwrap();
-                }
-                if opts.send_length {
-                    write!(response, "Content-Length: {}\r\n", body.len()).unwrap();
-                } else {
-                    close = true;
-                    write!(response, "Connection: close\r\n").unwrap();
-                }
-                write!(response, "\r\n").unwrap();
-                body
+            let answer = handler(&request);
+            let reason = match answer.status {
+                200 => "OK",
+                206 => "Partial Content",
+                _ => "Error",
             };
+            let mut response = Vec::new();
+            write!(response, "HTTP/1.1 {} {reason}\r\n", answer.status).unwrap();
+            for (name, value) in &answer.headers {
+                write!(response, "{name}: {value}\r\n").unwrap();
+            }
+            if answer.length {
+                write!(response, "Content-Length: {}\r\n", answer.body.len()).unwrap();
+            } else {
+                // Without a length the body is delimited by closing.
+                write!(response, "Connection: close\r\n").unwrap();
+            }
+            write!(response, "\r\n").unwrap();
 
-            if let Some(sent) = opts.stall_after {
-                response.extend_from_slice(&payload[..sent.min(payload.len())]);
+            if let Some(sent) = answer.stall_after {
+                response.extend_from_slice(&answer.body[..sent.min(answer.body.len())]);
                 let _ = stream.write_all(&response);
                 let _ = stream.flush();
                 // Say nothing more, and do not hang up: hold the connection
@@ -932,8 +1003,8 @@ pub(crate) mod testserver {
                 return;
             }
 
-            response.extend_from_slice(payload);
-            if stream.write_all(&response).is_err() || close {
+            response.extend_from_slice(&answer.body);
+            if stream.write_all(&response).is_err() || !answer.length {
                 return;
             }
         }

@@ -37,7 +37,7 @@ env:
   # Pure-Rust media/container combo (no system libs needed; http = reqwest/rustls+ring)
   # `eac3` rides along because `tests/ac3_tests.rs` needs a demuxer *and* the
   # decoder (#311): no other job that runs tests enables both.
-  MEDIA_FEATURES: mp4-demux,mkv-demux,mpeg-ts,audio-aac,audio-vorbis,http,eac3
+  MEDIA_FEATURES: mp4-demux,mkv-demux,mpeg-ts,audio-aac,audio-vorbis,http,eac3,hls
   # shared compiler cache: sccache (mounted from the runner VM) -> garage S3
   # on vm-runner-01; S3 endpoint+credentials come from the runner's env_file
   RUSTC_WRAPPER: /srv/cache/bin/sccache

@@ -202,30 +202,15 @@ impl Default for RtspReconnect {
 }
 
 impl RtspReconnect {
-    /// The delay before attempt `attempt` (0-based), with **full jitter**.
-    ///
-    /// Full jitter — a uniform draw from `[0, capped)` rather than the capped
-    /// value itself — because a rack of cameras behind one switch all lose
-    /// their connection at the same instant. Exponential backoff alone keeps
-    /// them synchronised and they retry in a thundering herd, forever; jitter
-    /// is what spreads them out.
-    ///
-    /// The randomness comes from the clock's nanosecond field rather than a
-    /// `rand` dependency: this picks a sleep duration, not a key.
+    /// The delay before attempt `attempt` (0-based), with **full jitter** —
+    /// see [`full_jitter`](crate::elements::network::backoff::full_jitter),
+    /// where the reasoning lives now that `HlsSrc` shares the ladder.
     fn delay(&self, attempt: u32) -> Duration {
-        let capped = self
-            .initial_backoff
-            .saturating_mul(1u32.checked_shl(attempt.min(31)).unwrap_or(u32::MAX))
-            .min(self.max_backoff);
-        let nanos = capped.as_nanos() as u64;
-        if nanos == 0 {
-            return Duration::ZERO;
-        }
-        let entropy = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() as u64)
-            .unwrap_or(0);
-        Duration::from_nanos(entropy % nanos)
+        crate::elements::network::backoff::full_jitter(
+            self.initial_backoff,
+            self.max_backoff,
+            attempt,
+        )
     }
 
     /// Whether another attempt is allowed after `attempts` failures.

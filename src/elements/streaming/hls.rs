@@ -545,6 +545,28 @@ mod tests {
         assert!(playlist.contains("segment_000002.ts"));
         // Not VOD, so no ENDLIST
         assert!(!playlist.contains("#EXT-X-ENDLIST"));
+
+        // And it is a playlist the parser next door reads back as what was
+        // written — the writer and the reader share a vocabulary, and this
+        // is where that is checked (#345).
+        use crate::elements::streaming::m3u8::{self, Playlist};
+        let Playlist::Media(parsed) = m3u8::parse(&playlist).unwrap() else {
+            panic!("a media playlist");
+        };
+        assert_eq!(parsed.version, 3);
+        assert_eq!(parsed.target_duration, 6.0);
+        assert_eq!(parsed.media_sequence, 1);
+        assert!(!parsed.end_list);
+        let listed: Vec<_> = parsed
+            .segments
+            .iter()
+            .map(|s| (s.sequence, s.uri.as_str(), s.duration))
+            .collect();
+        assert_eq!(
+            listed,
+            [(1, "segment_000001.ts", 6.0), (2, "segment_000002.ts", 6.0)]
+        );
+        assert_eq!(parsed.unsupported(), None);
     }
 
     #[test]
@@ -583,5 +605,16 @@ mod tests {
         assert!(master.contains("RESOLUTION=1920x1080"));
         assert!(master.contains("1080p/playlist.m3u8"));
         assert!(master.contains("720p/playlist.m3u8"));
+
+        // Read back by the parser (#345).
+        use crate::elements::streaming::m3u8::{self, Playlist};
+        let Playlist::Master(parsed) = m3u8::parse(&master).unwrap() else {
+            panic!("a master playlist");
+        };
+        assert_eq!(parsed.variants.len(), 2);
+        assert_eq!(parsed.variants[0].uri, "1080p/playlist.m3u8");
+        assert_eq!(parsed.variants[0].bandwidth, 5_000_000);
+        assert_eq!(parsed.variants[0].resolution, Some((1920, 1080)));
+        assert_eq!(parsed.variants[1].codecs, ["avc1.64001f", "mp4a.40.2"]);
     }
 }

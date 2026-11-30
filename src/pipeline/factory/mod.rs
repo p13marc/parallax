@@ -105,6 +105,7 @@ pub const GATED_ELEMENTS: &[(&str, &str)] = &[
     ("httpsrc", "http"),
     ("httpcachesrc", "http"),
     ("httpsink", "http"),
+    ("hlssrc", "hls"),
     ("wssrc", "websocket"),
     ("wssink", "websocket"),
     ("h264enc", "h264"),

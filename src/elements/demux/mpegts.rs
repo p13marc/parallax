@@ -339,6 +339,112 @@ fn packet_pcr(packet: &[u8]) -> Option<(u16, u64)> {
     Some((pid, base))
 }
 
+/// Continuity counters, watched ahead of the parser, for the one case it
+/// cannot judge: a counter that restarts exactly where a PES begins.
+///
+/// A counter that does not follow the one before it means packets are
+/// missing, and the parser answers by dropping the PES it was assembling —
+/// right when the hole is in the middle of it. But the commonest counter
+/// jump in the world is not a loss at all. An HLS packager that writes each
+/// segment with a fresh muxer starts every PID at zero again, so at every
+/// segment join the counters jump on the first packet of the new segment —
+/// which starts a PES, because a segment starts on one. The PES that was
+/// being assembled is the last of the old segment, and it is whole; nothing
+/// marks its end but the start of the next. Dropping it loses the last
+/// access unit of every stream at every join.
+///
+/// So a jump on a packet with `payload_unit_start_indicator` is told apart:
+/// the unit in flight is judged by its own contents, not by the counter.
+/// ffmpeg and GStreamer both read a stream this way.
+#[derive(Default)]
+struct Continuity {
+    pids: std::collections::HashMap<u16, PidContinuity>,
+}
+
+struct PidContinuity {
+    counter: u8,
+    /// Payload bytes the PES now in flight said it has; `None` for an
+    /// unbounded one (video, normally), which says nothing.
+    declared: Option<usize>,
+}
+
+/// A counter restarted on the packet that starts a PES.
+struct UnitRestart {
+    pid: u16,
+    /// What the PES before it declared: see [`PidContinuity::declared`].
+    declared: Option<usize>,
+}
+
+impl Continuity {
+    /// Look at one packet, before the parser does. The rule for "follows"
+    /// is the parser's own: the counter advances only on packets with a
+    /// payload.
+    fn observe(&mut self, packet: &[u8]) -> Option<UnitRestart> {
+        if packet.len() < TS_PACKET_SIZE || packet[0] != 0x47 {
+            return None;
+        }
+        let pid = (((packet[1] & 0x1F) as u16) << 8) | packet[2] as u16;
+        if pid == 0x1FFF {
+            return None; // null packets carry no counter worth the name
+        }
+        let unit_start = packet[1] & 0x40 != 0;
+        let has_payload = packet[3] & 0x10 != 0;
+        let counter = packet[3] & 0x0F;
+        let starts = (unit_start && has_payload).then(|| pes_declared_payload(packet));
+
+        let Some(state) = self.pids.get_mut(&pid) else {
+            self.pids.insert(
+                pid,
+                PidContinuity {
+                    counter,
+                    declared: starts.flatten(),
+                },
+            );
+            return None;
+        };
+        let follows = if has_payload {
+            counter == (state.counter + 1) & 0x0F
+        } else {
+            counter == state.counter
+        };
+        state.counter = counter;
+        let starts = starts?;
+        let before = std::mem::replace(&mut state.declared, starts);
+        (!follows).then_some(UnitRestart {
+            pid,
+            declared: before,
+        })
+    }
+
+    fn clear(&mut self) {
+        self.pids.clear();
+    }
+}
+
+/// The payload length the PES starting in `packet` declares, if it declares
+/// one: `PES_packet_length` less the optional header it also counts.
+fn pes_declared_payload(packet: &[u8]) -> Option<usize> {
+    let at = match (packet[3] >> 4) & 0b11 {
+        0b01 => 4,
+        0b11 => 5 + packet[4] as usize,
+        _ => return None,
+    };
+    let pes = packet.get(at..)?;
+    if pes.len() < 9 || pes[..3] != [0, 0, 1] {
+        return None;
+    }
+    let length = usize::from(u16::from_be_bytes([pes[4], pes[5]]));
+    if length == 0 {
+        return None; // unbounded
+    }
+    match pes[3] {
+        // Stream ids with no optional header (ISO/IEC 13818-1 table 2-21):
+        // everything after the length is payload.
+        0xBC | 0xBE | 0xBF | 0xF0 | 0xF1 | 0xF2 | 0xF8 | 0xFF => Some(length),
+        _ => length.checked_sub(3 + pes[8] as usize),
+    }
+}
+
 /// Find a packet boundary in `data`, confirmed by the sync bytes that should
 /// follow it.
 ///
@@ -617,8 +723,83 @@ struct CollectorState {
     current_dts: Option<u64>,
     /// ADTS framing state; only used for [`TsStreamType::AacAdts`].
     adts: AdtsSplitter,
+    /// Access-unit assembly; only used for H.264 and H.265.
+    au: AuAssembler,
     /// The [`Staging::timeline`] this collector last emitted on.
     timeline: u64,
+}
+
+/// Putting H.264/H.265 access units back together when a PES packet is not
+/// one.
+///
+/// "One PES, one frame" is how most muxers write video and is not something
+/// the format promises. A PES timestamp refers to the first access unit that
+/// *commences* in the packet (ISO/IEC 13818-1 §2.4.3.7); where the packet
+/// boundaries fall in the byte stream is the muxer's business. Some put them
+/// a little late: each packet opens with the tail of the previous picture
+/// and only then the delimiter that starts its own. Read as one frame per
+/// packet, such a stream hands the decoder a keyframe with its end missing
+/// and then a frame that begins with the end of another — every access unit
+/// refused, a black screen, and nothing wrong with the stream. (Found on the
+/// advertisement a live service stitches in front of its streams, which is
+/// to say on the first thing a viewer is sent.)
+///
+/// What does mark the boundaries is the **access unit delimiter**, which a
+/// transport stream's video is required to carry. So once a stream has shown
+/// one, units are cut at delimiters and nowhere else: bytes ahead of a
+/// packet's first delimiter finish the unit before, and the packet's
+/// timestamp goes to the unit that delimiter opens. A stream that never
+/// shows one — this crate's own muxer writes none — is taken at its packets'
+/// word, as before.
+#[derive(Default)]
+struct AuAssembler {
+    /// The stream marks its own boundaries: it has shown a delimiter.
+    delimited: bool,
+    /// A unit is being assembled: its delimiter has been seen. False at the
+    /// start and after a loss, when what arrives first is the tail of a unit
+    /// whose head did not.
+    open: bool,
+    pending: Vec<u8>,
+    /// Timestamps of the PES the pending unit started in, in nanoseconds.
+    pts: Option<u64>,
+    dts: Option<u64>,
+}
+
+impl AuAssembler {
+    /// Past this, what is being assembled is not an access unit: the stream
+    /// stopped sending delimiters after having sent some.
+    const MAX_UNIT: usize = 32 << 20;
+
+    /// Forget the unit being assembled: part of it is not coming.
+    fn lose(&mut self) {
+        self.open = false;
+        self.pending.clear();
+    }
+
+    /// Where access units begin in `data`: the offset of each delimiter's
+    /// start code.
+    fn delimiters(data: &[u8], hevc: bool) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while let Some(zeros) = data[at..].windows(3).position(|w| w == [0, 0, 1]) {
+            let code = at + zeros;
+            let Some(header) = data.get(code + 3) else {
+                break;
+            };
+            let delimiter = if hevc {
+                (header >> 1) & 0x3F == 35
+            } else {
+                header & 0x1F == 9
+            };
+            if delimiter {
+                // A four-byte start code's leading zero goes with it.
+                let lead = usize::from(code > 0 && data[code - 1] == 0);
+                found.push(code - lead);
+            }
+            at = code + 3;
+        }
+        found
+    }
 }
 
 /// What it takes to turn ADTS PES packets into one buffer per frame (#342).
@@ -713,6 +894,7 @@ impl FrameCollector {
                 current_pts: None,
                 current_dts: None,
                 adts: AdtsSplitter::default(),
+                au: AuAssembler::default(),
                 timeline,
             })),
         }
@@ -731,6 +913,95 @@ impl CollectorState {
         self.current_dts = None;
     }
 
+    /// The counters restarted on the packet that starts the next PES (see
+    /// [`Continuity`]). What is in flight ended where that one begins, so it
+    /// is complete — unless it said how long it would be and is not: then
+    /// the packets that are missing were its own, and it goes the way of any
+    /// other damaged unit.
+    fn close_at_restart(&mut self, declared: Option<usize>) {
+        match declared {
+            Some(declared) if self.current_data.len() < declared => {
+                tracing::debug!(
+                    "tsdemux: PID {:#x}: PES cut short ({} of {declared} bytes) — dropped",
+                    self.pid,
+                    self.current_data.len()
+                );
+                self.discard();
+            }
+            _ => self.finish(),
+        }
+        // Either way a frame that was waiting for its other half is not
+        // getting it from the far side of a counter jump.
+        self.adts.reset();
+        self.au.lose();
+    }
+
+    /// The stream — or this stretch of it — is over: the PES being assembled
+    /// is complete, and so is the access unit it ends.
+    ///
+    /// [`flush_frame`](Self::flush_frame) is "this PES is complete", which
+    /// for delimited video is not the same thing: the unit it ends is only
+    /// known to be whole when the next delimiter arrives, or when nothing
+    /// more is coming. This is the second case.
+    fn finish(&mut self) {
+        self.flush_frame();
+        self.finish_unit();
+    }
+
+    /// Emit the access unit being assembled, if there is one.
+    fn finish_unit(&mut self) {
+        if self.au.open && !self.au.pending.is_empty() {
+            let unit = std::mem::take(&mut self.au.pending);
+            let (pts, dts) = (self.au.pts, self.au.dts);
+            self.emit(&unit, pts, dts, None);
+            // Keep the allocation for the next one.
+            self.au.pending = unit;
+        }
+        self.au.lose();
+    }
+
+    /// A finished video PES: cut it into access units at the delimiters, or
+    /// take it as one when the stream has none. See [`AuAssembler`].
+    fn flush_video(&mut self) {
+        let pts = self.current_pts.map(ticks_to_ns);
+        let dts = self.current_dts.map(ticks_to_ns);
+        let data = std::mem::take(&mut self.current_data);
+        let starts = AuAssembler::delimiters(&data, self.stream_type == TsStreamType::H265);
+
+        if !self.au.delimited && starts.is_empty() {
+            self.emit(&data, pts, dts, None);
+        } else {
+            self.au.delimited = true;
+            let mut at = 0;
+            // The PES timestamp is the first unit's that starts here.
+            let mut stamps = Some((pts, dts));
+            for start in starts {
+                if self.au.open {
+                    self.au.pending.extend_from_slice(&data[at..start]);
+                }
+                self.finish_unit();
+                let (pts, dts) = stamps.take().unwrap_or((None, None));
+                self.au.open = true;
+                self.au.pts = pts;
+                self.au.dts = dts;
+                at = start;
+            }
+            if self.au.open {
+                self.au.pending.extend_from_slice(&data[at..]);
+            }
+            if self.au.pending.len() > AuAssembler::MAX_UNIT {
+                tracing::warn!(
+                    "tsdemux: PID {:#x} stopped sending access unit delimiters — \
+                     going back to one unit per PES",
+                    self.pid
+                );
+                self.au = AuAssembler::default();
+            }
+        }
+        // Keep the allocation for the next PES.
+        self.current_data = data;
+    }
+
     /// The PES being assembled is complete: turn it into output.
     fn flush_frame(&mut self) {
         if self.current_data.is_empty() {
@@ -740,6 +1011,8 @@ impl CollectorState {
 
         if self.stream_type == TsStreamType::AacAdts {
             self.flush_adts();
+        } else if matches!(self.stream_type, TsStreamType::H264 | TsStreamType::H265) {
+            self.flush_video();
         } else {
             let pts = self.current_pts.map(ticks_to_ns);
             let dts = self.current_dts.map(ticks_to_ns);
@@ -935,6 +1208,7 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
         let mut state = self.state.lock().unwrap();
         state.discard();
         state.adts.reset();
+        state.au.lose();
     }
 
     fn begin_packet(&mut self, _ctx: &mut Ctx, header: PesHeader<'_>) {
@@ -1004,6 +1278,8 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
         let mut state = self.state.lock().unwrap();
         state.discard();
         state.adts.reset();
+        // And an access unit with a hole in it is not one.
+        state.au.lose();
     }
 }
 
@@ -1063,6 +1339,16 @@ pub struct TsDemuxContext {
 }
 
 impl TsDemuxContext {
+    /// Close the unit `restart.pid` is assembling; see [`Continuity`].
+    fn close_unit(&mut self, restart: &UnitRestart) {
+        for collector in &self.collectors {
+            let mut state = collector.lock().unwrap();
+            if state.pid == restart.pid {
+                state.close_at_restart(restart.declared);
+            }
+        }
+    }
+
     fn new(output: OutputQueue, stats: SharedStats) -> Self {
         Self {
             output,
@@ -1114,7 +1400,10 @@ impl TsDemuxContext {
             if old.pid != pid {
                 return true;
             }
-            old.flush_frame();
+            // `finish`, not `flush_frame`: for delimited video the unit the
+            // last PES ended is still being held, and nothing more of it is
+            // coming.
+            old.finish();
             false
         });
         self.collectors.push(collector);
@@ -1203,6 +1492,8 @@ pub struct TsDemux {
     stream_pos: u64,
     /// Time-to-byte index built from the PCR clock; see [`TsByteIndex`].
     index: TsByteIndex,
+    /// Continuity counters as the parser sees them; see [`Continuity`].
+    continuity: Continuity,
 }
 
 impl TsDemux {
@@ -1225,6 +1516,7 @@ impl TsDemux {
             partial_packet: Vec::new(),
             stream_pos: 0,
             index: TsByteIndex::default(),
+            continuity: Continuity::default(),
         }
     }
 
@@ -1247,6 +1539,7 @@ impl TsDemux {
             partial_packet: Vec::new(),
             stream_pos: 0,
             index: TsByteIndex::default(),
+            continuity: Continuity::default(),
         }
     }
 
@@ -1354,8 +1647,10 @@ impl TsDemux {
                 // raw once the clock restarts below.
                 collector.current_pts = collector.current_pts.map(|t| t & MASK);
                 collector.current_dts = collector.current_dts.map(|t| t & MASK);
+                // The unit before it is the old timeline's, and whole.
+                collector.finish_unit();
             } else {
-                collector.flush_frame();
+                collector.finish();
             }
             // A carried half-frame is the old timeline's either way.
             collector.adts.reset();
@@ -1539,6 +1834,15 @@ impl TsDemux {
                     // first PCR, and `new_timeline` made it acceptable.
                     continue;
                 }
+                if let Some(restart) = self.continuity.observe(&aligned[at..at + TS_PACKET_SIZE]) {
+                    // A segment join, most likely. Everything before this
+                    // packet is parsed first; then the unit this PID was
+                    // assembling is closed, before the parser reaches the
+                    // packet and drops it as damaged.
+                    self.demux.push(&mut self.ctx, &aligned[parsed..at]);
+                    parsed = at;
+                    self.ctx.close_unit(&restart);
+                }
                 i += 1;
             }
             // Process complete packets
@@ -1574,7 +1878,7 @@ impl TsDemux {
     pub fn flush(&mut self) -> Vec<TsFrame> {
         self.partial_packet.clear();
         for collector in &self.ctx.collectors {
-            collector.lock().unwrap().flush_frame();
+            collector.lock().unwrap().finish();
         }
         self.take_frames()
     }
@@ -1678,6 +1982,8 @@ impl TsDemux {
         };
         self.ctx.born = born;
         self.demux = demultiplex::Demultiplex::new(&mut self.ctx);
+        // The new parser has seen no counters; neither has this.
+        self.continuity.clear();
     }
 }
 

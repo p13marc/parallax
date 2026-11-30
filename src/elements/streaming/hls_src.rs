@@ -1,0 +1,3404 @@
+//! An HLS client source (#345).
+//!
+//! [`HlsSrc`] plays an HLS presentation — a master playlist or a media
+//! playlist, live or on demand — as **one continuous MPEG-TS byte stream**.
+//! It is not a demuxer: transport stream is transport stream whether it came
+//! from a file or from a playlist, and [`TsDemuxElement`] already owns the
+//! tables, the PES assembly, the pads and the timeline. So the graph is the
+//! one a `.ts` file plays through, with a different source in front:
+//!
+//! ```rust,ignore
+//! let src = HlsSrc::open(url, HlsSrcConfig::default()).await?;
+//! let stats = src.control();                      // before the pipeline takes it
+//! let hls = pipeline.add_async_source("hls", src);
+//! let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+//! pipeline.link(hls, demux)?;
+//! pipeline.link_pads(demux, "video", video_decoder, "sink")?;
+//! pipeline.link_pads(demux, "audio", audio_decoder, "sink")?;
+//! ```
+//!
+//! Nothing here knows the name of any service. What a service adds — vendor
+//! tags, date ranges that mark ad breaks — is passed through for the
+//! application to interpret.
+//!
+//! # What it does
+//!
+//! - **Variant selection** at construction ([`VariantSelect`]), among the
+//!   variants this build can decode. A different variant can mean a
+//!   different codec, hence a different graph, so switching is a rebuild —
+//!   the model track selection already follows (#278). The menu is posted as
+//!   a `StreamCollection`; there is no mid-stream adaptation.
+//! - **The live loop** of RFC 8216 §6.3.4, as its successor draft has it:
+//!   join no closer than three segments from the end; reload the playlist
+//!   one *segment* duration after a load that brought something new and
+//!   half a target duration after one that did not; follow the media
+//!   sequence; stop at `#EXT-X-ENDLIST`.
+//! - **Discontinuities**: the first buffer of a segment behind
+//!   `#EXT-X-DISCONTINUITY` — an ad break, an encoder restart — carries
+//!   [`BufferFlags::DISCONT`](crate::metadata::BufferFlags::DISCONT), and
+//!   `TsDemuxElement` re-anchors on it (#343). So does the first buffer
+//!   after this source had to skip: a segment that could not be fetched, a
+//!   window that slid past where it was reading.
+//! - **Downloading ahead**, by one segment: the next is already arriving
+//!   while the current one is fed to the pipeline, so its request does not
+//!   wait behind the last byte of the one in front — and no further, since
+//!   a download does not slow down for the pipeline.
+//! - **Failures**: a segment is retried, then skipped (live) or fatal (on
+//!   demand, where a hole is a wrong file); a playlist reload is retried
+//!   with backoff for as long as [`with_stream_timeout`] allows.
+//!
+//! # What it does not do, yet
+//!
+//! Seeking (#346), low-latency delivery (#347), fragmented-MP4 segments
+//! (#348). Encrypted playlists are refused by name.
+//!
+//! [`TsDemuxElement`]: crate::elements::TsDemuxElement
+//! [`with_stream_timeout`]: HlsSrcConfig::with_stream_timeout
+
+#![cfg(feature = "hls")]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use tokio::sync::mpsc;
+
+use super::m3u8::{self, MasterPlaylist, MediaPlaylist, Playlist, Segment, Variant};
+use crate::buffer::{Buffer, MemoryHandle};
+use crate::clock::ClockTime;
+use crate::control::{Controllable, RateMeter};
+use crate::element::{AsyncSource, ProduceContext, ProduceResult};
+use crate::elements::network::backoff::full_jitter;
+use crate::elements::network::http::{POLL_SLICE, name_from_url};
+use crate::elements::network::http_client::{BodyChunk, HttpClient, HttpResponse, redact};
+use crate::error::{Error, Result};
+use crate::event::SegmentFormat;
+use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::metadata::Metadata;
+use crate::pipeline::bus::{MessageKind, StreamInfo};
+use crate::pipeline::seek::DurationQuery;
+use crate::pipeline::tags::{TagList, TagValue, tag_keys as tags};
+
+/// Which variant of a master playlist to play.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum VariantSelect {
+    /// The highest bandwidth.
+    #[default]
+    Best,
+    /// The lowest bandwidth.
+    Lowest,
+    /// The best whose picture is at most this tall; if none is, the smallest.
+    MaxHeight(u32),
+    /// The best that fits in this many bits per second; if none does, the
+    /// lowest.
+    MaxBandwidth(u64),
+    /// The variant with this name — its `EXT-X-MEDIA` `NAME`
+    /// (`"720p60"`), or failing that its `VIDEO` group id. No such variant
+    /// is an error: asked for by name, a substitute is the wrong answer.
+    Named(String),
+}
+
+/// A selection as text, the one way everywhere it is typed — the `hlssrc`
+/// factory's `variant=`, a command line:
+///
+/// - `best`, `lowest`;
+/// - a number, with or without a `p` — `720`, `720p` — is a height: the
+///   best variant no taller than that;
+/// - a number with a rate — `3000k`, `3m`, `2500000bps` — is a bandwidth;
+/// - anything else is a variant's name (`720p60` is a name: it does not
+///   end in a bare `p`).
+///
+/// It never fails: text that is nothing else is a name, and a name that
+/// matches no variant is refused where the variants are known.
+impl std::str::FromStr for VariantSelect {
+    type Err = std::convert::Infallible;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        let text = text.trim();
+        let lower = text.to_ascii_lowercase();
+        let rate = |suffix: &str, scale: u64| {
+            lower
+                .strip_suffix(suffix)
+                .and_then(|digits| digits.trim().parse::<u64>().ok())
+                .and_then(|n| n.checked_mul(scale))
+        };
+        Ok(match lower.as_str() {
+            "best" => Self::Best,
+            "lowest" => Self::Lowest,
+            _ => {
+                if let Ok(height) = lower.strip_suffix('p').unwrap_or(&lower).parse() {
+                    Self::MaxHeight(height)
+                } else if let Some(bits) = rate("kbps", 1_000)
+                    .or_else(|| rate("mbps", 1_000_000))
+                    .or_else(|| rate("bps", 1))
+                    .or_else(|| rate("k", 1_000))
+                    .or_else(|| rate("m", 1_000_000))
+                {
+                    Self::MaxBandwidth(bits)
+                } else {
+                    Self::Named(text.to_string())
+                }
+            }
+        })
+    }
+}
+
+/// Where in the presentation to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HlsStart {
+    /// Near the live edge of a playlist that is still being written (see
+    /// [`HlsSrcConfig::with_live_edge`]); the beginning of a finished one.
+    #[default]
+    Auto,
+    /// The oldest segment the playlist lists, finished or not.
+    ///
+    /// For the recording of a broadcast still in progress: an `EVENT`
+    /// playlist that keeps everything and has no `#EXT-X-ENDLIST` yet looks
+    /// exactly like a live one, and only the caller knows it was asked for
+    /// as a recording.
+    Beginning,
+}
+
+/// Where to take a live stream up again after falling out of its window.
+///
+/// A live playlist lists only its last few segments. A source that could
+/// not keep up — a slow network, or a pipeline that was paused — finds on
+/// its next reload that the segment it wanted is no longer listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HlsRejoin {
+    /// At the oldest segment still listed: as little lost as can be, and
+    /// as far behind the broadcast as the window is long. What a recorder
+    /// wants.
+    #[default]
+    Oldest,
+    /// Near the live edge, as when the stream was first joined: more is
+    /// skipped, and what plays is current. What a viewer wants — nobody
+    /// who pauses a broadcast for ten minutes means to watch it half a
+    /// minute late for the rest of the evening.
+    LiveEdge,
+}
+
+/// Asked for a new playlist URL when the old one stops being accepted.
+///
+/// A signed URL embeds an expiry, and a long session outlives it: the
+/// playlist reload starts answering 403. Rebuilding the pipeline would
+/// interrupt playback, so the source asks whoever resolved the URL to do it
+/// again — see [`HlsSrcConfig::with_url_refresher`].
+pub type UrlRefresher = Arc<dyn Fn() -> BoxFuture<'static, Result<String>> + Send + Sync>;
+
+/// Options for an [`HlsSrc`].
+#[derive(Clone)]
+pub struct HlsSrcConfig {
+    variant: VariantSelect,
+    codecs: Vec<String>,
+    client: Option<HttpClient>,
+    headers: Vec<(String, String)>,
+    start: HlsStart,
+    rejoin: HlsRejoin,
+    live_edge: usize,
+    timeout: Duration,
+    stream_timeout: Option<Duration>,
+    segment_retries: u32,
+    reload_interval: Option<Duration>,
+    chunk_size: usize,
+    url_refresher: Option<UrlRefresher>,
+    name: Option<String>,
+}
+
+impl std::fmt::Debug for HlsSrcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HlsSrcConfig")
+            .field("variant", &self.variant)
+            .field("codecs", &self.codecs)
+            .field("start", &self.start)
+            .field("rejoin", &self.rejoin)
+            .field("live_edge", &self.live_edge)
+            .field("timeout", &self.timeout)
+            .field("stream_timeout", &self.stream_timeout)
+            .field("segment_retries", &self.segment_retries)
+            .field("reload_interval", &self.reload_interval)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for HlsSrcConfig {
+    fn default() -> Self {
+        Self {
+            variant: VariantSelect::Best,
+            // What `TsDemuxElement` can hand to a decoder this tree has.
+            codecs: vec!["avc1".into(), "mp4a".into()],
+            client: None,
+            headers: Vec::new(),
+            start: HlsStart::Auto,
+            rejoin: HlsRejoin::Oldest,
+            live_edge: 3,
+            timeout: Duration::from_secs(10),
+            stream_timeout: None,
+            segment_retries: 2,
+            reload_interval: None,
+            chunk_size: 64 * 1024,
+            url_refresher: None,
+            name: None,
+        }
+    }
+}
+
+impl HlsSrcConfig {
+    /// Which variant of a master playlist to play. Default: [`VariantSelect::Best`].
+    pub fn with_variant(mut self, variant: VariantSelect) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    /// The codecs the graph behind this source can decode, as `CODECS`
+    /// prefixes. Variants declaring anything else are not offered. Default:
+    /// `["avc1", "mp4a"]` — H.264 and AAC.
+    pub fn with_codecs<S: Into<String>>(mut self, prefixes: impl IntoIterator<Item = S>) -> Self {
+        self.codecs = prefixes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Use this client — and so its connection pool — instead of the
+    /// process-wide default.
+    pub fn with_client(mut self, client: HttpClient) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    /// Add a request header, sent with every playlist and segment request.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Where to start. Default: [`HlsStart::Auto`].
+    pub fn with_start(mut self, start: HlsStart) -> Self {
+        self.start = start;
+        self
+    }
+
+    /// Where to resume after falling out of the live window. Default:
+    /// [`HlsRejoin::Oldest`].
+    pub fn with_rejoin(mut self, rejoin: HlsRejoin) -> Self {
+        self.rejoin = rejoin;
+        self
+    }
+
+    /// How many segments back from the end of a live playlist to start.
+    ///
+    /// Default 3, which is what RFC 8216 §6.3.3 requires as a minimum: a
+    /// client that starts at the very last segment has nothing buffered when
+    /// the next reload is a moment late. Ignored for on-demand playlists,
+    /// which start at the beginning.
+    pub fn with_live_edge(mut self, segments: usize) -> Self {
+        self.live_edge = segments.max(1);
+        self
+    }
+
+    /// How long to wait for a response's headers, and how long a segment's
+    /// body may go quiet. Default: 10 s.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// End the stream when a live playlist has offered no new segment for
+    /// this long.
+    ///
+    /// Default: never — a live source waits, because an encoder restarting
+    /// is normal operation and the playlist will move again. An application
+    /// that would rather be told sets this; the stream then ends cleanly,
+    /// with a bus warning saying why.
+    pub fn with_stream_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.stream_timeout = timeout.into();
+        self
+    }
+
+    /// How many times to retry a segment that fails before any of it was
+    /// forwarded. Default: 2.
+    pub fn with_segment_retries(mut self, retries: u32) -> Self {
+        self.segment_retries = retries;
+        self
+    }
+
+    /// Reload the playlist on this cadence — a full interval after a load
+    /// that brought something new, half of one after a load that did not —
+    /// instead of the one the playlist itself implies (its last segment's
+    /// duration, and half its target duration).
+    pub fn with_reload_interval(mut self, interval: impl Into<Option<Duration>>) -> Self {
+        self.reload_interval = interval.into();
+        self
+    }
+
+    /// The largest buffer the source emits. Default: 64 KiB.
+    pub fn with_chunk_size(mut self, size: usize) -> Self {
+        self.chunk_size = size.max(1);
+        self
+    }
+
+    /// Call this for a fresh playlist URL when a reload is refused with
+    /// 401 or 403. See [`UrlRefresher`].
+    pub fn with_url_refresher(mut self, refresher: UrlRefresher) -> Self {
+        self.url_refresher = Some(refresher);
+        self
+    }
+
+    /// Set the element's name.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+}
+
+/// One variant of the presentation, as offered to the application.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HlsVariantInfo {
+    /// The name to select it by: its `EXT-X-MEDIA` `NAME`, its `VIDEO`
+    /// group, or — for a playlist that names nothing — its height or
+    /// bandwidth.
+    pub name: String,
+    /// `BANDWIDTH`, bits per second.
+    pub bandwidth: u64,
+    /// `RESOLUTION`.
+    pub resolution: Option<(u32, u32)>,
+    /// `FRAME-RATE`.
+    pub frame_rate: Option<f64>,
+    /// `CODECS`.
+    pub codecs: Vec<String>,
+    /// Whether this is the one being played.
+    pub selected: bool,
+}
+
+/// Counters and gauges of a running [`HlsSrc`].
+struct HlsCounters {
+    bytes: RateMeter,
+    segments_fetched: AtomicU64,
+    segments_skipped: AtomicU64,
+    segments_retried: AtomicU64,
+    reloads: AtomicU64,
+    discontinuities: AtomicU64,
+    /// Sequence number of the segment being emitted; `u64::MAX` before any.
+    media_sequence: AtomicU64,
+    /// `PROGRAM-DATE-TIME` of the segment being emitted, Unix ns; 0 = none.
+    program_date_time: AtomicU64,
+}
+
+/// A view of a running [`HlsSrc`], cloned before the pipeline takes it.
+#[derive(Clone)]
+pub struct HlsSrcHandle {
+    counters: Arc<HlsCounters>,
+    variants: Arc<Vec<HlsVariantInfo>>,
+    live: bool,
+}
+
+impl std::fmt::Debug for HlsSrcHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HlsSrcHandle")
+            .field("live", &self.live)
+            .field("media_sequence", &self.media_sequence())
+            .field("segments_fetched", &self.segments_fetched())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HlsSrcHandle {
+    /// The variants offered, with the one being played marked.
+    pub fn variants(&self) -> &[HlsVariantInfo] {
+        &self.variants
+    }
+
+    /// The variant being played.
+    pub fn variant(&self) -> Option<&HlsVariantInfo> {
+        self.variants.iter().find(|v| v.selected)
+    }
+
+    /// Whether the presentation is live (no `#EXT-X-ENDLIST` when opened).
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// Sequence number of the segment being emitted.
+    pub fn media_sequence(&self) -> Option<u64> {
+        match self.counters.media_sequence.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            sequence => Some(sequence),
+        }
+    }
+
+    /// Segments whose download completed.
+    pub fn segments_fetched(&self) -> u64 {
+        self.counters.segments_fetched.load(Ordering::Relaxed)
+    }
+
+    /// Segments given up on: unreachable, or slid out of the live window
+    /// before they were read.
+    pub fn segments_skipped(&self) -> u64 {
+        self.counters.segments_skipped.load(Ordering::Relaxed)
+    }
+
+    /// Segment requests that had to be made again.
+    pub fn segments_retried(&self) -> u64 {
+        self.counters.segments_retried.load(Ordering::Relaxed)
+    }
+
+    /// Playlist reloads that returned a playlist.
+    pub fn reloads(&self) -> u64 {
+        self.counters.reloads.load(Ordering::Relaxed)
+    }
+
+    /// Discontinuities crossed: announced by the playlist, or caused by a
+    /// skip.
+    pub fn discontinuities(&self) -> u64 {
+        self.counters.discontinuities.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of media downloaded.
+    pub fn bytes(&self) -> u64 {
+        self.counters.bytes.total()
+    }
+
+    /// The download rate, in bits per second.
+    pub fn bits_per_second(&self) -> f64 {
+        self.counters.bytes.per_second() * 8.0
+    }
+
+    /// How far behind the encoder the segment being emitted is: now minus
+    /// its `EXT-X-PROGRAM-DATE-TIME`. `None` when the playlist carries no
+    /// date-times — or when the clocks disagree enough to make it negative.
+    ///
+    /// This is latency *into the pipeline*; what the pipeline adds between
+    /// here and the screen is `PipelineHandle::latency`.
+    pub fn live_latency(&self) -> Option<Duration> {
+        let stamped = match self.counters.program_date_time.load(Ordering::Relaxed) {
+            0 => return None,
+            ns => Duration::from_nanos(ns),
+        };
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?
+            .checked_sub(stamped)
+    }
+}
+
+/// What the fetch task hands the source.
+enum Item {
+    /// A segment begins: what its first buffer must carry.
+    Segment {
+        sequence: u64,
+        discont: bool,
+        program_date_time: Option<u64>,
+    },
+    /// Bytes of the segment that last began.
+    Data(Bytes),
+    /// Something for the bus.
+    Message(MessageKind),
+    /// The presentation is over.
+    End,
+    /// It cannot continue.
+    Failed(String),
+}
+
+/// An HLS client source. See the module docs.
+pub struct HlsSrc {
+    name: String,
+    chunk_size: usize,
+    items: mpsc::Receiver<Item>,
+    /// The fetch task. Aborted on drop, which cancels whatever request it
+    /// has in flight — that is what stopping a pipeline does to this source.
+    task: tokio::task::JoinHandle<()>,
+    /// The rest of a body chunk larger than one buffer.
+    leftover: Bytes,
+    /// The next buffer starts a segment that is not continuous with the
+    /// bytes before it.
+    discont_next: bool,
+    sequence: u64,
+    output: OutputArena,
+    handle: HlsSrcHandle,
+    /// The variant menu, posted on the first `produce`.
+    collection: Option<MessageKind>,
+    /// Total duration, for a presentation that has one.
+    duration: Option<ClockTime>,
+    ended: bool,
+}
+
+impl Drop for HlsSrc {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl HlsSrc {
+    /// Fetch the playlist at `url` — and, if it is a master playlist, the
+    /// media playlist of the variant `config` selects — and start
+    /// downloading.
+    ///
+    /// Fails here, before there is a pipeline, when the URL is not a
+    /// playlist, when no variant is decodable, or when the presentation
+    /// uses something this source cannot play.
+    pub async fn open(url: impl Into<String>, config: HlsSrcConfig) -> Result<Self> {
+        let url = url.into();
+        let client = match &config.client {
+            Some(client) => client.clone(),
+            None => HttpClient::shared()?,
+        };
+        let name = config
+            .name
+            .clone()
+            .unwrap_or_else(|| name_from_url("hlssrc", &url));
+
+        let loader = Loader {
+            client,
+            headers: config.headers.clone(),
+            timeout: config.timeout,
+        };
+        let (first_url, first) = loader.playlist(&url).await?;
+
+        let (media_url, playlist, variants, notice) = match first {
+            Playlist::Media(playlist) => (first_url, playlist, Vec::new(), None),
+            Playlist::Master(master) => {
+                let (chosen, variants) = choose(&master, &config)?;
+                let notice = separate_audio(&master, &master.variants[chosen]);
+                let media_url = join(&first_url, &master.variants[chosen].uri)?;
+                let (media_url, media) = loader.playlist(&media_url).await?;
+                match media {
+                    Playlist::Media(playlist) => (media_url, playlist, variants, notice),
+                    Playlist::Master(_) => {
+                        return Err(Error::Element(format!(
+                            "HLS: {} is a master playlist inside a master playlist",
+                            redact(&media_url)
+                        )));
+                    }
+                }
+            }
+        };
+        if let Some(obstacle) = playlist.unsupported() {
+            return Err(Error::Element(format!(
+                "HLS: cannot play {}: {obstacle}",
+                redact(&media_url)
+            )));
+        }
+
+        let live = !playlist.end_list;
+        // A float-to-integer cast saturates, so a playlist that claims an
+        // absurd length gets an absurd duration and nothing worse.
+        let duration = (!live).then(|| ClockTime::from_nanos((playlist.duration() * 1e9) as u64));
+        // Live joins `live_edge` segments back from the end (§6.3.3); on
+        // demand — or when told to — starts at the beginning.
+        let start = if live && config.start == HlsStart::Auto {
+            playlist
+                .end_sequence()
+                .saturating_sub(config.live_edge as u64)
+                .max(playlist.media_sequence)
+        } else {
+            playlist.media_sequence
+        };
+
+        let counters = Arc::new(HlsCounters {
+            bytes: RateMeter::new(),
+            segments_fetched: AtomicU64::new(0),
+            segments_skipped: AtomicU64::new(0),
+            segments_retried: AtomicU64::new(0),
+            reloads: AtomicU64::new(0),
+            discontinuities: AtomicU64::new(0),
+            media_sequence: AtomicU64::new(u64::MAX),
+            program_date_time: AtomicU64::new(0),
+        });
+        let handle = HlsSrcHandle {
+            counters: counters.clone(),
+            variants: Arc::new(variants),
+            live,
+        };
+        let collection = stream_collection(&handle.variants);
+
+        // A few chunks of slack between the fetch task and the pipeline.
+        // Past it the forwarder waits on `send`, which is the backpressure
+        // that stops a source faster than its pipeline from buffering the
+        // stream. Counted in chunks, and a chunk is whatever the network
+        // delivered at once, so it is kept small.
+        let (tx, items) = mpsc::channel(4);
+        // One download queued behind the one being forwarded: see `fetch`.
+        let (downloads_tx, downloads) = mpsc::channel(1);
+        let follower = Follower {
+            loader,
+            config: config.clone(),
+            media_url,
+            playlist,
+            next_sequence: start,
+            pending_discont: false,
+            counters: counters.clone(),
+            tx: tx.clone(),
+            downloads: downloads_tx,
+            loaded_at: Instant::now(),
+            date_ranges: Default::default(),
+            notice,
+        };
+        let forwarder = Forwarder {
+            downloads,
+            tx,
+            counters,
+            live,
+            pending_discont: false,
+        };
+        let task = tokio::spawn(fetch(follower, forwarder));
+
+        Ok(Self {
+            name,
+            chunk_size: config.chunk_size,
+            items,
+            task,
+            leftover: Bytes::new(),
+            discont_next: false,
+            sequence: 0,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
+            handle,
+            collection,
+            duration,
+            ended: false,
+        })
+    }
+
+    /// The element's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the presentation is live.
+    pub fn is_live(&self) -> bool {
+        self.handle.live
+    }
+
+    /// The variants offered, with the one being played marked.
+    pub fn variants(&self) -> &[HlsVariantInfo] {
+        self.handle.variants()
+    }
+}
+
+impl Controllable for HlsSrc {
+    type Control = HlsSrcHandle;
+
+    fn control(&self) -> HlsSrcHandle {
+        self.handle.clone()
+    }
+}
+
+impl AsyncSource for HlsSrc {
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
+    }
+
+    async fn produce(&mut self, ctx: &mut ProduceContext<'_>) -> Result<ProduceResult> {
+        if let Some(collection) = self.collection.take() {
+            ctx.post_message(collection);
+        }
+        loop {
+            if !self.leftover.is_empty() {
+                let Some(mut slot) = self.output.try_acquire(self.chunk_size, "hlssrc")? else {
+                    return Ok(ProduceResult::WouldBlock);
+                };
+                let n = self.chunk_size.min(self.leftover.len());
+                let bytes = self.leftover.split_to(n);
+                slot.data_mut()[..n].copy_from_slice(&bytes);
+
+                // Bytes of a transport stream have no timestamp of their own
+                // (`NONE`, not the default zero, which is a time) and no
+                // meaningful offset: an offset across segments addresses
+                // nothing.
+                let mut metadata = Metadata::from_sequence(self.sequence)
+                    .with_pts(ClockTime::NONE)
+                    .with_format(crate::format::MediaFormat::MpegTs);
+                if std::mem::take(&mut self.discont_next) {
+                    metadata = metadata.discont();
+                }
+                self.sequence += 1;
+                return Ok(ProduceResult::OwnBuffer(Buffer::new(
+                    MemoryHandle::with_len(slot, n),
+                    metadata,
+                )));
+            }
+            if self.ended {
+                return Ok(ProduceResult::Eos);
+            }
+
+            // Bounded, like every wait in an async source: the executor sees
+            // `stop()` and seeks between `produce` calls, not during one.
+            let item = match tokio::time::timeout(POLL_SLICE, self.items.recv()).await {
+                Err(_) => return Ok(ProduceResult::WouldBlock),
+                // The task is gone without ending the stream. It always
+                // says how it ends, and only `Drop` aborts it — after which
+                // nobody is here to ask — so this is the task having
+                // panicked. That is not an end of stream, and must not look
+                // like one: a pipeline that reached EOS finalises its files.
+                Ok(None) => {
+                    self.ended = true;
+                    let why = match (&mut self.task).await {
+                        Err(e) => e.to_string(),
+                        Ok(()) => "it returned without ending the stream".into(),
+                    };
+                    return Err(Error::Element(format!(
+                        "hlssrc: the download task stopped: {why}"
+                    )));
+                }
+                Ok(Some(item)) => item,
+            };
+            match item {
+                Item::Data(bytes) => self.leftover = bytes,
+                Item::Segment {
+                    sequence,
+                    discont,
+                    program_date_time,
+                } => {
+                    self.discont_next |= discont;
+                    let counters = &self.handle.counters;
+                    counters.media_sequence.store(sequence, Ordering::Relaxed);
+                    counters
+                        .program_date_time
+                        .store(program_date_time.unwrap_or(0), Ordering::Relaxed);
+                }
+                Item::Message(message) => ctx.post_message(message),
+                Item::End => self.ended = true,
+                Item::Failed(reason) => {
+                    self.ended = true;
+                    return Err(Error::Element(reason));
+                }
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Not seekable. On-demand seeking is #346; a live window is not
+    /// something to seek in.
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    /// The presentation's length, in **time**, when it has one.
+    ///
+    /// Never in bytes: a byte duration would make the executor open this
+    /// source's timeline with a bytes-from-zero segment, over a stream that
+    /// may never end and whose bytes address nothing.
+    fn query_duration(&self) -> Option<DurationQuery> {
+        self.duration.map(|duration| DurationQuery {
+            format: SegmentFormat::Time,
+            duration: Some(duration.nanos()),
+        })
+    }
+}
+
+/// Fetches playlists.
+#[derive(Clone)]
+struct Loader {
+    client: HttpClient,
+    headers: Vec<(String, String)>,
+    timeout: Duration,
+}
+
+impl Loader {
+    fn get(&self, url: &str) -> crate::elements::network::http_client::HttpRequest {
+        self.client
+            .get(url)
+            .headers(self.headers.iter().cloned())
+            .timeout(Some(self.timeout))
+    }
+
+    /// Fetch and parse a playlist. Returns the URL it was actually served
+    /// from — after redirects — which is what its relative URIs resolve
+    /// against.
+    async fn playlist(&self, url: &str) -> std::result::Result<(String, Playlist), LoadError> {
+        // Any status is accepted here and judged below, so that "refused"
+        // is a number and not a phrase in an error message.
+        let response = self.get(url).accept_any_status().send().await?;
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            return Err(LoadError {
+                refused: matches!(status, 401 | 403),
+                error: Error::Element(format!("HLS: {} answered {status}", redact(url))),
+            });
+        }
+        let served_from = response.url().to_string();
+        let text = tokio::time::timeout(self.timeout, response.text())
+            .await
+            .map_err(|_| {
+                Error::Element(format!(
+                    "HLS: {} did not finish sending its playlist within {:?}",
+                    redact(url),
+                    self.timeout
+                ))
+            })??;
+        let playlist = m3u8::parse(&text)
+            .map_err(|e| Error::Element(format!("HLS: {}: {e}", redact(&served_from))))?;
+        Ok((served_from, playlist))
+    }
+}
+
+/// Why a playlist could not be loaded.
+struct LoadError {
+    /// The server refused the request (401/403) — what an expired signed
+    /// URL looks like, and the one failure retrying cannot fix.
+    refused: bool,
+    error: Error,
+}
+
+impl From<Error> for LoadError {
+    fn from(error: Error) -> Self {
+        Self {
+            refused: false,
+            error,
+        }
+    }
+}
+
+impl From<LoadError> for Error {
+    fn from(e: LoadError) -> Self {
+        e.error
+    }
+}
+
+/// How long after starting to load a playlist to load it again.
+///
+/// After a load that brought something new: **the duration of the last
+/// segment**. After one that did not: half the target duration. That is
+/// draft-pantos-hls-rfc8216bis §6.3.4, and what ffmpeg and hls.js do.
+///
+/// RFC 8216 itself says "the target duration" for the first case, and the
+/// difference is not academic. The target duration is an upper bound on a
+/// segment, and services set it loosely: a stream of 2-second segments
+/// under a 6-second target is ordinary. Reloading that every 6 seconds
+/// finds three new segments each time — they arrive in bursts, and the
+/// source swings between 2 and 7 seconds behind the encoder instead of
+/// sitting at 2.
+///
+/// `forced` is [`HlsSrcConfig::with_reload_interval`]: that interval, and
+/// half of it.
+fn reload_delay(playlist: &MediaPlaylist, forced: Option<Duration>, changed: bool) -> Duration {
+    if let Some(interval) = forced {
+        return if changed { interval } else { interval / 2 };
+    }
+    let target = playlist.target_duration.max(0.5);
+    let seconds = if changed {
+        // Never past the target (a segment longer than it is a broken
+        // playlist), never so short that a slip becomes a busy loop.
+        playlist
+            .segments
+            .last()
+            .map_or(target, |last| last.duration.clamp(0.5, target))
+    } else {
+        target / 2.0
+    };
+    span(seconds)
+}
+
+/// A span of `seconds`, when the number is one — and zero when it is not.
+///
+/// These numbers come out of a playlist. The parser already turns a
+/// duration that is not a length of time into zero, but a *sum* of honest
+/// durations can still overflow a `Duration`, and `Duration::from_secs_f64`
+/// answers that — as it answers `NaN` — by panicking. A panic here is the
+/// fetch task gone, on a remote server's say-so.
+fn span(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
+}
+
+/// Resolve `reference` against the URL of the playlist it was written in.
+fn join(base: &str, reference: &str) -> Result<String> {
+    let base = url::Url::parse(base)
+        .map_err(|e| Error::Element(format!("HLS: bad playlist URL {}: {e}", redact(base))))?;
+    base.join(reference)
+        .map(String::from)
+        .map_err(|e| Error::Element(format!("HLS: bad URI {reference:?} in playlist: {e}")))
+}
+
+/// Pick a variant: filter to what can be decoded, then apply the policy.
+/// Returns its index in the master playlist and the menu to offer.
+fn choose(master: &MasterPlaylist, config: &HlsSrcConfig) -> Result<(usize, Vec<HlsVariantInfo>)> {
+    let prefixes: Vec<&str> = config.codecs.iter().map(String::as_str).collect();
+    let playable: Vec<(usize, &Variant)> = master
+        .variants
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.uses_only(&prefixes))
+        .collect();
+    if playable.is_empty() {
+        let offered: Vec<String> = master.variants.iter().map(|v| v.codecs.join("+")).collect();
+        return Err(Error::Element(format!(
+            "HLS: no variant uses only {:?} (offered: {})",
+            config.codecs,
+            offered.join(", ")
+        )));
+    }
+
+    let names: Vec<String> = playable
+        .iter()
+        .map(|(_, v)| display_name(v, master))
+        .collect();
+    // A policy chooses among the variants with a picture, when there are
+    // any: an audio-only variant is the lowest bandwidth and the smallest
+    // height of every menu it appears in, and none of "lowest", "at most
+    // 480 lines" or "at most 1 Mbit/s" means "no video". It is still on the
+    // menu, and still there to be asked for by name.
+    let pictured: Vec<usize> = (0..playable.len())
+        .filter(|i| !playable[*i].1.is_audio_only())
+        .collect();
+    let candidates: Vec<usize> = if pictured.is_empty() {
+        (0..playable.len()).collect()
+    } else {
+        pictured
+    };
+    let pool = || candidates.iter().copied();
+    let height = |v: &Variant| v.resolution.map_or(0, |(_, h)| h);
+    let best = |candidates: &mut dyn Iterator<Item = usize>| {
+        candidates.max_by_key(|i| playable[*i].1.bandwidth)
+    };
+    let lowest = || pool().min_by_key(|i| playable[*i].1.bandwidth);
+
+    let pick = match &config.variant {
+        VariantSelect::Best => best(&mut pool()),
+        VariantSelect::Lowest => lowest(),
+        VariantSelect::MaxHeight(limit) => {
+            best(&mut pool().filter(|i| height(playable[*i].1) <= *limit))
+                .or_else(|| pool().min_by_key(|i| height(playable[*i].1)))
+        }
+        VariantSelect::MaxBandwidth(limit) => {
+            best(&mut pool().filter(|i| playable[*i].1.bandwidth <= *limit)).or_else(lowest)
+        }
+        VariantSelect::Named(wanted) => {
+            let found = names.iter().position(|n| n == wanted).or_else(|| {
+                playable
+                    .iter()
+                    .position(|(_, v)| v.video.as_deref() == Some(wanted.as_str()))
+            });
+            if found.is_none() {
+                return Err(Error::Element(format!(
+                    "HLS: no variant named {wanted:?} (offered: {})",
+                    names.join(", ")
+                )));
+            }
+            found
+        }
+    }
+    .expect("a non-empty candidate list always yields a pick");
+
+    let menu = playable
+        .iter()
+        .zip(names)
+        .enumerate()
+        .map(|(i, ((_, v), name))| HlsVariantInfo {
+            name,
+            bandwidth: v.bandwidth,
+            resolution: v.resolution,
+            frame_rate: v.frame_rate,
+            codecs: v.codecs.clone(),
+            selected: i == pick,
+        })
+        .collect();
+    Ok((playable[pick].0, menu))
+}
+
+/// A variant whose audio is not in its own segments: the playlist points at
+/// a separate audio rendition, which this source does not fetch. Said out
+/// loud, because the alternative is a picture with no sound and no reason.
+fn separate_audio(master: &MasterPlaylist, variant: &Variant) -> Option<String> {
+    let group = variant.audio.as_deref()?;
+    master
+        .renditions
+        .iter()
+        .any(|r| r.media_type == "AUDIO" && r.group_id == group && r.uri.is_some())
+        .then(|| {
+            format!(
+                "this variant's audio is a separate rendition (group {group:?}), which is \
+                 not played yet: the stream will have no sound"
+            )
+        })
+}
+
+/// What to call a variant in a menu.
+fn display_name(variant: &Variant, master: &MasterPlaylist) -> String {
+    if let Some(name) = variant.name(master) {
+        return name.to_string();
+    }
+    if let Some(group) = &variant.video {
+        return group.clone();
+    }
+    match variant.resolution {
+        Some((_, height)) => format!("{height}p"),
+        None => format!("{} kbit/s", variant.bandwidth / 1000),
+    }
+}
+
+/// The variant menu as a bus message, for an application to build a quality
+/// selector from (#278's model: selecting one means rebuilding).
+fn stream_collection(variants: &[HlsVariantInfo]) -> Option<MessageKind> {
+    if variants.is_empty() {
+        return None;
+    }
+    let streams = variants
+        .iter()
+        .map(|v| {
+            let mut list = TagList::new();
+            list.set(tags::TITLE, TagValue::String(v.name.clone()));
+            list.set(tags::BITRATE, TagValue::Uint(v.bandwidth));
+            if let Some((width, height)) = v.resolution {
+                list.set(tags::VIDEO_WIDTH, TagValue::Uint(u64::from(width)));
+                list.set(tags::VIDEO_HEIGHT, TagValue::Uint(u64::from(height)));
+            }
+            if let Some(rate) = v.frame_rate {
+                list.set(tags::FRAMERATE, TagValue::Float(rate));
+            }
+            if !v.codecs.is_empty() {
+                list.set(tags::CODEC, TagValue::String(v.codecs.join(",")));
+            }
+            list.set(tags::TRACK_SELECTED, TagValue::Bool(v.selected));
+            StreamInfo {
+                stream_id: v.name.clone(),
+                stream_type: crate::element::muxer::StreamType::Video,
+                tags: list,
+                caps: Some("video/mp2t".to_string()),
+            }
+        })
+        .collect();
+    Some(MessageKind::StreamCollection { streams })
+}
+
+/// The fetch task: two halves, run side by side.
+///
+/// The **follower** owns the playlist. It starts each segment's download as
+/// the playlist lists it and hands the download — already running — to the
+/// forwarder, through a queue that holds one. The **forwarder** streams each
+/// download's bytes to the source, in order, at whatever pace the pipeline
+/// takes them.
+///
+/// So while the pipeline is still being fed one segment the next is already
+/// arriving: its request does not wait behind the first one's last byte, and
+/// a segment that is going to fail fails a segment early. It is bounded at
+/// that — one being forwarded, one ahead — because a download does not slow
+/// down for the pipeline, and "ahead" with no limit is the whole stream in
+/// memory.
+///
+/// Joined, not spawned apart: aborting the one task that runs both, which is
+/// what dropping the source does, drops every download with it.
+async fn fetch(follower: Follower, forwarder: Forwarder) {
+    tokio::join!(follower.run(), forwarder.run());
+}
+
+/// The consumer went away: stop quietly.
+struct Gone;
+
+/// What the follower hands the forwarder.
+enum Step {
+    /// A segment, its download under way.
+    Segment(Download),
+    /// Nothing follows: the item that ends the stream.
+    End(Item),
+}
+
+/// A segment being downloaded by a task of its own.
+struct Download {
+    sequence: u64,
+    /// Not continuous with the segment before it: the playlist said so, or
+    /// the follower skipped to get here.
+    discont: bool,
+    program_date_time: Option<u64>,
+    /// The body as it arrives. Unbounded, which means bounded by the
+    /// segment: the download runs at the network's pace, not the pipeline's.
+    parts: mpsc::UnboundedReceiver<Part>,
+    _task: Option<AbortOnDrop>,
+}
+
+enum Part {
+    Data(Bytes),
+    /// The segment arrived whole.
+    Done,
+    /// It did not: why. Before any `Data`, nothing of it was received.
+    Failed(String),
+}
+
+/// Aborts the task when dropped, so that a download nobody is waiting for
+/// stops.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Download one segment into `parts`.
+struct SegmentJob {
+    loader: Loader,
+    url: String,
+    byte_range: Option<(u64, u64)>,
+    retries: u32,
+    timeout: Duration,
+    counters: Arc<HlsCounters>,
+    /// What to call the segment in a message.
+    what: String,
+}
+
+impl SegmentJob {
+    async fn run(self, parts: mpsc::UnboundedSender<Part>) {
+        let what = &self.what;
+        let mut attempt = 0;
+        let mut response = loop {
+            let mut request = self.loader.get(&self.url);
+            if let Some((len, offset)) = self.byte_range {
+                // The parser refuses an empty or overflowing range; checked
+                // again here because a `Segment` can also be built by hand.
+                let Some(last) = offset.checked_add(len).and_then(|end| end.checked_sub(1)) else {
+                    let _ = parts.send(Part::Failed(format!(
+                        "{what}: a byte range of {len} bytes at {offset} names nothing"
+                    )));
+                    return;
+                };
+                request = request.header("Range", format!("bytes={offset}-{last}"));
+            }
+            match request.send().await {
+                Ok(response) => break response,
+                Err(e) if attempt < self.retries => {
+                    attempt += 1;
+                    self.counters
+                        .segments_retried
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!("hlssrc: {what}: {e}, retry {attempt}");
+                    tokio::time::sleep(full_jitter(
+                        Duration::from_millis(200),
+                        Duration::from_secs(2),
+                        attempt,
+                    ))
+                    .await;
+                }
+                Err(e) => {
+                    let _ = parts.send(Part::Failed(format!("{what}: {e}")));
+                    return;
+                }
+            }
+        };
+        // From here on the segment has begun, and may already be on its way
+        // downstream, so a failure cannot be retried from the first byte
+        // without sending those bytes twice. It ends the segment where it
+        // is, and the forwarder starts the next one discontinuous.
+        loop {
+            let part = match body_chunk(&mut response, self.timeout).await {
+                Ok(Some(bytes)) => {
+                    self.counters.bytes.add(bytes.len() as u64);
+                    Part::Data(bytes)
+                }
+                Ok(None) => {
+                    self.counters
+                        .segments_fetched
+                        .fetch_add(1, Ordering::Relaxed);
+                    Part::Done
+                }
+                Err(e) => Part::Failed(format!("{what}: {e}")),
+            };
+            let last = !matches!(part, Part::Data(_));
+            if parts.send(part).is_err() || last {
+                return;
+            }
+        }
+    }
+}
+
+/// The forwarding half of [`fetch`].
+struct Forwarder {
+    downloads: mpsc::Receiver<Step>,
+    tx: mpsc::Sender<Item>,
+    counters: Arc<HlsCounters>,
+    /// A live presentation skips what it cannot get; an on-demand one fails.
+    live: bool,
+    /// The next segment forwarded is not continuous with the last one that
+    /// was: something between them was skipped or cut short.
+    pending_discont: bool,
+}
+
+impl Forwarder {
+    async fn run(mut self) {
+        if let Ok(end) = self.forward().await {
+            let _ = self.tx.send(end).await;
+        }
+    }
+
+    /// Forward downloads until there are no more. Returns the item that
+    /// ends the stream.
+    async fn forward(&mut self) -> std::result::Result<Item, Gone> {
+        loop {
+            let download = match self.downloads.recv().await {
+                Some(Step::Segment(download)) => download,
+                Some(Step::End(end)) => return Ok(end),
+                // The follower left without a word: it was dropped.
+                None => return Err(Gone),
+            };
+            if let Err(reason) = self.segment(download).await? {
+                // On demand a hole is a wrong file: stop and say so.
+                if !self.live {
+                    return Ok(Item::Failed(reason));
+                }
+                self.counters
+                    .segments_skipped
+                    .fetch_add(1, Ordering::Relaxed);
+                self.pending_discont = true;
+                let warning = format!("{reason} — skipped");
+                tracing::warn!("hlssrc: {warning}");
+                let message = MessageKind::Warning {
+                    warning,
+                    debug: None,
+                };
+                self.tx
+                    .send(Item::Message(message))
+                    .await
+                    .map_err(|_| Gone)?;
+            }
+        }
+    }
+
+    /// Forward one segment as it arrives. The outer result is "the consumer
+    /// is gone"; the inner one is the segment's own failure, as a reason.
+    async fn segment(
+        &mut self,
+        mut download: Download,
+    ) -> std::result::Result<std::result::Result<(), String>, Gone> {
+        let mut begun = false;
+        loop {
+            let part = download
+                .parts
+                .recv()
+                .await
+                .unwrap_or_else(|| Part::Failed("the download stopped".into()));
+            // Announced with its first byte, not before: a segment that
+            // never answers is skipped without a trace downstream.
+            if !begun && !matches!(part, Part::Failed(_)) {
+                begun = true;
+                let discont = download.discont || std::mem::take(&mut self.pending_discont);
+                if discont {
+                    self.counters
+                        .discontinuities
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let item = Item::Segment {
+                    sequence: download.sequence,
+                    discont,
+                    program_date_time: download.program_date_time,
+                };
+                self.tx.send(item).await.map_err(|_| Gone)?;
+            }
+            match part {
+                Part::Data(bytes) => self.tx.send(Item::Data(bytes)).await.map_err(|_| Gone)?,
+                Part::Done => return Ok(Ok(())),
+                Part::Failed(reason) => return Ok(Err(reason)),
+            }
+        }
+    }
+}
+
+/// The playlist half of [`fetch`].
+struct Follower {
+    loader: Loader,
+    config: HlsSrcConfig,
+    media_url: String,
+    playlist: MediaPlaylist,
+    /// The next segment to start downloading.
+    next_sequence: u64,
+    /// The next segment started is not continuous with the last.
+    pending_discont: bool,
+    counters: Arc<HlsCounters>,
+    /// For bus messages; the media goes through `downloads`.
+    tx: mpsc::Sender<Item>,
+    downloads: mpsc::Sender<Step>,
+    /// When the playlist in hand was loaded: reloads are timed from here,
+    /// not from when its segments finished downloading.
+    loaded_at: Instant,
+    /// Date ranges already posted, by `ID`, with what they said.
+    date_ranges: std::collections::HashMap<String, String>,
+    /// Something to say on the bus before the first segment.
+    notice: Option<String>,
+}
+
+impl Follower {
+    async fn run(mut self) {
+        if let Ok(end) = self.follow().await {
+            let _ = self.downloads.send(Step::End(end)).await;
+        }
+    }
+
+    async fn send(&self, item: Item) -> std::result::Result<(), Gone> {
+        self.tx.send(item).await.map_err(|_| Gone)
+    }
+
+    async fn warn(&self, message: String) -> std::result::Result<(), Gone> {
+        tracing::warn!("hlssrc: {message}");
+        self.send(Item::Message(MessageKind::Warning {
+            warning: message,
+            debug: None,
+        }))
+        .await
+    }
+
+    /// Start downloads until the presentation ends. Returns the item that
+    /// ends it.
+    async fn follow(&mut self) -> std::result::Result<Item, Gone> {
+        if let Some(notice) = self.notice.take() {
+            self.warn(notice).await?;
+        }
+        self.announce_date_ranges().await?;
+        let downloads = self.downloads.clone();
+        loop {
+            // Everything the playlist lists that has not been started.
+            while let Some(segment) = self.playlist.segment(self.next_sequence).cloned() {
+                // A place in the queue first, the request second: while the
+                // queue is full, the segment after next is not asked for.
+                let place = downloads.reserve().await.map_err(|_| Gone)?;
+                // That wait is as long as the pipeline makes it — a paused
+                // one makes it minutes. A live playlist read that long ago
+                // lists segments the origin has since thrown away, and
+                // asking for them one by one is a 404, two retries and a
+                // warning each. Read it again first: if the window has moved
+                // on, the reload says so once and takes up where it should.
+                if self.is_stale() {
+                    break;
+                }
+                self.next_sequence += 1;
+                place.send(Step::Segment(self.start(&segment)));
+            }
+            if self.playlist.end_list {
+                return Ok(Item::End);
+            }
+            if let Some(end) = self.reload().await? {
+                return Ok(end);
+            }
+        }
+    }
+
+    /// Whether the playlist in hand is too old to act on: a live one, read
+    /// longer ago than everything it lists lasts — so that its oldest entry,
+    /// at least, has been pushed out of the window since.
+    fn is_stale(&self) -> bool {
+        if self.playlist.end_list {
+            return false;
+        }
+        let window = span(self.playlist.duration());
+        let floor = reload_delay(&self.playlist, self.config.reload_interval, true);
+        self.loaded_at.elapsed() > window.max(floor)
+    }
+
+    /// Start downloading `segment`.
+    fn start(&mut self, segment: &Segment) -> Download {
+        let (tx, parts) = mpsc::unbounded_channel();
+        let task = match join(&self.media_url, &segment.uri) {
+            Ok(url) => {
+                let job = SegmentJob {
+                    what: format!("segment {} ({})", segment.sequence, redact(&url)),
+                    loader: self.loader.clone(),
+                    url,
+                    byte_range: segment.byte_range,
+                    retries: self.config.segment_retries,
+                    timeout: self.config.timeout,
+                    counters: self.counters.clone(),
+                };
+                Some(AbortOnDrop(tokio::spawn(job.run(tx))))
+            }
+            Err(e) => {
+                let _ = tx.send(Part::Failed(e.to_string()));
+                None
+            }
+        };
+        Download {
+            sequence: segment.sequence,
+            discont: segment.discontinuity || std::mem::take(&mut self.pending_discont),
+            program_date_time: segment.program_date_time,
+            parts,
+            _task: task,
+        }
+    }
+
+    async fn reload(&mut self) -> std::result::Result<Option<Item>, Gone> {
+        /// Reloads in a row that may list less than was already played
+        /// before that is believed.
+        const STALE_LIMIT: u32 = 3;
+
+        let forced = self.config.reload_interval;
+        // Timed from when the load began, not from now: the playlist in
+        // hand brought segments, and downloading them has already used some
+        // of the wait. Counting from here instead adds a download time to
+        // every cycle, and the source drifts back from the live edge until
+        // a reload brings two segments at once.
+        let mut due = self.loaded_at + reload_delay(&self.playlist, forced, true);
+        // The stream timeout counts time spent *here*, asking and being
+        // told nothing new — not time since a segment last went by, which
+        // a paused pipeline stretches without the origin having stopped.
+        let waiting_since = Instant::now();
+        let mut failures = 0u32;
+        let mut stale = 0u32;
+        loop {
+            tokio::time::sleep(due.saturating_duration_since(Instant::now())).await;
+            if let Some(limit) = self.config.stream_timeout
+                && waiting_since.elapsed() >= limit
+            {
+                self.warn(format!(
+                    "no new segment for {:?} — ending the stream",
+                    waiting_since.elapsed()
+                ))
+                .await?;
+                return Ok(Some(Item::End));
+            }
+
+            let began = Instant::now();
+            let loaded = self.loader.playlist(&self.media_url).await;
+            let playlist = match loaded {
+                Ok((url, Playlist::Media(playlist))) => {
+                    self.media_url = url;
+                    playlist
+                }
+                Ok((_, Playlist::Master(_))) => {
+                    return Ok(Some(Item::Failed(
+                        "HLS: the media playlist turned into a master playlist".into(),
+                    )));
+                }
+                Err(e) => {
+                    failures += 1;
+                    let wait = full_jitter(
+                        Duration::from_millis(500),
+                        Duration::from_secs(30),
+                        failures,
+                    )
+                    .max(Duration::from_millis(100));
+                    // A signed URL that has expired is refused, and no
+                    // amount of retrying the same URL will change that: ask
+                    // for a fresh one. The first time, at once, and it is
+                    // tried at once. But a fresh address that is refused in
+                    // its turn is no fresher than the last, and asking for
+                    // another on every refusal would hammer the origin and
+                    // whoever hands the addresses out as fast as the network
+                    // goes — so from the second refusal on, the wait comes
+                    // first.
+                    let mut waited = false;
+                    if e.refused && self.config.url_refresher.is_some() {
+                        if failures > 1 {
+                            tokio::time::sleep(wait).await;
+                            waited = true;
+                        }
+                        if self.refresh().await? {
+                            due = Instant::now();
+                            continue;
+                        }
+                    }
+                    if failures == 1 || failures.is_power_of_two() {
+                        self.warn(format!("playlist reload failed ({failures}): {}", e.error))
+                            .await?;
+                    }
+                    due = Instant::now() + if waited { Duration::ZERO } else { wait };
+                    continue;
+                }
+            };
+            failures = 0;
+            self.loaded_at = began;
+            self.counters.reloads.fetch_add(1, Ordering::Relaxed);
+            if let Some(obstacle) = playlist.unsupported() {
+                return Ok(Some(Item::Failed(format!(
+                    "HLS: the playlist changed to something unplayable: {obstacle}"
+                ))));
+            }
+
+            if playlist.end_sequence() < self.next_sequence {
+                // It lists less than has already been played. Almost always
+                // that is one cache serving a copy a moment older than the
+                // last one's — not a stream that started over — and taking
+                // it at its word would play the last few segments again.
+                // Believed only once it has said so several times running.
+                stale += 1;
+                if stale < STALE_LIMIT {
+                    due = self.loaded_at + reload_delay(&self.playlist, forced, false);
+                    continue;
+                }
+                self.playlist = playlist;
+                self.next_sequence = self.playlist.media_sequence;
+                self.pending_discont = true;
+                self.warn("the playlist's media sequence restarted".to_string())
+                    .await?;
+            } else {
+                self.playlist = playlist;
+            }
+            stale = 0;
+            self.announce_date_ranges().await?;
+
+            if self.next_sequence < self.playlist.media_sequence {
+                // The window slid past where we were reading: those
+                // segments are gone. Take up where the policy says.
+                let (resume, at) = match self.config.rejoin {
+                    HlsRejoin::Oldest => (
+                        self.playlist.media_sequence,
+                        "the oldest segment still listed",
+                    ),
+                    HlsRejoin::LiveEdge => (
+                        self.playlist
+                            .end_sequence()
+                            .saturating_sub(self.config.live_edge as u64)
+                            .max(self.playlist.media_sequence),
+                        "the live edge",
+                    ),
+                };
+                let lost = resume - self.next_sequence;
+                self.counters
+                    .segments_skipped
+                    .fetch_add(lost, Ordering::Relaxed);
+                self.next_sequence = resume;
+                self.pending_discont = true;
+                self.warn(format!(
+                    "fell behind the live window: {lost} segment(s) skipped, resuming at {at}"
+                ))
+                .await?;
+            }
+
+            let changed = self.next_sequence < self.playlist.end_sequence();
+            if changed || self.playlist.end_list {
+                return Ok(None);
+            }
+            due = self.loaded_at + reload_delay(&self.playlist, forced, false);
+        }
+    }
+
+    /// Ask for a fresh playlist URL. `Ok(true)` if there is now a new one
+    /// to try.
+    async fn refresh(&mut self) -> std::result::Result<bool, Gone> {
+        let Some(refresher) = self.config.url_refresher.clone() else {
+            return Ok(false);
+        };
+        let fresh = match refresher().await {
+            Ok(url) => url,
+            Err(e) => {
+                self.warn(format!("refreshing the playlist URL failed: {e}"))
+                    .await?;
+                return Ok(false);
+            }
+        };
+        // The fresh URL stands in for the one the application gave. If that
+        // was a master playlist, the variant has to be found in it again.
+        let resolved = match self.loader.playlist(&fresh).await {
+            Ok((url, Playlist::Media(_))) => Ok(url),
+            Ok((url, Playlist::Master(master))) => choose(&master, &self.config)
+                .and_then(|(chosen, _)| join(&url, &master.variants[chosen].uri)),
+            Err(e) => Err(e.error),
+        };
+        match resolved {
+            Ok(url) => {
+                tracing::info!("hlssrc: playlist URL refreshed");
+                self.media_url = url;
+                Ok(true)
+            }
+            Err(e) => {
+                self.warn(format!("the refreshed playlist URL does not work: {e}"))
+                    .await?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Post the playlist's date ranges that have not been posted — or that
+    /// say something new: a range is repeated under its `ID` as attributes
+    /// are added to it (an end date, once the break is over). What one
+    /// means — an ad break, a programme boundary — is the application's to
+    /// say.
+    async fn announce_date_ranges(&mut self) -> std::result::Result<(), Gone> {
+        let mut current = std::collections::HashMap::new();
+        for range in &self.playlist.date_ranges {
+            let said: String = range.iter().map(|(k, v)| format!("{k}={v};")).collect();
+            let id = range
+                .iter()
+                .find(|(key, _)| key == "ID")
+                .map_or_else(|| said.clone(), |(_, id)| id.clone());
+            if self.date_ranges.get(&id) != Some(&said) {
+                let mut list = TagList::new();
+                for (key, value) in range {
+                    list.set(
+                        format!("hls-daterange/{key}"),
+                        TagValue::String(value.clone()),
+                    );
+                }
+                self.send(Item::Message(MessageKind::Tag { tags: list }))
+                    .await?;
+            }
+            current.insert(id, said);
+        }
+        // Only what the playlist still lists is remembered, so this cannot
+        // grow with the length of the stream.
+        self.date_ranges = current;
+        Ok(())
+    }
+}
+
+/// The next piece of a segment's body; `None` at its end. A body that goes
+/// quiet for `limit` is an error.
+async fn body_chunk(response: &mut HttpResponse, limit: Duration) -> Result<Option<Bytes>> {
+    match response.chunk_within(limit).await? {
+        Some(BodyChunk::Data(bytes)) => Ok(Some(bytes)),
+        Some(BodyChunk::End) => Ok(None),
+        None => Err(Error::Element(format!("sent nothing for {limit:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elements::mux::{PesOptions, TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack};
+    use crate::elements::network::http::testserver::{Request, Response, TestServer, serve_with};
+    use std::sync::Mutex;
+
+    const VIDEO_PID: u16 = 256;
+    const FRAMES_PER_SEGMENT: u64 = 10;
+    const FPS: u64 = 25;
+
+    /// Segment `index` of a continuous stream: ten 25 fps frames, the first
+    /// a keyframe with the tables ahead of it — what `TsMuxElement` writes.
+    /// `base_ms` moves its timestamps, for a segment from another timeline.
+    fn ts_segment(mux: &mut TsMux, index: u64, base_ms: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        for frame in 0..FRAMES_PER_SEGMENT {
+            let n = index * FRAMES_PER_SEGMENT + frame;
+            let keyframe = frame == 0;
+            let mut au = if keyframe {
+                vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x65]
+            } else {
+                vec![0, 0, 0, 1, 0x41]
+            };
+            au.resize(300, (n % 251) as u8);
+            let pts = ClockTime::from_millis(base_ms + n * 1000 / FPS);
+            out.extend(
+                mux.write_pes_with(
+                    VIDEO_PID,
+                    &au,
+                    Some(pts),
+                    None,
+                    PesOptions {
+                        random_access: keyframe,
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        out
+    }
+
+    fn segments(count: u64) -> Vec<Vec<u8>> {
+        let mut mux = TsMux::new(
+            TsMuxConfig::new().add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video()),
+        );
+        (0..count).map(|i| ts_segment(&mut mux, i, 1_000)).collect()
+    }
+
+    /// What a live origin is doing right now. Tests move it by hand.
+    #[derive(Default)]
+    struct Origin {
+        segments: Vec<Vec<u8>>,
+        /// The window: `[first, published)` is listed.
+        first: usize,
+        published: usize,
+        ended: bool,
+        /// Segments that sit behind `#EXT-X-DISCONTINUITY`.
+        discontinuities: Vec<usize>,
+        /// Segments that answer 404.
+        missing: Vec<usize>,
+        /// Segments whose body stalls after this many bytes.
+        stalling: Vec<(usize, usize)>,
+        /// Segments that take this long to answer.
+        slow: Vec<(usize, Duration)>,
+        /// Answer the playlist with this status instead, this many times.
+        playlist_failures: (u16, u32),
+        /// The statuses the next playlist requests get, in order; 200 is
+        /// "serve it". Empty: serve.
+        playlist_script: std::collections::VecDeque<u16>,
+        /// With date-times, starting here (Unix seconds).
+        date_time: Option<u64>,
+        /// Extra lines for the head of the playlist.
+        extra: String,
+        /// How long each segment says it is; one second unless set.
+        extinf: Option<f64>,
+        /// Windows `(first, published)` to answer the next playlist requests
+        /// with instead of the current one: a cache that is behind.
+        stale: std::collections::VecDeque<(usize, usize)>,
+        /// What was asked for, in order.
+        log: Vec<String>,
+    }
+
+    impl Origin {
+        fn playlist(&self) -> String {
+            self.render(self.first, self.published)
+        }
+
+        fn render(&self, first: usize, published: usize) -> String {
+            let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n");
+            text.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first}\n"));
+            text.push_str(&self.extra);
+            for index in first..published {
+                if self.discontinuities.contains(&index) {
+                    text.push_str("#EXT-X-DISCONTINUITY\n");
+                }
+                if let Some(start) = self.date_time
+                    && index == first
+                {
+                    let at = start + index as u64;
+                    let (h, m, s) = (at / 3600 % 24, at / 60 % 60, at % 60);
+                    text.push_str(&format!(
+                        "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T{h:02}:{m:02}:{s:02}.000Z\n"
+                    ));
+                }
+                let extinf = self.extinf.unwrap_or(1.0);
+                text.push_str(&format!("#EXTINF:{extinf:.3},\nseg/{index}.ts\n"));
+            }
+            if self.ended {
+                text.push_str("#EXT-X-ENDLIST\n");
+            }
+            text
+        }
+    }
+
+    /// Serve `origin` at `/live/playlist.m3u8` and `/live/seg/N.ts`.
+    fn serve_origin(origin: Arc<Mutex<Origin>>) -> TestServer {
+        serve_with(move |request: &Request| {
+            let (response, delay) = answer(&mut origin.lock().unwrap(), request);
+            // Slept outside the lock: a slow segment must not hold up the
+            // playlist request that arrives while it is being slow.
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+            response
+        })
+    }
+
+    fn answer(origin: &mut Origin, request: &Request) -> (Response, Option<Duration>) {
+        origin.log.push(request.path.clone());
+        let path = request.path.split('?').next().unwrap_or_default();
+        if path == "/live/playlist.m3u8" {
+            if origin.playlist_failures.1 > 0 {
+                origin.playlist_failures.1 -= 1;
+                return (Response::status(origin.playlist_failures.0, "no"), None);
+            }
+            if let Some(status) = origin.playlist_script.pop_front()
+                && status != 200
+            {
+                return (Response::status(status, "no"), None);
+            }
+            let text = match origin.stale.pop_front() {
+                Some((first, published)) => origin.render(first, published),
+                None => origin.playlist(),
+            };
+            let response =
+                Response::ok(text).header("Content-Type", "application/vnd.apple.mpegurl");
+            return (response, None);
+        }
+        let index = path
+            .strip_prefix("/live/seg/")
+            .and_then(|name| name.strip_suffix(".ts"))
+            .and_then(|n| n.parse::<usize>().ok());
+        match index {
+            Some(index) if origin.missing.contains(&index) => (Response::not_found(), None),
+            Some(index) if index < origin.segments.len() => {
+                let response = Response::ok(origin.segments[index].clone());
+                let response = match origin.stalling.iter().find(|(i, _)| *i == index) {
+                    Some((_, sent)) => response.stalling_after(*sent),
+                    None => response,
+                };
+                let delay = origin
+                    .slow
+                    .iter()
+                    .find(|(i, _)| *i == index)
+                    .map(|(_, d)| *d);
+                (response, delay)
+            }
+            _ => (Response::not_found(), None),
+        }
+    }
+
+    fn origin(count: u64, published: usize) -> Arc<Mutex<Origin>> {
+        Arc::new(Mutex::new(Origin {
+            segments: segments(count),
+            published,
+            ..Default::default()
+        }))
+    }
+
+    fn config() -> HlsSrcConfig {
+        HlsSrcConfig::default()
+            .with_reload_interval(Duration::from_millis(60))
+            .with_timeout(Duration::from_secs(5))
+    }
+
+    async fn open(server: &TestServer, config: HlsSrcConfig) -> HlsSrc {
+        HlsSrc::open(format!("http://{}/live/playlist.m3u8", server.addr), config)
+            .await
+            .expect("the source opens")
+    }
+
+    /// What the source emitted: the bytes, and the byte offset of every
+    /// buffer that was flagged `DISCONT`.
+    #[derive(Default)]
+    struct Played {
+        bytes: Vec<u8>,
+        disconts: Vec<usize>,
+        messages: Vec<MessageKind>,
+        error: Option<String>,
+        ended: bool,
+    }
+
+    /// Run `produce` until the stream ends, errors, or `done` says enough.
+    async fn play(src: &mut HlsSrc, played: &mut Played, done: impl Fn(&Played) -> bool) {
+        let (mut bus, handle) = crate::pipeline::bus::Bus::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(played) {
+            assert!(
+                Instant::now() < deadline,
+                "the stream stopped making progress"
+            );
+            let mut ctx = ProduceContext::without_buffer();
+            ctx.set_bus(handle.clone());
+            match src.produce(&mut ctx).await {
+                Ok(ProduceResult::OwnBuffer(buffer)) => {
+                    if buffer.metadata().is_discont() {
+                        played.disconts.push(played.bytes.len());
+                    }
+                    assert_eq!(buffer.metadata().pts, ClockTime::NONE);
+                    played.bytes.extend_from_slice(buffer.as_bytes());
+                }
+                Ok(ProduceResult::WouldBlock) => {}
+                Ok(ProduceResult::Eos) => {
+                    played.ended = true;
+                    break;
+                }
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => {
+                    played.error = Some(e.to_string());
+                    break;
+                }
+            }
+            while let Some(message) = bus.poll() {
+                played.messages.push(message.kind);
+            }
+        }
+        while let Some(message) = bus.poll() {
+            played.messages.push(message.kind);
+        }
+    }
+
+    fn warnings(played: &Played) -> Vec<&str> {
+        played
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                MessageKind::Warning { warning, .. } => Some(warning.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Which segments were asked for, sorted. Not in the order asked: two
+    /// downloads are in flight at once, and which request reaches the
+    /// server first is the network's business. The order that matters —
+    /// the order the bytes come out in — is what `played.bytes` shows.
+    fn segment_requests(origin: &Mutex<Origin>) -> Vec<usize> {
+        let mut asked: Vec<usize> = origin
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter_map(|p| {
+                p.strip_prefix("/live/seg/")?
+                    .strip_suffix(".ts")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        asked.sort_unstable();
+        asked
+    }
+
+    /// On demand: every segment, in order, as one continuous byte stream,
+    /// and then the end.
+    #[tokio::test]
+    async fn an_on_demand_playlist_plays_from_the_start_to_the_end() {
+        let origin = origin(5, 5);
+        origin.lock().unwrap().ended = true;
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        assert!(!src.is_live());
+        assert!(!src.is_seekable());
+        let duration = src.query_duration().expect("on demand has a duration");
+        assert_eq!(duration.format, SegmentFormat::Time);
+        assert_eq!(duration.duration, Some(5_000_000_000));
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended);
+        assert_eq!(played.bytes, origin.lock().unwrap().segments.concat());
+        assert!(played.disconts.is_empty(), "one timeline, no breaks");
+        assert_eq!(segment_requests(&origin), [0, 1, 2, 3, 4]);
+
+        let stats = src.control();
+        assert_eq!(stats.segments_fetched(), 5);
+        assert_eq!(stats.bytes(), played.bytes.len() as u64);
+        assert_eq!(stats.media_sequence(), Some(4));
+        assert_eq!(stats.reloads(), 0, "a finished playlist is not reloaded");
+    }
+
+    /// Live: join three segments back from the end, follow the playlist as
+    /// it grows, and end when it says it has.
+    #[tokio::test]
+    async fn a_live_playlist_is_joined_near_its_edge_and_followed() {
+        let origin = origin(12, 6);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        assert!(src.is_live());
+        assert_eq!(src.query_duration(), None, "live has no duration to claim");
+
+        // What is listed now: 0..6. Joined at 3.
+        let all = origin.lock().unwrap().segments.clone();
+        let through = |n: usize| all[3..n].concat().len();
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.bytes.len() >= through(6)).await;
+        assert_eq!(
+            segment_requests(&origin),
+            [3, 4, 5],
+            "the live edge is three back"
+        );
+
+        // Nothing new: the source waits, reloading, without ending.
+        let reloads = src.control().reloads();
+        play(&mut src, &mut played, |_| src_reloads(&origin) >= 5).await;
+        assert!(!played.ended && played.error.is_none());
+        assert!(src.control().reloads() > reloads);
+        assert_eq!(played.bytes.len(), through(6));
+
+        // The origin publishes two more, sliding its window.
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.published = 8;
+            origin.first = 2;
+        }
+        play(&mut src, &mut played, |p| p.bytes.len() >= through(8)).await;
+        assert_eq!(segment_requests(&origin), [3, 4, 5, 6, 7]);
+
+        // And then ends.
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.published = 9;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended, "ENDLIST on a live playlist ends the stream");
+        assert_eq!(played.bytes, all[3..9].concat());
+        assert!(played.disconts.is_empty());
+        assert!(warnings(&played).is_empty(), "{:?}", warnings(&played));
+    }
+
+    /// A playlist still being written, played as the recording it is: from
+    /// its first segment, and then on as it grows.
+    #[tokio::test]
+    async fn a_growing_playlist_can_be_played_from_its_beginning() {
+        let origin = origin(8, 6);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config().with_start(HlsStart::Beginning)).await;
+        assert!(src.is_live(), "it has not ended");
+        let all = origin.lock().unwrap().segments.clone();
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| {
+            p.bytes.len() >= all[..6].concat().len()
+        })
+        .await;
+        assert_eq!(
+            segment_requests(&origin),
+            [0, 1, 2, 3, 4, 5],
+            "from the first"
+        );
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.published = 8;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended);
+        assert_eq!(played.bytes, all.concat());
+        assert!(played.disconts.is_empty());
+    }
+
+    /// Playlist requests seen so far, less the one that opened the source.
+    fn src_reloads(origin: &Mutex<Origin>) -> usize {
+        origin
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|p| p.ends_with("playlist.m3u8"))
+            .count()
+            .saturating_sub(1)
+    }
+
+    /// The reload rule: a segment's duration after a load that brought
+    /// something, half the target after one that did not.
+    #[test]
+    fn the_reload_delay_follows_the_segments_not_the_target() {
+        let playlist = |target: f64, durations: &[f64]| {
+            let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:{target}\n");
+            for (i, d) in durations.iter().enumerate() {
+                text.push_str(&format!("#EXTINF:{d},\n{i}.ts\n"));
+            }
+            match m3u8::parse(&text).unwrap() {
+                Playlist::Media(playlist) => playlist,
+                _ => unreachable!(),
+            }
+        };
+        let secs = Duration::from_secs_f64;
+
+        // What a live service looks like: 2 s segments under a 6 s target.
+        let live = playlist(6.0, &[2.0, 2.0, 2.0]);
+        assert_eq!(reload_delay(&live, None, true), secs(2.0), "one segment");
+        assert_eq!(
+            reload_delay(&live, None, false),
+            secs(3.0),
+            "half the target"
+        );
+
+        // The last segment is the one that counts; it is bounded by the
+        // target above and by half a second below.
+        assert_eq!(
+            reload_delay(&playlist(6.0, &[2.0, 4.0]), None, true),
+            secs(4.0)
+        );
+        assert_eq!(reload_delay(&playlist(6.0, &[9.0]), None, true), secs(6.0));
+        assert_eq!(reload_delay(&playlist(6.0, &[0.04]), None, true), secs(0.5));
+        assert_eq!(reload_delay(&playlist(6.0, &[]), None, true), secs(6.0));
+
+        // An interval set by hand replaces both.
+        let forced = Some(secs(1.0));
+        assert_eq!(reload_delay(&live, forced, true), secs(1.0));
+        assert_eq!(reload_delay(&live, forced, false), secs(0.5));
+    }
+
+    /// And the loop keeps to it. The bounds are wide on purpose — this runs
+    /// beside two thousand other tests — and still tell the two rules
+    /// apart: one full interval then four halves is 1.2 s, five full
+    /// intervals would be 2 s.
+    #[tokio::test]
+    async fn an_unchanged_playlist_is_reloaded_twice_as_often() {
+        let origin = origin(6, 4);
+        let server = serve_origin(origin.clone());
+        let config = config().with_reload_interval(Duration::from_millis(400));
+        let started = Instant::now();
+        let mut src = open(&server, config).await;
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| src_reloads(&origin) >= 5).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1150) && elapsed < Duration::from_millis(1800),
+            "five reloads of an unchanged playlist took {elapsed:?}"
+        );
+    }
+
+    /// The wait is counted from when the playlist was loaded, not from when
+    /// its segments finished downloading: a slow download must not push the
+    /// next reload back, or every cycle runs long by a download time and
+    /// the source drifts away from the live edge.
+    #[tokio::test]
+    async fn the_reload_is_timed_from_the_load_not_from_the_download() {
+        let origin = origin(6, 4);
+        // Segment 3 takes most of the reload interval to arrive.
+        origin.lock().unwrap().slow = vec![(3, Duration::from_millis(300))];
+        let server = serve_origin(origin.clone());
+        let config = config().with_reload_interval(Duration::from_millis(400));
+        let started = Instant::now();
+        let mut src = open(&server, config).await;
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| src_reloads(&origin) >= 1).await;
+        let elapsed = started.elapsed();
+        // 400 ms after the load. Counted from the end of the download it
+        // would be 700.
+        assert!(
+            elapsed >= Duration::from_millis(390) && elapsed < Duration::from_millis(650),
+            "the first reload came {elapsed:?} after the load"
+        );
+    }
+
+    /// A cache serving a copy a moment older than the last lists less than
+    /// has already been played. That is not the stream starting over, and
+    /// the segments it lists are not played again.
+    #[tokio::test]
+    async fn a_stale_playlist_is_not_a_restart() {
+        let origin = origin(10, 6);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| {
+            p.bytes.len() >= all[3..6].concat().len()
+        })
+        .await;
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.stale = [(0, 4), (0, 5)].into();
+            origin.published = 8;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended);
+        assert_eq!(played.bytes, all[3..8].concat(), "nothing played twice");
+        assert!(played.disconts.is_empty());
+        assert!(warnings(&played).is_empty(), "{:?}", warnings(&played));
+        assert_eq!(segment_requests(&origin), [3, 4, 5, 6, 7]);
+    }
+
+    /// A playlist that goes on listing less than was played has started
+    /// over: what it lists now is a new stream, taken from its start.
+    #[tokio::test]
+    async fn a_playlist_that_starts_over_is_followed() {
+        let origin = origin(10, 8);
+        origin.lock().unwrap().first = 4;
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        let mut played = Played::default();
+        let before = all[5..8].concat().len();
+        play(&mut src, &mut played, |p| p.bytes.len() >= before).await;
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.first = 0;
+            origin.published = 2;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended);
+        assert_eq!(
+            played.bytes,
+            [all[5..8].concat(), all[0..2].concat()].concat()
+        );
+        assert_eq!(played.disconts, [before], "a new stream is a discontinuity");
+        assert!(warnings(&played).iter().any(|w| w.contains("restarted")));
+    }
+
+    /// Durations that are not durations do not stop the client. `inf` and
+    /// `NaN` are valid floats and were, until checked, a panic in the
+    /// download task the first time one reached a `Duration` — a remote
+    /// playlist ending the stream, and ending it as a clean EOS.
+    #[tokio::test]
+    async fn a_playlist_with_nonsense_durations_still_plays() {
+        for nonsense in [f64::INFINITY, f64::NAN] {
+            let origin = origin(6, 4);
+            origin.lock().unwrap().extinf = Some(nonsense);
+            let server = serve_origin(origin.clone());
+            // No override: the reload interval is the playlist's own, which
+            // is where the nonsense has to be survived.
+            let config = HlsSrcConfig::default().with_timeout(Duration::from_secs(5));
+            let mut src = open(&server, config).await;
+            let all = origin.lock().unwrap().segments.clone();
+
+            let mut played = Played::default();
+            play(&mut src, &mut played, |p| {
+                p.bytes.len() >= all[1..4].concat().len()
+            })
+            .await;
+            {
+                let mut origin = origin.lock().unwrap();
+                origin.published = 6;
+                origin.ended = true;
+            }
+            play(&mut src, &mut played, |_| false).await;
+            assert!(played.ended && played.error.is_none(), "{:?}", played.error);
+            assert_eq!(played.bytes, all[1..6].concat());
+        }
+    }
+
+    /// A refusal that a fresh address does not cure is not retried flat
+    /// out. The first fresh address is tried at once; from the second
+    /// refusal on there is a wait, like any other failure — or a server
+    /// that keeps saying no is asked, and the refresher with it, as fast as
+    /// the network will go.
+    #[tokio::test]
+    async fn a_fresh_url_that_is_refused_too_backs_off() {
+        let origin = origin(8, 4);
+        let server = serve_origin(origin.clone());
+        let asked = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let fresh = format!("http://{}/live/playlist.m3u8?token=fresh", server.addr);
+        let refresher: UrlRefresher = {
+            let (asked, fresh) = (asked.clone(), fresh.clone());
+            Arc::new(move || {
+                asked.lock().unwrap().push(Instant::now());
+                let fresh = fresh.clone();
+                Box::pin(async move { Ok(fresh) })
+            })
+        };
+        let mut src = open(&server, config().with_url_refresher(refresher)).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| {
+            p.bytes.len() >= all[1..4].concat().len()
+        })
+        .await;
+        {
+            let mut origin = origin.lock().unwrap();
+            // The reload is refused; the fresh address answers when it is
+            // looked at, and is refused in its turn when it is used; the
+            // second fresh address is looked at, and then let in.
+            origin.playlist_script = [403, 200, 403, 200].into();
+            origin.published = 6;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended && played.error.is_none(), "{:?}", played.error);
+        assert_eq!(played.bytes, all[1..6].concat());
+
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2, "asked again when the first did not help");
+        assert!(
+            asked[1] - asked[0] >= Duration::from_millis(100),
+            "the second came {:?} after the first",
+            asked[1] - asked[0]
+        );
+    }
+
+    /// A download task that dies is an error, not the end of the stream.
+    /// A pipeline that reaches EOS finalises what it was writing; one whose
+    /// source broke must not.
+    #[tokio::test]
+    async fn a_download_task_that_dies_is_an_error_not_an_ending() {
+        let origin = origin(6, 4);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| !p.bytes.is_empty()).await;
+
+        // Stand-in for a panic: the task goes away without a word.
+        src.task.abort();
+        play(&mut src, &mut played, |_| false).await;
+        assert!(!played.ended, "not an end of stream");
+        let error = played.error.expect("an error");
+        assert!(error.contains("download task stopped"), "{error}");
+    }
+
+    /// One way to write a selection, wherever it is typed.
+    #[test]
+    fn a_selection_is_read_from_text_one_way() {
+        let read = |text: &str| text.parse::<VariantSelect>().unwrap();
+        assert_eq!(read("best"), VariantSelect::Best);
+        assert_eq!(read(" Lowest "), VariantSelect::Lowest);
+        // A number is a height, with or without its `p`.
+        assert_eq!(read("720"), VariantSelect::MaxHeight(720));
+        assert_eq!(read("720p"), VariantSelect::MaxHeight(720));
+        // A bandwidth says its unit.
+        assert_eq!(read("3000k"), VariantSelect::MaxBandwidth(3_000_000));
+        assert_eq!(read("3m"), VariantSelect::MaxBandwidth(3_000_000));
+        assert_eq!(read("2500000bps"), VariantSelect::MaxBandwidth(2_500_000));
+        assert_eq!(read("800kbps"), VariantSelect::MaxBandwidth(800_000));
+        // Everything else is a name — including one that starts like a height.
+        assert_eq!(read("720p60"), VariantSelect::Named("720p60".into()));
+        assert_eq!(
+            read("audio_only"),
+            VariantSelect::Named("audio_only".into())
+        );
+        assert_eq!(
+            read("1080p60 (source)"),
+            VariantSelect::Named("1080p60 (source)".into())
+        );
+        // A number too large to be a rate is not silently something else.
+        assert_eq!(
+            read("99999999999999999999m"),
+            VariantSelect::Named("99999999999999999999m".into())
+        );
+    }
+
+    /// A date range is posted once, however often the playlist repeats it —
+    /// and again when it says something new.
+    #[tokio::test]
+    async fn a_date_range_is_posted_once_until_it_changes() {
+        const RANGE: &str = "#EXT-X-DATERANGE:ID=\"ad-1\",CLASS=\"stitched-ad\",\
+                             START-DATE=\"2026-01-01T00:00:00.000Z\"";
+        let origin = origin(6, 4);
+        origin.lock().unwrap().extra = format!("{RANGE}\n");
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let ranges = |played: &Played| {
+            played
+                .messages
+                .iter()
+                .filter(|m| matches!(m, MessageKind::Tag { .. }))
+                .count()
+        };
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| src_reloads(&origin) >= 4).await;
+        assert_eq!(ranges(&played), 1, "four reloads, one announcement");
+
+        origin.lock().unwrap().extra = format!("{RANGE},END-DATE=\"2026-01-01T00:00:30.000Z\"\n");
+        let seen = src_reloads(&origin);
+        play(&mut src, &mut played, |_| src_reloads(&origin) >= seen + 3).await;
+        assert_eq!(ranges(&played), 2, "it gained an end date");
+        let last = played
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                MessageKind::Tag { tags } => Some(tags),
+                _ => None,
+            })
+            .unwrap();
+        assert!(last.get_string("hls-daterange/END-DATE").is_some());
+    }
+
+    /// Audio in a separate rendition is not fetched; the stream says so.
+    #[test]
+    fn separate_audio_is_announced() {
+        let text = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",URI=\"audio/en.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.4D401F,mp4a.40.2\",AUDIO=\"aac\"\n\
+            video.m3u8\n";
+        let Playlist::Master(apart) = m3u8::parse(text).unwrap() else {
+            unreachable!()
+        };
+        let notice = separate_audio(&apart, &apart.variants[0]).expect("said");
+        assert!(
+            notice.contains("aac") && notice.contains("no sound"),
+            "{notice}"
+        );
+
+        // Muxed audio — a group with no URI, or no group at all — is the
+        // ordinary case and says nothing.
+        let together = master();
+        assert_eq!(separate_audio(&together, &together.variants[0]), None);
+    }
+
+    /// `#EXT-X-DISCONTINUITY` reaches the pipeline as `DISCONT` on the first
+    /// buffer of the segment behind it — and nowhere else.
+    #[tokio::test]
+    async fn a_discontinuity_flags_the_first_buffer_of_its_segment() {
+        let origin = origin(5, 5);
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.ended = true;
+            origin.discontinuities = vec![2, 4];
+        }
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config().with_chunk_size(1024)).await;
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        let all = origin.lock().unwrap().segments.clone();
+        assert_eq!(played.bytes, all.concat());
+        assert_eq!(
+            played.disconts,
+            [all[..2].concat().len(), all[..4].concat().len()],
+            "flagged exactly at the first byte of segments 2 and 4"
+        );
+        assert_eq!(src.control().discontinuities(), 2);
+    }
+
+    /// The window slid past where the source was reading. The segments in
+    /// between are gone: take up at the oldest still listed, and say so.
+    #[tokio::test]
+    async fn falling_behind_the_window_resumes_at_its_start() {
+        let origin = origin(20, 6);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        let mut played = Played::default();
+        let first = all[3..6].concat().len();
+        play(&mut src, &mut played, |p| p.bytes.len() >= first).await;
+
+        // The origin races ahead: 6..12 are published and gone before the
+        // source reloads. It next expects 6; the window starts at 12.
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.first = 12;
+            origin.published = 15;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended);
+        assert_eq!(
+            played.bytes,
+            [all[3..6].concat(), all[12..15].concat()].concat()
+        );
+        assert_eq!(played.disconts, [first], "the jump is a discontinuity");
+        assert_eq!(src.control().segments_skipped(), 6);
+        assert!(
+            warnings(&played).iter().any(|w| w.contains("fell behind")),
+            "{:?}",
+            warnings(&played)
+        );
+    }
+
+    /// The same fall, with the other policy: a viewer is taken to the live
+    /// edge, not to the back of the window.
+    #[tokio::test]
+    async fn falling_behind_can_rejoin_at_the_live_edge() {
+        let origin = origin(20, 6);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config().with_rejoin(HlsRejoin::LiveEdge)).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        let mut played = Played::default();
+        let first = all[3..6].concat().len();
+        play(&mut src, &mut played, |p| p.bytes.len() >= first).await;
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.first = 8;
+            origin.published = 15;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended);
+        // The window is 8..15; three back from its end is 12.
+        assert_eq!(
+            played.bytes,
+            [all[3..6].concat(), all[12..15].concat()].concat()
+        );
+        assert_eq!(played.disconts, [first]);
+        assert_eq!(src.control().segments_skipped(), 6);
+        assert!(
+            warnings(&played)
+                .iter()
+                .any(|w| w.contains("the live edge")),
+            "{:?}",
+            warnings(&played)
+        );
+    }
+
+    /// A source nobody read from for longer than its playlist lasts — a
+    /// paused pipeline — does not go on to ask for what that playlist
+    /// listed. It reads the playlist again, finds the window gone, and takes
+    /// up in the new one: one warning, and not a 404 for every segment the
+    /// origin threw away in the meantime.
+    #[tokio::test]
+    async fn a_playlist_gone_stale_while_nobody_read_is_reloaded_first() {
+        let origin = origin(30, 12);
+        origin.lock().unwrap().extinf = Some(0.1);
+        let server = serve_origin(origin.clone());
+        let config = config().with_start(HlsStart::Beginning);
+        let mut src = open(&server, config).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        // Nothing reads. The hand-off fills, and the source stops asking.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while segment_requests(&origin).len() < 4 {
+            assert!(Instant::now() < deadline, "the source never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Meanwhile the broadcast moves on, and what was listed is gone.
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.missing = (0..20).collect();
+            origin.first = 20;
+            origin.published = 26;
+            origin.ended = true;
+        }
+        // Longer than the twelve tenths of a second the playlist covered.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let started = segment_requests(&origin);
+        assert_eq!(
+            started,
+            [0, 1, 2, 3],
+            "one ahead of the hand-off, and no more"
+        );
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended && played.error.is_none(), "{:?}", played.error);
+        assert_eq!(
+            segment_requests(&origin),
+            [0, 1, 2, 3, 20, 21, 22, 23, 24, 25],
+            "nothing between was asked for"
+        );
+        assert_eq!(
+            played.bytes,
+            [all[0..4].concat(), all[20..26].concat()].concat()
+        );
+        let said = warnings(&played);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("fell behind"), "{said:?}");
+        assert_eq!(src.control().segments_retried(), 0);
+    }
+
+    /// A segment that cannot be fetched. Live: skip it and carry on, flagged.
+    #[tokio::test]
+    async fn a_missing_segment_is_skipped_on_a_live_stream() {
+        let origin = origin(8, 6);
+        origin.lock().unwrap().missing = vec![4];
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config().with_segment_retries(2)).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.published = 7;
+            origin.ended = true;
+        }
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended, "one bad segment does not end a live stream");
+        assert_eq!(
+            played.bytes,
+            [&all[3][..], &all[5][..], &all[6][..]].concat()
+        );
+        assert_eq!(
+            played.disconts,
+            [all[3].len()],
+            "the gap is a discontinuity"
+        );
+
+        let stats = src.control();
+        assert_eq!(stats.segments_skipped(), 1);
+        assert_eq!(stats.segments_retried(), 2, "tried three times in all");
+        assert_eq!(
+            segment_requests(&origin),
+            [3, 4, 4, 4, 5, 6],
+            "three tries at 4"
+        );
+        assert!(warnings(&played).iter().any(|w| w.contains("404")));
+    }
+
+    /// On demand a hole is a wrong file: the same failure is fatal.
+    #[tokio::test]
+    async fn a_missing_segment_fails_an_on_demand_stream() {
+        let origin = origin(5, 5);
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.ended = true;
+            origin.missing = vec![2];
+        }
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config().with_segment_retries(0)).await;
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        let error = played.error.expect("the stream fails");
+        assert!(
+            error.contains("segment 2") && error.contains("404"),
+            "{error}"
+        );
+        let all = origin.lock().unwrap().segments.clone();
+        assert_eq!(
+            played.bytes,
+            all[..2].concat(),
+            "what came before it is intact"
+        );
+    }
+
+    /// A segment whose body stops arriving. What was received is kept, the
+    /// rest is given up on after the timeout, and the next segment starts
+    /// discontinuous.
+    #[tokio::test]
+    async fn a_segment_that_stalls_is_abandoned_not_waited_for() {
+        let origin = origin(6, 6);
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.stalling = vec![(4, 188 * 3)];
+        }
+        let server = serve_origin(origin.clone());
+        let config = config().with_timeout(Duration::from_millis(300));
+        let mut src = open(&server, config).await;
+        let all = origin.lock().unwrap().segments.clone();
+        origin.lock().unwrap().ended = true;
+
+        let started = Instant::now();
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let head = [&all[3][..], &all[4][..188 * 3]].concat();
+        assert_eq!(played.bytes, [&head[..], &all[5][..]].concat());
+        assert_eq!(played.disconts, [head.len()]);
+        assert!(warnings(&played).iter().any(|w| w.contains("sent nothing")));
+    }
+
+    /// The playlist stops answering for a while. That is not the end of a
+    /// live stream: back off, keep asking, carry on when it returns.
+    #[tokio::test]
+    async fn a_failing_playlist_reload_is_retried() {
+        let origin = origin(8, 4);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| {
+            p.bytes.len() >= all[1..4].concat().len()
+        })
+        .await;
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.playlist_failures = (500, 2);
+            origin.published = 6;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended && played.error.is_none());
+        assert_eq!(played.bytes, all[1..6].concat());
+        assert!(
+            warnings(&played)
+                .iter()
+                .any(|w| w.contains("reload failed"))
+        );
+    }
+
+    /// A live playlist that stops growing ends the stream only when asked
+    /// to — and then cleanly, with the reason on the bus.
+    #[tokio::test]
+    async fn a_stream_timeout_ends_a_playlist_that_stopped_growing() {
+        let origin = origin(4, 4);
+        let server = serve_origin(origin.clone());
+        let config = config().with_stream_timeout(Duration::from_millis(400));
+        let mut src = open(&server, config).await;
+
+        let started = Instant::now();
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended && played.error.is_none(), "{:?}", played.error);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(
+            warnings(&played)
+                .iter()
+                .any(|w| w.contains("no new segment"))
+        );
+    }
+
+    /// A signed URL expires mid-session: the reload is refused, the
+    /// application is asked for a fresh URL, and playback carries on.
+    #[tokio::test]
+    async fn a_refused_reload_asks_for_a_fresh_url() {
+        let origin = origin(8, 4);
+        let server = serve_origin(origin.clone());
+        let asked = Arc::new(AtomicU64::new(0));
+        let fresh = format!("http://{}/live/playlist.m3u8?token=fresh", server.addr);
+        let refresher: UrlRefresher = {
+            let (asked, fresh) = (asked.clone(), fresh.clone());
+            Arc::new(move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let fresh = fresh.clone();
+                Box::pin(async move { Ok(fresh) })
+            })
+        };
+        let mut src = open(&server, config().with_url_refresher(refresher)).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| {
+            p.bytes.len() >= all[1..4].concat().len()
+        })
+        .await;
+        {
+            let mut origin = origin.lock().unwrap();
+            // The next reload is refused once; the refreshed URL then works.
+            origin.playlist_failures = (403, 1);
+            origin.published = 6;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended && played.error.is_none(), "{:?}", played.error);
+        assert_eq!(played.bytes, all[1..6].concat());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(
+            origin
+                .lock()
+                .unwrap()
+                .log
+                .iter()
+                .any(|p| p.contains("token=fresh")),
+            "the fresh URL is the one in use"
+        );
+    }
+
+    /// Date-times give the latency into the pipeline; date ranges go to the
+    /// bus for the application to read.
+    #[tokio::test]
+    async fn date_times_and_date_ranges_are_reported() {
+        let origin = origin(4, 4);
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.ended = true;
+            origin.date_time = Some(3600);
+            origin.extra = "#EXT-X-DATERANGE:ID=\"ad-1\",CLASS=\"stitched-ad\",\
+                            START-DATE=\"1970-01-01T01:00:02.000Z\",DURATION=30.0\n"
+                .into();
+        }
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let stats = src.control();
+        assert_eq!(stats.live_latency(), None, "nothing emitted yet");
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        // Segment 3 started at 01:00:03 on 1 January 1970.
+        let latency = stats.live_latency().expect("the playlist has date-times");
+        let since_then = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            - Duration::from_secs(3603);
+        assert!(latency.abs_diff(since_then) < Duration::from_secs(5));
+
+        let range = played
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                MessageKind::Tag { tags } => Some(tags),
+                _ => None,
+            })
+            .expect("the date range is posted");
+        assert_eq!(range.get_string("hls-daterange/CLASS"), Some("stitched-ad"));
+        assert_eq!(range.get_string("hls-daterange/DURATION"), Some("30.0"));
+    }
+
+    const MASTER: &str = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"chunked\",NAME=\"1080p60 (source)\",AUTOSELECT=YES,DEFAULT=YES\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS=\"avc1.64002A,mp4a.40.2\",VIDEO=\"chunked\",FRAME-RATE=60.000\n\
+        hi/playlist.m3u8\n\
+        #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"720p60\",NAME=\"720p60\",AUTOSELECT=YES,DEFAULT=YES\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=3400000,RESOLUTION=1280x720,CODECS=\"avc1.4D401F,mp4a.40.2\",VIDEO=\"720p60\"\n\
+        mid/playlist.m3u8\n\
+        #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"hevc\",NAME=\"1440p60\",AUTOSELECT=YES,DEFAULT=YES\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=2560x1440,CODECS=\"hvc1.1.6.L150.90,mp4a.40.2\",VIDEO=\"hevc\"\n\
+        hevc/playlist.m3u8\n\
+        #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"160p30\",NAME=\"160p\",AUTOSELECT=YES,DEFAULT=YES\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160,CODECS=\"avc1.4D400C,mp4a.40.2\",VIDEO=\"160p30\"\n\
+        low/playlist.m3u8\n\
+        #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"audio_only\",NAME=\"audio_only\",AUTOSELECT=NO,DEFAULT=NO\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS=\"mp4a.40.2\",VIDEO=\"audio_only\"\n\
+        audio/playlist.m3u8\n";
+
+    fn master() -> MasterPlaylist {
+        match m3u8::parse(MASTER).unwrap() {
+            Playlist::Master(master) => master,
+            _ => unreachable!(),
+        }
+    }
+
+    fn chosen(select: VariantSelect) -> Result<String> {
+        let master = master();
+        let config = HlsSrcConfig::default().with_variant(select);
+        choose(&master, &config).map(|(index, _)| master.variants[index].uri.clone())
+    }
+
+    /// Selection is among what the build can decode: the HEVC variant is the
+    /// best on paper and is never offered.
+    #[test]
+    fn a_variant_is_chosen_among_those_that_can_be_decoded() {
+        assert_eq!(chosen(VariantSelect::Best).unwrap(), "hi/playlist.m3u8");
+        assert_eq!(chosen(VariantSelect::Lowest).unwrap(), "low/playlist.m3u8");
+        assert_eq!(
+            chosen(VariantSelect::MaxHeight(720)).unwrap(),
+            "mid/playlist.m3u8"
+        );
+        assert_eq!(
+            chosen(VariantSelect::MaxHeight(1000)).unwrap(),
+            "mid/playlist.m3u8"
+        );
+        assert_eq!(
+            chosen(VariantSelect::MaxHeight(100)).unwrap(),
+            "low/playlist.m3u8",
+            "nothing fits: the smallest, not an error"
+        );
+        assert_eq!(
+            chosen(VariantSelect::MaxBandwidth(4_000_000)).unwrap(),
+            "mid/playlist.m3u8"
+        );
+        assert_eq!(
+            chosen(VariantSelect::MaxBandwidth(1)).unwrap(),
+            "low/playlist.m3u8"
+        );
+        assert_eq!(
+            chosen(VariantSelect::Named("720p60".into())).unwrap(),
+            "mid/playlist.m3u8"
+        );
+        assert_eq!(
+            chosen(VariantSelect::Named("chunked".into())).unwrap(),
+            "hi/playlist.m3u8",
+            "the group id works as a name too"
+        );
+
+        // The audio-only variant is the lowest of everything, and no policy
+        // lands on it: every "lowest" above stopped at the smallest picture.
+        // It plays when it is asked for.
+        assert_eq!(
+            chosen(VariantSelect::Named("audio_only".into())).unwrap(),
+            "audio/playlist.m3u8"
+        );
+
+        let missing = chosen(VariantSelect::Named("4K".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("4K") && missing.contains("720p60"),
+            "{missing}"
+        );
+        let hevc = chosen(VariantSelect::Named("1440p60".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hevc.contains("1440p60"),
+            "not decodable, so not on the menu: {hevc}"
+        );
+
+        // The menu itself.
+        let (_, menu) = choose(&master(), &HlsSrcConfig::default()).unwrap();
+        let names: Vec<_> = menu.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["1080p60 (source)", "720p60", "160p", "audio_only"]);
+        assert_eq!(menu.iter().filter(|v| v.selected).count(), 1);
+        assert!(menu[0].selected);
+
+        // With nothing decodable there is nothing to open.
+        let none = choose(&master(), &HlsSrcConfig::default().with_codecs(["av01"]));
+        assert!(none.unwrap_err().to_string().contains("av01"));
+    }
+
+    /// Through a master playlist: the variant's playlist is resolved against
+    /// the master's URL, its segments against its own, and the menu is
+    /// posted for the application.
+    #[tokio::test]
+    async fn a_master_playlist_is_followed_to_its_variant() {
+        let segments = segments(3);
+        let served = segments.clone();
+        let server = serve_with(move |request: &Request| match request.path.as_str() {
+            "/show/master.m3u8" => Response::ok(MASTER),
+            "/show/mid/playlist.m3u8" => Response::ok(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n0.ts\n#EXTINF:1.0,\n1.ts\n\
+                 #EXTINF:1.0,\n../shared/2.ts\n#EXT-X-ENDLIST\n",
+            ),
+            "/show/mid/0.ts" => Response::ok(served[0].clone()),
+            "/show/mid/1.ts" => Response::ok(served[1].clone()),
+            "/show/shared/2.ts" => Response::ok(served[2].clone()),
+            _ => Response::not_found(),
+        });
+        let mut src = HlsSrc::open(
+            format!("http://{}/show/master.m3u8", server.addr),
+            config().with_variant(VariantSelect::MaxHeight(720)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(src.control().variant().unwrap().name, "720p60");
+        assert_eq!(src.variants().len(), 4);
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        assert_eq!(played.bytes, segments.concat());
+
+        let menu = played
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                MessageKind::StreamCollection { streams } => Some(streams),
+                _ => None,
+            })
+            .expect("the variant menu is posted");
+        assert_eq!(menu.len(), 4);
+        assert_eq!(menu[1].stream_id, "720p60");
+        assert_eq!(menu[1].tags.get_uint(tags::BITRATE), Some(3_400_000));
+        assert_eq!(menu[1].tags.get_uint(tags::VIDEO_HEIGHT), Some(720));
+        assert_eq!(menu[1].tags.get_bool(tags::TRACK_SELECTED), Some(true));
+        assert_eq!(menu[0].tags.get_bool(tags::TRACK_SELECTED), Some(false));
+    }
+
+    /// What cannot be played is refused when it is opened, by name.
+    #[tokio::test]
+    async fn an_unplayable_presentation_is_refused_at_open() {
+        let server = serve_with(|request: &Request| match request.path.as_str() {
+            "/enc.m3u8" => Response::ok(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
+                 #EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:6.0,\ns.ts\n#EXT-X-ENDLIST\n",
+            ),
+            "/fmp4.m3u8" => Response::ok(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+                 #EXTINF:6.0,\ns.m4s\n#EXT-X-ENDLIST\n",
+            ),
+            "/page.m3u8" => Response::ok("<html>not a playlist</html>"),
+            _ => Response::not_found(),
+        });
+        let open = |path: &str| {
+            let url = format!("http://{}{path}", server.addr);
+            async move {
+                HlsSrc::open(url, config())
+                    .await
+                    .err()
+                    .map(|e| e.to_string())
+            }
+        };
+        let encrypted = open("/enc.m3u8").await.expect("refused");
+        assert!(encrypted.contains("AES-128"), "{encrypted}");
+        let fmp4 = open("/fmp4.m3u8").await.expect("refused");
+        assert!(fmp4.contains("fragmented MP4"), "{fmp4}");
+        let page = open("/page.m3u8").await.expect("refused");
+        assert!(page.contains("#EXTM3U"), "{page}");
+        let gone = open("/nothing.m3u8").await.expect("refused");
+        assert!(gone.contains("404"), "{gone}");
+    }
+
+    /// The whole loop, both directions of it: `TsMuxElement → HlsSink` writes
+    /// a presentation to disk, a server hands the directory out, and
+    /// `HlsSrc → TsDemuxElement` plays it back through the executor. Every
+    /// video frame and every audio frame that went in comes out, once, in
+    /// order, on its own pad.
+    ///
+    /// This is what #344 was for: `HlsSink` cutting at keyframes, with the
+    /// tables ahead of each cut, is what lets a segment be fetched and
+    /// demuxed without the one before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_presentation_written_by_hls_sink_plays_back_whole() {
+        use crate::buffer::Buffer;
+        use crate::element::{ConsumeContext, Muxer, MuxerInput, SimpleSink, Sink};
+        use crate::elements::TsDemuxElement;
+        use crate::elements::mux::TsMuxElement;
+        use crate::elements::streaming::{HlsConfig, HlsSink};
+        use crate::memory::SharedArena;
+        use crate::pipeline::{EndReason, Executor, Pipeline};
+
+        const SECONDS: u64 = 6;
+        const AUDIO_PID: u16 = 257;
+
+        // --- Write it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = HlsSink::new(HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 2.0,
+            playlist_length: 0,
+            is_vod: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut mux = TsMuxElement::new(
+            TsMuxConfig::new()
+                .add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video())
+                .add_track(TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts).audio()),
+        )
+        .unwrap();
+        let (video_pad, audio_pad) = (mux.inputs()[0].0, mux.inputs()[1].0);
+
+        let arena = SharedArena::new(4096, 64).unwrap();
+        let buffer = |bytes: &[u8], pts: ClockTime, keyframe: bool| {
+            arena.reclaim();
+            let mut slot = arena.acquire().unwrap();
+            slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
+            let mut metadata = Metadata::from_pts(pts);
+            if keyframe {
+                metadata = metadata.keyframe();
+            }
+            Buffer::new(MemoryHandle::with_len(slot, bytes.len()), metadata)
+        };
+        let adts = crate::codec::adts::AdtsConfig {
+            object_type: 2,
+            frequency_index: 3,
+            channel_configuration: 2,
+        };
+
+        let mut inputs = Vec::new();
+        for frame in 0..SECONDS * FPS {
+            let keyframe = frame % FPS == 0;
+            let mut au = if keyframe {
+                vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x65]
+            } else {
+                vec![0, 0, 0, 1, 0x41]
+            };
+            au.resize(500, (frame % 251) as u8);
+            let pts = ClockTime::from_millis(1_000 + frame * 1000 / FPS);
+            inputs.push((pts, video_pad, au, keyframe));
+        }
+        let audio_ns = 1024 * 1_000_000_000 / 48_000u64;
+        let mut audio_frames = 0u64;
+        while audio_frames * audio_ns < SECONDS * 1_000_000_000 {
+            let mut au = adts.header(100).unwrap().to_vec();
+            au.resize(au.len() + 100, audio_frames as u8);
+            let pts = ClockTime::from_nanos(1_000_000_000 + audio_frames * audio_ns);
+            inputs.push((pts, audio_pad, au, true));
+            audio_frames += 1;
+        }
+        inputs.sort_by_key(|(pts, pad, ..)| (*pts, *pad != video_pad));
+        for (pts, pad, bytes, keyframe) in inputs {
+            let input = MuxerInput::new(pad, buffer(&bytes, pts, keyframe));
+            if let Some(out) = mux.mux(input).unwrap() {
+                SimpleSink::consume(&mut sink, &out).unwrap();
+            }
+        }
+        while let Some(out) = Muxer::flush(&mut mux).unwrap() {
+            SimpleSink::consume(&mut sink, &out).unwrap();
+        }
+        SimpleSink::finish(&mut sink, EndReason::Eos).unwrap();
+
+        // --- Serve it.
+        let root = dir.path().to_path_buf();
+        let server = serve_with(move |request: &Request| {
+            let name = request.path.trim_start_matches("/vod/");
+            match std::fs::read(root.join(name)) {
+                Ok(bytes) => Response::ok(bytes),
+                Err(_) => Response::not_found(),
+            }
+        });
+
+        // --- Play it.
+        struct Count(Arc<Mutex<Vec<(u32, ClockTime)>>>);
+        impl Sink for Count {
+            fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
+                let meta = ctx.metadata();
+                self.0.lock().unwrap().push((meta.stream_id, meta.pts));
+                Ok(())
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+
+        let src = HlsSrc::open(
+            format!("http://{}/vod/playlist.m3u8", server.addr),
+            config(),
+        )
+        .await
+        .unwrap();
+        let stats = src.control();
+        let mut pipeline = Pipeline::new();
+        let hls = pipeline.add_async_source("hls", src);
+        let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+        let video = pipeline.add_sink("video", Count(seen.clone()));
+        let audio = pipeline.add_sink("audio", Count(seen.clone()));
+        pipeline.link(hls, demux).unwrap();
+        pipeline.link_pads(demux, "video", video, "sink").unwrap();
+        pipeline.link_pads(demux, "audio", audio, "sink").unwrap();
+
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        assert!(!handle.seekable(), "an HLS source is not seekable yet");
+        tokio::time::timeout(Duration::from_secs(20), handle.wait())
+            .await
+            .expect("the presentation plays to its end")
+            .expect("cleanly");
+
+        let seen = seen.lock().unwrap();
+        let pts_of = |pid: u16| -> Vec<u64> {
+            seen.iter()
+                .filter(|(id, _)| *id == u32::from(pid))
+                .map(|(_, pts)| pts.nanos())
+                .collect()
+        };
+        let (video, audio) = (pts_of(VIDEO_PID), pts_of(AUDIO_PID));
+        assert_eq!(video.len() as u64, SECONDS * FPS, "every video frame");
+        assert_eq!(audio.len() as u64, audio_frames, "every audio frame");
+        assert!(video.is_sorted() && audio.is_sorted(), "in order");
+        assert!(
+            video[0].abs_diff(1_000_000_000) < 20_000,
+            "from the first frame"
+        );
+        assert_eq!(stats.segments_fetched(), 3, "6 s in 2 s segments");
+        assert_eq!(stats.segments_skipped() + stats.discontinuities(), 0);
+    }
+
+    /// The same loop with nothing synthetic in it: an H.264 encoder and AAC
+    /// frames go through `TsMuxElement → HlsSink`, the directory is served,
+    /// and `HlsSrc → TsDemuxElement` feeds real decoders. As many pictures
+    /// come out as frames went in, and as many samples.
+    ///
+    /// (The AAC is silence, hand-assembled: the only AAC encoder in the
+    /// tree is FDK, behind a licence this job does not take on. The decoder
+    /// neither knows nor cares.)
+    #[cfg(all(feature = "h264", feature = "audio-aac"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_encoded_presentation_decodes_frame_for_frame() {
+        use crate::buffer::Buffer;
+        use crate::codec::adts::AdtsConfig;
+        use crate::converters::PixelFormat;
+        use crate::element::{ConsumeContext, Sink, Snk, Source};
+        use crate::elements::codec::{
+            AacDecoder, AudioDecoderElement, H264Decoder, H264Encoder, H264EncoderConfig,
+        };
+        use crate::elements::mux::TsMuxElement;
+        use crate::elements::streaming::{HlsConfig, HlsSink};
+        use crate::elements::transform::VideoConvertElement;
+        use crate::elements::{TsDemuxElement, VideoTestSrc};
+        use crate::memory::SharedArena;
+        use crate::pipeline::{Executor, Pipeline};
+
+        const VIDEO_FPS: u32 = 30;
+        const VIDEO_FRAMES: u64 = 5 * VIDEO_FPS as u64;
+        const AUDIO_RATE: u64 = 48_000;
+        const AUDIO_PID: u16 = 257;
+        // Five seconds of 1024-sample frames, rounded up.
+        const AUDIO_FRAMES: u64 = (5 * AUDIO_RATE).div_ceil(1024);
+
+        /// Silent AAC-LC mono, one ADTS frame per buffer: an SCE whose
+        /// fields are all zero, then the END element.
+        struct SilentAac {
+            arena: SharedArena,
+            produced: u64,
+        }
+        impl Source for SilentAac {
+            fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+                if self.produced >= AUDIO_FRAMES {
+                    return Ok(ProduceResult::Eos);
+                }
+                self.arena.reclaim();
+                let Some(mut slot) = self.arena.acquire() else {
+                    return Ok(ProduceResult::WouldBlock);
+                };
+                let config = AdtsConfig {
+                    object_type: 2,
+                    frequency_index: 3, // 48 kHz
+                    channel_configuration: 1,
+                };
+                let payload = [0x00, 0x00, 0x00, 0x07];
+                let mut frame = config.header(payload.len()).unwrap().to_vec();
+                frame.extend_from_slice(&payload);
+                slot.data_mut()[..frame.len()].copy_from_slice(&frame);
+                let pts = ClockTime::from_nanos(self.produced * 1024 * 1_000_000_000 / AUDIO_RATE);
+                self.produced += 1;
+                Ok(ProduceResult::OwnBuffer(Buffer::new(
+                    MemoryHandle::with_len(slot, frame.len()),
+                    Metadata::from_pts(pts).keyframe(),
+                )))
+            }
+        }
+
+        // --- Write it.
+        let dir = tempfile::tempdir().unwrap();
+        let hls = HlsSink::new(HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 2.0,
+            playlist_length: 0,
+            is_vod: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut encoder = H264EncoderConfig::new().keyframe_interval(VIDEO_FPS);
+        encoder.scene_change_detect = false;
+        let mux = TsMuxElement::new(
+            TsMuxConfig::new()
+                .add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video())
+                .add_track(TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts).audio()),
+        )
+        .unwrap();
+
+        let mut write = Pipeline::new();
+        let picture = write.add_source(
+            "picture",
+            VideoTestSrc::new()
+                .with_resolution(320, 240)
+                .with_framerate(VIDEO_FPS, 1)
+                .with_num_frames(VIDEO_FRAMES),
+        );
+        let convert = write.add_filter(
+            "convert",
+            VideoConvertElement::new().with_output_format(PixelFormat::I420),
+        );
+        let encode = write.add_filter("encode", H264Encoder::new(encoder).unwrap());
+        let sound = write.add_source(
+            "sound",
+            SilentAac {
+                arena: SharedArena::new(64, 64).unwrap(),
+                produced: 0,
+            },
+        );
+        let mux = write.add_muxer("tsmux", mux);
+        let sink = write.add_element("hls", Snk(hls));
+        write.link(picture, convert).unwrap();
+        write.link(convert, encode).unwrap();
+        write.link_pads(encode, "src", mux, "video_0").unwrap();
+        write.link_pads(sound, "src", mux, "audio_0").unwrap();
+        write.link(mux, sink).unwrap();
+        write.run().await.expect("the presentation is written");
+
+        // --- Serve it.
+        let root = dir.path().to_path_buf();
+        let server = serve_with(move |request: &Request| {
+            let name = request.path.trim_start_matches("/vod/");
+            match std::fs::read(root.join(name)) {
+                Ok(bytes) => Response::ok(bytes),
+                Err(_) => Response::not_found(),
+            }
+        });
+
+        // --- Play it, through decoders.
+        #[derive(Default)]
+        struct Decoded {
+            pictures: AtomicU64,
+            wrong_size: AtomicU64,
+            audio_bytes: AtomicU64,
+        }
+        struct Pictures(Arc<Decoded>);
+        impl Sink for Pictures {
+            fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
+                self.0.pictures.fetch_add(1, Ordering::Relaxed);
+                if ctx.metadata().video_dims() != Some((320, 240)) {
+                    self.0.wrong_size.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        }
+        struct Samples(Arc<Decoded>);
+        impl Sink for Samples {
+            fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
+                let bytes = ctx.input().len() as u64;
+                self.0.audio_bytes.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let decoded = Arc::new(Decoded::default());
+
+        let src = HlsSrc::open(
+            format!("http://{}/vod/playlist.m3u8", server.addr),
+            config(),
+        )
+        .await
+        .unwrap();
+        let stats = src.control();
+        let mut play = Pipeline::new();
+        let hls = play.add_async_source("hls", src);
+        let demux = play.add_demuxer("tsdemux", TsDemuxElement::new());
+        let h264 = play.add_filter("h264dec", H264Decoder::new().unwrap());
+        let aac = play.add_transform("aacdec", AudioDecoderElement::new(AacDecoder::adts()));
+        let pictures = play.add_sink("pictures", Pictures(decoded.clone()));
+        let samples = play.add_sink("samples", Samples(decoded.clone()));
+        play.link(hls, demux).unwrap();
+        play.link_pads(demux, "video", h264, "sink").unwrap();
+        play.link_pads(demux, "audio", aac, "sink").unwrap();
+        play.link(h264, pictures).unwrap();
+        play.link(aac, samples).unwrap();
+
+        let handle = Executor::new().start(&mut play).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), handle.wait())
+            .await
+            .expect("the presentation plays to its end")
+            .expect("cleanly");
+
+        assert_eq!(stats.segments_fetched(), 3, "5 s in 2 s segments");
+        assert_eq!(
+            decoded.pictures.load(Ordering::Relaxed),
+            VIDEO_FRAMES,
+            "every frame encoded is a picture decoded"
+        );
+        assert_eq!(decoded.wrong_size.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            decoded.audio_bytes.load(Ordering::Relaxed),
+            AUDIO_FRAMES * 1024 * 4,
+            "every audio frame, as 1024 mono f32 samples"
+        );
+    }
+
+    /// The next segment downloads while the current one is still being fed
+    /// to the pipeline — and the one after that is not asked for until
+    /// there is room. Ahead by one: not by none, not by the whole stream.
+    #[tokio::test]
+    async fn one_segment_is_downloaded_ahead_and_no_more() {
+        // Large enough that a segment cannot fit in the hand-off queue
+        // however the network chunks it: the forwarder is still inside
+        // segment 0 until the test reads.
+        let segments: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 4 << 20]).collect();
+        let origin = Arc::new(Mutex::new(Origin {
+            segments: segments.clone(),
+            published: 4,
+            ended: true,
+            ..Default::default()
+        }));
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+
+        // Nothing is read. Segment 1 is requested all the same…
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !segment_requests(&origin).contains(&1) {
+            assert!(Instant::now() < deadline, "segment 1 was never requested");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // …and segment 2 is not, however long nothing is read.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(segment_requests(&origin), [0, 1]);
+        assert!(
+            src.control().bytes() >= 8 << 20,
+            "both were downloaded whole, with nobody reading"
+        );
+
+        // Reading lets the rest through, in order and intact.
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        assert!(played.ended);
+        assert_eq!(segment_requests(&origin), [0, 1, 2, 3]);
+        assert_eq!(played.bytes.len(), 16 << 20);
+        assert!(played.bytes == segments.concat(), "in order, nothing lost");
+    }
+
+    /// Stopping a live pipeline: `stop()` ends the run promptly — the
+    /// source is never stuck in a wait the executor cannot see past — and
+    /// the downloading stops with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_a_live_pipeline_stops_the_source() {
+        use crate::element::{ConsumeContext, Sink};
+        use crate::elements::TsDemuxElement;
+        use crate::pipeline::{Executor, Pipeline};
+
+        struct Count(Arc<AtomicU64>);
+        impl Sink for Count {
+            fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        // Live, and it never ends: after the first three segments the
+        // source is polling a playlist that does not grow.
+        let origin = origin(6, 6);
+        let server = serve_origin(origin.clone());
+        let src = open(&server, config()).await;
+        let frames = Arc::new(AtomicU64::new(0));
+
+        let mut pipeline = Pipeline::new();
+        let hls = pipeline.add_async_source("hls", src);
+        let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+        let video = pipeline.add_sink("video", Count(frames.clone()));
+        pipeline.link(hls, demux).unwrap();
+        pipeline.link_pads(demux, "video", video, "sink").unwrap();
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        let stopper = handle.stopper();
+        let run = tokio::spawn(handle.wait());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while frames.load(Ordering::Relaxed) < 2 * FRAMES_PER_SEGMENT || src_reloads(&origin) < 2 {
+            assert!(Instant::now() < deadline, "the live stream never got going");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let stopped = Instant::now();
+        stopper.stop();
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("stop() ends a live HLS pipeline")
+            .unwrap()
+            .unwrap();
+        assert!(
+            stopped.elapsed() < Duration::from_secs(2),
+            "stopping took {:?}",
+            stopped.elapsed()
+        );
+
+        // The pipeline is gone, and so is the task that was polling.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = server.requests();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            server.requests(),
+            before,
+            "the fetch task outlived its pipeline"
+        );
+    }
+
+    /// Dropping the source — which is what stopping a pipeline does — stops
+    /// the downloading with it.
+    #[tokio::test]
+    async fn dropping_the_source_stops_the_downloads() {
+        let origin = origin(6, 4);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| src_reloads(&origin) >= 2).await;
+        drop(src);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = server.requests();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            server.requests(),
+            before,
+            "the fetch task outlived its source"
+        );
+    }
+}

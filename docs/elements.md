@@ -62,6 +62,7 @@ Feature-gated:
 | `libcamerasrc` | `libcamera` | `camera` (id) |
 | `httpsrc` / `httpsink` | `http` | src: `location` (req), `chunk-size`, `timeout-ms` — **async constructor, needs `parse_async`**; sink: `location` (req), `method` = post\|put\|patch, `content-type`, `timeout-ms` |
 | `httpcachesrc` | `http` | `location` (req), `cache-file`, `chunk-size`, `timeout-ms` — async constructor, needs `parse_async` |
+| `hlssrc` | `hls` | `location` (req), `variant` = best\|lowest\|a height (`720`, `720p`)\|a bandwidth (`3000k`, `3m`)\|a variant name, `start` = auto\|beginning, `live-edge` (segments, default 3), `timeout-ms`, `stream-timeout-ms`, `chunk-size` — async constructor, needs `parse_async`. Emits MPEG-TS bytes; the demuxer behind it has pads, so a pipeline string can only do `hlssrc ! filesink` |
 | `wssrc` / `wssink` | `websocket` | `url` (req); sink: `mode` = binary\|text |
 | `h264enc` | `h264` | `bitrate` (bps), `fps`, `qp`, `keyframe-interval`, `threads`, `scene-change` (bool), `max-slice-len`, `skip-frames` (bool), `profile` = baseline\|main\|high, `complexity` = low\|medium\|high, `usage` = camera\|screen\|camera-offline\|screen-offline |
 | `h264dec` | `h264` | — |
@@ -79,7 +80,7 @@ Feature-gated:
 | `rtp{h264,h265,vp8,vp9,opus,av1}pay` | `rtp` | `mtu` |
 | `rtp{h264,h265,vp8,vp9,opus}depay` | `rtp` | `donl` (bool, `rtph265depay` only — the sender's `sprop-max-don-diff > 0`) |
 
-`rtspsrc`, `zenohsrc`, `zenohsink`, `httpsrc` and `httpcachesrc` build by **awaiting** real I/O, so they need `Pipeline::parse_async` (which is what `parallax-launch` uses); the synchronous `Pipeline::parse` meets one and says so rather than pretending the feature is missing.
+`rtspsrc`, `zenohsrc`, `zenohsink`, `httpsrc`, `httpcachesrc` and `hlssrc` build by **awaiting** real I/O, so they need `Pipeline::parse_async` (which is what `parallax-launch` uses); the synchronous `Pipeline::parse` meets one and says so rather than pretending the feature is missing.
 
 | Factory name | Feature | Properties |
 |---|---|---|
@@ -564,6 +565,13 @@ Both camera sources stamp `Metadata.duration` with the configured frame duration
 ### Hotplug monitoring — `DeviceMonitor` (feature `hotplug`)
 
 `DeviceMonitor::new()` watches udev's `video4linux` subsystem on a background thread and emits `DeviceEvent::Added(VideoCaptureDevice)` / `DeviceEvent::Removed { id }` over an unbounded channel (async `recv().await`, `blocking_recv()`, or `try_recv()`). Only capture-capable nodes produce `Added` — metadata-only `/dev/video*` nodes are filtered out. With the `libcamera` feature also enabled, libcamera's own hotplug events are folded into the same stream (backend `LibCamera`, opaque libcamera ids), so one physical USB camera yields one `Added` per backend — filter on `VideoCaptureDevice::backend`. Event latency is ≤ 500 ms.
+
+## Streaming input — `elements::streaming`
+
+| Element | Description |
+|---------|-------------|
+| `HlsSrc` (feature `hls`) | An HLS **client**: plays a master or media playlist, live or on demand, as one continuous MPEG-TS byte stream — so the graph behind it is the one a `.ts` file plays through: `add_async_source(HlsSrc::open(url, HlsSrcConfig::default()).await?)` → `TsDemuxElement` → decoders. **Variant selection** is at construction (`VariantSelect::{Best, Lowest, MaxHeight, MaxBandwidth, Named}`), among the variants whose `CODECS` the graph can decode (`with_codecs`, default H.264 + AAC); a different variant can be a different codec, so switching is a rebuild, and the menu is posted as a `StreamCollection` (and available before start as `variants()`). **Live**: joins `with_live_edge` segments (default 3) back from the end (`with_start(HlsStart::Beginning)` plays a still-growing recording from its first segment instead), reloads one segment duration after a load that brought something new and half a target duration after one that did not (`with_reload_interval` overrides), and ends at `#EXT-X-ENDLIST`. One segment is downloaded ahead of the one being fed to the pipeline — one, because a download does not slow down for the pipeline, so memory use is bounded at two segments. `#EXT-X-DISCONTINUITY` — and any skip the source itself had to make — flags the next buffer `DISCONT`, which `TsDemuxElement` re-anchors on. A source that falls out of the window takes up at the oldest segment still listed, or — `with_rejoin(HlsRejoin::LiveEdge)`, what a viewer wants after a long pause — near the live edge; and one that was not read from for longer than its playlist lasts reloads the playlist before asking for anything it listed. A segment that cannot be fetched is retried (`with_segment_retries`), then skipped with a bus warning on a live stream and fatal on demand; a failing reload backs off and keeps trying, for as long as `with_stream_timeout` allows (default: forever). `with_url_refresher` is called for a new playlist URL when a reload is refused (401/403) — signed URLs expire. `control()` → `HlsSrcHandle`: variant, media sequence, segments fetched/skipped/retried, reloads, bytes, bit rate, and `live_latency()` from `EXT-X-PROGRAM-DATE-TIME`. `#EXT-X-DATERANGE` goes to the bus as a `Tag` (`hls-daterange/<ATTRIBUTE>`) for the application to interpret. **Not yet**: seeking (#346), low-latency parts (#347), fMP4 segments (#348); encrypted playlists are refused by name. `examples/65_hls_play.rs` |
+| `m3u8` (module, no feature) | The playlist parser `HlsSrc` uses, public on its own: `m3u8::parse(text)` → `Playlist::{Master, Media}`. URIs are returned as written — resolving them against the playlist's URL is the caller's. Unknown tags are kept (`vendor`), not dropped: what a service adds is the application's to read |
 
 ## Streaming output — `elements::streaming`
 

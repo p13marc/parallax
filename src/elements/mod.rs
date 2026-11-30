@@ -360,3 +360,8 @@ pub use streaming::{
     DashAdaptationSet, DashConfig, DashRepresentation, DashSink, DashStats, HlsConfig, HlsSink,
     HlsStats, HlsVariant, SegmentBoundaryDetector, SegmentInfo, SegmentWriter,
 };
+#[cfg(feature = "hls")]
+pub use streaming::{
+    HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, HlsVariantInfo, UrlRefresher,
+    VariantSelect,
+};

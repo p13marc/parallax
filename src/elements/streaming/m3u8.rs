@@ -1,0 +1,954 @@
+//! M3U8 playlists, read (#345).
+//!
+//! [`HlsSink`](super::HlsSink) writes these; this is the other direction, and
+//! what an HLS client is built on. Hand-rolled on purpose: the format is
+//! line-oriented and small, the writer next door already owns its
+//! vocabulary, and a playlist written by `HlsSink` and read back here is
+//! test coverage neither would have alone.
+//!
+//! It is a **parser, not a policy**. A playlist using something the client
+//! cannot play — encrypted segments, fragmented-MP4 with an `EXT-X-MAP` — is
+//! parsed faithfully, and [`MediaPlaylist::unsupported`] says what the
+//! obstacle is; refusing to play it is the client's decision, with a reason
+//! it can show. Tags this module does not know are ignored, as RFC 8216 §4.1
+//! requires, except vendor tags (`#EXT-X-TWITCH-…` and the like), which are
+//! kept verbatim on the segment or playlist they belong to: they are how a
+//! service says things the standard has no tag for.
+//!
+//! URIs are returned **as written**. Resolving a relative one needs the URL
+//! the playlist was actually served from — after redirects — which the
+//! parser does not have.
+//!
+//! No feature gate and no dependencies: it is text in, structs out.
+
+use crate::error::{Error, Result};
+
+/// A parsed playlist: one or the other, decided by what it contains.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Playlist {
+    /// A multivariant ("master") playlist: a menu of renditions.
+    Master(MasterPlaylist),
+    /// A media playlist: the segments of one rendition.
+    Media(MediaPlaylist),
+}
+
+/// A multivariant playlist (RFC 8216 §4.3.4).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MasterPlaylist {
+    /// The variants, in playlist order.
+    pub variants: Vec<Variant>,
+    /// `EXT-X-MEDIA` alternate renditions.
+    pub renditions: Vec<Rendition>,
+    /// `EXT-X-SESSION-DATA` entries as `(DATA-ID, VALUE or URI)`.
+    pub session_data: Vec<(String, String)>,
+    /// Vendor tags that are not attached to a variant, as `(name, value)`.
+    pub vendor: Vec<(String, String)>,
+}
+
+/// One `EXT-X-STREAM-INF` entry: a rendition of the whole presentation.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Variant {
+    /// The media playlist, as written.
+    pub uri: String,
+    /// `BANDWIDTH`: peak bits per second.
+    pub bandwidth: u64,
+    /// `AVERAGE-BANDWIDTH`.
+    pub average_bandwidth: Option<u64>,
+    /// `RESOLUTION` as `(width, height)`.
+    pub resolution: Option<(u32, u32)>,
+    /// `FRAME-RATE`.
+    pub frame_rate: Option<f64>,
+    /// `CODECS`, split: `["avc1.64002A", "mp4a.40.2"]`.
+    pub codecs: Vec<String>,
+    /// `VIDEO` group id.
+    pub video: Option<String>,
+    /// `AUDIO` group id.
+    pub audio: Option<String>,
+}
+
+impl Variant {
+    /// The human name of this variant: the `NAME` of the `EXT-X-MEDIA` entry
+    /// its `VIDEO` group points at (`"1080p60 (source)"`), when there is one.
+    pub fn name<'a>(&self, master: &'a MasterPlaylist) -> Option<&'a str> {
+        let group = self.video.as_deref()?;
+        master
+            .renditions
+            .iter()
+            .find(|r| r.media_type == "VIDEO" && r.group_id == group)
+            .map(|r| r.name.as_str())
+    }
+
+    /// Whether every codec this variant declares starts with one of
+    /// `prefixes` (`["avc1", "mp4a"]`). A variant that declares none is
+    /// taken at its word: there is nothing to refuse it on.
+    pub fn uses_only(&self, prefixes: &[&str]) -> bool {
+        self.codecs
+            .iter()
+            .all(|codec| prefixes.iter().any(|p| codec.starts_with(p)))
+    }
+
+    /// Whether this variant says it has sound and no picture: it declares
+    /// codecs, every one of them an audio codec, and no resolution. A
+    /// variant that declares nothing is not assumed to be anything.
+    ///
+    /// Services list one beside the video variants (a radio mode), and it
+    /// is always the lowest bandwidth — so "the lowest quality" has to know
+    /// not to mean it.
+    pub fn is_audio_only(&self) -> bool {
+        const AUDIO: [&str; 7] = ["mp4a", "ac-3", "ec-3", "opus", "Opus", "fLaC", "alac"];
+        self.resolution.is_none()
+            && !self.codecs.is_empty()
+            && self
+                .codecs
+                .iter()
+                .all(|codec| AUDIO.iter().any(|p| codec.starts_with(p)))
+    }
+}
+
+/// One `EXT-X-MEDIA` entry: an alternate rendition.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Rendition {
+    /// `TYPE`: `AUDIO`, `VIDEO`, `SUBTITLES` or `CLOSED-CAPTIONS`.
+    pub media_type: String,
+    /// `GROUP-ID`.
+    pub group_id: String,
+    /// `NAME`.
+    pub name: String,
+    /// `URI`, as written; absent when the rendition is muxed into the
+    /// variant itself.
+    pub uri: Option<String>,
+    /// `LANGUAGE`.
+    pub language: Option<String>,
+    /// `DEFAULT=YES`.
+    pub default: bool,
+    /// `AUTOSELECT=YES`.
+    pub autoselect: bool,
+}
+
+/// `EXT-X-PLAYLIST-TYPE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistType {
+    /// Segments are only ever appended.
+    Event,
+    /// The playlist will not change.
+    Vod,
+}
+
+/// A media playlist (RFC 8216 §4.3.3).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MediaPlaylist {
+    /// `EXT-X-VERSION`.
+    pub version: u32,
+    /// `EXT-X-TARGETDURATION` in seconds: an upper bound on every segment,
+    /// and what the reload cadence is derived from.
+    pub target_duration: f64,
+    /// `EXT-X-MEDIA-SEQUENCE`: the sequence number of the first segment
+    /// listed. A live window slides by raising it.
+    pub media_sequence: u64,
+    /// `EXT-X-DISCONTINUITY-SEQUENCE`.
+    pub discontinuity_sequence: u64,
+    /// `EXT-X-ENDLIST`: no more segments are coming.
+    pub end_list: bool,
+    /// `EXT-X-PLAYLIST-TYPE`.
+    pub playlist_type: Option<PlaylistType>,
+    /// The segments, in order.
+    pub segments: Vec<Segment>,
+    /// `EXT-X-DATERANGE` entries, each its attribute list.
+    pub date_ranges: Vec<Vec<(String, String)>>,
+    /// Vendor tags that precede no segment — after the last one, usually —
+    /// as `(name, value)`. This is where `#EXT-X-TWITCH-PREFETCH` lands.
+    pub vendor: Vec<(String, String)>,
+}
+
+/// Why a client that plays plain MPEG-TS cannot play a playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unsupported {
+    /// Segments are encrypted (`EXT-X-KEY` with this `METHOD`).
+    Encrypted(String),
+    /// Segments are fragmented MP4 (`EXT-X-MAP`), not MPEG-TS.
+    FragmentedMp4,
+}
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encrypted(method) => {
+                write!(f, "segments are encrypted (EXT-X-KEY METHOD={method})")
+            }
+            Self::FragmentedMp4 => {
+                f.write_str("segments are fragmented MP4 (EXT-X-MAP), not MPEG-TS")
+            }
+        }
+    }
+}
+
+impl MediaPlaylist {
+    /// The total duration of the listed segments, in seconds.
+    pub fn duration(&self) -> f64 {
+        self.segments.iter().map(|s| s.duration).sum()
+    }
+
+    /// The sequence number one past the last listed segment.
+    pub fn end_sequence(&self) -> u64 {
+        self.media_sequence + self.segments.len() as u64
+    }
+
+    /// The segment with this sequence number, if it is still listed.
+    pub fn segment(&self, sequence: u64) -> Option<&Segment> {
+        let index = sequence.checked_sub(self.media_sequence)?;
+        self.segments.get(usize::try_from(index).ok()?)
+    }
+
+    /// What stands between this playlist and an MPEG-TS client, if anything.
+    pub fn unsupported(&self) -> Option<Unsupported> {
+        self.segments.iter().find_map(|s| {
+            if let Some(method) = s.key_method.as_deref().filter(|m| *m != "NONE") {
+                return Some(Unsupported::Encrypted(method.to_string()));
+            }
+            s.map_uri.as_ref().map(|_| Unsupported::FragmentedMp4)
+        })
+    }
+}
+
+/// One media segment.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Segment {
+    /// The segment, as written.
+    pub uri: String,
+    /// `EXTINF` duration in seconds.
+    pub duration: f64,
+    /// `EXTINF` title, when not empty.
+    pub title: Option<String>,
+    /// This segment's media sequence number.
+    pub sequence: u64,
+    /// `EXT-X-DISCONTINUITY` precedes it: its timestamps, and possibly its
+    /// streams, have nothing to do with the segment before.
+    pub discontinuity: bool,
+    /// `EXT-X-PROGRAM-DATE-TIME` of its first sample, as nanoseconds since
+    /// the Unix epoch. Carried forward from an earlier segment's tag by
+    /// adding the durations in between, as §4.3.2.6 says a client should.
+    pub program_date_time: Option<u64>,
+    /// `EXT-X-BYTERANGE` as `(length, offset)`.
+    pub byte_range: Option<(u64, u64)>,
+    /// The `METHOD` of the `EXT-X-KEY` in force (`"NONE"` included).
+    pub key_method: Option<String>,
+    /// The `URI` of the `EXT-X-MAP` in force.
+    pub map_uri: Option<String>,
+    /// Vendor tags that precede it, as `(name, value)`.
+    pub vendor: Vec<(String, String)>,
+}
+
+/// Parse a playlist.
+///
+/// It is a master playlist if it has any `EXT-X-STREAM-INF`, a media
+/// playlist otherwise. The text must begin with `#EXTM3U`.
+pub fn parse(text: &str) -> Result<Playlist> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    match lines.next() {
+        // A byte-order mark in front of the tag is tolerated; some origin
+        // servers write one.
+        Some(first) if first.trim_start_matches('\u{feff}').starts_with("#EXTM3U") => {}
+        _ => {
+            return Err(Error::Parse(
+                "not an M3U8 playlist: it does not begin with #EXTM3U".into(),
+            ));
+        }
+    }
+
+    let lines: Vec<&str> = lines.collect();
+    if lines.iter().any(|l| l.starts_with("#EXT-X-STREAM-INF:")) {
+        Ok(Playlist::Master(parse_master(&lines)))
+    } else {
+        Ok(Playlist::Media(parse_media(&lines)?))
+    }
+}
+
+/// `#EXT-X-FOO:value` → `("EXT-X-FOO", "value")`; a tag with no value has an
+/// empty one. `None` for a comment or a URI.
+fn tag(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("#EXT")?;
+    let (name, value) = match rest.split_once(':') {
+        Some((name, value)) => (name, value),
+        None => (rest, ""),
+    };
+    // `name` lost its `#EXT` to `strip_prefix`; give the caller the tag as
+    // it is spelled, minus the `#`.
+    let whole = &line[1..4 + name.len()];
+    Some((whole, value))
+}
+
+/// Whether a tag is a vendor extension: `EXT-X-` followed by a name this
+/// module does not define. Standard tags it does not *handle* are ignored;
+/// these are kept.
+fn is_vendor(name: &str) -> bool {
+    const STANDARD: &[&str] = &[
+        "EXT-X-VERSION",
+        "EXT-X-TARGETDURATION",
+        "EXT-X-MEDIA-SEQUENCE",
+        "EXT-X-DISCONTINUITY-SEQUENCE",
+        "EXT-X-ENDLIST",
+        "EXT-X-PLAYLIST-TYPE",
+        "EXT-X-I-FRAMES-ONLY",
+        "EXT-X-DISCONTINUITY",
+        "EXT-X-PROGRAM-DATE-TIME",
+        "EXT-X-BYTERANGE",
+        "EXT-X-KEY",
+        "EXT-X-MAP",
+        "EXT-X-DATERANGE",
+        "EXT-X-GAP",
+        "EXT-X-BITRATE",
+        "EXT-X-PART",
+        "EXT-X-PART-INF",
+        "EXT-X-PRELOAD-HINT",
+        "EXT-X-RENDITION-REPORT",
+        "EXT-X-SERVER-CONTROL",
+        "EXT-X-SKIP",
+        "EXT-X-START",
+        "EXT-X-INDEPENDENT-SEGMENTS",
+        "EXT-X-DEFINE",
+        "EXT-X-MEDIA",
+        "EXT-X-STREAM-INF",
+        "EXT-X-I-FRAME-STREAM-INF",
+        "EXT-X-SESSION-DATA",
+        "EXT-X-SESSION-KEY",
+        "EXT-X-CONTENT-STEERING",
+    ];
+    name.starts_with("EXT-X-") && !STANDARD.contains(&name)
+}
+
+fn parse_master(lines: &[&str]) -> MasterPlaylist {
+    let mut master = MasterPlaylist::default();
+    let mut pending: Option<Variant> = None;
+
+    for line in lines {
+        let Some((name, value)) = tag(line) else {
+            // A URI line belongs to the STREAM-INF before it; anything else
+            // that is not a tag is a comment.
+            if !line.starts_with('#')
+                && let Some(mut variant) = pending.take()
+            {
+                variant.uri = line.to_string();
+                master.variants.push(variant);
+            }
+            continue;
+        };
+        match name {
+            "EXT-X-STREAM-INF" => {
+                let attrs = attributes(value);
+                let get = |key: &str| attr(&attrs, key);
+                pending = Some(Variant {
+                    uri: String::new(),
+                    bandwidth: get("BANDWIDTH").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    average_bandwidth: get("AVERAGE-BANDWIDTH").and_then(|v| v.parse().ok()),
+                    resolution: get("RESOLUTION").and_then(|v| {
+                        let (w, h) = v.split_once(['x', 'X'])?;
+                        Some((w.parse().ok()?, h.parse().ok()?))
+                    }),
+                    frame_rate: get("FRAME-RATE").and_then(|v| v.parse().ok()),
+                    codecs: get("CODECS")
+                        .map(|v| v.split(',').map(|c| c.trim().to_string()).collect())
+                        .unwrap_or_default(),
+                    video: get("VIDEO").map(str::to_string),
+                    audio: get("AUDIO").map(str::to_string),
+                });
+            }
+            "EXT-X-MEDIA" => {
+                let attrs = attributes(value);
+                let get = |key: &str| attr(&attrs, key);
+                master.renditions.push(Rendition {
+                    media_type: get("TYPE").unwrap_or_default().to_string(),
+                    group_id: get("GROUP-ID").unwrap_or_default().to_string(),
+                    name: get("NAME").unwrap_or_default().to_string(),
+                    uri: get("URI").map(str::to_string),
+                    language: get("LANGUAGE").map(str::to_string),
+                    default: get("DEFAULT") == Some("YES"),
+                    autoselect: get("AUTOSELECT") == Some("YES"),
+                });
+            }
+            "EXT-X-SESSION-DATA" => {
+                let attrs = attributes(value);
+                if let Some(id) = attr(&attrs, "DATA-ID") {
+                    let data = attr(&attrs, "VALUE")
+                        .or_else(|| attr(&attrs, "URI"))
+                        .unwrap_or_default();
+                    master.session_data.push((id.to_string(), data.to_string()));
+                }
+            }
+            other if is_vendor(other) => {
+                master.vendor.push((other.to_string(), value.to_string()));
+            }
+            _ => {}
+        }
+    }
+    master
+}
+
+fn parse_media(lines: &[&str]) -> Result<MediaPlaylist> {
+    let mut playlist = MediaPlaylist {
+        version: 1,
+        ..Default::default()
+    };
+    // State that applies to the *next* segment.
+    let mut next = Segment::default();
+    let mut have_inf = false;
+    // State that persists across segments until changed.
+    let mut key_method: Option<String> = None;
+    let mut map_uri: Option<String> = None;
+    // The date-time the next segment starts at, when one has been stated:
+    // set by a tag, then advanced by each segment's duration.
+    let mut clock: Option<u64> = None;
+    // BYTERANGE without an offset continues from the previous range's end.
+    let mut next_range_offset = 0u64;
+
+    for line in lines {
+        let Some((name, value)) = tag(line) else {
+            if line.starts_with('#') {
+                continue; // a comment
+            }
+            // A URI line: the segment is complete.
+            let mut segment = std::mem::take(&mut next);
+            segment.uri = line.to_string();
+            segment.sequence = playlist.media_sequence + playlist.segments.len() as u64;
+            segment.key_method = key_method.clone();
+            segment.map_uri = map_uri.clone();
+            segment.program_date_time = clock;
+            if let Some(start) = clock {
+                // Saturating: the duration is the playlist's, and a float
+                // cast to an integer is as large as the playlist likes.
+                clock = Some(start.saturating_add((segment.duration * 1e9) as u64));
+            }
+            if !have_inf {
+                // RFC 8216 requires an EXTINF per segment; a URI without one
+                // is taken as a segment of unknown (zero) duration rather
+                // than dropped — dropping it would renumber every segment
+                // after it.
+                segment.duration = 0.0;
+            }
+            have_inf = false;
+            playlist.segments.push(segment);
+            continue;
+        };
+        match name {
+            "EXTINF" => {
+                let (duration, title) = value.split_once(',').unwrap_or((value, ""));
+                next.duration = seconds(duration);
+                next.title = Some(title.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string);
+                have_inf = true;
+            }
+            "EXT-X-VERSION" => playlist.version = value.trim().parse().unwrap_or(1),
+            "EXT-X-TARGETDURATION" => {
+                playlist.target_duration = seconds(value);
+            }
+            "EXT-X-MEDIA-SEQUENCE" => {
+                playlist.media_sequence = value.trim().parse().unwrap_or(0);
+            }
+            "EXT-X-DISCONTINUITY-SEQUENCE" => {
+                playlist.discontinuity_sequence = value.trim().parse().unwrap_or(0);
+            }
+            "EXT-X-ENDLIST" => playlist.end_list = true,
+            "EXT-X-PLAYLIST-TYPE" => {
+                playlist.playlist_type = match value.trim() {
+                    "VOD" => Some(PlaylistType::Vod),
+                    "EVENT" => Some(PlaylistType::Event),
+                    _ => None,
+                };
+            }
+            "EXT-X-DISCONTINUITY" => next.discontinuity = true,
+            "EXT-X-PROGRAM-DATE-TIME" => {
+                if let Some(time) = parse_date_time(value.trim()) {
+                    clock = Some(time);
+                }
+            }
+            "EXT-X-BYTERANGE" => {
+                let (len, offset) = match value.trim().split_once('@') {
+                    Some((len, offset)) => (len.parse().ok(), offset.parse().ok()),
+                    None => (value.trim().parse().ok(), Some(next_range_offset)),
+                };
+                // A range of nothing, or one that runs off the end of the
+                // number line, names no bytes that could be asked for. These
+                // are a remote server's numbers: checked, not trusted.
+                let end = match (len, offset) {
+                    (Some(len), Some(offset)) if len > 0 => offset.checked_add(len),
+                    _ => None,
+                };
+                let (Some(len), Some(offset), Some(end)) = (len, offset, end) else {
+                    return Err(Error::Element(format!(
+                        "M3U8: EXT-X-BYTERANGE:{} is not a byte range",
+                        value.trim()
+                    )));
+                };
+                next.byte_range = Some((len, offset));
+                next_range_offset = end;
+            }
+            "EXT-X-KEY" => {
+                let attrs = attributes(value);
+                key_method = attr(&attrs, "METHOD").map(str::to_string);
+            }
+            "EXT-X-MAP" => {
+                let attrs = attributes(value);
+                map_uri = attr(&attrs, "URI").map(str::to_string);
+            }
+            "EXT-X-DATERANGE" => playlist.date_ranges.push(
+                attributes(value)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+            other if is_vendor(other) => next.vendor.push((other.to_string(), value.to_string())),
+            _ => {}
+        }
+    }
+    // Vendor tags after the last segment belong to the playlist.
+    playlist.vendor = next.vendor;
+    Ok(playlist)
+}
+
+/// Split an attribute list — `KEY=VALUE,KEY="quoted, with commas"` — into
+/// pairs, unquoting the values. Malformed pieces are skipped.
+fn attributes(list: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = list.trim();
+    while !rest.is_empty() {
+        let Some((key, after)) = rest.split_once('=') else {
+            break;
+        };
+        let key = key.trim();
+        let (value, tail) = if let Some(quoted) = after.strip_prefix('"') {
+            match quoted.split_once('"') {
+                Some((value, tail)) => (value, tail),
+                None => (quoted, ""), // unterminated: take what there is
+            }
+        } else {
+            match after.split_once(',') {
+                Some((value, tail)) => {
+                    out.push((key, value.trim()));
+                    rest = tail.trim_start();
+                    continue;
+                }
+                None => (after.trim(), ""),
+            }
+        };
+        out.push((key, value));
+        rest = tail.trim_start().trim_start_matches(',').trim_start();
+    }
+    out
+}
+
+fn attr<'a>(attrs: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// An ISO 8601 / RFC 3339 date-time → nanoseconds since the Unix epoch.
+///
+/// A duration in seconds, as a playlist states it — or zero, when what it
+/// states is not a length of time.
+///
+/// `"inf"` and `"NaN"` both parse as an `f64`, and so does `-3`. These
+/// numbers end up in arithmetic and in `Duration`s (whose constructor
+/// panics on all three), and they are a remote server's to choose: a
+/// playlist must not be able to stop the client by claiming a segment
+/// lasts for ever. Zero is what a missing `EXTINF` already means.
+fn seconds(text: &str) -> f64 {
+    match text.trim().parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => value,
+        _ => 0.0,
+    }
+}
+
+/// `2026-11-30T12:34:56.789Z`, with `Z`, `+01:00` or `+0100`. A time before
+/// 1970 or one that does not parse is `None` — a client that cannot place a
+/// segment in wall-clock time simply reports no latency.
+pub fn parse_date_time(text: &str) -> Option<u64> {
+    let (date, time) = text.split_once(['T', 't', ' '])?;
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    // Split the zone off the time of day.
+    let (clock, offset_seconds) = if let Some(clock) = time.strip_suffix(['Z', 'z']) {
+        (clock, 0i64)
+    } else if let Some(at) = time.rfind(['+', '-']) {
+        let (clock, zone) = time.split_at(at);
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let digits: String = zone[1..].chars().filter(char::is_ascii_digit).collect();
+        if digits.len() < 2 {
+            return None;
+        }
+        let hours: i64 = digits[..2].parse().ok()?;
+        let minutes: i64 = digits.get(2..4).and_then(|m| m.parse().ok()).unwrap_or(0);
+        (clock, sign * (hours * 3600 + minutes * 60))
+    } else {
+        (time, 0)
+    };
+
+    let mut parts = clock.split(':');
+    let hour: i64 = parts.next()?.parse().ok()?;
+    let minute: i64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next().unwrap_or("0").parse().ok()?;
+    if hour > 23 || minute > 59 || !(0.0..61.0).contains(&seconds) {
+        return None;
+    }
+
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let whole = days * 86_400 + hour * 3600 + minute * 60 - offset_seconds;
+    let nanos = whole as f64 * 1e9 + seconds * 1e9;
+    (nanos >= 0.0).then_some(nanos as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media(text: &str) -> MediaPlaylist {
+        match parse(text).unwrap() {
+            Playlist::Media(m) => m,
+            other => panic!("expected a media playlist, got {other:?}"),
+        }
+    }
+
+    fn master(text: &str) -> MasterPlaylist {
+        match parse(text).unwrap() {
+            Playlist::Master(m) => m,
+            other => panic!("expected a master playlist, got {other:?}"),
+        }
+    }
+
+    /// RFC 8216 §8.1, the simplest playlist there is.
+    #[test]
+    fn the_rfc_simple_media_playlist() {
+        let p = media(
+            "#EXTM3U\n\
+             #EXT-X-TARGETDURATION:10\n\
+             #EXT-X-VERSION:3\n\
+             #EXTINF:9.009,\n\
+             http://media.example.com/first.ts\n\
+             #EXTINF:9.009,\n\
+             http://media.example.com/second.ts\n\
+             #EXTINF:3.003,\n\
+             http://media.example.com/third.ts\n\
+             #EXT-X-ENDLIST\n",
+        );
+        assert_eq!(p.version, 3);
+        assert_eq!(p.target_duration, 10.0);
+        assert!(p.end_list);
+        assert_eq!(p.segments.len(), 3);
+        assert_eq!(p.segments[2].uri, "http://media.example.com/third.ts");
+        assert_eq!(p.segments[2].duration, 3.003);
+        assert_eq!(p.segments[2].sequence, 2);
+        assert!((p.duration() - 21.021).abs() < 1e-9);
+        assert_eq!(p.unsupported(), None);
+    }
+
+    /// RFC 8216 §8.2: a live window. The first segment listed is 2680, and
+    /// nothing says the stream has ended.
+    #[test]
+    fn the_rfc_live_playlist_counts_from_its_media_sequence() {
+        let p = media(
+            "#EXTM3U\n\
+             #EXT-X-VERSION:3\n\
+             #EXT-X-TARGETDURATION:8\n\
+             #EXT-X-MEDIA-SEQUENCE:2680\n\
+             \n\
+             #EXTINF:7.975,\n\
+             https://priv.example.com/fileSequence2680.ts\n\
+             #EXTINF:7.941,\n\
+             https://priv.example.com/fileSequence2681.ts\n\
+             #EXTINF:7.975,\n\
+             https://priv.example.com/fileSequence2682.ts\n",
+        );
+        assert!(!p.end_list);
+        assert_eq!(p.media_sequence, 2680);
+        assert_eq!(p.end_sequence(), 2683);
+        assert_eq!(p.segments[1].sequence, 2681);
+        assert_eq!(p.segment(2682).unwrap().uri, p.segments[2].uri);
+        assert!(p.segment(2679).is_none(), "slid out of the window");
+        assert!(p.segment(2683).is_none(), "not published yet");
+    }
+
+    /// RFC 8216 §8.4, with the attributes real services add.
+    #[test]
+    fn a_master_playlist_lists_its_variants() {
+        let m = master(
+            "#EXTM3U\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=1280000,AVERAGE-BANDWIDTH=1000000\n\
+             http://example.com/low.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2560000,RESOLUTION=1280x720,FRAME-RATE=29.97,CODECS=\"avc1.4d401f,mp4a.40.2\"\n\
+             mid/index.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=65000,CODECS=\"mp4a.40.5\"\n\
+             http://example.com/audio-only.m3u8\n",
+        );
+        assert_eq!(m.variants.len(), 3);
+        assert_eq!(m.variants[0].bandwidth, 1_280_000);
+        assert_eq!(m.variants[0].average_bandwidth, Some(1_000_000));
+        assert!(m.variants[0].codecs.is_empty());
+        let mid = &m.variants[1];
+        assert_eq!(mid.uri, "mid/index.m3u8", "URIs are returned as written");
+        assert_eq!(mid.resolution, Some((1280, 720)));
+        assert_eq!(mid.frame_rate, Some(29.97));
+        assert_eq!(mid.codecs, ["avc1.4d401f", "mp4a.40.2"]);
+        assert!(mid.uses_only(&["avc1", "mp4a"]));
+        assert!(!mid.uses_only(&["hvc1", "mp4a"]));
+        assert!(
+            m.variants[0].uses_only(&["avc1"]),
+            "no CODECS: taken at its word"
+        );
+    }
+
+    /// What Twitch's usher serves: a variant's human name lives on an
+    /// `EXT-X-MEDIA` entry its `VIDEO` group points at, the quoted values
+    /// contain commas, and there are vendor tags at the top.
+    #[test]
+    fn a_twitch_shaped_master_playlist() {
+        let m = master(
+            "#EXTM3U\n\
+             #EXT-X-TWITCH-INFO:NODE=\"video-edge-abc.fra05\",MANIFEST-NODE-TYPE=\"weaver_cluster\",SERVER-TIME=\"1764500000.12\",STREAM-TIME=\"4321.5\"\n\
+             #EXT-X-SESSION-DATA:DATA-ID=\"NAME\",VALUE=\"some channel, live\"\n\
+             #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"chunked\",NAME=\"1080p60 (source)\",AUTOSELECT=YES,DEFAULT=YES\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=8534030,RESOLUTION=1920x1080,CODECS=\"avc1.64002A,mp4a.40.2\",VIDEO=\"chunked\",FRAME-RATE=60.000\n\
+             https://video-weaver.fra05.hls.ttvnw.net/v1/playlist/chunked.m3u8\n\
+             #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"720p60\",NAME=\"720p60\",AUTOSELECT=YES,DEFAULT=YES\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS=\"avc1.4D401F,mp4a.40.2\",VIDEO=\"720p60\",FRAME-RATE=60.000\n\
+             https://video-weaver.fra05.hls.ttvnw.net/v1/playlist/720p60.m3u8\n\
+             #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"audio_only\",NAME=\"audio_only\",AUTOSELECT=NO,DEFAULT=NO\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS=\"mp4a.40.2\",VIDEO=\"audio_only\"\n\
+             https://video-weaver.fra05.hls.ttvnw.net/v1/playlist/audio_only.m3u8\n",
+        );
+        assert_eq!(m.variants.len(), 3);
+        assert_eq!(m.variants[0].name(&m), Some("1080p60 (source)"));
+        assert_eq!(m.variants[1].name(&m), Some("720p60"));
+        assert_eq!(m.variants[1].resolution, Some((1280, 720)));
+        assert_eq!(m.variants[2].resolution, None);
+        assert_eq!(
+            m.session_data,
+            [("NAME".to_string(), "some channel, live".to_string())],
+            "a comma inside quotes is not a separator"
+        );
+        assert_eq!(m.vendor.len(), 1);
+        assert_eq!(m.vendor[0].0, "EXT-X-TWITCH-INFO");
+        assert!(m.renditions[0].default && !m.renditions[2].default);
+    }
+
+    /// A live Twitch media playlist: date-times, an ad break behind a
+    /// discontinuity, a date range marking it, and prefetch tags at the end.
+    #[test]
+    fn a_twitch_shaped_media_playlist() {
+        let p = media(
+            "#EXTM3U\n\
+             #EXT-X-VERSION:3\n\
+             #EXT-X-TARGETDURATION:6\n\
+             #EXT-X-MEDIA-SEQUENCE:21370\n\
+             #EXT-X-TWITCH-LIVE-SEQUENCE:21370\n\
+             #EXT-X-TWITCH-ELAPSED-SECS:42740.000\n\
+             #EXT-X-TWITCH-TOTAL-SECS:42756.000\n\
+             #EXT-X-DATERANGE:ID=\"source-1764500000\",CLASS=\"timestamp\",START-DATE=\"2026-11-30T10:53:20.000Z\",END-ON-NEXT=YES,X-SERVER-TIME=\"1764500012.00\"\n\
+             #EXT-X-PROGRAM-DATE-TIME:2026-11-30T10:53:20.000Z\n\
+             #EXTINF:2.000,live\n\
+             https://edge.example/v1/segment/a.ts\n\
+             #EXTINF:2.000,live\n\
+             https://edge.example/v1/segment/b.ts\n\
+             #EXT-X-DISCONTINUITY\n\
+             #EXT-X-DATERANGE:ID=\"stitched-ad-1764500004-1\",CLASS=\"twitch-stitched-ad\",START-DATE=\"2026-11-30T10:53:24.000Z\",DURATION=30.000,X-TV-TWITCH-AD-ROLL-TYPE=\"MIDROLL\"\n\
+             #EXT-X-PROGRAM-DATE-TIME:2026-11-30T10:53:24.000Z\n\
+             #EXTINF:2.002,Amazon|9876543210\n\
+             https://edge.example/v1/segment/ad-1.ts\n\
+             #EXT-X-TWITCH-PREFETCH:https://edge.example/v1/segment/c.ts\n\
+             #EXT-X-TWITCH-PREFETCH:https://edge.example/v1/segment/d.ts\n",
+        );
+        assert_eq!(p.media_sequence, 21370);
+        assert_eq!(p.segments.len(), 3);
+        assert!(!p.end_list);
+
+        let epoch = parse_date_time("2026-11-30T10:53:20.000Z").unwrap();
+        assert_eq!(p.segments[0].program_date_time, Some(epoch));
+        assert_eq!(
+            p.segments[1].program_date_time,
+            Some(epoch + 2_000_000_000),
+            "carried forward by the segment before it"
+        );
+        assert_eq!(p.segments[2].program_date_time, Some(epoch + 4_000_000_000));
+
+        assert!(!p.segments[1].discontinuity);
+        assert!(
+            p.segments[2].discontinuity,
+            "the ad is behind a discontinuity"
+        );
+        assert_eq!(p.segments[2].title.as_deref(), Some("Amazon|9876543210"));
+        assert_eq!(p.segments[0].title.as_deref(), Some("live"));
+
+        // Vendor tags stay with what they precede; the standard tags they
+        // sit between are not swallowed.
+        assert_eq!(p.segments[0].vendor.len(), 3);
+        assert_eq!(p.segments[0].vendor[0].0, "EXT-X-TWITCH-LIVE-SEQUENCE");
+        assert_eq!(
+            p.vendor,
+            [
+                (
+                    "EXT-X-TWITCH-PREFETCH".to_string(),
+                    "https://edge.example/v1/segment/c.ts".to_string()
+                ),
+                (
+                    "EXT-X-TWITCH-PREFETCH".to_string(),
+                    "https://edge.example/v1/segment/d.ts".to_string()
+                ),
+            ]
+        );
+
+        assert_eq!(p.date_ranges.len(), 2);
+        let ad = &p.date_ranges[1];
+        assert!(ad.contains(&("CLASS".to_string(), "twitch-stitched-ad".to_string())));
+        assert!(ad.contains(&("DURATION".to_string(), "30.000".to_string())));
+    }
+
+    /// Things an MPEG-TS client cannot play are parsed, and named.
+    #[test]
+    fn encryption_and_fragmented_mp4_are_reported_not_hidden() {
+        let encrypted = media(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.example/k1\",IV=0x0123\n\
+             #EXTINF:6.0,\nseg1.ts\n#EXTINF:6.0,\nseg2.ts\n",
+        );
+        assert_eq!(encrypted.segments[1].key_method.as_deref(), Some("AES-128"));
+        assert_eq!(
+            encrypted.unsupported(),
+            Some(Unsupported::Encrypted("AES-128".into()))
+        );
+        assert!(
+            encrypted
+                .unsupported()
+                .unwrap()
+                .to_string()
+                .contains("AES-128")
+        );
+
+        // METHOD=NONE says the segments are in the clear.
+        let clear = media(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:6.0,\nseg1.ts\n",
+        );
+        assert_eq!(clear.unsupported(), None);
+
+        let fmp4 = media(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n\
+             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg1.m4s\n",
+        );
+        assert_eq!(fmp4.segments[0].map_uri.as_deref(), Some("init.mp4"));
+        assert_eq!(fmp4.unsupported(), Some(Unsupported::FragmentedMp4));
+    }
+
+    /// A playlist is a remote server's text, and its numbers are whatever
+    /// the server likes. `inf` and `NaN` parse as floats, and a float that
+    /// reaches a `Duration` or an integer sum unexamined is a panic or an
+    /// overflow on somebody else's say-so.
+    #[test]
+    fn numbers_that_are_not_lengths_or_ranges_are_not_believed() {
+        let p = media(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:inf\n\
+             #EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00Z\n\
+             #EXTINF:inf,\na.ts\n#EXTINF:NaN,\nb.ts\n#EXTINF:-4,\nc.ts\n\
+             #EXTINF:1e300,\nd.ts\n#EXTINF:2.5,\ne.ts\n",
+        );
+        assert_eq!(p.target_duration, 0.0);
+        let durations: Vec<f64> = p.segments.iter().map(|s| s.duration).collect();
+        assert_eq!(durations, [0.0, 0.0, 0.0, 1e300, 2.5]);
+        assert!(p.duration().is_finite());
+        // The clock ran off the end of time at `d.ts`, and stayed there
+        // rather than wrapping round to 1970.
+        assert_eq!(p.segments[4].program_date_time, Some(u64::MAX));
+
+        // A range of nothing, and one past the end of the number line.
+        for range in ["0@0", "0", "5@18446744073709551615", "x@3", "7@"] {
+            let text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n#EXT-X-BYTERANGE:{range}\na.ts\n"
+            );
+            let error = parse(&text).unwrap_err().to_string();
+            assert!(error.contains("EXT-X-BYTERANGE"), "{range}: {error}");
+        }
+    }
+
+    #[test]
+    fn byte_ranges_continue_where_the_last_one_ended() {
+        let p = media(
+            "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:10\n\
+             #EXTINF:10,\n#EXT-X-BYTERANGE:1000@0\nall.ts\n\
+             #EXTINF:10,\n#EXT-X-BYTERANGE:1500\nall.ts\n\
+             #EXTINF:10,\n#EXT-X-BYTERANGE:500@9000\nall.ts\n",
+        );
+        assert_eq!(p.segments[0].byte_range, Some((1000, 0)));
+        assert_eq!(p.segments[1].byte_range, Some((1500, 1000)));
+        assert_eq!(p.segments[2].byte_range, Some((500, 9000)));
+    }
+
+    #[test]
+    fn what_is_not_a_playlist_is_refused_and_noise_is_tolerated() {
+        assert!(parse("").is_err());
+        assert!(parse("<html>404</html>").is_err());
+        assert!(parse("#EXTINF:5,\nseg.ts\n").is_err(), "no #EXTM3U");
+
+        // CRLF, a BOM, blank lines, comments, tags from the future.
+        let p = media(
+            "\u{feff}#EXTM3U\r\n\r\n# a comment\r\n#EXT-X-TARGETDURATION:4\r\n\
+             #EXT-X-SOMETHING-FROM-2031:WHATEVER=1\r\n#EXTINF:4.0,\r\nseg.ts\r\n#EXT-X-ENDLIST\r\n",
+        );
+        assert_eq!(p.segments.len(), 1);
+        assert_eq!(p.segments[0].uri, "seg.ts");
+        assert!(p.end_list);
+        // An unknown `EXT-X-` tag is a vendor tag: kept, never an error.
+        assert_eq!(p.segments[0].vendor.len(), 1);
+
+        // A playlist with no segments yet is a playlist.
+        let empty = media("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:7\n");
+        assert!(empty.segments.is_empty());
+        assert_eq!(empty.end_sequence(), 7);
+    }
+
+    #[test]
+    fn date_times_in_every_shape_a_server_writes() {
+        // 2026-11-30T00:00:00Z is 20 787 days after the epoch.
+        let midnight = 20_787u64 * 86_400 * 1_000_000_000;
+        assert_eq!(parse_date_time("2026-11-30T00:00:00Z"), Some(midnight));
+        assert_eq!(
+            parse_date_time("2026-11-30T00:00:01.5Z"),
+            Some(midnight + 1_500_000_000)
+        );
+        // The same instant, said from two other time zones.
+        assert_eq!(parse_date_time("2026-11-30T01:00:00+01:00"), Some(midnight));
+        assert_eq!(parse_date_time("2026-11-29T19:00:00-0500"), Some(midnight));
+        assert_eq!(parse_date_time("1970-01-01T00:00:00Z"), Some(0));
+        // A leap day, and the day after it.
+        let leap = parse_date_time("2024-02-29T12:00:00Z").unwrap();
+        let next = parse_date_time("2024-03-01T12:00:00Z").unwrap();
+        assert_eq!(next - leap, 86_400 * 1_000_000_000);
+
+        assert_eq!(parse_date_time("yesterday"), None);
+        assert_eq!(parse_date_time("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_date_time("1969-12-31T23:59:59Z"), None);
+    }
+
+    #[test]
+    fn attribute_lists_survive_quotes_commas_and_sloppiness() {
+        let attrs = attributes("A=1,B=\"x,y\",C=YES , D=\"unterminated");
+        assert_eq!(
+            attrs,
+            [
+                ("A", "1"),
+                ("B", "x,y"),
+                ("C", "YES"),
+                ("D", "unterminated")
+            ]
+        );
+        assert!(attributes("").is_empty());
+        assert_eq!(attributes("LONE"), []);
+    }
+}
