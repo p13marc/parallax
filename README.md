@@ -308,7 +308,7 @@ Default features are **empty** — everything below is opt-in.
 | `macros` | Plugin authoring proc-macros (`parallax-macros`) | — |
 | `cli` | `parallax-launch`, the gst-launch-style pipeline runner | — |
 | **Network** | | |
-| `http` | HTTP source/sink (ureq) | — |
+| `http` | HTTP client, source/sink (reqwest, rustls + ring) | — |
 | `websocket` | WebSocket source/sink (tungstenite) | — |
 | `zenoh` | Zenoh pub/sub + query elements | — |
 | `zenoh-unstable` | Reliability control + matching listeners (demand signalling) | — |

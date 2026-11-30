@@ -27,8 +27,10 @@ pub(super) fn register(f: &mut ElementFactory) {
     f.register("multicastsink", create_multicastsink);
     #[cfg(feature = "http")]
     {
-        f.register("httpsrc", create_httpsrc);
-        f.register("httpcachesrc", create_httpcachesrc);
+        // Async constructors (#341): opening an HTTP source *is* its first
+        // request, so these need `Pipeline::parse_async`, like `rtspsrc`.
+        f.register_async("httpsrc", |p| Box::pin(create_httpsrc(p)));
+        f.register_async("httpcachesrc", |p| Box::pin(create_httpcachesrc(p)));
         f.register("httpsink", create_httpsink);
     }
     #[cfg(feature = "websocket")]
@@ -142,26 +144,30 @@ fn create_multicastsink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> 
 }
 
 #[cfg(feature = "http")]
-fn create_httpsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
+async fn create_httpsrc(props: Props) -> Result<Box<DynAsyncElement<'static>>> {
+    use crate::element::AsyncSourceAdapter;
     use crate::elements::HttpSrc;
     let location = props.req_str("location")?;
-    let mut src = HttpSrc::new(location)?;
+    let mut src = HttpSrc::builder(location);
     if let Some(size) = props.get_usize("chunk-size")? {
         src = src.with_chunk_size(size);
     }
     if let Some(t) = props.get_ms("timeout-ms")? {
         src = src.with_timeout(t);
     }
-    Ok(DynAsyncElement::new_box(SourceAdapter::new(src)))
+    Ok(DynAsyncElement::new_box(AsyncSourceAdapter::new(
+        src.open().await?,
+    )))
 }
 
 #[cfg(feature = "http")]
-fn create_httpcachesrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
+async fn create_httpcachesrc(props: Props) -> Result<Box<DynAsyncElement<'static>>> {
+    use crate::element::AsyncSourceAdapter;
     use crate::elements::HttpCacheSrc;
     let location = props.req_str("location")?;
-    let mut src = HttpCacheSrc::new(location)?;
+    let mut src = HttpCacheSrc::builder(location);
     if let Some(path) = props.get_str("cache-file") {
-        src = src.with_cache_file(path)?;
+        src = src.with_cache_file(path);
     }
     if let Some(size) = props.get_usize("chunk-size")? {
         src = src.with_chunk_size(size);
@@ -169,7 +175,9 @@ fn create_httpcachesrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(t) = props.get_ms("timeout-ms")? {
         src = src.with_timeout(t);
     }
-    Ok(DynAsyncElement::new_box(SourceAdapter::new(src)))
+    Ok(DynAsyncElement::new_box(AsyncSourceAdapter::new(
+        src.open().await?,
+    )))
 }
 
 #[cfg(feature = "http")]
@@ -179,7 +187,11 @@ fn create_httpsink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let method = props
         .get_enum(
             "method",
-            &[("post", HttpMethod::Post), ("put", HttpMethod::Put)],
+            &[
+                ("post", HttpMethod::Post),
+                ("put", HttpMethod::Put),
+                ("patch", HttpMethod::Patch),
+            ],
         )?
         .unwrap_or(HttpMethod::Post);
     let mut sink = HttpSink::new(location, method)?;

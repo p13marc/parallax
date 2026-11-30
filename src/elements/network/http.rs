@@ -1,32 +1,42 @@
 //! HTTP source and sink elements.
 //!
-//! Provides HTTP-based data transfer using blocking I/O (`ureq`).
+//! - [`HttpSrc`]: streams the body of a `GET`, byte-seekable through `Range`
+//!   requests when the server honours them
+//! - [`HttpSink`]: sends each buffer as a `POST`/`PUT`/`PATCH`
 //!
-//! - [`HttpSrc`]: Fetches data from an HTTP endpoint (GET), byte-seekable
-//!   via `Range` requests when the server supports them
-//! - [`HttpSink`]: Posts data to an HTTP endpoint (POST/PUT)
+//! Both run on [`HttpClient`] (#341), and neither blocks a runtime worker:
+//! `HttpSrc` is an [`AsyncSource`] — add it with
+//! `pipeline.add_async_source` — and its waits are bounded, so `stop()` and a
+//! seek are seen within a tenth of a second however silent the server is.
 //!
-//! `HttpSrc` probes the server at pipeline start: the executor's seekability
-//! snapshot triggers the first GET (the same request `produce` would issue),
-//! whose response headers answer `Accept-Ranges`/`Content-Length`. That
-//! connection attempt blocks `Executor::start` for up to
-//! [`HttpSrc::with_timeout`] against an unreachable server — size the
-//! timeout accordingly.
+//! # Opening is the probe
+//!
+//! [`HttpSrc::open`] issues the first `GET` and waits for its headers. That
+//! response answers everything the pipeline asks before a byte has flowed —
+//! is the server seekable (`206`, or `Accept-Ranges: bytes`), how long is
+//! the resource — and it is the response `produce` then reads: opening does
+//! not cost a request of its own. `Executor::start`, which is synchronous,
+//! therefore does no network I/O; it used to block for up to the timeout
+//! against a server that had stopped answering, because the blocking client
+//! this replaced could only probe from inside `is_seekable(&self)`.
 //!
 //! Requires the `http` feature flag.
 
 #![cfg(feature = "http")]
 
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures::future::BoxFuture;
+
+use super::http_client::{BodyChunk, HttpClient, HttpResponse, redact};
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::{AsyncSink, ConsumeContext, ProduceContext, ProduceResult, Source};
+use crate::element::{AsyncSink, AsyncSource, ConsumeContext, ProduceContext, ProduceResult};
 use crate::error::{Error, Result};
 use crate::event::{Event, EventResult, SeekEvent, SeekType, SegmentFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 use crate::pipeline::seek::{DurationQuery, PositionQuery};
-use std::io::Read;
-use std::sync::Mutex;
-use std::time::Duration;
 
 /// HTTP method for sink operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,243 +60,255 @@ impl HttpMethod {
     }
 }
 
-/// An HTTP source that fetches data from a URL.
+/// The default wait for response headers, and the default limit on how long
+/// a body may go quiet.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A display name for an element built from a URL: the first 30 characters,
+/// without the query.
 ///
-/// Performs an HTTP GET request and streams the response body.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use parallax::elements::HttpSrc;
-///
-/// let mut src = HttpSrc::new("https://example.com/data")?;
-/// while let Some(buffer) = src.produce()? {
-///     // Process chunks of response body
-/// }
-/// ```
-pub struct HttpSrc {
-    name: String,
-    url: String,
-    chunk_size: usize,
-    timeout: Option<Duration>,
-    headers: Vec<(String, String)>,
-    /// Interior mutability so the executor's start-time seekability snapshot
-    /// (`is_seekable(&self)` / `query_duration(&self)`) can perform the
-    /// probe connection. The hot path (`produce`) uses `get_mut` — no lock.
-    conn: Mutex<HttpConnection>,
-    bytes_read: u64,
-    sequence: u64,
-    output: OutputArena,
+/// Characters, not bytes — slicing a URL at byte 30 panics when that byte is
+/// in the middle of a multi-byte character, which the three constructors
+/// this replaces all did. And no query string: that is where a signed URL
+/// keeps its credential, and an element's name ends up in logs.
+pub(crate) fn name_from_url(prefix: &str, url: &str) -> String {
+    let head: String = redact(url).chars().take(30).collect();
+    format!("{prefix}-{head}")
 }
 
-/// Connection state behind the probe lock. Shared with `HttpCacheSrc`
-/// (#188), which reuses the ranged-GET/probe logic verbatim.
-#[derive(Default)]
-pub(crate) struct HttpConnection {
-    pub(crate) reader: Option<Box<dyn Read + Send>>,
-    /// A connection attempt happened and its header answers are recorded
-    /// (also set on failure, so the pre-start probe never retries — the
-    /// real error resurfaces from `produce`).
-    pub(crate) probed: bool,
+// ============================================================================
+// HttpStream — one resource, read as a byte stream
+// ============================================================================
+
+/// How long one `read` waits before answering [`Read::Pending`].
+///
+/// The executor's source loop checks its stop flag and its seek inbox
+/// *between* `produce` calls, and deliberately does not race them against one
+/// in progress (a lost race would lose a buffer). So a `produce` that awaits
+/// the network without bound makes `stop()` wait for the network. Bounding
+/// each wait and answering `WouldBlock` gives the loop its turn back.
+pub(crate) const POLL_SLICE: Duration = Duration::from_millis(100);
+
+/// What [`HttpStream::read`] found.
+pub(crate) enum Read {
+    /// Bytes of the body, in order. Never empty.
+    Data(Bytes),
+    /// Nothing arrived within [`POLL_SLICE`]; ask again.
+    Pending,
+    /// The resource is exhausted.
+    End,
+}
+
+enum StreamState {
+    /// No request in flight; the next `read` issues one at `position`.
+    Idle,
+    /// A request is on its way. Held across `read` calls: abandoning it on
+    /// every [`POLL_SLICE`] would mean a slow server is never reached.
+    Connecting(BoxFuture<'static, Result<HttpResponse>>),
+    /// A response whose body is being read.
+    Open(HttpResponse),
+    /// The body ended.
+    Ended,
+}
+
+/// One HTTP resource read as a seekable byte stream: `GET` with
+/// `Range: bytes=N-`, reconnecting lazily after a seek.
+///
+/// Shared by [`HttpSrc`] and `HttpCacheSrc` (#188), which differ only in
+/// what they do with the bytes.
+pub(crate) struct HttpStream {
+    client: HttpClient,
+    url: String,
+    headers: Vec<(String, String)>,
+    timeout: Option<Duration>,
+    /// Status of the most recent response.
     pub(crate) status_code: Option<u16>,
-    /// The server honors `Range` requests: it answered 206, or advertised
+    /// The server honours `Range` requests: it answered 206, or advertised
     /// `Accept-Ranges: bytes`.
     pub(crate) seekable: bool,
-    /// Total resource length from `Content-Range` (206) or
-    /// `Content-Length` (200); `None` for chunked/unknown.
+    /// Total resource length from `Content-Range` (206) or `Content-Length`
+    /// (200); `None` for chunked/unknown.
     pub(crate) total_len: Option<u64>,
-    /// Byte offset the next connection resumes from (set by a seek).
-    pub(crate) next_offset: u64,
+    /// Stream offset of the next byte `read` returns.
+    position: u64,
+    state: StreamState,
+    /// The rest of a body chunk larger than the caller asked for.
+    leftover: Bytes,
+    /// When the body last went quiet, for the inactivity limit.
+    quiet_since: Option<Instant>,
 }
 
-impl HttpSrc {
-    /// Create a new HTTP source.
-    pub fn new(url: impl Into<String>) -> Result<Self> {
-        let url = url.into();
-        Ok(Self {
-            name: format!("httpsrc-{}", &url[..url.len().min(30)]),
+impl HttpStream {
+    /// Issue the first `GET` and wait for its headers.
+    pub(crate) async fn open(
+        client: HttpClient,
+        url: String,
+        headers: Vec<(String, String)>,
+        timeout: Option<Duration>,
+    ) -> Result<Self> {
+        let mut stream = Self {
+            client,
             url,
-            chunk_size: 64 * 1024,
-            timeout: Some(Duration::from_secs(30)),
-            headers: Vec::new(),
-            conn: Mutex::new(HttpConnection::default()),
-            bytes_read: 0,
-            sequence: 0,
-            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
-        })
+            headers,
+            timeout,
+            status_code: None,
+            seekable: false,
+            total_len: None,
+            position: 0,
+            state: StreamState::Idle,
+            leftover: Bytes::new(),
+            quiet_since: None,
+        };
+        let response = stream.request().await?;
+        stream.accept(response)?;
+        Ok(stream)
     }
 
-    /// Set the chunk size for reading response data.
-    pub fn with_chunk_size(mut self, size: usize) -> Self {
-        self.chunk_size = size.max(1);
-        self
-    }
-
-    /// Set the request timeout.
-    ///
-    /// Also bounds the pre-start probe: the executor's seekability snapshot
-    /// establishes the first connection inside `Executor::start`.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
-    /// Add a custom header.
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-    }
-
-    /// Set a custom name.
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = name.into();
-        self
-    }
-
-    /// Get the URL.
-    pub fn url(&self) -> &str {
+    pub(crate) fn url(&self) -> &str {
         &self.url
     }
 
-    /// Get the HTTP status code (after connection).
-    pub fn status_code(&self) -> Option<u16> {
-        self.lock_conn().status_code
+    /// Stream offset of the next byte [`read`](Self::read) returns.
+    pub(crate) fn position(&self) -> u64 {
+        self.position
     }
 
-    /// Get the number of bytes read.
-    pub fn bytes_read(&self) -> u64 {
-        self.bytes_read
-    }
-
-    /// Get the element name.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn lock_conn(&self) -> std::sync::MutexGuard<'_, HttpConnection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// GET `url` from `conn.next_offset` with `Range: bytes=N-`, install the
-    /// body reader, and record status / total length / range capability.
+    /// `GET` from `position`.
     ///
-    /// An offset-0 Range doubles as the capability probe: servers that
-    /// ignore it answer a harmless 200. After a real seek (`next_offset >
-    /// 0`) a 200 means the server ignored the Range — that errors loudly
-    /// instead of silently re-downloading from the start.
-    pub(crate) fn connect(
-        url: &str,
-        timeout: Option<Duration>,
-        headers: &[(String, String)],
-        conn: &mut HttpConnection,
-    ) -> Result<()> {
-        conn.probed = true;
+    /// Every request carries `Range: bytes=N-`, the first included: an
+    /// offset-0 Range doubles as the capability probe, and a server that
+    /// ignores it answers a harmless 200. `Accept-Encoding: identity`
+    /// because byte offsets are offsets into the *stored* resource — a
+    /// compressed representation would make every one of them wrong.
+    fn request(&self) -> BoxFuture<'static, Result<HttpResponse>> {
+        let request = self
+            .client
+            .get(self.url.clone())
+            .headers(self.headers.iter().cloned())
+            .header("Range", format!("bytes={}-", self.position))
+            .header("Accept-Encoding", "identity")
+            .timeout(self.timeout);
+        Box::pin(request.send())
+    }
 
-        let mut request = ureq::get(url);
-        if let Some(timeout) = timeout {
-            request = request.config().timeout_global(Some(timeout)).build();
-        }
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        request = request.header("Range", &format!("bytes={}-", conn.next_offset));
-
-        // ureq's default `http_status_as_error` maps 4xx/5xx to Err here.
-        let response = request
-            .call()
-            .map_err(|e| Error::Element(format!("HTTP error: {}", e)))?;
-
-        let status = response.status().as_u16();
-        conn.status_code = Some(status);
-        if conn.next_offset > 0 && status != 206 {
+    /// Take a response's headers as the answer to "what is this resource",
+    /// and its body as the bytes from `position`.
+    fn accept(&mut self, response: HttpResponse) -> Result<()> {
+        let status = response.status();
+        self.status_code = Some(status);
+        // After a real seek a 200 means the server ignored the Range and is
+        // sending the resource from its first byte. That must fail loudly:
+        // the alternative is to hand downstream the wrong part of the file.
+        if self.position > 0 && status != 206 {
+            self.state = StreamState::Idle;
             return Err(Error::Element(format!(
                 "HTTP server ignored Range request (status {status}) — cannot resume at byte {}",
-                conn.next_offset
+                self.position
             )));
         }
 
-        let header = |name: &str| {
+        let accept_ranges = response
+            .header("accept-ranges")
+            .is_some_and(|v| v.contains("bytes"));
+        self.seekable = status == 206 || accept_ranges;
+        self.total_len = if status == 206 {
             response
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        };
-        let accept_ranges = header("accept-ranges").is_some_and(|v| v.contains("bytes"));
-        conn.seekable = status == 206 || accept_ranges;
-        conn.total_len = if status == 206 {
-            header("content-range")
-                .as_deref()
+                .header("content-range")
                 .and_then(parse_content_range_total)
         } else {
-            response.body().content_length()
+            response.content_length()
         };
-        conn.reader = Some(Box::new(response.into_body().into_reader()));
-
+        self.state = StreamState::Open(response);
+        self.quiet_since = None;
         Ok(())
     }
 
-    /// Handle a byte seek: record the new offset and drop the connection.
+    /// Move to `offset`. The reconnect is lazy — the next `read` issues the
+    /// Range request — so a scrub storm of seeks coalesces into one
+    /// connection, and whatever was in flight is cancelled by being dropped.
+    pub(crate) fn seek_to(&mut self, offset: u64) {
+        self.state = StreamState::Idle;
+        self.leftover = Bytes::new();
+        self.quiet_since = None;
+        self.position = offset;
+    }
+
+    /// The body ended before a length was known: now it is.
+    pub(crate) fn learn_total(&mut self) {
+        if self.total_len.is_none() {
+            self.total_len = Some(self.position);
+        }
+    }
+
+    /// The next bytes of the stream, at most `max` of them, waiting no more
+    /// than [`POLL_SLICE`].
     ///
-    /// The reconnect is lazy — the next `produce` issues the Range request —
-    /// so a scrub storm of seeks coalesces into one connection, and the
-    /// reported landing is exact either way (byte seeks don't snap). A
-    /// server that then ignores the Range surfaces as a produce error:
-    /// fatal, and rightly so — the pipeline was told this source can seek.
-    fn handle_seek(&mut self, seek: &SeekEvent) -> EventResult {
-        if seek.format != SegmentFormat::Bytes {
-            return EventResult::NotHandled;
-        }
-
-        let conn = self.conn.get_mut().unwrap_or_else(|e| e.into_inner());
-        if !conn.probed {
-            // A graph-level seek can arrive before anything connected.
-            let (url, timeout, headers) = (&self.url, self.timeout, &self.headers);
-            if let Err(e) = Self::connect(url, timeout, headers, conn) {
-                tracing::warn!("httpsrc: probe for seek failed: {e}");
-                return EventResult::Error;
+    /// A body chunk longer than `max` is handed out across several calls; a
+    /// shorter one is returned as it is. Nothing here waits for *more* bytes
+    /// to fill a request — on a live stream the next byte may be a long time
+    /// coming, and the bytes in hand are already late.
+    pub(crate) async fn read(&mut self, max: usize) -> Result<Read> {
+        loop {
+            if !self.leftover.is_empty() {
+                let n = max.max(1).min(self.leftover.len());
+                self.position += n as u64;
+                return Ok(Read::Data(self.leftover.split_to(n)));
             }
-        }
-        if !conn.seekable {
-            tracing::warn!("httpsrc: server does not accept byte ranges; seek refused");
-            return EventResult::Error;
-        }
 
-        let target = match seek.start.seek_type {
-            SeekType::Set => {
-                if seek.start.position < 0 {
-                    return EventResult::Error;
+            match &mut self.state {
+                StreamState::Ended => return Ok(Read::End),
+                StreamState::Idle => {
+                    // A seek to (or past) the end needs no request: there is
+                    // nothing there to ask for.
+                    if self.total_len.is_some_and(|total| self.position >= total) {
+                        return Ok(Read::End);
+                    }
+                    self.state = StreamState::Connecting(self.request());
                 }
-                seek.start.position as u64
-            }
-            SeekType::Current => match self.bytes_read.checked_add_signed(seek.start.position) {
-                Some(t) => t,
-                None => return EventResult::Error,
-            },
-            SeekType::End => {
-                // Only meaningful against a known total (chunked responses
-                // have none).
-                let Some(total) = conn.total_len else {
-                    return EventResult::Error;
-                };
-                match total.checked_add_signed(seek.start.position) {
-                    Some(t) => t,
-                    None => return EventResult::Error,
+                StreamState::Connecting(pending) => {
+                    // The request bounds itself (`timeout` covers the wait
+                    // for headers), so this only has to give the caller its
+                    // turn back.
+                    match tokio::time::timeout(POLL_SLICE, pending.as_mut()).await {
+                        Err(_) => return Ok(Read::Pending),
+                        Ok(Err(e)) => {
+                            self.state = StreamState::Idle;
+                            return Err(e);
+                        }
+                        Ok(Ok(response)) => self.accept(response)?,
+                    }
                 }
+                StreamState::Open(response) => match response.chunk_within(POLL_SLICE).await {
+                    Err(e) => {
+                        self.state = StreamState::Idle;
+                        return Err(e);
+                    }
+                    Ok(None) => return self.still_quiet(),
+                    Ok(Some(BodyChunk::End)) => self.state = StreamState::Ended,
+                    Ok(Some(BodyChunk::Data(bytes))) => {
+                        self.quiet_since = None;
+                        self.leftover = bytes;
+                    }
+                },
             }
-            SeekType::None => return EventResult::handled(),
-        };
-        // Past-the-end clamps to the end; the next produce sees
-        // `next_offset >= total_len` and returns a clean EOS.
-        let target = match conn.total_len {
-            Some(total) => target.min(total),
-            None => target,
-        };
+        }
+    }
 
-        conn.reader = None;
-        conn.next_offset = target;
-        self.bytes_read = target;
-        EventResult::handled_at(target as i64)
+    /// The body produced nothing this slice: `Pending`, until it has been
+    /// quiet for longer than the timeout allows.
+    fn still_quiet(&mut self) -> Result<Read> {
+        let since = *self.quiet_since.get_or_insert_with(Instant::now);
+        match self.timeout {
+            Some(limit) if since.elapsed() > limit => {
+                self.state = StreamState::Idle;
+                self.quiet_since = None;
+                Err(Error::Element(format!(
+                    "HTTP error: {} sent nothing for {limit:?}",
+                    redact(&self.url)
+                )))
+            }
+            _ => Ok(Read::Pending),
+        }
     }
 }
 
@@ -295,62 +317,230 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
     value.rsplit_once('/')?.1.trim().parse().ok()
 }
 
-impl Source for HttpSrc {
+/// Resolve a byte seek against a stream: the target offset, or the answer to
+/// give instead.
+///
+/// `current` is the position `Current`-relative seeks count from. Past the
+/// end clamps to the end (the next read is then a clean EOS); `End`-relative
+/// needs a known total.
+pub(crate) fn seek_target(
+    seek: &SeekEvent,
+    current: u64,
+    total_len: Option<u64>,
+) -> std::result::Result<u64, EventResult> {
+    let target = match seek.start.seek_type {
+        SeekType::Set => u64::try_from(seek.start.position).map_err(|_| EventResult::Error)?,
+        SeekType::Current => current
+            .checked_add_signed(seek.start.position)
+            .ok_or(EventResult::Error)?,
+        SeekType::End => total_len
+            .ok_or(EventResult::Error)?
+            .checked_add_signed(seek.start.position)
+            .ok_or(EventResult::Error)?,
+        SeekType::None => return Err(EventResult::handled()),
+    };
+    Ok(match total_len {
+        Some(total) => target.min(total),
+        None => target,
+    })
+}
+
+// ============================================================================
+// HttpSrc
+// ============================================================================
+
+/// An HTTP source: the body of a `GET`, as a stream of buffers.
+///
+/// Built by [`open`](Self::open), which issues the request — see the module
+/// docs for why the constructor is where the probe happens.
+///
+/// ```rust,ignore
+/// use parallax::elements::HttpSrc;
+///
+/// let src = HttpSrc::builder("https://example.com/film.mp4")
+///     .with_header("Authorization", "Bearer …")
+///     .open()
+///     .await?;
+/// pipeline.add_async_source("http", src);
+/// ```
+///
+/// Buffers carry their absolute stream offset in `Metadata::offset`. A body
+/// chunk larger than [`with_chunk_size`](HttpSrcBuilder::with_chunk_size) is
+/// split across buffers; a smaller one becomes a short buffer at once.
+pub struct HttpSrc {
+    name: String,
+    chunk_size: usize,
+    stream: HttpStream,
+    sequence: u64,
+    output: OutputArena,
+}
+
+/// Options for an [`HttpSrc`]; [`open`](Self::open) issues the request.
+#[derive(Debug, Clone)]
+pub struct HttpSrcBuilder {
+    url: String,
+    name: Option<String>,
+    chunk_size: usize,
+    timeout: Option<Duration>,
+    headers: Vec<(String, String)>,
+    client: Option<HttpClient>,
+}
+
+impl HttpSrcBuilder {
+    /// The largest buffer the source emits. Default: 64 KiB.
+    pub fn with_chunk_size(mut self, size: usize) -> Self {
+        self.chunk_size = size.max(1);
+        self
+    }
+
+    /// How long to wait for response headers, and how long the body may go
+    /// quiet before the stream is an error. Default: 30 s; `None` waits
+    /// forever.
+    ///
+    /// Not a limit on the download: a film takes as long as it takes.
+    pub fn with_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.timeout = timeout.into();
+        self
+    }
+
+    /// Add a request header, sent with every request this source makes.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Set the element's name.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Use this client — and so its connection pool — instead of the
+    /// process-wide default.
+    pub fn with_client(mut self, client: HttpClient) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    /// Issue the `GET` and wait for its headers.
+    ///
+    /// Fails if the server cannot be reached or answers 4xx/5xx: a source
+    /// that cannot produce is better refused here than discovered by the
+    /// running pipeline.
+    pub async fn open(self) -> Result<HttpSrc> {
+        let client = match self.client {
+            Some(client) => client,
+            None => HttpClient::shared()?,
+        };
+        let name = self
+            .name
+            .unwrap_or_else(|| name_from_url("httpsrc", &self.url));
+        let stream = HttpStream::open(client, self.url, self.headers, self.timeout).await?;
+        Ok(HttpSrc {
+            name,
+            chunk_size: self.chunk_size,
+            stream,
+            sequence: 0,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
+        })
+    }
+}
+
+impl HttpSrc {
+    /// Start configuring a source for `url`.
+    pub fn builder(url: impl Into<String>) -> HttpSrcBuilder {
+        HttpSrcBuilder {
+            url: url.into(),
+            name: None,
+            chunk_size: 64 * 1024,
+            timeout: Some(DEFAULT_TIMEOUT),
+            headers: Vec::new(),
+            client: None,
+        }
+    }
+
+    /// Open `url` with the default options.
+    pub async fn open(url: impl Into<String>) -> Result<Self> {
+        Self::builder(url).open().await
+    }
+
+    /// Get the URL.
+    pub fn url(&self) -> &str {
+        self.stream.url()
+    }
+
+    /// The status code of the most recent response.
+    pub fn status_code(&self) -> Option<u16> {
+        self.stream.status_code
+    }
+
+    /// The absolute stream position: the offset of the next byte to emit.
+    pub fn bytes_read(&self) -> u64 {
+        self.stream.position()
+    }
+
+    /// Get the element name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Handle a byte seek: record the new offset and drop the connection.
+    ///
+    /// The reported landing is exact (byte seeks do not snap). A server that
+    /// then ignores the Range surfaces as a produce error: fatal, and
+    /// rightly so — the pipeline was told this source can seek.
+    fn handle_seek(&mut self, seek: &SeekEvent) -> EventResult {
+        if seek.format != SegmentFormat::Bytes {
+            return EventResult::NotHandled;
+        }
+        if !self.stream.seekable {
+            tracing::warn!("httpsrc: server does not accept byte ranges; seek refused");
+            return EventResult::Error;
+        }
+        match seek_target(seek, self.stream.position(), self.stream.total_len) {
+            Ok(target) => {
+                self.stream.seek_to(target);
+                EventResult::handled_at(target as i64)
+            }
+            Err(answer) => answer,
+        }
+    }
+}
+
+impl AsyncSource for HttpSrc {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        let conn = self.conn.get_mut().unwrap_or_else(|e| e.into_inner());
-        if conn.reader.is_none() {
-            // A seek to (or past) the end needs no connection: 416 territory.
-            if let Some(total) = conn.total_len
-                && conn.next_offset >= total
-            {
-                return Ok(ProduceResult::Eos);
-            }
-            // First call, post-seek reconnect, or retry after a failed
-            // pre-start probe — this surfaces the real connection error.
-            let (url, timeout, headers) = (&self.url, self.timeout, &self.headers);
-            Self::connect(url, timeout, headers, conn)?;
-        }
-        let reader = conn.reader.as_mut().expect("connected above");
-
+    async fn produce(&mut self, _ctx: &mut ProduceContext<'_>) -> Result<ProduceResult> {
         let Some(mut slot) = self.output.try_acquire(self.chunk_size, "httpsrc")? else {
             return Ok(ProduceResult::WouldBlock);
         };
+        let bytes = match self.stream.read(self.chunk_size).await? {
+            Read::Data(bytes) => bytes,
+            Read::Pending => return Ok(ProduceResult::WouldBlock),
+            Read::End => return Ok(ProduceResult::Eos),
+        };
+        slot.data_mut()[..bytes.len()].copy_from_slice(&bytes);
 
-        match reader.read(slot.data_mut()) {
-            Ok(0) => Ok(ProduceResult::Eos),
-            Ok(n) => {
-                // `bytes_read` is the absolute stream position (handle_seek
-                // resets it to the Range target), so it is this chunk's true
-                // offset — stamped for byte-aware consumers (Queue2, #164).
-                let offset = self.bytes_read;
-                self.bytes_read += n as u64;
-                let seq = self.sequence;
-                self.sequence += 1;
+        // The position is absolute (a seek moves it to the Range target), so
+        // this is the chunk's true offset — stamped for byte-aware consumers
+        // (Queue2, #164).
+        let mut metadata = Metadata::from_sequence(self.sequence);
+        metadata.offset = Some(self.stream.position() - bytes.len() as u64);
+        self.sequence += 1;
+        Ok(ProduceResult::OwnBuffer(Buffer::new(
+            MemoryHandle::with_len(slot, bytes.len()),
+            metadata,
+        )))
+    }
 
-                let mut metadata = Metadata::from_sequence(seq);
-                metadata.offset = Some(offset);
-                let handle = MemoryHandle::with_len(slot, n);
-                Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
-            }
-            Err(e) => Err(Error::Io(e)),
-        }
+    fn name(&self) -> &str {
+        &self.name
     }
 
     fn is_seekable(&self) -> bool {
-        let mut conn = self.lock_conn();
-        if !conn.probed {
-            // The executor snapshots seekability at start; the probe is the
-            // same GET produce() would issue, so the connection is reused.
-            if let Err(e) = Self::connect(&self.url, self.timeout, &self.headers, &mut conn) {
-                tracing::warn!("httpsrc: probe failed, reporting unseekable: {e}");
-                return false;
-            }
-        }
-        conn.seekable
+        self.stream.seekable
     }
 
     fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
@@ -363,35 +553,34 @@ impl Source for HttpSrc {
     fn query_position(&self) -> Option<PositionQuery> {
         Some(PositionQuery {
             format: SegmentFormat::Bytes,
-            position: Some(self.bytes_read),
+            position: Some(self.stream.position()),
         })
     }
 
     fn query_duration(&self) -> Option<DurationQuery> {
-        let mut conn = self.lock_conn();
-        if !conn.probed
-            && let Err(e) = Self::connect(&self.url, self.timeout, &self.headers, &mut conn)
-        {
-            tracing::warn!("httpsrc: probe failed, duration unknown: {e}");
-        }
         Some(DurationQuery {
             format: SegmentFormat::Bytes,
-            duration: conn.total_len,
+            duration: self.stream.total_len,
         })
     }
 }
 
+// ============================================================================
+// HttpSink
+// ============================================================================
+
 /// An HTTP sink that posts data to a URL.
 ///
-/// Each buffer is sent as a separate HTTP request.
-///
-/// # Example
+/// Each buffer is sent as a separate request, awaited on the element's own
+/// task: a slow server stalls this element, not a runtime worker, and
+/// stopping the pipeline cancels a request in flight. A response that is not
+/// a success ends the run.
 ///
 /// ```rust,ignore
 /// use parallax::elements::{HttpSink, HttpMethod};
 ///
-/// let mut sink = HttpSink::new("https://example.com/upload", HttpMethod::Post)?;
-/// sink.consume(buffer)?;
+/// let sink = HttpSink::new("https://example.com/upload", HttpMethod::Post)?;
+/// pipeline.add_async_sink("upload", sink);
 /// ```
 pub struct HttpSink {
     name: String,
@@ -400,29 +589,31 @@ pub struct HttpSink {
     timeout: Option<Duration>,
     headers: Vec<(String, String)>,
     content_type: String,
+    client: HttpClient,
     bytes_written: u64,
     requests_sent: u64,
     last_status: Option<u16>,
 }
 
 impl HttpSink {
-    /// Create a new HTTP sink.
+    /// Create a new HTTP sink. No request is made until a buffer arrives.
     pub fn new(url: impl Into<String>, method: HttpMethod) -> Result<Self> {
         let url = url.into();
         Ok(Self {
-            name: format!("httpsink-{}", &url[..url.len().min(30)]),
+            name: name_from_url("httpsink", &url),
             url,
             method,
-            timeout: Some(Duration::from_secs(30)),
+            timeout: Some(DEFAULT_TIMEOUT),
             headers: Vec::new(),
             content_type: "application/octet-stream".to_string(),
+            client: HttpClient::shared()?,
             bytes_written: 0,
             requests_sent: 0,
             last_status: None,
         })
     }
 
-    /// Set the request timeout.
+    /// How long to wait for the response to each request.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -443,6 +634,13 @@ impl HttpSink {
     /// Set a custom name.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
+        self
+    }
+
+    /// Use this client — and so its connection pool — instead of the
+    /// process-wide default.
+    pub fn with_client(mut self, client: HttpClient) -> Self {
+        self.client = client;
         self
     }
 
@@ -487,50 +685,27 @@ impl HttpSink {
 }
 
 impl AsyncSink for HttpSink {
-    /// One blocking ureq round-trip per buffer, run on tokio's blocking pool
-    /// (#172): a slow server stalls this element's future, not a runtime
-    /// worker. The 30 s default `timeout` bounds how long the pool thread is
-    /// held.
     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
-        // Owned copies for the 'static closure — an HTTP body write copies
-        // the payload into the socket anyway.
-        let data = ctx.input().to_vec();
-        let len = data.len() as u64;
-        let url = self.url.clone();
-        let method = self.method;
-        let timeout = self.timeout;
-        let content_type = self.content_type.clone();
-        let headers = self.headers.clone();
+        let payload = ctx.input();
+        let len = payload.len() as u64;
+        let request = match self.method {
+            HttpMethod::Post => self.client.post(self.url.clone()),
+            HttpMethod::Put => self.client.put(self.url.clone()),
+            HttpMethod::Patch => self.client.patch(self.url.clone()),
+        };
+        // One copy, into the request body: the buffer is borrowed for this
+        // call only and the body has to outlive the send.
+        let response = request
+            .header("Content-Type", self.content_type.clone())
+            .headers(self.headers.iter().cloned())
+            .body(Bytes::copy_from_slice(payload))
+            .timeout(self.timeout)
+            .send()
+            .await?;
 
-        let status = tokio::task::spawn_blocking(move || {
-            let mut request = match method {
-                HttpMethod::Post => ureq::post(&url),
-                HttpMethod::Put => ureq::put(&url),
-                HttpMethod::Patch => ureq::patch(&url),
-            };
-
-            if let Some(timeout) = timeout {
-                request = request.config().timeout_global(Some(timeout)).build();
-            }
-
-            request = request.header("Content-Type", content_type.as_str());
-
-            for (name, value) in &headers {
-                request = request.header(name.as_str(), value.as_str());
-            }
-
-            request
-                .send(&data[..])
-                .map(|response| response.status().as_u16())
-                .map_err(|e| Error::Element(format!("HTTP error: {}", e)))
-        })
-        .await
-        .map_err(|e| Error::Element(format!("http sink task join error: {}", e)))??;
-
-        self.last_status = Some(status);
+        self.last_status = Some(response.status());
         self.bytes_written += len;
         self.requests_sent += 1;
-
         Ok(())
     }
 
@@ -551,17 +726,23 @@ pub struct HttpSinkStats {
 }
 
 /// Minimal blocking HTTP/1.1 test server (no dev-dependency; the same
-/// TcpListener-thread pattern as the tcp.rs tests). One request per
-/// connection, `Connection: close`. Shared with the `HttpCacheSrc` tests
-/// (#188), which also count requests to prove serve-from-disk.
+/// TcpListener-thread pattern as the tcp.rs tests), one thread per
+/// connection.
+///
+/// It speaks keep-alive, so it can tell a request from a connection — which
+/// is how a test proves two elements shared a pool — and its failure modes
+/// are the point: a status to force, a server that ignores `Range`, a body
+/// that stops half way and says nothing more. Shared with the `HttpCacheSrc`
+/// tests (#188), which count requests to prove serve-from-disk.
 #[cfg(test)]
 pub(crate) mod testserver {
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener};
-    use std::sync::Arc;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
+    #[derive(Clone)]
     pub(crate) struct ServerOpts {
         /// Honor `Range: bytes=N-` with a 206 + Content-Range.
         pub(crate) support_range: bool,
@@ -571,6 +752,9 @@ pub(crate) mod testserver {
         pub(crate) status: u16,
         /// Include Content-Length (200) / Content-Range total (206).
         pub(crate) send_length: bool,
+        /// Send the headers and this many bytes of body, then go silent with
+        /// the connection held open — a server that has stopped answering.
+        pub(crate) stall_after: Option<usize>,
     }
 
     impl Default for ServerOpts {
@@ -580,148 +764,334 @@ pub(crate) mod testserver {
                 advertise_accept_ranges: true,
                 status: 200,
                 send_length: true,
+                stall_after: None,
             }
         }
     }
 
-    pub(crate) fn range_server(body: Vec<u8>, opts: ServerOpts) -> SocketAddr {
-        range_server_counted(body, opts).0
+    /// A running test server and what it has seen.
+    pub(crate) struct TestServer {
+        pub(crate) addr: SocketAddr,
+        /// Requests whose head was read.
+        pub(crate) requests: Arc<AtomicU64>,
+        /// TCP connections accepted.
+        pub(crate) connections: Arc<AtomicU64>,
+        /// The bodies of the requests that had one, in arrival order.
+        pub(crate) bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
-    /// Like [`range_server`], returning a counter of requests served.
+    impl TestServer {
+        pub(crate) fn url(&self) -> String {
+            format!("http://{}/data", self.addr)
+        }
+
+        pub(crate) fn requests(&self) -> u64 {
+            self.requests.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn connections(&self) -> u64 {
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    /// [`serve`], returning just the address and the request counter.
     pub(crate) fn range_server_counted(
         body: Vec<u8>,
         opts: ServerOpts,
     ) -> (SocketAddr, Arc<AtomicU64>) {
+        let server = serve(body, opts);
+        (server.addr, server.requests)
+    }
+
+    pub(crate) fn serve(body: Vec<u8>, opts: ServerOpts) -> TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let requests = Arc::new(AtomicU64::new(0));
-        let counter = requests.clone();
+        let server = TestServer {
+            addr: listener.local_addr().unwrap(),
+            requests: Arc::default(),
+            connections: Arc::default(),
+            bodies: Arc::default(),
+        };
+        let (requests, connections, bodies) = (
+            server.requests.clone(),
+            server.connections.clone(),
+            server.bodies.clone(),
+        );
+        let body = Arc::new(body);
         thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                // Read the request head.
-                let mut head = Vec::new();
-                let mut byte = [0u8; 1];
-                while !head.ends_with(b"\r\n\r\n") {
-                    match stream.read(&mut byte) {
-                        Ok(1) => head.push(byte[0]),
-                        _ => break,
-                    }
-                }
-                counter.fetch_add(1, Ordering::SeqCst);
-                let head = String::from_utf8_lossy(&head);
-                let range_start: Option<u64> = head.lines().find_map(|l| {
-                    let (name, value) = l.split_once(':')?;
-                    if !name.eq_ignore_ascii_case("range") {
-                        return None;
-                    }
-                    let spec = value.trim().strip_prefix("bytes=")?;
-                    spec.split_once('-')?.0.parse().ok()
-                });
-
-                let mut response = Vec::new();
-                if opts.status != 200 {
-                    let msg = b"error";
-                    write!(
-                        response,
-                        "HTTP/1.1 {} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        opts.status,
-                        msg.len()
-                    )
-                    .unwrap();
-                    response.extend_from_slice(msg);
-                } else if let (Some(start), true) = (range_start, opts.support_range) {
-                    // 206 with the requested suffix. An out-of-range start
-                    // yields an empty body (tests seek-to-end).
-                    let start = start.min(body.len() as u64) as usize;
-                    let part = &body[start..];
-                    let total = if opts.send_length {
-                        body.len().to_string()
-                    } else {
-                        "*".to_string()
-                    };
-                    write!(
-                        response,
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        start,
-                        (start + part.len()).saturating_sub(1),
-                        total,
-                        part.len()
-                    )
-                    .unwrap();
-                    response.extend_from_slice(part);
-                } else {
-                    // Plain 200 from the start (Range absent or unsupported).
-                    write!(response, "HTTP/1.1 200 OK\r\n").unwrap();
-                    if opts.advertise_accept_ranges {
-                        write!(response, "Accept-Ranges: bytes\r\n").unwrap();
-                    }
-                    if opts.send_length {
-                        write!(response, "Content-Length: {}\r\n", body.len()).unwrap();
-                    }
-                    write!(response, "Connection: close\r\n\r\n").unwrap();
-                    response.extend_from_slice(&body);
-                }
-                let _ = stream.write_all(&response);
+                let Ok(stream) = stream else { break };
+                connections.fetch_add(1, Ordering::SeqCst);
+                let (body, opts) = (body.clone(), opts.clone());
+                let (requests, bodies) = (requests.clone(), bodies.clone());
+                thread::spawn(move || connection(stream, &body, &opts, &requests, &bodies));
             }
         });
-        (addr, requests)
+        server
+    }
+
+    /// Serve requests on one connection until the client goes away.
+    fn connection(
+        mut stream: TcpStream,
+        body: &[u8],
+        opts: &ServerOpts,
+        requests: &AtomicU64,
+        bodies: &Mutex<Vec<Vec<u8>>>,
+    ) {
+        loop {
+            // Read the request head.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    // The client closed an idle connection: not a request.
+                    _ => return,
+                }
+            }
+            requests.fetch_add(1, Ordering::SeqCst);
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let header = |wanted: &str| {
+                head.lines().find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case(wanted)
+                        .then(|| value.trim().to_string())
+                })
+            };
+            let range_start: Option<u64> = header("range").and_then(|value| {
+                let spec = value.strip_prefix("bytes=")?;
+                spec.split_once('-')?.0.parse().ok()
+            });
+            if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok())
+                && len > 0
+            {
+                let mut sent = vec![0u8; len];
+                if stream.read_exact(&mut sent).is_err() {
+                    return;
+                }
+                bodies.lock().unwrap().push(sent);
+            }
+
+            let mut response = Vec::new();
+            // Without a length the body is delimited by closing.
+            let mut close = false;
+            let payload: &[u8] = if opts.status != 200 {
+                let msg = b"error";
+                write!(
+                    response,
+                    "HTTP/1.1 {} Error\r\nContent-Length: {}\r\n\r\n",
+                    opts.status,
+                    msg.len()
+                )
+                .unwrap();
+                msg
+            } else if let (Some(start), true) = (range_start, opts.support_range) {
+                // 206 with the requested suffix. An out-of-range start
+                // yields an empty body (tests seek-to-end).
+                let start = start.min(body.len() as u64) as usize;
+                let part = &body[start..];
+                let total = if opts.send_length {
+                    body.len().to_string()
+                } else {
+                    "*".to_string()
+                };
+                write!(
+                    response,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\n\
+                     Content-Length: {}\r\n\r\n",
+                    start,
+                    (start + part.len()).saturating_sub(1),
+                    total,
+                    part.len()
+                )
+                .unwrap();
+                part
+            } else {
+                // Plain 200 from the start (Range absent or unsupported).
+                write!(response, "HTTP/1.1 200 OK\r\n").unwrap();
+                if opts.advertise_accept_ranges {
+                    write!(response, "Accept-Ranges: bytes\r\n").unwrap();
+                }
+                if opts.send_length {
+                    write!(response, "Content-Length: {}\r\n", body.len()).unwrap();
+                } else {
+                    close = true;
+                    write!(response, "Connection: close\r\n").unwrap();
+                }
+                write!(response, "\r\n").unwrap();
+                body
+            };
+
+            if let Some(sent) = opts.stall_after {
+                response.extend_from_slice(&payload[..sent.min(payload.len())]);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+                // Say nothing more, and do not hang up: hold the connection
+                // until the client gives up on it.
+                let mut sink = [0u8; 64];
+                while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+                return;
+            }
+
+            response.extend_from_slice(payload);
+            if stream.write_all(&response).is_err() || close {
+                return;
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testserver::{ServerOpts, range_server};
+    use super::testserver::{ServerOpts, TestServer, serve};
     use super::*;
-    use std::net::SocketAddr;
 
     fn body_of(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
-    fn src_for(addr: SocketAddr) -> HttpSrc {
-        HttpSrc::new(format!("http://{addr}/data"))
-            .unwrap()
+    fn builder_for(server: &TestServer) -> HttpSrcBuilder {
+        HttpSrc::builder(server.url())
             .with_chunk_size(64)
             .with_timeout(Duration::from_secs(5))
     }
 
-    /// Drain produce() to EOS, appending payloads.
-    fn drain(src: &mut HttpSrc, out: &mut Vec<u8>) {
+    async fn open(server: &TestServer) -> HttpSrc {
+        builder_for(server).open().await.expect("the source opens")
+    }
+
+    /// One `produce` that yields data; `None` at EOS.
+    async fn next(src: &mut HttpSrc) -> Option<Buffer> {
         loop {
-            let mut ctx = crate::element::ProduceContext::without_buffer();
-            match src.produce(&mut ctx).unwrap() {
-                ProduceResult::OwnBuffer(buffer) => out.extend_from_slice(buffer.as_bytes()),
-                ProduceResult::Eos => break,
-                ProduceResult::WouldBlock => std::thread::yield_now(),
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await.unwrap() {
+                ProduceResult::OwnBuffer(buffer) => return Some(buffer),
+                ProduceResult::Eos => return None,
+                ProduceResult::WouldBlock => tokio::task::yield_now().await,
                 other => panic!("unexpected produce result: {other:?}"),
             }
         }
     }
 
-    #[test]
-    fn http_src_streams_body_to_eos() {
-        let body = body_of(1000);
-        let addr = range_server(body.clone(), ServerOpts::default());
-        let mut src = src_for(addr);
-
-        let mut out = Vec::new();
-        drain(&mut src, &mut out);
-        assert_eq!(out, body);
-        assert_eq!(src.bytes_read(), 1000);
-        assert_eq!(src.status_code(), Some(206), "offset-0 Range honored");
+    /// Drain produce() to EOS, appending payloads.
+    async fn drain(src: &mut HttpSrc, out: &mut Vec<u8>) {
+        while let Some(buffer) = next(src).await {
+            out.extend_from_slice(buffer.as_bytes());
+        }
     }
 
-    #[test]
-    fn http_src_is_seekable_with_range_support() {
-        let addr = range_server(body_of(100), ServerOpts::default());
-        let src = src_for(addr);
-        assert!(src.is_seekable());
+    fn seek(src: &mut HttpSrc, seek: SeekEvent) -> EventResult {
+        src.handle_upstream_event(&Event::Seek(seek))
+    }
+
+    #[tokio::test]
+    async fn http_src_streams_body_to_eos() {
+        let body = body_of(1000);
+        let server = serve(body.clone(), ServerOpts::default());
+        let mut src = open(&server).await;
+        assert_eq!(src.status_code(), Some(206), "offset-0 Range honored");
+
+        let mut out = Vec::new();
+        drain(&mut src, &mut out).await;
+        assert_eq!(out, body);
+        assert_eq!(src.bytes_read(), 1000);
+        assert_eq!(server.requests(), 1, "opening is the streaming request");
+    }
+
+    /// A body chunk larger than the slot is split; nothing is merged.
+    #[tokio::test]
+    async fn a_long_chunk_is_split_across_buffers() {
+        let body = body_of(1000);
+        let server = serve(body.clone(), ServerOpts::default());
+        let mut src = open(&server).await;
+
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        while let Some(buffer) = next(&mut src).await {
+            assert!(
+                buffer.len() <= 64,
+                "a {}-byte buffer from 64-byte slots",
+                buffer.len()
+            );
+            offsets.push(buffer.metadata().offset.unwrap());
+            out.extend_from_slice(buffer.as_bytes());
+        }
+        assert_eq!(out, body);
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(offsets[0], 0);
+    }
+
+    /// The bytes that have arrived leave at once. On a live stream the next
+    /// one may be a long time coming, and these are already late.
+    #[tokio::test]
+    async fn a_short_chunk_is_emitted_without_waiting_for_more() {
+        let server = serve(
+            body_of(1000),
+            ServerOpts {
+                stall_after: Some(10),
+                ..Default::default()
+            },
+        );
+        let mut src = open(&server).await;
+        let started = Instant::now();
+        let first = next(&mut src).await.expect("the ten bytes that were sent");
+        assert_eq!(first.as_bytes(), &body_of(10)[..]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?} for a slot's worth that was never coming",
+            started.elapsed()
+        );
+        // And the silence after them is `WouldBlock`, not a parked worker.
+        let mut ctx = ProduceContext::without_buffer();
+        let started = Instant::now();
+        assert!(matches!(
+            src.produce(&mut ctx).await.unwrap(),
+            ProduceResult::WouldBlock
+        ));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// A body that goes quiet for longer than the timeout is an error — but
+    /// only then, and only for being quiet.
+    #[tokio::test]
+    async fn a_body_that_goes_silent_times_out() {
+        let server = serve(
+            body_of(1000),
+            ServerOpts {
+                stall_after: Some(10),
+                ..Default::default()
+            },
+        );
+        let mut src = builder_for(&server)
+            .with_timeout(Duration::from_millis(300))
+            .open()
+            .await
+            .unwrap();
+        assert!(next(&mut src).await.is_some());
+
+        let started = Instant::now();
+        let error = loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await {
+                Ok(ProduceResult::WouldBlock) => {}
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => break e.to_string(),
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "never timed out"
+            );
+        };
+        assert!(error.contains("sent nothing"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn http_src_is_seekable_with_range_support() {
+        let server = serve(body_of(100), ServerOpts::default());
+        assert!(open(&server).await.is_seekable());
 
         // Accept-Ranges alone (200) also qualifies.
-        let addr = range_server(
+        let server = serve(
             body_of(100),
             ServerOpts {
                 support_range: false,
@@ -729,13 +1099,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        let src = src_for(addr);
-        assert!(src.is_seekable());
+        assert!(open(&server).await.is_seekable());
     }
 
-    #[test]
-    fn http_src_not_seekable_when_ranges_ignored() {
-        let addr = range_server(
+    #[tokio::test]
+    async fn http_src_not_seekable_when_ranges_ignored() {
+        let server = serve(
             body_of(100),
             ServerOpts {
                 support_range: false,
@@ -743,25 +1112,24 @@ mod tests {
                 ..Default::default()
             },
         );
-        let src = src_for(addr);
+        let mut src = open(&server).await;
         assert!(!src.is_seekable());
 
         // ...and a seek against it is refused.
-        let mut src = src_for(addr);
-        let result = src.handle_upstream_event(&Event::Seek(SeekEvent::new_bytes(10)));
+        let result = seek(&mut src, SeekEvent::new_bytes(10));
         assert!(matches!(result, EventResult::Error));
     }
 
-    #[test]
-    fn http_src_query_duration_reports_length() {
-        let addr = range_server(body_of(1234), ServerOpts::default());
-        let src = src_for(addr);
+    #[tokio::test]
+    async fn http_src_query_duration_reports_length() {
+        let server = serve(body_of(1234), ServerOpts::default());
+        let src = open(&server).await;
         let q = src.query_duration().unwrap();
         assert_eq!(q.format, SegmentFormat::Bytes);
         assert_eq!(q.duration, Some(1234));
 
         // Unknown when the server sends no length.
-        let addr = range_server(
+        let server = serve(
             body_of(100),
             ServerOpts {
                 support_range: false,
@@ -770,21 +1138,22 @@ mod tests {
                 ..Default::default()
             },
         );
-        let src = src_for(addr);
+        let mut src = open(&server).await;
         assert_eq!(src.query_duration().unwrap().duration, None);
+        // The body still arrives whole, delimited by the close.
+        let mut out = Vec::new();
+        drain(&mut src, &mut out).await;
+        assert_eq!(out, body_of(100));
     }
 
-    #[test]
-    fn http_src_seek_set_resumes_at_offset() {
+    #[tokio::test]
+    async fn http_src_seek_set_resumes_at_offset() {
         let body = body_of(1000);
-        let addr = range_server(body.clone(), ServerOpts::default());
-        let mut src = src_for(addr);
+        let server = serve(body.clone(), ServerOpts::default());
+        let mut src = open(&server).await;
 
         // Read one chunk from the head first.
-        let mut ctx = crate::element::ProduceContext::without_buffer();
-        let ProduceResult::OwnBuffer(first) = src.produce(&mut ctx).unwrap() else {
-            panic!("expected data");
-        };
+        let first = next(&mut src).await.expect("data");
         assert_eq!(first.as_bytes(), &body[..64]);
         assert_eq!(
             first.metadata().offset,
@@ -792,7 +1161,7 @@ mod tests {
             "buffers carry their absolute stream offset (#164)"
         );
 
-        let result = src.handle_upstream_event(&Event::Seek(SeekEvent::new_bytes(700)));
+        let result = seek(&mut src, SeekEvent::new_bytes(700));
         assert!(matches!(
             result,
             EventResult::Handled {
@@ -802,41 +1171,51 @@ mod tests {
         assert_eq!(src.query_position().unwrap().position, Some(700));
 
         // The first post-seek buffer is stamped with the seek target.
-        let ProduceResult::OwnBuffer(resumed) = src.produce(&mut ctx).unwrap() else {
-            panic!("expected post-seek data");
-        };
+        let resumed = next(&mut src).await.expect("post-seek data");
         assert_eq!(resumed.metadata().offset, Some(700), "post-seek offset");
         assert_eq!(resumed.as_bytes(), &body[700..764]);
 
         let mut out = Vec::new();
-        drain(&mut src, &mut out);
+        drain(&mut src, &mut out).await;
         assert_eq!(
             out,
             &body[764..],
             "stream continues after the stamped chunk"
         );
         assert_eq!(src.bytes_read(), 1000);
+        assert_eq!(server.requests(), 2, "one to open, one for the seek");
     }
 
-    #[test]
-    fn http_src_seek_current_and_end() {
+    /// Seeks are free until something is read: ten of them cost one request.
+    #[tokio::test]
+    async fn a_storm_of_seeks_is_one_request() {
+        let body = body_of(1000);
+        let server = serve(body.clone(), ServerOpts::default());
+        let mut src = open(&server).await;
+        for target in (100..=1000).step_by(100) {
+            seek(&mut src, SeekEvent::new_bytes(target / 2));
+        }
+        let mut out = Vec::new();
+        drain(&mut src, &mut out).await;
+        assert_eq!(out, &body[500..]);
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn http_src_seek_current_and_end() {
         let body = body_of(500);
-        let addr = range_server(body.clone(), ServerOpts::default());
-        let mut src = src_for(addr);
+        let server = serve(body.clone(), ServerOpts::default());
+        let mut src = open(&server).await;
 
         // Current-relative from a known position.
-        let mut ctx = crate::element::ProduceContext::without_buffer();
-        assert!(matches!(
-            src.produce(&mut ctx).unwrap(),
-            ProduceResult::OwnBuffer(_)
-        ));
-        let seek = SeekEvent::new(
+        assert!(next(&mut src).await.is_some());
+        let current = SeekEvent::new(
             SegmentFormat::Bytes,
             crate::event::SeekPosition::current(100),
         );
         assert!(
             matches!(
-                src.handle_upstream_event(&Event::Seek(seek)),
+                seek(&mut src, current),
                 EventResult::Handled {
                     position: Some(164)
                 }
@@ -845,31 +1224,33 @@ mod tests {
         );
 
         // End-relative needs the total.
-        let seek = SeekEvent::new(SegmentFormat::Bytes, crate::event::SeekPosition::end(-100));
+        let end = SeekEvent::new(SegmentFormat::Bytes, crate::event::SeekPosition::end(-100));
         assert!(matches!(
-            src.handle_upstream_event(&Event::Seek(seek)),
+            seek(&mut src, end),
             EventResult::Handled {
                 position: Some(400)
             }
         ));
         let mut out = Vec::new();
-        drain(&mut src, &mut out);
+        drain(&mut src, &mut out).await;
         assert_eq!(out, &body[400..]);
 
-        // Past-the-end clamps and the next produce is a clean EOS.
-        let seek = SeekEvent::new_bytes(9_999);
+        // Past-the-end clamps and the next produce is a clean EOS — with no
+        // request made to find that out.
+        let requests = server.requests();
         assert!(matches!(
-            src.handle_upstream_event(&Event::Seek(seek)),
+            seek(&mut src, SeekEvent::new_bytes(9_999)),
             EventResult::Handled {
                 position: Some(500)
             }
         ));
         let mut out = Vec::new();
-        drain(&mut src, &mut out);
+        drain(&mut src, &mut out).await;
         assert!(out.is_empty());
+        assert_eq!(server.requests(), requests);
 
         // End-relative against an unknown total errors.
-        let addr = range_server(
+        let server = serve(
             body_of(100),
             ServerOpts {
                 support_range: false,
@@ -878,20 +1259,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut src = src_for(addr);
-        let seek = SeekEvent::new(SegmentFormat::Bytes, crate::event::SeekPosition::end(-10));
-        assert!(matches!(
-            src.handle_upstream_event(&Event::Seek(seek)),
-            EventResult::Error
-        ));
+        let mut src = open(&server).await;
+        let end = SeekEvent::new(SegmentFormat::Bytes, crate::event::SeekPosition::end(-10));
+        assert!(matches!(seek(&mut src, end), EventResult::Error));
     }
 
-    #[test]
-    fn http_src_errors_when_server_ignores_range_after_seek() {
+    #[tokio::test]
+    async fn http_src_errors_when_server_ignores_range_after_seek() {
         // Server advertises Accept-Ranges (so the seek is accepted) but
         // answers every request with 200 — the post-seek produce must fail
         // loudly instead of silently restarting from byte 0.
-        let addr = range_server(
+        let server = serve(
             body_of(300),
             ServerOpts {
                 support_range: false,
@@ -899,40 +1277,65 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut src = src_for(addr);
+        let mut src = open(&server).await;
         assert!(src.is_seekable(), "server lies about ranges");
 
         assert!(matches!(
-            src.handle_upstream_event(&Event::Seek(SeekEvent::new_bytes(100))),
+            seek(&mut src, SeekEvent::new_bytes(100)),
             EventResult::Handled {
                 position: Some(100)
             }
         ));
-        let mut ctx = crate::element::ProduceContext::without_buffer();
-        let err = src.produce(&mut ctx).unwrap_err();
+        let err = loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await {
+                Ok(ProduceResult::WouldBlock) => continue,
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => break e,
+            }
+        };
         assert!(
             err.to_string().contains("ignored Range"),
             "unexpected error: {err}"
         );
     }
 
-    #[test]
-    fn http_src_non_2xx_is_an_error() {
-        // Pins ureq's default `http_status_as_error`: a 404 body must never
-        // stream as data.
-        let addr = range_server(
+    /// A 404 page must never stream as data. The blocking client this
+    /// replaced made that its default; here it is `HttpRequest::send`'s.
+    #[tokio::test]
+    async fn http_src_non_2xx_is_an_error() {
+        let server = serve(
             body_of(100),
             ServerOpts {
                 status: 404,
                 ..Default::default()
             },
         );
-        let src = src_for(addr);
-        assert!(!src.is_seekable(), "probe failure reports unseekable");
+        let error = builder_for(&server)
+            .open()
+            .await
+            .err()
+            .expect("a 404 is not a source")
+            .to_string();
+        assert!(error.contains("404"), "{error}");
+    }
 
-        let mut src = src_for(addr);
-        let mut ctx = crate::element::ProduceContext::without_buffer();
-        assert!(matches!(src.produce(&mut ctx), Err(Error::Element(_))));
+    /// An unreachable server is an error from `open`, promptly — not a
+    /// pipeline that starts and then cannot produce.
+    #[tokio::test]
+    async fn an_unreachable_server_fails_to_open() {
+        // Bound, then dropped: nothing is listening there now.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let started = Instant::now();
+        let result = HttpSrc::builder(format!("http://{addr}/data"))
+            .with_timeout(Duration::from_secs(5))
+            .open()
+            .await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[test]
@@ -943,6 +1346,20 @@ mod tests {
         assert_eq!(parse_content_range_total("garbage"), None);
     }
 
+    /// A name is built from characters, and without the query: the old
+    /// `&url[..30]` panicked on a multi-byte character at byte 30, and put a
+    /// signed URL's token in every log line that named the element.
+    #[test]
+    fn an_element_name_is_safe_to_build_and_to_log() {
+        let name = name_from_url(
+            "httpsrc",
+            "http://example.com/ünïcödé/ünïcödé/ünïcödé?token=secret",
+        );
+        assert!(name.starts_with("httpsrc-http://example.com/ünïcödé"));
+        assert!(!name.contains("secret"));
+        assert_eq!(name.chars().count(), "httpsrc-".len() + 30);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn http_src_seeks_at_runtime() {
         use crate::elements::{AppSink, Pulled};
@@ -950,13 +1367,17 @@ mod tests {
         use crate::pipeline::{Executor, LinkPolicy, Pipeline};
 
         let body = body_of(4096);
-        let addr = range_server(body.clone(), ServerOpts::default());
-        let src = src_for(addr).with_chunk_size(256);
+        let server = serve(body.clone(), ServerOpts::default());
+        let src = builder_for(&server)
+            .with_chunk_size(256)
+            .open()
+            .await
+            .unwrap();
 
         let mut pipeline = Pipeline::new();
         let sink = AppSink::with_max_buffers(2);
         let sink_handle = sink.handle();
-        let s = pipeline.add_source("httpsrc", src);
+        let s = pipeline.add_async_source("httpsrc", src);
         let k = pipeline.add_async_sink("appsink", sink);
         // Tight link capacity: backpressure parks the source mid-stream, so
         // the seek deterministically lands before EOS.
@@ -964,11 +1385,14 @@ mod tests {
             .link_pads_full(s, "src", k, "sink", LinkPolicy::Block, Some(2))
             .unwrap();
 
+        // `start` is synchronous and asks the source whether it can seek and
+        // how long it is. Both are answered from what `open` already learned:
+        // no request is made on this thread.
+        let before = server.requests();
         let executor = Executor::new();
         let mut handle = executor.start(&mut pipeline).unwrap();
+        assert_eq!(server.requests(), before, "start made a request");
         let mut bus = handle.take_bus().unwrap();
-
-        // The start-time snapshot probed the server.
         assert!(handle.seekable());
         assert_eq!(handle.query_duration().unwrap().duration, Some(4096));
 
@@ -1006,20 +1430,134 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_http_src_creation() {
-        let src = HttpSrc::new("https://example.com/data").unwrap();
-        assert_eq!(src.url(), "https://example.com/data");
+    /// The point of the whole change. The server has answered, sent the
+    /// start of the body, and gone silent — connection open, nothing coming.
+    /// A blocking read sat there for the 30 s timeout with a runtime worker
+    /// parked under it, and `stop()` waited with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_does_not_wait_for_a_silent_server() {
+        use crate::elements::NullSink;
+        use crate::pipeline::{Executor, Pipeline};
+
+        let server = serve(
+            body_of(1 << 20),
+            ServerOpts {
+                stall_after: Some(4096),
+                ..Default::default()
+            },
+        );
+        let src = HttpSrc::builder(server.url())
+            .with_timeout(Duration::from_secs(30))
+            .open()
+            .await
+            .unwrap();
+
+        let mut pipeline = Pipeline::new();
+        let s = pipeline.add_async_source("httpsrc", src);
+        let k = pipeline.add_sink("sink", NullSink::new());
+        pipeline.link(s, k).unwrap();
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        let stopper = handle.stopper();
+
+        // Long enough for the 4 KiB to have gone through and the source to
+        // be waiting on the silence.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = Instant::now();
+        stopper.stop();
+        tokio::time::timeout(Duration::from_secs(5), handle.wait())
+            .await
+            .expect("stop() must not wait out the server")
+            .expect("a stopped pipeline ends cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            started.elapsed()
+        );
     }
 
-    #[test]
-    fn test_http_src_with_headers() {
-        let src = HttpSrc::new("https://example.com")
-            .unwrap()
-            .with_header("Authorization", "Bearer token123")
-            .with_header("Accept", "application/json");
+    /// Two sources given one client reuse its connection: two requests, one
+    /// TCP connection.
+    #[tokio::test]
+    async fn sources_sharing_a_client_share_a_connection() {
+        let body = body_of(500);
+        let server = serve(body.clone(), ServerOpts::default());
+        let client = HttpClient::new().unwrap();
 
-        assert_eq!(src.headers.len(), 2);
+        for _ in 0..2 {
+            let mut src = builder_for(&server)
+                .with_client(client.clone())
+                .open()
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            drain(&mut src, &mut out).await;
+            assert_eq!(out, body);
+        }
+        assert_eq!(server.requests(), 2);
+        assert_eq!(
+            server.connections(),
+            1,
+            "the second request reused the first's"
+        );
+
+        // A client of its own is a pool of its own.
+        let mut src = builder_for(&server)
+            .with_client(HttpClient::new().unwrap())
+            .open()
+            .await
+            .unwrap();
+        drain(&mut src, &mut Vec::new()).await;
+        assert_eq!(server.connections(), 2);
+    }
+
+    fn payload(bytes: &[u8]) -> Buffer {
+        let arena = crate::memory::SharedArena::new(256, 4).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
+        Buffer::new(MemoryHandle::with_len(slot, bytes.len()), Metadata::new())
+    }
+
+    /// One request per buffer, each body exactly the buffer.
+    #[tokio::test]
+    async fn http_sink_sends_each_buffer_as_a_request() {
+        let server = serve(Vec::new(), ServerOpts::default());
+        let mut sink = HttpSink::new(server.url(), HttpMethod::Post)
+            .unwrap()
+            .with_content_type("application/x-test")
+            .with_timeout(Duration::from_secs(5));
+
+        for body in [&b"first"[..], b"second buffer"] {
+            let buffer = payload(body);
+            sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
+        }
+        assert_eq!(sink.requests_sent(), 2);
+        assert_eq!(sink.bytes_written(), 18);
+        assert_eq!(sink.last_status(), Some(200));
+        assert_eq!(
+            *server.bodies.lock().unwrap(),
+            [b"first".to_vec(), b"second buffer".to_vec()]
+        );
+    }
+
+    /// A server that refuses the upload ends the run; it is not counted as
+    /// sent.
+    #[tokio::test]
+    async fn http_sink_fails_on_a_refusal() {
+        let server = serve(
+            Vec::new(),
+            ServerOpts {
+                status: 500,
+                ..Default::default()
+            },
+        );
+        let mut sink = HttpSink::new(server.url(), HttpMethod::Put).unwrap();
+        let buffer = payload(b"data");
+        let error = sink
+            .consume(&ConsumeContext::new(&buffer))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        assert_eq!(sink.requests_sent(), 0);
     }
 
     #[test]
@@ -1027,15 +1565,9 @@ mod tests {
         let sink = HttpSink::new("https://example.com/upload", HttpMethod::Post).unwrap();
         assert_eq!(sink.url(), "https://example.com/upload");
         assert_eq!(sink.method(), HttpMethod::Post);
-    }
-
-    #[test]
-    fn test_http_sink_with_content_type() {
-        let sink = HttpSink::new("https://example.com/upload", HttpMethod::Put)
-            .unwrap()
-            .with_content_type("application/json");
-
-        assert_eq!(sink.content_type, "application/json");
+        assert_eq!(sink.name(), "httpsink-https://example.com/upload");
+        let sink = sink.with_name("uploader");
+        assert_eq!(sink.name(), "uploader");
     }
 
     #[test]
@@ -1043,23 +1575,5 @@ mod tests {
         assert_eq!(HttpMethod::Post.as_str(), "POST");
         assert_eq!(HttpMethod::Put.as_str(), "PUT");
         assert_eq!(HttpMethod::Patch.as_str(), "PATCH");
-    }
-
-    #[test]
-    fn test_http_src_with_name() {
-        let src = HttpSrc::new("https://example.com")
-            .unwrap()
-            .with_name("my-http-source");
-
-        assert_eq!(src.name(), "my-http-source");
-    }
-
-    #[test]
-    fn test_http_sink_with_timeout() {
-        let sink = HttpSink::new("https://example.com", HttpMethod::Post)
-            .unwrap()
-            .with_timeout(Duration::from_secs(60));
-
-        assert_eq!(sink.timeout, Some(Duration::from_secs(60)));
     }
 }

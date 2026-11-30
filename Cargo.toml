@@ -116,7 +116,15 @@ paste = "1.0.15"
 parallax-macros = { package = "parallax-pipeline-macros", version = "0.2.0", path = "parallax-macros", optional = true }
 
 # HTTP client (optional)
-ureq = { version = "3", optional = true }
+# HTTP client (#341). `rustls-no-provider`: reqwest's own default pulls
+# aws-lc-rs, which needs cmake and a C toolchain on every runner and in the
+# flatpak build, and whose licence expression `deny.toml` does not allow. The
+# provider is `ring` — already in the lock through zenoh — and it is handed to
+# the client in a preconfigured `rustls::ClientConfig`, never installed as the
+# process default: a library does not get to choose that for its host.
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider", "http2", "stream", "gzip"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = { version = "1", optional = true }
 
 # WebSocket (optional)
 tungstenite = { version = "0.30", optional = true }
@@ -313,7 +321,7 @@ image-jpeg = ["dep:zune-jpeg", "dep:jpeg-encoder"]
 image-png = ["dep:png"]
 # Color space conversion (SIMD-accelerated)
 simd-colorspace = ["dep:yuv"]
-http = ["ureq"]       # HTTP source/sink elements
+http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]  # HTTP client, source/sink elements
 websocket = ["tungstenite"]  # WebSocket source/sink elements
 zenoh = ["dep:zenoh", "dep:ciborium"] # Zenoh pub/sub elements
 zenoh-unstable = ["zenoh", "zenoh/unstable"] # reliability control + matching listeners

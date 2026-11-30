@@ -54,9 +54,9 @@ pub type AsyncConstructor =
 /// How a registered name builds its element (#222).
 ///
 /// Elements whose construction performs real I/O — an RTSP DESCRIBE/SETUP/PLAY,
-/// opening a zenoh session — cannot be built from a synchronous function, which
-/// is why `rtspsrc`, `zenohsrc` and `zenohsink` were unreachable from a pipeline
-/// string until this existed. `Pipeline::parse_async` is the entry point that
+/// opening a zenoh session, an HTTP source's first GET (#341) — cannot be built
+/// from a synchronous function, which is why `rtspsrc`, `zenohsrc` and
+/// `zenohsink` were unreachable from a pipeline string until this existed. `Pipeline::parse_async` is the entry point that
 /// can drive them; `Pipeline::parse` stays, and says so when it meets one.
 #[derive(Clone, Copy)]
 pub enum ElementConstructor {

@@ -12,6 +12,44 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **Breaking — the HTTP elements are async, on `reqwest`** (#341). `ureq`
+  arrived when every element was synchronous, and the tree has since moved
+  the other way: `HttpSrc` and `HttpCacheSrc` were the last built-in sources
+  whose `produce` did a blocking socket read on a tokio worker, their
+  seekability probe was a blocking GET inside `is_seekable(&self)` — so
+  `Executor::start`, documented as synchronous, blocked for up to the timeout
+  against a server that had stopped answering — and `HttpSink`'s request ran
+  on the blocking pool, where nothing can cancel it.
+  - **`HttpClient`**: a cheap-to-clone handle to one connection pool, with
+    parallax's own `HttpRequest`/`HttpResponse` — no reqwest type is public.
+    Every HTTP element takes one (`with_client`); `HttpClient::shared()` is
+    the default. TLS is rustls with the `ring` provider (handed to the
+    client, never installed process-wide) and Mozilla's roots compiled in.
+  - **`HttpSrc::new(url)` → `HttpSrc::open(url).await`**, or
+    `HttpSrc::builder(url).with_timeout(..).with_header(..).open().await`;
+    `add_source` → `add_async_source`. The same for `HttpCacheSrc`
+    (`with_cache_file` is a builder option and no longer fallible on its
+    own). Opening issues the first GET — which is also the response
+    `produce` reads, so it costs no extra request — and fails there if the
+    server is unreachable or answers 4xx/5xx.
+  - **`Pipeline::parse("httpsrc …")` → `parse_async`**, likewise
+    `httpcachesrc` (`parallax-launch` already uses it).
+  - `with_timeout` bounds the wait for response headers and how long a body
+    may go quiet — not the whole download, which the old client's did.
+  - `stop()` and seeks no longer wait for the network: every wait is bounded
+    at 100 ms. A body chunk larger than the chunk size is split across
+    buffers; a smaller one is emitted at once.
+  - `HttpSink` issues its request natively; the factory accepts
+    `method=patch`.
+  - Kept, and tested as before: `Range: bytes=N-` on every request, a 200
+    after a real Range is an error, a past-the-end seek clamps to a clean
+    EOS without a request, an End-relative seek needs a known total, a
+    backward seek into `HttpCacheSrc`'s cache is served from disk with no
+    request.
+  - Element names and error messages no longer include a URL's query string
+    (where a signed URL keeps its token), and building a name no longer
+    panics on a multi-byte character at byte 30.
+
 - **A muxer is told which pad a buffer arrived on** (#351). The executor kept
   a muxer's inputs per pad and then called `AsyncElementDyn::process`, which
   has no pad argument; `MuxerAdapter` filled the gap with a counter that

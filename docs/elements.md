@@ -60,8 +60,8 @@ Feature-gated:
 | `screencapsrc` | `screen-capture` | `source-type` = monitor\|window\|any, `cursor` (bool), `max-frames` |
 | `pipewiresrc` / `pipewiresink` | `pipewire` | `device` (audio only — video needs a portal target); the sink also takes `rate`/`channels`/`format` (`s16`/`s32`/`f32`/`u8`) to pin a format — unset, it plays each buffer in the format the buffer declares |
 | `libcamerasrc` | `libcamera` | `camera` (id) |
-| `httpsrc` / `httpsink` | `http` | src: `location` (req), `chunk-size`, `timeout-ms`; sink: `location` (req), `method` = post\|put, `content-type`, `timeout-ms` |
-| `httpcachesrc` | `http` | `location` (req), `cache-file`, `chunk-size`, `timeout-ms` |
+| `httpsrc` / `httpsink` | `http` | src: `location` (req), `chunk-size`, `timeout-ms` — **async constructor, needs `parse_async`**; sink: `location` (req), `method` = post\|put\|patch, `content-type`, `timeout-ms` |
+| `httpcachesrc` | `http` | `location` (req), `cache-file`, `chunk-size`, `timeout-ms` — async constructor, needs `parse_async` |
 | `wssrc` / `wssink` | `websocket` | `url` (req); sink: `mode` = binary\|text |
 | `h264enc` | `h264` | `bitrate` (bps), `fps`, `qp`, `keyframe-interval`, `threads`, `scene-change` (bool), `max-slice-len`, `skip-frames` (bool), `profile` = baseline\|main\|high, `complexity` = low\|medium\|high, `usage` = camera\|screen\|camera-offline\|screen-offline |
 | `h264dec` | `h264` | — |
@@ -79,7 +79,7 @@ Feature-gated:
 | `rtp{h264,h265,vp8,vp9,opus,av1}pay` | `rtp` | `mtu` |
 | `rtp{h264,h265,vp8,vp9,opus}depay` | `rtp` | `donl` (bool, `rtph265depay` only — the sender's `sprop-max-don-diff > 0`) |
 
-`rtspsrc`, `zenohsrc` and `zenohsink` build by **awaiting** real I/O, so they need `Pipeline::parse_async` (which is what `parallax-launch` uses); the synchronous `Pipeline::parse` meets one and says so rather than pretending the feature is missing.
+`rtspsrc`, `zenohsrc`, `zenohsink`, `httpsrc` and `httpcachesrc` build by **awaiting** real I/O, so they need `Pipeline::parse_async` (which is what `parallax-launch` uses); the synchronous `Pipeline::parse` meets one and says so rather than pretending the feature is missing.
 
 | Factory name | Feature | Properties |
 |---|---|---|
@@ -178,9 +178,10 @@ anything, so `Aborted` comes from the handle alone.
 | `UdpSrc` / `UdpSink` / `AsyncUdpSrc` / `AsyncUdpSink` | UDP datagrams |
 | `UnixSrc` / `UnixSink` | Unix domain sockets (`UnixMode`). `UnixSink` is an async sink — accept/connect/write all await (the old broken `AsyncUnixSrc`/`AsyncUnixSink` pair, which re-connected per call, is deleted) |
 | `UdpMulticastSrc` / `UdpMulticastSink` | Multicast group receive/send |
-| `HttpSrc` `[http]` | HTTP GET source; byte-seekable via `Range` when the server supports it (probed at pipeline start) |
-| `HttpCacheSrc` `[http]` | `HttpSrc` + a sparse on-disk cache (#188): everything downloaded is written through at true stream offsets, and a seek into an already-downloaded span is served **from disk** — no reconnect, no re-download (works even when the server refused ranges). Forward/hole seeks reconnect lazily at the target. Cache is an unlinked temp file by default; `with_cache_file` names a path. Progress: `Queue2RangesHandle` via `control()` + throttled `DownloadProgress` |
-| `HttpSink` `[http]` | HTTP POST/PUT sink (async sink — one blocking ureq request per buffer on the blocking pool, bounded by `with_timeout`, 30 s default) |
+| `HttpClient` `[http]` | The HTTP client every HTTP element runs on (#341): a cheap-to-clone handle to one connection pool, passed with `with_client(..)` so elements and application code reuse connections. `client.get(url).header(..).timeout(..).send().await` → `HttpResponse` (`status`, `header`, `url` after redirects, `chunk`/`chunk_within`/`bytes`/`text`); a non-2xx is an error unless `accept_any_status()`. No reqwest type appears in the API. **TLS: rustls with the `ring` provider, never installed as the process default; roots are Mozilla's, compiled in (`webpki-roots`) — not the system store**, so a private CA is not trusted |
+| `HttpSrc` `[http]` | HTTP GET source, an **`AsyncSource`** (`add_async_source`). `HttpSrc::open(url).await` / `HttpSrc::builder(url).with_….open().await` issues the request: that response answers seekability (`206` or `Accept-Ranges`) and length, and is the one `produce` then reads — so `Executor::start` does no network I/O. Byte-seekable via `Range`; a body chunk larger than `chunk-size` is split, a smaller one is emitted at once; waits are bounded (100 ms) so `stop()` and seeks are prompt whatever the server does; `with_timeout` bounds the wait for headers and how long the body may go quiet, not the download |
+| `HttpCacheSrc` `[http]` | `HttpSrc` + a sparse on-disk cache (#188): everything downloaded is written through at true stream offsets, and a seek into an already-downloaded span is served **from disk** — no reconnect, no re-download (works even when the server refused ranges). Forward/hole seeks reconnect lazily at the target. Cache is an unlinked temp file by default; `with_cache_file` names a path. Progress: `Queue2RangesHandle` via `control()` + throttled `DownloadProgress`. Built like `HttpSrc`: `HttpCacheSrc::builder(url).with_cache_file(..).open().await`, an `AsyncSource` |
+| `HttpSink` `[http]` | HTTP POST/PUT/PATCH sink (async sink — one request per buffer, awaited on the element's task and cancelled by stopping the pipeline; bounded by `with_timeout`, 30 s default; a non-2xx ends the run) |
 | `WebSocketSrc` / `WebSocketSink` `[websocket]` | WebSocket message I/O. The sink is an async sink: connect/send run on the blocking pool, so a stalled peer pends the element, not a runtime worker |
 | `ZenohSrc` / `ZenohSink` `[zenoh]` | Zenoh subscribe/publish on key expressions. Two `WireProfile`s — `Parallax` (rkyv `WireMetadata`) and `Media` (the `@media` plane: CBOR `FrameMeta`, exact keys, `frame` QoS, byte-level keyframe promise); see `docs/zenoh-wire.md`. `ZenohSrc::control()` → `ZenohSrcHandle` (three distinct drop counters, receive rates, `publisher_losses()`, `end_stream()`), `ZenohSink::control()` → `ZenohSinkHandle` (demand signal, publish counters, `request_keyframe()`). End of stream crosses the wire (#224): a terminal sample on the parallax plane, a liveliness token on both — `on_publisher_loss` is `Wait` by default. Publishing copies nothing (#226) |
 | `ZenohQueryable` / `ZenohQuerier` `[zenoh]` | Zenoh query handling / querying |

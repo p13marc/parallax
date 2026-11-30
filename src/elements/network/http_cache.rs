@@ -29,18 +29,18 @@
 //! [`MessageKind::DownloadProgress`]: crate::pipeline::bus::MessageKind::DownloadProgress
 
 use std::fs::File;
-use std::io::Read;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::http::{HttpConnection, HttpSrc};
+use super::http::{DEFAULT_TIMEOUT, HttpStream, Read, name_from_url, seek_target};
+use super::http_client::HttpClient;
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::{ProduceContext, ProduceResult, Source};
+use crate::element::{AsyncSource, ProduceContext, ProduceResult};
 use crate::elements::flow::{Queue2RangesHandle, RangesShared};
 use crate::error::{Error, Result};
-use crate::event::{Event, EventResult, SeekEvent, SeekType, SegmentFormat};
+use crate::event::{Event, EventResult, SeekEvent, SegmentFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 use crate::pipeline::seek::{DurationQuery, PositionQuery};
@@ -50,16 +50,23 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// A seekable HTTP source with a sparse on-disk cache (#188).
 ///
-/// See this module's docs for the serve-from-disk contract.
+/// See this module's docs for the serve-from-disk contract. Like
+/// [`HttpSrc`](super::HttpSrc) it is an [`AsyncSource`] built by an async
+/// `open` that issues the first request (#341):
+///
+/// ```rust,ignore
+/// let src = HttpCacheSrc::builder("https://example.com/film.mkv")
+///     .open()
+///     .await?;
+/// let progress = src.control();           // before the pipeline takes it
+/// pipeline.add_async_source("http", src);
+/// ```
 pub struct HttpCacheSrc {
     name: String,
-    url: String,
     chunk_size: usize,
-    timeout: Option<Duration>,
-    headers: Vec<(String, String)>,
-    /// Same probe-under-lock pattern as `HttpSrc`: `is_seekable(&self)` and
-    /// `query_duration(&self)` may connect; `produce` uses `get_mut`.
-    conn: Mutex<HttpConnection>,
+    /// The download: positioned wherever the network last read to, which is
+    /// the cursor only while the cursor is past everything cached.
+    stream: HttpStream,
     /// Sparse cache, written at true stream offsets (`write_at`); holes are
     /// honest — `ranges` is the truth about what is local.
     cache: File,
@@ -72,70 +79,119 @@ pub struct HttpCacheSrc {
     last_progress: Option<Instant>,
 }
 
-impl HttpCacheSrc {
-    /// Create a cache-backed HTTP source over an unlinked temp file.
-    pub fn new(url: impl Into<String>) -> Result<Self> {
-        let url = url.into();
-        Ok(Self {
-            name: format!("httpcachesrc-{}", &url[..url.len().min(30)]),
-            url,
-            chunk_size: 64 * 1024,
-            timeout: Some(Duration::from_secs(30)),
-            headers: Vec::new(),
-            conn: Mutex::new(HttpConnection::default()),
-            cache: scratch_file()?,
-            ranges: Arc::new(RangesShared::default()),
+/// Options for an [`HttpCacheSrc`]; [`open`](Self::open) issues the request.
+#[derive(Debug, Clone)]
+pub struct HttpCacheSrcBuilder {
+    url: String,
+    name: Option<String>,
+    chunk_size: usize,
+    timeout: Option<Duration>,
+    headers: Vec<(String, String)>,
+    client: Option<HttpClient>,
+    cache_file: Option<std::path::PathBuf>,
+}
+
+impl HttpCacheSrcBuilder {
+    /// Use a named cache file instead of an unlinked temp file. Created (or
+    /// truncated) at the given path and left on disk when the element drops.
+    pub fn with_cache_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.cache_file = Some(path.into());
+        self
+    }
+
+    /// Set the download/read chunk size. Default: 64 KiB.
+    pub fn with_chunk_size(mut self, size: usize) -> Self {
+        self.chunk_size = size.max(1);
+        self
+    }
+
+    /// How long to wait for response headers, and how long the body may go
+    /// quiet. Default: 30 s; `None` waits forever. Not a limit on the
+    /// download.
+    pub fn with_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.timeout = timeout.into();
+        self
+    }
+
+    /// Add a request header, sent with every request this source makes.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Set the element's name.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Use this client — and so its connection pool — instead of the
+    /// process-wide default.
+    pub fn with_client(mut self, client: HttpClient) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    /// Create the cache file, issue the `GET` and wait for its headers.
+    pub async fn open(self) -> Result<HttpCacheSrc> {
+        let cache = match &self.cache_file {
+            Some(path) => File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .map_err(Error::Io)?,
+            None => scratch_file()?,
+        };
+        let client = match self.client {
+            Some(client) => client,
+            None => HttpClient::shared()?,
+        };
+        let name = self
+            .name
+            .unwrap_or_else(|| name_from_url("httpcachesrc", &self.url));
+        let stream = HttpStream::open(client, self.url, self.headers, self.timeout).await?;
+        let ranges = Arc::new(RangesShared::default());
+        if let Some(total) = stream.total_len {
+            ranges.total.store(total, Ordering::Relaxed);
+        }
+        Ok(HttpCacheSrc {
+            name,
+            chunk_size: self.chunk_size,
+            stream,
+            cache,
+            ranges,
             cursor: 0,
             sequence: 0,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
             last_progress: None,
         })
     }
+}
 
-    /// Use a named cache file instead of an unlinked temp file. Created (or
-    /// truncated) at the given path and left on disk when the element drops.
-    pub fn with_cache_file(mut self, path: impl AsRef<std::path::Path>) -> Result<Self> {
-        self.cache = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .map_err(Error::Io)?;
-        Ok(self)
+impl HttpCacheSrc {
+    /// Start configuring a cache-backed source for `url`.
+    pub fn builder(url: impl Into<String>) -> HttpCacheSrcBuilder {
+        HttpCacheSrcBuilder {
+            url: url.into(),
+            name: None,
+            chunk_size: 64 * 1024,
+            timeout: Some(DEFAULT_TIMEOUT),
+            headers: Vec::new(),
+            client: None,
+            cache_file: None,
+        }
     }
 
-    /// Set the download/read chunk size.
-    pub fn with_chunk_size(mut self, size: usize) -> Self {
-        self.chunk_size = size.max(1);
-        self
-    }
-
-    /// Set the request timeout (also bounds the pre-start probe).
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
-    /// Add a custom header.
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-    }
-
-    /// Set a custom name.
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = name.into();
-        self
+    /// Open `url` with the default options, over an unlinked temp file.
+    pub async fn open(url: impl Into<String>) -> Result<Self> {
+        Self::builder(url).open().await
     }
 
     /// The URL this source downloads.
     pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    fn lock_conn(&self) -> std::sync::MutexGuard<'_, HttpConnection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+        self.stream.url()
     }
 
     /// Emit `n` bytes from `slot` as the buffer at the current cursor.
@@ -176,67 +232,26 @@ impl HttpCacheSrc {
         if seek.format != SegmentFormat::Bytes {
             return EventResult::NotHandled;
         }
-        let cursor = self.cursor;
-        let conn = self.conn.get_mut().unwrap_or_else(|e| e.into_inner());
-
-        let target = match seek.start.seek_type {
-            SeekType::Set => {
-                if seek.start.position < 0 {
-                    return EventResult::Error;
-                }
-                seek.start.position as u64
-            }
-            SeekType::Current => match cursor.checked_add_signed(seek.start.position) {
-                Some(t) => t,
-                None => return EventResult::Error,
-            },
-            SeekType::End => {
-                if !conn.probed {
-                    let (url, timeout, headers) = (&self.url, self.timeout, &self.headers);
-                    if let Err(e) = HttpSrc::connect(url, timeout, headers, conn) {
-                        tracing::warn!("httpcachesrc: probe for seek failed: {e}");
-                        return EventResult::Error;
-                    }
-                }
-                let Some(total) = conn.total_len else {
-                    return EventResult::Error;
-                };
-                match total.checked_add_signed(seek.start.position) {
-                    Some(t) => t,
-                    None => return EventResult::Error,
-                }
-            }
-            SeekType::None => return EventResult::handled(),
-        };
-        let target = match conn.total_len {
-            Some(total) => target.min(total),
-            None => target,
+        let target = match seek_target(seek, self.cursor, self.stream.total_len) {
+            Ok(target) => target,
+            Err(answer) => return answer,
         };
 
         // Outside the cache the server must honor Range requests; inside,
         // it does not matter what the server can do.
         let cached = self.ranges.ranges.lock().unwrap().contains(target);
-        if !cached {
-            if !conn.probed {
-                let (url, timeout, headers) = (&self.url, self.timeout, &self.headers);
-                if let Err(e) = HttpSrc::connect(url, timeout, headers, conn) {
-                    tracing::warn!("httpcachesrc: probe for seek failed: {e}");
-                    return EventResult::Error;
-                }
-            }
-            if !conn.seekable && target != 0 {
-                tracing::warn!(
-                    "httpcachesrc: server does not accept byte ranges and byte {target} \
-                     is not cached; seek refused"
-                );
-                return EventResult::Error;
-            }
+        if !cached && !self.stream.seekable && target != 0 {
+            tracing::warn!(
+                "httpcachesrc: server does not accept byte ranges and byte {target} \
+                 is not cached; seek refused"
+            );
+            return EventResult::Error;
         }
 
-        // Reader repositioning is lazy: produce() drops a reader whose
-        // position disagrees with the cursor, so a scrub storm coalesces
-        // and a cached backward seek never disturbs a running download
-        // more than necessary.
+        // The download is repositioned lazily: produce() moves it only when
+        // the network is actually needed and it is not already there, so a
+        // scrub storm coalesces and a cached backward seek never disturbs a
+        // running download more than necessary.
         self.cursor = target;
         EventResult::handled_at(target as i64)
     }
@@ -262,22 +277,21 @@ fn scratch_file() -> Result<File> {
     Ok(file)
 }
 
-impl Source for HttpCacheSrc {
+impl AsyncSource for HttpCacheSrc {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        let conn = self.conn.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(total) = conn.total_len
+    async fn produce(&mut self, ctx: &mut ProduceContext<'_>) -> Result<ProduceResult> {
+        if let Some(total) = self.stream.total_len
             && self.cursor >= total
         {
             return Ok(ProduceResult::Eos);
         }
 
         // Serve from disk while the cursor sits inside a downloaded span —
-        // the #188 contract. The network reader (if any) is left alone; it
-        // is repositioned lazily when the span runs out.
+        // the #188 contract. The download (if any) is left alone; it is
+        // repositioned lazily when the span runs out.
         let run_end = self
             .ranges
             .ranges
@@ -291,6 +305,8 @@ impl Source for HttpCacheSrc {
             let Some(mut slot) = self.output.try_acquire(self.chunk_size, "httpcachesrc")? else {
                 return Ok(ProduceResult::WouldBlock);
             };
+            // A page-cache read of bytes this process just wrote; bounded
+            // and local, like `Mp4FileSink`'s writes.
             let n = self
                 .cache
                 .read_at(&mut slot.data_mut()[..want], self.cursor)
@@ -304,42 +320,34 @@ impl Source for HttpCacheSrc {
             return Ok(self.emit(slot, n));
         }
 
-        // Network. The reader must sit exactly at the cursor: a seek or a
+        // Network. The download must sit exactly at the cursor: a seek or a
         // disk-served span may have moved us since the last read.
-        if conn.reader.is_some() && conn.next_offset != self.cursor {
-            conn.reader = None;
-        }
-        if conn.reader.is_none() {
-            conn.next_offset = self.cursor;
-            let (url, timeout, headers) = (&self.url, self.timeout, &self.headers);
-            HttpSrc::connect(url, timeout, headers, conn)?;
-            if let Some(total) = conn.total_len {
-                self.ranges.total.store(total, Ordering::Relaxed);
-                if self.cursor >= total {
-                    return Ok(ProduceResult::Eos);
-                }
-            }
+        if self.stream.position() != self.cursor {
+            self.stream.seek_to(self.cursor);
         }
 
         let Some(mut slot) = self.output.try_acquire(self.chunk_size, "httpcachesrc")? else {
             return Ok(ProduceResult::WouldBlock);
         };
-        let reader = conn.reader.as_mut().expect("connected above");
-        match reader.read(slot.data_mut()) {
-            Ok(0) => {
-                conn.reader = None;
-                if conn.total_len.is_none() {
-                    // Chunked/unknown length: EOF teaches us the total.
-                    conn.total_len = Some(self.cursor);
-                    self.ranges.total.store(self.cursor, Ordering::Relaxed);
+        match self.stream.read(self.chunk_size).await? {
+            Read::Pending => Ok(ProduceResult::WouldBlock),
+            Read::End => {
+                // Chunked/unknown length: the end of the body is the total.
+                self.stream.learn_total();
+                if let Some(total) = self.stream.total_len {
+                    self.ranges.total.store(total, Ordering::Relaxed);
                 }
                 Ok(ProduceResult::Eos)
             }
-            Ok(n) => {
-                conn.next_offset += n as u64;
+            Read::Data(bytes) => {
+                let n = bytes.len();
+                slot.data_mut()[..n].copy_from_slice(&bytes);
+                if let Some(total) = self.stream.total_len {
+                    self.ranges.total.store(total, Ordering::Relaxed);
+                }
                 // Write-through at the true stream offset; holes stay holes.
                 self.cache
-                    .write_all_at(&slot.data_mut()[..n], self.cursor)
+                    .write_all_at(&bytes, self.cursor)
                     .map_err(Error::Io)?;
                 self.ranges
                     .ranges
@@ -352,22 +360,11 @@ impl Source for HttpCacheSrc {
                 self.post_progress(ctx);
                 Ok(self.emit(slot, n))
             }
-            Err(e) => {
-                conn.reader = None;
-                Err(Error::Io(e))
-            }
         }
     }
 
     fn is_seekable(&self) -> bool {
-        let mut conn = self.lock_conn();
-        if !conn.probed
-            && let Err(e) = HttpSrc::connect(&self.url, self.timeout, &self.headers, &mut conn)
-        {
-            tracing::warn!("httpcachesrc: probe failed, reporting unseekable: {e}");
-            return false;
-        }
-        conn.seekable
+        self.stream.seekable
     }
 
     fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
@@ -385,15 +382,9 @@ impl Source for HttpCacheSrc {
     }
 
     fn query_duration(&self) -> Option<DurationQuery> {
-        let mut conn = self.lock_conn();
-        if !conn.probed
-            && let Err(e) = HttpSrc::connect(&self.url, self.timeout, &self.headers, &mut conn)
-        {
-            tracing::warn!("httpcachesrc: probe failed, duration unknown: {e}");
-        }
         Some(DurationQuery {
             format: SegmentFormat::Bytes,
-            duration: conn.total_len,
+            duration: self.stream.total_len,
         })
     }
 
@@ -423,32 +414,34 @@ mod tests {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
-    fn src_for(addr: SocketAddr) -> HttpCacheSrc {
-        HttpCacheSrc::new(format!("http://{addr}/data"))
-            .unwrap()
+    async fn src_for(addr: SocketAddr) -> HttpCacheSrc {
+        HttpCacheSrc::builder(format!("http://{addr}/data"))
             .with_chunk_size(64)
             .with_timeout(Duration::from_secs(5))
+            .open()
+            .await
+            .expect("the source opens")
     }
 
-    /// Produce until `pred(bytes_so_far)`; panics on EOS first.
-    fn drain_until(src: &mut HttpCacheSrc, out: &mut Vec<u8>, until: usize) {
+    /// Produce until `until` bytes have been collected; panics on EOS first.
+    async fn drain_until(src: &mut HttpCacheSrc, out: &mut Vec<u8>, until: usize) {
         while out.len() < until {
             let mut ctx = crate::element::ProduceContext::without_buffer();
-            match src.produce(&mut ctx).unwrap() {
+            match src.produce(&mut ctx).await.unwrap() {
                 ProduceResult::OwnBuffer(buffer) => out.extend_from_slice(buffer.as_bytes()),
-                ProduceResult::WouldBlock => std::thread::yield_now(),
+                ProduceResult::WouldBlock => tokio::task::yield_now().await,
                 other => panic!("unexpected produce result: {other:?}"),
             }
         }
     }
 
-    fn drain_to_eos(src: &mut HttpCacheSrc, out: &mut Vec<u8>) {
+    async fn drain_to_eos(src: &mut HttpCacheSrc, out: &mut Vec<u8>) {
         loop {
             let mut ctx = crate::element::ProduceContext::without_buffer();
-            match src.produce(&mut ctx).unwrap() {
+            match src.produce(&mut ctx).await.unwrap() {
                 ProduceResult::OwnBuffer(buffer) => out.extend_from_slice(buffer.as_bytes()),
                 ProduceResult::Eos => break,
-                ProduceResult::WouldBlock => std::thread::yield_now(),
+                ProduceResult::WouldBlock => tokio::task::yield_now().await,
                 other => panic!("unexpected produce result: {other:?}"),
             }
         }
@@ -456,14 +449,14 @@ mod tests {
 
     /// THE #188 contract: a backward seek into a downloaded span is served
     /// from disk — bytes are correct and the request count does not move.
-    #[test]
-    fn backward_seek_serves_from_disk_without_a_request() {
+    #[tokio::test]
+    async fn backward_seek_serves_from_disk_without_a_request() {
         let body = body_of(10_000);
         let (addr, requests) = range_server_counted(body.clone(), ServerOpts::default());
-        let mut src = src_for(addr);
+        let mut src = src_for(addr).await;
 
         let mut all = Vec::new();
-        drain_to_eos(&mut src, &mut all);
+        drain_to_eos(&mut src, &mut all).await;
         assert_eq!(all, body);
         let after_download = requests.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(after_download, 1, "one streaming GET downloads everything");
@@ -475,7 +468,7 @@ mod tests {
             EventResult::Handled { .. }
         ));
         let mut replay = Vec::new();
-        drain_to_eos(&mut src, &mut replay);
+        drain_to_eos(&mut src, &mut replay).await;
         assert_eq!(replay, body[1_000..], "replayed bytes match the stream");
         assert_eq!(
             requests.load(std::sync::atomic::Ordering::SeqCst),
@@ -488,15 +481,15 @@ mod tests {
     /// leaves an honest hole in the span map; playing on from a mid-span
     /// position serves disk first, then resumes the network exactly at the
     /// span's end.
-    #[test]
-    fn forward_seek_reconnects_and_leaves_an_honest_hole() {
+    #[tokio::test]
+    async fn forward_seek_reconnects_and_leaves_an_honest_hole() {
         let body = body_of(10_000);
         let (addr, requests) = range_server_counted(body.clone(), ServerOpts::default());
-        let mut src = src_for(addr);
+        let mut src = src_for(addr).await;
         let handle = crate::control::Controllable::control(&src);
 
         let mut head = Vec::new();
-        drain_until(&mut src, &mut head, 1_024);
+        drain_until(&mut src, &mut head, 1_024).await;
         assert_eq!(head, body[..head.len()]);
         let downloaded = head.len() as u64;
 
@@ -507,7 +500,7 @@ mod tests {
             EventResult::Handled { .. }
         ));
         let mut tail = Vec::new();
-        drain_to_eos(&mut src, &mut tail);
+        drain_to_eos(&mut src, &mut tail).await;
         assert_eq!(tail, body[5_000..]);
         assert_eq!(
             requests.load(std::sync::atomic::Ordering::SeqCst),
@@ -529,7 +522,7 @@ mod tests {
             EventResult::Handled { .. }
         ));
         let mut replay = Vec::new();
-        drain_until(&mut src, &mut replay, downloaded as usize + 512);
+        drain_until(&mut src, &mut replay, downloaded as usize + 512).await;
         assert_eq!(replay, body[..replay.len()]);
         assert_eq!(
             requests.load(std::sync::atomic::Ordering::SeqCst),
@@ -540,11 +533,11 @@ mod tests {
 
     /// End-relative and past-the-end seeks behave like HttpSrc's: End
     /// resolves against the probed total, past-the-end clamps and EOSes.
-    #[test]
-    fn end_relative_seek_and_clamp() {
+    #[tokio::test]
+    async fn end_relative_seek_and_clamp() {
         let body = body_of(2_000);
         let (addr, _requests) = range_server_counted(body.clone(), ServerOpts::default());
-        let mut src = src_for(addr);
+        let mut src = src_for(addr).await;
 
         let seek = SeekEvent::new(SegmentFormat::Bytes, crate::event::SeekPosition::end(-100));
         match src.handle_upstream_event(&Event::Seek(seek)) {
@@ -552,7 +545,7 @@ mod tests {
             other => panic!("end-relative seek failed: {other:?}"),
         }
         let mut tail = Vec::new();
-        drain_to_eos(&mut src, &mut tail);
+        drain_to_eos(&mut src, &mut tail).await;
         assert_eq!(tail, body[1_900..]);
 
         let seek = SeekEvent::new_bytes(1_000_000);
@@ -561,13 +554,16 @@ mod tests {
             other => panic!("past-the-end seek failed: {other:?}"),
         }
         let mut ctx = crate::element::ProduceContext::without_buffer();
-        assert!(matches!(src.produce(&mut ctx).unwrap(), ProduceResult::Eos));
+        assert!(matches!(
+            src.produce(&mut ctx).await.unwrap(),
+            ProduceResult::Eos
+        ));
     }
 
     /// A cached span is servable even when the server refused ranges — but
     /// an uncached target is honestly refused.
-    #[test]
-    fn rangeless_server_still_replays_the_cache() {
+    #[tokio::test]
+    async fn rangeless_server_still_replays_the_cache() {
         let body = body_of(3_000);
         let opts = ServerOpts {
             support_range: false,
@@ -575,10 +571,10 @@ mod tests {
             ..Default::default()
         };
         let (addr, requests) = range_server_counted(body.clone(), opts);
-        let mut src = src_for(addr);
+        let mut src = src_for(addr).await;
 
         let mut all = Vec::new();
-        drain_to_eos(&mut src, &mut all);
+        drain_to_eos(&mut src, &mut all).await;
         assert_eq!(all, body);
 
         // Cached: served regardless of server capability.
@@ -588,7 +584,7 @@ mod tests {
             EventResult::Handled { .. }
         ));
         let mut replay = Vec::new();
-        drain_to_eos(&mut src, &mut replay);
+        drain_to_eos(&mut src, &mut replay).await;
         assert_eq!(replay, body[500..]);
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -606,12 +602,14 @@ mod tests {
         let (addr, requests) = range_server_counted(body.clone(), ServerOpts::default());
 
         let mut pipeline = Pipeline::new();
-        let src = pipeline.add_source(
+        let src = pipeline.add_async_source(
             "src",
-            HttpCacheSrc::new(format!("http://{addr}/data"))
-                .unwrap()
+            HttpCacheSrc::builder(format!("http://{addr}/data"))
                 .with_chunk_size(256)
-                .with_timeout(Duration::from_secs(5)),
+                .with_timeout(Duration::from_secs(5))
+                .open()
+                .await
+                .unwrap(),
         );
         let sink = AppSink::with_max_buffers(4);
         let sink_handle = sink.handle();

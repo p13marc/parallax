@@ -4,7 +4,7 @@
 //! - [`UdpSrc`], [`UdpSink`]: UDP datagram I/O
 //! - [`UnixSrc`], [`UnixSink`]: Unix domain socket I/O
 //! - [`UdpMulticastSrc`], [`UdpMulticastSink`]: UDP multicast
-//! - `HttpSrc`, `HttpSink`: HTTP GET/POST (requires `http` feature)
+//! - `HttpSrc`, `HttpCacheSrc`, `HttpSink`, `HttpClient`: HTTP (requires `http` feature)
 //! - `WebSocketSrc`, `WebSocketSink`: WebSocket (requires `websocket` feature)
 //! - `ZenohSrc`, `ZenohSink`: Zenoh pub/sub (requires `zenoh` feature)
 
@@ -17,6 +17,8 @@ mod unix;
 mod http;
 #[cfg(feature = "http")]
 mod http_cache;
+#[cfg(feature = "http")]
+mod http_client;
 
 #[cfg(feature = "websocket")]
 mod websocket;
@@ -44,9 +46,11 @@ pub use multicast::{UdpMulticastSink, UdpMulticastSrc, UdpMulticastStats};
 
 // HTTP (feature-gated)
 #[cfg(feature = "http")]
-pub use http::{HttpMethod, HttpSink, HttpSinkStats, HttpSrc};
+pub use http::{HttpMethod, HttpSink, HttpSinkStats, HttpSrc, HttpSrcBuilder};
 #[cfg(feature = "http")]
-pub use http_cache::HttpCacheSrc;
+pub use http_cache::{HttpCacheSrc, HttpCacheSrcBuilder};
+#[cfg(feature = "http")]
+pub use http_client::{BodyChunk, HttpClient, HttpClientBuilder, HttpRequest, HttpResponse};
 
 // WebSocket (feature-gated)
 #[cfg(feature = "websocket")]

@@ -43,8 +43,8 @@ struct Args {
     /// Print the parsed pipeline as Graphviz DOT and exit without running.
     ///
     /// Construction still happens, so elements that connect at construction
-    /// time (tcpsrc, httpsrc, v4l2src, rtspsrc, zenohsrc/sink) will do their
-    /// I/O — the graph is built, just not started.
+    /// time (tcpsrc, httpsrc — which issues its GET —, v4l2src, rtspsrc,
+    /// zenohsrc/sink) will do their I/O — the graph is built, just not started.
     #[arg(long)]
     dot: bool,
 
