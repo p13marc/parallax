@@ -486,7 +486,7 @@ fn ctts_offset_of(entries: impl IntoIterator<Item = (u32, i32)>, sample: u32) ->
 /// (`under_an_edit_shift_the_dts_neither_runs_backwards_nor_passes_the_pts`).
 /// A muxer that needs it *strictly* increasing has to offset the whole
 /// timeline, as every muxer facing a negative DTS does.
-fn sample_times_ns(
+pub(super) fn sample_times_ns(
     start_time: u64,
     rendering_offset: i32,
     shift: i64,
@@ -1333,6 +1333,36 @@ impl<R: Read + Seek> Mp4Demux<R> {
         times: Option<(u64, u64)>,
         timescale: u32,
     ) -> Buffer {
+        let metadata =
+            self.sample_metadata(track_id, times, sample.duration, timescale, sample.is_sync);
+        Buffer::new(handle, metadata)
+    }
+
+    /// The decoder configuration of a track whose samples are
+    /// length-prefixed NAL units (H.264, HEVC): what turns one into Annex-B.
+    pub(super) fn nal_config(&self, track_id: u32) -> Option<&crate::codec::annexb::NalConfig> {
+        self.nal_configs.get(&track_id)
+    }
+
+    /// The track's edit-list shift, in its own ticks (`edit_shift_ticks`).
+    pub(super) fn edit_shift(&self, track_id: u32) -> i64 {
+        self.edit_shifts.get(&track_id).copied().unwrap_or(0)
+    }
+
+    /// What a sample of `track_id` says about itself: its times, whether it
+    /// is an entry point, and what the track header said it is.
+    ///
+    /// Shared with the fragment reader (#348), whose samples come from
+    /// `moof` boxes rather than this reader's tables but belong to tracks
+    /// described the same way.
+    pub(super) fn sample_metadata(
+        &self,
+        track_id: u32,
+        times: Option<(u64, u64)>,
+        duration: u32,
+        timescale: u32,
+        is_sync: bool,
+    ) -> Metadata {
         let timescale = timescale as u128;
 
         let mut metadata = Metadata::new();
@@ -1343,10 +1373,10 @@ impl<R: Read + Seek> Mp4Demux<R> {
             metadata.dts = ClockTime::from_nanos(dts);
 
             metadata.duration =
-                ClockTime::from_nanos((sample.duration as u128 * 1_000_000_000 / timescale) as u64);
+                ClockTime::from_nanos((duration as u128 * 1_000_000_000 / timescale) as u64);
         }
 
-        if sample.is_sync {
+        if is_sync {
             metadata.flags |= BufferFlags::SYNC_POINT;
         }
 
@@ -1378,7 +1408,7 @@ impl<R: Read + Seek> Mp4Demux<R> {
             }
         }
 
-        Buffer::new(handle, metadata)
+        metadata
     }
 
     /// Read all samples from a track into a vector.

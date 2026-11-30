@@ -19,6 +19,7 @@ use anyhow::{Context, bail};
 use parallax::clock::ClockTime;
 use parallax::control::Controllable;
 use parallax::elements::streaming::HlsSrcHandle;
+use parallax::elements::streaming::m3u8::Container;
 use parallax::elements::transform::{AudioConform, AudioDownmix};
 use parallax::elements::{
     AacDecoder, AlsaFormat, AlsaSampleFormat, AlsaSink, AppVideoSink, AudioDecoderElement,
@@ -26,6 +27,7 @@ use parallax::elements::{
     MkvTrackType, Mp4Codec, Mp4Demux, Mp4DemuxSource, Mp4TrackType, OpusDecoder, TsDemux,
     TsDemuxElement, VorbisDecoder, VpxDecoder,
 };
+use parallax::elements::{FMp4Demux, Mp4Track};
 use parallax::format::{AudioFormat, SampleFormat};
 use parallax::pipeline::typefind::{MediaType, TypeFindRegistry};
 use parallax::pipeline::{Bus, Executor, ExecutorConfig, LinkPolicy, Pipeline, PipelineHandle};
@@ -498,37 +500,45 @@ fn playable(description: &SourceDescription) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What an MP4 video track is, for the graph: the same answer for a track
+/// read out of a file's header and one read out of an initialization
+/// segment (#348).
+pub(crate) fn mp4_video_stream(track: &Mp4Track) -> VideoStream {
+    let info = track.video_info.as_ref();
+    VideoStream {
+        codec: track.codec.into(),
+        width: info.map(|i| i.width).unwrap_or(0),
+        height: info.map(|i| i.height).unwrap_or(0),
+        frame_rate: info.and_then(|i| i.frame_rate),
+    }
+}
+
+/// The audio half of [`mp4_video_stream`].
+pub(crate) fn mp4_audio_stream(track: &Mp4Track) -> Option<AudioStream> {
+    let info = track.audio_info.as_ref()?;
+    Some(AudioStream {
+        codec: match track.codec {
+            Mp4Codec::Aac => AudioCodecKind::Aac,
+            Mp4Codec::Opus => AudioCodecKind::Opus,
+            Mp4Codec::Ac3 => AudioCodecKind::Ac3,
+            Mp4Codec::Eac3 => AudioCodecKind::Eac3,
+            other => AudioCodecKind::Other(other.to_string()),
+        },
+        sample_rate: info.sample_rate,
+        channels: info.channels as u32,
+        extradata: info.audio_specific_config.clone(),
+    })
+}
+
 fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescription {
     let video = demux
         .video_track_id()
         .and_then(|id| demux.track(id))
-        .map(|t| {
-            let info = t.video_info.as_ref();
-            VideoStream {
-                codec: t.codec.into(),
-                width: info.map(|i| i.width).unwrap_or(0),
-                height: info.map(|i| i.height).unwrap_or(0),
-                frame_rate: info.and_then(|i| i.frame_rate),
-            }
-        });
+        .map(mp4_video_stream);
     let audio = demux
         .audio_track_id()
         .and_then(|id| demux.track(id))
-        .and_then(|t| {
-            let info = t.audio_info.as_ref()?;
-            Some(AudioStream {
-                codec: match t.codec {
-                    Mp4Codec::Aac => AudioCodecKind::Aac,
-                    Mp4Codec::Opus => AudioCodecKind::Opus,
-                    Mp4Codec::Ac3 => AudioCodecKind::Ac3,
-                    Mp4Codec::Eac3 => AudioCodecKind::Eac3,
-                    other => AudioCodecKind::Other(other.to_string()),
-                },
-                sample_rate: info.sample_rate,
-                channels: info.channels as u32,
-                extradata: info.audio_specific_config.clone(),
-            })
-        });
+        .and_then(mp4_audio_stream);
     SourceDescription {
         location: path.into(),
         video,
@@ -921,7 +931,11 @@ impl Engine {
             // to its `video` and `audio` pads exactly as it does to a
             // container demuxer's.
             ProbedSource::Ts(ts) => {
-                let TsSource { front, hls: handle } = *ts;
+                let TsSource {
+                    front,
+                    hls: handle,
+                    container,
+                } = *ts;
                 hls = handle;
                 let front = match front {
                     TsFront::File(path) => pipeline.add_source("file", FileSrc::new(path)),
@@ -930,12 +944,26 @@ impl Engine {
                 // With nothing to play the sound through, the audio stream is
                 // not demuxed at all: an unlinked pad would warn about every
                 // frame it dropped.
-                let demux = if audio.is_some() {
-                    TsDemux::new()
-                } else {
-                    TsDemux::video_only()
+                // Two containers, one shape: bytes in, a `video` and an
+                // `audio` pad out (#348).
+                let node = match container {
+                    Container::MpegTs => {
+                        let demux = if audio.is_some() {
+                            TsDemux::new()
+                        } else {
+                            TsDemux::video_only()
+                        };
+                        pipeline.add_demuxer("demux", TsDemuxElement::with_demux(demux))
+                    }
+                    Container::FragmentedMp4 => {
+                        let demux = if audio.is_some() {
+                            FMp4Demux::new()
+                        } else {
+                            FMp4Demux::video_only()
+                        };
+                        pipeline.add_demuxer("demux", demux)
+                    }
                 };
-                let node = pipeline.add_demuxer("demux", TsDemuxElement::with_demux(demux));
                 pipeline.link(front, node)?;
                 looping = None;
                 node

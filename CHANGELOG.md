@@ -12,6 +12,40 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **Fragmented MP4: `FMp4Demux`, and `EXT-X-MAP` in `HlsSrc`** (#348).
+  Modern HLS is mostly not MPEG-TS: an initialization segment (`ftyp` +
+  `moov`), then fragments of `moof` + `mdat`. Both halves of playing it:
+  - **`FMp4Demux`** (feature `mp4-demux`) is a *fed* demuxer — bytes in,
+    `video` and `audio` pads out, the shape of `TsDemuxElement`. The init
+    segment is read by `Mp4Demux` itself, so a track means what it means in
+    a file: H.264/HEVC leave as Annex-B with their parameter sets on entry
+    points, AAC with its `AudioSpecificConfig` beside it, AV1 and Opus as
+    stored, each buffer stamped with codec, size, colour and timestamps
+    (decode time from `tfdt`, composition offsets from `trun`, the edit
+    list applied). A fragment's tracks leave interleaved by decode time.
+    `video_only()` for a graph with no sound.
+  - **`HlsSrc` plays presentations with `EXT-X-MAP`** instead of refusing
+    them, and **`HlsSrc::container()`** says which demuxer its bytes are
+    for. The init segment is fetched once and sent ahead of the first
+    media segment, of the first after it changes, and of any that does not
+    continue the one before (a discontinuity, a skipped segment, a seek).
+    **Behaviour change**: opening an fMP4 presentation used to be an
+    error; a caller that always put `TsDemuxElement` behind `HlsSrc` now
+    has to look at `container()`. `m3u8::Unsupported::FragmentedMp4` is
+    gone, `m3u8::Container`, `MediaPlaylist::container()` and
+    `Segment::map_byte_range` are new.
+  - `parallax-player` picks the graph from the container: Twitch channels
+    on the multi-codec ladder, which answer in fMP4 whatever is asked for,
+    play (1350 frames in 45 s on two of them, none dropped), as does
+    Apple's fMP4 test presentation.
+  - Checked against ffmpeg, not against a writer of ours:
+    `tests/fixtures/fmp4/` is ffmpeg's HLS muxer output — H.264 with
+    B-frames + AAC, and AV1 + Opus — with ffprobe's per-packet table
+    beside it, and every sample's time, size and keyframe flag is compared
+    with that table.
+  - Not here: seeking in a fragmented *file* (`sidx`/`mfra`), encrypted
+    samples, more than one video and one audio track.
+
 - **`HlsSrc` can play segments that are still being made** (#347, the
   prefetch half). Under the plain rules a segment exists once it is
   complete and a client joins three back: six to ten seconds behind the
@@ -107,8 +141,7 @@ The plugin ABI is now **16**.
   - `elements::streaming::m3u8` — the playlist parser, public and
     unfeatured. `HlsSink`'s playlists are round-tripped through it.
   - Factory name `hlssrc` (`parse_async`); `examples/65_hls_play.rs`.
-  - Not yet: LL-HLS parts (#347), fMP4 segments (#348). Encrypted
-    playlists are refused by name.
+  - Not yet: LL-HLS parts (#347). Encrypted playlists are refused by name.
 - **`parallax-player` opens addresses, and knows a live stream from a
   file** (#350). `parallax-player twitch.tv/somebody`, an HLS playlist URL,
   a link dropped on the window, or **Open Location…** (`Ctrl+L`). The graph

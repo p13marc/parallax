@@ -36,6 +36,7 @@ use std::time::Duration;
 use parallax::control::Controllable;
 use parallax::element::{ConsumeContext, Sink};
 use parallax::elements::TsDemuxElement;
+use parallax::elements::streaming::m3u8::Container;
 use parallax::elements::streaming::{HlsSrc, HlsSrcConfig, VariantSelect};
 use parallax::error::Result;
 use parallax::pipeline::bus::MessageKind;
@@ -115,8 +116,23 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     let (video, audio) = (Arc::new(Tally::default()), Arc::new(Tally::default()));
     let mut pipeline = Pipeline::new();
+    // The playlist says what its segments are, and that is which demuxer
+    // goes behind the source: the bytes mean nothing to the other one.
+    let container = src.container();
     let hls = pipeline.add_async_source("hls", src);
-    let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+    let demux = match container {
+        Container::MpegTs => pipeline.add_demuxer("demux", TsDemuxElement::new()),
+        #[cfg(feature = "mp4-demux")]
+        Container::FragmentedMp4 => {
+            pipeline.add_demuxer("demux", parallax::elements::FMp4Demux::new())
+        }
+        #[cfg(not(feature = "mp4-demux"))]
+        Container::FragmentedMp4 => {
+            return Err(
+                "this presentation is fragmented MP4: build with --features mp4-demux".into(),
+            );
+        }
+    };
     let video_sink = pipeline.add_sink("video", Counter(video.clone()));
     let audio_sink = pipeline.add_sink("audio", Counter(audio.clone()));
     pipeline.link(hls, demux)?;

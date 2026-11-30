@@ -66,11 +66,25 @@
 //! for at once, and forwarded chunk by chunk as the origin encodes it. The
 //! only hint read is Twitch's `#EXT-X-TWITCH-PREFETCH`.
 //!
+//! # Two containers
+//!
+//! A presentation's segments are MPEG-TS or fragmented MP4, and
+//! [`HlsSrc::container`] says which — from the playlist, when the source
+//! opens. It is the caller's to read: it decides the demuxer.
+//!
+//! - **MPEG-TS** → [`TsDemuxElement`].
+//! - **Fragmented MP4** (#348, a playlist with `EXT-X-MAP`) → `FMp4Demux`
+//!   (feature `mp4-demux`). The initialization segment is fetched once and
+//!   sent ahead of the first media segment, of the first one after it
+//!   changes, and of any segment that does not continue the one before it —
+//!   after a discontinuity, a skipped segment or a seek, a demuxer that
+//!   has just been told to forget what it was reading is told again what
+//!   it is reading.
+//!
 //! # What it does not do, yet
 //!
-//! LL-HLS parts and blocking reloads (#347), fragmented-MP4 segments
-//! (#348), seeking inside a live window. Encrypted playlists are refused by
-//! name.
+//! LL-HLS parts and blocking reloads (#347), seeking inside a live window.
+//! Encrypted playlists are refused by name.
 //!
 //! [`TsDemuxElement`]: crate::elements::TsDemuxElement
 //! [`with_stream_timeout`]: HlsSrcConfig::with_stream_timeout
@@ -85,7 +99,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 
-use super::m3u8::{self, MasterPlaylist, MediaPlaylist, Playlist, Segment, Variant};
+use super::m3u8::{self, Container, MasterPlaylist, MediaPlaylist, Playlist, Segment, Variant};
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
 use crate::control::{Controllable, RateMeter};
@@ -445,6 +459,7 @@ pub struct HlsSrcHandle {
     counters: Arc<HlsCounters>,
     variants: Arc<Vec<HlsVariantInfo>>,
     live: bool,
+    container: Container,
 }
 
 impl std::fmt::Debug for HlsSrcHandle {
@@ -471,6 +486,11 @@ impl HlsSrcHandle {
     /// Whether the presentation is live (no `#EXT-X-ENDLIST` when opened).
     pub fn is_live(&self) -> bool {
         self.live
+    }
+
+    /// What the bytes this source emits are: see [`HlsSrc::container`].
+    pub fn container(&self) -> Container {
+        self.container
     }
 
     /// Sequence number of the segment being emitted.
@@ -631,6 +651,7 @@ impl Launch {
             date_ranges: Default::default(),
             notice,
             listed: self.playlist.listed_end_sequence(),
+            init: None,
         };
         let forwarder = Forwarder {
             downloads,
@@ -638,6 +659,7 @@ impl Launch {
             counters: self.counters.clone(),
             live: self.live,
             pending_discont: false,
+            sent_init: None,
         };
         (items, tokio::spawn(fetch(follower, forwarder)))
     }
@@ -725,6 +747,7 @@ impl HlsSrc {
             counters: counters.clone(),
             variants: Arc::new(variants),
             live,
+            container: playlist.container(),
         };
         let collection = stream_collection(&handle.variants);
 
@@ -768,6 +791,18 @@ impl HlsSrc {
         self.handle.live
     }
 
+    /// What the bytes this source emits are, and so which demuxer goes
+    /// behind it: MPEG-TS for `TsDemuxElement`, or fragmented MP4 (#348)
+    /// for `FMp4Demux` — the initialization segment first, and again
+    /// whenever what follows could not be read without it.
+    ///
+    /// Known when the source opens, from the playlist. It does not change:
+    /// a presentation that switched containers part way would need another
+    /// graph, and none does.
+    pub fn container(&self) -> Container {
+        self.handle.container
+    }
+
     /// The variants offered, with the one being played marked.
     pub fn variants(&self) -> &[HlsVariantInfo] {
         self.handle.variants()
@@ -804,9 +839,12 @@ impl AsyncSource for HlsSrc {
                 // (`NONE`, not the default zero, which is a time) and no
                 // meaningful offset: an offset across segments addresses
                 // nothing.
-                let mut metadata = Metadata::from_sequence(self.sequence)
-                    .with_pts(ClockTime::NONE)
-                    .with_format(crate::format::MediaFormat::MpegTs);
+                let mut metadata = Metadata::from_sequence(self.sequence).with_pts(ClockTime::NONE);
+                // Fragmented MP4 has no word in `MediaFormat`; saying
+                // nothing beats saying the wrong container.
+                if self.handle.container == Container::MpegTs {
+                    metadata = metadata.with_format(crate::format::MediaFormat::MpegTs);
+                }
                 if std::mem::take(&mut self.discont_next) {
                     metadata = metadata.discont();
                 }
@@ -1280,11 +1318,23 @@ struct Download {
     /// the follower skipped to get here.
     discont: bool,
     program_date_time: Option<u64>,
+    /// The initialization segment this one is read with, for a
+    /// fragmented-MP4 presentation. Carried by every download and sent by
+    /// the forwarder only where it is needed — the forwarder is the one
+    /// that knows what the consumer last saw.
+    init: Option<(MapKey, Bytes)>,
     /// The body as it arrives. Unbounded, which means bounded by the
     /// segment: the download runs at the network's pace, not the pipeline's.
     parts: mpsc::UnboundedReceiver<Part>,
     _task: Option<AbortOnDrop>,
 }
+
+/// Which initialization segment: its resolved address and its byte range.
+type MapKey = (String, Option<(u64, u64)>);
+
+/// An initialization segment is a header. One that claims to be larger
+/// than this is not one.
+const MAX_INIT_SEGMENT: usize = 16 * 1024 * 1024;
 
 enum Part {
     Data(Bytes),
@@ -1390,6 +1440,8 @@ struct Forwarder {
     /// The next segment forwarded is not continuous with the last one that
     /// was: something between them was skipped or cut short.
     pending_discont: bool,
+    /// The initialization segment the consumer was last sent.
+    sent_init: Option<MapKey>,
 }
 
 impl Forwarder {
@@ -1461,6 +1513,17 @@ impl Forwarder {
                     program_date_time: download.program_date_time,
                 };
                 self.tx.send(item).await.map_err(|_| Gone)?;
+                // The initialization segment goes ahead of the first media
+                // segment, of the first one after it changes, and of any
+                // that does not continue the one before — a demuxer that
+                // has just been told to forget what it was reading is told
+                // again what it is reading (#348).
+                if let Some((key, init)) = download.init.take()
+                    && (discont || self.sent_init.as_ref() != Some(&key))
+                {
+                    self.tx.send(Item::Data(init)).await.map_err(|_| Gone)?;
+                    self.sent_init = Some(key);
+                }
             }
             match part {
                 Part::Data(bytes) => self.tx.send(Item::Data(bytes)).await.map_err(|_| Gone)?,
@@ -1495,6 +1558,9 @@ struct Follower {
     /// How far any playlist so far has *listed*, hints aside
     /// ([`MediaPlaylist::listed_end_sequence`]).
     listed: u64,
+    /// The initialization segment last fetched: one request per map, not
+    /// one per segment.
+    init: Option<(MapKey, Bytes)>,
 }
 
 impl Follower {
@@ -1541,7 +1607,14 @@ impl Follower {
                     break;
                 }
                 self.next_sequence += 1;
-                place.send(Step::Segment(self.start(&segment)));
+                let download = match self.init_for(&segment).await {
+                    Ok(init) => self.start(&segment, init),
+                    // Without it the segment is unreadable: it fails as a
+                    // segment that could not be fetched does — skipped on a
+                    // live stream, the end of an on-demand one.
+                    Err(reason) => self.failed(&segment, reason),
+                };
+                place.send(Step::Segment(download));
             }
             if self.playlist.end_list {
                 return Ok(Item::End);
@@ -1565,7 +1638,123 @@ impl Follower {
     }
 
     /// Start downloading `segment`.
-    fn start(&mut self, segment: &Segment) -> Download {
+    /// The initialization segment `segment` is read with, fetched once and
+    /// kept: `None` for MPEG-TS, which has none.
+    async fn init_for(
+        &mut self,
+        segment: &Segment,
+    ) -> std::result::Result<Option<(MapKey, Bytes)>, String> {
+        let Some(uri) = &segment.map_uri else {
+            return Ok(None);
+        };
+        let url = join(&self.media_url, uri).map_err(|e| e.to_string())?;
+        let key: MapKey = (url, segment.map_byte_range);
+        if let Some((have, bytes)) = &self.init
+            && *have == key
+        {
+            return Ok(Some((key, bytes.clone())));
+        }
+
+        let what = format!("initialization segment ({})", redact(&key.0));
+        let mut attempt = 0;
+        let bytes = loop {
+            match self.fetch_init(&key).await {
+                Ok(bytes) => break bytes,
+                Err(e) if attempt < self.config.segment_retries => {
+                    attempt += 1;
+                    tracing::debug!("hlssrc: {what}: {e}, retry {attempt}");
+                    tokio::time::sleep(full_jitter(
+                        Duration::from_millis(200),
+                        Duration::from_secs(2),
+                        attempt,
+                    ))
+                    .await;
+                }
+                Err(e) => return Err(format!("{what}: {e}")),
+            }
+        };
+        self.init = Some((key.clone(), bytes.clone()));
+        Ok(Some((key, bytes)))
+    }
+
+    async fn fetch_init(&self, (url, range): &MapKey) -> Result<Bytes> {
+        let mut request = self.loader.get(url);
+        if let Some((len, offset)) = range {
+            let last = offset
+                .checked_add(*len)
+                .and_then(|end| end.checked_sub(1))
+                .ok_or_else(|| Error::Element("its byte range names nothing".into()))?;
+            request = request.header("Range", format!("bytes={offset}-{last}"));
+        }
+        // Anything but success is an error from `send` itself: an error
+        // page never gets as far as being read for an init segment.
+        let mut response = request.send().await?;
+
+        // A range is a request, and a server — or a cache in front of one —
+        // is free to answer with the whole resource instead (200, not 206).
+        // Taken as it came, that would be a film's worth of fragments sent
+        // ahead of every segment in the name of an init segment. So when
+        // the answer is not the range, the range is cut out of it here; and
+        // when it is, it is still no longer than was asked for.
+        let (skip, want) = match range {
+            Some((len, offset)) if response.status() != 206 => (*offset, Some(*len)),
+            Some((len, _)) => (0, Some(*len)),
+            None => (0, None),
+        };
+        let needed = want.map(|len| skip.saturating_add(len));
+        if needed.is_some_and(|needed| needed > MAX_INIT_SEGMENT as u64) {
+            return Err(Error::Element(format!(
+                "its byte range was not honoured, and it lies beyond the first \
+                 {MAX_INIT_SEGMENT} bytes"
+            )));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = body_chunk(&mut response, self.config.timeout).await? {
+            if body.len() + chunk.len() > MAX_INIT_SEGMENT {
+                // Enough to cut the range from is enough; with no range, an
+                // init segment this size is not one.
+                if needed.is_some() {
+                    body.extend_from_slice(&chunk);
+                    break;
+                }
+                return Err(Error::Element(format!(
+                    "it is larger than {MAX_INIT_SEGMENT} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+            if needed.is_some_and(|needed| body.len() as u64 >= needed) {
+                break;
+            }
+        }
+        let Some(len) = want else {
+            return Ok(Bytes::from(body));
+        };
+        let start = skip as usize;
+        match body.get(start..).and_then(|rest| rest.get(..len as usize)) {
+            Some(range) => Ok(Bytes::copy_from_slice(range)),
+            None => Err(Error::Element(format!(
+                "its byte range ({len} bytes at {}) runs past the {} the server sent",
+                range.map_or(0, |(_, offset)| offset),
+                body.len()
+            ))),
+        }
+    }
+
+    /// A download that has already failed, for `reason`.
+    fn failed(&mut self, segment: &Segment, reason: String) -> Download {
+        let (tx, parts) = mpsc::unbounded_channel();
+        let _ = tx.send(Part::Failed(reason));
+        Download {
+            sequence: segment.sequence,
+            discont: segment.discontinuity || std::mem::take(&mut self.pending_discont),
+            program_date_time: segment.program_date_time,
+            init: None,
+            parts,
+            _task: None,
+        }
+    }
+
+    fn start(&mut self, segment: &Segment, init: Option<(MapKey, Bytes)>) -> Download {
         if segment.prefetch {
             self.counters
                 .segments_prefetched
@@ -1594,6 +1783,7 @@ impl Follower {
             sequence: segment.sequence,
             discont: segment.discontinuity || std::mem::take(&mut self.pending_discont),
             program_date_time: segment.program_date_time,
+            init,
             parts,
             _task: task,
         }
@@ -3111,10 +3301,6 @@ mod tests {
                 "#EXTM3U\n#EXT-X-TARGETDURATION:6\n\
                  #EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:6.0,\ns.ts\n#EXT-X-ENDLIST\n",
             ),
-            "/fmp4.m3u8" => Response::ok(
-                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n\
-                 #EXTINF:6.0,\ns.m4s\n#EXT-X-ENDLIST\n",
-            ),
             "/page.m3u8" => Response::ok("<html>not a playlist</html>"),
             _ => Response::not_found(),
         });
@@ -3129,8 +3315,6 @@ mod tests {
         };
         let encrypted = open("/enc.m3u8").await.expect("refused");
         assert!(encrypted.contains("AES-128"), "{encrypted}");
-        let fmp4 = open("/fmp4.m3u8").await.expect("refused");
-        assert!(fmp4.contains("fragmented MP4"), "{fmp4}");
         let page = open("/page.m3u8").await.expect("refused");
         assert!(page.contains("#EXTM3U"), "{page}");
         let gone = open("/nothing.m3u8").await.expect("refused");
@@ -3744,7 +3928,15 @@ mod tests {
         use crate::pipeline::{Executor, Pipeline};
 
         const ORIGIN_MS: u64 = 1_000;
-        let origin = finished(40);
+        const SEGMENTS: u64 = 150;
+        // Long, on purpose. A source that has read everything is gone, and
+        // a seek sent to it then is sent to nobody: what is left after
+        // each seek here has to be more than the channels between the
+        // source and the sink can hold, or whether the source is still
+        // there for the next seek is a matter of scheduling. Forty
+        // segments were not enough — fifteen remained after the first seek,
+        // which is one link's worth, and on a loaded machine it finished.
+        let origin = finished(SEGMENTS);
         let server = serve_origin(origin.clone());
         let src = open(&server, config().with_name("hls")).await;
 
@@ -3772,7 +3964,10 @@ mod tests {
         let mut handle = Executor::new().start(&mut pipeline).unwrap();
         let mut bus = handle.take_bus().unwrap();
         assert!(handle.seekable(), "a finished presentation seeks");
-        assert_eq!(handle.duration().nanos() / 1_000_000, 16_000);
+        // A hundred and fifty times "0.400", added up in floating point:
+        // a minute, give or take the last bit.
+        let length = handle.duration().nanos() / 1_000_000;
+        assert!(length.abs_diff(SEGMENTS * 400) <= 1, "{length} ms");
 
         // The next frame's timestamp in ms; `None` at the end.
         let pull = || async {
@@ -3861,7 +4056,7 @@ mod tests {
         while let Some(pts) = pull().await {
             last = pts;
         }
-        assert_eq!(last, ORIGIN_MS + 16_000 - 40, "the last frame");
+        assert_eq!(last, ORIGIN_MS + SEGMENTS * 400 - 40, "the last frame");
         handle.wait().await.unwrap();
         assert!(completions(&mut bus).is_empty());
     }
@@ -4036,13 +4231,16 @@ mod tests {
         use crate::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
         use crate::pipeline::{Executor, Pipeline};
 
-        // Five segments stamped from 1 s, then twenty stamped from 50 s.
+        // Five segments stamped from 1 s, then a hundred and fifty stamped
+        // from 50 s — enough of them that the source is still reading when
+        // the seek below is sent (see the test above for why that needs
+        // saying).
         let track = || {
             TsMuxConfig::new().add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video())
         };
         let (mut ad, mut film) = (TsMux::new(track()), TsMux::new(track()));
         let mut segments: Vec<Vec<u8>> = (0..5).map(|i| ts_segment(&mut ad, i, 1_000)).collect();
-        segments.extend((0..20).map(|i| ts_segment(&mut film, i, 50_000)));
+        segments.extend((0..150).map(|i| ts_segment(&mut film, i, 50_000)));
         let origin = Arc::new(Mutex::new(Origin {
             published: segments.len(),
             segments,
@@ -4435,5 +4633,344 @@ mod tests {
         }
         assert_eq!(segment_requests(&origin), vec![1, 2, 3]);
         assert_eq!(stats.segments_prefetched(), 0);
+    }
+
+    // ---- fragmented MP4 (#348) -------------------------------------------
+
+    const FMP4_INIT: &[u8] = include_bytes!("../../../tests/fixtures/fmp4/h264/init.mp4");
+    const FMP4_SEGMENTS: [&[u8]; 2] = [
+        include_bytes!("../../../tests/fixtures/fmp4/h264/seg0.m4s"),
+        include_bytes!("../../../tests/fixtures/fmp4/h264/seg1.m4s"),
+    ];
+
+    /// The ffmpeg-made presentation in `tests/fixtures/fmp4/h264`, served
+    /// with `playlist` as its playlist. Returns what was asked for, too.
+    fn serve_fmp4(playlist: &str) -> (TestServer, Arc<Mutex<Vec<String>>>) {
+        let playlist = playlist.to_string();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let asked = log.clone();
+        let server = serve_with(move |request: &Request| {
+            asked.lock().unwrap().push(request.path.clone());
+            match request.path.as_str() {
+                "/v/playlist.m3u8" => Response::ok(playlist.clone()),
+                "/v/init.mp4" | "/v/again.mp4" => Response::ok(FMP4_INIT.to_vec()),
+                "/v/seg0.m4s" => Response::ok(FMP4_SEGMENTS[0].to_vec()),
+                "/v/seg1.m4s" => Response::ok(FMP4_SEGMENTS[1].to_vec()),
+                _ => Response::not_found(),
+            }
+        });
+        (server, log)
+    }
+
+    const FMP4_PLAYLIST: &str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+        #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+        #EXTINF:1.000000,\nseg0.m4s\n#EXTINF:1.000000,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+
+    async fn open_fmp4(server: &TestServer) -> HlsSrc {
+        HlsSrc::open(format!("http://{}/v/playlist.m3u8", server.addr), config())
+            .await
+            .expect("the source opens")
+    }
+
+    /// A fragmented-MP4 presentation is the initialization segment and then
+    /// the segments, as one stream of bytes — and the source says which
+    /// container it is, because that is which demuxer goes behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fragmented_mp4_presentation_opens_with_its_init_segment() {
+        let (server, log) = serve_fmp4(FMP4_PLAYLIST);
+        let mut src = open_fmp4(&server).await;
+        assert_eq!(src.container(), Container::FragmentedMp4);
+        assert_eq!(src.control().container(), Container::FragmentedMp4);
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended).await;
+        assert!(played.error.is_none(), "{:?}", played.error);
+        let expected = [FMP4_INIT, FMP4_SEGMENTS[0], FMP4_SEGMENTS[1]].concat();
+        assert_eq!(played.bytes, expected);
+        // Asked for once, not once a segment.
+        let inits = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.ends_with("init.mp4"))
+            .count();
+        assert_eq!(inits, 1);
+
+        // A transport-stream presentation says so too.
+        let ts = finished(2);
+        let server = serve_origin(ts);
+        assert_eq!(open(&server, config()).await.container(), Container::MpegTs);
+    }
+
+    /// After anything that makes a demuxer forget what it was reading — a
+    /// discontinuity, a seek — it is told again what it is reading: the
+    /// initialization segment is sent ahead of the next segment, from the
+    /// copy in hand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_init_segment_is_sent_again_after_a_break_and_after_a_seek() {
+        let broken = FMP4_PLAYLIST.replace(
+            "#EXTINF:1.000000,\nseg1.m4s",
+            "#EXT-X-DISCONTINUITY\n#EXTINF:1.000000,\nseg1.m4s",
+        );
+        let (server, log) = serve_fmp4(&broken);
+        let mut src = open_fmp4(&server).await;
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended).await;
+        let expected = [FMP4_INIT, FMP4_SEGMENTS[0], FMP4_INIT, FMP4_SEGMENTS[1]].concat();
+        assert_eq!(played.bytes, expected);
+        // The flag is on the init segment: the first bytes of the break.
+        assert_eq!(
+            played.disconts,
+            vec![FMP4_INIT.len() + FMP4_SEGMENTS[0].len()]
+        );
+
+        // A seek into the second segment: init, then that segment.
+        let answer = src.handle_upstream_event(&seek_to(1.5, crate::event::SeekFlags::FLUSH));
+        assert!(matches!(
+            answer,
+            EventResult::Handled {
+                position: Some(1_000_000_000)
+            }
+        ));
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended).await;
+        assert_eq!(played.bytes, [FMP4_INIT, FMP4_SEGMENTS[1]].concat());
+        assert_eq!(played.disconts, vec![0]);
+        // Fetched once more for the seek: the task it restarted has no
+        // copy. Not once per segment.
+        let inits = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.ends_with("init.mp4"))
+            .count();
+        assert_eq!(inits, 2);
+    }
+
+    /// A playlist can change its initialization segment part way down — a
+    /// new encoding, new tracks. Whatever it now is goes ahead of the first
+    /// segment that needs it, with nothing else to announce it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_init_segment_is_sent_where_it_changes() {
+        let changed = FMP4_PLAYLIST.replace(
+            "#EXTINF:1.000000,\nseg1.m4s",
+            "#EXT-X-MAP:URI=\"again.mp4\"\n#EXTINF:1.000000,\nseg1.m4s",
+        );
+        let (server, log) = serve_fmp4(&changed);
+        let mut src = open_fmp4(&server).await;
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended).await;
+        let expected = [FMP4_INIT, FMP4_SEGMENTS[0], FMP4_INIT, FMP4_SEGMENTS[1]].concat();
+        assert_eq!(played.bytes, expected);
+        assert!(
+            played.disconts.is_empty(),
+            "a new map is not a discontinuity"
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().filter(|p| p.ends_with("/init.mp4")).count(), 1);
+        assert_eq!(log.iter().filter(|p| p.ends_with("/again.mp4")).count(), 1);
+    }
+
+    /// An init segment can be a byte range of a larger file — and a server,
+    /// or a cache in front of it, is free to ignore the range and send the
+    /// file. What is sent ahead of the segments is the range all the same:
+    /// cut out of whatever came, not the whole of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_init_segments_byte_range_is_kept_to_when_the_server_ignores_it() {
+        // One file: sixteen bytes of something else, the init segment, and
+        // then the rest of a film. This server answers any request for it
+        // with all of it, whatever range was asked for.
+        let whole: Vec<u8> = [
+            &[0xEEu8; 16][..],
+            FMP4_INIT,
+            FMP4_SEGMENTS[0],
+            FMP4_SEGMENTS[1],
+        ]
+        .concat();
+        let playlist = FMP4_PLAYLIST.replace(
+            "#EXT-X-MAP:URI=\"init.mp4\"",
+            &format!(
+                "#EXT-X-MAP:URI=\"whole.mp4\",BYTERANGE=\"{}@16\"",
+                FMP4_INIT.len()
+            ),
+        );
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let asked = ranges.clone();
+        let server = serve_with(move |request: &Request| match request.path.as_str() {
+            "/v/playlist.m3u8" => Response::ok(playlist.clone()),
+            "/v/whole.mp4" => {
+                asked.lock().unwrap().push(request.range_start);
+                Response::ok(whole.clone())
+            }
+            "/v/seg0.m4s" => Response::ok(FMP4_SEGMENTS[0].to_vec()),
+            "/v/seg1.m4s" => Response::ok(FMP4_SEGMENTS[1].to_vec()),
+            _ => Response::not_found(),
+        });
+        let mut src = open_fmp4(&server).await;
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended).await;
+        assert!(played.error.is_none(), "{:?}", played.error);
+        assert_eq!(
+            played.bytes,
+            [FMP4_INIT, FMP4_SEGMENTS[0], FMP4_SEGMENTS[1]].concat(),
+            "the init segment and nothing around it"
+        );
+        // It did ask for the range.
+        assert_eq!(ranges.lock().unwrap().as_slice(), [Some(16)]);
+    }
+
+    /// Without its initialization segment a fragment cannot be read, so a
+    /// presentation whose init segment cannot be had fails saying which
+    /// file that was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_init_segment_is_named() {
+        let (server, _) = serve_fmp4(&FMP4_PLAYLIST.replace("init.mp4", "gone.mp4"));
+        let mut src = HlsSrc::open(
+            format!("http://{}/v/playlist.m3u8", server.addr),
+            config().with_segment_retries(0),
+        )
+        .await
+        .unwrap();
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended || p.error.is_some()).await;
+        let error = played.error.expect("it fails");
+        assert!(error.contains("initialization segment"), "{error}");
+        assert!(error.contains("gone.mp4"), "{error}");
+        assert!(played.bytes.is_empty());
+    }
+
+    /// Everything a pad delivers until its stream ends, as timestamps in
+    /// milliseconds.
+    #[cfg(feature = "mp4-demux")]
+    async fn drain_pad(pulls: &crate::elements::AppSinkHandle) -> Vec<u64> {
+        use crate::elements::Pulled;
+        let mut seen = Vec::new();
+        loop {
+            let pulled = tokio::time::timeout(Duration::from_secs(10), pulls.pull_buffer())
+                .await
+                .expect("a buffer within ten seconds");
+            match pulled {
+                Pulled::Buffer(buffer) => seen.push(buffer.metadata().pts.nanos() / 1_000_000),
+                Pulled::Ended(_) => return seen,
+                Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+            }
+        }
+    }
+
+    /// `source → fmp4demux → an AppSink per pad`.
+    #[cfg(feature = "mp4-demux")]
+    fn fmp4_pipeline(
+        src: impl AsyncSource + 'static,
+    ) -> (
+        crate::pipeline::Pipeline,
+        crate::elements::AppSinkHandle,
+        crate::elements::AppSinkHandle,
+    ) {
+        use crate::elements::{AppSink, FMp4Demux};
+        let mut pipeline = crate::pipeline::Pipeline::new();
+        let src = pipeline.add_async_source("hls", src);
+        let demux = pipeline.add_demuxer("fmp4demux", FMp4Demux::new());
+        let video = AppSink::with_max_buffers(64);
+        let video_pulls = video.handle();
+        let video = pipeline.add_async_sink("video", video);
+        let audio = AppSink::with_max_buffers(128);
+        let audio_pulls = audio.handle();
+        let audio = pipeline.add_async_sink("audio", audio);
+        pipeline.link(src, demux).unwrap();
+        pipeline.link_pads(demux, "video", video, "sink").unwrap();
+        pipeline.link_pads(demux, "audio", audio, "sink").unwrap();
+        (pipeline, video_pulls, audio_pulls)
+    }
+
+    /// End to end: `hlssrc → fmp4demux → sinks`, every sample of both
+    /// tracks, a length, and a position that counts from the top.
+    #[cfg(feature = "mp4-demux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fragmented_mp4_presentation_plays_through_its_demuxer() {
+        use crate::pipeline::Executor;
+
+        let (server, _) = serve_fmp4(FMP4_PLAYLIST);
+        let (mut pipeline, video, audio) = fmp4_pipeline(open_fmp4(&server).await);
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        assert!(handle.seekable());
+        assert_eq!(handle.duration(), ClockTime::from_secs(2));
+
+        let (video, audio) = tokio::join!(drain_pad(&video), drain_pad(&audio));
+        assert_eq!(video.len(), 50);
+        assert_eq!(audio.len(), 95);
+        // In decode order, so with B-frames not in presentation order: the
+        // first frame decoded is the one shown at 80 ms.
+        assert_eq!(video[0], 80);
+        assert_eq!(*video.iter().max().unwrap(), 2_040);
+        // Content time: the stream's first timestamp is position zero, so
+        // its last is just under two seconds — the presentation's length.
+        let position = handle.position().nanos() / 1_000_000;
+        assert!(
+            (1_900..=2_000).contains(&position),
+            "position {position} ms"
+        );
+        handle.wait().await.unwrap();
+    }
+
+    /// And a seek, taken before anything has played — which is a film
+    /// resumed where it was left, and the one way to seek in a presentation
+    /// this short before it is over.
+    #[cfg(feature = "mp4-demux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fragmented_mp4_presentation_seeks_in_content_time() {
+        use crate::event::{SeekEvent, SeekFlags};
+        use crate::pipeline::Executor;
+        use std::sync::atomic::AtomicBool;
+
+        let (server, _) = serve_fmp4(FMP4_PLAYLIST);
+        let (open_gate, asked) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let src = Gated {
+            inner: open_fmp4(&server).await,
+            open: open_gate.clone(),
+            asked: asked.clone(),
+            hold: false,
+            inside: Default::default(),
+            answer: Default::default(),
+        };
+        let (mut pipeline, video, audio) = fmp4_pipeline(src);
+        let mut handle = Executor::new().start(&mut pipeline).unwrap();
+        let mut bus = handle.take_bus().unwrap();
+
+        let seek = SeekEvent::new_time(ClockTime::from_millis(1_200))
+            .with_flags(SeekFlags::FLUSH | SeekFlags::KEY_UNIT);
+        assert!(handle.seek(seek).await);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !asked.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "the seek never reached the source"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        open_gate.store(true, Ordering::Release);
+
+        let (video, audio) = tokio::join!(drain_pad(&video), drain_pad(&audio));
+        handle.wait().await.unwrap();
+        // The second segment and nothing else: its twenty-five frames, from
+        // the keyframe at its top.
+        assert_eq!(video.len(), 25, "{video:?}");
+        assert_eq!(video[0], 1_080);
+        assert!(audio.iter().all(|pts| *pts >= 1_000), "{audio:?}");
+        assert!(audio.len() >= 45);
+
+        let mut done = Vec::new();
+        while let Some(message) = bus.poll() {
+            if let MessageKind::SeekDone { position, .. } = message.kind {
+                done.push(position);
+            }
+        }
+        assert_eq!(
+            done,
+            [Some(1_000_000_000)],
+            "the segment's start, in content time"
+        );
     }
 }

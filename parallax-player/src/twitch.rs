@@ -40,8 +40,8 @@
 //!
 //! `supported_codecs=h264`: what the graph behind `HlsSrc` decodes. Most
 //! channels then answer in MPEG-TS. A channel on Twitch's multi-codec
-//! ladder answers in fragmented MP4 whatever is asked, and `HlsSrc` refuses
-//! that by name until #348.
+//! ladder answers in fragmented MP4 whatever is asked; `HlsSrc` plays
+//! either and says which (#348), and the graph follows.
 //!
 //! The token is the web player's own (`playerType: "site"`), so the stream
 //! is the one the web player gets, pre-roll included: an advertisement

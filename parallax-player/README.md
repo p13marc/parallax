@@ -257,8 +257,8 @@ check that the API still answers the way it did.
 
 Not done: signing in (so nothing for subscribers only), filtering the
 advertisement Twitch stitches in front of a stream, chat. A channel on
-Twitch's multi-codec ladder is served as fragmented MP4, which the library
-does not play yet.
+Twitch's multi-codec ladder is served as fragmented MP4 rather than MPEG-TS;
+both play, the player picking the demuxer from what the playlist says.
 
 ## The machine-readable summary
 

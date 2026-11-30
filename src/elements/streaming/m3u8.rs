@@ -165,7 +165,19 @@ pub struct MediaPlaylist {
 pub enum Unsupported {
     /// Segments are encrypted (`EXT-X-KEY` with this `METHOD`).
     Encrypted(String),
-    /// Segments are fragmented MP4 (`EXT-X-MAP`), not MPEG-TS.
+}
+
+/// What a playlist's segments are.
+///
+/// HLS has two containers and one way to tell them apart: fragmented MP4
+/// needs an initialization segment, named by `EXT-X-MAP`; MPEG-TS has no
+/// use for one. It decides the demuxer, so it decides the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Container {
+    /// MPEG transport stream segments.
+    #[default]
+    MpegTs,
+    /// Fragmented MP4 (CMAF): an init segment, then `moof` + `mdat`.
     FragmentedMp4,
 }
 
@@ -174,9 +186,6 @@ impl std::fmt::Display for Unsupported {
         match self {
             Self::Encrypted(method) => {
                 write!(f, "segments are encrypted (EXT-X-KEY METHOD={method})")
-            }
-            Self::FragmentedMp4 => {
-                f.write_str("segments are fragmented MP4 (EXT-X-MAP), not MPEG-TS")
             }
         }
     }
@@ -257,6 +266,7 @@ impl MediaPlaylist {
                 }),
                 key_method: last.and_then(|s| s.key_method.clone()),
                 map_uri: last.and_then(|s| s.map_uri.clone()),
+                map_byte_range: last.and_then(|s| s.map_byte_range),
                 prefetch: true,
                 ..Default::default()
             };
@@ -289,14 +299,25 @@ impl MediaPlaylist {
         self.segments.get(usize::try_from(index).ok()?)
     }
 
-    /// What stands between this playlist and an MPEG-TS client, if anything.
+    /// What stands between this playlist and a client that does not
+    /// decrypt, if anything.
     pub fn unsupported(&self) -> Option<Unsupported> {
         self.segments.iter().find_map(|s| {
-            if let Some(method) = s.key_method.as_deref().filter(|m| *m != "NONE") {
-                return Some(Unsupported::Encrypted(method.to_string()));
-            }
-            s.map_uri.as_ref().map(|_| Unsupported::FragmentedMp4)
+            s.key_method
+                .as_deref()
+                .filter(|m| *m != "NONE")
+                .map(|method| Unsupported::Encrypted(method.to_string()))
         })
+    }
+
+    /// What the segments are: fragmented MP4 if any of them has an
+    /// initialization segment, MPEG-TS otherwise.
+    pub fn container(&self) -> Container {
+        if self.segments.iter().any(|s| s.map_uri.is_some()) {
+            Container::FragmentedMp4
+        } else {
+            Container::MpegTs
+        }
     }
 }
 
@@ -322,8 +343,12 @@ pub struct Segment {
     pub byte_range: Option<(u64, u64)>,
     /// The `METHOD` of the `EXT-X-KEY` in force (`"NONE"` included).
     pub key_method: Option<String>,
-    /// The `URI` of the `EXT-X-MAP` in force.
+    /// The `URI` of the `EXT-X-MAP` in force: the initialization segment a
+    /// fragmented-MP4 segment cannot be read without.
     pub map_uri: Option<String>,
+    /// That tag's `BYTERANGE`, as `(length, offset)`: the init segment is
+    /// part of a larger resource.
+    pub map_byte_range: Option<(u64, u64)>,
     /// Vendor tags that precede it, as `(name, value)`.
     pub vendor: Vec<(String, String)>,
     /// Announced, not yet listed: the origin has named this segment ahead
@@ -494,6 +519,7 @@ fn parse_media(lines: &[&str]) -> Result<MediaPlaylist> {
     // State that persists across segments until changed.
     let mut key_method: Option<String> = None;
     let mut map_uri: Option<String> = None;
+    let mut map_byte_range: Option<(u64, u64)> = None;
     // The date-time the next segment starts at, when one has been stated:
     // set by a tag, then advanced by each segment's duration.
     let mut clock: Option<u64> = None;
@@ -511,6 +537,7 @@ fn parse_media(lines: &[&str]) -> Result<MediaPlaylist> {
             segment.sequence = playlist.media_sequence + playlist.segments.len() as u64;
             segment.key_method = key_method.clone();
             segment.map_uri = map_uri.clone();
+            segment.map_byte_range = map_byte_range;
             segment.program_date_time = clock;
             if let Some(start) = clock {
                 // Saturating: the duration is the playlist's, and a float
@@ -589,6 +616,29 @@ fn parse_media(lines: &[&str]) -> Result<MediaPlaylist> {
             "EXT-X-MAP" => {
                 let attrs = attributes(value);
                 map_uri = attr(&attrs, "URI").map(str::to_string);
+                // `n[@o]`, and for this tag a missing offset is zero — there
+                // is no previous range to continue from.
+                map_byte_range = match attr(&attrs, "BYTERANGE") {
+                    None => None,
+                    Some(range) => {
+                        let (len, offset) = match range.split_once('@') {
+                            Some((len, offset)) => (len.parse().ok(), offset.parse().ok()),
+                            None => (range.parse().ok(), Some(0u64)),
+                        };
+                        match (len, offset) {
+                            (Some(len), Some(offset))
+                                if len > 0 && offset.checked_add(len).is_some() =>
+                            {
+                                Some((len, offset))
+                            }
+                            _ => {
+                                return Err(Error::Element(format!(
+                                    "M3U8: EXT-X-MAP BYTERANGE=\"{range}\" is not a byte range"
+                                )));
+                            }
+                        }
+                    }
+                };
             }
             "EXT-X-DATERANGE" => playlist.date_ranges.push(
                 attributes(value)
@@ -944,7 +994,45 @@ mod tests {
              #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg1.m4s\n",
         );
         assert_eq!(fmp4.segments[0].map_uri.as_deref(), Some("init.mp4"));
-        assert_eq!(fmp4.unsupported(), Some(Unsupported::FragmentedMp4));
+        // Not an obstacle: another container, and another demuxer.
+        assert_eq!(fmp4.unsupported(), None);
+        assert_eq!(fmp4.container(), Container::FragmentedMp4);
+        assert_eq!(clear.container(), Container::MpegTs);
+    }
+
+    /// An init segment can be a range of a larger file, and can change part
+    /// way down a playlist.
+    #[test]
+    fn the_map_in_force_is_carried_by_each_segment() {
+        let playlist = media(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n\
+             #EXT-X-MAP:URI=\"main.mp4\",BYTERANGE=\"718@0\"\n\
+             #EXTINF:6.0,\n#EXT-X-BYTERANGE:1000@718\nmain.mp4\n\
+             #EXT-X-MAP:URI=\"other.mp4\",BYTERANGE=\"600\"\n\
+             #EXTINF:6.0,\nother-1.m4s\n\
+             #EXT-X-MAP:URI=\"third.mp4\"\n\
+             #EXTINF:6.0,\nthird-1.m4s\n",
+        );
+        let maps: Vec<_> = playlist
+            .segments
+            .iter()
+            .map(|s| (s.map_uri.as_deref(), s.map_byte_range))
+            .collect();
+        assert_eq!(
+            maps,
+            [
+                (Some("main.mp4"), Some((718, 0))),
+                (Some("other.mp4"), Some((600, 0))),
+                (Some("third.mp4"), None),
+            ]
+        );
+        for bad in ["0@0", "x", "10@", "18446744073709551615@2"] {
+            let text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"{bad}\"\n\
+                 #EXTINF:6.0,\ns.m4s\n"
+            );
+            assert!(parse(&text).is_err(), "{bad}");
+        }
     }
 
     /// A playlist is a remote server's text, and its numbers are whatever

@@ -178,6 +178,8 @@ mod mpegts;
 mod mp4;
 
 #[cfg(feature = "mp4-demux")]
+mod fmp4;
+#[cfg(feature = "mp4-demux")]
 mod mp4_extra;
 
 #[cfg(feature = "mkv-demux")]
@@ -194,6 +196,8 @@ pub use mpegts::{
     TsFrame, TsProgram, TsStreamType,
 };
 
+#[cfg(feature = "mp4-demux")]
+pub use fmp4::{FMp4Demux, FMp4DemuxStats};
 #[cfg(feature = "mp4-demux")]
 pub use mp4::{
     Mp4AudioInfo, Mp4Codec, Mp4Demux, Mp4DemuxSource, Mp4DemuxStats, Mp4Sample, Mp4SeekPoint,

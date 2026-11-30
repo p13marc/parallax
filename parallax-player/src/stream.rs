@@ -27,10 +27,11 @@ use parallax::clock::ClockTime;
 use parallax::codec::adts::AdtsHeader;
 use parallax::control::Controllable;
 use parallax::element::{AsyncSource, ProduceContext, ProduceResult};
+use parallax::elements::streaming::m3u8::Container;
 use parallax::elements::streaming::{
     HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, VariantSelect,
 };
-use parallax::elements::{HttpClient, TsDemux, TsFrame, TsStreamType};
+use parallax::elements::{FMp4Demux, HttpClient, TsDemux, TsFrame, TsStreamType};
 use parallax::memory::{OutputArena, OutputBudget, defaults};
 use parallax::metadata::Metadata;
 use parallax::pipeline::bus::{Bus, MessageKind};
@@ -174,9 +175,12 @@ pub(crate) enum TsFront {
     Hls(Box<Replayed>),
 }
 
-/// An opened transport stream, ready for a pipeline.
+/// An opened stream of bytes for a fed demuxer, ready for a pipeline: a
+/// transport stream, or — from HLS — fragmented MP4 (#348).
 pub(crate) struct TsSource {
     pub front: TsFront,
+    /// Which demuxer the bytes are for.
+    pub container: Container,
     /// The HLS source's counters and menu, when that is what it is.
     pub hls: Option<HlsSrcHandle>,
 }
@@ -202,6 +206,7 @@ pub(crate) fn probe_file(path: &Path) -> anyhow::Result<(TsSource, SourceDescrip
 
     let description = head.describe(path.into(), None, None, ClockTime::NONE);
     let source = TsSource {
+        container: Container::MpegTs,
         front: TsFront::File(path.to_path_buf()),
         hls: None,
     };
@@ -299,20 +304,50 @@ pub(crate) async fn probe_url(
     };
     let hls = src.control();
 
-    let (taken, head) = read_head(&mut src).await?;
     let picked = hls.variant();
     let duration = src
         .query_duration()
         .and_then(|query| query.duration)
         .map_or(ClockTime::NONE, ClockTime::from_nanos);
-    let description = head.describe(
-        location,
-        picked.and_then(|variant| variant.resolution),
-        picked.and_then(|variant| variant.frame_rate),
-        duration,
-    );
+    let container = src.container();
+    let (taken, description) = match container {
+        Container::MpegTs => {
+            let (taken, head) = read_head(&mut src).await?;
+            let description = head.describe(
+                location,
+                picked.and_then(|variant| variant.resolution),
+                picked.and_then(|variant| variant.frame_rate),
+                duration,
+            );
+            (taken, description)
+        }
+        // Fragmented MP4 says what it is up front, in its initialization
+        // segment — the first thing the source sends.
+        Container::FragmentedMp4 => {
+            let (taken, tracks) = read_init(&mut src).await?;
+            let video = tracks.video_track().map(|track| {
+                let mut stream = crate::engine::mp4_video_stream(track);
+                // An init segment has no samples to take a rate from; the
+                // playlist says, when anything does.
+                stream.frame_rate = picked.and_then(|variant| variant.frame_rate);
+                stream
+            });
+            let audio = tracks
+                .audio_track()
+                .and_then(crate::engine::mp4_audio_stream);
+            let description = SourceDescription {
+                location,
+                video,
+                audio,
+                duration,
+                tracks: Vec::new(),
+            };
+            (taken, description)
+        }
+    };
     let source = TsSource {
         front: TsFront::Hls(Box::new(Replayed::new(taken, src))),
+        container,
         hls: Some(hls),
     };
     Ok((source, description))
@@ -340,6 +375,44 @@ struct Taken {
     /// of the probe's own, because there is no pipeline bus yet; posted to
     /// the real one when there is.
     messages: Vec<MessageKind>,
+}
+
+/// Read a fragmented-MP4 presentation as far as its initialization segment,
+/// which is where it says what its tracks are. Returns what was read, to be
+/// replayed, and a demuxer that has read it.
+async fn read_init(src: &mut HlsSrc) -> anyhow::Result<(Taken, FMp4Demux)> {
+    let mut demux = FMp4Demux::new();
+    let mut taken = Taken::default();
+    let (mut bus, post) = Bus::new();
+    let mut read = 0;
+    let deadline = Instant::now() + HEAD_TIME;
+    while read < HEAD_BYTES && demux.tracks().is_empty() && Instant::now() < deadline {
+        let mut ctx = ProduceContext::without_buffer();
+        ctx.set_bus(post.clone());
+        let produced = src.produce(&mut ctx).await;
+        while let Some(message) = bus.poll() {
+            taken.messages.push(message.kind);
+        }
+        match produced? {
+            ProduceResult::OwnBuffer(buffer) => {
+                let data = buffer.as_bytes().to_vec();
+                let metadata = buffer.metadata().clone();
+                drop(buffer);
+                if metadata.is_discont() {
+                    demux.discontinuity();
+                }
+                demux.push(&data)?;
+                read += data.len();
+                taken.chunks.push_back(Chunk { data, metadata });
+            }
+            ProduceResult::Eos => break,
+            _ => {}
+        }
+    }
+    if demux.video_track().is_none() && demux.audio_track().is_none() {
+        bail!("the stream sent {read} bytes and no initialization segment was in them");
+    }
+    Ok((taken, demux))
 }
 
 /// Drive `src` by hand until the head of the stream has said what it holds.
@@ -866,6 +939,52 @@ mod tests {
         assert!(
             position > ClockTime::from_millis(5_900) && position <= ClockTime::from_secs(seconds),
             "position {position}"
+        );
+        engine.teardown().await;
+    }
+
+    /// #348: an HLS presentation in fragmented MP4 — made by ffmpeg, not by
+    /// anything here — through the player's own graph. The graph is chosen
+    /// by what the playlist says its segments are; the tracks come from the
+    /// initialization segment; and every frame is shown, B-frames and all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fragmented_mp4_presentation_plays() {
+        let fixture = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/fmp4/h264")
+                .join(name);
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let site = fixture::site(&[]);
+        {
+            let mut files = site.lock().unwrap();
+            for name in ["playlist.m3u8", "init.mp4", "seg0.m4s", "seg1.m4s"] {
+                files.insert(format!("/live/{name}"), fixture(name));
+            }
+        }
+        let engine = open(fixture::serve(site).await).await;
+
+        let video = engine.source.video.as_ref().expect("a picture");
+        assert_eq!(video.codec, VideoCodecKind::H264);
+        assert_eq!((video.width, video.height), (64, 64));
+        let audio = engine
+            .source
+            .audio
+            .as_ref()
+            .expect("the tracks say there is sound");
+        assert_eq!(audio.codec, AudioCodecKind::Aac);
+        assert_eq!((audio.sample_rate, audio.channels), (48_000, 1));
+        assert!(audio.extradata.is_some(), "what the decoder is built from");
+        assert!(!engine.is_live());
+        assert_eq!(engine.source.duration, ClockTime::from_secs(2));
+        assert!(engine.handle().seekable());
+
+        let end = watch(&engine, |_| false).await;
+        assert!(matches!(end, Some(EndReason::Eos)), "{end:?}");
+        assert_eq!(
+            engine.mailbox.stats().presented,
+            50,
+            "two seconds at 25 fps"
         );
         engine.teardown().await;
     }
