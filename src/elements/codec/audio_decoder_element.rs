@@ -129,6 +129,16 @@ impl<D: AudioDecoder + 'static> Transform for AudioDecoderElement<D> {
     }
 
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        // #343: the stream is not continuous with what came before — a
+        // splice, or a gap. The decoder's inter-packet state (an overlap-add
+        // window, a predictor) belongs to the audio before it, and the
+        // running position an unstamped packet would continue from is on a
+        // timeline that may no longer exist.
+        if buffer.metadata().is_discont() {
+            self.decoder.reset();
+            self.current_pts = ClockTime::NONE;
+        }
+
         let packet = buffer.as_bytes();
         // `to_option`, not `!= 0`: a buffer legitimately stamped at t=0 was
         // being treated as unstamped and given the running counter's value
@@ -350,6 +360,35 @@ mod tests {
             .unwrap();
         let out = el.transform(packet(Some(ClockTime::ZERO))).unwrap();
         assert_eq!(pts_of(&out), ClockTime::ZERO);
+    }
+
+    /// #343: a `DISCONT` buffer is not continuous with what came before, so
+    /// neither the decoder's inter-packet state nor the position an
+    /// unstamped packet would continue from may carry across it.
+    #[test]
+    fn a_discontinuity_resets_the_decoder_and_the_running_position() {
+        let mut el = AudioDecoderElement::new(SpyDecoder::default());
+        let _ = el
+            .transform(packet(Some(ClockTime::from_secs(30))))
+            .unwrap();
+        assert_eq!(el.decoder.resets, 0);
+
+        // Unstamped, across a discontinuity: it must not be placed 10 ms
+        // after a frame of a timeline that is over.
+        let mut broken = packet(None);
+        let metadata = broken.metadata_mut();
+        *metadata = std::mem::take(metadata).discont();
+        let out = el.transform(broken).unwrap();
+        assert_eq!(el.decoder.resets, 1);
+        assert_eq!(pts_of(&out), ClockTime::NONE);
+
+        // Without the flag the same packet continues, as before.
+        let _ = el
+            .transform(packet(Some(ClockTime::from_secs(30))))
+            .unwrap();
+        let out = el.transform(packet(None)).unwrap();
+        assert_eq!(pts_of(&out), ClockTime::from_millis(30_010));
+        assert_eq!(el.decoder.resets, 1);
     }
 
     #[test]

@@ -121,6 +121,44 @@ The plugin ABI is now **16**.
   an `Element` in its own right, was already correct; this is the generic
   wrapper `V4l2M2mH264Encoder` runs in.
 
+- **A transport stream's timeline may break, and running time carries on**
+  (#343). Two things break one, and `TsDemux` handled neither:
+  - **The 33-bit rollover.** PTS, DTS and the PCR wrap every 26.5 hours and
+    encoders do not start at zero, so a 24/7 channel can wrap at any moment
+    of a session; read raw, the timestamp jumped back 26.5 hours. All three
+    are unwrapped now (nearest-value rule; a PES's PTS and DTS share an
+    epoch).
+  - **A discontinuity** — an HLS ad break, an encoder restart, two captures
+    concatenated. The jump ran straight into the segment anchored at the
+    first PTS: forward, every paced sink waited out the gap and the picture
+    froze for as long as the jump; backward, everything was below the
+    segment start and dropped. `TsDemuxElement` now reacts to
+    `BufferFlags::DISCONT` on its input (`TsDemux::discontinuity()`): it
+    emits what the old timeline was still assembling, rebuilds the parser
+    (the PMT may name new PIDs under the same table version), and stages a
+    `Segment` anchored at the new timeline's first timestamp, whose `base`
+    the executor fills with the running time already played — the hand-off
+    `with_loop` uses. Both pads cross together; the first buffer each emits
+    afterwards is flagged `DISCONT`.
+  - **A clock that jumps unannounced** is treated the same, keeping the
+    parser: a PCR more than `TsDemux::with_jump_threshold` (default 2 s,
+    `None` to disable) from the one before it starts a new timeline at that
+    packet.
+  - `H264Decoder` and `VaapiDecoder` start clean on a `DISCONT` **keyframe**
+    (their in-flight timestamps would otherwise be dealt to the new
+    timeline's pictures); `AudioDecoderElement` resets its decoder and its
+    running position on any `DISCONT`. A `DISCONT` delta frame — a gap on a
+    lossy link, not a splice — leaves the video decoders alone.
+  - The executor's fed-demuxer branch polls `Demuxer::take_downstream_event`
+    (only the source-style branch did).
+
+- **`TsDemuxElement` seeks a stream that does not start at zero** (#343). The
+  byte index stored nanoseconds *since the first PCR it saw*, while every
+  seek target is an absolute PTS. The two agree only for a stream starting at
+  zero — every test fixture, no broadcast or camera stream. A capture ten
+  hours into its clock looked up "ten hours" in an index spanning a minute
+  and landed at the end of the file.
+
 - **AAC plays out of MPEG-TS** (#342). A transport stream carries AAC as
   ADTS — every frame behind its own header, several frames to a PES, one
   timestamp per PES. `TsDemux` handed that PES on whole, and `AacDecoder`

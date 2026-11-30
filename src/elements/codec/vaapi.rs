@@ -614,6 +614,22 @@ impl VaapiDecoder {
     }
 }
 
+impl VaapiDecoder {
+    /// Drop everything decoded or queued but not yet emitted, and put the
+    /// decoder back to waiting for a keyframe.
+    ///
+    /// A seek lands on a keyframe and a discontinuity starts on one (#343),
+    /// so in both cases nothing in flight is useful.
+    fn discard_in_flight(&mut self) {
+        let _ = self.decoder.flush();
+        while self.decoder.next_event().is_some() {}
+        self.ready.clear();
+        self.pending_meta.clear();
+        self.pending_input.clear();
+        self.refusals = 0;
+    }
+}
+
 impl Element for VaapiDecoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
@@ -631,6 +647,14 @@ impl Element for VaapiDecoder {
     }
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+        // #343: a keyframe flagged `DISCONT` opens a new timeline. Frames
+        // still in flight belong to the old one and must not come out under
+        // the new segment — same rule, and same keyframe-only condition, as
+        // `H264Decoder`.
+        if buffer.metadata().is_discont() && buffer.metadata().is_keyframe() {
+            self.discard_in_flight();
+        }
+
         // No pool is reserved here on purpose. Frame geometry is not known
         // until the decoder has read a sequence header, and reserving before
         // that would ask for zero-sized frames. The decoder requests one only
@@ -683,15 +707,7 @@ impl Element for VaapiDecoder {
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
         self.clip.observe(&event);
         if matches!(event, Event::FlushStart) {
-            // A seek lands on a keyframe, so nothing in flight is useful.
-            // `flush()` also puts the decoder back in a state where it waits
-            // for one.
-            let _ = self.decoder.flush();
-            while self.decoder.next_event().is_some() {}
-            self.ready.clear();
-            self.pending_meta.clear();
-            self.pending_input.clear();
-            self.refusals = 0;
+            self.discard_in_flight();
             self.eos_drained = false;
         }
         Some(event)

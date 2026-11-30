@@ -1135,6 +1135,23 @@ const MAX_PENDING_METADATA: usize = 64;
 const MAX_CONSECUTIVE_DECODE_SKIPS: u32 = 300;
 
 impl H264Decoder {
+    /// Replace openh264 and forget every access unit in flight.
+    ///
+    /// For a flush and for a discontinuity alike (#343): what the old
+    /// instance holds belongs to a position that was abandoned, and the
+    /// timestamps queued for those pictures would otherwise be handed to
+    /// whatever comes out next.
+    fn restart(&mut self, why: &str) {
+        match Self::build_decoder() {
+            Ok(fresh) => self.decoder = fresh,
+            // Keep the old instance: the refused-AU skip path still
+            // recovers at the next IDR, just slower.
+            Err(e) => tracing::error!("h264decoder: rebuild on {why} failed: {e}"),
+        }
+        self.pending.clear();
+        self.skipped_aus = 0;
+    }
+
     /// Build the underlying openh264 instance.
     ///
     /// NoFlush is load-bearing: the wrapper's default (`Flush::Flush`)
@@ -1374,6 +1391,22 @@ impl Element for H264Decoder {
     // decodes wrong. Decode, then shed the output copy if there is
     // nowhere to put it — the decoder's own state stays intact.
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+        // #343: a keyframe flagged `DISCONT` opens a new timeline — an HLS
+        // discontinuity, a spliced file. Whatever openh264 still holds for
+        // reordering belongs to the old one, and so do the timestamps queued
+        // for it: pictures are stamped smallest-PTS-first, so left alone the
+        // two epochs would be dealt out to each other's frames. Start clean,
+        // exactly as after a flush.
+        //
+        // Only on a keyframe. `DISCONT` on a delta frame is a *gap* — a lost
+        // packet on a lossy link — not a splice: the timeline carries on, and
+        // a fresh decoder there would refuse everything until the next IDR,
+        // which with a long GOP is long enough to trip the consecutive-refusal
+        // limit and end the run.
+        if buffer.metadata().is_discont() && buffer.metadata().is_keyframe() {
+            self.restart("discontinuity");
+        }
+
         // Remember this AU's timing before decoding: the frame that comes out
         // may belong to an earlier one.
         if self.pending.len() >= MAX_PENDING_METADATA {
@@ -1451,15 +1484,8 @@ impl Element for H264Decoder {
     ) -> Option<crate::event::Event> {
         self.clip.observe(&event);
         if matches!(event, crate::event::Event::FlushStart) {
-            match Self::build_decoder() {
-                Ok(fresh) => self.decoder = fresh,
-                // Keep the old instance: the refused-AU skip path still
-                // recovers at the next IDR, just slower.
-                Err(e) => tracing::error!("h264decoder: rebuild on flush failed: {e}"),
-            }
-            self.pending.clear();
+            self.restart("flush");
             self.flushed = None;
-            self.skipped_aus = 0;
         }
         Some(event)
     }
@@ -2737,6 +2763,90 @@ mod tests {
         }
 
         assert_eq!(decoder.pending.len(), MAX_PENDING_METADATA);
+    }
+
+    /// Two real access units — an IDR and the P-frame after it — as Annex-B.
+    fn idr_then_p() -> (Vec<u8>, Vec<u8>) {
+        let arena = SharedArena::new(320 * 240 * 3 / 2, 4).unwrap();
+        let mut config = H264EncoderConfig::new();
+        config.scene_change_detect = false;
+        let mut encoder = H264Encoder::new(config).unwrap();
+        let mut aus = Vec::new();
+        for i in 0..2u8 {
+            arena.reclaim();
+            let mut slot = arena.acquire().unwrap();
+            slot.data_mut().fill(100 + 40 * i);
+            let mut metadata = Metadata::new();
+            metadata.set_video_dims(320, 240, crate::format::PixelFormat::I420);
+            metadata.pts = ClockTime::from_millis(u64::from(i) * 40);
+            let len = slot.data().len();
+            let frame = Buffer::new(crate::buffer::MemoryHandle::with_len(slot, len), metadata);
+            aus.push(encoder.process(frame).unwrap().unwrap().as_bytes().to_vec());
+        }
+        let p = aus.pop().unwrap();
+        (aus.pop().unwrap(), p)
+    }
+
+    /// #343: a keyframe flagged `DISCONT` opens a new timeline, and the
+    /// timestamps queued for the old one must not be dealt out to it.
+    ///
+    /// Pictures claim the *smallest* queued PTS, so with the old timeline's
+    /// entries still in the queue the first picture of the new one would be
+    /// stamped from before the splice.
+    #[test]
+    fn a_discontinuity_on_a_keyframe_forgets_the_old_timeline() {
+        let (idr, _) = idr_then_p();
+        let old = 1_000_000_000u64; // the old timeline, around 1 s
+        let new = 7_200_000_000_000u64; // the new one, two hours on
+
+        let splice = |flag: bool| {
+            let mut decoder = H264Decoder::new().unwrap();
+            // Access units of the old timeline that have not produced their
+            // pictures yet: an AUD-only unit decodes to nothing and leaves
+            // its timestamp queued, which is what reordering does for real.
+            for i in 0..3 {
+                let _ = decoder.process(au_buffer(&[0, 0, 0, 1, 0x09, 0x10], old + i, 1));
+            }
+            assert_eq!(decoder.pending.len(), 3);
+
+            let mut first = au_buffer(&idr, new, 1);
+            let metadata = first.metadata_mut();
+            *metadata = std::mem::take(metadata).keyframe();
+            if flag {
+                *metadata = std::mem::take(metadata).discont();
+            }
+            let picture = decoder.process(first).unwrap().expect("the IDR decodes");
+            picture.metadata().pts.nanos()
+        };
+
+        assert_eq!(
+            splice(true),
+            new,
+            "the new picture carries the new timestamp"
+        );
+        // The same bytes without the flag: the bug, kept visible.
+        assert_eq!(splice(false), old, "smallest-first hands it an old one");
+    }
+
+    /// `DISCONT` on a delta frame is a gap on a lossy link, not a splice. A
+    /// fresh decoder there refuses everything until the next IDR; with a long
+    /// GOP that is long enough to trip the consecutive-refusal limit and end
+    /// the run. The decoder must be left alone.
+    #[test]
+    fn a_discontinuity_on_a_delta_frame_keeps_the_decoder() {
+        let (idr, p) = idr_then_p();
+        let mut decoder = H264Decoder::new().unwrap();
+        assert!(decoder.process(au_buffer(&idr, 0, 1)).unwrap().is_some());
+
+        let mut gap = au_buffer(&p, 40_000_000, 1);
+        let metadata = gap.metadata_mut();
+        *metadata = std::mem::take(metadata).discont();
+        let picture = decoder.process(gap).unwrap();
+        assert!(
+            picture.is_some(),
+            "the P-frame still has its reference: the decoder was not rebuilt"
+        );
+        assert_eq!(decoder.skipped_aus, 0);
     }
 }
 

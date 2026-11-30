@@ -5168,6 +5168,55 @@ async fn emit_staged_downstream(
     .await;
 }
 
+/// [`emit_staged_downstream`] for a **fed** demuxer (#343).
+///
+/// A fed demuxer stages a segment when its input's timeline breaks under it —
+/// an HLS discontinuity, a spliced file, a clock that jumps. It is the same
+/// hand-off as `with_loop`'s rewind, with two things only this branch has:
+///
+/// - `pad_reanchor`, the shape a translated seek left on the output timeline.
+///   Its *rate* is sticky by design (see [`PadReanchor`]) and survives the
+///   break; its `stop` does not — a stop is a position on the old timeline.
+/// - `tracker_needs_install`, which says the next pad to anchor should install
+///   the node's tracker segment. The staged segment just did, for every pad.
+///
+/// Called after `process_demux` and **before that call's buffers are routed**,
+/// which is the contract the element orders its output around.
+#[allow(clippy::too_many_arguments)]
+async fn emit_staged_downstream_fed(
+    mut element: &mut DynAsyncElement<'static>,
+    outputs_by_pad: &HashMap<String, Vec<OutputBranch>>,
+    src_pad: &crate::pipeline::probe::PadRef,
+    probes: &ProbeRegistry,
+    tracker: &mut SegmentTracker,
+    segment_pads: &mut HashSet<String>,
+    pad_reanchor: Option<&PadReanchor>,
+    tracker_needs_install: &mut bool,
+) {
+    let Some(event) = element.take_downstream_event() else {
+        return;
+    };
+    let event = match event {
+        Event::Segment(seg) if seg.format == crate::event::SegmentFormat::Time => {
+            *tracker_needs_install = false;
+            Event::Segment(match pad_reanchor {
+                Some(r) => seg.with_rate(r.rate),
+                None => seg,
+            })
+        }
+        other => other,
+    };
+    emit_staged_downstream(
+        event,
+        outputs_by_pad,
+        src_pad,
+        probes,
+        tracker,
+        segment_pads,
+    )
+    .await;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_demuxer_task(
     name: String,
@@ -5355,6 +5404,22 @@ fn spawn_demuxer_task(
                             None => false,
                         };
 
+                        // #343: the element crossed a discontinuity and
+                        // staged the segment that re-anchors its pads on the
+                        // new timeline. Ahead of this call's buffers — they
+                        // are the new timeline's first.
+                        emit_staged_downstream_fed(
+                            &mut element,
+                            &outputs_by_pad,
+                            &src_pad,
+                            &probe_registry,
+                            &mut segment_tracker,
+                            &mut segment_pads,
+                            pad_reanchor.as_ref(),
+                            &mut tracker_needs_install,
+                        )
+                        .await;
+
                         match result {
                             Ok(DemuxResult::Routed(routed)) => {
                                 for (pad, out) in routed {
@@ -5538,12 +5603,25 @@ fn spawn_demuxer_task(
                         // trailing partial frame keeps its pad — the old
                         // flush() broadcast sent it down every branch.
                         loop {
-                            match guard(
+                            let drained = guard(
                                 &name,
                                 hybrid_process_demux(&mut element, inline_dispatch, None),
                             )
-                            .await
-                            {
+                            .await;
+                            // A stream that ends right after a discontinuity
+                            // still owes its last buffers their segment.
+                            emit_staged_downstream_fed(
+                                &mut element,
+                                &outputs_by_pad,
+                                &src_pad,
+                                &probe_registry,
+                                &mut segment_tracker,
+                                &mut segment_pads,
+                                pad_reanchor.as_ref(),
+                                &mut tracker_needs_install,
+                            )
+                            .await;
+                            match drained {
                                 Ok(DemuxResult::Routed(routed)) if !routed.is_empty() => {
                                     for (pad, out) in routed {
                                         let _ = route_demux_buffer(

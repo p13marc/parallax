@@ -73,17 +73,101 @@ pub const TS_PACKET_SIZE: usize = 188;
 /// an application learns where it really landed even when the guess was off.
 #[derive(Debug, Default, Clone)]
 pub struct TsByteIndex {
-    /// `(nanoseconds since the first PCR, absolute byte offset)`, sorted.
+    /// `(stream time in nanoseconds, absolute byte offset)`, sorted.
+    ///
+    /// The time is the PCR itself, unwrapped — the same clock the PES
+    /// timestamps run on, give or take the decoder delay. It used to be
+    /// nanoseconds *since the first PCR seen*, while every seek target is an
+    /// absolute PTS: the two only agree for a stream that starts at zero,
+    /// which is what every test fixture did and what no broadcast or camera
+    /// stream does. A capture starting ten hours into its clock looked up
+    /// "ten hours" in an index that spanned sixty seconds and landed at the
+    /// end of the file (#343).
     anchors: Vec<(u64, u64)>,
-    /// 90 kHz base of the first PCR ever seen — the stream's time origin.
-    /// Deliberately *not* cleared by a flush: it is what makes post-seek
-    /// anchors comparable with pre-seek ones.
-    first_pcr: Option<u64>,
+    /// The PCR clock, unwrapped across its 33-bit rollover. Deliberately
+    /// *not* cleared by a flush: unwrapping the first post-seek PCR against
+    /// the last pre-seek one is what keeps post-seek anchors on the same
+    /// timeline as the ones before.
+    pcr: Unwrap33,
+    /// The previous PCR on this timeline, for [`Observed::Jump`]. Cleared by
+    /// a flush — a seek is a jump the caller asked for.
+    last_pcr: Option<u64>,
     /// The PID the first PCR came from. A multi-program stream carries one
     /// PCR per program; mixing two clocks into one index would corrupt it.
     pcr_pid: Option<u16>,
     /// Stream size in bytes, learned from the source's byte segment.
     total: Option<u64>,
+}
+
+/// What [`TsByteIndex::observe`] learned from one packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Observed {
+    /// No PCR, or a PCR on another program's PID.
+    Nothing,
+    /// A PCR that continues the timeline.
+    Pcr,
+    /// A PCR that does not: it is further from the previous one than the
+    /// threshold allows, in either direction. The raw 33-bit values either
+    /// side of the jump.
+    Jump { from: u64, to: u64 },
+}
+
+/// A 33-bit 90 kHz counter, unwrapped into a monotonic 64-bit tick count.
+///
+/// PTS, DTS and the PCR base are 33 bits, which is 26.5 hours at 90 kHz —
+/// and encoders do not start at zero, so a 24/7 channel can roll over at any
+/// moment of a session. Read raw, the timestamp then jumps back 26.5 hours:
+/// a paced sink drops everything as late, and an audio sink sees a
+/// discontinuity and restarts its timeline (#343).
+///
+/// The rule is the usual one: a new value is whichever of its 2³³-spaced
+/// candidates lies nearest the previous one. That is right for any step
+/// under 13 hours in either direction, so it survives reordering (a PTS
+/// below the one before it) and seeks as well as the rollover.
+#[derive(Debug, Default, Clone, Copy)]
+struct Unwrap33 {
+    last: Option<u64>,
+}
+
+impl Unwrap33 {
+    const WRAP: u64 = 1 << 33;
+
+    /// The value congruent to `raw` (mod 2³³) nearest to `reference`.
+    fn near(reference: u64, raw: u64) -> u64 {
+        let raw = raw & (Self::WRAP - 1);
+        let base = reference - (reference % Self::WRAP) + raw;
+        let candidates = [
+            base.checked_sub(Self::WRAP),
+            Some(base),
+            base.checked_add(Self::WRAP),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .min_by_key(|c| c.abs_diff(reference))
+            .unwrap_or(base)
+    }
+
+    /// Unwrap `raw` against the last value seen, and remember it.
+    fn unwrap(&mut self, raw: u64) -> u64 {
+        let value = match self.last {
+            Some(last) => Self::near(last, raw),
+            None => raw & (Self::WRAP - 1),
+        };
+        self.last = Some(value);
+        value
+    }
+
+    /// Start over: the next value is taken as it is. For a timeline that has
+    /// nothing to do with the one before.
+    fn restart(&mut self) {
+        self.last = None;
+    }
+}
+
+/// 90 kHz ticks → ns, exactly: 1e9 / 90_000 = 100_000 / 9.
+fn ticks_to_ns(ticks: u64) -> u64 {
+    (ticks as u128 * 100_000 / 9) as u64
 }
 
 impl TsByteIndex {
@@ -111,24 +195,52 @@ impl TsByteIndex {
     }
 
     /// Scan one 188-byte packet at absolute `offset` and record its PCR.
-    fn observe(&mut self, packet: &[u8], offset: u64) {
-        let Some((pid, pcr)) = packet_pcr(packet) else {
-            return;
+    ///
+    /// `jump` is how far a PCR may be from the one before it and still be the
+    /// same timeline; `None` never reports a jump.
+    fn observe(&mut self, packet: &[u8], offset: u64, jump: Option<u64>) -> Observed {
+        let Some((pid, raw)) = packet_pcr(packet) else {
+            return Observed::Nothing;
         };
         match self.pcr_pid {
-            Some(locked) if locked != pid => return,
+            Some(locked) if locked != pid => return Observed::Nothing,
             Some(_) => {}
             None => self.pcr_pid = Some(pid),
         }
-        let origin = *self.first_pcr.get_or_insert(pcr);
-        // A PCR below the origin is either a 33-bit wrap (~26.5 h) or a
-        // discontinuity. Either way it cannot be placed on this timeline.
-        let Some(delta) = pcr.checked_sub(origin) else {
-            return;
-        };
-        // 90 kHz ticks → ns, exactly: 1e9 / 90_000 = 100_000 / 9.
-        let time_ns = delta.saturating_mul(100_000) / 9;
-        self.insert(time_ns, offset);
+        // Judged on the raw distance round the 33-bit circle, before
+        // unwrapping: a rollover is two adjacent ticks, not a jump.
+        if let (Some(last), Some(limit)) = (self.last_pcr, jump) {
+            let forward = raw.wrapping_sub(last) & (Unwrap33::WRAP - 1);
+            if forward.min(Unwrap33::WRAP - forward) > limit {
+                // The caller decides what a jump means; the index only
+                // reports it, and has recorded nothing from this packet yet.
+                return Observed::Jump {
+                    from: last,
+                    to: raw,
+                };
+            }
+        }
+        self.last_pcr = Some(raw);
+        let pcr = self.pcr.unwrap(raw);
+        self.insert(ticks_to_ns(pcr), offset);
+        Observed::Pcr
+    }
+
+    /// A flush: the next PCR may be anywhere (a seek is a jump the caller
+    /// asked for), but it is still on this timeline — the anchors and the
+    /// unwrap reference stay.
+    fn expect_any_pcr(&mut self) {
+        self.last_pcr = None;
+    }
+
+    /// A discontinuity: what follows is another timeline. The anchors place
+    /// times on the old one and are no use for the new; the PCR may come from
+    /// a different PID. Only the stream size survives.
+    fn new_timeline(&mut self) {
+        self.anchors.clear();
+        self.pcr.restart();
+        self.last_pcr = None;
+        self.pcr_pid = None;
     }
 
     fn insert(&mut self, time_ns: u64, offset: u64) {
@@ -443,6 +555,24 @@ pub struct TsDemuxStats {
 struct Staging {
     bytes: Vec<u8>,
     frames: VecDeque<StagedFrame>,
+    /// The PES clock, unwrapped across its 33-bit rollover and shared by
+    /// every PID: a program's streams run on one clock, and a PES's PTS and
+    /// DTS must land in the same epoch. Kept across a flush, like the PCR
+    /// index and for the same reason — the first post-seek timestamp is
+    /// unwrapped against the last pre-seek one.
+    clock: Unwrap33,
+    /// Counts discontinuities. A collector that has not emitted since the
+    /// count last moved flags its next access unit `DISCONT`, so every PID's
+    /// first buffer on a new timeline says so.
+    timeline: u64,
+}
+
+impl Staging {
+    /// Drop what is staged without forgetting where in time the stream is.
+    fn clear_frames(&mut self) {
+        self.bytes.clear();
+        self.frames.clear();
+    }
 }
 
 /// One access unit in [`Staging::bytes`], with everything known about it.
@@ -477,11 +607,6 @@ pub struct FrameCollector {
 /// A collector's state, shared with the demuxer that owns the parser.
 type SharedCollector = Arc<Mutex<CollectorState>>;
 
-/// The 90 kHz PES clock in nanoseconds.
-fn ticks_to_ns(ticks: u64) -> u64 {
-    (ticks as u128 * 1_000_000_000 / 90_000) as u64
-}
-
 struct CollectorState {
     pid: u16,
     stream_type: TsStreamType,
@@ -492,6 +617,8 @@ struct CollectorState {
     current_dts: Option<u64>,
     /// ADTS framing state; only used for [`TsStreamType::AacAdts`].
     adts: AdtsSplitter,
+    /// The [`Staging::timeline`] this collector last emitted on.
+    timeline: u64,
 }
 
 /// What it takes to turn ADTS PES packets into one buffer per frame (#342).
@@ -566,7 +693,16 @@ impl AdtsSplitter {
 }
 
 impl FrameCollector {
-    fn new(pid: u16, stream_type: TsStreamType, output: OutputQueue, stats: SharedStats) -> Self {
+    /// `timeline` is the one this collector counts itself as already on: its
+    /// first access unit is flagged `DISCONT` only if the stream's timeline
+    /// has moved on from that by the time it is emitted.
+    fn new(
+        pid: u16,
+        stream_type: TsStreamType,
+        output: OutputQueue,
+        stats: SharedStats,
+        timeline: u64,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(CollectorState {
                 pid,
@@ -577,6 +713,7 @@ impl FrameCollector {
                 current_pts: None,
                 current_dts: None,
                 adts: AdtsSplitter::default(),
+                timeline,
             })),
         }
     }
@@ -716,9 +853,13 @@ impl CollectorState {
         if data.is_empty() {
             return;
         }
-        let metadata = self.describe(data, pts, dts, duration);
+        let mut metadata = self.describe(data, pts, dts, duration);
         {
             let mut staging = self.output.lock().unwrap();
+            if self.timeline != staging.timeline {
+                self.timeline = staging.timeline;
+                metadata.flags |= BufferFlags::DISCONT;
+            }
             let start = staging.bytes.len();
             staging.bytes.extend_from_slice(data);
             staging.frames.push_back(StagedFrame {
@@ -805,17 +946,25 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
         match header.contents() {
             PesContents::Parsed(Some(parsed)) => {
                 // Extract PTS/DTS
+                //
+                // Both are unwrapped here (#343). The DTS is the clock that
+                // only moves forward, so it is what advances the shared
+                // reference; the PTS is then placed nearest *it*, which keeps
+                // the two in one epoch when a rollover falls between them.
                 if let Ok(pts_dts) = parsed.pts_dts() {
+                    let output = state.output.clone();
+                    let mut staging = output.lock().unwrap();
                     match pts_dts {
                         pes::PtsDts::PtsOnly(Ok(pts)) => {
-                            state.current_pts = Some(pts.value());
+                            state.current_pts = Some(staging.clock.unwrap(pts.value()));
                         }
                         pes::PtsDts::Both {
                             pts: Ok(pts),
                             dts: Ok(dts),
                         } => {
-                            state.current_pts = Some(pts.value());
-                            state.current_dts = Some(dts.value());
+                            let dts = staging.clock.unwrap(dts.value());
+                            state.current_dts = Some(dts);
+                            state.current_pts = Some(Unwrap33::near(dts, pts.value()));
                         }
                         _ => {}
                     }
@@ -904,6 +1053,13 @@ pub struct TsDemuxContext {
     /// Every collector this context built, so the demuxer can flush the
     /// access unit each is still holding when the stream ends.
     collectors: Vec<SharedCollector>,
+    /// The timeline the collectors this context builds are born on. A
+    /// parser rebuilt by a *flush* builds them on the current one — a seek
+    /// is not a discontinuity, and what follows it must not be flagged as
+    /// one. A parser rebuilt by a *discontinuity* builds them on the one
+    /// that just ended, so that each announces the new one with its first
+    /// access unit.
+    born: u64,
 }
 
 impl TsDemuxContext {
@@ -914,6 +1070,7 @@ impl TsDemuxContext {
             stream_filter: None,
             changeset: FilterChangeset::default(),
             collectors: Vec::new(),
+            born: 0,
         }
     }
 
@@ -924,6 +1081,7 @@ impl TsDemuxContext {
             stream_filter: Some(filter),
             changeset: FilterChangeset::default(),
             collectors: Vec::new(),
+            born: 0,
         }
     }
 
@@ -990,6 +1148,7 @@ impl DemuxContext for TsDemuxContext {
                         ts_type,
                         self.output.clone(),
                         self.stats.clone(),
+                        self.born,
                     );
                     self.register(collector.shared());
                     TsPacketFilter::Pes(pes::PesPacketFilter::new(collector))
@@ -1029,6 +1188,12 @@ pub struct TsDemux {
     arena: OutputArena,
     /// Rate-limits the "arena exhausted, frames held back" warning.
     held_back: u64,
+    /// How far a PCR may land from the one before it and still be the same
+    /// timeline, in 90 kHz ticks; `None` disables jump detection. See
+    /// [`with_jump_threshold`](Self::with_jump_threshold).
+    jump_ticks: Option<u64>,
+    /// Discontinuities seen: flagged on input, or detected from the PCR.
+    discontinuities: u64,
     /// Partial packet buffer for handling non-aligned input.
     partial_packet: Vec<u8>,
     /// Absolute byte offset of the next byte to be consumed, in the *source's*
@@ -1055,6 +1220,8 @@ impl TsDemux {
             stats,
             arena: Self::output_arena(),
             held_back: 0,
+            jump_ticks: Some(Self::DEFAULT_JUMP.as_millis() as u64 * 90),
+            discontinuities: 0,
             partial_packet: Vec::new(),
             stream_pos: 0,
             index: TsByteIndex::default(),
@@ -1075,10 +1242,132 @@ impl TsDemux {
             stats,
             arena: Self::output_arena(),
             held_back: 0,
+            jump_ticks: Some(Self::DEFAULT_JUMP.as_millis() as u64 * 90),
+            discontinuities: 0,
             partial_packet: Vec::new(),
             stream_pos: 0,
             index: TsByteIndex::default(),
         }
+    }
+
+    /// The default for [`with_jump_threshold`](Self::with_jump_threshold).
+    pub const DEFAULT_JUMP: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// How far the program clock may jump before it counts as a
+    /// discontinuity nobody announced; `None` turns the detection off.
+    ///
+    /// A well-behaved source says when its timeline breaks: HLS has
+    /// `#EXT-X-DISCONTINUITY`, and the source flags the first buffer after
+    /// one `DISCONT` (see [`discontinuity`](Self::discontinuity)). Encoders
+    /// that restart, and files made by concatenating two captures, say
+    /// nothing — the timestamps simply continue somewhere else. Undetected,
+    /// a jump forward makes every paced sink wait out the gap, so the picture
+    /// freezes for as long as the jump; a jump back drops everything as
+    /// below the segment start.
+    ///
+    /// The test is on the **PCR**, not on PES timestamps: it is one
+    /// monotonic clock per program, with no reordering to confuse a
+    /// threshold and no question of which PID has crossed over yet. A PCR
+    /// more than `threshold` from the one before it, in either direction,
+    /// starts a new timeline at that packet. GStreamer's `tsdemux` does the
+    /// same.
+    ///
+    /// On by default at [`DEFAULT_JUMP`](Self::DEFAULT_JUMP). The trade is
+    /// lopsided: a false positive costs one re-anchor — a real two-second
+    /// hole in a recording is closed up rather than waited out — while a
+    /// false negative is a frozen picture.
+    pub fn with_jump_threshold(mut self, threshold: Option<std::time::Duration>) -> Self {
+        self.jump_ticks = threshold.map(|t| (t.as_nanos() * 9 / 100_000) as u64);
+        self
+    }
+
+    /// How many discontinuities this demuxer has crossed — announced through
+    /// [`discontinuity`](Self::discontinuity) or detected from the PCR.
+    pub fn discontinuities(&self) -> u64 {
+        self.discontinuities
+    }
+
+    /// The input's timeline breaks here: what was pushed so far and what
+    /// comes next have unrelated timestamps, and possibly different streams.
+    ///
+    /// Call it *between* the last byte of the old timeline and the first of
+    /// the new — for an HLS source, when a segment follows
+    /// `#EXT-X-DISCONTINUITY`. It returns the access units of the old
+    /// timeline that were still being assembled (a PES is only known to be
+    /// complete when the next one starts, and none will), and then:
+    ///
+    /// - **rebuilds the parser**. Continuity counters restart and the PMT may
+    ///   name new PIDs, new codecs, a new resolution — often under the same
+    ///   table version, which a running parser would take for a repeat and
+    ///   ignore. Nothing comes out until the new stream's PAT/PMT, which an
+    ///   HLS segment carries at its head. Like a seek, a stream with
+    ///   head-only PSI does not survive this.
+    /// - restarts the 33-bit unwrap and the byte index, both of which
+    ///   describe the old timeline;
+    /// - flags `DISCONT` on the first access unit each PID emits afterwards,
+    ///   so a decoder can drop what it holds of the old one.
+    ///
+    /// Statistics are kept.
+    pub fn discontinuity(&mut self) -> Vec<TsFrame> {
+        let ended = self.output.lock().unwrap().timeline;
+        let tail = self.close_timeline(None);
+        self.partial_packet.clear();
+        // The new parser's collectors start out on the timeline that just
+        // ended: the first access unit of each is the new one's first.
+        self.rebuild(ended);
+        tail
+    }
+
+    /// Finish the current timeline and start the next, keeping the parser.
+    ///
+    /// What [`discontinuity`](Self::discontinuity) does around its parser
+    /// rebuild, and all a PCR jump gets: nothing announced that the streams
+    /// changed, and the new stream's tables may already have gone past — a
+    /// rebuild here would throw away the only copy of them.
+    ///
+    /// `jump` is the PCR either side of a *detected* jump, `(old, new)`. An
+    /// announced discontinuity falls between two buffers, so everything in
+    /// flight is the old timeline's. A detected one is noticed at the first
+    /// PCR of the new timeline, which is not its first packet: a PES on
+    /// another PID — audio, usually — may have started on the new timeline a
+    /// few packets earlier. Closing *that* as the old timeline's tail hands
+    /// downstream a buffer two hours ahead under the old segment, and the
+    /// running time it implies becomes the base of the new one. So a PES in
+    /// flight belongs to whichever PCR its timestamp is nearer: the old
+    /// timeline's are closed here, the new one's are left to finish and come
+    /// out flagged like everything after them.
+    fn close_timeline(&mut self, jump: Option<(u64, u64)>) -> Vec<TsFrame> {
+        const MASK: u64 = Unwrap33::WRAP - 1;
+        let apart = |a: u64, b: u64| {
+            let forward = a.wrapping_sub(b) & MASK;
+            forward.min(Unwrap33::WRAP - forward)
+        };
+        for collector in &self.ctx.collectors {
+            let mut collector = collector.lock().unwrap();
+            let stamp = collector.current_dts.or(collector.current_pts);
+            let ahead = match (jump, stamp) {
+                (Some((old, new)), Some(stamp)) => apart(stamp, new) < apart(stamp, old),
+                _ => false,
+            };
+            if ahead {
+                // Unwrapped against the old clock; its siblings will be read
+                // raw once the clock restarts below.
+                collector.current_pts = collector.current_pts.map(|t| t & MASK);
+                collector.current_dts = collector.current_dts.map(|t| t & MASK);
+            } else {
+                collector.flush_frame();
+            }
+            // A carried half-frame is the old timeline's either way.
+            collector.adts.reset();
+        }
+        {
+            let mut staging = self.output.lock().unwrap();
+            staging.clock.restart();
+            staging.timeline += 1;
+        }
+        self.index.new_timeline();
+        self.discontinuities += 1;
+        self.take_frames()
     }
 
     fn output_arena() -> OutputArena {
@@ -1218,19 +1507,43 @@ impl TsDemux {
         let complete_packets = aligned.len() / TS_PACKET_SIZE;
         let complete_bytes = complete_packets * TS_PACKET_SIZE;
 
+        let mut frames = Vec::new();
         if complete_bytes > 0 {
             // Index before demuxing: the PCR sits in the adaptation field and
             // needs no PSI, so this works from the very first packet — before
-            // the parser has even seen a PAT.
-            for i in 0..complete_packets {
+            // the parser has even seen a PAT. The same scan is what notices
+            // a clock that jumps (#343): everything before the jumping
+            // packet is parsed on the old timeline, then the timeline is
+            // closed and the packet is looked at again as the first of the
+            // new one.
+            let mut parsed = 0;
+            let mut i = 0;
+            while i < complete_packets {
                 let at = i * TS_PACKET_SIZE;
-                self.index.observe(
+                let seen = self.index.observe(
                     &aligned[at..at + TS_PACKET_SIZE],
                     self.stream_pos + at as u64,
+                    self.jump_ticks,
                 );
+                if let Observed::Jump { from, to } = seen {
+                    self.demux.push(&mut self.ctx, &aligned[parsed..at]);
+                    parsed = at;
+                    frames.extend(self.take_frames());
+                    tracing::info!(
+                        "tsdemux: the program clock jumped at byte {} with no discontinuity \
+                         announced — starting a new timeline there",
+                        self.stream_pos + at as u64
+                    );
+                    frames.extend(self.close_timeline(Some((from, to))));
+                    // Not advancing `i`: this packet is the new timeline's
+                    // first PCR, and `new_timeline` made it acceptable.
+                    continue;
+                }
+                i += 1;
             }
             // Process complete packets
-            self.demux.push(&mut self.ctx, &aligned[..complete_bytes]);
+            self.demux
+                .push(&mut self.ctx, &aligned[parsed..complete_bytes]);
             self.stats.lock().unwrap().packets_processed += complete_packets as u64;
             self.stats.lock().unwrap().bytes_processed += complete_bytes as u64;
             self.stream_pos += complete_bytes as u64;
@@ -1242,7 +1555,8 @@ impl TsDemux {
         }
 
         // Collect extracted frames
-        Ok(self.take_frames())
+        frames.extend(self.take_frames());
+        Ok(frames)
     }
 
     /// End of stream: emit the access unit each PID is still assembling.
@@ -1284,8 +1598,18 @@ impl TsDemux {
     /// every anchor recorded after the seek would be placed at the wrong
     /// offset and the index would degrade with every seek instead of
     /// improving.
+    ///
+    /// It also tells the clock watch to expect a leap. The source has moved,
+    /// so the next PCR may be anywhere — on this same timeline. A flushing
+    /// seek has already said so through [`reset_parser`](Self::reset_parser);
+    /// a **non-flushing** one (a queued seek, a `SEGMENT` loop) flushes
+    /// nothing, and this segment is the only notice the demuxer gets.
+    /// Without it the leap looked like an unannounced discontinuity: the
+    /// index was wiped, the decoders restarted, and a second segment was
+    /// staged on top of the one the seek itself brings.
     pub fn set_stream_position(&mut self, offset: u64) {
         self.stream_pos = offset;
+        self.index.expect_any_pcr();
     }
 
     /// The absolute offset of the next byte this demuxer expects.
@@ -1307,8 +1631,18 @@ impl TsDemux {
     /// timeline state.
     pub fn reset_parser(&mut self) {
         self.partial_packet.clear();
-        *self.output.lock().unwrap() = Staging::default();
-        self.rebuild();
+        let current = {
+            let mut staging = self.output.lock().unwrap();
+            staging.clear_frames();
+            staging.timeline
+        };
+        self.index.expect_any_pcr();
+        // On the current timeline: a flush changes where in the stream the
+        // parser is, not which timeline it is on. Built at zero — as every
+        // collector used to be — a stream that had ever crossed a
+        // discontinuity flagged the first access unit of every PID after
+        // every later seek.
+        self.rebuild(current);
     }
 
     /// Reset the demuxer state.
@@ -1327,18 +1661,22 @@ impl TsDemux {
         *self.stats.lock().unwrap() = TsDemuxStats::default();
         self.index = TsByteIndex::default();
         self.stream_pos = 0;
-        self.rebuild();
+        self.rebuild(0);
     }
 
     /// Recreate the parser context, preserving the filter this demuxer was
     /// built with.
-    fn rebuild(&mut self) {
+    ///
+    /// `born` is the timeline its collectors start out on; see
+    /// [`TsDemuxContext::born`].
+    fn rebuild(&mut self, born: u64) {
         self.ctx = match self.ctx.stream_filter.clone() {
             Some(filter) => {
                 TsDemuxContext::with_filter(self.output.clone(), self.stats.clone(), filter)
             }
             None => TsDemuxContext::new(self.output.clone(), self.stats.clone()),
         };
+        self.ctx.born = born;
         self.demux = demultiplex::Demultiplex::new(&mut self.ctx);
     }
 }
@@ -1381,6 +1719,21 @@ pub struct TsDemuxElement {
     refine: Option<RefineState>,
     /// A corrected seek staged for the executor's `take_upstream_event` poll.
     refined_out: Option<Event>,
+    /// Whether anything has been routed since the last flush. Until
+    /// something has, there is no outgoing segment for a discontinuity to
+    /// replace — the executor anchors one at the first buffer anyway.
+    started: bool,
+    /// Access units of a new timeline, held until its origin is known and
+    /// the segment that re-anchors on it can go out ahead of them (#343).
+    held: Vec<TsFrame>,
+    /// A discontinuity was crossed and its segment has not been staged yet.
+    reanchoring: bool,
+    /// How many of the demuxer's discontinuities already have their
+    /// segment. A break is crossed once, but its `DISCONT` flags arrive one
+    /// PID at a time, and not necessarily in one call.
+    anchored: u64,
+    /// The re-anchoring segment, staged for `take_downstream_event`.
+    staged_down: Option<Event>,
 }
 
 /// State of an [`SeekFlags::ACCURATE`] seek across refinement rounds (#173).
@@ -1429,6 +1782,11 @@ impl TsDemuxElement {
             drained: false,
             refine: None,
             refined_out: None,
+            started: false,
+            anchored: 0,
+            held: Vec::new(),
+            reanchoring: false,
+            staged_down: None,
         }
     }
 
@@ -1454,6 +1812,78 @@ impl TsDemuxElement {
             routed.push(Self::pad_for(frame.stream_type), frame.buffer);
         }
         routed
+    }
+
+    /// Order one call's access units around a discontinuity (#343).
+    ///
+    /// The demuxer flags the first access unit each PID emits on a new
+    /// timeline `DISCONT`. Everything before the first such flag in a batch
+    /// belongs to the old timeline and must reach downstream *under the old
+    /// segment*; everything from it on needs a new one, anchored at the new
+    /// timeline's first timestamp so running time carries on where the old
+    /// one stopped.
+    ///
+    /// The executor emits a staged segment ahead of **the buffers of the
+    /// call that staged it**, so the two halves cannot leave in one call.
+    /// The old timeline's tail goes out now; the new timeline's head is held
+    /// and leaves with its segment on the next call — one input buffer
+    /// later, and only when a discontinuity is actually crossed. Holding
+    /// until then is also what lets the origin be the *earliest* timestamp
+    /// of the head, across pads, rather than whichever PID happened to emit
+    /// first: audio a few milliseconds ahead of the keyframe would otherwise
+    /// start below its own segment.
+    fn sequence(&mut self, mut frames: Vec<TsFrame>, end_of_stream: bool) -> Vec<TsFrame> {
+        if !self.reanchoring {
+            let Some(split) = frames.iter().position(|f| f.buffer.metadata().is_discont()) else {
+                self.started |= !frames.is_empty();
+                return frames;
+            };
+            let crossed = self.demux.discontinuities();
+            // Nothing has gone out since the last flush, so there is no
+            // segment to replace: the executor anchors its lazy one on this
+            // very buffer. This is the first buffer after a seek the source
+            // flagged `DISCONT`, or a stream that opens on one.
+            if !self.started && split == 0 {
+                self.started = true;
+                self.anchored = crossed;
+                return frames;
+            }
+            // A break that already has its segment: this is a PID reaching
+            // the new timeline a call or more after the others did — audio
+            // behind a long keyframe, a sparse data stream. It is the same
+            // discontinuity, and takes the segment the first one staged. A
+            // second, anchored at *this* frame, would move every pad's
+            // origin again for a break that was crossed once.
+            if crossed == self.anchored {
+                return frames;
+            }
+            self.anchored = crossed;
+            self.held = frames.split_off(split);
+            self.reanchoring = true;
+            self.started = true;
+            if !frames.is_empty() {
+                return frames;
+            }
+        } else {
+            self.held.append(&mut frames);
+        }
+
+        // Release the head once it can say where the new timeline starts —
+        // or, at end of stream, whatever it can or cannot say.
+        let origin = self.held.iter().filter_map(|f| f.pts).min();
+        if origin.is_none() && !end_of_stream {
+            return Vec::new();
+        }
+        if let Some(origin) = origin {
+            // `base` is left at zero for the executor to fill in with the
+            // running time already consumed — the same hand-off `with_loop`
+            // uses for its rewind (#265).
+            self.staged_down = Some(Event::Segment(crate::event::SegmentEvent::new_time(
+                origin, None,
+            )));
+        }
+        self.reanchoring = false;
+        std::mem::take(&mut self.held)
     }
 }
 
@@ -1544,9 +1974,18 @@ impl TsDemuxElement {
 
 impl crate::element::Demuxer for TsDemuxElement {
     fn demux(&mut self, buffer: Buffer) -> Result<crate::element::RoutedOutput> {
-        let frames = self.demux.push(buffer.as_bytes())?;
+        // A source that knows its timeline breaks here says so on the first
+        // buffer after the break — `HlsSrc` after `#EXT-X-DISCONTINUITY`
+        // (the precedent is `RtspSrc`'s resume, #206). The break is *before*
+        // this buffer's bytes.
+        let mut frames = if buffer.metadata().is_discont() {
+            self.demux.discontinuity()
+        } else {
+            Vec::new()
+        };
+        frames.extend(self.demux.push(buffer.as_bytes())?);
         self.maybe_refine(&frames);
-        Ok(Self::route(frames))
+        Ok(Self::route(self.sequence(frames, false)))
     }
 
     fn produce(&mut self) -> Result<crate::element::DemuxerProduce> {
@@ -1556,8 +1995,9 @@ impl crate::element::Demuxer for TsDemuxElement {
             return Ok(crate::element::DemuxerProduce::Eos);
         }
         self.drained = true;
+        let tail = self.demux.flush();
         Ok(crate::element::DemuxerProduce::Routed(Self::route(
-            self.demux.flush(),
+            self.sequence(tail, true),
         )))
     }
 
@@ -1667,17 +2107,60 @@ impl crate::element::Demuxer for TsDemuxElement {
         if let Some(state) = &mut self.refine {
             state.awaiting_pts = true;
         }
+        // Whatever timeline was being crossed into is abandoned with the
+        // rest: the executor un-anchors every pad on the flush, and the
+        // first buffer after it anchors them again.
+        self.started = false;
+        self.held.clear();
+        self.reanchoring = false;
+        self.staged_down = None;
+        // And every break so far is behind the flush.
+        self.anchored = self.demux.discontinuities();
         Ok(routed)
     }
 
     fn take_upstream_event(&mut self) -> Option<Event> {
         self.refined_out.take()
     }
+
+    fn take_downstream_event(&mut self) -> Option<Event> {
+        self.staged_down.take()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The nearest-value rule, at the places it has to be right.
+    #[test]
+    fn unwrap_follows_the_clock_through_a_rollover_and_back() {
+        const WRAP: u64 = Unwrap33::WRAP;
+        let mut clock = Unwrap33::default();
+        // The first value is taken as it is.
+        assert_eq!(clock.unwrap(WRAP - 10), WRAP - 10);
+        // Forward across the rollover: the field reads 5, the clock says more.
+        assert_eq!(clock.unwrap(5), WRAP + 5);
+        // Backward across it again — reordering, or a short seek back.
+        assert_eq!(clock.unwrap(WRAP - 3), WRAP - 3);
+        // An ordinary step, in a later epoch.
+        let mut clock = Unwrap33 {
+            last: Some(3 * WRAP + 100),
+        };
+        assert_eq!(clock.unwrap(250), 3 * WRAP + 250);
+        assert_eq!(
+            clock.unwrap(40),
+            3 * WRAP + 40,
+            "a small step back stays put"
+        );
+        // Nothing below zero: at the very start a "previous epoch" does not exist.
+        assert_eq!(Unwrap33::near(10, WRAP - 1), WRAP - 1);
+        // Restarting forgets the epoch: an unrelated timeline is read raw.
+        clock.restart();
+        assert_eq!(clock.unwrap(7), 7);
+        // Bits above the field are not timestamp.
+        assert_eq!(Unwrap33::default().unwrap(WRAP + 9), 9);
+    }
 
     #[test]
     fn test_ts_demux_creation() {
@@ -1977,6 +2460,231 @@ mod tests {
         el.maybe_refine(&[frame_with_pts(ClockTime::from_millis(4_800))]);
         assert!(el.take_upstream_event().is_none());
         assert!(el.refine.is_none(), "the seek is no longer in flight");
+    }
+
+    /// What the element tests below feed and watch.
+    mod breaks {
+        use super::*;
+        use crate::codec::adts::AdtsConfig;
+        use crate::element::Demuxer;
+        use crate::elements::mux::{TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack};
+        use crate::memory::SharedArena;
+
+        const VIDEO: u16 = 256;
+        const AUDIO: u16 = 257;
+
+        pub fn mux() -> TsMux {
+            TsMux::new(
+                TsMuxConfig::new()
+                    .add_track(TsMuxTrack::new(VIDEO, TsMuxStreamType::H264).video())
+                    .add_track(TsMuxTrack::new(AUDIO, TsMuxStreamType::AacAdts).audio()),
+            )
+        }
+
+        /// One video access unit, as the packets that carry it.
+        pub fn video(mux: &mut TsMux, ms: u64) -> Vec<u8> {
+            let mut au = vec![0, 0, 0, 1, 0x65];
+            au.resize(400, 0x11);
+            mux.write_pes(VIDEO, &au, Some(ClockTime::from_millis(ms)), None)
+                .unwrap()
+        }
+
+        /// One ADTS frame, as the packets that carry it.
+        pub fn audio(mux: &mut TsMux, ms: u64) -> Vec<u8> {
+            let config = AdtsConfig {
+                object_type: 2,
+                frequency_index: 3,
+                channel_configuration: 2,
+            };
+            let mut frame = config.header(100).unwrap().to_vec();
+            frame.resize(frame.len() + 100, 0x22);
+            mux.write_pes(AUDIO, &frame, Some(ClockTime::from_millis(ms)), None)
+                .unwrap()
+        }
+
+        /// What one call to the element produced.
+        pub struct Call {
+            /// `(is video, flagged DISCONT)` for each access unit out.
+            pub units: Vec<(bool, bool)>,
+            /// The segment the call staged, if it staged one.
+            pub segment: Option<ClockTime>,
+        }
+
+        /// Feed `bytes` as one input buffer and report what came of it.
+        pub fn feed(el: &mut TsDemuxElement, bytes: &[u8], discont: bool) -> Call {
+            let arena = SharedArena::new(bytes.len().max(188), 1).unwrap();
+            let mut slot = arena.acquire().unwrap();
+            slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
+            let mut metadata = Metadata::from_sequence(0);
+            if discont {
+                metadata = metadata.discont();
+            }
+            let routed = el
+                .demux(Buffer::new(
+                    MemoryHandle::with_len(slot, bytes.len()),
+                    metadata,
+                ))
+                .unwrap();
+            let units = routed
+                .0
+                .iter()
+                .map(|(pad, buffer)| (pad.0 == 0, buffer.metadata().is_discont()))
+                .collect();
+            let segment = el.take_downstream_event().map(|event| match event {
+                Event::Segment(segment) => ClockTime::from_nanos(segment.start as u64),
+                other => panic!("staged {other:?}"),
+            });
+            Call { units, segment }
+        }
+    }
+
+    /// One break, one segment — however many calls its streams take to
+    /// arrive on the far side of it.
+    ///
+    /// Each PID's first access unit on a new timeline is flagged, and they
+    /// need not come out together: sound can trail a long keyframe by
+    /// several input buffers. The second flag used to look like a second
+    /// discontinuity, and staged a second segment anchored at *that* frame —
+    /// every pad's origin moved twice for a break that was crossed once.
+    #[test]
+    fn a_break_is_anchored_once_however_late_its_other_streams_arrive() {
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+
+        let mut old = mux();
+        let mut calls = vec![
+            feed(&mut el, &video(&mut old, 1_000), false),
+            feed(&mut el, &audio(&mut old, 1_000), false),
+            feed(&mut el, &video(&mut old, 1_040), false),
+            feed(&mut el, &audio(&mut old, 1_021), false),
+        ];
+        assert!(calls.iter().all(|call| call.segment.is_none()));
+
+        // Another encoder, another clock — and its sound starts three
+        // pictures after its first picture.
+        let mut new = mux();
+        calls.clear();
+        calls.push(feed(&mut el, &video(&mut new, 900_000), true));
+        calls.push(feed(&mut el, &video(&mut new, 900_040), false));
+        calls.push(feed(&mut el, &video(&mut new, 900_080), false));
+        calls.push(feed(&mut el, &audio(&mut new, 900_100), false));
+        calls.push(feed(&mut el, &audio(&mut new, 900_121), false));
+        calls.push(feed(&mut el, &video(&mut new, 900_120), false));
+
+        let staged: Vec<(usize, ClockTime)> = calls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, call)| call.segment.map(|at| (i, at)))
+            .collect();
+        assert_eq!(staged.len(), 1, "one segment for one break: {staged:?}");
+        assert_eq!(staged[0].1, ClockTime::from_millis(900_000));
+
+        // And the case really was the one described: the sound's first
+        // access unit on the new timeline came out flagged, in a call after
+        // the one that staged the segment.
+        let late = calls
+            .iter()
+            .position(|call| call.units.contains(&(false, true)))
+            .expect("the new timeline's first audio frame is flagged");
+        assert!(
+            late > staged[0].0,
+            "audio at call {late}, segment at {}",
+            staged[0].0
+        );
+        assert_eq!(el.demux().discontinuities(), 1);
+    }
+
+    /// A seek is not a discontinuity, even on a stream that has had one.
+    ///
+    /// A flush rebuilds the parser, and with it the collectors. They used to
+    /// start out on timeline zero, so once any discontinuity had moved the
+    /// stream on from zero, the first access unit of every PID after every
+    /// later seek was flagged — restarting the decoders, and re-anchoring a
+    /// timeline nothing had happened to.
+    #[test]
+    fn a_seek_after_a_discontinuity_flags_nothing() {
+        use crate::element::Demuxer;
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+
+        let mut old = mux();
+        feed(&mut el, &video(&mut old, 1_000), false);
+        feed(&mut el, &video(&mut old, 1_040), false);
+        let mut new = mux();
+        feed(&mut el, &video(&mut new, 900_000), true);
+        feed(&mut el, &video(&mut new, 900_040), false);
+        assert_eq!(el.demux().discontinuities(), 1);
+
+        // The seek: a flush, then the same stream from somewhere else in it.
+        // A fresh muxer stands in for "somewhere else": the tables again,
+        // then pictures and sound arriving in different calls.
+        el.flush().unwrap();
+        let mut later = mux();
+        let calls = [
+            feed(&mut el, &video(&mut later, 950_000), false),
+            feed(&mut el, &video(&mut later, 950_040), false),
+            feed(&mut el, &audio(&mut later, 950_000), false),
+            feed(&mut el, &audio(&mut later, 950_021), false),
+            feed(&mut el, &video(&mut later, 950_080), false),
+        ];
+        let units: Vec<(bool, bool)> = calls.iter().flat_map(|c| c.units.clone()).collect();
+        assert!(units.len() >= 3, "{units:?}");
+        assert!(
+            units.iter().all(|(_, discont)| !discont),
+            "nothing after a seek is a discontinuity: {units:?}"
+        );
+        assert!(calls.iter().all(|call| call.segment.is_none()));
+        assert_eq!(el.demux().discontinuities(), 1, "and none was counted");
+    }
+
+    /// A source that moves without a flush — a queued seek, a `SEGMENT`
+    /// loop — says so with a byte segment and nothing else. The clock's leap
+    /// across it is the seek, not a discontinuity; the same leap with no
+    /// segment in front of it still is one.
+    #[test]
+    fn a_reposition_without_a_flush_is_not_a_discontinuity() {
+        use crate::element::Demuxer;
+        use breaks::*;
+        let far = |el: &mut TsDemuxElement, announced: bool| {
+            let mut mux = mux();
+            feed(el, &video(&mut mux, 1_000), false);
+            feed(el, &video(&mut mux, 1_040), false);
+            if announced {
+                el.handle_downstream_event(Event::Segment(crate::event::SegmentEvent::new_bytes(
+                    1 << 20,
+                    None,
+                )));
+            }
+            // A minute on, on the same clock.
+            let calls = [
+                feed(el, &video(&mut mux, 61_000), false),
+                feed(el, &video(&mut mux, 61_040), false),
+                feed(el, &video(&mut mux, 61_080), false),
+            ];
+            (
+                calls.iter().any(|call| call.segment.is_some()),
+                calls
+                    .iter()
+                    .flat_map(|call| call.units.clone())
+                    .any(|(_, discont)| discont),
+            )
+        };
+
+        let mut el = TsDemuxElement::new();
+        let (staged, flagged) = far(&mut el, true);
+        assert_eq!(
+            el.demux().discontinuities(),
+            0,
+            "the seek explains the leap"
+        );
+        assert!(!staged && !flagged);
+        assert!(el.demux().index().len() >= 2, "the index kept its anchors");
+
+        // Unannounced, the same minute is a break in the timeline.
+        let mut el = TsDemuxElement::new();
+        let (staged, flagged) = far(&mut el, false);
+        assert_eq!(el.demux().discontinuities(), 1);
+        assert!(staged && flagged);
     }
 
     /// Without ACCURATE nothing changes: one shot, no in-flight state.
