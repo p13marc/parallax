@@ -228,6 +228,7 @@ therefore the video, at wall rate.
 | `--exit-after N` | quit after N seconds, printing the summary |
 | `--new-window` | a separate player, rather than handing the files to the running one |
 | `--quality NAME` | for a network stream: `best` (default), `lowest`, a height (`720`), or a variant's name (`720p60`) |
+| `--low-latency` | for a live stream: play segments as they are made — on twitch.tv about three seconds behind the broadcast instead of seven. Nothing is held in reserve, so a hesitant network shows |
 | `--resolve URL` | print the HLS playlist a twitch.tv address resolves to, and exit |
 
 ## Twitch addresses

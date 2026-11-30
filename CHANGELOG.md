@@ -12,6 +12,33 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **`HlsSrc` can play segments that are still being made** (#347, the
+  prefetch half). Under the plain rules a segment exists once it is
+  complete and a client joins three back: six to ten seconds behind the
+  camera on two-second segments. `HlsSrcConfig::with_low_latency(true)`
+  (factory: `low-latency=true`) treats the segments an origin *announces*
+  as the end of the playlist — it asks for each at once, the origin answers
+  as it encodes, and every chunk leaves the source as it arrives — and
+  joins two from that end.
+  - The announcement read is Twitch's `#EXT-X-TWITCH-PREFETCH`
+    (`MediaPlaylist::{prefetch_hints, promote_hints}`, `Segment::prefetch`);
+    a hinted segment takes the sequence number it will have when a later
+    playlist lists it, so it is fetched once.
+    `HlsSrcHandle::segments_prefetched()` counts them. (`m3u8::Segment`
+    gained a public field for this; a struct literal without
+    `..Default::default()` needs it added.)
+  - `parallax-player --low-latency` turns it on and asks twitch.tv for the
+    playlist that carries the hints (`fast_bread=true`). `--headless` now
+    prints a `stream:` line — segments, prefetched, skipped, and how far
+    behind the broadcast the source was reading.
+  - Measured on a live channel, 75 s each: **6.7 s behind without, 3.0 s
+    with**, no segment skipped. What it costs is there too: at the edge
+    nothing is held in reserve, and 2 % of frames arrived after their time
+    and were dropped, against none. A playout allowance for live streams
+    is not built.
+  - Not in this change: LL-HLS proper (`EXT-X-PART`, preload hints,
+    blocking reloads).
+
 - **A finished HLS presentation seeks, and a pipeline's position is where
   it is in the content** (#346). `HlsSrc` is seekable when its playlist has
   ended: a TIME seek lands on the start of the segment the time falls in
@@ -80,7 +107,7 @@ The plugin ABI is now **16**.
   - `elements::streaming::m3u8` — the playlist parser, public and
     unfeatured. `HlsSink`'s playlists are round-tripped through it.
   - Factory name `hlssrc` (`parse_async`); `examples/65_hls_play.rs`.
-  - Not yet: low-latency parts (#347), fMP4 segments (#348). Encrypted
+  - Not yet: LL-HLS parts (#347), fMP4 segments (#348). Encrypted
     playlists are refused by name.
 - **`parallax-player` opens addresses, and knows a live stream from a
   file** (#350). `parallax-player twitch.tv/somebody`, an HLS playlist URL,

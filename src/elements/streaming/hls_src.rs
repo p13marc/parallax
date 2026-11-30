@@ -59,10 +59,18 @@
 //! all in content time. A live presentation, and a recording still being
 //! written, are not seekable.
 //!
+//! # Low latency
+//!
+//! [`HlsSrcConfig::with_low_latency`] plays segments the origin has
+//! announced but not finished (#347): a hint is listed as a segment, asked
+//! for at once, and forwarded chunk by chunk as the origin encodes it. The
+//! only hint read is Twitch's `#EXT-X-TWITCH-PREFETCH`.
+//!
 //! # What it does not do, yet
 //!
-//! Low-latency delivery (#347), fragmented-MP4 segments (#348), seeking
-//! inside a live window. Encrypted playlists are refused by name.
+//! LL-HLS parts and blocking reloads (#347), fragmented-MP4 segments
+//! (#348), seeking inside a live window. Encrypted playlists are refused by
+//! name.
 //!
 //! [`TsDemuxElement`]: crate::elements::TsDemuxElement
 //! [`with_stream_timeout`]: HlsSrcConfig::with_stream_timeout
@@ -210,6 +218,7 @@ pub struct HlsSrcConfig {
     start: HlsStart,
     rejoin: HlsRejoin,
     live_edge: usize,
+    low_latency: bool,
     timeout: Duration,
     stream_timeout: Option<Duration>,
     segment_retries: u32,
@@ -227,6 +236,7 @@ impl std::fmt::Debug for HlsSrcConfig {
             .field("start", &self.start)
             .field("rejoin", &self.rejoin)
             .field("live_edge", &self.live_edge)
+            .field("low_latency", &self.low_latency)
             .field("timeout", &self.timeout)
             .field("stream_timeout", &self.stream_timeout)
             .field("segment_retries", &self.segment_retries)
@@ -246,6 +256,7 @@ impl Default for HlsSrcConfig {
             start: HlsStart::Auto,
             rejoin: HlsRejoin::Oldest,
             live_edge: 3,
+            low_latency: false,
             timeout: Duration::from_secs(10),
             stream_timeout: None,
             segment_retries: 2,
@@ -306,6 +317,36 @@ impl HlsSrcConfig {
     /// which start at the beginning.
     pub fn with_live_edge(mut self, segments: usize) -> Self {
         self.live_edge = segments.max(1);
+        self
+    }
+
+    /// Play segments the origin has announced but not finished (#347).
+    ///
+    /// Under the plain rules a segment exists once it is complete and a
+    /// client joins three back, so a viewer is three segments and a reload
+    /// behind the camera — six to ten seconds on two-second segments. An
+    /// origin that names its upcoming segments
+    /// ([`MediaPlaylist::prefetch_hints`]) will answer a request for one
+    /// while it is still being encoded, sending it as it is made; this
+    /// source then treats the hints as the end of the playlist, and each
+    /// chunk of such a segment leaves as a buffer when it arrives.
+    ///
+    /// Turning it on also joins closer: [`with_live_edge`] becomes 2 if it
+    /// was more, which with two hints listed is the segment being encoded
+    /// now. Call `with_live_edge` afterwards to choose otherwise. The price
+    /// is the one the three-segment rule exists to avoid — nothing in hand
+    /// when the network hesitates — and it is the pipeline's to keep the
+    /// latency this buys: a deep queue or a late sink gives it back.
+    ///
+    /// On a playlist with no hints it changes only where a live stream is
+    /// joined.
+    ///
+    /// [`with_live_edge`]: Self::with_live_edge
+    pub fn with_low_latency(mut self, on: bool) -> Self {
+        self.low_latency = on;
+        if on {
+            self.live_edge = self.live_edge.min(2);
+        }
         self
     }
 
@@ -389,6 +430,7 @@ struct HlsCounters {
     segments_fetched: AtomicU64,
     segments_skipped: AtomicU64,
     segments_retried: AtomicU64,
+    segments_prefetched: AtomicU64,
     reloads: AtomicU64,
     discontinuities: AtomicU64,
     /// Sequence number of the segment being emitted; `u64::MAX` before any.
@@ -448,6 +490,12 @@ impl HlsSrcHandle {
     /// before they were read.
     pub fn segments_skipped(&self) -> u64 {
         self.counters.segments_skipped.load(Ordering::Relaxed)
+    }
+
+    /// Segments asked for on a hint, ahead of being listed
+    /// ([`HlsSrcConfig::with_low_latency`]).
+    pub fn segments_prefetched(&self) -> u64 {
+        self.counters.segments_prefetched.load(Ordering::Relaxed)
     }
 
     /// Segment requests that had to be made again.
@@ -582,6 +630,7 @@ impl Launch {
             loaded_at: Instant::now(),
             date_ranges: Default::default(),
             notice,
+            listed: self.playlist.listed_end_sequence(),
         };
         let forwarder = Forwarder {
             downloads,
@@ -617,6 +666,7 @@ impl HlsSrc {
             client,
             headers: config.headers.clone(),
             timeout: config.timeout,
+            hints: config.low_latency,
         };
         let (first_url, first) = loader.playlist(&url).await?;
 
@@ -665,6 +715,7 @@ impl HlsSrc {
             segments_fetched: AtomicU64::new(0),
             segments_skipped: AtomicU64::new(0),
             segments_retried: AtomicU64::new(0),
+            segments_prefetched: AtomicU64::new(0),
             reloads: AtomicU64::new(0),
             discontinuities: AtomicU64::new(0),
             media_sequence: AtomicU64::new(u64::MAX),
@@ -913,6 +964,10 @@ struct Loader {
     client: HttpClient,
     headers: Vec<(String, String)>,
     timeout: Duration,
+    /// List hinted segments as segments, in every media playlist loaded:
+    /// done here so that the playlist a reload is compared against and the
+    /// one it brings are counted the same way.
+    hints: bool,
 }
 
 impl Loader {
@@ -947,8 +1002,13 @@ impl Loader {
                     self.timeout
                 ))
             })??;
-        let playlist = m3u8::parse(&text)
+        let mut playlist = m3u8::parse(&text)
             .map_err(|e| Error::Element(format!("HLS: {}: {e}", redact(&served_from))))?;
+        if self.hints
+            && let Playlist::Media(media) = &mut playlist
+        {
+            media.promote_hints();
+        }
         Ok((served_from, playlist))
     }
 }
@@ -1432,6 +1492,9 @@ struct Follower {
     date_ranges: std::collections::HashMap<String, String>,
     /// Something to say on the bus before the first segment.
     notice: Option<String>,
+    /// How far any playlist so far has *listed*, hints aside
+    /// ([`MediaPlaylist::listed_end_sequence`]).
+    listed: u64,
 }
 
 impl Follower {
@@ -1503,6 +1566,11 @@ impl Follower {
 
     /// Start downloading `segment`.
     fn start(&mut self, segment: &Segment) -> Download {
+        if segment.prefetch {
+            self.counters
+                .segments_prefetched
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let (tx, parts) = mpsc::unbounded_channel();
         let task = match join(&self.media_url, &segment.uri) {
             Ok(url) => {
@@ -1619,7 +1687,16 @@ impl Follower {
                 ))));
             }
 
-            if playlist.end_sequence() < self.next_sequence {
+            // "Less than has been played" has to mean less than has been
+            // *listed*. With hints (#347), what has been started runs ahead
+            // of the listing — and an origin stops hinting whenever it
+            // likes: Twitch sends none during a stitched advertisement. A
+            // playlist that merely has no hints ends before `next_sequence`
+            // without having gone back at all; taken for a restart, the
+            // window would be played again from its top.
+            if playlist.end_sequence() < self.next_sequence
+                && playlist.listed_end_sequence() < self.listed
+            {
                 // It lists less than has already been played. Almost always
                 // that is one cache serving a copy a moment older than the
                 // last one's — not a stream that started over — and taking
@@ -1632,11 +1709,13 @@ impl Follower {
                 }
                 self.playlist = playlist;
                 self.next_sequence = self.playlist.media_sequence;
+                self.listed = self.playlist.listed_end_sequence();
                 self.pending_discont = true;
                 self.warn("the playlist's media sequence restarted".to_string())
                     .await?;
             } else {
                 self.playlist = playlist;
+                self.listed = self.listed.max(self.playlist.listed_end_sequence());
             }
             stale = 0;
             self.announce_date_ranges().await?;
@@ -1830,6 +1909,9 @@ mod tests {
         date_time: Option<u64>,
         /// Extra lines for the head of the playlist.
         extra: String,
+        /// How many segments past the last listed one are announced ahead
+        /// (`#EXT-X-TWITCH-PREFETCH`), for as long as the stream is live.
+        hints: usize,
         /// How long each segment says it is; one second unless set.
         extinf: Option<f64>,
         /// Windows `(first, published)` to answer the next playlist requests
@@ -1866,6 +1948,10 @@ mod tests {
             }
             if self.ended {
                 text.push_str("#EXT-X-ENDLIST\n");
+            } else {
+                for index in published..(published + self.hints).min(self.segments.len()) {
+                    text.push_str(&format!("#EXT-X-TWITCH-PREFETCH:seg/{index}.ts\n"));
+                }
             }
             text
         }
@@ -4189,5 +4275,165 @@ mod tests {
         assert_eq!(played.bytes[..before], old[..before]);
         assert_eq!(played.bytes[before..], segments[5..].concat());
         assert_eq!(played.disconts, vec![before], "and it says so");
+    }
+
+    /// #347: a segment the origin has announced is asked for before it is
+    /// listed, and not again once it is.
+    ///
+    /// The playlist lists four segments and names the next two. Joined two
+    /// from the end — hints counted — that is the first hint: the segment
+    /// being made now. Every later reload lists as a segment what the one
+    /// before it hinted at, and none of them is fetched a second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hinted_segment_is_played_before_it_is_listed_and_fetched_once() {
+        let origin = origin(10, 4);
+        origin.lock().unwrap().hints = 2;
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config().with_low_latency(true)).await;
+        let stats = src.control();
+
+        let through = |last: usize| {
+            let origin = origin.clone();
+            move |played: &Played| {
+                let expected: usize = origin.lock().unwrap().segments[4..=last]
+                    .iter()
+                    .map(Vec::len)
+                    .sum();
+                played.bytes.len() >= expected
+            }
+        };
+        // Segments 4 and 5, which no playlist has listed yet.
+        let mut played = Played::default();
+        play(&mut src, &mut played, through(5)).await;
+        assert_eq!(segment_requests(&origin), vec![4, 5]);
+        assert_eq!(stats.segments_prefetched(), 2);
+
+        // The broadcast goes on: 4 and 5 are listed now, 6 and 7 hinted.
+        origin.lock().unwrap().published = 6;
+        play(&mut src, &mut played, through(7)).await;
+        // And ends: everything is listed, nothing is hinted.
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.published = 10;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |p| p.ended).await;
+
+        let expected = origin.lock().unwrap().segments[4..].concat();
+        assert_eq!(played.bytes, expected, "each segment once, in order");
+        assert_eq!(segment_requests(&origin), (4..10).collect::<Vec<_>>());
+        assert!(played.disconts.is_empty(), "{:?}", played.disconts);
+        assert!(warnings(&played).is_empty(), "{:?}", warnings(&played));
+        // 4 to 7 were hints when they were asked for; 8 and 9 never were.
+        assert_eq!(stats.segments_prefetched(), 4);
+    }
+
+    /// An origin stops hinting whenever it likes — Twitch sends no hints
+    /// during a stitched advertisement — and then its playlist ends before
+    /// the segments already started from earlier hints. That is not a
+    /// playlist that went backwards. Read as one, three such reloads in a
+    /// row are "the stream restarted", and the window is played again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_playlist_that_stops_hinting_has_not_gone_backwards() {
+        let origin = origin(10, 4);
+        origin.lock().unwrap().hints = 2;
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config().with_low_latency(true)).await;
+        let stats = src.control();
+
+        let through = |last: usize| {
+            let origin = origin.clone();
+            move |played: &Played| {
+                let expected: usize = origin.lock().unwrap().segments[4..=last]
+                    .iter()
+                    .map(Vec::len)
+                    .sum();
+                played.bytes.len() >= expected
+            }
+        };
+        // 4 and 5 on a hint, ahead of any listing.
+        let mut played = Played::default();
+        play(&mut src, &mut played, through(5)).await;
+
+        // Now the hints stop, and the listing has not caught up: the
+        // playlist ends at 4, two short of what has been started. For a
+        // good many reloads — more than it takes to call a restart.
+        origin.lock().unwrap().hints = 0;
+        let seen = stats.reloads();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while stats.reloads() < seen + 6 {
+            assert!(Instant::now() < deadline, "the source stopped reloading");
+            let mut ctx = ProduceContext::without_buffer();
+            assert!(
+                !matches!(src.produce(&mut ctx).await, Ok(ProduceResult::OwnBuffer(_))),
+                "something was played again"
+            );
+        }
+
+        // The listing catches up and goes on, and so does the stream —
+        // from where it was.
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.published = 10;
+            origin.ended = true;
+        }
+        play(&mut src, &mut played, |p| p.ended).await;
+        let expected = origin.lock().unwrap().segments[4..].concat();
+        assert_eq!(played.bytes, expected, "each segment once, in order");
+        assert_eq!(segment_requests(&origin), (4..10).collect::<Vec<_>>());
+        assert!(played.disconts.is_empty(), "{:?}", played.disconts);
+        assert!(warnings(&played).is_empty(), "{:?}", warnings(&played));
+    }
+
+    /// A hinted segment is sent as it is encoded, and what has arrived of
+    /// it leaves as it arrives: the point of asking early. Here the origin
+    /// sends the first kilobyte and then nothing — a segment still being
+    /// made — and that kilobyte is out of the source regardless.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_head_of_a_segment_still_being_made_is_not_held_back() {
+        let origin = origin(10, 4);
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.hints = 1;
+            origin.stalling = vec![(4, 1_024)];
+        }
+        let server = serve_origin(origin.clone());
+        let config = config().with_low_latency(true).with_live_edge(1);
+        let mut src = open(&server, config).await;
+
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.bytes.len() >= 1_024).await;
+        let whole = origin.lock().unwrap().segments[4].clone();
+        assert!(whole.len() > 2_048, "the segment is longer than its head");
+        assert_eq!(played.bytes, whole[..1_024]);
+        assert!(!played.ended && played.error.is_none());
+    }
+
+    /// Without `with_low_latency` a hint is a vendor tag like any other:
+    /// the playlist ends where its segments do, and is joined three back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hints_are_ignored_unless_asked_for() {
+        let origin = origin(10, 4);
+        origin.lock().unwrap().hints = 2;
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let stats = src.control();
+
+        let listed: usize = origin.lock().unwrap().segments[1..4]
+            .iter()
+            .map(Vec::len)
+            .sum();
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.bytes.len() >= listed).await;
+        // Until a reload or two has come and gone: the hints are still
+        // there, and still not acted on.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stats.reloads() < 2 {
+            assert!(Instant::now() < deadline, "no reload");
+            let mut ctx = ProduceContext::without_buffer();
+            let _ = src.produce(&mut ctx).await;
+        }
+        assert_eq!(segment_requests(&origin), vec![1, 2, 3]);
+        assert_eq!(stats.segments_prefetched(), 0);
     }
 }

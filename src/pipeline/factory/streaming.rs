@@ -42,6 +42,11 @@ async fn create_hlssrc(props: Props) -> Result<Box<DynAsyncElement<'static>>> {
             )));
         }
     }
+    // Before `live-edge`: low latency moves the join point, and an explicit
+    // one outranks it.
+    if props.get_bool("low-latency")?.unwrap_or(false) {
+        config = config.with_low_latency(true);
+    }
     if let Some(edge) = props.get_usize("live-edge")? {
         config = config.with_live_edge(edge);
     }

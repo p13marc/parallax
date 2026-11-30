@@ -112,6 +112,9 @@ async fn play(args: Args) -> Result<i32> {
         "{}",
         stats_line(engine.position(), engine.dropped(), &engine.mailbox.stats())
     );
+    if let Some(hls) = &engine.hls {
+        println!("{}", crate::stream_line(hls));
+    }
     engine.teardown().await;
 
     Ok(exit_code(end.as_ref(), interrupted))

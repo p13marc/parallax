@@ -149,6 +149,8 @@ struct Request {
     /// For a network stream, the quality to ask for: the entry's own choice
     /// if it has one, else the command line's.
     quality: Option<String>,
+    /// `--low-latency`.
+    low_latency: bool,
     /// Whether to offer to resume where the file was left last time.
     ///
     /// Only when the user chose this file: an auto-advance or a rebuild for
@@ -281,6 +283,7 @@ fn probe(request: Request) -> Task<Message> {
     let seq = request.seq;
     let stream = stream::StreamOptions {
         quality: request.quality.clone(),
+        low_latency: request.low_latency,
     };
     Task::perform(
         async move {
@@ -329,6 +332,27 @@ fn stats_line(position: ClockTime, dropped: u64, stats: &parallax::video::FrameS
         stats.dropped_full,
         stats.dropped_stale,
         stats.clipped,
+    )
+}
+
+/// A second summary line, for a network stream: what the source fetched
+/// and how far behind the broadcast it ended up (#347).
+///
+/// Its own line rather than more fields on `stats:` — that one is parsed,
+/// and a file has none of this to report.
+fn stream_line(hls: &parallax::elements::HlsSrcHandle) -> String {
+    let latency = match hls.live_latency() {
+        Some(behind) => behind.as_millis().to_string(),
+        None => "-".into(),
+    };
+    format!(
+        "stream: live={} segments={} prefetched={} skipped={} retried={} reloads={} latency_ms={latency}",
+        hls.is_live(),
+        hls.segments_fetched(),
+        hls.segments_prefetched(),
+        hls.segments_skipped(),
+        hls.segments_retried(),
+        hls.reloads(),
     )
 }
 
@@ -435,6 +459,15 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     quality: Option<String>,
 
+    /// Play a live stream as close to the broadcast as its origin allows.
+    ///
+    /// On twitch.tv this asks for the low-latency playlist and plays the
+    /// segments it announces while they are still being made — a couple of
+    /// seconds behind the broadcaster instead of six to ten. The price is
+    /// that nothing is held in reserve: a network that hesitates shows.
+    #[arg(long)]
+    low_latency: bool,
+
     /// Print the HLS playlist a twitch.tv address resolves to, and exit.
     ///
     /// For finding out which half failed when a stream will not play: the
@@ -469,12 +502,13 @@ impl Args {
     fn stream_options(&self) -> stream::StreamOptions {
         stream::StreamOptions {
             quality: self.quality.clone(),
+            low_latency: self.low_latency,
         }
     }
 }
 
 /// `--resolve`: a twitch.tv address in, its playlist URL out.
-fn resolve(address: &str) -> anyhow::Result<()> {
+fn resolve(address: &str, low_latency: bool) -> anyhow::Result<()> {
     let Some(target) = twitch::Target::parse(address) else {
         anyhow::bail!("{address:?} is not a Twitch channel or video address");
     };
@@ -483,7 +517,7 @@ fn resolve(address: &str) -> anyhow::Result<()> {
         .build()?;
     let resolved = runtime.block_on(async {
         let client = parallax::elements::HttpClient::shared()?;
-        let resolver = twitch::Resolver::new(client);
+        let resolver = twitch::Resolver::new(client).low_latency(low_latency);
         let resolved = resolver.resolve(&target).await?;
         // A diagnostic should not hand over an address that is about to
         // refuse: ask the playlist server too, and say what it says.
@@ -522,7 +556,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if let Some(address) = &args.resolve {
-        return resolve(address);
+        return resolve(address, args.low_latency);
     }
 
     if args.headless {
@@ -1985,6 +2019,7 @@ impl Player {
             index,
             location,
             quality,
+            low_latency: self.stream.low_latency,
             offer,
         };
         self.status = format!("opening {}…", request.location.label());
@@ -2208,6 +2243,9 @@ impl Player {
             .unwrap_or_default();
         let dropped = self.engine.as_ref().map(|e| e.dropped()).unwrap_or(0);
         println!("{}", stats_line(self.position, dropped, &stats));
+        if let Some(hls) = self.engine.as_ref().and_then(|engine| engine.hls.as_ref()) {
+            println!("{}", stream_line(hls));
+        }
     }
 
     /// Save the frame on screen (#283).
@@ -3271,6 +3309,7 @@ mod tests {
             index: 0,
             location: "f.mp4".into(),
             quality: None,
+            low_latency: false,
             offer: false,
         }
     }

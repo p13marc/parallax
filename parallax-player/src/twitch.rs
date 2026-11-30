@@ -278,6 +278,7 @@ pub struct Resolver {
     gql: String,
     usher: String,
     timeout: Duration,
+    low_latency: bool,
 }
 
 impl Resolver {
@@ -288,7 +289,18 @@ impl Resolver {
             gql: GQL.to_string(),
             usher: USHER.to_string(),
             timeout: Duration::from_secs(10),
+            low_latency: false,
         }
+    }
+
+    /// Ask for the low-latency playlist (#347): `fast_bread=true`, which is
+    /// what makes the server name its upcoming segments
+    /// (`#EXT-X-TWITCH-PREFETCH`) for `HlsSrc` to ask for early. It is the
+    /// parameter the site's own player and streamlink send; without it a
+    /// playlist lists finished segments only.
+    pub fn low_latency(mut self, on: bool) -> Self {
+        self.low_latency = on;
+        self
     }
 
     /// Point it at other servers: the tests' own.
@@ -320,7 +332,7 @@ impl Resolver {
             .map_err(|e| TwitchError::Network(e.to_string()))?;
         let token = read_token_response(target, status, &body)?;
         Ok(Resolved {
-            playlist_url: playlist_url(&self.usher, target, &token, nonce()),
+            playlist_url: playlist_url(&self.usher, target, &token, nonce(), self.low_latency),
             title: token.title,
             live: matches!(target, Target::Channel(_)),
             expires: token.expires,
@@ -509,15 +521,26 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
 }
 
 /// The playlist URL a token unlocks.
-fn playlist_url(usher: &str, target: &Target, token: &Token, nonce: u32) -> String {
+fn playlist_url(
+    usher: &str,
+    target: &Target,
+    token: &Token,
+    nonce: u32,
+    low_latency: bool,
+) -> String {
     let path = match target {
         Target::Channel(login) => format!("api/channel/hls/{login}.m3u8"),
         Target::Video(id) => format!("vod/{id}.m3u8"),
     };
     let escape = |text: &str| utf8_percent_encode(text, NON_ALPHANUMERIC).to_string();
+    // Only a live channel has segments still to come.
+    let fast = match target {
+        Target::Channel(_) if low_latency => "&fast_bread=true",
+        _ => "",
+    };
     format!(
         "{usher}/{path}?allow_source=true&allow_audio_only=true&platform=web&player=twitchweb\
-         &playlist_include_framerate=true&supported_codecs=h264&p={nonce}&sig={}&token={}",
+         &playlist_include_framerate=true&supported_codecs=h264{fast}&p={nonce}&sig={}&token={}",
         escape(&token.signature),
         escape(&token.value),
     )
@@ -716,7 +739,7 @@ mod tests {
         );
         assert!(token.restricted_qualities.is_empty());
 
-        let url = playlist_url(USHER, &channel_target(), &token, 1234567);
+        let url = playlist_url(USHER, &channel_target(), &token, 1234567, false);
         let (path, query) = url.split_once('?').unwrap();
         assert_eq!(path, "https://usher.ttvnw.net/api/channel/hls/pgl.m3u8");
         let params: Vec<(&str, &str)> =
@@ -724,6 +747,14 @@ mod tests {
         let get = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
         assert_eq!(get("sig"), Some(SIGNATURE));
         assert_eq!(get("supported_codecs"), Some("h264"));
+        assert_eq!(get("fast_bread"), None, "not unless asked");
+        // Asked: the parameter that makes the playlist name what is coming.
+        let fast = playlist_url(USHER, &channel_target(), &token, 1234567, true);
+        assert!(
+            fast.contains("&fast_bread=true&"),
+            "{}",
+            fast.split("&sig=").next().unwrap()
+        );
         assert_eq!(get("allow_source"), Some("true"));
         assert_eq!(get("p"), Some("1234567"));
         // The token is JSON, and arrives as the JSON it was.
@@ -800,11 +831,13 @@ mod tests {
             token.title,
             "[A] PGL Major Singapore 2026 - Stage 2 - Day 2"
         );
-        let url = playlist_url(USHER, &video, &token, 1);
+        let url = playlist_url(USHER, &video, &token, 1, true);
         assert!(
             url.starts_with("https://usher.ttvnw.net/vod/2945038398.m3u8?"),
             "{url}"
         );
+        // A recording has no segments still to come, however it is asked.
+        assert!(!url.contains("fast_bread"));
 
         let missing = Target::Video("1".into());
         let body = r#"{"data":{"video":null,"videoPlaybackAccessToken":null},"extensions":{"durationMilliseconds":23,"requestID":"01M8P3T2EAD7KSA5SK53HPXDBB"}}"#;

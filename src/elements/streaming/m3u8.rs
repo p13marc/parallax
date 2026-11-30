@@ -208,6 +208,76 @@ impl MediaPlaylist {
         None
     }
 
+    /// Segments the origin has announced ahead of finishing them, as their
+    /// URIs, in order.
+    ///
+    /// A hint is a promise that the URI will be a segment: asked for now,
+    /// the origin holds the request and sends the segment as it is encoded,
+    /// which is how a client gets under the latency of "a segment exists
+    /// once it is complete". The only source read is Twitch's vendor tag;
+    /// LL-HLS's `EXT-X-PRELOAD-HINT` names a *part*, which is another
+    /// mechanism.
+    pub fn prefetch_hints(&self) -> impl Iterator<Item = &str> {
+        self.vendor
+            .iter()
+            .filter(|(name, _)| name == TWITCH_PREFETCH)
+            .map(|(_, uri)| uri.as_str())
+            .filter(|uri| !uri.is_empty())
+    }
+
+    /// List the hinted segments as segments, after the last one, and
+    /// return how many there were.
+    ///
+    /// Each takes the next sequence number — which is the one it will have
+    /// when a later playlist lists it properly, so a client that follows
+    /// sequence numbers fetches it once. What a hint does not say is
+    /// extrapolated from the last listed segment: its duration, and its
+    /// date from that. It cannot say that a discontinuity precedes it,
+    /// either; one that turns out to have is noticed downstream by the
+    /// leap in its timestamps, not here.
+    ///
+    /// The hints are consumed, so this can be called twice. A finished
+    /// playlist has nothing upcoming, whatever it says.
+    pub fn promote_hints(&mut self) -> usize {
+        let hints: Vec<String> = self.prefetch_hints().map(str::to_string).collect();
+        self.vendor.retain(|(name, _)| name != TWITCH_PREFETCH);
+        if self.end_list {
+            return 0;
+        }
+        for uri in &hints {
+            let last = self.segments.last();
+            let duration = last.map_or(self.target_duration, |s| s.duration);
+            let segment = Segment {
+                uri: uri.clone(),
+                duration,
+                sequence: self.end_sequence(),
+                program_date_time: last.and_then(|s| {
+                    let length = (s.duration * 1e9) as u64;
+                    Some(s.program_date_time?.saturating_add(length))
+                }),
+                key_method: last.and_then(|s| s.key_method.clone()),
+                map_uri: last.and_then(|s| s.map_uri.clone()),
+                prefetch: true,
+                ..Default::default()
+            };
+            self.segments.push(segment);
+        }
+        hints.len()
+    }
+
+    /// The sequence number one past the last segment the playlist *lists* —
+    /// [`end_sequence`](Self::end_sequence) less any promoted hints. What
+    /// the origin has committed to, as opposed to what it has announced.
+    pub fn listed_end_sequence(&self) -> u64 {
+        let hinted = self
+            .segments
+            .iter()
+            .rev()
+            .take_while(|s| s.prefetch)
+            .count();
+        self.end_sequence() - hinted as u64
+    }
+
     /// The sequence number one past the last listed segment.
     pub fn end_sequence(&self) -> u64 {
         self.media_sequence + self.segments.len() as u64
@@ -256,7 +326,17 @@ pub struct Segment {
     pub map_uri: Option<String>,
     /// Vendor tags that precede it, as `(name, value)`.
     pub vendor: Vec<(String, String)>,
+    /// Announced, not yet listed: the origin has named this segment ahead
+    /// of finishing it ([`MediaPlaylist::promote_hints`]). Its duration and
+    /// date are extrapolated, and a request for it is answered as the
+    /// segment is encoded.
+    pub prefetch: bool,
 }
+
+/// The tag Twitch names upcoming segments with. Undocumented; its shape —
+/// `#EXT-X-TWITCH-PREFETCH:<uri>`, after the last segment, in order — is
+/// the one streamlink's Twitch plugin reads, and the one seen on the wire.
+const TWITCH_PREFETCH: &str = "EXT-X-TWITCH-PREFETCH";
 
 /// Parse a playlist.
 ///
@@ -970,5 +1050,77 @@ mod tests {
         );
         assert!(attributes("").is_empty());
         assert_eq!(attributes("LONE"), []);
+    }
+
+    /// The shape of a Twitch low-latency playlist: the segments, then the
+    /// two the origin is about to make.
+    #[test]
+    fn announced_segments_can_be_listed_as_segments() {
+        let text = "#EXTM3U\n\
+                    #EXT-X-VERSION:3\n\
+                    #EXT-X-TARGETDURATION:6\n\
+                    #EXT-X-MEDIA-SEQUENCE:10744\n\
+                    #EXT-X-TWITCH-LIVE-SEQUENCE:10744\n\
+                    #EXT-X-PROGRAM-DATE-TIME:2026-11-30T11:17:50.053Z\n\
+                    #EXTINF:2.000,live\n\
+                    https://video.example/v1/segment/a.ts\n\
+                    #EXT-X-PROGRAM-DATE-TIME:2026-11-30T11:17:52.053Z\n\
+                    #EXTINF:2.000,live\n\
+                    https://video.example/v1/segment/b.ts\n\
+                    #EXT-X-TWITCH-PREFETCH:https://video.example/v1/segment/c.ts\n\
+                    #EXT-X-TWITCH-PREFETCH:https://video.example/v1/segment/d.ts\n";
+        let mut playlist = media(text);
+        assert_eq!(
+            playlist.prefetch_hints().collect::<Vec<_>>(),
+            [
+                "https://video.example/v1/segment/c.ts",
+                "https://video.example/v1/segment/d.ts"
+            ]
+        );
+        // Untouched until asked: a client that does not want them sees two
+        // segments and two vendor tags.
+        assert_eq!(playlist.end_sequence(), 10_746);
+
+        assert_eq!(playlist.listed_end_sequence(), 10_746);
+        assert_eq!(playlist.promote_hints(), 2);
+        assert_eq!(playlist.end_sequence(), 10_748);
+        assert_eq!(
+            playlist.listed_end_sequence(),
+            10_746,
+            "hints are not listings"
+        );
+        let [.., b, c, d] = playlist.segments.as_slice() else {
+            panic!("four segments");
+        };
+        assert!(!b.prefetch);
+        for (hint, name, sequence) in [(c, "c.ts", 10_746), (d, "d.ts", 10_747)] {
+            assert!(hint.prefetch);
+            assert!(hint.uri.ends_with(name));
+            assert_eq!(hint.sequence, sequence);
+            assert_eq!(
+                hint.duration, 2.0,
+                "the last segment's, for want of its own"
+            );
+            assert!(!hint.discontinuity);
+        }
+        // Dated from the segment before, two seconds apiece.
+        let second = 1_000_000_000;
+        assert_eq!(
+            c.program_date_time,
+            b.program_date_time.map(|at| at + 2 * second)
+        );
+        assert_eq!(
+            d.program_date_time,
+            b.program_date_time.map(|at| at + 4 * second)
+        );
+        // Consumed: asking again adds nothing.
+        assert_eq!(playlist.promote_hints(), 0);
+        assert_eq!(playlist.segments.len(), 4);
+        assert_eq!(playlist.prefetch_hints().count(), 0);
+
+        // A finished playlist has nothing coming, whatever it says.
+        let mut ended = media(&format!("{text}#EXT-X-ENDLIST\n"));
+        assert_eq!(ended.promote_hints(), 0);
+        assert_eq!(ended.segments.len(), 2);
     }
 }

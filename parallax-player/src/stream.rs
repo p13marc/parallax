@@ -213,6 +213,9 @@ pub(crate) fn probe_file(path: &Path) -> anyhow::Result<(TsSource, SourceDescrip
 pub struct StreamOptions {
     /// The quality to play: `None` for the best.
     pub quality: Option<String>,
+    /// Play a live stream as close to the broadcast as the origin allows
+    /// (`--low-latency`, #347).
+    pub low_latency: bool,
 }
 
 impl StreamOptions {
@@ -251,12 +254,13 @@ pub(crate) async fn probe_url(
         // A viewer who falls out of the window — after a long pause, most
         // often — wants the broadcast as it is now, not as it was at the
         // back of the window.
-        .with_rejoin(HlsRejoin::LiveEdge);
+        .with_rejoin(HlsRejoin::LiveEdge)
+        .with_low_latency(options.low_latency);
 
     let twitch = twitch::Target::parse(url);
     let playlist = match &twitch {
         Some(target) => {
-            let resolver = twitch::Resolver::new(client);
+            let resolver = twitch::Resolver::new(client).low_latency(options.low_latency);
             let resolved = resolver.resolve(target).await?;
             for quality in &resolved.restricted_qualities {
                 tracing::info!("{quality} needs a subscription and will not be offered");
@@ -1170,6 +1174,7 @@ mod tests {
     fn a_quality_is_read_the_way_it_is_written() {
         let pick = |quality: Option<&str>| {
             StreamOptions {
+                low_latency: false,
                 quality: quality.map(str::to_string),
             }
             .variant()
