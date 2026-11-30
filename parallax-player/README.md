@@ -72,6 +72,12 @@ is there because a stream is several encodings spliced together: an
 advertisement at 44.1 kHz in a 48 kHz programme would otherwise play fast and
 sharp through a device opened for the programme.
 
+An **on-demand** stream — a playlist that has ended, a twitch.tv video — is a
+film: the seek bar, the seek keys, frame step and resume all work, and the
+bar counts from zero whatever the stream's own timestamps start at. A seek
+lands on a segment boundary and the decoder drops what lies before the
+moment asked for.
+
 **A live stream is not a file with the end missing**, and the interface says
 so rather than offering controls that do nothing:
 

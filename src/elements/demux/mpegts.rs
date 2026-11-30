@@ -2055,6 +2055,15 @@ pub struct TsDemuxElement {
     anchored: u64,
     /// The re-anchoring segment, staged for `take_downstream_event`.
     staged_down: Option<Event>,
+    /// What the source counts in, once one of its segments has said (#346).
+    ///
+    /// Bytes for a file, where a TIME seek becomes a byte estimate. Time
+    /// for `HlsSrc` on a finished presentation, where a byte offset
+    /// addresses nothing and a TIME seek is passed on as one. `None` until
+    /// the first segment — before any data, so there is normally no index
+    /// to estimate from either, and then the seek is passed on: a time
+    /// source takes it, a byte source would have been refused anyway.
+    source_axis: Option<SegmentFormat>,
 }
 
 /// State of an [`SeekFlags::ACCURATE`] seek across refinement rounds (#173).
@@ -2103,6 +2112,7 @@ impl TsDemuxElement {
             drained: false,
             refine: None,
             refined_out: None,
+            source_axis: None,
             started: false,
             anchored: 0,
             held: Vec::new(),
@@ -2293,6 +2303,31 @@ impl TsDemuxElement {
     }
 }
 
+impl TsDemuxElement {
+    /// A TIME seek, behind a source that takes TIME seeks (#346): passed on
+    /// as it is, less one flag.
+    ///
+    /// The seek's target is a position in the content, and so is what the
+    /// source counts in — the timestamps in the stream are neither, and the
+    /// executor maps them onto the content from where the source says it
+    /// landed (`stream_anchor`). So there is nothing to estimate and nothing
+    /// to refine. It still goes through `forward`, for two reasons: the
+    /// executor keeps the original's target, rate and stop for the pads'
+    /// new segment, and `ACCURATE` comes off. With it, the source's own
+    /// segment would start at the *request* rather than at its landing, and
+    /// the landing is what the mapping needs. Accuracy is not lost: the
+    /// pads' segment starts at the target whichever way it was asked.
+    fn pass_on(&mut self, seek: &SeekEvent) -> EventResult {
+        let mut passed = seek
+            .derive(SegmentFormat::Time, seek.start.clone())
+            .with_stop(seek.stop.clone());
+        passed.flags = seek.flags.without(SeekFlags::ACCURATE);
+        self.refine = None;
+        self.refined_out = None;
+        EventResult::forward(Event::Seek(passed))
+    }
+}
+
 impl crate::element::Demuxer for TsDemuxElement {
     fn demux(&mut self, buffer: Buffer) -> Result<crate::element::RoutedOutput> {
         // A source that knows its timeline breaks here says so on the first
@@ -2376,8 +2411,18 @@ impl crate::element::Demuxer for TsDemuxElement {
         if seek.start.seek_type != SeekType::Set {
             return EventResult::NotHandled;
         }
+        if self.source_axis == Some(SegmentFormat::Time) {
+            return self.pass_on(seek);
+        }
         let target = ClockTime::from_nanos(seek.start.position.max(0) as u64);
         let Some(offset) = self.demux.estimate_byte_offset(target) else {
+            // Nothing has said what the source counts in — no segment yet,
+            // so no data either, which is why there is no estimate. Pass
+            // the seek on as it is: a source that counts in time takes it,
+            // and one that counts in bytes refuses it, as this would have.
+            if self.source_axis.is_none() {
+                return self.pass_on(seek);
+            }
             tracing::debug!(
                 "tsdemux: byte index too thin ({} anchors) to place {target}",
                 self.demux.index().len()
@@ -2405,14 +2450,16 @@ impl crate::element::Demuxer for TsDemuxElement {
         EventResult::forward(Event::Seek(derived))
     }
 
-    /// Learn where the source landed, and how big the stream is.
+    /// Learn where the source landed, how big the stream is — and which
+    /// axis the source counts on, which is what its next seek has to be in.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
-        if let Event::Segment(seg) = &event
-            && seg.format == SegmentFormat::Bytes
-        {
-            self.demux.set_stream_position(seg.start.max(0) as u64);
-            self.demux
-                .set_stream_total(u64::try_from(seg.stop).ok().filter(|_| seg.stop >= 0));
+        if let Event::Segment(seg) = &event {
+            self.source_axis = Some(seg.format);
+            if seg.format == SegmentFormat::Bytes {
+                self.demux.set_stream_position(seg.start.max(0) as u64);
+                self.demux
+                    .set_stream_total(u64::try_from(seg.stop).ok().filter(|_| seg.stop >= 0));
+            }
         }
         Some(event)
     }
@@ -3154,5 +3201,60 @@ mod tests {
 
         let adts: TsStreamType = StreamType::ADTS.into();
         assert_eq!(adts, TsStreamType::AacAdts);
+    }
+
+    /// #346: what a TIME seek becomes depends on what the source counts in,
+    /// and the source's segments are what say.
+    #[test]
+    fn a_time_seek_is_passed_on_unless_the_source_counts_in_bytes() {
+        use crate::element::Demuxer;
+        use crate::event::{SeekPosition, SegmentEvent};
+
+        let seek = SeekEvent::new_time(ClockTime::from_secs(7))
+            .with_flags(SeekFlags::FLUSH | SeekFlags::KEY_UNIT | SeekFlags::ACCURATE)
+            .with_stop(SeekPosition::set(9_000_000_000));
+        let passed = |answer: EventResult| match answer {
+            EventResult::Forward(event) => match *event {
+                Event::Seek(passed) => passed,
+                other => panic!("forwarded a {}", other.name()),
+            },
+            _ => panic!("not passed on"),
+        };
+        let check = |passed: SeekEvent| {
+            assert_eq!(passed.seqnum(), seek.seqnum());
+            assert_eq!(passed.format, SegmentFormat::Time);
+            assert_eq!(passed.start.position, 7_000_000_000);
+            assert_eq!(passed.stop.position, 9_000_000_000);
+            assert!(
+                passed
+                    .flags
+                    .contains(SeekFlags::FLUSH | SeekFlags::KEY_UNIT)
+            );
+            // The source's segment has to start where it landed.
+            assert!(!passed.flags.contains(SeekFlags::ACCURATE));
+        };
+
+        // Nothing said yet, and nothing to estimate from: passed on.
+        let mut element = TsDemuxElement::new();
+        check(passed(
+            element.handle_upstream_event(&Event::Seek(seek.clone())),
+        ));
+
+        // A source that counts in time: passed on.
+        let time = SegmentEvent::new_time(ClockTime::ZERO, Some(ClockTime::from_secs(60)));
+        let _ = element.handle_downstream_event(Event::Segment(time));
+        check(passed(
+            element.handle_upstream_event(&Event::Seek(seek.clone())),
+        ));
+        assert!(element.take_upstream_event().is_none(), "nothing to refine");
+
+        // A source that counts in bytes: a byte estimate or nothing — and
+        // with no index, nothing.
+        let bytes = SegmentEvent::new_bytes(0, Some(1 << 20));
+        let _ = element.handle_downstream_event(Event::Segment(bytes));
+        assert!(matches!(
+            element.handle_upstream_event(&Event::Seek(seek.clone())),
+            EventResult::NotHandled
+        ));
     }
 }

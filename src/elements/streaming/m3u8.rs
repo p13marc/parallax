@@ -188,6 +188,26 @@ impl MediaPlaylist {
         self.segments.iter().map(|s| s.duration).sum()
     }
 
+    /// The segment playing at `seconds` into the playlist, as `(index into
+    /// `segments`, the time that segment starts at)`.
+    ///
+    /// Times are the running sum of `EXTINF`, which is all a playlist says
+    /// about time: a segment's stated length is rounded (to a whole second,
+    /// in old playlists), so this is where the *playlist* puts `seconds`,
+    /// good to within what the rounding adds up to. Past the end it is the
+    /// last segment; `None` only for a playlist that lists nothing.
+    pub fn locate(&self, seconds: f64) -> Option<(usize, f64)> {
+        let mut start = 0.0;
+        let last = self.segments.len().checked_sub(1)?;
+        for (index, segment) in self.segments.iter().enumerate() {
+            if seconds < start + segment.duration || index == last {
+                return Some((index, start));
+            }
+            start += segment.duration;
+        }
+        None
+    }
+
     /// The sequence number one past the last listed segment.
     pub fn end_sequence(&self) -> u64 {
         self.media_sequence + self.segments.len() as u64

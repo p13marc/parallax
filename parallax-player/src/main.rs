@@ -2447,8 +2447,8 @@ impl Player {
         // nothing of its opening is seen or heard on the way (#315).
         let play = !self.paused && !self.ended;
         // A live stream has no "where it was": it is rejoined at the edge.
-        // Nor has anything else that cannot seek — an on-demand stream,
-        // until #346 — and asking it to would only say so.
+        // Nor has anything else that cannot seek, and asking it to would
+        // only say so.
         let seekable = self
             .engine
             .as_ref()

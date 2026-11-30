@@ -413,7 +413,7 @@ impl Replayed {
 }
 
 // Everything `HlsSrc` overrides on `AsyncSource` is forwarded: the budget,
-// `produce`, the name, seekability and the duration. Its messages are not a
+// `produce`, the name, seekability, seeks and the duration. Its messages are not a
 // method — it posts them through the `ProduceContext` it is handed, which
 // here is the pipeline's own — so they pass through `produce` untouched.
 // If `HlsSrc` grows another override, it wants a line here.
@@ -453,6 +453,20 @@ impl AsyncSource for Replayed {
 
     fn is_seekable(&self) -> bool {
         self.inner.is_seekable()
+    }
+
+    /// A seek is the source's to answer. If it takes it, what was read for
+    /// the probe is the top of a presentation that playback has just left:
+    /// replayed now, it would arrive in front of where the seek landed.
+    fn handle_upstream_event(
+        &mut self,
+        event: &parallax::event::Event,
+    ) -> parallax::event::EventResult {
+        let answer = self.inner.handle_upstream_event(event);
+        if matches!(answer, parallax::event::EventResult::Handled { .. }) {
+            self.head.clear();
+        }
+        answer
     }
 
     fn query_duration(&self) -> Option<DurationQuery> {
@@ -759,6 +773,96 @@ mod tests {
         let end = watch(&engine, |_| false).await;
         assert!(matches!(end, Some(EndReason::Eos)), "{end:?}");
         assert_eq!(engine.mailbox.stats().presented, 4 * u64::from(FPS));
+        engine.teardown().await;
+    }
+
+    /// #346: a finished presentation seeks, and shows the frame that was
+    /// asked for — not the one at the top of the segment it falls in, a
+    /// second earlier.
+    ///
+    /// The seek goes in before the player has taken a frame, the way a
+    /// film is resumed where it was left: whether it reaches the source
+    /// before the first buffer or after a few, what follows is the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seek_in_a_finished_presentation_shows_the_frame_asked_for() {
+        use parallax::event::{SeekEvent, SeekFlags};
+
+        let seconds = 6;
+        let segments = fixture::segments(seconds).await;
+        let site = fixture::site(&segments);
+        site.lock().unwrap().insert(
+            "/live/playlist.m3u8".into(),
+            fixture::playlist(0, seconds as usize, &[], true),
+        );
+        let mut engine = open(fixture::serve(site).await).await;
+        assert!(!engine.is_live());
+        assert!(engine.handle().seekable(), "a finished presentation seeks");
+
+        let target = ClockTime::from_millis(2_500);
+        let seek = SeekEvent::new_time(target).with_flags(
+            SeekFlags::FLUSH | SeekFlags::KEY_UNIT | SeekFlags::ACCURATE | SeekFlags::SNAP_BEFORE,
+        );
+        let seqnum = seek.seqnum();
+        assert!(engine.handle().dispatch_seek(seek));
+
+        // Take frames as a host does, sorted by the flush generation they
+        // belong to: the last generation is what the seek produced.
+        let mut frames: Vec<(u64, ClockTime)> = Vec::new();
+        let mut done = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            while let Some(paced) = engine
+                .mailbox
+                .take_due(ClockTime::NONE, DEFAULT_MAX_LATENESS)
+            {
+                frames.push((paced.generation, paced.frame.data.metadata().pts));
+            }
+            for message in engine.poll_bus() {
+                if let MessageKind::SeekDone {
+                    seqnum, position, ..
+                } = message.kind
+                {
+                    done.push((seqnum, position));
+                }
+            }
+            if engine.mailbox.end_reason().is_some() && !engine.mailbox.has_frame() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stuck at {} frames",
+                frames.len()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Said once, and where it landed: the top of the third segment.
+        assert_eq!(done, [(seqnum, Some(2_000_000_000))]);
+        let after = frames
+            .iter()
+            .map(|(generation, _)| *generation)
+            .max()
+            .unwrap();
+        let shown: Vec<ClockTime> = frames
+            .iter()
+            .filter(|(generation, _)| *generation == after)
+            .map(|(_, pts)| *pts)
+            .collect();
+        // The first frame shown is the one asked for; the half second
+        // between the segment's keyframe and it was decoded and dropped.
+        assert_eq!(shown[0], target);
+        assert_eq!(
+            shown.len() as u64,
+            (seconds * 1000 - 2_500) * u64::from(FPS) / 1000,
+            "and from there to the end, every frame"
+        );
+        // Where it ends is the end, on the axis the seek was asked on.
+        assert_eq!(engine.source.duration, ClockTime::from_secs(seconds));
+        let position = engine.position();
+        assert!(
+            position > ClockTime::from_millis(5_900) && position <= ClockTime::from_secs(seconds),
+            "position {position}"
+        );
         engine.teardown().await;
     }
 

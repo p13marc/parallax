@@ -336,7 +336,7 @@ The handle also pauses and resumes a running pipeline, and reports the stream po
 ```rust
 handle.pause();                    // freezes the pipeline clock + gates sources
 assert!(handle.is_paused());
-let pos = handle.position();       // last-presented PTS (monotonic across pause/resume)
+let pos = handle.position();       // where in the content the last-presented frame is
 handle.resume();                   // gap-free: running time continues where it froze
 ```
 

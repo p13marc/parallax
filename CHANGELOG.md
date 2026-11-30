@@ -12,6 +12,37 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **A finished HLS presentation seeks, and a pipeline's position is where
+  it is in the content** (#346). `HlsSrc` is seekable when its playlist has
+  ended: a TIME seek lands on the start of the segment the time falls in
+  (`SNAP_AFTER` and nearest are honoured), the first buffer after it is
+  `DISCONT`, and the completion reports the landing. A live playlist, and a
+  recording still being written, are not seekable.
+  - **Two clocks, one answer.** A playlist counts from zero; the transport
+    stream inside it counts from wherever the encoder's clock was — ten
+    seconds, or nine hours. `SegmentEvent` has always had a field for this
+    (`position`, the stream time of `start`) and nothing used it: it is now
+    set by `with_stream_time`, and **`PipelineHandle::position()` reports
+    stream time**, not the last timestamp. For every other source the two
+    are the same number and nothing changes. Behind `HlsSrc`, a
+    presentation whose first timestamp is 10 s is at position 0, its
+    duration is its length, and "one minute in" is a seek to one minute.
+    The position also runs on through an `EXT-X-DISCONTINUITY`, where the
+    timestamps leap.
+  - `TsDemuxElement` learns what its source counts in from the source's
+    segments. Behind a file it still turns a TIME seek into a byte
+    estimate; behind a source that counts in time it passes the seek on
+    (less `ACCURATE` — the pads' new segment starts at the request either
+    way, so a seek into the middle of a ten-second segment shows the frame
+    that was asked for). One `SeekDone` per seek, the source's.
+  - A source that answers `query_duration` in Time and stamps nothing opens
+    a Time segment from zero, where it used to get "bytes from zero".
+  - `parallax-player`: the seek bar, the seek keys, frame step and resume
+    work on an on-demand stream — a twitch.tv video included — and the bar
+    starts at zero.
+  - New: `SegmentEvent::{with_stream_time, stream_shift}`,
+    `SeekFlags::without`, `MediaPlaylist::locate`.
+
 - **`HlsSrc`: an HLS client** (#345, feature `hls` = `http` + `mpeg-ts`).
   Plays a master or media playlist, live or on demand, as one continuous
   MPEG-TS byte stream — it is a *source*, not a demuxer, so the graph behind
@@ -49,8 +80,8 @@ The plugin ABI is now **16**.
   - `elements::streaming::m3u8` — the playlist parser, public and
     unfeatured. `HlsSink`'s playlists are round-tripped through it.
   - Factory name `hlssrc` (`parse_async`); `examples/65_hls_play.rs`.
-  - Not yet: seeking (#346), low-latency parts (#347), fMP4 segments
-    (#348). Encrypted playlists are refused by name.
+  - Not yet: low-latency parts (#347), fMP4 segments (#348). Encrypted
+    playlists are refused by name.
 - **`parallax-player` opens addresses, and knows a live stream from a
   file** (#350). `parallax-player twitch.tv/somebody`, an HLS playlist URL,
   a link dropped on the window, or **Open Location…** (`Ctrl+L`). The graph

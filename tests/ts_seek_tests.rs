@@ -525,3 +525,259 @@ async fn a_fed_demuxer_reanchors_with_rate_and_base() {
         queued_seg.base
     );
 }
+
+/// A file that plays nothing until told to, and says when it has been asked
+/// to seek — so "before the first buffer" is a state, not a race.
+struct Gated {
+    inner: FileSrc,
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl parallax::element::Source for Gated {
+    fn produce(
+        &mut self,
+        ctx: &mut parallax::element::ProduceContext,
+    ) -> parallax::error::Result<parallax::element::ProduceResult> {
+        if !self.open.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(parallax::element::ProduceResult::WouldBlock);
+        }
+        self.inner.produce(ctx)
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn preferred_buffer_size(&self) -> Option<usize> {
+        self.inner.preferred_buffer_size()
+    }
+
+    fn handle_upstream_event(
+        &mut self,
+        event: &parallax::event::Event,
+    ) -> parallax::event::EventResult {
+        let answer = self.inner.handle_upstream_event(event);
+        self.asked.store(true, std::sync::atomic::Ordering::Release);
+        answer
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn query_duration(&self) -> Option<parallax::pipeline::seek::DurationQuery> {
+        self.inner.query_duration()
+    }
+}
+
+/// #346: a TIME seek that arrives before any data has nothing to be
+/// translated from — no index, and not yet a word from the source about
+/// what it counts in — so the demuxer passes it on as it is. A source that
+/// counts in time takes it. A file does not, and then **nothing happened**:
+/// the stream opens at its beginning, in a segment that begins where the
+/// stream does.
+///
+/// The second half is the one that needed a test. The demuxer's task had
+/// noted a seek on its way upstream, and the next segment to come down was
+/// the file's ordinary opening one; taken for the seek's answer, it would
+/// have re-anchored the pads around a target nobody went to, and every frame
+/// before that target would have been out of segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_time_seek_no_source_took_leaves_the_stream_alone() {
+    use parallax::event::{Event, SeekEvent};
+    use parallax::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let file = fixture();
+    let (open, asked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        Gated {
+            inner: FileSrc::new(file.path()),
+            open: open.clone(),
+            asked: asked.clone(),
+        },
+    );
+    let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+    let sink = AppSink::with_max_buffers(4);
+    let sink_handle = sink.handle();
+    let snk = pipeline.add_async_sink("sink", sink);
+    pipeline.link(src, demux).unwrap();
+    pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let seen = starts.clone();
+    let _ = pipeline.add_probe(PadRef::sink(snk), ProbeType::EVENT_DOWN, move |data| {
+        if let ProbeData::Event(Event::Segment(segment)) = data {
+            seen.lock().unwrap().push(segment.start);
+        }
+        ProbeReturn::Ok
+    });
+
+    let executor = Executor::new();
+    let mut handle = executor.start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+
+    // Dispatched — the file is seekable, in bytes — and refused by everyone.
+    assert!(
+        handle
+            .seek(SeekEvent::new_time(ClockTime::from_secs(12)))
+            .await
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !asked.load(Ordering::Acquire) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the seek never reached the source"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    open.store(true, Ordering::Release);
+
+    let first = loop {
+        let pulled = tokio::time::timeout(Duration::from_secs(10), sink_handle.pull_buffer())
+            .await
+            .expect("a frame within ten seconds");
+        match pulled {
+            Pulled::Buffer(buffer) => break buffer.metadata().pts,
+            Pulled::Ended(_) => panic!("ended with nothing played"),
+            Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+        }
+    };
+    assert_eq!(first, ClockTime::ZERO, "the stream opens at its beginning");
+    assert_eq!(
+        starts.lock().unwrap().as_slice(),
+        [0],
+        "in a segment that begins there"
+    );
+    while let Some(message) = bus.poll() {
+        assert!(
+            !matches!(message.kind, MessageKind::SeekDone { .. }),
+            "no seek was done"
+        );
+    }
+    handle.stop();
+}
+
+/// A transport stream that arrives *stamped* — off a socket, each buffer
+/// timed at arrival — has a Time segment on its way into the demuxer too.
+struct Stamped {
+    inner: FileSrc,
+    produced: u64,
+}
+
+impl parallax::element::Source for Stamped {
+    fn produce(
+        &mut self,
+        ctx: &mut parallax::element::ProduceContext,
+    ) -> parallax::error::Result<parallax::element::ProduceResult> {
+        // Arrival times, from somewhere that has nothing to do with the
+        // stream: five hundred seconds in, ten milliseconds apart.
+        let stamp = ClockTime::from_millis(500_000 + self.produced * 10);
+        let produced = match self.inner.produce(ctx)? {
+            parallax::element::ProduceResult::OwnBuffer(mut buffer) => {
+                buffer.metadata_mut().pts = stamp;
+                parallax::element::ProduceResult::OwnBuffer(buffer)
+            }
+            other => {
+                ctx.set_pts(stamp);
+                other
+            }
+        };
+        self.produced += 1;
+        Ok(produced)
+    }
+
+    fn name(&self) -> &str {
+        "stamped"
+    }
+
+    fn preferred_buffer_size(&self) -> Option<usize> {
+        self.inner.preferred_buffer_size()
+    }
+}
+
+/// #346 maps a demuxer's timestamps onto its source's Time segment — when
+/// that segment says where the *content* is, which only a source that
+/// stamps nothing can mean by it (`HlsSrc`). A source that stamps its
+/// buffers has a Time segment as well, and that one is about the stamps:
+/// arrival times. Mapped onto those, the position of a stream off a socket
+/// would be the wall clock it arrived by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stamped_source_does_not_move_the_position() {
+    use parallax::event::Event;
+    use parallax::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
+    use std::sync::{Arc, Mutex};
+
+    let file = fixture();
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        Stamped {
+            inner: FileSrc::new(file.path()),
+            produced: 0,
+        },
+    );
+    let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+    let sink = AppSink::with_max_buffers(4);
+    let sink_handle = sink.handle();
+    let snk = pipeline.add_async_sink("sink", sink);
+    pipeline.link(src, demux).unwrap();
+    pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+    // What goes into the demuxer, and what comes out of it.
+    let (into, out) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    for (pad, seen) in [
+        (PadRef::sink(demux), into.clone()),
+        (PadRef::sink(snk), out.clone()),
+    ] {
+        let _ = pipeline.add_probe(pad, ProbeType::EVENT_DOWN, move |data| {
+            if let ProbeData::Event(Event::Segment(segment)) = data {
+                seen.lock()
+                    .unwrap()
+                    .push((segment.format, segment.start, segment.position));
+            }
+            ProbeReturn::Ok
+        });
+    }
+
+    let executor = Executor::new();
+    let handle = executor.start(&mut pipeline).unwrap();
+    for _ in 0..10 {
+        loop {
+            let pulled = tokio::time::timeout(Duration::from_secs(10), sink_handle.pull_buffer())
+                .await
+                .expect("a frame within ten seconds");
+            match pulled {
+                Pulled::Buffer(_) => break,
+                Pulled::Ended(_) => panic!("ended early"),
+                Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+            }
+        }
+    }
+
+    // The premise: the source's segment is in time, at its own stamps.
+    assert_eq!(
+        into.lock().unwrap().as_slice(),
+        [(SegmentFormat::Time, 500_000_000_000, 500_000_000_000)]
+    );
+    // And the demuxer's is the stream's: it begins at the stream's first
+    // timestamp and says nothing else about where that is.
+    assert_eq!(
+        out.lock().unwrap().as_slice(),
+        [(SegmentFormat::Time, 0, 0)]
+    );
+    let position = handle.position();
+    assert!(
+        position < ClockTime::from_secs(2),
+        "position {position} is an arrival time"
+    );
+    handle.stop();
+}

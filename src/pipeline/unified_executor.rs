@@ -1281,9 +1281,14 @@ impl PipelineHandle {
 
     /// Current stream position.
     ///
-    /// The PTS of the last buffer any sink presented — monotonic between
-    /// flushes, frozen while paused (nothing is presented), and re-anchored by
-    /// the `Segment` of a runtime seek. Before the first presentation it falls
+    /// Where in the content the last buffer any sink presented is: its PTS,
+    /// mapped to **stream time** by the segment it arrived under (#346). For
+    /// almost every source that is the PTS itself. It is not behind `HlsSrc`,
+    /// whose transport stream stamps from wherever its encoder's clock was
+    /// while the presentation — and so this, the duration, and every seek —
+    /// counts from zero. Monotonic between flushes, frozen while paused
+    /// (nothing is presented), and re-anchored by the `Segment` of a runtime
+    /// seek. Before the first presentation it falls
     /// back to running time (which matches the stream position only for
     /// streams that start at zero), and is `ClockTime::NONE` for a clock-less
     /// pipeline that has not presented anything.
@@ -3079,12 +3084,56 @@ struct PadReanchor {
 /// and gets clipped, bounded by the interleave depth. That is the same
 /// trade GStreamer's demuxers make, and it is the right way round: a
 /// fraction of a second of head is cheap, a permanently wrong offset is not.
-fn anchor_segment_for(buffer: &Buffer, reanchor: Option<&PadReanchor>) -> SegmentEvent {
+fn anchor_segment_for(
+    buffer: &Buffer,
+    reanchor: Option<&PadReanchor>,
+    stream_origin: Option<i64>,
+) -> SegmentEvent {
+    if let (Some(origin), Some(first)) = (stream_origin, buffer.metadata().pts.to_option()) {
+        return stream_anchor(first, origin, reanchor);
+    }
     match (reanchor, buffer.metadata().pts.to_option()) {
         (Some(r), Some(pts)) => SegmentEvent::new_time(r.start.unwrap_or(pts), r.stop)
             .with_rate(r.rate)
             .with_base(r.base),
         _ => initial_segment_for(buffer),
+    }
+}
+
+/// The anchor of a fed demuxer whose source counts in **time** (#346).
+///
+/// Such a source — `HlsSrc` — says where in the *content* its data resumes:
+/// its Time segment's start, `origin`, which is zero at the top and the
+/// landing after a seek. The demuxer's timestamps are another axis, the
+/// transport stream's own clock, and `first` — the first one out after that
+/// segment — is where the two meet. So the pads' segment begins at `first`
+/// *and says it is `origin`* ([`SegmentEvent::with_stream_time`]): running
+/// time comes from the one, the pipeline's position from the other.
+///
+/// A seek's target and stop arrive on the content axis, because that is the
+/// axis the application reads its position on. Both are carried across.
+/// The target moves the segment's start *past* the first buffer — the source
+/// landed on a segment boundary at or before it, and what lies between is
+/// out of segment, which is what a decoder's clipping keys on. So a seek
+/// into the middle of a ten-second segment shows the frame that was asked
+/// for, not the one ten seconds earlier, without anyone asking for
+/// `ACCURATE`: there is no cheaper landing to prefer.
+fn stream_anchor(first: ClockTime, origin: i64, reanchor: Option<&PadReanchor>) -> SegmentEvent {
+    let shift = (first.nanos() as i64).saturating_sub(origin);
+    let stamp = |content: i64| ClockTime::from_nanos(content.saturating_add(shift).max(0) as u64);
+    let begin = reanchor
+        .and_then(|r| r.start)
+        .map(|target| target.nanos() as i64)
+        .filter(|target| *target > origin)
+        .unwrap_or(origin);
+    let stop = reanchor
+        .and_then(|r| r.stop)
+        .map(|stop| stamp(stop.nanos() as i64));
+    let segment = SegmentEvent::new_time(stamp(begin), stop)
+        .with_stream_time(ClockTime::from_nanos(begin.max(0) as u64));
+    match reanchor {
+        Some(r) => segment.with_rate(r.rate).with_base(r.base),
+        None => segment,
     }
 }
 
@@ -3129,6 +3178,15 @@ impl SegmentTracker {
             self.current = Some(segment.clone());
             self.last_pts = ClockTime::NONE;
         }
+    }
+
+    /// How far into the content the furthest buffer under the current
+    /// segment was. `None` before anything played under it.
+    fn stream_position(&self) -> Option<ClockTime> {
+        let current = self.current.as_ref()?;
+        let last = self.last_pts.to_option()?;
+        let position = (last.nanos() as i64).saturating_add(current.stream_shift());
+        Some(ClockTime::from_nanos(position.max(0) as u64))
     }
 
     /// Base for a successor non-flushing segment: the running time of the
@@ -3530,6 +3588,33 @@ struct PendingTranslation {
     /// what the demuxer's pads re-anchor around: one origin for the node,
     /// so the offset *between* its streams survives the translation.
     target: Option<u64>,
+    /// Whether this task owes the application a `SeekDone`.
+    ///
+    /// It does when it changed the seek's format: the source then completes
+    /// in a format nobody asked in. It does not when the replacement is in
+    /// the same format (#346 — a seek passed on with its flags changed):
+    /// the source's completion already answers the question, and a second
+    /// one under the same seqnum and format could not be told from it.
+    announce: bool,
+    /// The format the replacement went upstream in. A source that handles
+    /// it answers with a segment in that format; a segment in another one
+    /// is not that answer.
+    forwarded: SegmentFormat,
+    /// The epoch of the seek that went upstream, and whether its flush has
+    /// come back down. A flushing seek's answer is the segment *behind* its
+    /// `FlushStop`; one that arrives ahead of it was already on its way —
+    /// the source's opening segment, when the seek overtook it — and is
+    /// the old timeline's, not the answer.
+    epoch: u64,
+    flushed: bool,
+}
+
+impl PendingTranslation {
+    /// Whether what comes down now is the seek's doing: at once for a
+    /// queued seek, which sends no flush, and behind the flush otherwise.
+    fn answered(&self) -> bool {
+        !self.flushing || self.flushed
+    }
 }
 
 /// Which side of a consuming task's data-vs-upstream select fired.
@@ -3869,6 +3954,13 @@ async fn handle_upstream_hop(
                     SeekType::Set => Some(seek.start.position.max(0) as u64),
                     _ => None,
                 },
+                announce: !matches!(&*translated, Event::Seek(t) if t.format == seek.format),
+                forwarded: match &*translated {
+                    Event::Seek(t) => t.format,
+                    _ => seek.format,
+                },
+                epoch: seek.epoch(),
+                flushed: false,
             });
             tracing::debug!(
                 "'{name}': translated seek {} to {:?}, forwarding upstream",
@@ -3955,6 +4047,16 @@ fn spawn_source_task(
             .map(|q| q.duration);
         let bytes_native = byte_total.is_some();
         let byte_total = byte_total.flatten();
+        // The mirror image (#346): a source that counts in **time** and
+        // stamps nothing — `HlsSrc` on a finished presentation, whose
+        // buffers are transport-stream bytes — opens a Time segment from
+        // zero. An unstamped buffer would otherwise get "bytes from zero",
+        // and a fed demuxer downstream reads the segment's format to learn
+        // which kind of seek its source takes.
+        let time_total = element
+            .source_query_duration()
+            .filter(|q| q.format == crate::event::SegmentFormat::Time)
+            .and_then(|q| q.duration);
         let mut segment_sent = false;
         let mut segment_tracker = SegmentTracker::default();
         let mut segment_seek: Option<ActiveSegmentSeek> = None;
@@ -4044,6 +4146,13 @@ fn spawn_source_task(
                         segment_sent = true;
                         let segment = if bytes_native {
                             SegmentEvent::new_bytes(0, byte_total)
+                        } else if let Some(total) = time_total
+                            && buffer.metadata().pts == ClockTime::NONE
+                        {
+                            SegmentEvent::new_time(
+                                ClockTime::ZERO,
+                                Some(ClockTime::from_nanos(total)),
+                            )
                         } else {
                             initial_segment_for(&buffer)
                         };
@@ -4155,6 +4264,16 @@ fn spawn_source_task(
     }))
 }
 
+/// How a sink task turns a presented timestamp into the pipeline's
+/// position, from the Time segment it last saw.
+#[derive(Clone, Copy, Default)]
+struct PositionMap {
+    /// Reverse playback (#165): timestamps legitimately decrease.
+    reverse: bool,
+    /// [`SegmentEvent::stream_shift`] of that segment.
+    shift: i64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_sink_task(
     name: String,
@@ -4177,9 +4296,15 @@ fn spawn_sink_task(
     // Advance the shared last-presented-PTS cell. `max` keeps it monotonic
     // against decoder reordering; the FlushStop reset is what lets a backwards
     // seek move it backwards.
-    fn present(position: &AtomicU64, pts: ClockTime, reverse: bool) {
+    //
+    // The cell holds **stream time** (#346): the timestamp plus the current
+    // segment's shift, which is zero wherever timestamps are positions in
+    // the content and is not behind an HLS source.
+    fn present(position: &AtomicU64, pts: ClockTime, map: PositionMap) {
         let Some(pts) = pts.to_option() else { return };
-        if reverse {
+        let pts =
+            ClockTime::from_nanos((pts.nanos() as i64).saturating_add(map.shift).max(0) as u64);
+        if map.reverse {
             // Reverse playback (#165): PTS legitimately decrease; max-only
             // would freeze the reported position at the first frame.
             position.store(pts.nanos(), Ordering::Release);
@@ -4204,7 +4329,7 @@ fn spawn_sink_task(
         probe_registry: &ProbeRegistry,
         sink_pad: &crate::pipeline::probe::PadRef,
         position: &AtomicU64,
-        reverse: &mut bool,
+        map: &mut PositionMap,
     ) {
         match probe_registry.invoke_event(sink_pad, &event, true) {
             ProbeReturn::Drop | ProbeReturn::Handled => return,
@@ -4218,12 +4343,14 @@ fn spawn_sink_task(
             }
             Event::Segment(seg) if seg.format == crate::event::SegmentFormat::Time => {
                 // Reverse playback (#165) starts at the range's top.
-                *reverse = seg.rate < 0.0;
-                let anchor = if *reverse && seg.stop >= 0 {
-                    seg.stop as u64
+                map.reverse = seg.rate < 0.0;
+                map.shift = seg.stream_shift();
+                let anchor = if map.reverse && seg.stop >= 0 {
+                    seg.stop
                 } else {
-                    seg.start.max(0) as u64
+                    seg.start.max(0)
                 };
+                let anchor = anchor.saturating_add(map.shift).max(0) as u64;
                 position.store(anchor, Ordering::Release);
             }
             _ => {}
@@ -4254,8 +4381,9 @@ fn spawn_sink_task(
                 None => (None, Vec::new()),
             };
             let mut last_seek_epoch: u64 = 0;
-            // Reverse playback (#165), from the current segment's rate.
-            let mut reverse = false;
+            // Reverse playback (#165) and the stream-time shift (#346), from
+            // the current segment.
+            let mut position_map = PositionMap::default();
             // #163 phase B: set when this element converts a seek into another
             // format and forwards it upstream; cleared when the completion is
             // reported in the format the application asked in.
@@ -4330,7 +4458,7 @@ fn spawn_sink_task(
                                     &probe_registry,
                                     &sink_pad,
                                     &position,
-                                    &mut reverse,
+                                    &mut position_map,
                                 );
                             }
                             Ok(terminal) => stashed = Some(terminal),
@@ -4419,7 +4547,7 @@ fn spawn_sink_task(
                             Ok(_) => {
                                 shed.reset();
                                 tracers.notify_buffer_processed(&name);
-                                present(&position, pts, reverse);
+                                present(&position, pts, position_map);
                             }
                             // Same rule as the transform arm (gotcha 13): a sink
                             // that allocates — an encoder-backed sink, a sink
@@ -4482,7 +4610,7 @@ fn spawn_sink_task(
                             &probe_registry,
                             &sink_pad,
                             &position,
-                            &mut reverse,
+                            &mut position_map,
                         );
                     }
                     Some(Message::Eos) => {
@@ -4541,7 +4669,7 @@ fn spawn_sink_task(
                             shed.reset();
                             // RT bridges carry no events, so no segment can
                             // flip this path into reverse.
-                            present(&position, pts, false);
+                            present(&position, pts, PositionMap::default());
                         }
                         // Mirrors the channel path: arena exhaustion is flow
                         // control, not failure.
@@ -5064,6 +5192,7 @@ async fn route_demux_buffer(
     segment_pads: &mut HashSet<String>,
     node_origin: &mut Option<SegmentEvent>,
     reanchor: Option<&PadReanchor>,
+    stream_origin: Option<i64>,
     src_pad: &crate::pipeline::probe::PadRef,
     probes: &ProbeRegistry,
 ) -> (Option<SegmentEvent>, bool) {
@@ -5080,7 +5209,7 @@ async fn route_demux_buffer(
             // the streams — see `anchor_segment_for`.
             if segment_pads.insert(pad.to_string()) {
                 let seg = node_origin
-                    .get_or_insert_with(|| anchor_segment_for(&buffer, reanchor))
+                    .get_or_insert_with(|| anchor_segment_for(&buffer, reanchor, stream_origin))
                     .clone();
                 emit_event(branches, src_pad, probes, Event::Segment(seg.clone())).await;
                 anchored = Some(seg);
@@ -5091,7 +5220,7 @@ async fn route_demux_buffer(
             // Legacy broadcast pad: one shared segment for every branch.
             if segment_pads.insert(String::new()) {
                 let seg = node_origin
-                    .get_or_insert_with(|| anchor_segment_for(&buffer, reanchor))
+                    .get_or_insert_with(|| anchor_segment_for(&buffer, reanchor, stream_origin))
                     .clone();
                 for branches in outputs_by_pad.values() {
                     emit_event(branches, src_pad, probes, Event::Segment(seg.clone())).await;
@@ -5192,6 +5321,7 @@ async fn emit_staged_downstream_fed(
     segment_pads: &mut HashSet<String>,
     pad_reanchor: Option<&PadReanchor>,
     tracker_needs_install: &mut bool,
+    stream_mapped: bool,
 ) {
     let Some(event) = element.take_downstream_event() else {
         return;
@@ -5199,6 +5329,13 @@ async fn emit_staged_downstream_fed(
     let event = match event {
         Event::Segment(seg) if seg.format == crate::event::SegmentFormat::Time => {
             *tracker_needs_install = false;
+            // #346: where the node's position is the content's and not the
+            // timestamps', a break in the timestamps is not a break in the
+            // content. The new timeline takes up where the old one stopped.
+            let seg = match tracker.stream_position() {
+                Some(position) if stream_mapped => seg.with_stream_time(position),
+                _ => seg,
+            };
             Event::Segment(match pad_reanchor {
                 Some(r) => seg.with_rate(r.rate),
                 None => seg,
@@ -5288,6 +5425,11 @@ fn spawn_demuxer_task(
         // format and forwards it upstream; cleared when the completion is
         // reported in the format the application asked in.
         let mut pending_translation: Option<PendingTranslation> = None;
+        // #346: where in the content the input resumes, when the source
+        // says — its last Time segment's start. `None` behind a source that
+        // counts in bytes, where the timestamps are all the position there
+        // is. See `stream_anchor`.
+        let mut stream_origin: Option<i64> = None;
 
         if let Some(mut rx) = inputs.into_iter().next() {
             // Same input-epoch rule as spawn_transform_task: outputs carry the
@@ -5356,6 +5498,18 @@ fn spawn_demuxer_task(
                         // never does (#163 phase C).
                         in_epoch = epoch.max(own_epoch.load(Ordering::Acquire));
 
+                        // #346: the source's Time segment places the
+                        // *content* only when its buffers place nothing —
+                        // `HlsSrc`'s bytes are unstamped, and its segment is
+                        // all it says about where they are. A source that
+                        // stamps its buffers (a transport stream off a
+                        // socket, stamped at arrival) has a Time segment
+                        // too, and that one is about its own stamps: no
+                        // position in any content, and nothing to map onto.
+                        if buffer.metadata().pts != ClockTime::NONE {
+                            stream_origin = None;
+                        }
+
                         match probe_registry.invoke_buffer(&sink_pad, &buffer) {
                             ProbeReturn::Drop | ProbeReturn::Handled => continue,
                             _ => {}
@@ -5417,6 +5571,7 @@ fn spawn_demuxer_task(
                             &mut segment_pads,
                             pad_reanchor.as_ref(),
                             &mut tracker_needs_install,
+                            stream_origin.is_some(),
                         )
                         .await;
 
@@ -5439,6 +5594,7 @@ fn spawn_demuxer_task(
                                         &mut segment_pads,
                                         &mut node_origin,
                                         pad_reanchor.as_ref(),
+                                        stream_origin,
                                         &src_pad,
                                         &probe_registry,
                                     )
@@ -5465,9 +5621,17 @@ fn spawn_demuxer_task(
                                     // buffer's PTS is the honest landing in
                                     // the format it did ask in. A seek still
                                     // being refined does not complete (#173).
+                                    // Not before the seek's own flush has
+                                    // come down either: a buffer that
+                                    // anchors ahead of it is the timeline
+                                    // being left.
                                     if anchored.is_some()
                                         && !refining
+                                        && pending_translation
+                                            .as_ref()
+                                            .is_some_and(PendingTranslation::answered)
                                         && let Some(pt) = pending_translation.take()
+                                        && pt.announce
                                     {
                                         bus.post(crate::pipeline::bus::MessageKind::SeekDone {
                                             seqnum: pt.seqnum,
@@ -5534,8 +5698,35 @@ fn spawn_demuxer_task(
                         // FlushStop ever comes back) the base accumulated
                         // through the queued drain, taken here so running
                         // time stays monotonic across the FIFO boundary.
+                        if let Event::Segment(seg) = &event {
+                            stream_origin = (seg.format == crate::event::SegmentFormat::Time)
+                                .then_some(seg.start.max(0));
+                        }
+                        // A translation is pending until the source answers
+                        // it — and a segment in some other format is not the
+                        // answer. A demuxer that does not yet know what its
+                        // source counts in passes a TIME seek on as it is
+                        // (#346); behind a byte source nobody takes it, and
+                        // the next segment down is the stream's own opening
+                        // one. Re-anchoring the pads around the target of a
+                        // seek that never happened would clip the head off
+                        // the stream.
+                        if let Event::Segment(seg) = &event
+                            && pending_translation
+                                .as_ref()
+                                .is_some_and(|pt| pt.forwarded != seg.format)
+                        {
+                            pending_translation = None;
+                        }
+                        if let Event::FlushStop(stop) = &event
+                            && let Some(pt) = &mut pending_translation
+                            && stop.epoch >= pt.epoch
+                        {
+                            pt.flushed = true;
+                        }
                         if let Event::Segment(_) = &event
                             && let Some(pt) = &pending_translation
+                            && pt.answered()
                         {
                             pad_reanchor = Some(PadReanchor {
                                 rate: pt.rate,
@@ -5619,6 +5810,7 @@ fn spawn_demuxer_task(
                                 &mut segment_pads,
                                 pad_reanchor.as_ref(),
                                 &mut tracker_needs_install,
+                                stream_origin.is_some(),
                             )
                             .await;
                             match drained {
@@ -5635,6 +5827,7 @@ fn spawn_demuxer_task(
                                             &mut segment_pads,
                                             &mut node_origin,
                                             pad_reanchor.as_ref(),
+                                            stream_origin,
                                             &src_pad,
                                             &probe_registry,
                                         )
@@ -5665,6 +5858,7 @@ fn spawn_demuxer_task(
                                         &mut segment_pads,
                                         &mut node_origin,
                                         pad_reanchor.as_ref(),
+                                        stream_origin,
                                         &src_pad,
                                         &probe_registry,
                                     )
@@ -5803,6 +5997,7 @@ fn spawn_demuxer_task(
                                 &mut unrouted,
                                 &mut segment_pads,
                                 &mut node_origin,
+                                None,
                                 None,
                                 &src_pad,
                                 &probe_registry,

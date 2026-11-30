@@ -47,10 +47,22 @@
 //!   demand, where a hole is a wrong file); a playlist reload is retried
 //!   with backoff for as long as [`with_stream_timeout`] allows.
 //!
+//! # Seeking
+//!
+//! A finished presentation (`#EXT-X-ENDLIST`) is seekable in time (#346).
+//! The time is the **playlist's** — the running sum of `EXTINF`, zero at
+//! the first segment — and the landing is the start of a segment. The
+//! transport stream's timestamps are another axis, which starts wherever
+//! the encoder's clock did; [`TsDemuxElement`] passes the seek through and
+//! the executor maps one axis onto the other from where this source says it
+//! landed, so that a pipeline's position, its duration and its seeks are
+//! all in content time. A live presentation, and a recording still being
+//! written, are not seekable.
+//!
 //! # What it does not do, yet
 //!
-//! Seeking (#346), low-latency delivery (#347), fragmented-MP4 segments
-//! (#348). Encrypted playlists are refused by name.
+//! Low-latency delivery (#347), fragmented-MP4 segments (#348), seeking
+//! inside a live window. Encrypted playlists are refused by name.
 //!
 //! [`TsDemuxElement`]: crate::elements::TsDemuxElement
 //! [`with_stream_timeout`]: HlsSrcConfig::with_stream_timeout
@@ -74,7 +86,7 @@ use crate::elements::network::backoff::full_jitter;
 use crate::elements::network::http::{POLL_SLICE, name_from_url};
 use crate::elements::network::http_client::{BodyChunk, HttpClient, HttpResponse, redact};
 use crate::error::{Error, Result};
-use crate::event::SegmentFormat;
+use crate::event::{Event, EventResult, SeekSnap, SeekType, SegmentFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 use crate::pipeline::bus::{MessageKind, StreamInfo};
@@ -516,6 +528,9 @@ pub struct HlsSrc {
     sequence: u64,
     output: OutputArena,
     handle: HlsSrcHandle,
+    /// What a seek restarts the fetch task from. `None` for a live
+    /// presentation, which is how "not seekable" is spelled here.
+    launch: Option<Launch>,
     /// The variant menu, posted on the first `produce`.
     collection: Option<MessageKind>,
     /// Total duration, for a presentation that has one.
@@ -526,6 +541,56 @@ pub struct HlsSrc {
 impl Drop for HlsSrc {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// What it takes to start the fetch task: at `open`, and again at a seek.
+struct Launch {
+    loader: Loader,
+    config: HlsSrcConfig,
+    media_url: String,
+    playlist: MediaPlaylist,
+    counters: Arc<HlsCounters>,
+    live: bool,
+}
+
+impl Launch {
+    /// Start fetching at segment `start`.
+    fn spawn(
+        &self,
+        start: u64,
+        notice: Option<String>,
+    ) -> (mpsc::Receiver<Item>, tokio::task::JoinHandle<()>) {
+        // A few chunks of slack between the fetch task and the pipeline.
+        // Past it the forwarder waits on `send`, which is the backpressure
+        // that stops a source faster than its pipeline from buffering the
+        // stream. Counted in chunks, and a chunk is whatever the network
+        // delivered at once, so it is kept small.
+        let (tx, items) = mpsc::channel(4);
+        // One download queued behind the one being forwarded: see `fetch`.
+        let (downloads_tx, downloads) = mpsc::channel(1);
+        let follower = Follower {
+            loader: self.loader.clone(),
+            config: self.config.clone(),
+            media_url: self.media_url.clone(),
+            playlist: self.playlist.clone(),
+            next_sequence: start,
+            pending_discont: false,
+            counters: self.counters.clone(),
+            tx: tx.clone(),
+            downloads: downloads_tx,
+            loaded_at: Instant::now(),
+            date_ranges: Default::default(),
+            notice,
+        };
+        let forwarder = Forwarder {
+            downloads,
+            tx,
+            counters: self.counters.clone(),
+            live: self.live,
+            pending_discont: false,
+        };
+        (items, tokio::spawn(fetch(follower, forwarder)))
     }
 }
 
@@ -612,42 +677,25 @@ impl HlsSrc {
         };
         let collection = stream_collection(&handle.variants);
 
-        // A few chunks of slack between the fetch task and the pipeline.
-        // Past it the forwarder waits on `send`, which is the backpressure
-        // that stops a source faster than its pipeline from buffering the
-        // stream. Counted in chunks, and a chunk is whatever the network
-        // delivered at once, so it is kept small.
-        let (tx, items) = mpsc::channel(4);
-        // One download queued behind the one being forwarded: see `fetch`.
-        let (downloads_tx, downloads) = mpsc::channel(1);
-        let follower = Follower {
+        let launch = Launch {
             loader,
             config: config.clone(),
             media_url,
             playlist,
-            next_sequence: start,
-            pending_discont: false,
-            counters: counters.clone(),
-            tx: tx.clone(),
-            downloads: downloads_tx,
-            loaded_at: Instant::now(),
-            date_ranges: Default::default(),
-            notice,
-        };
-        let forwarder = Forwarder {
-            downloads,
-            tx,
             counters,
             live,
-            pending_discont: false,
         };
-        let task = tokio::spawn(fetch(follower, forwarder));
+        let (items, task) = launch.spawn(start, notice);
 
         Ok(Self {
             name,
             chunk_size: config.chunk_size,
             items,
             task,
+            // A finished presentation can be started again anywhere in it,
+            // which is what a seek is. A live one cannot: its playlist is
+            // whatever the last reload said, and that is the task's.
+            launch: (!live).then_some(launch),
             leftover: Bytes::new(),
             discont_next: false,
             sequence: 0,
@@ -770,10 +818,80 @@ impl AsyncSource for HlsSrc {
         &self.name
     }
 
-    /// Not seekable. On-demand seeking is #346; a live window is not
-    /// something to seek in.
+    /// A finished presentation (`#EXT-X-ENDLIST`) is seekable, in time.
+    ///
+    /// A live one is not, and neither is one still being written
+    /// (`PLAYLIST-TYPE:EVENT` with no end yet): seeking inside a window that
+    /// moves, or back into a recording in progress, is a different feature.
     fn is_seekable(&self) -> bool {
-        false
+        self.launch.is_some()
+    }
+
+    /// Seek, in **playlist time** — the running sum of `EXTINF`, zero at
+    /// the first segment listed.
+    ///
+    /// The landing is the start of a segment, and by default the one the
+    /// target falls in (`SNAP_AFTER` and nearest are honoured). That is the
+    /// granularity a playlist has; a segment starts with a keyframe, and
+    /// what lies between the landing and the target is the decoders' to
+    /// drop. The first buffer afterwards is flagged `DISCONT`.
+    ///
+    /// A seek **without `FLUSH`** is taken too, and takes effect where the
+    /// source is reading, not where the pipeline is playing: what has been
+    /// downloaded and not yet handed over — the rest of the segment in
+    /// hand, the one fetched ahead — is let go, as a file source lets go of
+    /// the bytes it has not read. Everything already produced plays out.
+    ///
+    /// The transport stream's own timestamps are another axis — they start
+    /// wherever the encoder's clock did — and mapping one onto the other is
+    /// `TsDemuxElement`'s side of this, not the source's.
+    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+        let Event::Seek(seek) = event else {
+            return EventResult::NotHandled;
+        };
+        let Some(launch) = &self.launch else {
+            return EventResult::NotHandled;
+        };
+        // An absolute time, played forwards: the only question a playlist
+        // can answer. A reverse walk would be the segments backwards, each
+        // decoded whole; nothing here does that.
+        if seek.format != SegmentFormat::Time
+            || seek.start.seek_type != SeekType::Set
+            || seek.rate <= 0.0
+        {
+            return EventResult::NotHandled;
+        }
+        let target = seek.start.position.max(0) as f64 / 1e9;
+        let playlist = &launch.playlist;
+        let Some((mut index, mut start)) = playlist.locate(target) else {
+            return EventResult::NotHandled;
+        };
+        let length = playlist.segments[index].duration;
+        let next = index + 1 < playlist.segments.len();
+        let forward = match seek.flags.snap() {
+            Some(SeekSnap::After) => target > start,
+            Some(SeekSnap::Nearest) => target - start > start + length - target,
+            Some(SeekSnap::Before) | None => false,
+        };
+        if forward && next {
+            index += 1;
+            start += length;
+        }
+
+        // The old task goes, and with it every download it had under way;
+        // what it already handed over goes too.
+        self.task.abort();
+        let sequence = playlist.media_sequence + index as u64;
+        let (items, task) = launch.spawn(sequence, None);
+        self.items = items;
+        self.task = task;
+        self.leftover = Bytes::new();
+        // Whatever follows is not continuous with what came before, and
+        // nothing else will tell the demuxer so.
+        self.discont_next = true;
+        self.ended = false;
+        tracing::debug!("hlssrc: seek to {target:.3}s lands on segment {sequence}, at {start:.3}s");
+        EventResult::handled_at(span(start).as_nanos() as i64)
     }
 
     /// The presentation's length, in **time**, when it has one.
@@ -1921,7 +2039,7 @@ mod tests {
         let server = serve_origin(origin.clone());
         let mut src = open(&server, config()).await;
         assert!(!src.is_live());
-        assert!(!src.is_seekable());
+        assert!(src.is_seekable());
         let duration = src.query_duration().expect("on demand has a duration");
         assert_eq!(duration.format, SegmentFormat::Time);
         assert_eq!(duration.duration, Some(5_000_000_000));
@@ -3061,7 +3179,7 @@ mod tests {
         pipeline.link_pads(demux, "audio", audio, "sink").unwrap();
 
         let handle = Executor::new().start(&mut pipeline).unwrap();
-        assert!(!handle.seekable(), "an HLS source is not seekable yet");
+        assert!(handle.seekable(), "a finished presentation seeks (#346)");
         tokio::time::timeout(Duration::from_secs(20), handle.wait())
             .await
             .expect("the presentation plays to its end")
@@ -3400,5 +3518,676 @@ mod tests {
             before,
             "the fetch task outlived its source"
         );
+    }
+
+    fn seek_to(seconds: f64, flags: crate::event::SeekFlags) -> Event {
+        let at = ClockTime::from_nanos((seconds * 1e9) as u64);
+        Event::Seek(crate::event::SeekEvent::new_time(at).with_flags(flags))
+    }
+
+    /// A finished presentation of `count` segments, each saying 0.4 s —
+    /// which is what ten frames at 25 fps are.
+    fn finished(count: u64) -> Arc<Mutex<Origin>> {
+        let origin = origin(count, count as usize);
+        {
+            let mut origin = origin.lock().unwrap();
+            origin.ended = true;
+            origin.extinf = Some(0.4);
+        }
+        origin
+    }
+
+    /// #346: a finished playlist is seekable, to the start of a segment —
+    /// the one the time falls in, unless the seek says which way to round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seek_lands_on_the_segment_the_time_falls_in() {
+        use crate::event::SeekFlags;
+        let origin = finished(8);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        assert!(src.is_seekable());
+
+        let flush = SeekFlags::FLUSH | SeekFlags::KEY_UNIT;
+        let landings = [
+            // (asked, flags, landed) in milliseconds
+            (1_000, flush, 800),
+            (800, flush, 800),
+            (0, flush, 0),
+            (1_000, flush | SeekFlags::SNAP_BEFORE, 800),
+            (1_000, flush | SeekFlags::SNAP_AFTER, 1_200),
+            // Already on a boundary: "after" has nowhere further to go.
+            (800, flush | SeekFlags::SNAP_AFTER, 800),
+            (
+                950,
+                flush | SeekFlags::SNAP_BEFORE | SeekFlags::SNAP_AFTER,
+                800,
+            ),
+            (
+                1_050,
+                flush | SeekFlags::SNAP_BEFORE | SeekFlags::SNAP_AFTER,
+                1_200,
+            ),
+            // Past the end is the last segment, whichever way it rounds.
+            (60_000, flush, 2_800),
+            (60_000, flush | SeekFlags::SNAP_AFTER, 2_800),
+        ];
+        for (asked, flags, landed) in landings {
+            let answer = src.handle_upstream_event(&seek_to(asked as f64 / 1e3, flags));
+            let EventResult::Handled { position } = answer else {
+                panic!("a seek to {asked} ms was not handled");
+            };
+            let position = position.expect("the landing is reported");
+            assert_eq!(position / 1_000_000, landed, "asked for {asked} ms");
+        }
+
+        // What it will not do: bytes, a position relative to somewhere, and
+        // backwards.
+        let bytes = crate::event::SeekEvent::new_bytes(4096);
+        assert!(matches!(
+            src.handle_upstream_event(&Event::Seek(bytes)),
+            EventResult::NotHandled
+        ));
+        let backwards = crate::event::SeekEvent::new_time(ClockTime::from_secs(1)).with_rate(-1.0);
+        assert!(matches!(
+            src.handle_upstream_event(&Event::Seek(backwards)),
+            EventResult::NotHandled
+        ));
+
+        // And then it plays from where it landed: segment 2 to the end, the
+        // first buffer saying it does not follow what came before.
+        let answer = src.handle_upstream_event(&seek_to(1.0, flush));
+        assert!(matches!(answer, EventResult::Handled { .. }));
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended).await;
+        let expected = origin.lock().unwrap().segments[2..].concat();
+        assert_eq!(played.bytes, expected);
+        assert_eq!(played.disconts, vec![0]);
+        assert!(played.error.is_none(), "{:?}", played.error);
+    }
+
+    /// A seek after the end has been reached starts it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seek_after_the_end_plays_again() {
+        let origin = finished(4);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended).await;
+        assert_eq!(played.bytes, origin.lock().unwrap().segments.concat());
+
+        let flags = crate::event::SeekFlags::FLUSH;
+        assert!(matches!(
+            src.handle_upstream_event(&seek_to(1.3, flags)),
+            EventResult::Handled { .. }
+        ));
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended).await;
+        assert_eq!(played.bytes, origin.lock().unwrap().segments[3..].concat());
+    }
+
+    /// A live presentation is not seekable, and neither is a recording
+    /// still being written: the window moves, and where "ten seconds in" is
+    /// moves with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_playlist_is_not_seekable() {
+        let origin = origin(8, 5);
+        origin.lock().unwrap().extra = "#EXT-X-PLAYLIST-TYPE:EVENT\n".into();
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config().with_start(HlsStart::Beginning)).await;
+        assert!(!src.is_seekable());
+        assert!(matches!(
+            src.handle_upstream_event(&seek_to(1.0, crate::event::SeekFlags::FLUSH)),
+            EventResult::NotHandled
+        ));
+    }
+
+    /// #346, end to end: `hlssrc → tsdemux → appsink`, sought in time.
+    ///
+    /// Two clocks are in play and the test keeps them apart on purpose. The
+    /// fixture's timestamps start at **one second** — a transport stream's
+    /// clock starts wherever the encoder's did — while the playlist, like
+    /// every playlist, starts at zero. A seek, the reported position and the
+    /// duration are all on the playlist's axis; the buffers keep the
+    /// stream's own timestamps, and the segment says how one maps onto the
+    /// other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seek_through_the_demuxer_is_in_content_time() {
+        use crate::elements::{AppSink, Pulled, TsDemuxElement};
+        use crate::event::{SeekEvent, SeekFlags};
+        use crate::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
+        use crate::pipeline::{Executor, Pipeline};
+
+        const ORIGIN_MS: u64 = 1_000;
+        let origin = finished(40);
+        let server = serve_origin(origin.clone());
+        let src = open(&server, config().with_name("hls")).await;
+
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_async_source("hls", src);
+        let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+        let sink = AppSink::with_max_buffers(4);
+        let pulls = sink.handle();
+        let snk = pipeline.add_async_sink("sink", sink);
+        pipeline.link(src, demux).unwrap();
+        pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+
+        // Every segment the sink is handed: (start, stream time), in ms.
+        let segments = Arc::new(Mutex::new(Vec::<(i64, i64)>::new()));
+        let seen = segments.clone();
+        let _ = pipeline.add_probe(PadRef::sink(snk), ProbeType::EVENT_DOWN, move |data| {
+            if let ProbeData::Event(Event::Segment(segment)) = data {
+                seen.lock()
+                    .unwrap()
+                    .push((segment.start / 1_000_000, segment.position / 1_000_000));
+            }
+            ProbeReturn::Ok
+        });
+
+        let mut handle = Executor::new().start(&mut pipeline).unwrap();
+        let mut bus = handle.take_bus().unwrap();
+        assert!(handle.seekable(), "a finished presentation seeks");
+        assert_eq!(handle.duration().nanos() / 1_000_000, 16_000);
+
+        // The next frame's timestamp in ms; `None` at the end.
+        let pull = || async {
+            loop {
+                let pulled = tokio::time::timeout(Duration::from_secs(10), pulls.pull_buffer())
+                    .await
+                    .expect("a frame within ten seconds");
+                match pulled {
+                    Pulled::Buffer(buffer) => {
+                        return Some(buffer.metadata().pts.nanos() / 1_000_000);
+                    }
+                    Pulled::Ended(_) => return None,
+                    Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+                }
+            }
+        };
+        // The landing of a seek: the first frame at or past `from`, with
+        // everything still queued from before it let go.
+        let landing = |from: u64, until: u64| {
+            let pull = &pull;
+            async move {
+                loop {
+                    let pts = pull().await.expect("the stream goes on");
+                    if (from..until).contains(&pts) {
+                        return pts;
+                    }
+                }
+            }
+        };
+        // Exactly the completions posted so far, as (who, position in ms).
+        let completions = |bus: &mut crate::pipeline::bus::Bus| {
+            let mut done = Vec::new();
+            while let Some(message) = bus.poll() {
+                if let MessageKind::SeekDone {
+                    source,
+                    format,
+                    position,
+                    ..
+                } = message.kind
+                {
+                    assert_eq!(format, SegmentFormat::Time);
+                    done.push((source, position.map(|p| p / 1_000_000)));
+                }
+            }
+            done
+        };
+
+        // From the top: the first frame carries the stream's own timestamp,
+        // and the segment says that is position zero.
+        assert_eq!(pull().await, Some(ORIGIN_MS));
+        assert_eq!(segments.lock().unwrap().as_slice(), [(1_000, 0)]);
+        // So the position is how far into the content, not the timestamp —
+        // a handful of frames in, where the raw timestamp is past a second.
+        let position = handle.position().nanos() / 1_000_000;
+        assert!(position < 500, "position {position} ms is a timestamp");
+
+        // Forward, to 10.1 s of content: segment 25, which starts at 10.0.
+        let flags = SeekFlags::FLUSH | SeekFlags::KEY_UNIT;
+        let seek = SeekEvent::new_time(ClockTime::from_millis(10_100)).with_flags(flags);
+        assert!(handle.seek(seek).await);
+        // Data starts at the segment's first frame: 10.0 s in, stamped 11.0.
+        assert_eq!(landing(10_000, 20_000).await, 11_000);
+        // One completion, the source's, at its landing in content time.
+        assert_eq!(completions(&mut bus), [("hls".to_string(), Some(10_000))]);
+        // And the pads' segment begins at the *request* — 10.1 s, stamped
+        // 11.1 — so a decoder drops the hundred milliseconds before it.
+        assert_eq!(segments.lock().unwrap().last(), Some(&(11_100, 10_100)));
+        let position = handle.position().nanos() / 1_000_000;
+        assert!(
+            (10_000..10_700).contains(&position),
+            "position {position} ms"
+        );
+
+        // Backward, and asked for exactly: no different.
+        let seek = SeekEvent::new_time(ClockTime::from_millis(2_100))
+            .with_flags(flags | SeekFlags::ACCURATE);
+        assert!(handle.seek(seek).await);
+        assert_eq!(landing(0, 10_000).await, 3_000);
+        assert_eq!(completions(&mut bus), [("hls".to_string(), Some(2_000))]);
+        assert_eq!(segments.lock().unwrap().last(), Some(&(3_100, 2_100)));
+        let position = handle.position().nanos() / 1_000_000;
+        assert!((2_000..2_700).contains(&position), "position {position} ms");
+
+        // It plays on from there to the end of the presentation.
+        let mut last = 0;
+        while let Some(pts) = pull().await {
+            last = pts;
+        }
+        assert_eq!(last, ORIGIN_MS + 16_000 - 40, "the last frame");
+        handle.wait().await.unwrap();
+        assert!(completions(&mut bus).is_empty());
+    }
+
+    /// A source that produces nothing until it is told to, and says when it
+    /// has been asked to seek: what makes "before the first buffer" a state
+    /// a test can be in, rather than a race it hopes to win.
+    struct Gated {
+        inner: HlsSrc,
+        open: Arc<std::sync::atomic::AtomicBool>,
+        asked: Arc<std::sync::atomic::AtomicBool>,
+        /// Wait *inside* `produce` for the gate, instead of answering
+        /// "nothing yet". A source loop looks at its seeks between calls,
+        /// so a seek that arrives meanwhile is seen only after this call
+        /// has returned its buffer — the seek overtaken by the stream's
+        /// opening, rather than the other way round.
+        hold: bool,
+        /// Set once `produce` has been entered: the moment from which a
+        /// seek is one that arrives *during* the call.
+        inside: Arc<std::sync::atomic::AtomicBool>,
+        /// In `hold` mode, a seek is not answered until this is set: the
+        /// test sets it when what was produced has got where it was going.
+        answer: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncSource for Gated {
+        fn set_output_budget(&mut self, budget: OutputBudget) {
+            self.inner.set_output_budget(budget);
+        }
+
+        async fn produce(&mut self, ctx: &mut ProduceContext<'_>) -> Result<ProduceResult> {
+            self.inside.store(true, Ordering::Release);
+            while !self.open.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if !self.hold {
+                    return Ok(ProduceResult::WouldBlock);
+                }
+            }
+            self.inner.produce(ctx).await
+        }
+
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn is_seekable(&self) -> bool {
+            self.inner.is_seekable()
+        }
+
+        fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+            if self.hold {
+                // And do not answer yet: the buffer just produced is on its
+                // way down, and it has to get there before the seek's flush
+                // is sent after it. `block_in_place`, because the demuxer's
+                // task was just woken into this worker's own slot, and a
+                // worker that merely sleeps takes it along.
+                tokio::task::block_in_place(|| {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !self.answer.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+            }
+            let answer = self.inner.handle_upstream_event(event);
+            self.asked.store(true, Ordering::Release);
+            answer
+        }
+
+        fn query_duration(&self) -> Option<DurationQuery> {
+            self.inner.query_duration()
+        }
+    }
+
+    /// A seek before anything has played — which is what resuming where a
+    /// film was left off is. Nothing has told the demuxer what its source
+    /// counts in yet, and it has no data to estimate from; the seek still
+    /// has to arrive at the source as what it is, and land as any other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seek_before_the_first_buffer_lands_like_any_other() {
+        use crate::elements::{AppSink, Pulled, TsDemuxElement};
+        use crate::event::{SeekEvent, SeekFlags};
+        use crate::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
+        use crate::pipeline::{Executor, Pipeline};
+        use std::sync::atomic::AtomicBool;
+
+        let origin = finished(40);
+        let server = serve_origin(origin.clone());
+        let (open_gate, asked) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let src = Gated {
+            inner: open(&server, config().with_name("hls")).await,
+            open: open_gate.clone(),
+            asked: asked.clone(),
+            hold: false,
+            inside: Default::default(),
+            answer: Default::default(),
+        };
+
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_async_source("hls", src);
+        let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+        let sink = AppSink::with_max_buffers(4);
+        let pulls = sink.handle();
+        let snk = pipeline.add_async_sink("sink", sink);
+        pipeline.link(src, demux).unwrap();
+        pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+        let segments = Arc::new(Mutex::new(Vec::<(i64, i64)>::new()));
+        let seen = segments.clone();
+        let _ = pipeline.add_probe(PadRef::sink(snk), ProbeType::EVENT_DOWN, move |data| {
+            if let ProbeData::Event(Event::Segment(segment)) = data {
+                seen.lock()
+                    .unwrap()
+                    .push((segment.start / 1_000_000, segment.position / 1_000_000));
+            }
+            ProbeReturn::Ok
+        });
+
+        let mut handle = Executor::new().start(&mut pipeline).unwrap();
+        let mut bus = handle.take_bus().unwrap();
+        let seek = SeekEvent::new_time(ClockTime::from_millis(10_100))
+            .with_flags(SeekFlags::FLUSH | SeekFlags::KEY_UNIT | SeekFlags::ACCURATE);
+        assert!(handle.seek(seek).await);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !asked.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "the seek never reached the source"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        open_gate.store(true, Ordering::Release);
+
+        // The first frame out is the landing: nothing from the top.
+        let first = loop {
+            let pulled = tokio::time::timeout(Duration::from_secs(10), pulls.pull_buffer())
+                .await
+                .expect("a frame within ten seconds");
+            match pulled {
+                Pulled::Buffer(buffer) => break buffer.metadata().pts.nanos() / 1_000_000,
+                Pulled::Ended(_) => panic!("ended with nothing played"),
+                Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+            }
+        };
+        assert_eq!(first, 11_000);
+        // One segment, the seek's — begun at the request, on both axes.
+        assert_eq!(segments.lock().unwrap().as_slice(), [(11_100, 10_100)]);
+        let mut done = Vec::new();
+        while let Some(message) = bus.poll() {
+            if let MessageKind::SeekDone {
+                source, position, ..
+            } = message.kind
+            {
+                done.push((source, position.map(|p| p / 1_000_000)));
+            }
+        }
+        assert_eq!(done, [("hls".to_string(), Some(10_000))]);
+        handle.stop();
+    }
+
+    /// A finished presentation with a break in it — an advertisement
+    /// spliced in front of a film, each with its own clock. The timestamps
+    /// leap at the join; the position does not, because the content did
+    /// not: it is as far into the playlist as it was a frame ago. And a
+    /// seek past the join lands by the playlist's time, on timestamps from
+    /// the far side of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_position_runs_on_through_a_break_in_the_timestamps() {
+        use crate::elements::{AppSink, Pulled, TsDemuxElement};
+        use crate::event::{SeekEvent, SeekFlags};
+        use crate::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
+        use crate::pipeline::{Executor, Pipeline};
+
+        // Five segments stamped from 1 s, then twenty stamped from 50 s.
+        let track = || {
+            TsMuxConfig::new().add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video())
+        };
+        let (mut ad, mut film) = (TsMux::new(track()), TsMux::new(track()));
+        let mut segments: Vec<Vec<u8>> = (0..5).map(|i| ts_segment(&mut ad, i, 1_000)).collect();
+        segments.extend((0..20).map(|i| ts_segment(&mut film, i, 50_000)));
+        let origin = Arc::new(Mutex::new(Origin {
+            published: segments.len(),
+            segments,
+            ended: true,
+            extinf: Some(0.4),
+            discontinuities: vec![5],
+            ..Default::default()
+        }));
+        let server = serve_origin(origin.clone());
+        let src = open(&server, config().with_name("hls")).await;
+
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_async_source("hls", src);
+        let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+        let sink = AppSink::with_max_buffers(4);
+        let pulls = sink.handle();
+        let snk = pipeline.add_async_sink("sink", sink);
+        pipeline.link(src, demux).unwrap();
+        pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+        let segments = Arc::new(Mutex::new(Vec::<(i64, i64)>::new()));
+        let seen = segments.clone();
+        let _ = pipeline.add_probe(PadRef::sink(snk), ProbeType::EVENT_DOWN, move |data| {
+            if let ProbeData::Event(Event::Segment(segment)) = data {
+                seen.lock()
+                    .unwrap()
+                    .push((segment.start / 1_000_000, segment.position / 1_000_000));
+            }
+            ProbeReturn::Ok
+        });
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+
+        let pull = || async {
+            loop {
+                let pulled = tokio::time::timeout(Duration::from_secs(10), pulls.pull_buffer())
+                    .await
+                    .expect("a frame within ten seconds");
+                match pulled {
+                    Pulled::Buffer(buffer) => {
+                        return Some(buffer.metadata().pts.nanos() / 1_000_000);
+                    }
+                    Pulled::Ended(_) => return None,
+                    Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+                }
+            }
+        };
+
+        // Across the join. The position never goes back, and never leaps
+        // the forty-seven seconds the timestamps do.
+        let mut before = 0;
+        loop {
+            let pts = pull().await.expect("the film follows the advertisement");
+            let position = handle.position().nanos() / 1_000_000;
+            assert!(
+                position >= before,
+                "the position went back: {before} → {position}"
+            );
+            assert!(
+                position < 10_000,
+                "the position took a timestamp's leap: {position}"
+            );
+            before = position;
+            if pts >= 50_400 {
+                break;
+            }
+        }
+        // The film's segment begins at its own first timestamp and says
+        // that is two seconds in — to within the frame the advertisement
+        // ended on, which is all the old timeline can vouch for.
+        assert_eq!(
+            segments.lock().unwrap().as_slice(),
+            [(1_000, 0), (50_000, 1_960)]
+        );
+
+        // A seek to 3 s of content: the eighth segment, which starts 2.8 s
+        // in and is stamped 50.8 s.
+        let seek = SeekEvent::new_time(ClockTime::from_millis(3_000))
+            .with_flags(SeekFlags::FLUSH | SeekFlags::KEY_UNIT);
+        // Further on first, so that the seek back is one.
+        while pull().await.expect("still playing") < 52_000 {}
+        assert!(handle.seek(seek).await);
+        let landed = loop {
+            let pts = pull().await.expect("the stream goes on");
+            if pts < 52_000 {
+                break pts;
+            }
+        };
+        assert_eq!(landed, 50_800);
+        assert_eq!(segments.lock().unwrap().last(), Some(&(51_000, 3_000)));
+        handle.stop();
+    }
+
+    /// The other order: the seek is on its way up while the stream's
+    /// opening segment and first buffer are on their way down, and they
+    /// pass each other. The demuxer has passed the seek on and is waiting
+    /// for the source's answer when a Time segment arrives — the opening
+    /// one. It is not the answer, and what arrives with it is the top of
+    /// the stream, not the landing: the answer is what follows the seek's
+    /// own flush.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_opening_segment_is_not_taken_for_a_seeks_answer() {
+        use crate::elements::{AppSink, Pulled, TsDemuxElement};
+        use crate::event::{SeekEvent, SeekFlags};
+        use crate::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
+        use crate::pipeline::{Executor, Pipeline};
+        use std::sync::atomic::AtomicBool;
+
+        let origin = finished(40);
+        let server = serve_origin(origin.clone());
+        let open_gate = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicBool::new(false));
+        let inside = Arc::new(AtomicBool::new(false));
+        // Set when the sink has been handed its first segment — which is
+        // when the stream's opening has made it all the way down.
+        let arrived = Arc::new(AtomicBool::new(false));
+        let src = Gated {
+            inner: open(&server, config().with_name("hls")).await,
+            open: open_gate.clone(),
+            asked: asked.clone(),
+            hold: true,
+            inside: inside.clone(),
+            answer: arrived.clone(),
+        };
+
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_async_source("hls", src);
+        let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+        let sink = AppSink::with_max_buffers(4);
+        let pulls = sink.handle();
+        let snk = pipeline.add_async_sink("sink", sink);
+        pipeline.link(src, demux).unwrap();
+        pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+        let segments = Arc::new(Mutex::new(Vec::<(i64, i64)>::new()));
+        let (seen, there) = (segments.clone(), arrived.clone());
+        let _ = pipeline.add_probe(PadRef::sink(snk), ProbeType::EVENT_DOWN, move |data| {
+            if let ProbeData::Event(Event::Segment(segment)) = data {
+                seen.lock()
+                    .unwrap()
+                    .push((segment.start / 1_000_000, segment.position / 1_000_000));
+                there.store(true, Ordering::Release);
+            }
+            ProbeReturn::Ok
+        });
+
+        let mut handle = Executor::new().start(&mut pipeline).unwrap();
+        let mut bus = handle.take_bus().unwrap();
+        // Not before the source is inside `produce`, waiting on the gate:
+        // a source looks at its seeks at the top of its loop, and one that
+        // is already there when the loop first runs is simply handled
+        // first — the other test's order, not this one's.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !inside.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the source never started");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Now the seek goes up to the demuxer, is passed on, and waits at
+        // the source.
+        let seek = SeekEvent::new_time(ClockTime::from_millis(10_100))
+            .with_flags(SeekFlags::FLUSH | SeekFlags::KEY_UNIT | SeekFlags::ACCURATE);
+        assert!(handle.seek(seek).await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !asked.load(Ordering::Acquire),
+            "the source is still in produce"
+        );
+        // Now the stream opens — segment, first buffer — and only then
+        // does the source get to the seek.
+        open_gate.store(true, Ordering::Release);
+
+        let landed = loop {
+            let pulled = tokio::time::timeout(Duration::from_secs(10), pulls.pull_buffer())
+                .await
+                .expect("a frame within ten seconds");
+            match pulled {
+                Pulled::Buffer(buffer) => {
+                    let pts = buffer.metadata().pts.nanos() / 1_000_000;
+                    if pts >= 11_000 {
+                        break pts;
+                    }
+                }
+                Pulled::Ended(_) => panic!("ended before the landing"),
+                Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+            }
+        };
+        assert_eq!(landed, 11_000);
+        // What opened the stream opened it as the top of the stream; the
+        // seek's segment is the second one, behind its flush.
+        assert_eq!(
+            segments.lock().unwrap().as_slice(),
+            [(1_000, 0), (11_100, 10_100)]
+        );
+        let mut done = Vec::new();
+        while let Some(message) = bus.poll() {
+            if let MessageKind::SeekDone {
+                source, position, ..
+            } = message.kind
+            {
+                done.push((source, position.map(|p| p / 1_000_000)));
+            }
+        }
+        assert_eq!(done, [("hls".to_string(), Some(10_000))]);
+        handle.stop();
+    }
+
+    /// A seek without `FLUSH` moves the source and throws nothing away
+    /// downstream — and what the source had fetched but not handed over is
+    /// its own to let go, like a file's unread bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seek_without_flush_takes_effect_where_the_source_is_reading() {
+        let origin = finished(8);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let segments = origin.lock().unwrap().segments.clone();
+
+        // Into the first segment, and no further.
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| !p.bytes.is_empty()).await;
+        let before = played.bytes.len();
+        let answer = src.handle_upstream_event(&seek_to(2.0, crate::event::SeekFlags::KEY_UNIT));
+        assert!(matches!(
+            answer,
+            EventResult::Handled {
+                position: Some(2_000_000_000)
+            }
+        ));
+
+        play(&mut src, &mut played, |p| p.ended).await;
+        // What had been produced is still what was produced, and it is the
+        // top of the stream; everything after it is from the landing on.
+        let old: Vec<u8> = segments.concat();
+        assert_eq!(played.bytes[..before], old[..before]);
+        assert_eq!(played.bytes[before..], segments[5..].concat());
+        assert_eq!(played.disconts, vec![before], "and it says so");
     }
 }

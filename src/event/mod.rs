@@ -289,7 +289,18 @@ pub struct SegmentEvent {
     pub start: i64,
     /// Segment stop position (-1 for none/unlimited).
     pub stop: i64,
-    /// Current position in segment.
+    /// The **stream time** of `start`: where in the content the segment
+    /// begins.
+    ///
+    /// Equal to `start` for every producer whose timestamps *are* positions
+    /// in the content — a file demuxer's are. It differs where they are not:
+    /// a transport stream's clock starts wherever the encoder's did, so an
+    /// HLS presentation that begins at PTS 10 s is at position zero, and a
+    /// seek to "one minute in" is a seek to PTS 70 s. The demuxer says so
+    /// here ([`with_stream_time`](Self::with_stream_time)), and what the
+    /// pipeline reports as its position is this axis, not the raw PTS
+    /// (#346). Running time is unaffected: that is `start`, `rate` and
+    /// `base`.
     pub position: i64,
     /// Playback rate (1.0 = normal speed).
     pub rate: f64,
@@ -334,6 +345,20 @@ impl SegmentEvent {
     pub fn with_rate(mut self, rate: f64) -> Self {
         self.rate = rate;
         self
+    }
+
+    /// Say where in the content `start` is, when that is not `start`
+    /// itself. See [`position`](Self::position).
+    pub fn with_stream_time(mut self, time: ClockTime) -> Self {
+        self.position = time.nanos() as i64;
+        self
+    }
+
+    /// What to add to a timestamp under this segment to get its stream
+    /// time: zero unless [`with_stream_time`](Self::with_stream_time) said
+    /// otherwise.
+    pub fn stream_shift(&self) -> i64 {
+        self.position.saturating_sub(self.start)
     }
 
     /// Set segment flags.
@@ -827,6 +852,11 @@ impl SeekFlags {
     /// Union of flags.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// These flags without `other`'s.
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     /// The snap direction requested by [`SNAP_BEFORE`](Self::SNAP_BEFORE) /
