@@ -39,7 +39,7 @@ pub use mp4::{
 };
 
 #[cfg(feature = "mpeg-ts")]
-pub use mpegts::{TsMux, TsMuxConfig, TsMuxStats, TsMuxStreamType, TsMuxTrack};
+pub use mpegts::{PesOptions, TsMux, TsMuxConfig, TsMuxStats, TsMuxStreamType, TsMuxTrack};
 
 #[cfg(feature = "mpeg-ts")]
 pub use ts_element::{TsMuxElement, create_av_klv_muxer, create_video_klv_muxer};

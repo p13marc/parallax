@@ -1,14 +1,23 @@
 //! Example 25: HLS Output
 //!
-//! Demonstrates HLS (HTTP Live Streaming) output with M3U8 playlists.
+//! A real HLS encode: test pattern → H.264 → MPEG-TS → segments and a playlist.
+//!
+//! ```text
+//! videotestsrc → videoconvert → H264Encoder → TsMuxElement → HlsSink
+//! ```
 //!
 //! # What This Example Shows
 //!
-//! 1. Creating an HLS sink with configuration
-//! 2. Generating media segments (.ts files)
-//! 3. Generating M3U8 playlists
-//! 4. Segment timing and rotation
-//! 5. Master playlist for ABR (multi-bitrate)
+//! 1. Building the pipeline programmatically (a muxer has pads, which the
+//!    pipeline-string grammar cannot express)
+//! 2. How a segment boundary is chosen: `HlsSink` starts a new segment on a
+//!    buffer flagged `SYNC_POINT`, and `TsMuxElement` flags exactly the
+//!    buffers that open with a video keyframe — with PAT/PMT and a PCR
+//!    written ahead of it, so every segment decodes on its own
+//! 3. Matching the encoder's GOP to the segment duration: a segment can only
+//!    be cut where there is a keyframe, so the keyframe interval has to
+//!    divide the target
+//! 4. The playlist and the files it names
 //!
 //! # Output Structure
 //!
@@ -23,7 +32,7 @@
 //! # Run
 //!
 //! ```bash
-//! cargo run --example 25_hls_output
+//! cargo run --example 25_hls_output --features h264,mpeg-ts
 //! ```
 //!
 //! Then play with:
@@ -35,159 +44,106 @@
 
 use std::path::PathBuf;
 
-use parallax::buffer::{Buffer, MemoryHandle};
-use parallax::clock::ClockTime;
-use parallax::element::SimpleSink;
+use parallax::converters::PixelFormat;
+use parallax::element::Snk;
+use parallax::elements::VideoTestSrc;
+use parallax::elements::codec::{H264Encoder, H264EncoderConfig};
+use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxTrack};
 use parallax::elements::streaming::{HlsConfig, HlsSink, HlsVariant};
-use parallax::memory::SharedArena;
-use parallax::metadata::Metadata;
+use parallax::elements::transform::VideoConvertElement;
+use parallax::pipeline::Pipeline;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+const FPS: u32 = 30;
+const SECONDS: u64 = 10;
+const SEGMENT_SECONDS: f64 = 2.0;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== HLS Output Example ===\n");
 
-    // Create output directory
     let output_dir = PathBuf::from("/tmp/hls_example");
+    // Start clean: a VOD playlist lists every segment, and a stale one from
+    // an earlier run would sit in the directory looking like part of it.
+    let _ = std::fs::remove_dir_all(&output_dir);
     std::fs::create_dir_all(&output_dir)?;
-    println!("Output directory: {:?}\n", output_dir);
 
-    // Configure HLS sink
     let config = HlsConfig {
         output_dir: output_dir.clone(),
-        segment_duration: 2.0, // 2-second segments for demo
-        playlist_length: 5,    // Keep 5 segments in playlist
+        segment_duration: SEGMENT_SECONDS,
+        playlist_length: 0, // keep every segment: this is a VOD
         playlist_name: "playlist.m3u8".to_string(),
         segment_prefix: "segment".to_string(),
-        is_vod: true, // Set to true so playlist gets ENDLIST
+        is_vod: true,
         ..Default::default()
     };
 
     println!("HLS Configuration:");
     println!("  Segment duration: {}s", config.segment_duration);
-    println!("  Playlist length: {} segments", config.playlist_length);
     println!(
         "  Output: {:?}",
         config.output_dir.join(&config.playlist_name)
     );
     println!();
 
-    // Create HLS sink
-    let mut hls_sink = HlsSink::new(config)?;
+    // The source draws RGB and the encoder takes planar YUV.
+    let src = VideoTestSrc::new()
+        .with_resolution(640, 360)
+        .with_framerate(FPS, 1)
+        .with_num_frames(SECONDS * u64::from(FPS));
+    let convert = VideoConvertElement::new().with_output_format(PixelFormat::I420);
 
-    // Create a shared arena for test data
-    let arena = SharedArena::new(188 * 100, 64)?; // TS packet size * count
+    // One keyframe a second. A segment starts at the first keyframe that
+    // reaches the target duration, so with a 2 s target every segment is
+    // exactly two GOPs. A GOP longer than the target would overshoot it.
+    let mut encoder_config = H264EncoderConfig::new()
+        .bitrate(1_500_000)
+        .keyframe_interval(FPS);
+    // Only the periodic keyframes, so the segment lengths below are exact.
+    encoder_config.scene_change_detect = false;
+    let encoder = H264Encoder::new(encoder_config)?;
 
-    // Simulate TS packets with timing
-    // In a real pipeline, this would come from TsMux
-    println!("Generating test segments...\n");
+    let mux = TsMuxElement::new(
+        TsMuxConfig::new().add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video()),
+    )?;
 
-    let mut pts: i64 = 0;
-    let pts_increment: i64 = 33_333_333; // ~30fps in nanoseconds
-    let segment_count = 10;
-    let frames_per_segment = 60; // 2 seconds at 30fps
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", src);
+    let convert = pipeline.add_filter("convert", convert);
+    let encoder = pipeline.add_filter("encoder", encoder);
+    let mux = pipeline.add_muxer("tsmux", mux);
+    let sink = pipeline.add_element("hlssink", Snk(HlsSink::new(config)?));
+    pipeline.link(src, convert)?;
+    pipeline.link(convert, encoder)?;
+    // The muxer's pads are named after its tracks.
+    pipeline.link_pads(encoder, "src", mux, "video_0")?;
+    pipeline.link(mux, sink)?;
 
-    for segment in 0..segment_count {
-        println!("  Segment {}/{}", segment + 1, segment_count);
+    println!("Encoding {SECONDS} s of test pattern...\n");
+    pipeline.run().await?;
 
-        for frame in 0..frames_per_segment {
-            // Reclaim released slots
-            arena.reclaim();
-
-            // Create test TS data (188-byte packets)
-            let mut slot = arena.acquire().expect("Failed to acquire slot");
-            let data = slot.data_mut();
-
-            // Fill with fake TS sync bytes and padding
-            for (i, byte) in data[..(188 * 10)].iter_mut().enumerate() {
-                *byte = if i % 188 == 0 { 0x47 } else { 0xFF }; // TS sync byte
-            }
-
-            // Create buffer with PTS
-            let mut metadata = Metadata::new();
-            metadata.pts = ClockTime::from_nanos(pts as u64);
-
-            // Mark first frame of each segment as keyframe
-            if frame == 0 {
-                metadata.set("video/keyframe", true);
-            }
-
-            let buffer = Buffer::new(MemoryHandle::with_len(slot, 188 * 10), metadata);
-
-            // Feed to HLS sink
-            hls_sink.consume(&buffer)?;
-
-            pts += pts_increment;
-        }
-    }
-
-    // Finalize (writes final playlist)
-    hls_sink.finalize()?;
-
-    // Print statistics
-    let stats = hls_sink.stats();
-    println!("\nHLS Statistics:");
-    println!("  Total segments: {}", stats.total_segments);
-    println!("  Total bytes: {} KB", stats.total_bytes / 1024);
-    println!("  Current segments in playlist: {}", stats.current_segments);
-    println!("  Media sequence: {}", stats.media_sequence);
-
-    // Read and display the playlist
     let playlist_path = output_dir.join("playlist.m3u8");
-    if playlist_path.exists() {
-        println!("\n=== Generated Playlist ===\n");
-        let content = std::fs::read_to_string(&playlist_path)?;
-        println!("{}", content);
-    }
+    println!("=== Generated Playlist ===\n");
+    println!("{}", std::fs::read_to_string(&playlist_path)?);
 
-    // List generated files
     println!("=== Generated Files ===\n");
-    for entry in std::fs::read_dir(&output_dir)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
+    let mut entries: Vec<_> = std::fs::read_dir(&output_dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         println!(
             "  {:30} {:>10} bytes",
             entry.file_name().to_string_lossy(),
-            metadata.len()
+            entry.metadata()?.len()
         );
     }
 
-    println!("\n=== Master Playlist Example ===\n");
-    println!("For adaptive bitrate streaming, configure variants:\n");
-    println!("```rust");
-    println!("let config = HlsConfig {{");
-    println!("    variants: vec![");
-    println!("        HlsVariant::new(\"1080p\", 5_000_000)");
-    println!("            .with_resolution(1920, 1080)");
-    println!("            .with_codecs(\"avc1.640028,mp4a.40.2\"),");
-    println!("        HlsVariant::new(\"720p\", 2_500_000)");
-    println!("            .with_resolution(1280, 720)");
-    println!("            .with_codecs(\"avc1.64001f,mp4a.40.2\"),");
-    println!("        HlsVariant::new(\"480p\", 1_000_000)");
-    println!("            .with_resolution(854, 480)");
-    println!("            .with_codecs(\"avc1.640015,mp4a.40.2\"),");
-    println!("    ],");
-    println!("    ..Default::default()");
-    println!("}};");
-    println!("```\n");
-
-    // Demonstrate variant configuration
+    println!("\n=== Master Playlist ===\n");
+    println!("For adaptive bitrate, run one such pipeline per rendition, each into");
+    println!("its own directory, and list them as variants on one of the sinks:\n");
     let variant = HlsVariant::new("720p", 2_500_000)
         .with_resolution(1280, 720)
         .with_codecs("avc1.64001f,mp4a.40.2");
-
-    println!("Example variant: {:?}", variant);
-
-    println!("\n=== Pipeline Integration ===\n");
-    println!("In a real pipeline:");
-    println!();
-    println!("```rust");
-    println!("let pipeline = Pipeline::parse(\"");
-    println!("    videotestsrc !");
-    println!("    h264enc bitrate=2000000 !");
-    println!("    tsmux !");
-    println!("    hlssink output_dir=/var/www/stream segment_duration=6");
-    println!("\")?;");
-    println!("pipeline.run().await?;");
-    println!("```");
+    println!("  {variant:?}");
+    println!("\n`HlsConfig::variants` writes them to master.m3u8 at end of stream.");
 
     println!("\nDone! Play with: ffplay {:?}", playlist_path);
 

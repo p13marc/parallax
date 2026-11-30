@@ -137,12 +137,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             data[..len].copy_from_slice(&frame_data[..len]);
 
             // Create buffer with PTS
-            let mut metadata = Metadata::new();
-            metadata.pts = ClockTime::from_nanos(pts as u64);
+            let mut metadata = Metadata::from_pts(ClockTime::from_nanos(pts as u64));
 
-            // Mark first frame of each segment as keyframe
+            // The first fragment of each segment starts at a keyframe. The
+            // sink cuts on `SYNC_POINT` — the flag demuxers and encoders set.
             if frame == 0 {
-                metadata.set("video/keyframe", true);
+                metadata = metadata.keyframe();
             }
 
             let buffer = Buffer::new(MemoryHandle::with_len(slot, len), metadata);

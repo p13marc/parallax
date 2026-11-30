@@ -607,6 +607,14 @@ impl StallWatch {
     /// second time, so the limit means what it says however coarsely the
     /// caller polls.
     pub fn stalled(&mut self, now: ClockTime, paused: bool) -> bool {
+        self.stalled_at(now, paused, std::time::Instant::now())
+    }
+
+    /// [`stalled`](Self::stalled) with the wall-clock instant supplied, so a
+    /// test can state exactly how long the clock has been still instead of
+    /// sleeping and hoping the scheduler agrees — the same split as
+    /// `RateMeter::add_at`.
+    pub fn stalled_at(&mut self, now: ClockTime, paused: bool, at: std::time::Instant) -> bool {
         if paused {
             self.since = None;
             self.last = now;
@@ -614,11 +622,11 @@ impl StallWatch {
         }
         if now != self.last || self.since.is_none() {
             self.last = now;
-            self.since = Some(std::time::Instant::now());
+            self.since = Some(at);
             return false;
         }
         self.since
-            .is_some_and(|since| since.elapsed() >= self.limit)
+            .is_some_and(|since| at.saturating_duration_since(since) >= self.limit)
     }
 }
 
@@ -1151,56 +1159,97 @@ mod realign_tests {
 #[cfg(test)]
 mod stall_tests {
     use super::*;
+    use std::time::Instant;
 
+    // No test here sleeps. They used to — 25 ms naps against a 30 ms limit —
+    // which made "the clock has been still for less than the limit" a claim
+    // about the CI runner's scheduler: with two thousand tests running beside
+    // it a 25 ms sleep took over 30, and
+    // `the_clock_moving_again_resets_the_count` failed on a change that had
+    // not touched this file. `stalled_at` takes the instant, so each test
+    // says how long the clock stood still and is right every time.
     const LIMIT: Duration = Duration::from_millis(30);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
 
     #[test]
     fn a_moving_clock_never_stalls() {
         let mut watch = StallWatch::new(LIMIT);
-        for ms in 0..50u64 {
-            assert!(!watch.stalled(ClockTime::from_millis(ms), false));
-            std::thread::sleep(Duration::from_millis(1));
+        let start = Instant::now();
+        // A reading every 10 ms for a second: far past the limit in total,
+        // never still for more than one step.
+        for step in 0..100u64 {
+            let at = start + ms(step * 10);
+            assert!(!watch.stalled_at(ClockTime::from_millis(step), false, at));
         }
     }
 
     #[test]
     fn a_motionless_clock_stalls_after_the_limit() {
         let mut watch = StallWatch::new(LIMIT);
+        let start = Instant::now();
         let frozen = ClockTime::from_millis(500);
-        assert!(!watch.stalled(frozen, false), "not immediately");
-        std::thread::sleep(Duration::from_millis(45));
-        assert!(watch.stalled(frozen, false));
+        assert!(!watch.stalled_at(frozen, false, start), "not immediately");
+        assert!(
+            !watch.stalled_at(frozen, false, start + ms(29)),
+            "not before it"
+        );
+        assert!(
+            watch.stalled_at(frozen, false, start + ms(30)),
+            "at the limit"
+        );
+        assert!(watch.stalled_at(frozen, false, start + ms(45)));
     }
 
     #[test]
     fn a_paused_pipeline_never_stalls() {
         // Stalling is exactly what a pause is for.
         let mut watch = StallWatch::new(LIMIT);
+        let start = Instant::now();
         let frozen = ClockTime::from_millis(500);
-        for _ in 0..5 {
-            assert!(!watch.stalled(frozen, true));
-            std::thread::sleep(Duration::from_millis(10));
+        for step in 0..5u64 {
+            assert!(!watch.stalled_at(frozen, true, start + ms(step * 20)));
         }
-        // And resuming the *watch* after a pause starts the count afresh.
-        assert!(!watch.stalled(frozen, false));
-        std::thread::sleep(Duration::from_millis(45));
-        assert!(watch.stalled(frozen, false), "…and then counts normally");
+        // And resuming the *watch* after a pause starts the count afresh: a
+        // hundred milliseconds of pause are not a hundred milliseconds stalled.
+        let resumed = start + ms(100);
+        assert!(!watch.stalled_at(frozen, false, resumed));
+        assert!(!watch.stalled_at(frozen, false, resumed + ms(29)));
+        assert!(
+            watch.stalled_at(frozen, false, resumed + ms(45)),
+            "…and then counts normally"
+        );
     }
 
     #[test]
     fn the_clock_moving_again_resets_the_count() {
         let mut watch = StallWatch::new(LIMIT);
-        assert!(!watch.stalled(ClockTime::from_millis(500), false));
-        std::thread::sleep(Duration::from_millis(25));
+        let start = Instant::now();
+        assert!(!watch.stalled_at(ClockTime::from_millis(500), false, start));
         assert!(
-            !watch.stalled(ClockTime::from_millis(510), false),
+            !watch.stalled_at(ClockTime::from_millis(510), false, start + ms(25)),
             "it moved"
         );
-        std::thread::sleep(Duration::from_millis(25));
+        // 50 ms since the first reading — past the limit — but 25 ms since
+        // the clock last moved.
         assert!(
-            !watch.stalled(ClockTime::from_millis(510), false),
+            !watch.stalled_at(ClockTime::from_millis(510), false, start + ms(50)),
             "the count restarted at the move"
         );
+        assert!(watch.stalled_at(ClockTime::from_millis(510), false, start + ms(55)));
+    }
+
+    /// The real-clock entry point still works: one sleep, with a limit so far
+    /// below it that no scheduler can make the answer wrong.
+    #[test]
+    fn the_wall_clock_form_agrees() {
+        let mut watch = StallWatch::new(Duration::from_millis(5));
+        let frozen = ClockTime::from_millis(500);
+        assert!(!watch.stalled(frozen, false));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(watch.stalled(frozen, false));
     }
 }
 

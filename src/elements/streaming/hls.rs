@@ -394,12 +394,12 @@ impl SimpleSink for HlsSink {
             buffer.metadata().pts.nanos() as i64
         };
 
-        // Check for keyframe
-        let is_keyframe = buffer
-            .metadata()
-            .get::<bool>("video/keyframe")
-            .copied()
-            .unwrap_or(false);
+        // A segment may start here if a decoder can: `SYNC_POINT`, the one
+        // keyframe signal in the tree, which demuxers, encoders and (since
+        // #344) `TsMuxElement` set. This used to read a custom
+        // `"video/keyframe"` key that no element ever wrote, so it was always
+        // false and every segment was force-cut mid-GOP at twice the target.
+        let is_keyframe = buffer.metadata().is_keyframe();
 
         if is_keyframe {
             self.last_keyframe_pts = Some(pts);

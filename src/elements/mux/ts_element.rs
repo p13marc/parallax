@@ -29,7 +29,8 @@
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::muxer::{CollectedInput, MuxerSyncConfig, MuxerSyncState, PadInfo, StreamType};
 use crate::element::{Muxer, MuxerInput, PadAddedCallback, PadId};
-use crate::elements::mux::{TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack};
+use crate::elements::mux::mpegts::pes_timestamps;
+use crate::elements::mux::{PesOptions, TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack};
 use crate::error::{Error, Result};
 use crate::format::{AudioCodec, Caps, MediaFormat, VideoCodec};
 use crate::memory::{OutputArena, OutputBudget, defaults};
@@ -59,6 +60,24 @@ use std::collections::HashMap;
 /// - Video pads are required by default
 /// - Audio/data pads are optional
 /// - Output is produced when all required pads have data for the target PTS
+///
+/// # Output buffers and entry points
+///
+/// One output buffer holds the transport packets of one sync interval, the
+/// pads interleaved by time and each pad in the order it arrived (decode
+/// order) — **except that a video keyframe always starts a buffer
+/// of its own**, with PAT/PMT and a PCR written ahead of it and
+/// [`BufferFlags::SYNC_POINT`](crate::metadata::BufferFlags::SYNC_POINT) set
+/// on it. That is the contract a segmenter needs (#344): a consumer that
+/// starts a new file at a `SYNC_POINT` buffer gets a file a decoder can open
+/// cold. `HlsSink` cuts on exactly that flag; before this, the muxer's output
+/// carried no flags at all and every HLS segment was force-cut mid-GOP.
+///
+/// A program with no video track has no keyframes to cut on, so there the
+/// flag follows the tables instead: a buffer is a sync point when it begins
+/// with PAT/PMT, which `TsMuxConfig::psi_interval` controls.
+///
+/// A buffer's PTS is that of the first access unit in it.
 ///
 /// # Example
 ///
@@ -101,8 +120,15 @@ pub struct TsMuxElement {
     data_count: u32,
     /// Arena for output buffer allocation.
     output: OutputArena,
-    /// Buffers drained by `flush_all` awaiting handout, one per `flush` call.
-    flush_pending: std::collections::VecDeque<Buffer>,
+    /// Finished output awaiting handout. `Muxer::mux` and `Muxer::flush`
+    /// return one buffer per call, and one interval can now yield several —
+    /// the part before a keyframe and the part from it — so the rest waits
+    /// here. Held as bytes, not as arena slots: a slot is taken at handout, so
+    /// a backlog never eats into the budget the executor sized for buffers
+    /// actually in flight. It cannot outgrow the sync queues either — a round
+    /// yields at most one chunk per input it consumed, and every call that
+    /// pushes an input also hands a chunk out.
+    ready: std::collections::VecDeque<Chunk>,
 }
 
 impl TsMuxElement {
@@ -166,7 +192,7 @@ impl TsMuxElement {
             output: OutputArena::new(defaults::TS_MUX_SLOT_COUNT)
                 .with_min_slot_size(188 * 64)
                 .grow_to_fit(),
-            flush_pending: std::collections::VecDeque::new(),
+            ready: std::collections::VecDeque::new(),
         })
     }
 
@@ -198,90 +224,129 @@ impl TsMuxElement {
     ///
     /// Returns `None` if not ready to output.
     pub fn pull(&mut self) -> Result<Option<Buffer>> {
-        if !self.can_output() {
-            return Ok(None);
-        }
-
-        let inputs = self.sync.collect_for_output();
-        if inputs.is_empty() {
-            return Ok(None);
-        }
-
-        self.mux_inputs(inputs)
+        self.fill_ready()?;
+        self.hand_out()
     }
 
-    /// Mux collected inputs into TS output.
-    fn mux_inputs(&mut self, inputs: Vec<CollectedInput>) -> Result<Option<Buffer>> {
-        let mut output_data = Vec::new();
+    /// Turn the oldest finished chunk into an output buffer.
+    fn hand_out(&mut self) -> Result<Option<Buffer>> {
+        let Some(chunk) = self.ready.front() else {
+            return Ok(None);
+        };
 
-        // Write each input as PES
+        // `acquire`, not `try_acquire`: a muxer must not shed. A lost batch
+        // breaks continuity counters and PCR, so it relies on the budget being
+        // big enough — which, now that `Muxer` carries `set_output_budget`, it
+        // actually is. Exhaustion stays fatal, exactly as it was before; the
+        // chunk is only popped once it has a slot, so a retry loses nothing.
+        let mut slot = self.output.acquire(chunk.data.len(), "tsmux")?;
+        slot.data_mut()[..chunk.data.len()].copy_from_slice(&chunk.data);
+        let handle = MemoryHandle::with_len(slot, chunk.data.len());
+
+        // The PTS of the first access unit in the buffer. It used to be the
+        // sync target *after* `advance()` — the next interval's — so every
+        // buffer was stamped one interval late.
+        let mut metadata = Metadata::from_pts(chunk.pts).with_format(MediaFormat::MpegTs);
+        if chunk.sync_point {
+            metadata = metadata.keyframe();
+        }
+
+        self.ready.pop_front();
+        Ok(Some(Buffer::new(handle, metadata)))
+    }
+
+    /// Mux every interval that is complete into `ready`.
+    ///
+    /// The target advances one interval per round whether or not the round
+    /// collected anything. It used to stop dead on an empty one — `pull`
+    /// returned before `advance()` — so the first gap longer than the interval
+    /// (any stream under 25 fps at the default 40 ms) froze the target behind
+    /// the data for good, and the muxer buffered the whole stream until
+    /// `flush` (#344). A gap far longer than the interval is crossed in one
+    /// step rather than walked.
+    fn fill_ready(&mut self) -> Result<()> {
+        while self.sync.ready_to_output() {
+            let inputs = self.sync.collect_for_output();
+            if inputs.is_empty() {
+                match self.sync.oldest_pts() {
+                    Some(next) if next > self.sync.target_pts() => self.sync.advance_to(next),
+                    // Ready with nothing queued: every required pad is at EOS.
+                    _ => break,
+                }
+                continue;
+            }
+            self.mux_inputs(inputs)?;
+            self.sync.advance();
+        }
+        Ok(())
+    }
+
+    /// Mux collected inputs into `ready`, one buffer per entry point.
+    fn mux_inputs(&mut self, inputs: Vec<CollectedInput>) -> Result<()> {
+        let mut chunk = Chunk::default();
         for input in inputs {
             let pid = *self
                 .pad_to_pid
                 .get(&input.pad_id)
                 .ok_or_else(|| Error::Element(format!("Unknown pad: {:?}", input.pad_id)))?;
 
-            let pts = if input.buffer.metadata().pts.nanos() > 0 {
-                Some(input.buffer.metadata().pts)
-            } else {
-                None
-            };
+            let metadata = input.buffer.metadata();
+            let is_video = input.stream_type == StreamType::Video;
+            let keyframe = is_video && metadata.is_keyframe();
+            // Every audio frame is an entry point; a data PES makes no claim.
+            let random_access = keyframe || input.stream_type == StreamType::Audio;
 
-            let dts = if input.buffer.metadata().dts.nanos() > 0 {
-                Some(input.buffer.metadata().dts)
-            } else {
-                None
-            };
+            if keyframe && !chunk.data.is_empty() {
+                self.finish_chunk(std::mem::take(&mut chunk));
+            }
 
-            let data = input.buffer.as_bytes();
-            let ts_packets = self.inner.write_pes(pid, data, pts, dts)?;
-            output_data.extend(ts_packets);
+            let tables_before = self.inner.stats().pat_packets;
+            let (pts, dts) = pes_timestamps(metadata, input.stream_type != StreamType::Data);
+            let ts_packets = self.inner.write_pes_with(
+                pid,
+                input.buffer.as_bytes(),
+                pts,
+                dts,
+                PesOptions { random_access },
+            )?;
+
+            if chunk.data.is_empty() {
+                chunk.pts = metadata.pts;
+                let opens_with_tables = self.inner.stats().pat_packets > tables_before;
+                // With no video track there are no keyframes; the sync point
+                // follows the tables instead (see the type docs).
+                chunk.sync_point = keyframe || (self.video_count == 0 && opens_with_tables);
+            }
+            chunk.data.extend(ts_packets);
         }
-
-        // Advance sync state
-        self.sync.advance();
-
-        if output_data.is_empty() {
-            return Ok(None);
-        }
-
-        // Create output buffer
-        self.create_output_buffer(output_data)
+        self.finish_chunk(chunk);
+        Ok(())
     }
 
     /// Flush all remaining data.
     pub fn flush_all(&mut self) -> Result<Vec<Buffer>> {
-        let mut outputs = Vec::new();
-
-        // Flush sync state
-        let remaining = self.sync.flush();
-        if !remaining.is_empty()
-            && let Some(buffer) = self.mux_inputs(remaining)?
-        {
+        self.drain_sync()?;
+        let mut outputs = Vec::with_capacity(self.ready.len());
+        while let Some(buffer) = self.hand_out()? {
             outputs.push(buffer);
         }
-
         Ok(outputs)
     }
 
-    /// Create an output buffer from TS data.
-    fn create_output_buffer(&mut self, ts_data: Vec<u8>) -> Result<Option<Buffer>> {
-        if ts_data.is_empty() {
-            return Ok(None);
+    /// Mux whatever the sync state still holds, regardless of the target.
+    fn drain_sync(&mut self) -> Result<()> {
+        let remaining = self.sync.flush();
+        if remaining.is_empty() {
+            return Ok(());
         }
+        self.mux_inputs(remaining)
+    }
 
-        // `acquire`, not `try_acquire`: a muxer must not shed. A lost batch
-        // breaks continuity counters and PCR, so it relies on the budget being
-        // big enough — which, now that `Muxer` carries `set_output_budget`, it
-        // actually is. Exhaustion stays fatal, exactly as it was before.
-        let mut slot = self.output.acquire(ts_data.len(), "tsmux")?;
-        slot.data_mut()[..ts_data.len()].copy_from_slice(&ts_data);
-
-        let handle = MemoryHandle::with_len(slot, ts_data.len());
-        let mut metadata = Metadata::new();
-        metadata.pts = self.sync.target_pts();
-
-        Ok(Some(Buffer::new(handle, metadata)))
+    /// Queue a finished chunk for handout.
+    fn finish_chunk(&mut self, chunk: Chunk) {
+        if !chunk.data.is_empty() {
+            self.ready.push_back(chunk);
+        }
     }
 
     /// Add a dynamic track.
@@ -357,6 +422,7 @@ impl TsMuxElement {
     pub fn reset(&mut self) {
         self.inner.reset();
         self.sync.reset();
+        self.ready.clear();
     }
 }
 
@@ -406,14 +472,21 @@ impl Muxer for TsMuxElement {
 
     fn flush(&mut self) -> Result<Option<Buffer>> {
         // One buffer per call until drained (the Muxer::flush contract).
-        // `flush_all` empties the sync state, so its results must be stashed —
-        // returning only the first and re-draining next call loses the rest.
-        if self.flush_pending.is_empty() {
-            let drained = self.flush_all()?;
-            self.flush_pending.extend(drained);
-        }
-        Ok(self.flush_pending.pop_front())
+        // Draining the sync state fills `ready`, which already holds whatever
+        // `mux` had finished and not yet handed out — those go first.
+        self.drain_sync()?;
+        self.hand_out()
     }
+}
+
+/// The transport packets accumulating toward one output buffer.
+#[derive(Default)]
+struct Chunk {
+    data: Vec<u8>,
+    /// PTS of the first access unit written into it.
+    pts: crate::clock::ClockTime,
+    /// Whether a decoder can start at its first byte.
+    sync_point: bool,
 }
 
 // ============================================================================
@@ -474,11 +547,14 @@ mod tests {
 
     fn test_arena() -> &'static SharedArena {
         static ARENA: OnceLock<SharedArena> = OnceLock::new();
-        ARENA.get_or_init(|| SharedArena::new(1024, 64).unwrap())
+        // One arena for every test in the module, and they run in parallel:
+        // sized for all of them holding their inputs at once.
+        ARENA.get_or_init(|| SharedArena::new(1024, 512).unwrap())
     }
 
     fn make_buffer(pts_ms: u64, data: &[u8]) -> Buffer {
         let arena = test_arena();
+        arena.reclaim();
         let mut slot = arena.acquire().unwrap();
         slot.data_mut()[..data.len()].copy_from_slice(data);
         let handle = MemoryHandle::with_len(slot, data.len());
@@ -666,5 +742,265 @@ mod tests {
 
         assert!(result.is_ok());
         // May or may not have output depending on sync state
+    }
+
+    // ------------------------------------------------------------------
+    // #344: an output buffer a segmenter can cut on
+    // ------------------------------------------------------------------
+
+    const IDR: [u8; 5] = [0, 0, 0, 1, 0x65];
+    const SLICE: [u8; 5] = [0, 0, 0, 1, 0x41];
+
+    fn frame(pts_ms: u64, data: &[u8], keyframe: bool) -> Buffer {
+        let mut buffer = make_buffer(pts_ms, data);
+        if keyframe {
+            let metadata = buffer.metadata_mut();
+            *metadata = std::mem::take(metadata).keyframe();
+        }
+        buffer
+    }
+
+    fn av_element() -> (TsMuxElement, PadId, PadId) {
+        let config = TsMuxConfig::new()
+            .add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video())
+            .add_track(TsMuxTrack::new(257, TsMuxStreamType::AacAdts).audio());
+        let mux = TsMuxElement::new(config).unwrap();
+        let (video, audio) = (mux.inputs()[0].0, mux.inputs()[1].0);
+        (mux, video, audio)
+    }
+
+    fn pid_of(packet: &[u8]) -> u16 {
+        (u16::from(packet[1] & 0x1F) << 8) | u16::from(packet[2])
+    }
+
+    /// What one output buffer said and held. Copied out so the buffer itself
+    /// can be dropped at once: a test that kept them all would be holding more
+    /// of the muxer's output arena than any pipeline does.
+    struct Out {
+        pts: ClockTime,
+        sync_point: bool,
+        format: Option<MediaFormat>,
+        ts: Vec<u8>,
+    }
+
+    impl From<Buffer> for Out {
+        fn from(buffer: Buffer) -> Self {
+            Self {
+                pts: buffer.metadata().pts,
+                sync_point: buffer.metadata().is_keyframe(),
+                format: buffer.metadata().format.clone(),
+                ts: buffer.as_bytes().to_vec(),
+            }
+        }
+    }
+
+    /// Drive `Muxer::mux` then `Muxer::flush` the way the executor does and
+    /// return everything that came out.
+    fn run(mux: &mut TsMuxElement, inputs: Vec<(PadId, Buffer)>) -> Vec<Out> {
+        let mut out = Vec::new();
+        for (pad, buffer) in inputs {
+            out.extend(
+                mux.mux(MuxerInput::new(pad, buffer))
+                    .unwrap()
+                    .map(Out::from),
+            );
+        }
+        while let Some(buffer) = Muxer::flush(mux).unwrap() {
+            out.push(buffer.into());
+        }
+        out
+    }
+
+    /// A keyframe arriving mid-interval, behind audio that sorts ahead of it,
+    /// still opens a buffer: tables first, flagged, stamped with its own PTS.
+    #[test]
+    fn a_keyframe_opens_a_buffer_of_its_own() {
+        let (mut mux, video, audio) = av_element();
+        let out = run(
+            &mut mux,
+            vec![
+                (video, frame(0, &IDR, true)),
+                (audio, frame(0, &[0xA0; 32], true)),
+                (audio, frame(21, &[0xA1; 32], true)),
+                (video, frame(33, &SLICE, false)),
+                (audio, frame(42, &[0xA2; 32], true)),
+                (audio, frame(64, &[0xA3; 32], true)),
+                // The second keyframe shares the interval with the audio above.
+                (video, frame(66, &IDR, true)),
+                (audio, frame(85, &[0xA4; 32], true)),
+                (video, frame(100, &SLICE, false)),
+            ],
+        );
+
+        let sync: Vec<_> = out.iter().filter(|b| b.sync_point).collect();
+        assert_eq!(sync.len(), 2, "one sync point per video keyframe");
+        assert_eq!(sync[0].pts, ClockTime::ZERO);
+        assert_eq!(sync[1].pts, ClockTime::from_millis(66));
+        for buffer in &sync {
+            let ts = &buffer.ts;
+            assert_eq!(pid_of(&ts[..188]), 0, "PAT leads a sync point");
+            assert_eq!(pid_of(&ts[188..376]), 0x1000, "then PMT");
+            assert_eq!(pid_of(&ts[376..564]), 256, "then the keyframe itself");
+            assert_eq!(ts[376 + 5] & 0x40, 0x40, "random_access_indicator");
+        }
+
+        // Nothing was lost or reordered across the split: the video PES come
+        // out in order, each exactly once.
+        let video_starts = out
+            .iter()
+            .flat_map(|b| b.ts.as_chunks::<188>().0)
+            .filter(|p| pid_of(*p) == 256 && p[1] & 0x40 != 0)
+            .count();
+        assert_eq!(video_starts, 4);
+        let pts: Vec<_> = out.iter().map(|b| b.pts).collect();
+        assert!(
+            pts.is_sorted(),
+            "buffers leave in presentation order: {pts:?}"
+        );
+        for buffer in &out {
+            assert_eq!(buffer.format, Some(MediaFormat::MpegTs));
+        }
+    }
+
+    /// A buffer's PTS is its first access unit's. It used to be the *next*
+    /// interval's target, one interval late.
+    #[test]
+    fn a_buffer_is_stamped_with_its_first_access_unit() {
+        let (mut mux, video, _) = av_element();
+        let out = run(
+            &mut mux,
+            (0..5)
+                .map(|i| (video, frame(1000 + i * 40, &SLICE, false)))
+                .collect(),
+        );
+        let pts: Vec<_> = out.iter().map(|b| b.pts.millis()).collect();
+        assert_eq!(pts, [1000, 1040, 1080, 1120, 1160]);
+    }
+
+    /// Frames further apart than the sync interval. The target used to stall
+    /// on the first empty interval and never move again, so a 10 fps stream
+    /// produced one buffer and then nothing until `flush`.
+    #[test]
+    fn a_slow_stream_is_not_held_until_flush() {
+        let (mut mux, video, _) = av_element();
+        let mut live = 0;
+        for i in 0..20u64 {
+            let buffer = frame(i * 100, &SLICE, false);
+            if mux.mux(MuxerInput::new(video, buffer)).unwrap().is_some() {
+                live += 1;
+            }
+        }
+        assert_eq!(live, 20, "every frame leaves as it arrives");
+        assert!(Muxer::flush(&mut mux).unwrap().is_none());
+    }
+
+    /// A gap of hours is one step, not a walk of 40 ms intervals.
+    #[test]
+    fn a_long_gap_is_crossed_in_one_step() {
+        let (mut mux, video, _) = av_element();
+        let hours = 3 * 3600 * 1000;
+        let out = run(
+            &mut mux,
+            vec![
+                (video, frame(0, &IDR, true)),
+                (video, frame(hours, &IDR, true)),
+                (video, frame(hours + 40, &SLICE, false)),
+            ],
+        );
+        assert_eq!(out.len(), 3);
+    }
+
+    /// A reordered stream is muxed in decode order. The B-frame presents
+    /// before the P-frame it references and is decoded after it; sorted by
+    /// PTS — which is what this did — it left the muxer ahead of its own
+    /// reference.
+    #[test]
+    fn reordered_video_is_muxed_in_decode_order() {
+        let (mut mux, video, audio) = av_element();
+        let reordered = |pts_ms: u64, dts_ms: u64, tag: u8| {
+            let mut buffer = frame(pts_ms, &[0, 0, 0, 1, 0x41, tag], false);
+            buffer.metadata_mut().dts = ClockTime::from_millis(dts_ms);
+            buffer
+        };
+        // Decode order: I, P, b, B — with the two Bs presenting before the P.
+        // The first frame's DTS is zero, which reads as "none stated": the
+        // order must not depend on it. Everything is queued before anything
+        // is pulled, so it is muxed in one round, with audio to interleave.
+        for buffer in [
+            reordered(80, 0, b'I'),
+            reordered(200, 40, b'P'),
+            reordered(120, 80, b'b'),
+            reordered(160, 120, b'B'),
+        ] {
+            mux.push(MuxerInput::new(video, buffer)).unwrap();
+        }
+        for pts in [0u64, 60, 130, 190] {
+            mux.push(MuxerInput::new(audio, frame(pts, &[0xA0; 16], true)))
+                .unwrap();
+        }
+        let out: Vec<Out> = mux
+            .flush_all()
+            .unwrap()
+            .into_iter()
+            .map(Out::from)
+            .collect();
+
+        // The sixth byte of each video access unit, in the order the PES
+        // packets were written.
+        let starts = |pid: u16| {
+            out.iter()
+                .flat_map(|b| b.ts.as_chunks::<188>().0)
+                .filter(move |p| pid_of(*p) == pid && p[1] & 0x40 != 0)
+        };
+        let tags: Vec<u8> = starts(256)
+            .map(|p| {
+                let field = if p[3] & 0x20 != 0 {
+                    1 + p[4] as usize
+                } else {
+                    0
+                };
+                let payload = &p[4 + field..];
+                payload[9 + payload[8] as usize + 5]
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            [b'I', b'P', b'b', b'B'],
+            "decode order, not presentation order"
+        );
+        // Audio interleaves by time around them: nothing was lost.
+        assert_eq!(starts(257).count(), 4);
+    }
+
+    /// With no video track there are no keyframes; the sync point follows the
+    /// tables instead, so an audio-only segmenter has something to cut on
+    /// when `psi_interval` asks for repeats.
+    #[test]
+    fn an_audio_only_program_marks_the_buffers_that_carry_tables() {
+        let config = TsMuxConfig::new()
+            .add_track(
+                TsMuxTrack::new(257, TsMuxStreamType::AacAdts)
+                    .audio()
+                    .with_pcr(),
+            )
+            .psi_interval(10);
+        let mut mux = TsMuxElement::new(config).unwrap();
+        let audio = mux.inputs()[0].0;
+        let out = run(
+            &mut mux,
+            (0..40)
+                .map(|i| (audio, frame(i * 21, &[0xA0; 32], true)))
+                .collect(),
+        );
+        let marked = out.iter().filter(|b| b.sync_point).count();
+        assert!(
+            (3..out.len()).contains(&marked),
+            "some buffers carry tables and some do not: {marked} of {}",
+            out.len()
+        );
+        for buffer in &out {
+            let leads_with_pat = pid_of(&buffer.ts[..188]) == 0;
+            assert_eq!(buffer.sync_point, leads_with_pat);
+        }
     }
 }

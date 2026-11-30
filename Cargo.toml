@@ -482,9 +482,12 @@ required-features = ["rtsp", "h264", "display"]
 name = "59_window_events"
 required-features = ["display"]
 
-# Streaming protocol examples (25-26): no special features required
+# Streaming protocol examples (25-26). 25 is a real encode — test pattern,
+# H.264, MPEG-TS — so it needs both; 26 feeds its sink hand-made fragments,
+# because there is no fMP4 muxer here to make real ones.
 [[example]]
 name = "25_hls_output"
+required-features = ["h264", "mpeg-ts"]
 
 [[example]]
 name = "26_dash_output"

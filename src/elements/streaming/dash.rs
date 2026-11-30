@@ -657,24 +657,22 @@ impl SimpleSink for DashSink {
             buffer.metadata().pts.nanos() as i64
         };
 
-        // Check for initialization segment flag
-        let is_init = buffer
-            .metadata()
-            .get::<bool>("mp4/init_segment")
-            .copied()
-            .unwrap_or(false);
+        // An initialization segment (`ftyp` + `moov`) arriving in band is
+        // flagged `HEADER`. Like the keyframe below, this used to be a custom
+        // key (`"mp4/init_segment"`) that nothing wrote (#344).
+        let is_init = buffer.metadata().flags.is_header();
 
         if is_init && !self.has_init_segment {
             self.write_init_segment(data)?;
             return Ok(());
         }
 
-        // Check for keyframe
-        let is_keyframe = buffer
-            .metadata()
-            .get::<bool>("video/keyframe")
-            .copied()
-            .unwrap_or(false);
+        // A segment may start here if a decoder can: `SYNC_POINT`, the one
+        // keyframe signal in the tree, which demuxers, encoders and (since
+        // #344) `TsMuxElement` set. This used to read a custom
+        // `"video/keyframe"` key that no element ever wrote, so it was always
+        // false and every segment was force-cut mid-GOP at twice the target.
+        let is_keyframe = buffer.metadata().is_keyframe();
 
         if is_keyframe {
             self.last_keyframe_pts = Some(pts);
@@ -810,6 +808,80 @@ pub struct DashStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A buffer of `bytes` at `pts_ms`, with `flags`.
+    fn fragment(bytes: &[u8], pts_ms: u64, flags: crate::metadata::BufferFlags) -> Buffer {
+        use crate::buffer::MemoryHandle;
+        use crate::memory::SharedArena;
+        use crate::metadata::Metadata;
+
+        static ARENA: std::sync::OnceLock<SharedArena> = std::sync::OnceLock::new();
+        let arena = ARENA.get_or_init(|| SharedArena::new(256, 16).unwrap());
+        arena.reclaim();
+        let mut slot = arena.acquire().expect("test arena slot");
+        slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
+        let metadata =
+            Metadata::from_pts(crate::clock::ClockTime::from_millis(pts_ms)).with_flags(flags);
+        Buffer::new(MemoryHandle::with_len(slot, bytes.len()), metadata)
+    }
+
+    /// The sink cuts where the stream says a decoder can start (#344).
+    ///
+    /// Thirty fragments a second for seven seconds, a sync point every
+    /// second, a two-second target: four segments of 2 + 2 + 2 + 1. Reading
+    /// the old `"video/keyframe"` key — which nothing set — the sink saw no
+    /// keyframe at all and force-cut at twice the target: two segments, each
+    /// starting wherever four seconds happened to land.
+    ///
+    /// There is no fMP4 muxer in the tree to feed this sink a real stream, so
+    /// the fragments are opaque bytes; what is under test is the cutting.
+    #[test]
+    fn segments_are_cut_at_sync_points() {
+        use crate::metadata::BufferFlags;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = DashSink::new(DashConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 2.0,
+            segment_window: 0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // An initialization segment in band is the `HEADER` buffer.
+        SimpleSink::consume(&mut sink, &fragment(b"ftyp+moov", 0, BufferFlags::HEADER)).unwrap();
+
+        for frame in 0..7 * 30u64 {
+            let flags = if frame % 30 == 0 {
+                BufferFlags::SYNC_POINT
+            } else {
+                BufferFlags::DELTA
+            };
+            let pts_ms = frame * 1000 / 30;
+            SimpleSink::consume(&mut sink, &fragment(b"moof+mdat", pts_ms, flags)).unwrap();
+        }
+        sink.finalize().unwrap();
+
+        assert_eq!(
+            std::fs::read(dir.path().join("init.mp4")).unwrap(),
+            b"ftyp+moov",
+            "the HEADER buffer is the init segment, not media"
+        );
+        let stats = sink.stats();
+        assert_eq!(
+            stats.total_segments, 4,
+            "cut at the 2 s, 4 s and 6 s keyframes"
+        );
+        for segment in &sink.segments {
+            assert!(
+                segment.duration <= 2.05,
+                "a {:.3}s segment against a 2 s target is a forced cut",
+                segment.duration
+            );
+        }
+        // The init segment once, then 210 fragments — every byte, once.
+        assert_eq!(stats.total_bytes, 9 + 210 * 9);
+    }
 
     #[test]
     fn test_config_default() {

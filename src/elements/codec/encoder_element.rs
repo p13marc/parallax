@@ -269,11 +269,50 @@ impl<E: VideoEncoder> EncoderElement<E> {
         // input's `VideoRaw`. The codec comes from the wrapped encoder, the
         // geometry from the frame we fed it.
         self.stamp_coded_format(&mut metadata);
+        self.stamp_entry_point(&mut metadata, &data);
 
         Ok(Buffer::new(
             MemoryHandle::with_len(slot, data.len()),
             metadata,
         ))
+    }
+
+    /// Make `SYNC_POINT` say what the *packet* is.
+    ///
+    /// The metadata here is a clone of the raw input frame's, and every raw
+    /// frame is a sync point — `videotestsrc` and the capture sources flag
+    /// them all, correctly. Carried through unchanged, that made every encoded
+    /// packet claim to be a keyframe, so anything cutting on the flag (an HLS
+    /// segmenter, a keyframe-gated publisher) cut on P-frames (#344). The
+    /// flag is the format half of #236 over again: an encoder that propagates
+    /// its input's description is describing its input.
+    ///
+    /// [`VideoEncoder::encode`] returns bytes and nothing else, so the answer
+    /// is read from the bitstream. Where there is no parser for the codec the
+    /// flag is **cleared**: unknown is not a claim, and a consumer that waits
+    /// for a keyframe it never sees fails visibly, where one that trusts a
+    /// false flag fails as a corrupt picture.
+    fn stamp_entry_point(&self, metadata: &mut crate::metadata::Metadata, data: &[u8]) {
+        use crate::codec::annexb::{self, NalCodec};
+        use crate::format::VideoCodec;
+        use crate::metadata::BufferFlags;
+
+        let entry_point = match self.encoder.codec() {
+            VideoCodec::H264 => annexb::is_entry_point(data, NalCodec::H264),
+            VideoCodec::H265 => annexb::is_entry_point(data, NalCodec::H265),
+            VideoCodec::Vp8 => crate::codec::vpx::vp8_is_keyframe(data).unwrap_or(false),
+            VideoCodec::Vp9 => crate::codec::vpx::vp9_is_keyframe(data).unwrap_or(false),
+            // Every JPEG decodes on its own.
+            VideoCodec::Mjpeg => true,
+            // No OBU parser here. `Rav1eEncoder` is the only AV1 encoder and
+            // is normally used as an `Element` in its own right.
+            VideoCodec::Av1 => false,
+        };
+        metadata.flags = if entry_point {
+            metadata.flags.insert(BufferFlags::SYNC_POINT)
+        } else {
+            metadata.flags.remove(BufferFlags::SYNC_POINT)
+        };
     }
 
     /// Convert encoded packet to output buffer during flush (no input metadata).
@@ -288,6 +327,7 @@ impl<E: VideoEncoder> EncoderElement<E> {
         // does (#236) — it used to emit `format: None`, so the last packets of
         // every stream disagreed with the ones before them.
         self.stamp_coded_format(&mut metadata);
+        self.stamp_entry_point(&mut metadata, &data);
 
         Ok(Buffer::new(
             MemoryHandle::with_len(slot, data.len()),
@@ -607,6 +647,56 @@ mod tests {
         let mut metadata = Metadata::from_sequence(0);
         metadata.format = format.map(MediaFormat::VideoRaw);
         Buffer::new(MemoryHandle::with_len(slot, size), metadata)
+    }
+
+    /// Emits an Annex-B IDR for the first frame and a non-IDR slice after.
+    struct GopEncoder {
+        frames: u32,
+    }
+
+    impl VideoEncoder for GopEncoder {
+        fn codec(&self) -> crate::format::VideoCodec {
+            crate::format::VideoCodec::H264
+        }
+
+        type Packet = Vec<u8>;
+        fn encode(&mut self, _frame: VideoFrameRef<'_>) -> Result<Vec<Vec<u8>>> {
+            let nal = if self.frames == 0 { 0x65 } else { 0x41 };
+            self.frames += 1;
+            Ok(vec![vec![0, 0, 0, 1, nal, 0x88]])
+        }
+        fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
+            Ok(vec![vec![0, 0, 0, 1, 0x41, 0x88]])
+        }
+    }
+
+    /// `SYNC_POINT` on the output says what the *packet* is (#344).
+    ///
+    /// Every raw frame is a sync point and says so; the encoded packet used
+    /// to inherit that along with the rest of the input's metadata, so every
+    /// P-frame claimed to be a keyframe and a segmenter cutting on the flag
+    /// cut anywhere.
+    #[test]
+    fn the_keyframe_flag_is_read_from_the_bitstream() {
+        let mut element = EncoderElement::new(GopEncoder { frames: 0 });
+        let mut flags = Vec::new();
+        for _ in 0..3 {
+            let mut input = frame_buffer(Some(video_format(64, 48, PixelFormat::I420)));
+            // What `videotestsrc` and the capture sources do to every frame.
+            let metadata = input.metadata_mut();
+            *metadata = std::mem::take(metadata).keyframe();
+            match element.transform(input).unwrap() {
+                Output::Single(b) => flags.push(b.metadata().is_keyframe()),
+                other => panic!("one packet per frame, got {other:?}"),
+            }
+        }
+        assert_eq!(flags, [true, false, false]);
+
+        // The drain tail is judged the same way, from no input metadata.
+        match element.flush().unwrap() {
+            Output::Single(b) => assert!(!b.metadata().is_keyframe()),
+            other => panic!("one packet in the tail, got {other:?}"),
+        }
     }
 
     /// Plane offsets and strides for a packed buffer come out of

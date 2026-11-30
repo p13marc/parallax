@@ -675,23 +675,17 @@ async fn ts_demux_element_routes_av_branches() {
 
     assert!(!video_frames.is_empty(), "video frames arrived");
     assert!(!audio_frames.is_empty(), "audio frames arrived");
-    // The mux pads unbounded video PES packets with 0xFF stuffing, so check
-    // the routing property: each branch carries its own payload bytes and
-    // none of the other branch's.
+    // Each branch carries its own payload, byte for byte, and none of the
+    // other's. This used to be a `starts_with`: the mux padded a short PES
+    // with 0xFF *after* the payload whenever its packet also carried a PCR,
+    // so every video access unit here came back with a tail of stuffing
+    // (#344). The stuffing lives in the adaptation field now.
     for b in &video_frames {
-        assert!(
-            b.as_bytes().starts_with(&[0x56; 32]),
-            "video payload intact"
-        );
-        assert!(!b.as_bytes().contains(&0x41), "no audio bytes on video");
+        assert_eq!(b.as_bytes(), [0x56; 32], "video payload intact");
         assert_eq!(b.metadata().stream_id, 256);
     }
     for b in &audio_frames {
-        assert!(
-            b.as_bytes().starts_with(&[0x41; 16]),
-            "audio payload intact"
-        );
-        assert!(!b.as_bytes().contains(&0x56), "no video bytes on audio");
+        assert_eq!(b.as_bytes(), [0x41; 16], "audio payload intact");
         assert_eq!(b.metadata().stream_id, 257);
     }
 }

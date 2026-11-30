@@ -287,7 +287,7 @@ let (w, h) = info.wait_for_dimensions(0).await.ok_or("session ended")?;
 
 | Element | Description |
 |---------|-------------|
-| `TsMux` / `TsMuxElement` `[mpeg-ts]` | MPEG-TS muxer (config: `TsMuxConfig`/`TsMuxTrack`/`TsMuxStreamType` incl. H.264, AAC, KLV private data); `TsMuxElement` is the pipeline-ready `Muxer` (`pipeline.add_muxer`), with one input pad per track named `video_N` / `audio_N` / `data_N` in track order — link by name with `link_pads`, or with plain `link` to fill them in order; helpers `create_av_klv_muxer`, `create_video_klv_muxer` |
+| `TsMux` / `TsMuxElement` `[mpeg-ts]` | MPEG-TS muxer (config: `TsMuxConfig`/`TsMuxTrack`/`TsMuxStreamType` incl. H.264, AAC, KLV private data); `TsMuxElement` is the pipeline-ready `Muxer` (`pipeline.add_muxer`), with one input pad per track named `video_N` / `audio_N` / `data_N` in track order — link by name with `link_pads`, or with plain `link` to fill them in order. **A video keyframe always opens an output buffer**, flagged `SYNC_POINT`, with PAT/PMT and a PCR ahead of it and `random_access_indicator` set, so a consumer that cuts there gets a stream a decoder can open cold (`TsMux::write_pes_with(.., PesOptions::random_access())` is the same thing one layer down); a buffer's PTS is its first access unit's; helpers `create_av_klv_muxer`, `create_video_klv_muxer` |
 | `TsDemux` `[mpeg-ts]` | MPEG-TS demuxer (programs, elementary streams) |
 | `Mp4Mux` / `Mp4MuxTransform` / `Mp4FileSink` `[mp4-demux]` | MP4 muxing as `Muxer`, transform, or all-in-one file sink; video+audio track configs |
 | `Mp4Demux` `[mp4-demux]` | MP4/MOV demuxer (tracks, samples, codec info) |
@@ -569,8 +569,8 @@ Not feature-gated (pure Rust).
 
 | Element | Description |
 |---------|-------------|
-| `HlsSink` | HLS: MPEG-TS segments + M3U8 playlists; live (sliding window) or VOD; multi-variant master playlist for ABR (`HlsVariant`) |
-| `DashSink` | MPEG-DASH: fragmented MP4 + MPD manifest; live or static; adaptation sets with multiple representations |
+| `HlsSink` | HLS: MPEG-TS segments + M3U8 playlists; live (sliding window) or VOD; multi-variant master playlist for ABR (`HlsVariant`). **A segment starts on a buffer flagged `SYNC_POINT`** once the target duration is reached — feed it `TsMuxElement`, which flags the buffers that open with a video keyframe and writes PAT/PMT ahead of them, and set the encoder's keyframe interval to divide the segment duration. With no sync points it force-cuts at twice the target and warns. `examples/25_hls_output.rs` is the whole pipeline |
+| `DashSink` | MPEG-DASH: fragmented MP4 + MPD manifest; live or static; adaptation sets with multiple representations. Cuts on `SYNC_POINT` like `HlsSink`; an initialization segment arriving in band is the buffer flagged `HEADER` (or call `write_init_segment`). **There is no fMP4 muxer in the tree**, so nothing here produces its input yet |
 | `SegmentWriter` / `SegmentBoundaryDetector` | Keyframe-aligned segmentation helpers shared by both |
 
 ## Metadata — `elements::metadata`

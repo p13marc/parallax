@@ -33,6 +33,56 @@ The plugin ABI is now **16**.
   `process_mux`, `process_mux_inline` and `mux_pad_ended`. A `Muxer` whose
   `inputs()` is empty is unaffected and sees every buffer on `PadId(0)`.
 
+- **HLS and DASH segments start at keyframes** (#344). `HlsSink` and
+  `DashSink` decided where a segment may start from a custom metadata key,
+  `"video/keyframe"`, that nothing in the tree ever set — so the answer was
+  always no, and every segment was force-cut at twice the target duration, in
+  the middle of a GOP, with a warning per segment. A player joining at the
+  live edge had nothing to decode until the next IDR. Both sinks read
+  `SYNC_POINT` now, and the flag survives the muxer: **`TsMuxElement` opens an
+  output buffer at every video keyframe**, flags it, and writes PAT/PMT and a
+  PCR ahead of it with `random_access_indicator` set, so a file cut there is
+  one a decoder can open cold. `tests/hls_segment_tests.rs` runs
+  `videotestsrc → H264Encoder → TsMuxElement → HlsSink` and puts every segment
+  through a fresh decoder. `DashSink` also takes its initialization segment as
+  the `HEADER`-flagged buffer rather than a second key nothing set
+  (`"mp4/init_segment"`); it still has no producer — there is no fMP4 muxer.
+  `examples/25_hls_output.rs` is a real encode now (features `h264`,
+  `mpeg-ts`), where it used to feed the sink fake packets and set the key
+  itself.
+
+- **The MPEG-TS muxer, as a real pipeline found it** (#344):
+  - `psi_interval` counts packets since the last PSI. The counter was never
+    reset, so past the first interval PAT/PMT preceded *every* PES.
+  - A PES shorter than a packet, on a packet that also carried a PCR, was
+    padded with `0xFF` **after the payload** — so the padding was part of the
+    access unit. Stuffing is always adaptation-field stuffing now.
+  - An access unit at PTS zero went out with no PTS and no PCR (`nanos() > 0`
+    was the test for "has a timestamp"), which is the first frame of every
+    stream an encoder produces. On audio and video tracks only `NONE` is
+    absent; a data track keeps "zero is unstamped", because asynchronous KLV
+    is a legitimate stream. A DTS is written only when it differs.
+  - The PCR follows the DTS, not the PTS.
+  - `TsMuxElement`'s sync target stalled on the first empty interval and never
+    moved again: any stream under 25 fps was buffered whole until `flush`.
+  - An output buffer's PTS is its first access unit's; it was the *next*
+    interval's target, one interval late. Buffers are stamped
+    `format = MpegTs`.
+  - **Pads are merged, not sorted.** `MuxerSyncState` sorted everything it
+    collected by PTS, which put a B-frame ahead of the P-frame it references.
+    A pad's own order — decode order — is never disturbed now; pads are
+    interleaved by decode time, video first on a tie.
+  - New: `TsMux::write_pes_with(.., PesOptions)` for per-access-unit
+    signalling; `TsMux::write_buffer` passes the buffer's keyframe flag.
+
+- **`EncoderElement` says which packets are keyframes** (#344). Its output
+  metadata is a clone of the raw input frame's, and every raw frame is a sync
+  point — so every encoded packet claimed to be one. The flag is read from the
+  bitstream now (H.264/H.265 IDR/IRAP, VP8/VP9 frame header, every MJPEG
+  frame) and cleared where there is no parser (AV1). `H264Encoder`, which is
+  an `Element` in its own right, was already correct; this is the generic
+  wrapper `V4l2M2mH264Encoder` runs in.
+
 - **A source with its own arena no longer starves after `slot_count` buffers**
   (#351). `SourceAdapter::with_arena` — what `Pipeline::add_source_with_arena`
   builds — took slots with `SharedArena::acquire` and never called `reclaim`,

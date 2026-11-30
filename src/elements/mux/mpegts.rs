@@ -406,6 +406,11 @@ impl TsMux {
         output.extend(self.write_pmt());
 
         self.psi_written = true;
+        // The interval counts packets *since the last PSI*. It used to be
+        // zeroed only by `reset()`, so once it crossed `psi_interval` it stayed
+        // there and PAT/PMT went in front of every PES for the rest of the
+        // stream (#344).
+        self.packet_counter = 0;
         output
     }
 
@@ -580,6 +585,36 @@ impl TsMux {
         pts: Option<ClockTime>,
         dts: Option<ClockTime>,
     ) -> Result<Vec<u8>> {
+        self.write_pes_with(pid, data, pts, dts, PesOptions::default())
+    }
+
+    /// [`write_pes`](Self::write_pes), with the per-access-unit signalling a
+    /// caller that knows its stream can add.
+    ///
+    /// `options.random_access` marks a decoder entry point. On a video track
+    /// that does three things, all of them for a reader that starts *here*
+    /// rather than at the head of the stream — an HLS segment, a seek, a
+    /// late joiner (#344):
+    ///
+    /// - PAT and PMT are written immediately ahead of it, whatever
+    ///   `psi_interval` says. Without them the reader cannot find the PES at
+    ///   all, and with the default head-only PSI nothing ever repeats them.
+    /// - The packet carries a PCR (on the PCR PID), so the reader has a clock
+    ///   before it has a picture.
+    /// - The adaptation field's `random_access_indicator` is set on the packet
+    ///   that starts the PES.
+    ///
+    /// On an audio or data track only the indicator is written: every audio
+    /// frame is an entry point, and repeating the tables at audio frame rate
+    /// would cost more than the audio.
+    pub fn write_pes_with(
+        &mut self,
+        pid: u16,
+        data: &[u8],
+        pts: Option<ClockTime>,
+        dts: Option<ClockTime>,
+        options: PesOptions,
+    ) -> Result<Vec<u8>> {
         // Find track
         let track = self
             .config
@@ -593,20 +628,27 @@ impl TsMux {
         self.track_states.entry(pid).or_default();
 
         let mut output = Vec::new();
+        let entry_point = options.random_access && track.stream_type.is_video();
 
         // Check if we should write PSI
-        if self.config.include_psi && (!self.psi_written || self.should_write_psi()) {
+        if self.config.include_psi && (!self.psi_written || self.should_write_psi() || entry_point)
+        {
             output.extend(self.write_psi());
         }
 
         // Build PES packet
         let pes_packet = self.build_pes_packet(&track, data, pts, dts);
 
-        // Check if we need PCR (only for PCR PID)
-        let need_pcr = track.is_pcr_pid && self.should_write_pcr(pts);
+        // The PCR is a *decode*-time clock: with reordering the PTS runs ahead
+        // of the DTS, and a PCR taken from it would tell the receiver the
+        // access unit is already late.
+        let clock = dts.or(pts);
+        let pcr = (track.is_pcr_pid && (entry_point || self.should_write_pcr(clock)))
+            .then_some(clock)
+            .flatten();
 
         // Split PES packet into TS packets
-        let ts_packets = self.packetize_pes(pid, &pes_packet, need_pcr, pts);
+        let ts_packets = self.packetize_pes(pid, &pes_packet, pcr, options.random_access);
         output.extend(ts_packets);
 
         self.stats.pes_packets += 1;
@@ -694,19 +736,26 @@ impl TsMux {
     }
 
     /// Split a PES packet into TS packets.
+    ///
+    /// The first packet carries the adaptation-field signalling (`pcr`,
+    /// `random_access`); the last carries whatever stuffing the PES needs to
+    /// end on a packet boundary. They can be the same packet, and the stuffing
+    /// always goes **inside the adaptation field** — bytes after the payload
+    /// are payload, so padding a short PES there appended `0xFF` to the access
+    /// unit itself whenever its first packet also held a PCR (#344).
     fn packetize_pes(
         &mut self,
         pid: u16,
         pes_data: &[u8],
-        include_pcr: bool,
-        pts: Option<ClockTime>,
+        pcr: Option<ClockTime>,
+        random_access: bool,
     ) -> Vec<u8> {
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(pes_data.len() / MAX_PAYLOAD_SIZE * TS_PACKET_SIZE);
         let mut offset = 0;
         let mut first_packet = true;
 
         while offset < pes_data.len() {
-            let mut packet = [0u8; TS_PACKET_SIZE];
+            let mut packet = [0xFFu8; TS_PACKET_SIZE];
 
             // Get continuity counter
             let state = self.track_states.get_mut(&pid).unwrap();
@@ -715,71 +764,66 @@ impl TsMux {
 
             // TS header
             packet[0] = SYNC_BYTE;
-
-            // Flags and PID
             let pusi = if first_packet { 0x40 } else { 0x00 };
             packet[1] = pusi | ((pid >> 8) as u8 & 0x1F);
             packet[2] = (pid & 0xFF) as u8;
 
-            // Determine adaptation field needs
-            let remaining = pes_data.len() - offset;
-            let need_adaptation = include_pcr && first_packet;
-
-            let (adaptation_length, payload_start) = if need_adaptation {
-                // Adaptation field with PCR (7 bytes: 1 length + 1 flags + 6 PCR)
-                let pcr_time = pts
-                    .map(|t| t.nanos() * CLOCK_27MHZ / 1_000_000_000)
-                    .unwrap_or(0);
-
-                packet[3] = 0x30 | (cc & 0x0F); // Adaptation + payload
-                packet[4] = 7; // Adaptation field length (excluding this byte)
-                packet[5] = 0x10; // PCR flag set
-
-                // PCR (33 bits base + 6 reserved + 9 bits extension)
-                let pcr_base = pcr_time / 300;
-                let pcr_ext = (pcr_time % 300) as u16;
-                packet[6] = (pcr_base >> 25) as u8;
-                packet[7] = (pcr_base >> 17) as u8;
-                packet[8] = (pcr_base >> 9) as u8;
-                packet[9] = (pcr_base >> 1) as u8;
-                packet[10] = ((pcr_base & 0x01) << 7) as u8 | 0x7E | ((pcr_ext >> 8) as u8 & 0x01);
-                packet[11] = (pcr_ext & 0xFF) as u8;
-
-                self.stats.pcr_count += 1;
-                self.last_pcr = Some(pts.map(|t| t.nanos()).unwrap_or(0));
-
-                (8, 12) // 1 (length byte) + 7 (PCR data), payload starts at 12
-            } else if remaining < MAX_PAYLOAD_SIZE {
-                // Need stuffing - adaptation field for padding
-                let stuffing_needed = MAX_PAYLOAD_SIZE - remaining;
-                if stuffing_needed == 1 {
-                    // Special case: 1 byte adaptation field (just length=0)
-                    packet[3] = 0x30 | (cc & 0x0F);
-                    packet[4] = 0; // Adaptation field length = 0
-                    (1, 5)
-                } else {
-                    // Adaptation field with stuffing
-                    packet[3] = 0x30 | (cc & 0x0F);
-                    packet[4] = (stuffing_needed - 1) as u8; // Adaptation field length
-                    packet[5] = 0x00; // No flags
-                    // Fill with stuffing bytes
-                    packet[6..4 + stuffing_needed].fill(0xFF);
-                    (stuffing_needed, 4 + stuffing_needed)
-                }
-            } else {
-                // Payload only
-                packet[3] = 0x10 | (cc & 0x0F);
-                (0, 4)
+            // What the adaptation field has to say, before any stuffing.
+            let pcr = if first_packet { pcr } else { None };
+            let mut flags = 0u8;
+            if pcr.is_some() {
+                flags |= 0x10;
+            }
+            if first_packet && random_access {
+                flags |= 0x40;
+            }
+            // Bytes after the length byte: the flags byte, then the PCR.
+            let signalled = match (flags, pcr) {
+                (0, _) => 0,
+                (_, Some(_)) => 1 + 6,
+                (_, None) => 1,
             };
 
-            // Copy payload
-            let payload_space = TS_PACKET_SIZE - payload_start;
-            let copy_len = remaining.min(payload_space);
+            let remaining = pes_data.len() - offset;
+            let unpadded = if signalled > 0 { 1 + signalled } else { 0 };
+            let shortfall = (MAX_PAYLOAD_SIZE - unpadded).saturating_sub(remaining);
+            // The whole field, length byte included. A lone byte of stuffing
+            // is a field of length zero, which has no flags byte at all.
+            let field = unpadded + shortfall;
+
+            if field == 0 {
+                packet[3] = 0x10 | (cc & 0x0F); // payload only
+            } else {
+                packet[3] = 0x30 | (cc & 0x0F); // adaptation field + payload
+                packet[4] = (field - 1) as u8;
+                if field > 1 {
+                    packet[5] = flags;
+                }
+                if let Some(pcr) = pcr {
+                    let ticks = pcr.nanos() as u128 * CLOCK_27MHZ as u128 / 1_000_000_000;
+                    // 33 bits of 90 kHz base, 6 reserved, 9 of 27 MHz extension.
+                    let pcr_base = (ticks / 300) as u64 & 0x1_FFFF_FFFF;
+                    let pcr_ext = (ticks % 300) as u16;
+                    packet[6] = (pcr_base >> 25) as u8;
+                    packet[7] = (pcr_base >> 17) as u8;
+                    packet[8] = (pcr_base >> 9) as u8;
+                    packet[9] = (pcr_base >> 1) as u8;
+                    packet[10] =
+                        ((pcr_base & 0x01) << 7) as u8 | 0x7E | ((pcr_ext >> 8) as u8 & 0x01);
+                    packet[11] = (pcr_ext & 0xFF) as u8;
+
+                    self.stats.pcr_count += 1;
+                    self.last_pcr = Some(pcr.nanos());
+                }
+                // Everything between the signalled bytes and the payload is
+                // stuffing, and the packet was initialised to 0xFF.
+            }
+
+            let payload_start = 4 + field;
+            let copy_len = remaining.min(TS_PACKET_SIZE - payload_start);
             packet[payload_start..payload_start + copy_len]
                 .copy_from_slice(&pes_data[offset..offset + copy_len]);
-
-            // If there's remaining space (shouldn't happen with proper stuffing), fill with 0xFF
-            packet[payload_start + copy_len..TS_PACKET_SIZE].fill(0xFF);
+            debug_assert_eq!(payload_start + copy_len, TS_PACKET_SIZE);
 
             output.extend_from_slice(&packet);
             offset += copy_len;
@@ -788,9 +832,6 @@ impl TsMux {
             self.stats.packets_written += 1;
             self.stats.bytes_written += TS_PACKET_SIZE as u64;
             self.packet_counter += 1;
-
-            // Avoid unused variable warning
-            let _ = adaptation_length;
         }
 
         output
@@ -832,21 +873,80 @@ impl TsMux {
 
     /// Write a Buffer as PES data.
     ///
-    /// Extracts PTS/DTS from buffer metadata.
+    /// PTS, DTS and the entry-point flag come from the buffer's metadata. On a
+    /// video or audio track a PTS of zero is a time and only
+    /// [`ClockTime::NONE`] means "no timestamp"; on a data track zero still
+    /// reads as unstamped, which is what asynchronous KLV wants. A DTS is
+    /// written only when it is set, non-zero and earlier than the PTS.
     pub fn write_buffer(&mut self, pid: u16, buffer: &Buffer) -> Result<Vec<u8>> {
-        let data = buffer.as_bytes();
-        let pts = if buffer.metadata().pts.nanos() > 0 {
-            Some(buffer.metadata().pts)
-        } else {
-            None
+        let timed = self
+            .config
+            .tracks
+            .iter()
+            .find(|t| t.pid == pid)
+            .is_some_and(|t| !t.stream_type.is_data());
+        let (pts, dts) = pes_timestamps(buffer.metadata(), timed);
+        let options = PesOptions {
+            random_access: buffer.metadata().is_keyframe(),
         };
-        let dts = if buffer.metadata().dts.nanos() > 0 {
-            Some(buffer.metadata().dts)
-        } else {
-            None
-        };
-        self.write_pes(pid, data, pts, dts)
+        self.write_pes_with(pid, buffer.as_bytes(), pts, dts, options)
     }
+}
+
+/// Per-access-unit signalling for [`TsMux::write_pes_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PesOptions {
+    /// This access unit is a decoder entry point: a video keyframe, or any
+    /// audio frame.
+    pub random_access: bool,
+}
+
+impl PesOptions {
+    /// Options for an entry point.
+    pub fn random_access() -> Self {
+        Self {
+            random_access: true,
+        }
+    }
+}
+
+/// The PES timestamps a buffer's metadata declares.
+///
+/// **On a video or audio track (`timed`), zero is a time.** Both this and the
+/// element used to test `nanos() > 0`, so the first access unit of every
+/// stream that starts at zero — which is every stream a test source or an
+/// encoder produces — went out with no PTS and therefore no PCR, and a
+/// receiver had neither a clock nor a presentation time until the second
+/// frame (#344). Only [`ClockTime::NONE`] means "no timestamp" there.
+///
+/// A data track keeps the old reading, because for it the ambiguity is real:
+/// `Metadata::default().pts` is zero, so an unstamped KLV buffer and one
+/// stamped at zero are the same bytes, and a PES with no PTS — asynchronous
+/// metadata — is a legitimate thing to want.
+///
+/// The DTS is written only when it says something the PTS does not: set,
+/// non-zero and strictly earlier. The field exists for streams that reorder.
+///
+/// "Non-zero" is the same ambiguity, and here it cannot be resolved the other
+/// way: `Metadata::default().dts` is zero too, and every encoder in the tree
+/// leaves it there. Reading zero as a decode time would stamp DTS 0 on every
+/// frame those encoders produce, and pin the PCR to it. The cost is one
+/// access unit: a reordered stream whose **first** frame really is at DTS 0
+/// loses that frame's DTS (and takes its first PCR from the PTS). Until
+/// `Metadata::dts` defaults to `NONE`, that is the right side to err on.
+pub(crate) fn pes_timestamps(
+    metadata: &crate::metadata::Metadata,
+    timed: bool,
+) -> (Option<ClockTime>, Option<ClockTime>) {
+    let pts = metadata
+        .pts
+        .to_option()
+        .filter(|pts| timed || *pts > ClockTime::ZERO);
+    let dts = metadata
+        .dts
+        .to_option()
+        .filter(|dts| *dts > ClockTime::ZERO && pts.is_some_and(|pts| *dts < pts));
+    (pts, dts)
 }
 
 // ============================================================================
@@ -1096,5 +1196,278 @@ mod tests {
         // Should produce multiple packets
         let packet_count = ts_data.len() / TS_PACKET_SIZE;
         assert!(packet_count > 5); // At least PSI + multiple PES packets
+    }
+
+    // ------------------------------------------------------------------
+    // #344: what a reader that starts mid-stream needs
+    // ------------------------------------------------------------------
+
+    const VIDEO: u16 = 256;
+    const AUDIO: u16 = 257;
+    const KLV: u16 = 258;
+
+    fn av_mux(psi_interval: u32) -> TsMux {
+        TsMux::new(
+            TsMuxConfig::new()
+                .add_track(TsMuxTrack::new(VIDEO, TsMuxStreamType::H264).video())
+                .add_track(TsMuxTrack::new(AUDIO, TsMuxStreamType::AacAdts).audio())
+                .add_track(TsMuxTrack::new(KLV, TsMuxStreamType::Klv).private_data())
+                .psi_interval(psi_interval),
+        )
+    }
+
+    /// One parsed transport packet: just the fields these tests assert on.
+    struct Packet<'a> {
+        pid: u16,
+        pusi: bool,
+        /// The adaptation field's flags byte, when the field has one.
+        flags: Option<u8>,
+        payload: &'a [u8],
+    }
+
+    fn packets(ts: &[u8]) -> Vec<Packet<'_>> {
+        assert_eq!(
+            ts.len() % TS_PACKET_SIZE,
+            0,
+            "not a whole number of packets"
+        );
+        ts.as_chunks::<TS_PACKET_SIZE>()
+            .0
+            .iter()
+            .map(|p| {
+                assert_eq!(p[0], SYNC_BYTE);
+                let has_field = p[3] & 0x20 != 0;
+                let field = if has_field { 1 + p[4] as usize } else { 0 };
+                Packet {
+                    pid: (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]),
+                    pusi: p[1] & 0x40 != 0,
+                    flags: (has_field && p[4] > 0).then(|| p[5]),
+                    payload: &p[4 + field..],
+                }
+            })
+            .collect()
+    }
+
+    /// The elementary-stream bytes carried on `pid`: every payload joined,
+    /// with each PES header removed.
+    fn elementary(ts: &[u8], pid: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in packets(ts).into_iter().filter(|p| p.pid == pid) {
+            if p.pusi {
+                let header = 9 + p.payload[8] as usize;
+                out.extend_from_slice(&p.payload[header..]);
+            } else {
+                out.extend_from_slice(p.payload);
+            }
+        }
+        out
+    }
+
+    fn pat_count(ts: &[u8]) -> usize {
+        packets(ts).iter().filter(|p| p.pid == 0).count()
+    }
+
+    /// The interval is "packets since the last PSI". The counter was only ever
+    /// zeroed by `reset()`, so past the first interval it stayed above the
+    /// threshold and PAT/PMT preceded every single PES.
+    #[test]
+    fn the_psi_interval_counts_from_the_last_psi() {
+        let mut mux = av_mux(20);
+        let mut ts = Vec::new();
+        // 100 one-packet PES on the audio PID: 100 packets, so 5 intervals.
+        for i in 0..100u64 {
+            let pts = ClockTime::from_millis(i * 20);
+            ts.extend(mux.write_pes(AUDIO, &[0xAA; 100], Some(pts), None).unwrap());
+        }
+        let pats = pat_count(&ts);
+        assert!(
+            (5..=6).contains(&pats),
+            "100 packets at an interval of 20 is five or six tables, not {pats}"
+        );
+    }
+
+    /// A PES shorter than one packet, on a packet that also carries a PCR. The
+    /// space left over must be adaptation-field stuffing: it used to be 0xFF
+    /// written after the payload, which made it part of the access unit.
+    #[test]
+    fn a_short_pes_with_a_pcr_does_not_grow_a_tail() {
+        let mut mux = av_mux(0);
+        let au = [0, 0, 0, 1, 0x41, 0x9A, 0x00, 0x10];
+        let ts = mux
+            .write_pes(VIDEO, &au, Some(ClockTime::from_millis(40)), None)
+            .unwrap();
+
+        let video: Vec<_> = packets(&ts)
+            .into_iter()
+            .filter(|p| p.pid == VIDEO)
+            .collect();
+        assert_eq!(video.len(), 1);
+        assert_eq!(video[0].flags.map(|f| f & 0x10), Some(0x10), "PCR flag");
+        assert_eq!(
+            elementary(&ts, VIDEO),
+            au,
+            "the access unit must come back byte for byte"
+        );
+    }
+
+    /// Every stuffing length from none to a whole packet, with and without a
+    /// PCR in the same packet: the elementary stream always round-trips.
+    #[test]
+    fn stuffing_never_reaches_the_payload_at_any_length() {
+        for len in 1..=400usize {
+            let mut mux = av_mux(0);
+            let au: Vec<u8> = (0..len).map(|i| (i % 250) as u8).collect();
+            // Video carries the PCR; audio never does.
+            for pid in [VIDEO, AUDIO] {
+                let ts = mux
+                    .write_pes(pid, &au, Some(ClockTime::from_millis(40)), None)
+                    .unwrap();
+                assert_eq!(elementary(&ts, pid), au, "pid {pid}, {len} bytes");
+            }
+        }
+    }
+
+    /// Zero is a time. The first access unit of a stream that starts at zero
+    /// used to go out with no PTS, and so with no PCR either.
+    #[test]
+    fn an_access_unit_at_zero_has_a_pts_and_a_pcr() {
+        use crate::metadata::Metadata;
+
+        let video = Metadata::from_pts(ClockTime::ZERO);
+        assert_eq!(
+            pes_timestamps(&video, true),
+            (Some(ClockTime::ZERO), None),
+            "a default DTS of zero is not a decode time"
+        );
+
+        let mut mux = av_mux(0);
+        let ts = mux
+            .write_pes(VIDEO, &[0, 0, 0, 1, 0x65], Some(ClockTime::ZERO), None)
+            .unwrap();
+        let first = packets(&ts).into_iter().find(|p| p.pid == VIDEO).unwrap();
+        assert_eq!(first.flags.map(|f| f & 0x10), Some(0x10), "PCR at zero");
+        assert_eq!(first.payload[7] & 0x80, 0x80, "PTS flag in the PES header");
+        assert_eq!(mux.stats().pcr_count, 1);
+    }
+
+    /// A data track keeps "zero means unstamped" — asynchronous KLV is a PES
+    /// with no PTS, and an unstamped buffer is indistinguishable from one at
+    /// zero.
+    #[test]
+    fn an_unstamped_data_buffer_stays_asynchronous() {
+        use crate::metadata::Metadata;
+
+        assert_eq!(pes_timestamps(&Metadata::new(), false), (None, None));
+        let stamped = Metadata::from_pts(ClockTime::from_millis(80));
+        assert_eq!(
+            pes_timestamps(&stamped, false),
+            (Some(ClockTime::from_millis(80)), None)
+        );
+    }
+
+    /// A DTS is written when the stream reorders, and only then.
+    #[test]
+    fn a_dts_is_written_only_when_it_differs() {
+        use crate::metadata::Metadata;
+
+        let pts = ClockTime::from_millis(120);
+        let same = Metadata::from_pts(pts).with_dts(pts);
+        assert_eq!(pes_timestamps(&same, true), (Some(pts), None));
+
+        let earlier = ClockTime::from_millis(40);
+        let reordered = Metadata::from_pts(pts).with_dts(earlier);
+        assert_eq!(pes_timestamps(&reordered, true), (Some(pts), Some(earlier)));
+    }
+
+    /// The whole point of #344 at this layer: with head-only PSI (the default)
+    /// a video entry point still gets PAT, PMT and a PCR in front of it, and
+    /// says so in its adaptation field.
+    #[test]
+    fn a_video_entry_point_is_led_by_the_tables_and_announced() {
+        let mut mux = av_mux(0);
+        let mut head = Vec::new();
+        for i in 0..5u64 {
+            let pts = ClockTime::from_millis(i * 10);
+            head.extend(
+                mux.write_pes(VIDEO, &[0, 0, 0, 1, 0x41], Some(pts), None)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(pat_count(&head), 1, "head-only PSI: one table, at the head");
+        let pcrs_before = mux.stats().pcr_count;
+
+        // 10 ms after the last PCR: the 40 ms interval alone would not send one.
+        let ts = mux
+            .write_pes_with(
+                VIDEO,
+                &[0, 0, 0, 1, 0x65],
+                Some(ClockTime::from_millis(50)),
+                None,
+                PesOptions::random_access(),
+            )
+            .unwrap();
+        let p = packets(&ts);
+        assert_eq!(p[0].pid, 0, "PAT first");
+        assert_eq!(p[1].pid, PMT_PID_DEFAULT, "then PMT");
+        assert_eq!(p[2].pid, VIDEO);
+        assert!(p[2].pusi);
+        let flags = p[2].flags.expect("an adaptation field with flags");
+        assert_eq!(flags & 0x40, 0x40, "random_access_indicator");
+        assert_eq!(flags & 0x10, 0x10, "a PCR, whatever the interval says");
+        assert_eq!(mux.stats().pcr_count, pcrs_before + 1);
+        assert_eq!(elementary(&ts, VIDEO), [0, 0, 0, 1, 0x65]);
+    }
+
+    /// Audio entry points are announced but do not drag the tables along —
+    /// every audio frame is one.
+    #[test]
+    fn an_audio_entry_point_does_not_repeat_the_tables() {
+        let mut mux = av_mux(0);
+        let mut ts = Vec::new();
+        for i in 0..10u64 {
+            let pts = ClockTime::from_millis(i * 21);
+            ts.extend(
+                mux.write_pes_with(
+                    AUDIO,
+                    &[0xFF; 64],
+                    Some(pts),
+                    None,
+                    PesOptions::random_access(),
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(pat_count(&ts), 1);
+        for p in packets(&ts).into_iter().filter(|p| p.pid == AUDIO) {
+            assert_eq!(p.flags.map(|f| f & 0x40), Some(0x40));
+        }
+        assert_eq!(elementary(&ts, AUDIO), [0xFF; 640]);
+    }
+
+    /// The PCR follows the decode clock. With reordering the PTS leads the
+    /// DTS, and a PCR taken from it tells the receiver the frame is late.
+    #[test]
+    fn the_pcr_is_the_decode_time() {
+        let mut mux = av_mux(0);
+        let ts = mux
+            .write_pes(
+                VIDEO,
+                &[0, 0, 0, 1, 0x41],
+                Some(ClockTime::from_millis(200)),
+                Some(ClockTime::from_millis(100)),
+            )
+            .unwrap();
+        let p = ts
+            .as_chunks::<TS_PACKET_SIZE>()
+            .0
+            .iter()
+            .find(|p| (u16::from(p[1] & 0x1F) << 8 | u16::from(p[2])) == VIDEO)
+            .unwrap();
+        let base = (u64::from(p[6]) << 25)
+            | (u64::from(p[7]) << 17)
+            | (u64::from(p[8]) << 9)
+            | (u64::from(p[9]) << 1)
+            | (u64::from(p[10]) >> 7);
+        assert_eq!(base, 100 * 90, "100 ms in 90 kHz ticks");
     }
 }
