@@ -1973,6 +1973,7 @@ impl Executor {
                     link.policy,
                     node_name(pipeline, child_id),
                     flow,
+                    link.order,
                 );
             }
             self.build_channels(pipeline, child_id, network);
@@ -2023,6 +2024,7 @@ impl Executor {
                         link.policy,
                         node_name(pipeline, child_id),
                         flow,
+                        link.order,
                     );
                 }
                 self.build_channels_for_async(
@@ -2413,11 +2415,15 @@ impl Executor {
                 let inputs_by_pad = channels.take_inputs_by_pad(node_id);
                 let outputs = channels.take_outputs(node_id);
                 let bus = pipeline.bus_handle().for_element(&node_name);
+                // Resolved here rather than in the task: a link to a pad the
+                // muxer does not have is a graph error, and `start()` is the
+                // last place that can still return one (#351).
+                let inputs = MuxInputs::resolve(&node_name, &element.mux_pads(), inputs_by_pad)?;
                 spawn_muxer_task(
                     node_name,
                     node_id,
                     element,
-                    inputs_by_pad,
+                    inputs,
                     outputs,
                     events_clone,
                     probes,
@@ -2733,6 +2739,13 @@ struct InputBranch {
     /// pipeline-wide counter — a seek on one chain cannot shed an innocent
     /// sibling chain's in-flight buffers.
     producer_epoch: Arc<AtomicU64>,
+    /// Where this link falls in the order the pipeline's links were made
+    /// ([`Link::order`]). The channel network is built by walking the graph
+    /// from the sources, so the order of a node's branches is the order its
+    /// *parents were visited* — which says nothing about which link the
+    /// application made first. A muxer's positional inputs are assigned by
+    /// this instead (#351).
+    link_order: u64,
 }
 
 impl InputBranch {
@@ -2808,25 +2821,103 @@ impl InputBranch {
 /// not the dropped future — so losing the select loses nothing. A waker
 /// left registered by an abandoned poll can only re-wake this same task.
 struct MuxInputs {
-    /// Live branches with their pad names. Retired (swap_remove) on
+    /// Live branches, each with the muxer pad its link resolved to (`None`
+    /// for a muxer that declares no pads). Retired (swap_remove) on
     /// EOS/error/close; order across branches carries no guarantee, only
     /// per-branch FIFO does.
-    branches: Vec<(String, InputBranch)>,
+    branches: Vec<(Option<usize>, InputBranch)>,
     /// Fairness cursor: polling starts here.
     next: usize,
 }
 
 impl MuxInputs {
-    fn new(inputs_by_pad: HashMap<String, Vec<InputBranch>>) -> Self {
-        let branches = inputs_by_pad
-            .into_iter()
-            .flat_map(|(pad, rxs)| rxs.into_iter().map(move |rx| (pad.clone(), rx)))
-            .collect();
-        Self { branches, next: 0 }
+    /// Resolve every input link of a muxer to one of the pads it declared
+    /// (#351).
+    ///
+    /// - A link whose sink pad **names** a declared pad goes to it.
+    /// - Links on the default `"sink"` pad — what a plain
+    ///   `pipeline.link(src, mux)` creates — take the pads no link named, in
+    ///   link order.
+    /// - Anything else is an error, here, at `start()`: a pad name the muxer
+    ///   does not have, or more positional links than pads left. Both used to
+    ///   surface as a failure on some later buffer, if at all.
+    ///
+    /// `pads` empty means the muxer does not tell its inputs apart; every
+    /// branch resolves to `None` and is driven through plain `process`.
+    fn resolve(
+        node: &str,
+        pads: &[String],
+        inputs_by_pad: HashMap<String, Vec<InputBranch>>,
+    ) -> Result<Self> {
+        const DEFAULT_PAD: &str = "sink";
+
+        if pads.is_empty() {
+            let branches = inputs_by_pad
+                .into_values()
+                .flatten()
+                .map(|rx| (None, rx))
+                .collect();
+            return Ok(Self { branches, next: 0 });
+        }
+
+        let pad_list = pads.join(", ");
+        let mut claimed = vec![false; pads.len()];
+        let mut branches = Vec::new();
+        let mut positional = Vec::new();
+        for (name, rxs) in inputs_by_pad {
+            match pads.iter().position(|p| *p == name) {
+                // One pad, one stream. Two links into the same named pad
+                // would interleave two elementary streams on one track, and
+                // the first to end would close the pad on the other.
+                Some(_) if rxs.len() > 1 => {
+                    return Err(Error::Pipeline(format!(
+                        "muxer '{node}': {} inputs are linked to its sink pad '{name}' — \
+                         a pad takes one (its pads: {pad_list})",
+                        rxs.len()
+                    )));
+                }
+                Some(index) => {
+                    claimed[index] = true;
+                    branches.extend(rxs.into_iter().map(|rx| (Some(index), rx)));
+                }
+                None if name == DEFAULT_PAD => positional = rxs,
+                // `link_pads` refuses a pad the node does not have, so this
+                // is unreachable through the public API today; it is the
+                // backstop for a pad list that changed after the link.
+                None => {
+                    return Err(Error::Pipeline(format!(
+                        "muxer '{node}' has no sink pad '{name}' (its pads: {pad_list})"
+                    )));
+                }
+            }
+        }
+
+        // The order the links were *made*, not the order the graph walk
+        // happened to reach their sources in.
+        positional.sort_by_key(|rx| rx.link_order);
+        let inputs = branches.len() + positional.len();
+        let mut free = (0..pads.len()).filter(|i| !claimed[*i]);
+        for rx in positional {
+            let index = free.next().ok_or_else(|| {
+                Error::Pipeline(format!(
+                    "muxer '{node}' has {} sink pad(s) ({pad_list}) but {inputs} inputs \
+                     are linked to it",
+                    pads.len()
+                ))
+            })?;
+            branches.push((Some(index), rx));
+        }
+
+        Ok(Self { branches, next: 0 })
     }
 
     fn len(&self) -> usize {
         self.branches.len()
+    }
+
+    /// The muxer pad branch `idx` feeds. Valid until that branch retires.
+    fn pad(&self, idx: usize) -> Option<usize> {
+        self.branches[idx].0
     }
 
     /// `Ready(Some((idx, msg)))` for one branch's message (`msg == None` =
@@ -3219,6 +3310,21 @@ async fn hybrid_process(
     }
 }
 
+/// One muxer input, on the pad its link resolved to; `None` is the pad-less
+/// path for a muxer that declared no pads.
+async fn hybrid_process_mux(
+    mut element: &mut DynAsyncElement<'static>,
+    inline: bool,
+    pad: Option<usize>,
+    input: Buffer,
+) -> Result<Option<Buffer>> {
+    match (pad, inline) {
+        (Some(pad), true) => element.process_mux_inline(pad, input),
+        (Some(pad), false) => element.process_mux(pad, input).await,
+        (None, _) => hybrid_process(element, inline, Some(input)).await,
+    }
+}
+
 async fn hybrid_process_source(
     mut element: &mut DynAsyncElement<'static>,
     inline: bool,
@@ -3312,6 +3418,7 @@ impl ChannelNetwork {
         policy: LinkPolicy,
         sink_name: String,
         flow: Option<Arc<LinkFlowMonitor>>,
+        link_order: u64,
     ) {
         self.channels
             .insert((src, src_pad.clone(), sink, sink_pad.clone()));
@@ -3332,6 +3439,7 @@ impl ChannelNetwork {
                 rx,
                 flow,
                 producer_epoch,
+                link_order,
             });
     }
 
@@ -5716,7 +5824,7 @@ fn spawn_muxer_task(
     name: String,
     node_id: NodeId,
     mut element: Box<DynAsyncElement<'static>>,
-    inputs_by_pad: HashMap<String, Vec<InputBranch>>,
+    mut inputs: MuxInputs,
     outputs: Vec<OutputBranch>,
     events: EventSender,
     probe_registry: ProbeRegistry,
@@ -5754,8 +5862,6 @@ fn spawn_muxer_task(
         // predecessor re-armed a `recv_one` future into a `FuturesUnordered`
         // per received message — one `Arc<Task>` allocation per buffer per
         // branch, the last per-buffer allocation on the data path.
-        let mut inputs = MuxInputs::new(inputs_by_pad);
-
         let total = inputs.len();
         let mut eos_count = 0;
         // Flushes are counted across inputs like EOS: FlushStart forwards on
@@ -5824,6 +5930,8 @@ fn spawn_muxer_task(
                 // drained FuturesUnordered before it.
                 break;
             };
+            // Read before the branch can retire: `idx` names it only until then.
+            let pad = inputs.pad(idx);
             // A branch that just ended (EOS, error, closed) stops being
             // polled; live branches simply stay in the set.
             if !matches!(msg, Some(Message::Buffer(..) | Message::Event(_))) {
@@ -5852,7 +5960,7 @@ fn spawn_muxer_task(
                     tracers.notify_buffer(&name, &buffer);
                     let result = guard(
                         &name,
-                        hybrid_process(&mut element, inline_dispatch, Some(buffer)),
+                        hybrid_process_mux(&mut element, inline_dispatch, pad, buffer),
                     )
                     .await;
                     tracers.notify_buffer_processed(&name);
@@ -5933,6 +6041,13 @@ fn spawn_muxer_task(
                     break;
                 }
                 Some(Message::Eos) | None => {
+                    // The muxer hears about each pad as it ends, not only
+                    // about the last one: one that waits on a required pad
+                    // would otherwise sit on its other inputs until the whole
+                    // run was over (#351).
+                    if let Some(pad) = pad {
+                        element.mux_pad_ended(pad);
+                    }
                     eos_count += 1;
                     if eos_count >= total {
                         // Flush any remaining data from final processing

@@ -18,11 +18,12 @@
 //!
 //! // In a pipeline
 //! let mut pipeline = Pipeline::new();
-//! let mux = pipeline.add_node("mux", DynAsyncElement::new_box(MuxerAdapter::new(mux_element)));
+//! let mux = pipeline.add_muxer("mux", mux_element);
 //!
-//! // Link multiple inputs
+//! // Link each input to the pad of the track it carries…
 //! pipeline.link_pads(video_encoder, "src", mux, "video_0")?;
 //! pipeline.link_pads(klv_source, "src", mux, "data_0")?;
+//! // …or use plain `link`, which fills the pads in track order.
 //! ```
 
 use crate::buffer::{Buffer, MemoryHandle};
@@ -386,6 +387,21 @@ impl Muxer for TsMuxElement {
 
     fn on_pad_added(&mut self, callback: PadAddedCallback) {
         self.pad_added_callback = Some(callback);
+    }
+
+    /// `video_0`, `audio_0`, `data_0`, … — the names the type docs give, and
+    /// what `pipeline.link_pads(encoder, "src", mux, "audio_0")` matches.
+    fn pad_name(&self, pad: PadId) -> String {
+        self.sync
+            .pad_info(pad)
+            .map(|info| info.name.clone())
+            .unwrap_or_else(|| format!("sink_{}", pad.0))
+    }
+
+    /// Without this a required pad that ends early — video, in strict sync —
+    /// holds every other input until the whole run is over (#351).
+    fn input_ended(&mut self, pad: PadId) {
+        self.sync.set_eos(pad);
     }
 
     fn flush(&mut self) -> Result<Option<Buffer>> {

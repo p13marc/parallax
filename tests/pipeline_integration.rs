@@ -930,7 +930,9 @@ fn test_plugin_abi_version() {
     //     it has no arm for
     // 15: ExecutionHints lost its isolation fields (#322) — returned by value
     //     from execution_hints(), so its layout is part of the vtable contract
-    assert_eq!(PARALLAX_ABI_VERSION, 15);
+    // 16: AsyncElementDyn::{mux_pads, process_mux, process_mux_inline,
+    //     mux_pad_ended} (#351) — per-pad muxer input
+    assert_eq!(PARALLAX_ABI_VERSION, 16);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.

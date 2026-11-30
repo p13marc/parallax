@@ -1755,6 +1755,27 @@ pub trait Muxer: Send {
     fn handle_upstream_event(&mut self, _event: &Event) -> EventResult {
         EventResult::NotHandled
     }
+
+    /// The link-level name of an input pad — the mirror of
+    /// [`Demuxer::pad_name`].
+    ///
+    /// `pipeline.link_pads(src, "src", mux, name)` delivers to the pad that
+    /// answers `name` here; a plain `pipeline.link(src, mux)` takes the next
+    /// pad of [`inputs`](Self::inputs) that no link named. The default is
+    /// `sink_{n}`; muxers with semantic pads override it (`"video_0"`,
+    /// `"audio_0"`).
+    fn pad_name(&self, pad: PadId) -> String {
+        format!("sink_{}", pad.0)
+    }
+
+    /// An input pad reached end of stream; no more [`mux`](Self::mux) calls
+    /// will name it.
+    ///
+    /// A muxer that waits on a pad before it emits — a required video track
+    /// in strict sync — has to hear this, or it keeps waiting on a stream
+    /// that is over while its other inputs queue up behind it. Default:
+    /// ignore, for muxers that never wait.
+    fn input_ended(&mut self, _pad: PadId) {}
 }
 
 // ============================================================================
@@ -1842,6 +1863,13 @@ pub trait AsyncElementDyn {
     fn process_demux_inline(&mut self, _input: Option<Buffer>) -> Result<DemuxResult> {
         Err(crate::error::Error::Element(
             "process_demux_inline called on an async element".into(),
+        ))
+    }
+
+    /// Synchronous fast path for [`process_mux`](Self::process_mux).
+    fn process_mux_inline(&mut self, _pad: usize, _input: Buffer) -> Result<Option<Buffer>> {
+        Err(crate::error::Error::Element(
+            "process_mux_inline called on an async element".into(),
         ))
     }
 
@@ -1953,6 +1981,52 @@ pub trait AsyncElementDyn {
     ) -> impl std::future::Future<Output = Result<DemuxResult>> + Send {
         async { Ok(DemuxResult::Eos) }
     }
+
+    /// The sink pads a muxer declares, by link-level name, in order.
+    ///
+    /// Snapshotted at start, where the executor resolves every input link to
+    /// an index into this list: a link that names a pad goes to it, and the
+    /// plain `link()` ones take the pads no link named, in the order the
+    /// links were made. Two inputs on one named pad, or more inputs than
+    /// pads, fail `start()` rather than some later buffer. Empty (the
+    /// default) means the element takes its inputs without regard to which
+    /// link they came down, and it is driven through plain
+    /// [`process`](Self::process).
+    ///
+    /// ABI 16, together with [`process_mux`](Self::process_mux),
+    /// [`process_mux_inline`](Self::process_mux_inline) and
+    /// [`mux_pad_ended`](Self::mux_pad_ended).
+    fn mux_pads(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Process one input of a muxer, **keeping the pad it arrived on**
+    /// (#351).
+    ///
+    /// `pad` indexes [`mux_pads`](Self::mux_pads). Only `ElementType::Muxer`
+    /// nodes that declared pads are driven through this — `process` has no
+    /// pad argument, and the adapter used to fill the gap with a counter per
+    /// *buffer*, so a muxer that read its `PadId` saw a new pad on every
+    /// call. The mirror of [`process_demux`](Self::process_demux).
+    ///
+    /// Default implementation errors; [`MuxerAdapter`] overrides it.
+    fn process_mux(
+        &mut self,
+        _pad: usize,
+        _input: Buffer,
+    ) -> impl std::future::Future<Output = Result<Option<Buffer>>> + Send {
+        async {
+            Err(crate::error::Error::Element(
+                "process_mux called on an element that declared no mux pads".into(),
+            ))
+        }
+    }
+
+    /// A muxer input pad reached end of stream — see [`Muxer::input_ended`].
+    ///
+    /// Called once per input link as it ends, before the muxer's final
+    /// flush. Default: ignore.
+    fn mux_pad_ended(&mut self, _pad: usize) {}
 
     /// Seek format conversions this element performs on the way upstream.
     ///
@@ -2333,6 +2407,24 @@ impl<T: SyncElement + 'static> SendAsyncElementDyn for SyncElementAdapter<T> {
 // Adapters for Sync Elements -> AsyncElementDyn
 // ============================================================================
 
+/// Take a slot from a source's own arena, reclaiming released ones first if
+/// none is free.
+///
+/// [`SharedArena::acquire`](crate::memory::SharedArena::acquire) hands out
+/// only slots that are *free*; a slot a consumer dropped is *released* — it
+/// waits in the arena's release queue until the owner calls `reclaim`. The
+/// source adapters used to call `acquire` alone, so an arena-backed source
+/// produced exactly `slot_count` buffers and then saw an exhausted arena for
+/// the rest of the run (#351 found it: its example could not get past its
+/// eighth frame). Reclaiming only on a miss keeps the common case — a free
+/// slot on the first scan — exactly as cheap as it was.
+fn acquire_reclaiming(arena: &crate::memory::SharedArena) -> Option<crate::memory::SharedSlotRef> {
+    arena.acquire().or_else(|| {
+        arena.reclaim();
+        arena.acquire()
+    })
+}
+
 /// Wrapper to adapt a sync [`Source`] to [`AsyncElementDyn`].
 ///
 /// Sync sources run directly in the async context without blocking,
@@ -2448,7 +2540,7 @@ impl<S: Source + Send + 'static> SendAsyncElementDyn for SourceAdapter<S> {
             // Pool-aware path: source can use ctx.acquire_buffer() or we provide a slot
             if let Some(arena) = &self.arena {
                 // Have both pool and arena - provide slot and pool access
-                if let Some(slot) = arena.acquire() {
+                if let Some(slot) = acquire_reclaiming(arena) {
                     let mut ctx = ProduceContext::with_pool(slot, pool.as_ref());
                     match self.inner.produce(&mut ctx)? {
                         ProduceResult::Produced(n) => Ok(Some(ctx.finalize(n))),
@@ -2482,7 +2574,7 @@ impl<S: Source + Send + 'static> SendAsyncElementDyn for SourceAdapter<S> {
             }
         } else if let Some(arena) = &self.arena {
             // Arena-only path (legacy)
-            if let Some(slot) = arena.acquire() {
+            if let Some(slot) = acquire_reclaiming(arena) {
                 let mut ctx = ProduceContext::new(slot);
                 match self.inner.produce(&mut ctx)? {
                     ProduceResult::Produced(n) => Ok(Some(ctx.finalize(n))),
@@ -2546,7 +2638,7 @@ impl<S: Source + Send + 'static> SendAsyncElementDyn for SourceAdapter<S> {
         // This implementation properly distinguishes WouldBlock from Eos
         if let Some(pool) = &self.pool {
             if let Some(arena) = &self.arena {
-                if let Some(slot) = arena.acquire() {
+                if let Some(slot) = acquire_reclaiming(arena) {
                     let mut ctx = ProduceContext::with_pool(slot, pool.as_ref());
                     configure_clock(&mut ctx);
                     match self.inner.produce(&mut ctx)? {
@@ -2580,7 +2672,7 @@ impl<S: Source + Send + 'static> SendAsyncElementDyn for SourceAdapter<S> {
                 }
             }
         } else if let Some(arena) = &self.arena {
-            if let Some(slot) = arena.acquire() {
+            if let Some(slot) = acquire_reclaiming(arena) {
                 let mut ctx = ProduceContext::new(slot);
                 configure_clock(&mut ctx);
                 match self.inner.produce(&mut ctx)? {
@@ -3212,7 +3304,7 @@ impl<S: AsyncSource + Send + 'static> SendAsyncElementDyn for AsyncSourceAdapter
     async fn process(&mut self, _input: Option<Buffer>) -> Result<Option<Buffer>> {
         // Try to acquire a slot from the arena for the ProduceContext
         if let Some(arena) = &self.arena {
-            if let Some(slot) = arena.acquire() {
+            if let Some(slot) = acquire_reclaiming(arena) {
                 let mut ctx = ProduceContext::new(slot);
                 match self.inner.produce(&mut ctx).await? {
                     ProduceResult::Produced(n) => Ok(Some(ctx.finalize(n))),
@@ -3271,7 +3363,7 @@ impl<S: AsyncSource + Send + 'static> SendAsyncElementDyn for AsyncSourceAdapter
 
         // This implementation properly distinguishes WouldBlock from Eos
         if let Some(arena) = &self.arena {
-            if let Some(slot) = arena.acquire() {
+            if let Some(slot) = acquire_reclaiming(arena) {
                 let mut ctx = ProduceContext::new(slot);
                 configure_clock(&mut ctx);
                 match self.inner.produce(&mut ctx).await? {
@@ -3753,13 +3845,21 @@ impl<D: Demuxer + Send + 'static> SendAsyncElementDyn for DemuxerAdapter<D> {
 /// Wrapper to adapt a [`Muxer`] to [`AsyncElementDyn`].
 ///
 /// Muxers accept buffers from multiple input pads and combine them into a single output.
-/// The adapter tracks which pad buffers come from based on buffer metadata.
 ///
-/// # Note
+/// # Pads
 ///
-/// Since the standard `process()` interface doesn't carry pad information,
-/// muxers used through this adapter will receive all inputs on PadId(0).
-/// For proper multi-pad muxing, use the executor's native muxer support.
+/// The adapter publishes the muxer's [`inputs`](Muxer::inputs) as
+/// [`mux_pads`](AsyncElementDyn::mux_pads), named by
+/// [`Muxer::pad_name`]; the executor resolves each input link to one of them
+/// at start and delivers every buffer through
+/// [`process_mux`](AsyncElementDyn::process_mux) with that pad. A muxer whose
+/// `inputs()` is empty is driven through plain `process` instead and sees
+/// every buffer on `PadId(0)`.
+///
+/// Before #351 there was no `process_mux`, and this adapter numbered the
+/// *buffers*: the first arrived on `PadId(0)`, the second on `PadId(1)`, and
+/// so on forever — so a muxer that looked at its pad failed on the second
+/// buffer of any pipeline.
 ///
 /// # Example
 ///
@@ -3774,17 +3874,27 @@ impl<D: Demuxer + Send + 'static> SendAsyncElementDyn for DemuxerAdapter<D> {
 /// ```
 pub struct MuxerAdapter<M: Muxer> {
     inner: M,
-    /// Counter to generate pad IDs from input order.
-    input_counter: u32,
 }
 
 impl<M: Muxer> MuxerAdapter<M> {
     /// Create a new muxer adapter.
     pub fn new(muxer: M) -> Self {
-        Self {
-            inner: muxer,
-            input_counter: 0,
-        }
+        Self { inner: muxer }
+    }
+
+    /// The muxer's own id for the `index`-th pad it declared.
+    fn pad_id(&self, index: usize) -> Result<PadId> {
+        self.inner
+            .inputs()
+            .get(index)
+            .map(|(pad, _)| *pad)
+            .ok_or_else(|| {
+                crate::error::Error::Element(format!(
+                    "{}: no input pad #{index} (it declares {})",
+                    self.inner.name(),
+                    self.inner.inputs().len()
+                ))
+            })
     }
 
     /// Get a reference to the inner muxer.
@@ -3824,18 +3934,36 @@ impl<M: Muxer + Send + 'static> SendAsyncElementDyn for MuxerAdapter<M> {
 
     fn process_inline(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
         match input {
-            Some(buffer) => {
-                // When used through the generic adapter, we don't have pad info
-                // Use a simple counter as pad ID
-                let pad = PadId(self.input_counter);
-                self.input_counter = self.input_counter.wrapping_add(1);
-
-                self.inner.mux(MuxerInput::new(pad, buffer))
-            }
+            // The pad-less path: only taken for a muxer that declared no
+            // pads, which by construction cannot tell them apart.
+            Some(buffer) => self.inner.mux(MuxerInput::new(PadId(0), buffer)),
             None => {
                 // EOS - flush the muxer
                 self.inner.flush()
             }
+        }
+    }
+
+    fn mux_pads(&self) -> Vec<String> {
+        self.inner
+            .inputs()
+            .iter()
+            .map(|(pad, _)| self.inner.pad_name(*pad))
+            .collect()
+    }
+
+    fn process_mux_inline(&mut self, pad: usize, input: Buffer) -> Result<Option<Buffer>> {
+        let pad = self.pad_id(pad)?;
+        self.inner.mux(MuxerInput::new(pad, input))
+    }
+
+    async fn process_mux(&mut self, pad: usize, input: Buffer) -> Result<Option<Buffer>> {
+        SendAsyncElementDyn::process_mux_inline(self, pad, input)
+    }
+
+    fn mux_pad_ended(&mut self, pad: usize) {
+        if let Ok(pad) = self.pad_id(pad) {
+            self.inner.input_ended(pad);
         }
     }
 

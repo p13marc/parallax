@@ -539,5 +539,12 @@ use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxT
 let config = TsMuxConfig::new()
     .add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video())
     .add_track(TsMuxTrack::new(257, TsMuxStreamType::Klv).private_data());
-let mut mux = TsMuxElement::new(config)?;
+let mux = pipeline.add_muxer("tsmux", TsMuxElement::new(config)?);
+
+// Each input goes to the pad of the track it carries. The names are the
+// muxer's own (`Muxer::pad_name`): video_0, audio_0, data_0, …
+pipeline.link_pads(encoder, "src", mux, "video_0")?;
+pipeline.link_pads(klv_src, "src", mux, "data_0")?;
 ```
+
+Plain `pipeline.link(src, mux)` works too: those links take the pads no link named, in the order the links were made. A pad name the muxer does not declare is refused by `link_pads`, with the pads it does have; more plain links than pads is refused at `start()`. A muxer hears about each input's end as it happens (`Muxer::input_ended`), so one that waits on a required pad releases its other inputs when that pad ends rather than when the run does.

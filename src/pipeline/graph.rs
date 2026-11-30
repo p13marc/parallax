@@ -427,6 +427,18 @@ pub struct Link {
     /// Shared flow state the executor drives from channel occupancy.
     /// Created by [`Pipeline::monitor_link`]; `None` = unmonitored.
     pub(crate) flow_state: Option<crate::pipeline::flow::FlowStateHandle>,
+    /// Where this link falls in the order the application made its links.
+    ///
+    /// A muxer's plain `link()` inputs take its pads in this order (#351).
+    /// Neither thing the graph already has will do. The executor reaches a
+    /// muxer's inputs by walking from the sources, so it sees them in
+    /// parent-visit order. And the edge index, which does count up as links
+    /// are made, is not stable: `remove_edge` moves the last edge into the
+    /// freed slot, and converter insertion removes an edge and adds its
+    /// replacements at the end — so one auto-inserted `videoconvert` in front
+    /// of a muxer would have swapped its inputs. The link that replaces a
+    /// spliced one inherits this.
+    pub(crate) order: u64,
 }
 
 impl Default for Link {
@@ -438,6 +450,7 @@ impl Default for Link {
             capacity: None,
             watermarks: None,
             flow_state: None,
+            order: 0,
         }
     }
 }
@@ -492,6 +505,8 @@ pub struct Pipeline {
     state: PipelineState,
     /// Auto-incrementing counter for anonymous node names.
     name_counter: u64,
+    /// The next [`Link::order`] to hand out.
+    link_counter: u64,
     /// Negotiation results (populated after negotiate() is called).
     negotiation: Option<NegotiationResult>,
     /// Pipeline-level buffer pool for sources.
@@ -513,6 +528,11 @@ pub struct Pipeline {
     tracer_registry: TracerRegistry,
 }
 
+/// A node's pads by name, for an error that has to say what *would* work.
+fn pad_list(pads: &[Pad]) -> String {
+    pads.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
+}
+
 impl Pipeline {
     /// Create a new empty pipeline.
     pub fn new() -> Self {
@@ -523,6 +543,7 @@ impl Pipeline {
             construction_errors: Vec::new(),
             state: PipelineState::Suspended,
             name_counter: 0,
+            link_counter: 0,
             negotiation: None,
             converter_policy: ConverterPolicy::default(),
             clock: PipelineClock::system(),
@@ -543,6 +564,7 @@ impl Pipeline {
             construction_errors: Vec::new(),
             state: PipelineState::Suspended,
             name_counter: 0,
+            link_counter: 0,
             negotiation: None,
             converter_policy: ConverterPolicy::default(),
             clock: PipelineClock::new(clock),
@@ -1278,15 +1300,47 @@ impl Pipeline {
     /// [`MuxerAdapter`](crate::element::MuxerAdapter). Use this for
     /// N-to-1 elements implementing [`Muxer`](crate::element::Muxer),
     /// e.g. `TsMuxElement`.
+    ///
+    /// Each input is delivered on the pad its link resolves to (#351):
+    ///
+    /// ```rust,ignore
+    /// let mux = pipeline.add_muxer("mux", TsMuxElement::new(config)?);
+    /// // By name — the names are the muxer's (`Muxer::pad_name`)…
+    /// pipeline.link_pads(video_enc, "src", mux, "video_0")?;
+    /// pipeline.link_pads(audio_enc, "src", mux, "audio_0")?;
+    /// // …or plain `link`, which takes the pads no link named, in link order.
+    /// ```
+    ///
+    /// A pad name the muxer does not declare is refused by `link_pads`; more
+    /// plain links than pads is refused at `start()`.
     pub fn add_muxer<M: crate::element::Muxer + Send + 'static>(
         &mut self,
         name: impl Into<String>,
         muxer: M,
     ) -> NodeId {
-        self.add_node(
+        // Mirror of `add_demuxer`: register the declared pads under their
+        // link names so `link_pads(.., mux, "audio_0")` validates. The default
+        // "sink" pad stays — it is what plain `link()` attaches to.
+        let pad_names: Vec<String> = muxer
+            .inputs()
+            .iter()
+            .map(|(pad, _)| muxer.pad_name(*pad))
+            .collect();
+        let id = self.add_node(
             name,
             DynAsyncElement::new_box(crate::element::MuxerAdapter::new(muxer)),
-        )
+        );
+        if let Some(node) = self.get_node_mut(id) {
+            for pad_name in pad_names {
+                if pad_name != "sink" {
+                    node.add_input_pad(crate::element::Pad::new(
+                        pad_name,
+                        crate::element::PadDirection::Input,
+                    ));
+                }
+            }
+        }
+        id
     }
 
     /// Add a demuxer element (1 input → N outputs) to the pipeline.
@@ -1502,8 +1556,10 @@ impl Pipeline {
 
         if !src_node.output_pads.iter().any(|p| p.name() == src_pad) {
             return Err(Error::Pipeline(format!(
-                "source node '{}' has no output pad '{}'",
-                src_node.name, src_pad
+                "source node '{}' has no output pad '{}' (its pads: {})",
+                src_node.name,
+                src_pad,
+                pad_list(&src_node.output_pads)
             )));
         }
 
@@ -1515,8 +1571,10 @@ impl Pipeline {
 
         if !sink_node.input_pads.iter().any(|p| p.name() == sink_pad) {
             return Err(Error::Pipeline(format!(
-                "sink node '{}' has no input pad '{}'",
-                sink_node.name, sink_pad
+                "sink node '{}' has no input pad '{}' (its pads: {})",
+                sink_node.name,
+                sink_pad,
+                pad_list(&sink_node.input_pads)
             )));
         }
 
@@ -1545,6 +1603,8 @@ impl Pipeline {
         // Create the link
         let mut link = Link::with_pads(src_pad, sink_pad).with_policy(policy);
         link.capacity = capacity;
+        link.order = self.link_counter;
+        self.link_counter += 1;
 
         // Add edge (daggy ensures no cycles)
         let edge = self
@@ -2287,12 +2347,13 @@ impl Pipeline {
                 upstream_pad = "src".to_string();
             }
 
+            // The last hop is the one the original sink sees, so it keeps the
+            // original link's place in link order: a converter in front of a
+            // muxer must not change which pad that input lands on (#351).
+            let mut last = Link::with_pads(&upstream_pad, &link.sink_pad);
+            last.order = link.order;
             self.graph
-                .add_edge(
-                    upstream,
-                    sink_idx,
-                    Link::with_pads(&upstream_pad, &link.sink_pad),
-                )
+                .add_edge(upstream, sink_idx, last)
                 .map_err(cycle)?;
         }
 
@@ -3583,6 +3644,72 @@ mod tests {
         // Verify it's gone
         let node = pipeline.get_node(node_id).unwrap();
         assert!(node.get_output_pad("video_0").is_none());
+    }
+
+    /// A muxer's positional inputs follow `Link::order`, and this is why it
+    /// is not the edge index (#351). Removing a link moves the *last* edge
+    /// into the freed index — petgraph's `Graph` is not a stable graph — so
+    /// the link made last can end up with the lowest index.
+    #[test]
+    fn link_order_outlives_the_edge_indices() {
+        use crate::element::{Muxer, MuxerAdapter, MuxerInput, PadAddedCallback, PadId};
+
+        struct TestMuxer(Vec<(PadId, Caps)>);
+        impl Muxer for TestMuxer {
+            fn mux(&mut self, input: MuxerInput) -> Result<Option<Buffer>> {
+                Ok(Some(input.buffer))
+            }
+            fn inputs(&self) -> &[(PadId, Caps)] {
+                &self.0
+            }
+            fn on_pad_added(&mut self, _callback: PadAddedCallback) {}
+        }
+
+        let mut pipeline = Pipeline::new();
+        let source = |pipeline: &mut Pipeline, name: &str| {
+            pipeline.add_node(
+                name,
+                DynAsyncElement::new_box(SourceAdapter::new(TestSource)),
+            )
+        };
+        let spare = source(&mut pipeline, "spare");
+        let spare_sink = pipeline.add_node(
+            "spare-sink",
+            DynAsyncElement::new_box(SinkAdapter::new(TestSink)),
+        );
+        let a = source(&mut pipeline, "a");
+        let b = source(&mut pipeline, "b");
+        let c = source(&mut pipeline, "c");
+        let mux = pipeline.add_node(
+            "mux",
+            DynAsyncElement::new_box(MuxerAdapter::new(TestMuxer(Vec::new()))),
+        );
+
+        // The first link made is the one that will be removed.
+        pipeline.link(spare, spare_sink).unwrap();
+        pipeline.link(a, mux).unwrap();
+        pipeline.link(b, mux).unwrap();
+        pipeline.link(c, mux).unwrap();
+        pipeline.remove_output_pad(spare, "src").unwrap();
+
+        // The hazard, observed: the last link made now has the first index.
+        let by_index: Vec<_> = pipeline
+            .graph
+            .graph()
+            .edge_references()
+            .map(|e| NodeId(e.source()))
+            .collect();
+        assert_eq!(
+            by_index,
+            [c, a, b],
+            "edge indices no longer say who linked first"
+        );
+
+        // `Link::order` still does.
+        let mut by_order = pipeline.parents(mux);
+        by_order.sort_by_key(|(_, link)| link.order);
+        let by_order: Vec<_> = by_order.into_iter().map(|(node, _)| node).collect();
+        assert_eq!(by_order, [a, b, c]);
     }
 
     #[test]

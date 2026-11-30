@@ -287,7 +287,7 @@ let (w, h) = info.wait_for_dimensions(0).await.ok_or("session ended")?;
 
 | Element | Description |
 |---------|-------------|
-| `TsMux` / `TsMuxElement` `[mpeg-ts]` | MPEG-TS muxer (config: `TsMuxConfig`/`TsMuxTrack`/`TsMuxStreamType` incl. H.264, AAC, KLV private data); `TsMuxElement` is the pipeline-ready `Muxer`; helpers `create_av_klv_muxer`, `create_video_klv_muxer` |
+| `TsMux` / `TsMuxElement` `[mpeg-ts]` | MPEG-TS muxer (config: `TsMuxConfig`/`TsMuxTrack`/`TsMuxStreamType` incl. H.264, AAC, KLV private data); `TsMuxElement` is the pipeline-ready `Muxer` (`pipeline.add_muxer`), with one input pad per track named `video_N` / `audio_N` / `data_N` in track order — link by name with `link_pads`, or with plain `link` to fill them in order; helpers `create_av_klv_muxer`, `create_video_klv_muxer` |
 | `TsDemux` `[mpeg-ts]` | MPEG-TS demuxer (programs, elementary streams) |
 | `Mp4Mux` / `Mp4MuxTransform` / `Mp4FileSink` `[mp4-demux]` | MP4 muxing as `Muxer`, transform, or all-in-one file sink; video+audio track configs |
 | `Mp4Demux` `[mp4-demux]` | MP4/MOV demuxer (tracks, samples, codec info) |

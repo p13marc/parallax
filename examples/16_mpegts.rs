@@ -30,6 +30,13 @@ impl Source for VideoSource {
             return Ok(ProduceResult::Eos);
         }
 
+        // The arena is finite and the muxer holds what it has not written
+        // yet: with every slot in flight there is nothing to write into, and
+        // the source says so instead of producing.
+        if !ctx.has_buffer() {
+            return Ok(ProduceResult::WouldBlock);
+        }
+
         // Fake H.264 NAL unit (SPS-like header)
         let nal = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f];
         ctx.output()[..nal.len()].copy_from_slice(&nal);
@@ -53,6 +60,10 @@ impl Source for DataSource {
     fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
         if self.packet >= self.max_packets {
             return Ok(ProduceResult::Eos);
+        }
+
+        if !ctx.has_buffer() {
+            return Ok(ProduceResult::WouldBlock);
         }
 
         // Fake KLV data (MISB key prefix)
@@ -115,9 +126,12 @@ async fn main() -> Result<()> {
     // File sink
     let sink = pipeline.add_async_sink("filesink", FileSink::new(output_path));
 
-    // Link: video and data → mux → file
-    pipeline.link(video_src, muxer)?;
-    pipeline.link(data_src, muxer)?;
+    // Link: video and data → mux → file. Each input goes to the pad of the
+    // track it carries — the names are the muxer's (`video_0`, `data_0`). Two
+    // plain `link()` calls would do the same here, filling the pads in track
+    // order.
+    pipeline.link_pads(video_src, "src", muxer, "video_0")?;
+    pipeline.link_pads(data_src, "src", muxer, "data_0")?;
     pipeline.link(muxer, sink)?;
 
     println!("Muxing 10 video frames + 10 data packets...\n");

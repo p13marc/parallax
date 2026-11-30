@@ -10,6 +10,39 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+The plugin ABI is now **16**.
+
+- **A muxer is told which pad a buffer arrived on** (#351). The executor kept
+  a muxer's inputs per pad and then called `AsyncElementDyn::process`, which
+  has no pad argument; `MuxerAdapter` filled the gap with a counter that
+  advanced on every *buffer*. The first buffer arrived on `PadId(0)`, the
+  second on `PadId(1)`, the third on `PadId(2)` — so `TsMuxElement`, the one
+  muxer in the tree that looks, failed with `Unknown pad ID: PadId(1)` on the
+  second buffer of every pipeline it was ever put in. Nothing caught it: every
+  test muxer ignored its pad and every `TsMuxElement` test drove `push`/`pull`
+  by hand. Now `Muxer::pad_name` names the input pads (the mirror of
+  `Demuxer::pad_name`; `TsMuxElement` answers `video_0`/`audio_0`/`data_0`),
+  `Pipeline::add_muxer` registers them, and the executor resolves every input
+  link to a pad at `start()`: `link_pads(src, "src", mux, "audio_0")` goes to
+  that pad, plain `link(src, mux)` links take the pads no link named **in the
+  order the links were made**, and a pad name the muxer does not have is
+  refused by `link_pads` with the list of pads it does have. `Muxer::input_ended`
+  reports each pad's end as it happens — a muxer waiting on a required pad used
+  to hold its other inputs until the whole run was over.
+  **Breaking — plugin ABI 16**: `AsyncElementDyn` gained `mux_pads`,
+  `process_mux`, `process_mux_inline` and `mux_pad_ended`. A `Muxer` whose
+  `inputs()` is empty is unaffected and sees every buffer on `PadId(0)`.
+
+- **A source with its own arena no longer starves after `slot_count` buffers**
+  (#351). `SourceAdapter::with_arena` — what `Pipeline::add_source_with_arena`
+  builds — took slots with `SharedArena::acquire` and never called `reclaim`,
+  so slots its consumers had dropped stayed *released* rather than *free* and
+  the source saw an exhausted arena for the rest of the run: an endless
+  `WouldBlock` for a source that checks `ctx.has_buffer()`, a panic in
+  `ctx.output()` for one that does not. It reclaims on a miss now. Found by
+  `examples/16_mpegts.rs`, which could not get past its eighth frame and now
+  runs to the end.
+
 ## [0.11.0] — 2026-11-29
 
 A cleanup release with breaking changes throughout — see the **Breaking**
