@@ -122,7 +122,7 @@ impl HttpClientBuilder {
         };
         let inner = builder
             .build()
-            .map_err(|e| Error::Config(format!("HTTP client: {}", describe(&e))))?;
+            .map_err(|e| Error::Config(format!("HTTP client: {}", describe(e))))?;
         Ok(HttpClient { inner })
     }
 }
@@ -304,7 +304,7 @@ impl HttpRequest {
             })?,
             None => sending.await,
         }
-        .map_err(|e| Error::Element(format!("HTTP error: {}: {}", redact(&url), describe(&e))))?;
+        .map_err(|e| Error::Element(format!("HTTP error: {}: {}", redact(&url), describe(e))))?;
 
         let status = response.status().as_u16();
         if !accept_any_status && !(200..300).contains(&status) {
@@ -360,7 +360,7 @@ impl HttpResponse {
         self.inner
             .chunk()
             .await
-            .map_err(|e| Error::Element(format!("HTTP error: reading body: {}", describe(&e))))
+            .map_err(|e| Error::Element(format!("HTTP error: reading body: {}", describe(e))))
     }
 
     /// [`chunk`](Self::chunk), giving up after `limit`: `Ok(None)` means
@@ -380,7 +380,7 @@ impl HttpResponse {
         self.inner
             .bytes()
             .await
-            .map_err(|e| Error::Element(format!("HTTP error: reading body: {}", describe(&e))))
+            .map_err(|e| Error::Element(format!("HTTP error: reading body: {}", describe(e))))
     }
 
     /// Read the whole body as text (lossily, if it is not UTF-8).
@@ -400,8 +400,14 @@ pub enum BodyChunk {
 
 /// A reqwest error with its cause chain: the top-level message alone is
 /// "error sending request", which says nothing about *why*.
-fn describe(error: &reqwest::Error) -> String {
+///
+/// **Without its URL.** reqwest's own text ends "for url (…)" with the URL
+/// whole, query string and all — and the query string is where a signed
+/// URL keeps its credential. Callers name the URL themselves, through
+/// [`redact`]; this must not put back what that took out.
+fn describe(error: reqwest::Error) -> String {
     use std::error::Error as _;
+    let error = error.without_url();
     let mut message = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -427,6 +433,31 @@ pub(crate) fn redact(url: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The error from a request that never got an answer says where it was
+    /// going — without the query string. `redact` was applied to the URL the
+    /// message names, and then reqwest's own text was appended, which names
+    /// the URL again, whole: `error sending request for url (https://…?sig=…
+    /// &token=…)`. So the credential the message took care to leave out was
+    /// in it anyway, on its way to a bus, a log, a bug report.
+    #[tokio::test]
+    async fn a_failed_request_does_not_quote_the_query_it_was_sent_with() {
+        let client = HttpClient::new().unwrap();
+        // Nothing listens on the discard port: the connection is refused.
+        let error = client
+            .get("http://127.0.0.1:9/v1/playlist.m3u8?sig=SIGNED&token=SECRET")
+            .timeout(Some(Duration::from_secs(5)))
+            .send()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("127.0.0.1:9/v1/playlist.m3u8"), "{error}");
+        for leaked in ["SECRET", "SIGNED", "token=", "sig="] {
+            assert!(!error.contains(leaked), "{leaked:?} is in: {error}");
+        }
+        // And it still says why.
+        assert!(error.to_lowercase().contains("connect"), "{error}");
+    }
 
     #[test]
     fn a_url_is_logged_without_its_query() {

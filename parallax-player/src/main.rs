@@ -20,6 +20,7 @@ mod settings;
 mod sidecar;
 mod snapshot;
 mod thumbnail;
+mod twitch;
 mod ui;
 
 use std::collections::{HashMap, VecDeque};
@@ -403,6 +404,18 @@ struct Args {
     /// `--exit-after` implies this: a timed run must measure itself.
     #[arg(long)]
     new_window: bool,
+
+    /// Print the HLS playlist a twitch.tv address resolves to, and exit.
+    ///
+    /// For finding out which half failed when a stream will not play: the
+    /// address that comes out can be given to anything that plays HLS, and
+    /// what is wrong with one that will not resolve is said in words. It
+    /// carries a playback token good for a few minutes — it is a
+    /// credential, if a short-lived and anonymous one. Unlike opening a
+    /// stream, this asks the playlist server as well as the API, so that an
+    /// address about to be refused is reported as that.
+    #[arg(long, value_name = "URL")]
+    resolve: Option<String>,
 }
 
 impl Args {
@@ -424,6 +437,36 @@ impl Args {
     }
 }
 
+/// `--resolve`: a twitch.tv address in, its playlist URL out.
+fn resolve(address: &str) -> anyhow::Result<()> {
+    let Some(target) = twitch::Target::parse(address) else {
+        anyhow::bail!("{address:?} is not a Twitch channel or video address");
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let resolved = runtime.block_on(async {
+        let client = parallax::elements::HttpClient::shared()?;
+        let resolver = twitch::Resolver::new(client);
+        let resolved = resolver.resolve(&target).await?;
+        // A diagnostic should not hand over an address that is about to
+        // refuse: ask the playlist server too, and say what it says.
+        resolver.check(&target, &resolved.playlist_url).await?;
+        anyhow::Ok(resolved)
+    })?;
+    tracing::info!(
+        "{}: {} ({})",
+        target.address(),
+        resolved.title,
+        if resolved.live { "live" } else { "a recording" }
+    );
+    for quality in &resolved.restricted_qualities {
+        tracing::warn!("{quality} needs a subscription and will not play");
+    }
+    println!("{}", resolved.playlist_url);
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     // Logs go to stderr so that stdout carries the `stats:` line and nothing
     // else: `scripts/decode_matrix.py` parses that stream, and
@@ -440,6 +483,10 @@ fn main() -> anyhow::Result<()> {
             println!("{}\t{}", device.name, device.description);
         }
         return Ok(());
+    }
+
+    if let Some(address) = &args.resolve {
+        return resolve(address);
     }
 
     if args.headless {

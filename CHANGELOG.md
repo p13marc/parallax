@@ -51,6 +51,26 @@ The plugin ABI is now **16**.
   - Factory name `hlssrc` (`parse_async`); `examples/65_hls_play.rs`.
   - Not yet: seeking (#346), low-latency parts (#347), fMP4 segments
     (#348). Encrypted playlists are refused by name.
+- **Fixed — an HTTP error quoted the whole URL, query string included.**
+  `HttpClient` names the URL in its errors without the query — where a
+  signed URL keeps its credential — and then appended reqwest's own message,
+  which ends "for url (…)" with the URL whole. Every connection error since
+  #341 carried the token it was written to leave out, onto the bus and into
+  logs. The cause chain is now described without its URL.
+- **`parallax-player` resolves twitch.tv addresses** (#349).
+  `src/twitch.rs` turns `twitch.tv/<channel>` and `twitch.tv/videos/<id>`
+  into the HLS playlist `HlsSrc` opens: one GraphQL request for the
+  channel's state and a playback token, then the playlist URL the token
+  unlocks. It lives in the player because it depends on Twitch's
+  undocumented web API; the library knows the name of no service. What
+  goes wrong is said in words — the channel does not exist, is not live,
+  is not shown in this region, is for subscribers, or the API now wants a
+  browser integrity check — instead of as an HTTP status.
+  `parallax-player --resolve <address>` prints the playlist URL (or the
+  reason), and `just play-twitch <channel>` resolves and plays a live
+  channel for the check no test can make. `Resolver::refresher` is the
+  hook `HlsSrcConfig::with_url_refresher` takes, so a session outlives its
+  token.
 - **Fixed — `TsDemux` took a video PES packet for an access unit.** It is
   one in most streams and the format does not promise it: a PES timestamp
   refers to the first access unit that *commences* in the packet. A muxer

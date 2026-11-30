@@ -156,6 +156,36 @@ therefore the video, at wall rate.
 | `--sub FILE.srt` | a SubRip file to show over the first file |
 | `--exit-after N` | quit after N seconds, printing the summary |
 | `--new-window` | a separate player, rather than handing the files to the running one |
+| `--resolve URL` | print the HLS playlist a twitch.tv address resolves to, and exit |
+
+## Twitch addresses
+
+`src/twitch.rs` turns `twitch.tv/<channel>` and `twitch.tv/videos/<id>` into
+an HLS playlist. It is here and not in the library because it depends on
+Twitch's web-client API, which is undocumented and changes without notice;
+the library's `HlsSrc` plays HLS and knows the name of no service.
+
+Two requests, as the web player makes them: one to Twitch's GraphQL endpoint
+for the channel's state and a playback token, then the playlist the token
+unlocks. When it will not play, the reason is said in words — there is no
+such channel, it is not live, it is not shown in your region, it is for
+subscribers (the player does not sign in), or Twitch now wants a browser
+integrity check for the request.
+
+```bash
+parallax-player --resolve https://twitch.tv/somechannel   # the playlist URL, or why not
+just play-twitch somechannel                              # resolve, then play for 20 s
+```
+
+The URL `--resolve` prints carries a playback token: anonymous and good for
+a few minutes, but a credential all the same. No test talks to Twitch — the
+resolver's tests replay recorded responses — so `just play-twitch` is the
+check that the API still answers the way it did.
+
+Not done: signing in (so nothing for subscribers only), filtering the
+advertisement Twitch stitches in front of a stream, chat. A channel on
+Twitch's multi-codec ladder is served as fragmented MP4, which the library
+does not play yet.
 
 ## The machine-readable summary
 

@@ -27,6 +27,9 @@ parallax = { package = "parallax-pipeline", path = "..", features = [
     "eac3",
     "alsa",
     "vaapi",
+    # Network streams (#345): `HlsSrc`, and with it the HTTP client the
+    # Twitch resolver (`src/twitch.rs`) makes its two requests through.
+    "hls",
 ] }
 parallax-iced = { path = "../parallax-iced" }
 iced = { version = "0.14", default-features = false, features = [
@@ -84,6 +87,9 @@ png = "0.18"
 # duplicate a major.
 lru = "0.16"
 clap = { version = "4", features = ["derive"] }
+# Twitch's API answers in JSON (`src/twitch.rs`). Already in the lock — the
+# root crate depends on it.
+serde_json = "1"
 # `signal` is declared rather than inherited: the root crate enables it and
 # cargo unifies tokio's features across the graph, so `--headless`'s Ctrl-C
 # handler would compile here by accident and break the day the root stops

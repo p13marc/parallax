@@ -4824,6 +4824,7 @@ dependencies = [
  "percent-encoding",
  "png 0.18.1",
  "raw-window-handle",
+ "serde_json",
  "smithay-client-toolkit 0.20.0",
  "tokio",
  "tracing",

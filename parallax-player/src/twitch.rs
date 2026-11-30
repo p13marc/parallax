@@ -1,0 +1,1142 @@
+//! Turning a `twitch.tv` address into an HLS playlist (#349).
+//!
+//! This lives in the player and not in the library on purpose. `HlsSrc`
+//! plays HLS and knows the name of no service; what is here depends on
+//! Twitch's web-client API, which is undocumented, belongs to them, and
+//! changes without notice. When it does, this file is the only thing that
+//! has to follow.
+//!
+//! # The sequence
+//!
+//! Two requests, as the web player makes them — and as streamlink and
+//! yt-dlp do, whose current sources this was checked against (2026-11):
+//!
+//! 1. `POST https://gql.twitch.tv/gql` with the web client's public
+//!    `Client-ID`: one GraphQL document asking for the channel (does it
+//!    exist, is it live) and a **playback access token** — a JSON value and
+//!    its signature. The query travels as text, the way yt-dlp sends it.
+//!    streamlink sends a *persisted query*, a hash standing for a query the
+//!    server already knows, and that hash has changed under it more than
+//!    once.
+//! 2. The playlist itself is `https://usher.ttvnw.net/api/channel/hls/
+//!    <login>.m3u8?sig=…&token=…` (`/vod/<id>.m3u8` for a recording). That
+//!    URL is what [`resolve`](Resolver::resolve) returns, and `HlsSrc`
+//!    fetches it: resolving does not fetch the playlist, so opening a
+//!    stream does not start two viewing sessions. (`--resolve` is the one
+//!    caller that does both, on purpose: it is a diagnostic, and a
+//!    diagnostic that hands over an address about to refuse is no use. The
+//!    extra session costs a request.)
+//!
+//! # Saying what went wrong
+//!
+//! "HTTP 404" is not an answer to "why won't it play". The first request
+//! already says whether the channel exists and whether it is live, and the
+//! token says whether it may be watched from here; [`TwitchError`] names
+//! each. The playlist request can still fail — the API's idea of "live"
+//! lags by up to a minute — so [`Resolver::check`] asks again *after* a
+//! failed open and names that too.
+//!
+//! # What it asks for
+//!
+//! `supported_codecs=h264`: what the graph behind `HlsSrc` decodes. Most
+//! channels then answer in MPEG-TS. A channel on Twitch's multi-codec
+//! ladder answers in fragmented MP4 whatever is asked, and `HlsSrc` refuses
+//! that by name until #348.
+//!
+//! The token is the web player's own (`playerType: "site"`), so the stream
+//! is the one the web player gets, pre-roll included: an advertisement
+//! stitched in front of the stream, behind an `#EXT-X-DISCONTINUITY`. It
+//! plays, like any other segment. Nothing here filters it, signs in, or
+//! reads chat.
+
+use std::fmt;
+use std::time::{Duration, SystemTime};
+
+use parallax::elements::HttpClient;
+use parallax::elements::streaming::UrlRefresher;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::Value;
+
+/// The web client's public id: sent by every browser that opens twitch.tv,
+/// and the same one streamlink uses.
+const CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+const GQL: &str = "https://gql.twitch.tv/gql";
+const USHER: &str = "https://usher.ttvnw.net";
+/// How the token is asked for: as the web player on twitch.tv.
+const PLAYER: &str =
+    r#"params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}"#;
+
+/// What a `twitch.tv` address points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A channel's live stream, by login — lower-cased.
+    Channel(String),
+    /// A recording, by id.
+    Video(String),
+}
+
+impl Target {
+    /// Read a `twitch.tv` address. `None` for anything else — including the
+    /// parts of twitch.tv that are not a stream (the directory, settings,
+    /// clips).
+    ///
+    /// Accepts what people paste: with or without the scheme, `www.`, `m.`
+    /// or `go.`, a trailing slash, a query string.
+    pub fn parse(address: &str) -> Option<Self> {
+        let rest = address.trim();
+        let rest = rest
+            .strip_prefix("https://")
+            .or_else(|| rest.strip_prefix("http://"))
+            .unwrap_or(rest);
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host.to_ascii_lowercase();
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let mut parts = path.split('/').filter(|part| !part.is_empty());
+
+        if host == "player.twitch.tv" {
+            // The embedded player: `?channel=<login>` or `?video=<id>`.
+            let query = rest.split_once('?')?.1;
+            // Up to the fragment: `?channel=pgl#chat` asks for `pgl`.
+            let query = query.split('#').next().unwrap_or(query);
+            return query
+                .split('&')
+                .find_map(|pair| match pair.split_once('=')? {
+                    ("channel", login) => channel(login),
+                    ("video", id) => video(id),
+                    _ => None,
+                });
+        }
+        if !matches!(
+            host.as_str(),
+            "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" | "go.twitch.tv"
+        ) {
+            return None;
+        }
+        match (parts.next()?, parts.next(), parts.next()) {
+            // twitch.tv/videos/<id>
+            ("videos", Some(id), None) => video(id),
+            // twitch.tv/<login>/video/<id>, and the older /v/<id>
+            (_, Some("video" | "videos" | "v"), Some(id)) => video(id),
+            // twitch.tv/<login>
+            (login, None, None) if !RESERVED.contains(&login.to_ascii_lowercase().as_str()) => {
+                channel(login)
+            }
+            _ => None,
+        }
+    }
+
+    /// The address a person would recognise.
+    pub fn address(&self) -> String {
+        match self {
+            Target::Channel(login) => format!("twitch.tv/{login}"),
+            Target::Video(id) => format!("twitch.tv/videos/{id}"),
+        }
+    }
+}
+
+/// First path segments that are part of the site, not somebody's channel.
+const RESERVED: &[&str] = &[
+    "directory",
+    "videos",
+    "settings",
+    "subscriptions",
+    "inventory",
+    "wallet",
+    "drops",
+    "downloads",
+    "jobs",
+    "turbo",
+    "store",
+    "search",
+    "friends",
+    "payments",
+    "privacy",
+    "p",
+    "team",
+    "collections",
+    "clip",
+    "popout",
+    "embed",
+];
+
+/// A login is 1–25 of `[A-Za-z0-9_]`. Checked before it goes anywhere near
+/// a query: the GraphQL document is text, and this is what keeps a pasted
+/// address from being able to write in it.
+fn channel(login: &str) -> Option<Target> {
+    let ok = (1..=25).contains(&login.len())
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    ok.then(|| Target::Channel(login.to_ascii_lowercase()))
+}
+
+/// A video id is digits (an old `v` prefix is tolerated).
+fn video(id: &str) -> Option<Target> {
+    let id = id.strip_prefix('v').unwrap_or(id);
+    let ok = (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| Target::Video(id.to_string()))
+}
+
+/// Why a Twitch address could not be played.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwitchError {
+    /// There is no channel by that name.
+    NoSuchChannel(String),
+    /// The channel exists and is not broadcasting.
+    Offline(String),
+    /// There is no recording with that id (or it has expired).
+    NoSuchVideo(String),
+    /// Not available in this region; the service's own reason.
+    GeoBlocked(String),
+    /// Needs a subscription or an account, and this player has neither.
+    Restricted(String),
+    /// The API wants a browser integrity token for this request.
+    IntegrityRequired,
+    /// The playlist server did not accept the token: it has expired, or it
+    /// was never good.
+    TokenRejected,
+    /// The API answered with an error of its own.
+    Api(String),
+    /// The answer was not in the shape this was written against.
+    Unexpected(String),
+    /// The request did not get an answer.
+    Network(String),
+}
+
+impl fmt::Display for TwitchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchChannel(login) => write!(f, "There is no Twitch channel called {login}"),
+            Self::Offline(login) => write!(f, "{login} is not live right now"),
+            Self::NoSuchVideo(id) => {
+                write!(f, "Twitch has no video {id} — it may have expired")
+            }
+            Self::GeoBlocked(reason) => {
+                write!(
+                    f,
+                    "Twitch does not show this stream in your region ({reason})"
+                )
+            }
+            Self::Restricted(reason) => write!(
+                f,
+                "This stream is not open to everyone ({reason}), and this player does not sign in"
+            ),
+            Self::IntegrityRequired => f.write_str(
+                "Twitch now asks for a browser integrity check before it hands out this stream, \
+                 which only a web browser can pass",
+            ),
+            Self::TokenRejected => {
+                f.write_str("Twitch did not accept the playback token — it may have expired")
+            }
+            Self::Api(message) => write!(f, "Twitch answered with an error: {message}"),
+            Self::Unexpected(what) => write!(
+                f,
+                "Twitch answered in a way this player does not understand ({what}) — its API \
+                 changes without notice, and the player may need updating"
+            ),
+            Self::Network(why) => write!(f, "Could not reach Twitch: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for TwitchError {}
+
+/// A playlist to hand to `HlsSrc`, and what is known about it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// The master playlist. Carries the token: do not log it whole.
+    pub playlist_url: String,
+    /// The channel's display name, or the recording's title.
+    pub title: String,
+    /// Live, or a recording.
+    pub live: bool,
+    /// When the token stops being accepted. A session that outlives it
+    /// needs [`Resolver::refresher`].
+    pub expires: Option<SystemTime>,
+    /// Qualities the playlist lists that need a subscription to watch.
+    pub restricted_qualities: Vec<String>,
+}
+
+impl fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The query string is the credential.
+        let shown = self.playlist_url.split('?').next().unwrap_or_default();
+        f.debug_struct("Resolved")
+            .field("playlist_url", &format_args!("{shown}?…"))
+            .field("title", &self.title)
+            .field("live", &self.live)
+            .field("expires", &self.expires)
+            .field("restricted_qualities", &self.restricted_qualities)
+            .finish()
+    }
+}
+
+/// Resolves Twitch addresses. Cheap to clone; clones share the HTTP client.
+#[derive(Clone)]
+pub struct Resolver {
+    client: HttpClient,
+    gql: String,
+    usher: String,
+    timeout: Duration,
+}
+
+impl Resolver {
+    /// A resolver that makes its requests through `client`.
+    pub fn new(client: HttpClient) -> Self {
+        Self {
+            client,
+            gql: GQL.to_string(),
+            usher: USHER.to_string(),
+            timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Point it at other servers: the tests' own.
+    #[cfg(test)]
+    fn with_endpoints(mut self, gql: impl Into<String>, usher: impl Into<String>) -> Self {
+        self.gql = gql.into();
+        self.usher = usher.into();
+        self
+    }
+
+    /// Ask for a playback token and build the playlist URL it unlocks.
+    pub async fn resolve(&self, target: &Target) -> Result<Resolved, TwitchError> {
+        let response = self
+            .client
+            .post(&self.gql)
+            .header("Client-ID", CLIENT_ID)
+            .header("Content-Type", "text/plain;charset=UTF-8")
+            .body(token_request(target))
+            .timeout(Some(self.timeout))
+            // A refusal comes with a body that says why; read it.
+            .accept_any_status()
+            .send()
+            .await
+            .map_err(|e| TwitchError::Network(e.to_string()))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| TwitchError::Network(e.to_string()))?;
+        let token = read_token_response(target, status, &body)?;
+        Ok(Resolved {
+            playlist_url: playlist_url(&self.usher, target, &token, nonce()),
+            title: token.title,
+            live: matches!(target, Target::Channel(_)),
+            expires: token.expires,
+            restricted_qualities: token.restricted_qualities,
+        })
+    }
+
+    /// Why the playlist at `url` will not open, in Twitch's terms.
+    ///
+    /// For *after* `HlsSrc::open` has failed on a URL from
+    /// [`resolve`](Self::resolve): it fetches the playlist once more and
+    /// reads the refusal. `Ok` means the playlist answered — whatever went
+    /// wrong was not Twitch saying no.
+    pub async fn check(&self, target: &Target, url: &str) -> Result<(), TwitchError> {
+        let response = self
+            .client
+            .get(url)
+            .timeout(Some(self.timeout))
+            .accept_any_status()
+            .send()
+            .await
+            .map_err(|e| TwitchError::Network(e.to_string()))?;
+        let status = response.status();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(playlist_error(target, status, &body))
+    }
+
+    /// A hook for `HlsSrcConfig::with_url_refresher`: resolves `target`
+    /// again when the playlist stops accepting the token it was opened
+    /// with, so a long session does not end when the token does.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "its caller is the player opening a URL (#350); until then, the tests"
+        )
+    )]
+    pub fn refresher(&self, target: Target) -> UrlRefresher {
+        let resolver = self.clone();
+        std::sync::Arc::new(move || {
+            let (resolver, target) = (resolver.clone(), target.clone());
+            Box::pin(async move {
+                resolver
+                    .resolve(&target)
+                    .await
+                    .map(|resolved| resolved.playlist_url)
+                    .map_err(|e| parallax::error::Error::Element(e.to_string()))
+            })
+        })
+    }
+}
+
+/// A different number for every playlist request: the web player sends one,
+/// and it keeps a cache from answering one viewer with another's playlist.
+fn nonce() -> u32 {
+    let since = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    since.subsec_nanos() % 10_000_000
+}
+
+/// The body of the token request: one GraphQL document, as JSON.
+///
+/// `target`'s contents were validated by [`Target::parse`] — a login is
+/// `[a-z0-9_]`, an id is digits — so they are written into the document
+/// as they are.
+fn token_request(target: &Target) -> String {
+    let query = match target {
+        Target::Channel(login) => format!(
+            "{{ user(login: \"{login}\") {{ displayName stream {{ id }} }} \
+             streamPlaybackAccessToken(channelName: \"{login}\", {PLAYER}) \
+             {{ value signature }} }}"
+        ),
+        Target::Video(id) => format!(
+            "{{ video(id: \"{id}\") {{ title owner {{ displayName }} }} \
+             videoPlaybackAccessToken(id: \"{id}\", {PLAYER}) {{ value signature }} }}"
+        ),
+    };
+    serde_json::json!({ "query": query }).to_string()
+}
+
+/// What the token request established.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Token {
+    value: String,
+    signature: String,
+    title: String,
+    expires: Option<SystemTime>,
+    restricted_qualities: Vec<String>,
+}
+
+/// Read the answer to [`token_request`].
+fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token, TwitchError> {
+    let Ok(json) = serde_json::from_str::<Value>(body) else {
+        return Err(TwitchError::Unexpected(format!(
+            "HTTP {status}, and not JSON"
+        )));
+    };
+
+    // An error is `{"errors": [{"message": …}]}` from GraphQL itself, or
+    // `{"error": …, "message": …}` from in front of it.
+    let message = json
+        .pointer("/errors/0/message")
+        .or_else(|| json.get("message").filter(|_| json.get("error").is_some()))
+        .and_then(Value::as_str);
+    if let Some(message) = message {
+        return Err(if message.to_ascii_lowercase().contains("integrity") {
+            TwitchError::IntegrityRequired
+        } else {
+            TwitchError::Api(message.to_string())
+        });
+    }
+    // `{"data": null}` is the API answering nothing at all, not a channel
+    // that does not exist: indexing a null says "null" to every question.
+    let Some(data) = json.get("data").filter(|data| !data.is_null()) else {
+        return Err(TwitchError::Unexpected(format!(
+            "HTTP {status}, with no data"
+        )));
+    };
+
+    let (subject, token, title) = match target {
+        Target::Channel(login) => {
+            let user = &data["user"];
+            if user.is_null() {
+                return Err(TwitchError::NoSuchChannel(login.clone()));
+            }
+            // Asked before the token is looked at: a channel that is off
+            // air is still given one, and it unlocks nothing.
+            if user["stream"].is_null() {
+                return Err(TwitchError::Offline(login.clone()));
+            }
+            let title = user["displayName"].as_str().unwrap_or(login).to_string();
+            (login, &data["streamPlaybackAccessToken"], title)
+        }
+        Target::Video(id) => {
+            let video = &data["video"];
+            if video.is_null() {
+                return Err(TwitchError::NoSuchVideo(id.clone()));
+            }
+            let title = video["title"]
+                .as_str()
+                .filter(|title| !title.is_empty())
+                .or(video["owner"]["displayName"].as_str())
+                .unwrap_or(id)
+                .to_string();
+            (id, &data["videoPlaybackAccessToken"], title)
+        }
+    };
+    let (Some(value), Some(signature)) = (token["value"].as_str(), token["signature"].as_str())
+    else {
+        return Err(TwitchError::Unexpected(format!(
+            "no playback token for {subject}"
+        )));
+    };
+
+    // The token is itself JSON, and says who may watch.
+    let claims: Value = serde_json::from_str(value)
+        .map_err(|_| TwitchError::Unexpected("a token that is not JSON".into()))?;
+    if let Some(reason) = claims["geoblock_reason"].as_str().filter(|r| !r.is_empty()) {
+        return Err(TwitchError::GeoBlocked(reason.to_string()));
+    }
+    if claims["authorization"]["forbidden"].as_bool() == Some(true) {
+        let reason = claims["authorization"]["reason"]
+            .as_str()
+            .filter(|r| !r.is_empty())
+            .unwrap_or("not authorised");
+        return Err(TwitchError::Restricted(reason.to_string()));
+    }
+    if claims["private"]["allowed_to_view"].as_bool() == Some(false) {
+        return Err(TwitchError::Restricted("a private stream".into()));
+    }
+
+    Ok(Token {
+        value: value.to_string(),
+        signature: signature.to_string(),
+        title,
+        expires: claims["expires"]
+            .as_u64()
+            .map(|at| SystemTime::UNIX_EPOCH + Duration::from_secs(at)),
+        restricted_qualities: claims["chansub"]["restricted_bitrates"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// The playlist URL a token unlocks.
+fn playlist_url(usher: &str, target: &Target, token: &Token, nonce: u32) -> String {
+    let path = match target {
+        Target::Channel(login) => format!("api/channel/hls/{login}.m3u8"),
+        Target::Video(id) => format!("vod/{id}.m3u8"),
+    };
+    let escape = |text: &str| utf8_percent_encode(text, NON_ALPHANUMERIC).to_string();
+    format!(
+        "{usher}/{path}?allow_source=true&allow_audio_only=true&platform=web&player=twitchweb\
+         &playlist_include_framerate=true&supported_codecs=h264&p={nonce}&sig={}&token={}",
+        escape(&token.signature),
+        escape(&token.value),
+    )
+}
+
+/// What a refusal from the playlist server means.
+///
+/// Its errors are a JSON array of one object: `[{"error": "Can not find
+/// channel"}]` with a 404, `[{"error": …, "error_code": …}]` with a 403.
+fn playlist_error(target: &Target, status: u16, body: &str) -> TwitchError {
+    let detail: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let code = detail[0]["error_code"].as_str().unwrap_or_default();
+    let said = detail[0]["error"].as_str().unwrap_or_default();
+    match (status, target) {
+        // "Can not find channel": there is no stream to make a playlist of.
+        (404, Target::Channel(login)) => TwitchError::Offline(login.clone()),
+        (404, Target::Video(id)) => TwitchError::NoSuchVideo(id.clone()),
+        (403, _) if code.starts_with("nauth_") => TwitchError::TokenRejected,
+        (403, _) if code.contains("geoblock") => TwitchError::GeoBlocked(said.to_string()),
+        (403, _)
+            if matches!(
+                code,
+                "vod_manifest_restricted" | "unauthorized_entitlements"
+            ) =>
+        {
+            TwitchError::Restricted("subscribers only".into())
+        }
+        _ if !said.is_empty() => TwitchError::Api(format!("{said} (HTTP {status})")),
+        _ => TwitchError::Unexpected(format!("the playlist server answered HTTP {status}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The responses below are Twitch's own, recorded on 2026-11-30 and then
+    // scrubbed: the viewer's address, the device and user ids and the
+    // signatures are placeholders, and nothing else was changed. Where a
+    // response could not be provoked from here — a geo-block, an integrity
+    // challenge — the test says it is built from the shape streamlink and
+    // yt-dlp parse, not recorded.
+
+    fn channel_target() -> Target {
+        Target::Channel("pgl".into())
+    }
+
+    /// The claims of a live channel's token.
+    fn live_claims() -> Value {
+        json!({
+            "adblock": false,
+            "authorization": {"forbidden": false, "reason": ""},
+            "blackout_enabled": false,
+            "channel": "pgl",
+            "channel_id": 21681549,
+            "chansub": {"restricted_bitrates": [], "view_until": 1924905600},
+            "ci_gb": false,
+            "geoblock_reason": "",
+            "device_id": "0000000000000000",
+            "expires": 1796038625,
+            "extended_history_allowed": false,
+            "game": "",
+            "hide_ads": false,
+            "https_required": true,
+            "mature": false,
+            "partner": false,
+            "platform": "web",
+            "player_type": "site",
+            "private": {"allowed_to_view": true},
+            "privileged": false,
+            "role": "",
+            "server_ads": true,
+            "show_ads": true,
+            "subscriber": false,
+            "turbo": false,
+            "user_id": null,
+            "user_ip": "203.0.113.7",
+            "version": 3,
+            "maximum_resolution": "FULL_HD",
+            "maximum_video_bitrate_kbps": 12500
+        })
+    }
+
+    const SIGNATURE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// The answer for a live channel, around `claims`.
+    fn live_response(claims: &Value) -> String {
+        json!({
+            "data": {
+                "user": {"displayName": "PGL", "stream": {"id": "316363208808"}},
+                "streamPlaybackAccessToken": {"value": claims.to_string(), "signature": SIGNATURE}
+            },
+            "extensions": {"durationMilliseconds": 32, "requestID": "01M8P2R4H9M0JR9M89RF4P5AA1"}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn addresses_people_paste_are_understood() {
+        let channel = |login: &str| Some(Target::Channel(login.into()));
+        let video = |id: &str| Some(Target::Video(id.into()));
+
+        assert_eq!(Target::parse("https://www.twitch.tv/pgl"), channel("pgl"));
+        assert_eq!(Target::parse("twitch.tv/pgl"), channel("pgl"));
+        assert_eq!(Target::parse("  https://twitch.tv/PGL/  "), channel("pgl"));
+        assert_eq!(
+            Target::parse("http://m.twitch.tv/some_one?tt_medium=x"),
+            channel("some_one")
+        );
+        assert_eq!(Target::parse("https://go.twitch.tv/a1#chat"), channel("a1"));
+        assert_eq!(
+            Target::parse("https://player.twitch.tv/?channel=pgl&parent=x"),
+            channel("pgl")
+        );
+        // A fragment after the query is not part of the last value.
+        assert_eq!(
+            Target::parse("https://player.twitch.tv/?channel=pgl#chat"),
+            channel("pgl")
+        );
+
+        assert_eq!(
+            Target::parse("https://www.twitch.tv/videos/2945038398"),
+            video("2945038398")
+        );
+        assert_eq!(
+            Target::parse("twitch.tv/videos/2945038398?t=1h2m"),
+            video("2945038398")
+        );
+        assert_eq!(
+            Target::parse("https://www.twitch.tv/pgl/video/2945038398"),
+            video("2945038398")
+        );
+        assert_eq!(
+            Target::parse("https://www.twitch.tv/pgl/v/2945038398"),
+            video("2945038398")
+        );
+        assert_eq!(
+            Target::parse("https://player.twitch.tv/?video=v2945038398"),
+            video("2945038398")
+        );
+
+        // Not a stream, not Twitch, or not something to put in a query.
+        for other in [
+            "https://www.twitch.tv/",
+            "https://www.twitch.tv/directory",
+            "https://www.twitch.tv/directory/game/Chess",
+            "https://www.twitch.tv/videos",
+            "https://www.twitch.tv/videos/abc",
+            "https://www.twitch.tv/pgl/clip/SomeClipName",
+            "https://clips.twitch.tv/SomeClipName",
+            "https://www.twitch.tv/pgl/about",
+            "https://nottwitch.tv/pgl",
+            "https://twitch.tv.example.com/pgl",
+            "https://example.com/twitch.tv/pgl",
+            "https://www.twitch.tv/a\")%20{%20evil",
+            "https://www.twitch.tv/name-with-dash",
+            "https://www.twitch.tv/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "/home/user/twitch.tv",
+            "",
+        ] {
+            assert_eq!(Target::parse(other), None, "{other:?}");
+        }
+
+        assert_eq!(channel("pgl").unwrap().address(), "twitch.tv/pgl");
+        assert_eq!(video("42").unwrap().address(), "twitch.tv/videos/42");
+    }
+
+    #[test]
+    fn the_token_request_is_one_document_naming_the_target() {
+        let body: Value = serde_json::from_str(&token_request(&channel_target())).unwrap();
+        let query = body["query"].as_str().unwrap();
+        assert!(query.contains(r#"user(login: "pgl")"#), "{query}");
+        assert!(query.contains(r#"streamPlaybackAccessToken(channelName: "pgl""#));
+        assert!(query.contains(r#"playerType: "site""#));
+        assert!(query.contains("value signature"));
+
+        let body: Value =
+            serde_json::from_str(&token_request(&Target::Video("2945038398".into()))).unwrap();
+        let query = body["query"].as_str().unwrap();
+        assert!(query.contains(r#"video(id: "2945038398")"#), "{query}");
+        assert!(query.contains(r#"videoPlaybackAccessToken(id: "2945038398""#));
+    }
+
+    #[test]
+    fn a_live_channel_resolves_to_its_playlist() {
+        let token = read_token_response(&channel_target(), 200, &live_response(&live_claims()))
+            .expect("a token");
+        assert_eq!(token.signature, SIGNATURE);
+        assert_eq!(token.title, "PGL");
+        assert_eq!(
+            token.expires,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1796038625))
+        );
+        assert!(token.restricted_qualities.is_empty());
+
+        let url = playlist_url(USHER, &channel_target(), &token, 1234567);
+        let (path, query) = url.split_once('?').unwrap();
+        assert_eq!(path, "https://usher.ttvnw.net/api/channel/hls/pgl.m3u8");
+        let params: Vec<(&str, &str)> =
+            query.split('&').filter_map(|p| p.split_once('=')).collect();
+        let get = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        assert_eq!(get("sig"), Some(SIGNATURE));
+        assert_eq!(get("supported_codecs"), Some("h264"));
+        assert_eq!(get("allow_source"), Some("true"));
+        assert_eq!(get("p"), Some("1234567"));
+        // The token is JSON, and arrives as the JSON it was.
+        let sent = percent_encoding::percent_decode_str(get("token").unwrap())
+            .decode_utf8()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), live_claims());
+        assert!(!get("token").unwrap().contains(['{', '"', '&', '=']));
+    }
+
+    /// Recorded: a channel that exists and is off air is still given a
+    /// token. The token unlocks a 404; the answer is in `stream`.
+    #[test]
+    fn an_offline_channel_is_called_offline() {
+        let login = Target::Channel("twitchpresents".into());
+        let body = json!({
+            "data": {
+                "user": {"displayName": "TwitchPresents", "stream": null},
+                "streamPlaybackAccessToken": {"value": live_claims().to_string(), "signature": SIGNATURE}
+            }
+        })
+        .to_string();
+        assert_eq!(
+            read_token_response(&login, 200, &body),
+            Err(TwitchError::Offline("twitchpresents".into()))
+        );
+        // And the playlist server's own word for it, also recorded.
+        assert_eq!(
+            playlist_error(&login, 404, r#"[{"error":"Can not find channel"}]"#),
+            TwitchError::Offline("twitchpresents".into())
+        );
+    }
+
+    /// Recorded: no such login.
+    #[test]
+    fn a_channel_that_does_not_exist_is_called_that() {
+        let nobody = Target::Channel("thischanneldoesnotexist_zz9".into());
+        let body = r#"{"data":{"user":null,"streamPlaybackAccessToken":null},"extensions":{"durationMilliseconds":33,"requestID":"01M8P2RE28JMXV2S1XBVQMD5TS"}}"#;
+        assert_eq!(
+            read_token_response(&nobody, 200, body),
+            Err(TwitchError::NoSuchChannel(
+                "thischanneldoesnotexist_zz9".into()
+            ))
+        );
+    }
+
+    /// Recorded: a recording, and an id that names none.
+    #[test]
+    fn a_recording_resolves_and_a_missing_one_is_named() {
+        let video = Target::Video("2945038398".into());
+        let claims = json!({
+            "authorization": {"forbidden": false, "reason": ""},
+            "chansub": {"restricted_bitrates": []},
+            "device_id": "0000000000000000",
+            "expires": 1796110525,
+            "https_required": true,
+            "privileged": false,
+            "user_id": null,
+            "version": 3,
+            "vod_id": 2945038398u64,
+            "maximum_resolution": "FULL_HD",
+            "channel_name": "pgl",
+            "is_dvr": true
+        });
+        let body = json!({
+            "data": {
+                "video": {"title": "[A] PGL Major Singapore 2026 - Stage 2 - Day 2", "owner": {"displayName": "PGL"}},
+                "videoPlaybackAccessToken": {"value": claims.to_string(), "signature": SIGNATURE}
+            }
+        })
+        .to_string();
+        let token = read_token_response(&video, 200, &body).unwrap();
+        assert_eq!(
+            token.title,
+            "[A] PGL Major Singapore 2026 - Stage 2 - Day 2"
+        );
+        let url = playlist_url(USHER, &video, &token, 1);
+        assert!(
+            url.starts_with("https://usher.ttvnw.net/vod/2945038398.m3u8?"),
+            "{url}"
+        );
+
+        let missing = Target::Video("1".into());
+        let body = r#"{"data":{"video":null,"videoPlaybackAccessToken":null},"extensions":{"durationMilliseconds":23,"requestID":"01M8P3T2EAD7KSA5SK53HPXDBB"}}"#;
+        assert_eq!(
+            read_token_response(&missing, 200, body),
+            Err(TwitchError::NoSuchVideo("1".into()))
+        );
+        assert_eq!(
+            playlist_error(&missing, 404, "[]"),
+            TwitchError::NoSuchVideo("1".into())
+        );
+    }
+
+    /// Not recorded — these cannot be provoked from here. The token's
+    /// fields are the recorded ones with the restriction set; the field
+    /// names are what streamlink and yt-dlp read.
+    #[test]
+    fn a_token_that_says_no_is_believed() {
+        let mut blocked = live_claims();
+        blocked["geoblock_reason"] = json!("content_not_available_in_region");
+        assert_eq!(
+            read_token_response(&channel_target(), 200, &live_response(&blocked)),
+            Err(TwitchError::GeoBlocked(
+                "content_not_available_in_region".into()
+            ))
+        );
+
+        let mut forbidden = live_claims();
+        forbidden["authorization"] = json!({"forbidden": true, "reason": "SUBSCRIBER_ONLY"});
+        assert_eq!(
+            read_token_response(&channel_target(), 200, &live_response(&forbidden)),
+            Err(TwitchError::Restricted("SUBSCRIBER_ONLY".into()))
+        );
+
+        let mut private = live_claims();
+        private["private"] = json!({"allowed_to_view": false});
+        assert!(matches!(
+            read_token_response(&channel_target(), 200, &live_response(&private)),
+            Err(TwitchError::Restricted(_))
+        ));
+
+        // A stream that may be watched, with qualities that may not.
+        let mut partly = live_claims();
+        partly["chansub"]["restricted_bitrates"] = json!(["chunked", "720p60"]);
+        let token = read_token_response(&channel_target(), 200, &live_response(&partly)).unwrap();
+        assert_eq!(token.restricted_qualities, ["chunked", "720p60"]);
+    }
+
+    /// The API's own errors. The first shape is recorded (a query it does
+    /// not know); the integrity ones are built from what streamlink
+    /// handles, since the challenge cannot be provoked on demand.
+    #[test]
+    fn api_errors_are_told_apart() {
+        let unknown = r#"{"errors": [{"message": "Cannot query field \"nonsense\" on type \"Query\".", "path": ["query"]}]}"#;
+        assert_eq!(
+            read_token_response(&channel_target(), 200, unknown),
+            Err(TwitchError::Api(
+                "Cannot query field \"nonsense\" on type \"Query\".".into()
+            ))
+        );
+
+        let integrity = r#"{"errors":[{"message":"failed integrity check"}]}"#;
+        assert_eq!(
+            read_token_response(&channel_target(), 200, integrity),
+            Err(TwitchError::IntegrityRequired)
+        );
+        let gateway = r#"{"error":"Unauthorized","status":401,"message":"Client-Integrity token is missing"}"#;
+        assert_eq!(
+            read_token_response(&channel_target(), 401, gateway),
+            Err(TwitchError::IntegrityRequired)
+        );
+
+        // And the shapes nobody planned for say so, rather than panicking
+        // or calling it something it is not.
+        for (status, body) in [
+            (502, "<html>Bad Gateway</html>"),
+            (200, "{}"),
+            // Nothing at all is not "no such channel".
+            (200, r#"{"data":null}"#),
+            (
+                200,
+                r#"{"data":{"user":{"displayName":"PGL","stream":{"id":"1"}},"streamPlaybackAccessToken":null}}"#,
+            ),
+            (
+                200,
+                r#"{"data":{"user":{"displayName":"PGL","stream":{"id":"1"}},"streamPlaybackAccessToken":{"value":"not json","signature":"x"}}}"#,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    read_token_response(&channel_target(), status, body),
+                    Err(TwitchError::Unexpected(_))
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    /// The playlist server's refusals. The first is recorded (a token it
+    /// does not accept); the subscriber one is the code yt-dlp checks for.
+    #[test]
+    fn playlist_refusals_are_named() {
+        let rejected = r#"[{"url":"/api/channel/hls/pgl.m3u8?sig=0000&token=%7B%7D&allow_source=true","error":"Bad auth token","error_code":"nauth_token_invalid","type":"error"}]"#;
+        assert_eq!(
+            playlist_error(&channel_target(), 403, rejected),
+            TwitchError::TokenRejected
+        );
+        let subscribers = r#"[{"error":"Manifest is restricted","error_code":"vod_manifest_restricted","type":"error"}]"#;
+        assert_eq!(
+            playlist_error(&Target::Video("1".into()), 403, subscribers),
+            TwitchError::Restricted("subscribers only".into())
+        );
+        assert_eq!(
+            playlist_error(&channel_target(), 500, r#"[{"error":"internal"}]"#),
+            TwitchError::Api("internal (HTTP 500)".into())
+        );
+        assert!(matches!(
+            playlist_error(&channel_target(), 503, "busy"),
+            TwitchError::Unexpected(_)
+        ));
+    }
+
+    #[test]
+    fn every_error_reads_as_a_sentence_about_the_stream() {
+        let offline = TwitchError::Offline("pgl".into()).to_string();
+        assert_eq!(offline, "pgl is not live right now");
+        for error in [
+            TwitchError::NoSuchChannel("x".into()),
+            TwitchError::NoSuchVideo("1".into()),
+            TwitchError::GeoBlocked("r".into()),
+            TwitchError::Restricted("r".into()),
+            TwitchError::IntegrityRequired,
+            TwitchError::TokenRejected,
+            TwitchError::Api("m".into()),
+            TwitchError::Unexpected("w".into()),
+            TwitchError::Network("n".into()),
+        ] {
+            let text = error.to_string();
+            assert!(!text.contains("HTTP 4") && text.len() > 20, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_resolved_playlist_does_not_print_its_token() {
+        let resolved = Resolved {
+            playlist_url:
+                "https://usher.ttvnw.net/api/channel/hls/pgl.m3u8?sig=SECRET&token=SECRET".into(),
+            title: "PGL".into(),
+            live: true,
+            expires: None,
+            restricted_qualities: Vec::new(),
+        };
+        let shown = format!("{resolved:?}");
+        assert!(
+            shown.contains("pgl.m3u8") && !shown.contains("SECRET"),
+            "{shown}"
+        );
+    }
+
+    /// What a server was asked, and what it should say.
+    struct Canned {
+        requests: Arc<Mutex<Vec<String>>>,
+        addr: std::net::SocketAddr,
+    }
+
+    /// A server that answers every request with `status` and `body`, and
+    /// remembers what it was sent.
+    async fn serve(status: u16, body: String) -> Canned {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (seen, body) = (seen.clone(), body.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    // Headers, then as much body as Content-Length says.
+                    loop {
+                        let Ok(n) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..n]);
+                        let text = String::from_utf8_lossy(&request);
+                        let Some(end) = text.find("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&request).into_owned());
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        Canned { requests, addr }
+    }
+
+    /// The whole of `resolve`, over a real socket: what is sent, and what
+    /// comes back.
+    #[tokio::test]
+    async fn resolve_asks_as_the_web_player_and_returns_the_playlist() {
+        let api = serve(200, live_response(&live_claims())).await;
+        let resolver = Resolver::new(HttpClient::new().unwrap())
+            .with_endpoints(format!("http://{}/gql", api.addr), "http://usher.invalid");
+
+        let resolved = resolver.resolve(&channel_target()).await.expect("resolved");
+        assert_eq!(resolved.title, "PGL");
+        assert!(resolved.live);
+        assert!(resolved.expires.is_some());
+        assert!(
+            resolved
+                .playlist_url
+                .starts_with("http://usher.invalid/api/channel/hls/pgl.m3u8?"),
+            "{resolved:?}"
+        );
+        assert!(resolved.playlist_url.contains(&format!("sig={SIGNATURE}")));
+
+        let requests = api.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "one request, and the playlist is not fetched"
+        );
+        let request = requests[0].to_ascii_lowercase();
+        assert!(request.starts_with("post /gql "), "{request}");
+        assert!(
+            request.contains(&format!("client-id: {CLIENT_ID}")),
+            "{request}"
+        );
+        assert!(request.contains("streamplaybackaccesstoken"), "{request}");
+    }
+
+    /// A refusal with a body is read, not reported as its status.
+    #[tokio::test]
+    async fn resolve_reads_the_reason_out_of_a_refusal() {
+        let api = serve(
+            401,
+            r#"{"error":"Unauthorized","status":401,"message":"failed integrity check"}"#.into(),
+        )
+        .await;
+        let resolver = Resolver::new(HttpClient::new().unwrap())
+            .with_endpoints(format!("http://{}/gql", api.addr), "http://usher.invalid");
+        assert_eq!(
+            resolver.resolve(&channel_target()).await,
+            Err(TwitchError::IntegrityRequired)
+        );
+
+        // Nobody answering at all is a network error, and says which.
+        let nowhere = Resolver::new(HttpClient::new().unwrap())
+            .with_endpoints("http://127.0.0.1:9/gql", "http://usher.invalid");
+        assert!(matches!(
+            nowhere.resolve(&channel_target()).await,
+            Err(TwitchError::Network(_))
+        ));
+    }
+
+    /// A request that never gets an answer says so without quoting the
+    /// address it was sent to — which is the token, and inside the token
+    /// the viewer's own address. These strings reach stderr and the bus.
+    #[tokio::test]
+    async fn a_network_failure_does_not_print_the_token() {
+        let resolver = Resolver::new(HttpClient::new().unwrap())
+            .with_endpoints("http://127.0.0.1:9/gql", "http://127.0.0.1:9");
+        let url = "http://127.0.0.1:9/api/channel/hls/pgl.m3u8?sig=SIGNED&token=SECRET";
+        let error = resolver.check(&channel_target(), url).await.unwrap_err();
+        assert!(matches!(error, TwitchError::Network(_)), "{error:?}");
+        let said = error.to_string();
+        for leaked in ["SECRET", "SIGNED", "token=", "sig="] {
+            assert!(!said.contains(leaked), "{leaked:?} is in: {said}");
+        }
+        assert!(said.contains("pgl.m3u8"), "it still says where: {said}");
+    }
+
+    /// `check` turns the playlist server's answer into the reason, and the
+    /// refresher is `resolve` in the shape `HlsSrc` asks for.
+    #[tokio::test]
+    async fn check_names_a_playlist_refusal_and_the_refresher_resolves_again() {
+        let usher = serve(404, r#"[{"error":"Can not find channel"}]"#.into()).await;
+        let api = serve(200, live_response(&live_claims())).await;
+        let resolver = Resolver::new(HttpClient::new().unwrap()).with_endpoints(
+            format!("http://{}/gql", api.addr),
+            format!("http://{}", usher.addr),
+        );
+
+        let resolved = resolver.resolve(&channel_target()).await.unwrap();
+        // The API said live; the playlist server says there is no stream.
+        assert_eq!(
+            resolver
+                .check(&channel_target(), &resolved.playlist_url)
+                .await,
+            Err(TwitchError::Offline("pgl".into()))
+        );
+        let asked = usher.requests.lock().unwrap()[0].clone();
+        assert!(
+            asked.starts_with("GET /api/channel/hls/pgl.m3u8?"),
+            "{asked}"
+        );
+
+        let refresh = resolver.refresher(channel_target());
+        let fresh = refresh().await.expect("a fresh URL");
+        assert!(fresh.contains("/api/channel/hls/pgl.m3u8?"));
+        assert_eq!(api.requests.lock().unwrap().len(), 2, "it asked again");
+    }
+}
