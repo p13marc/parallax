@@ -178,104 +178,86 @@ impl AudioResample {
 
     /// Linear interpolation resampling.
     fn resample_linear(&mut self, input: &[f64]) -> Vec<f64> {
-        let ratio = self.input_rate as f64 / self.output_rate as f64;
-        let channels = self.channels as usize;
-        let input_frames = input.len() / channels;
-
-        // Estimate output frames
-        let output_frames_est = ((input_frames as f64 / ratio) + 1.0).ceil() as usize;
-
-        let mut output = Vec::with_capacity(output_frames_est * channels);
-
-        while self.phase < input_frames as f64 {
-            let idx0 = self.phase.floor() as usize;
-            let frac = self.phase - idx0 as f64;
-
-            for ch in 0..channels {
-                let s0 = if idx0 < input_frames {
-                    input[idx0 * channels + ch]
-                } else {
-                    0.0
-                };
-
-                let s1 = if idx0 + 1 < input_frames {
-                    input[(idx0 + 1) * channels + ch]
-                } else {
-                    s0
-                };
-
-                // Linear interpolation
-                let interpolated = s0 + frac * (s1 - s0);
-                output.push(interpolated);
-            }
-
-            self.phase += ratio;
-        }
-
-        // Adjust phase for next call
-        self.phase -= input_frames as f64;
-
-        output
+        // Two taps: the sample at the position and the one after it.
+        self.interpolate(input, 1, |taps, frac| taps[1] + frac * (taps[2] - taps[1]))
     }
 
     /// Cubic interpolation resampling.
     fn resample_cubic(&mut self, input: &[f64]) -> Vec<f64> {
+        // Four taps: one before the position, and two after.
+        self.interpolate(input, 2, |taps, frac| {
+            cubic_interpolate(taps[0], taps[1], taps[2], taps[3], frac).clamp(-1.0, 1.0)
+        })
+    }
+
+    /// Walk the output positions across `history ++ input`, handing `kernel`
+    /// the four samples around each — `[idx-1, idx, idx+1, idx+2]` — and how
+    /// far past `idx` the position is.
+    ///
+    /// `lookahead` is how many samples *after* `idx` the kernel reads. An
+    /// output sample is produced only once those have arrived: the ones a
+    /// block does not reach are left for the next call, which sees them
+    /// through the history.
+    ///
+    /// That is the whole point of the history, and both kernels used to get
+    /// it wrong at the end of every block. The cubic one read the two
+    /// samples it had not been given yet as **zero**, so the last output of
+    /// each block bent toward silence; the linear one held the last sample
+    /// instead of interpolating toward the next block's first, and never
+    /// looked at the history at all. Called once per audio buffer, that is
+    /// a discontinuity every 21 ms: a buzz laid over anything resampled.
+    fn interpolate(
+        &mut self,
+        input: &[f64],
+        lookahead: usize,
+        kernel: impl Fn([f64; 4], f64) -> f64,
+    ) -> Vec<f64> {
+        const HISTORY_FRAMES: usize = 4;
         let ratio = self.input_rate as f64 / self.output_rate as f64;
         let channels = self.channels as usize;
         let input_frames = input.len() / channels;
 
-        // Prepend history
-        let mut extended = self.history.clone();
-        extended.extend_from_slice(input);
+        let mut extended = std::mem::take(&mut self.history);
+        // The history is `HISTORY_FRAMES` frames from `new`, through `reset`
+        // and after every call below, and everything here counts on it:
+        // `frames` is computed from the constant, not from the vector. Held
+        // to it rather than trusted — a history of another length would
+        // index past the end.
+        extended.resize(HISTORY_FRAMES * channels, 0.0);
+        extended.extend_from_slice(&input[..input_frames * channels]);
+        let frames = HISTORY_FRAMES + input_frames;
 
-        // History offset (4 samples per channel)
-        let history_frames = 4;
+        let estimate = (input_frames as f64 / ratio).ceil() as usize + 1;
+        let mut output = Vec::with_capacity(estimate * channels);
 
-        let mut output = Vec::new();
-
-        // Adjust phase to account for history
-        let mut pos = self.phase + history_frames as f64;
-
-        while pos < (input_frames + history_frames) as f64 {
+        // `phase` is where the next output falls relative to the start of
+        // this block; it is negative when that is among the samples the
+        // previous block ended on.
+        let mut pos = self.phase + HISTORY_FRAMES as f64;
+        loop {
             let idx = pos.floor() as usize;
-            let frac = pos - idx as f64;
-
-            for ch in 0..channels {
-                // Get 4 samples for cubic interpolation
-                let get_sample = |i: usize| -> f64 {
-                    if i < extended.len() / channels {
-                        extended[i * channels + ch]
-                    } else {
-                        0.0
-                    }
-                };
-
-                let s0 = get_sample(idx.saturating_sub(1));
-                let s1 = get_sample(idx);
-                let s2 = get_sample(idx + 1);
-                let s3 = get_sample(idx + 2);
-
-                // Catmull-Rom cubic interpolation
-                let interpolated = cubic_interpolate(s0, s1, s2, s3, frac);
-                output.push(interpolated.clamp(-1.0, 1.0));
+            if idx + lookahead >= frames {
+                break;
             }
-
+            let frac = pos - idx as f64;
+            for ch in 0..channels {
+                let at = |frame: usize| extended[frame * channels + ch];
+                let taps = [
+                    at(idx.saturating_sub(1)),
+                    at(idx),
+                    at((idx + 1).min(frames - 1)),
+                    at((idx + 2).min(frames - 1)),
+                ];
+                output.push(kernel(taps, frac));
+            }
             pos += ratio;
         }
 
-        // Update history (last 4 frames of input)
-        let start = input.len().saturating_sub(history_frames * channels);
-        self.history.clear();
-        if start < input.len() {
-            self.history.extend_from_slice(&input[start..]);
-        }
-        // Pad history if needed
-        while self.history.len() < history_frames * channels {
-            self.history.insert(0, 0.0);
-        }
-
-        // Adjust phase for next call
-        self.phase = pos - (input_frames + history_frames) as f64;
+        // The last frames seen become the next call's history, and the
+        // position is restated against the block that follows them.
+        extended.drain(..input_frames * channels);
+        self.history = extended;
+        self.phase = pos - frames as f64;
 
         output
     }
@@ -453,8 +435,116 @@ mod tests {
 
         let written = resampler.resample(&input, &mut output).unwrap();
 
-        // Should produce approximately 4 samples
-        assert!((6..=10).contains(&written), "wrote {} bytes", written);
+        // Two of the four now: the positions between these two samples. The
+        // two past the second one lie between it and a sample that has not
+        // arrived, and are not guessed at.
+        assert_eq!(written, 4, "wrote {} bytes", written);
+
+        // The next block brings that sample, and with it the two that were
+        // waiting — interpolated toward it, not held flat or bent to zero.
+        let written = resampler.resample(&input, &mut output).unwrap();
+        assert_eq!(written, 8, "wrote {} bytes", written);
+        let first_waiting = i16::from_le_bytes([output[0], output[1]]);
+        let second_waiting = i16::from_le_bytes([output[2], output[3]]);
+        assert_eq!(first_waiting, -16384, "the old block's last sample itself");
+        assert_eq!(second_waiting, 0, "halfway from -16384 to the new 16384");
+    }
+
+    /// A 440 Hz tone at `rate`, mono f32.
+    fn tone(rate: u32, frames: usize) -> Vec<u8> {
+        (0..frames)
+            .flat_map(|i| {
+                let t = i as f32 / rate as f32;
+                ((t * 440.0 * std::f32::consts::TAU).sin() * 0.5).to_le_bytes()
+            })
+            .collect()
+    }
+
+    fn resample_in_blocks(quality: ResampleQuality, input: &[u8], block_frames: usize) -> Vec<f32> {
+        let mut resampler = AudioResample::new(44_100, 48_000, 1, SampleFormat::F32Le)
+            .unwrap()
+            .with_quality(quality);
+        let mut samples = Vec::new();
+        for block in input.chunks(block_frames * 4) {
+            let mut output = vec![0u8; resampler.output_size(block.len()) + 64];
+            let written = resampler.resample(block, &mut output).unwrap();
+            samples.extend(
+                output[..written]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b)),
+            );
+        }
+        samples
+    }
+
+    /// The history is four frames from construction, through a reset and
+    /// after every call — and where it somehow is not, the resampler makes
+    /// it so rather than indexing past the end of it.
+    #[test]
+    fn the_history_is_held_to_its_length() {
+        let input = tone(44_100, 2048);
+        for quality in [ResampleQuality::Fast, ResampleQuality::Medium] {
+            let mut resampler = AudioResample::new(44_100, 48_000, 1, SampleFormat::F32Le)
+                .unwrap()
+                .with_quality(quality);
+            let mut output = vec![0u8; resampler.output_size(input.len()) + 64];
+            assert_eq!(resampler.history.len(), 4);
+            resampler.resample(&input, &mut output).unwrap();
+            assert_eq!(resampler.history.len(), 4);
+            resampler.reset();
+            assert_eq!(resampler.history.len(), 4);
+            // A block shorter than the history.
+            resampler.resample(&input[..8], &mut output).unwrap();
+            assert_eq!(resampler.history.len(), 4);
+            // And a history that has lost its shape does not take the
+            // process with it.
+            resampler.history.clear();
+            let written = resampler.resample(&input, &mut output).unwrap();
+            assert!(written > 0);
+            assert_eq!(resampler.history.len(), 4);
+        }
+    }
+
+    /// The property a streaming resampler has to have: where the input was
+    /// cut into blocks does not show in the output. It did — the end of
+    /// every block was interpolated toward samples that had not arrived,
+    /// read as zero (cubic) or as a repeat of the last one (linear) — and a
+    /// resampler is called once per audio buffer, so that was a click every
+    /// 1024 samples.
+    #[test]
+    fn where_the_input_is_cut_into_blocks_does_not_show() {
+        let input = tone(44_100, 44_100);
+        for quality in [ResampleQuality::Fast, ResampleQuality::Medium] {
+            let whole = resample_in_blocks(quality, &input, 44_100);
+            for block in [1024, 441, 7, 1] {
+                let cut = resample_in_blocks(quality, &input, block);
+                assert_eq!(cut.len(), whole.len(), "{quality:?}, blocks of {block}");
+                let worst = cut
+                    .iter()
+                    .zip(&whole)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    worst < 1e-6,
+                    "{quality:?}, blocks of {block}: off by {worst}"
+                );
+            }
+            // And the tone is a tone: a second of it, 440 cycles, no step
+            // larger than a 440 Hz sine at this level takes.
+            assert!(whole.len().abs_diff(48_000) <= 2, "{} samples", whole.len());
+            let cycles = whole
+                .windows(2)
+                .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+                .count();
+            assert!(cycles.abs_diff(440) <= 1, "{quality:?}: {cycles} cycles");
+            let step = whole
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0f32, f32::max);
+            assert!(step < 0.03, "{quality:?}: a jump of {step}");
+        }
     }
 
     #[test]

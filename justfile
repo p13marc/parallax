@@ -139,24 +139,22 @@ play-smoke FILE="tests/fixtures/tiny_h264_aac.mkv" SECS="5":
         | tee /dev/stderr | grep -qE 'presented=[1-9]' \
         || { echo 'no frames were presented'; exit 1; }
 
-# Resolve a live Twitch channel and play it (#349): the human check for the
-# resolver, since no test may talk to Twitch. `parallax-player --resolve`
-# turns the address into a playlist (or says why not — offline, no such
-# channel, region, subscribers only), and the HLS example plays that through
-# `HlsSrc → TsDemuxElement`, printing a line a second. It needs the network
+# Resolve a live Twitch channel and play it (#349, #350): the human check
+# for the resolver, since no test may talk to Twitch. It needs the network
 # and a channel that is live, so it is not part of any `check`.
 #
-# Until the player opens URLs itself (#350) this goes through the example,
-# which demuxes and counts but does not decode. `--resolve` checks the
-# playlist and the example then opens it, so this is two viewing sessions
-# where the player makes one.
-play-twitch CHANNEL SECS="20":
-    #!/usr/bin/env bash
-    set -euo pipefail
+# This is the player itself, headless: the whole graph — resolver, `HlsSrc`,
+# demuxer, decoder — with this process draining the frames, so it needs no
+# display and no sound card. `presented=` must be more than zero. A channel
+# that will not play says why (offline, no such channel, region, subscribers
+# only); `parallax-player --resolve <address>` tests the resolver alone.
+# Anything after the seconds goes to the player: `just play-twitch x 30
+# --quality 720`.
+play-twitch CHANNEL SECS="20" *ARGS:
     cargo build -p parallax-player
-    cargo build --example 65_hls_play --features hls
-    url="$(./target/debug/parallax-player --resolve "https://twitch.tv/{{CHANNEL}}")"
-    ./target/debug/examples/65_hls_play "$url" {{SECS}}
+    ./target/debug/parallax-player --headless --exit-after={{SECS}} {{ARGS}} "https://twitch.tv/{{CHANNEL}}" \
+        | tee /dev/stderr | grep -qE 'presented=[1-9]' \
+        || { echo 'no frames were presented'; exit 1; }
 
 # Vulkan Video (#3). Mirrors CI's vulkan-check, and exists because of root
 # CLAUDE.md gotcha 11b: `elements::codec::hw_encoder`/`hw_decoder` need

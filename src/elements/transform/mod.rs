@@ -42,6 +42,7 @@
 //! - [`BufferJoin`]: Join with delimiter
 //! - [`BufferConcat`]: Concatenate buffer contents
 
+mod audioconform;
 mod audioconvert;
 mod audioresample;
 mod batch;
@@ -63,6 +64,7 @@ pub use scale::{ScaleControl, ScaleMode, VideoScale};
 pub use videoconvert::VideoConvertElement;
 
 // Audio processing
+pub use audioconform::AudioConform;
 pub use audioconvert::AudioConvertElement;
 pub use audioresample::AudioResampleElement;
 pub use downmix::AudioDownmix;

@@ -98,3 +98,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signa
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# The HLS tests write a presentation to disk with a real encoder and serve it
+# back (`src/stream.rs`).
+tempfile = "3"

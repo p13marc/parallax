@@ -147,6 +147,9 @@ impl Thumbnailer {
                     demux: Box::new(demux.video_only()),
                 }
             }
+            // A transport stream has no index to jump by, and a live one
+            // has nowhere to jump to.
+            ProbedSource::Ts(_) => bail!("no previews for a transport stream"),
         };
 
         let mut this = Self {

@@ -47,11 +47,7 @@ pub fn welcome(player: &Player) -> Element<'_, Message> {
         .spacing(2)
         .width(Length::Fixed(360.0));
         for entry in player.recent.iter().take(SHOWN) {
-            let name = entry
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| entry.path.display().to_string());
+            let name = entry.location.label();
             // Where it was left, when it was left part-way: the same point
             // the resume prompt will offer.
             let left_at = entry
@@ -72,7 +68,7 @@ pub fn welcome(player: &Player) -> Element<'_, Message> {
                 )
                 // Open, not Enqueue: after a failed open the playlist has a
                 // current entry, and an enqueue onto it started nothing (#315).
-                .on_press(Message::Open(vec![entry.path.clone()]))
+                .on_press(Message::Open(vec![entry.location.clone()]))
                 .padding([6, 10])
                 .width(Length::Fill)
                 .style(style::menu_row),

@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+use crate::location::Location;
+
 /// What happens when a file ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Repeat {
@@ -42,8 +44,8 @@ impl Repeat {
 /// One file in the list.
 #[derive(Debug, Clone)]
 pub struct Entry {
-    /// Where it is.
-    pub path: PathBuf,
+    /// Where it is: a file, or an address (#350).
+    pub location: Location,
     /// Whether opening it has already failed once.
     ///
     /// Kept rather than removed: a file that failed to probe is still
@@ -56,15 +58,21 @@ pub struct Entry {
     pub sidecars: Vec<PathBuf>,
     /// The one on screen, if any.
     pub subtitle: Option<PathBuf>,
+    /// The quality chosen for it from the menu, when it is a network
+    /// stream and one was chosen. It belongs to the entry: `720p60` is one
+    /// channel's name for one of its variants, and means nothing — or
+    /// something else — on the next address opened.
+    pub quality: Option<String>,
 }
 
 impl Entry {
-    fn new(path: PathBuf) -> Self {
+    fn new(location: Location) -> Self {
         Self {
-            path,
+            location,
             failed: false,
             sidecars: Vec::new(),
             subtitle: None,
+            quality: None,
         }
     }
 
@@ -85,10 +93,7 @@ impl Entry {
 
     /// What to show for it — the file name, not the whole path.
     pub fn label(&self) -> String {
-        self.path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.path.display().to_string())
+        self.location.label()
     }
 }
 
@@ -126,10 +131,14 @@ impl Playlist {
     ///
     /// Adding to an empty list is how a drop or a dialog starts playback:
     /// the caller plays the returned index.
-    pub fn extend<I: IntoIterator<Item = PathBuf>>(&mut self, paths: I) -> Option<usize> {
+    pub fn extend<I, L>(&mut self, items: I) -> Option<usize>
+    where
+        I: IntoIterator<Item = L>,
+        L: Into<Location>,
+    {
         let first = self.entries.len();
-        for path in paths {
-            self.entries.push(Entry::new(path));
+        for item in items {
+            self.entries.push(Entry::new(item.into()));
         }
         (self.entries.len() > first).then_some(first)
     }
@@ -150,10 +159,10 @@ impl Playlist {
     }
 
     /// Mark the entry playing, whatever it is.
-    pub fn select(&mut self, index: usize) -> Option<PathBuf> {
-        let path = self.entries.get(index)?.path.clone();
+    pub fn select(&mut self, index: usize) -> Option<Location> {
+        let location = self.entries.get(index)?.location.clone();
         self.current = Some(index);
-        Some(path)
+        Some(location)
     }
 
     /// Record that an entry could not be opened.

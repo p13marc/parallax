@@ -1,0 +1,1099 @@
+//! Transport streams: a `.ts` file, or HLS from the network (#350).
+//!
+//! Both are the same graph behind a different source —
+//! `FileSrc`/`HlsSrc → TsDemuxElement → decoders` — and both have the same
+//! problem the file containers do not: nothing says up front what is in
+//! them. An MP4 has an index; a transport stream has to be read to find out
+//! whether it carries sound at all, and at what rate. The pipeline needs
+//! both answers before it exists: a sound device is opened with a format,
+//! and an audio branch with nothing to play is a master clock that never
+//! moves.
+//!
+//! So the head of the stream is read first, off any pipeline — from the
+//! file, or by driving the `HlsSrc` by hand — through a `TsDemux` that is
+//! then thrown away. For HLS those bytes have been taken out of a live
+//! stream that cannot be rewound, so [`Replayed`] hands them back before
+//! anything new.
+
+use std::collections::VecDeque;
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+
+use parallax::buffer::{Buffer, MemoryHandle};
+use parallax::clock::ClockTime;
+use parallax::codec::adts::AdtsHeader;
+use parallax::control::Controllable;
+use parallax::element::{AsyncSource, ProduceContext, ProduceResult};
+use parallax::elements::streaming::{
+    HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, VariantSelect,
+};
+use parallax::elements::{HttpClient, TsDemux, TsFrame, TsStreamType};
+use parallax::memory::{OutputArena, OutputBudget, defaults};
+use parallax::metadata::Metadata;
+use parallax::pipeline::bus::{Bus, MessageKind};
+use parallax::pipeline::seek::DurationQuery;
+
+use crate::engine::{AudioCodecKind, AudioStream, SourceDescription, VideoCodecKind, VideoStream};
+use crate::location::Location;
+use crate::twitch;
+
+/// How much of a stream is read to find out what is in it.
+///
+/// Sound follows picture within a fraction of a second in any stream meant
+/// to be played, so a megabyte or two past the first keyframe with no audio
+/// frame means there is none coming. Bounded, because the alternative to an
+/// answer here is not a better answer — it is not starting.
+const HEAD_BYTES: usize = 3 << 20;
+/// And how long, for a stream that trickles.
+const HEAD_TIME: Duration = Duration::from_secs(15);
+
+/// What the head of a transport stream turned out to hold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Head {
+    /// The first video stream seen.
+    pub video: Option<TsStreamType>,
+    /// The first audio stream seen.
+    pub audio: Option<TsStreamType>,
+    /// Its sampling frequency and channel count, when it is AAC in ADTS.
+    pub aac: Option<(u32, u32)>,
+    /// What the programme table says the stream holds, once it has been
+    /// read: `(a picture, sound)`.
+    declared: Option<(bool, bool)>,
+}
+
+impl Head {
+    /// Note what `demux` has learned from the stream's tables.
+    fn declare(&mut self, demux: &TsDemux) {
+        let streams = demux.stream_types();
+        if !streams.is_empty() {
+            self.declared = Some((
+                streams.iter().any(|kind| kind.is_video()),
+                streams.iter().any(|kind| kind.is_audio()),
+            ));
+        }
+    }
+
+    /// Note what `frames` — fresh out of a demuxer — say.
+    fn take(&mut self, frames: &[TsFrame]) {
+        for frame in frames {
+            let kind = frame.stream_type;
+            if kind.is_video() {
+                self.video.get_or_insert(kind);
+            } else if kind.is_audio() {
+                self.audio.get_or_insert(kind);
+                // The rate in the ADTS header is the rate the decoder puts
+                // out. For HE-AAC the header carries the *core* rate and
+                // SBR would double it — but the decoder here is AAC-LC
+                // only: it skips the SBR payload and decodes the core, at
+                // the header's rate (band-limited, not mis-pitched). And
+                // were that ever to change, `AudioConform` converts what
+                // actually arrives, buffer by buffer; this is the device's
+                // format, not a promise about the stream's.
+                if kind == TsStreamType::AacAdts && self.aac.is_none() {
+                    self.aac = AdtsHeader::parse(frame.buffer.as_bytes()).map(|header| {
+                        let channels = header.config.channels().unwrap_or(2);
+                        (header.config.sample_rate(), u32::from(channels))
+                    });
+                }
+            }
+        }
+    }
+
+    /// Every stream the table declares has been heard from: the picture
+    /// is there, and the sound has said what it is — or the table says
+    /// there is none, which is an answer too. Without the table that last
+    /// case is indistinguishable from "not yet", and a stream with no sound
+    /// would be waited on until the reading ran out.
+    fn settled(&self) -> bool {
+        match self.declared {
+            Some((picture, sound)) => {
+                (!picture || self.video.is_some()) && (!sound || self.audio.is_some())
+            }
+            None => false,
+        }
+    }
+
+    /// The streams as the player describes them. `picture` is what a
+    /// playlist said about the video, when there was one to say it.
+    fn describe(
+        &self,
+        location: Location,
+        picture: Option<(u32, u32)>,
+        frame_rate: Option<f64>,
+        duration: ClockTime,
+    ) -> SourceDescription {
+        let video = self.video.map(|kind| VideoStream {
+            codec: match kind {
+                TsStreamType::H264 => VideoCodecKind::H264,
+                TsStreamType::H265 => VideoCodecKind::H265,
+                other => VideoCodecKind::Other(format!("{other:?}")),
+            },
+            // A transport stream states its picture size only inside the
+            // video bitstream. The decoder reads it; this is for the label.
+            width: picture.map_or(0, |(width, _)| width),
+            height: picture.map_or(0, |(_, height)| height),
+            frame_rate,
+        });
+        let audio = self.audio.map(|kind| match (kind, self.aac) {
+            (TsStreamType::AacAdts, Some((sample_rate, channels))) => AudioStream {
+                codec: AudioCodecKind::AacAdts,
+                sample_rate,
+                channels,
+                extradata: None,
+            },
+            (other, _) => AudioStream {
+                codec: AudioCodecKind::Other(match other {
+                    TsStreamType::AacLatm => "AAC (LATM)".into(),
+                    TsStreamType::MpegAudio => "MPEG audio".into(),
+                    TsStreamType::Ac3 => "AC-3 in MPEG-TS".into(),
+                    other => format!("{other:?}"),
+                }),
+                sample_rate: 0,
+                channels: 0,
+                extradata: None,
+            },
+        });
+        SourceDescription {
+            location,
+            video,
+            audio,
+            duration,
+            tracks: Vec::new(),
+        }
+    }
+}
+
+/// The source in front of the demuxer.
+pub(crate) enum TsFront {
+    /// A file on disk.
+    File(std::path::PathBuf),
+    /// An HLS presentation, with the bytes already read out of it.
+    Hls(Box<Replayed>),
+}
+
+/// An opened transport stream, ready for a pipeline.
+pub(crate) struct TsSource {
+    pub front: TsFront,
+    /// The HLS source's counters and menu, when that is what it is.
+    pub hls: Option<HlsSrcHandle>,
+}
+
+/// Read the head of a `.ts` file. Blocking.
+pub(crate) fn probe_file(path: &Path) -> anyhow::Result<(TsSource, SourceDescription)> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mut demux = TsDemux::new();
+    let mut head = Head::default();
+    let mut block = vec![0u8; 64 * 1024];
+    let mut read = 0;
+    while read < HEAD_BYTES && !head.settled() {
+        let n = file.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+        head.take(&demux.push(&block[..n])?);
+        head.declare(&demux);
+    }
+    head.take(&demux.flush());
+
+    let description = head.describe(path.into(), None, None, ClockTime::NONE);
+    let source = TsSource {
+        front: TsFront::File(path.to_path_buf()),
+        hls: None,
+    };
+    Ok((source, description))
+}
+
+/// What to ask of a network stream.
+#[derive(Debug, Clone, Default)]
+pub struct StreamOptions {
+    /// The quality to play: `None` for the best.
+    pub quality: Option<String>,
+}
+
+impl StreamOptions {
+    fn variant(&self) -> VariantSelect {
+        match self.quality.as_deref() {
+            // What people call "the best one", beside the library's word.
+            None | Some("auto" | "source") => VariantSelect::Best,
+            Some("worst") => VariantSelect::Lowest,
+            // The rest is read as the library reads it everywhere: `best`,
+            // `lowest`, a height (`720`, `720p`), a bandwidth (`3000k`), or
+            // a variant's name.
+            Some(other) => other.parse().unwrap_or_default(),
+        }
+    }
+}
+
+/// Open an address and read the head of what it serves.
+///
+/// A `twitch.tv` page is resolved first; anything else must be an HLS
+/// playlist. A progressive file over HTTP is not played yet, and says so.
+pub(crate) async fn probe_url(
+    url: &str,
+    options: &StreamOptions,
+) -> anyhow::Result<(TsSource, SourceDescription)> {
+    if let Some(scheme) = crate::location::foreign_scheme(url) {
+        anyhow::bail!(
+            "{scheme}:// is not something this player opens — only files and http(s) \
+             addresses. Open it from a folder it is mounted in"
+        );
+    }
+    let location = Location::Url(url.to_string());
+    let client = HttpClient::shared()?;
+    let mut config = HlsSrcConfig::default()
+        .with_client(client.clone())
+        .with_variant(options.variant())
+        // A viewer who falls out of the window — after a long pause, most
+        // often — wants the broadcast as it is now, not as it was at the
+        // back of the window.
+        .with_rejoin(HlsRejoin::LiveEdge);
+
+    let twitch = twitch::Target::parse(url);
+    let playlist = match &twitch {
+        Some(target) => {
+            let resolver = twitch::Resolver::new(client);
+            let resolved = resolver.resolve(target).await?;
+            for quality in &resolved.restricted_qualities {
+                tracing::info!("{quality} needs a subscription and will not be offered");
+            }
+            config = config.with_url_refresher(resolver.refresher(target.clone()));
+            if !resolved.live {
+                // A recording plays from its start, including one of a
+                // broadcast still going — which looks live to the playlist.
+                config = config.with_start(HlsStart::Beginning);
+            }
+            Some((resolver, resolved))
+        }
+        None => None,
+    };
+    let address = playlist
+        .as_ref()
+        .map_or(url, |(_, resolved)| resolved.playlist_url.as_str());
+
+    let mut src = match HlsSrc::open(address, config).await {
+        Ok(src) => src,
+        Err(e) => {
+            // The API said this would play and the playlist server says
+            // otherwise: ask it why, in its own terms.
+            if let (Some(target), Some((resolver, resolved))) = (&twitch, &playlist) {
+                resolver.check(target, &resolved.playlist_url).await?;
+            }
+            if twitch.is_none() && !looks_like_a_playlist(url) {
+                bail!(
+                    "{}: only HLS playlists (.m3u8) and twitch.tv addresses play from the \
+                     network for now ({e})",
+                    location.label()
+                );
+            }
+            return Err(e).with_context(|| format!("cannot open {}", location.label()));
+        }
+    };
+    let hls = src.control();
+
+    let (taken, head) = read_head(&mut src).await?;
+    let picked = hls.variant();
+    let duration = src
+        .query_duration()
+        .and_then(|query| query.duration)
+        .map_or(ClockTime::NONE, ClockTime::from_nanos);
+    let description = head.describe(
+        location,
+        picked.and_then(|variant| variant.resolution),
+        picked.and_then(|variant| variant.frame_rate),
+        duration,
+    );
+    let source = TsSource {
+        front: TsFront::Hls(Box::new(Replayed::new(taken, src))),
+        hls: Some(hls),
+    };
+    Ok((source, description))
+}
+
+fn looks_like_a_playlist(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.to_ascii_lowercase().ends_with(".m3u8")
+}
+
+/// A piece of the stream taken out during the probe: its bytes, and the
+/// metadata the source put on them — kept whole, not rebuilt from what this
+/// module happens to know the source sets today.
+struct Chunk {
+    data: Vec<u8>,
+    metadata: Metadata,
+}
+
+/// What the probe took out of the source before there was a pipeline.
+#[derive(Default)]
+struct Taken {
+    chunks: VecDeque<Chunk>,
+    /// What the source said on the bus meanwhile: its variant menu, and any
+    /// warning it had — that the stream will be silent, say. Read off a bus
+    /// of the probe's own, because there is no pipeline bus yet; posted to
+    /// the real one when there is.
+    messages: Vec<MessageKind>,
+}
+
+/// Drive `src` by hand until the head of the stream has said what it holds.
+async fn read_head(src: &mut HlsSrc) -> anyhow::Result<(Taken, Head)> {
+    let mut demux = TsDemux::new();
+    let mut head = Head::default();
+    let mut taken = Taken::default();
+    let (mut bus, post) = Bus::new();
+    let mut read = 0;
+    let deadline = Instant::now() + HEAD_TIME;
+    while read < HEAD_BYTES && !head.settled() && Instant::now() < deadline {
+        let mut ctx = ProduceContext::without_buffer();
+        ctx.set_bus(post.clone());
+        let produced = src.produce(&mut ctx).await;
+        while let Some(message) = bus.poll() {
+            taken.messages.push(message.kind);
+        }
+        match produced? {
+            ProduceResult::OwnBuffer(buffer) => {
+                let data = buffer.as_bytes().to_vec();
+                // Copied, and the buffer let go: it is a slot of the
+                // source's own arena, and holding a megabyte of them would
+                // leave it none to produce into.
+                let metadata = buffer.metadata().clone();
+                drop(buffer);
+                if metadata.is_discont() {
+                    // What came before is another stream's.
+                    demux = TsDemux::new();
+                }
+                head.take(&demux.push(&data)?);
+                head.declare(&demux);
+                read += data.len();
+                taken.chunks.push_back(Chunk { data, metadata });
+            }
+            ProduceResult::Eos => break,
+            // Nothing yet; `produce` has already waited its slice.
+            _ => {}
+        }
+    }
+    head.take(&demux.flush());
+    if head.video.is_none() && head.audio.is_none() {
+        bail!("the stream sent {read} bytes and nothing in them is audio or video");
+    }
+    Ok((taken, head))
+}
+
+/// An HLS source with the bytes the probe read put back in front of it.
+pub(crate) struct Replayed {
+    head: VecDeque<Chunk>,
+    inner: HlsSrc,
+    /// What the source posted during the probe, for the pipeline's bus.
+    messages: Vec<MessageKind>,
+    arena: OutputArena,
+    /// What every slot is asked for at: the largest chunk to replay. An
+    /// arena is built for the first size it is asked for, and the chunks
+    /// are whatever sizes the network delivered.
+    slot: usize,
+}
+
+impl Replayed {
+    fn new(taken: Taken, inner: HlsSrc) -> Self {
+        let Taken { chunks, messages } = taken;
+        Self {
+            slot: chunks
+                .iter()
+                .map(|chunk| chunk.data.len())
+                .max()
+                .unwrap_or(1),
+            head: chunks,
+            inner,
+            messages,
+            arena: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
+        }
+    }
+}
+
+// Everything `HlsSrc` overrides on `AsyncSource` is forwarded: the budget,
+// `produce`, the name, seekability and the duration. Its messages are not a
+// method — it posts them through the `ProduceContext` it is handed, which
+// here is the pipeline's own — so they pass through `produce` untouched.
+// If `HlsSrc` grows another override, it wants a line here.
+impl AsyncSource for Replayed {
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.arena.set_budget(budget);
+        self.inner.set_output_budget(budget);
+    }
+
+    async fn produce(
+        &mut self,
+        ctx: &mut ProduceContext<'_>,
+    ) -> parallax::error::Result<ProduceResult> {
+        // First, what the source said while it was being probed.
+        for message in self.messages.drain(..) {
+            ctx.post_message(message);
+        }
+        let Some(chunk) = self.head.front() else {
+            return self.inner.produce(ctx).await;
+        };
+        let len = chunk.data.len();
+        let Some(mut slot) = self.arena.try_acquire(self.slot, "hls")? else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        slot.data_mut()[..len].copy_from_slice(&chunk.data);
+        // With the metadata the source gave it the first time round.
+        let chunk = self.head.pop_front().expect("just looked at it");
+        Ok(ProduceResult::OwnBuffer(Buffer::new(
+            MemoryHandle::with_len(slot, len),
+            chunk.metadata,
+        )))
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn query_duration(&self) -> Option<DurationQuery> {
+        self.inner.query_duration()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixture {
+    //! An HLS presentation to play in tests: written by a real H.264
+    //! encoder through `TsMuxElement → HlsSink`, and served back by a
+    //! server small enough to read in one go.
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use parallax::buffer::{Buffer, MemoryHandle};
+    use parallax::clock::ClockTime;
+    use parallax::codec::adts::AdtsConfig;
+    use parallax::converters::PixelFormat;
+    use parallax::element::{ProduceContext, ProduceResult, Snk, Source};
+    use parallax::elements::VideoTestSrc;
+    use parallax::elements::codec::{H264Encoder, H264EncoderConfig};
+    use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxTrack};
+    use parallax::elements::streaming::{HlsConfig, HlsSink};
+    use parallax::elements::transform::VideoConvertElement;
+    use parallax::memory::SharedArena;
+    use parallax::metadata::Metadata;
+    use parallax::pipeline::Pipeline;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    pub const FPS: u32 = 30;
+
+    /// `seconds` of test pattern as one-second HLS segments, in order.
+    pub async fn segments(seconds: u64) -> Vec<Vec<u8>> {
+        write(seconds, false).await
+    }
+
+    /// The same with a sound track beside the picture: silent AAC, 48 kHz
+    /// mono, in ADTS — what a transport stream carries.
+    pub async fn segments_with_sound(seconds: u64) -> Vec<Vec<u8>> {
+        write(seconds, true).await
+    }
+
+    pub const AUDIO_RATE: u64 = 48_000;
+
+    /// Silent AAC-LC, one ADTS frame per buffer: an SCE whose fields are
+    /// all zero, then the END element. (The only AAC *encoder* in the tree
+    /// is FDK, behind a licence a test does not take on; the decoder
+    /// neither knows nor cares.)
+    struct Silence {
+        arena: SharedArena,
+        produced: u64,
+        frames: u64,
+    }
+
+    impl Source for Silence {
+        fn produce(&mut self, _ctx: &mut ProduceContext) -> parallax::error::Result<ProduceResult> {
+            if self.produced >= self.frames {
+                return Ok(ProduceResult::Eos);
+            }
+            self.arena.reclaim();
+            let Some(mut slot) = self.arena.acquire() else {
+                return Ok(ProduceResult::WouldBlock);
+            };
+            let config = AdtsConfig {
+                object_type: 2,
+                frequency_index: 3, // 48 kHz
+                channel_configuration: 1,
+            };
+            let payload = [0x00, 0x00, 0x00, 0x07];
+            let mut frame = config.header(payload.len()).unwrap().to_vec();
+            frame.extend_from_slice(&payload);
+            slot.data_mut()[..frame.len()].copy_from_slice(&frame);
+            let pts = ClockTime::from_nanos(self.produced * 1024 * 1_000_000_000 / AUDIO_RATE);
+            self.produced += 1;
+            Ok(ProduceResult::OwnBuffer(Buffer::new(
+                MemoryHandle::with_len(slot, frame.len()),
+                Metadata::from_pts(pts).keyframe(),
+            )))
+        }
+    }
+
+    async fn write(seconds: u64, sound: bool) -> Vec<Vec<u8>> {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 1.0,
+            playlist_length: 0,
+            is_vod: true,
+            ..Default::default()
+        };
+        let mut encoder = H264EncoderConfig::new().keyframe_interval(FPS);
+        encoder.scene_change_detect = false;
+        let mut tracks =
+            TsMuxConfig::new().add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video());
+        if sound {
+            tracks = tracks.add_track(TsMuxTrack::new(257, TsMuxStreamType::AacAdts).audio());
+        }
+        let mux = TsMuxElement::new(tracks).unwrap();
+
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source(
+            "src",
+            VideoTestSrc::new()
+                .with_resolution(160, 120)
+                .with_framerate(FPS, 1)
+                .with_num_frames(seconds * u64::from(FPS)),
+        );
+        let convert = pipeline.add_filter(
+            "convert",
+            VideoConvertElement::new().with_output_format(PixelFormat::I420),
+        );
+        let encode = pipeline.add_filter("encode", H264Encoder::new(encoder).unwrap());
+        let mux = pipeline.add_muxer("mux", mux);
+        let sink = pipeline.add_element("hls", Snk(HlsSink::new(config).unwrap()));
+        pipeline.link(src, convert).unwrap();
+        pipeline.link(convert, encode).unwrap();
+        pipeline.link_pads(encode, "src", mux, "video_0").unwrap();
+        if sound {
+            let silence = pipeline.add_source(
+                "silence",
+                Silence {
+                    arena: SharedArena::new(64, 64).unwrap(),
+                    produced: 0,
+                    frames: (seconds * AUDIO_RATE).div_ceil(1024),
+                },
+            );
+            pipeline.link_pads(silence, "src", mux, "audio_0").unwrap();
+        }
+        pipeline.link(mux, sink).unwrap();
+        pipeline.run().await.unwrap();
+
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ts"))
+            .collect();
+        names.sort();
+        assert_eq!(names.len() as u64, seconds, "one segment a second");
+        names
+            .iter()
+            .map(|name| std::fs::read(name).unwrap())
+            .collect()
+    }
+
+    /// What the server hands out, by path. The test changes it as it goes.
+    pub type Site = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+    /// A media playlist of `listed` segments, named `seg/<n>.ts` from
+    /// `first`, with a discontinuity in front of each of `breaks`.
+    pub fn playlist(first: usize, listed: usize, breaks: &[usize], ended: bool) -> Vec<u8> {
+        playlist_of(first, listed, breaks, ended, 1.0)
+    }
+
+    /// The same, with each segment claiming to last `seconds` — a short
+    /// claim makes the playlist go stale, and be reloaded, quickly.
+    pub fn playlist_of(
+        first: usize,
+        listed: usize,
+        breaks: &[usize],
+        ended: bool,
+        seconds: f64,
+    ) -> Vec<u8> {
+        let mut text = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{first}\n"
+        );
+        for n in first..first + listed {
+            if breaks.contains(&n) {
+                text.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            text.push_str(&format!("#EXTINF:{seconds:.3},\nseg/{n}.ts\n"));
+        }
+        if ended {
+            text.push_str("#EXT-X-ENDLIST\n");
+        }
+        text.into_bytes()
+    }
+
+    /// Serve `site`; returns the address to reach it at.
+    pub async fn serve(site: Site) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let site = site.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 2048];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buffer[..n]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = site.lock().unwrap().get(&path).cloned();
+                    let (status, body) = match body {
+                        Some(body) => ("200 OK", body),
+                        None => ("404 Not Found", Vec::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A site holding `segments` as `/live/seg/<n>.ts`.
+    pub fn site(segments: &[Vec<u8>]) -> Site {
+        let mut files = HashMap::new();
+        for (n, segment) in segments.iter().enumerate() {
+            files.insert(format!("/live/seg/{n}.ts"), segment.clone());
+        }
+        Arc::new(Mutex::new(files))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::{self, FPS};
+    use super::*;
+    use crate::engine::{self, Engine, HwDec, Options};
+    use parallax::elements::EndReason;
+    use parallax::pipeline::bus::MessageKind;
+    use parallax_iced::DEFAULT_MAX_LATENESS;
+
+    /// No sound card and no GPU in a test, and no pacing: frames are taken
+    /// as they come, so a run is as fast as the decoder.
+    fn options() -> Options {
+        Options {
+            hwdec: HwDec::Off,
+            audio: false,
+            sync: false,
+            ..Options::default()
+        }
+    }
+
+    async fn open(addr: std::net::SocketAddr) -> Engine {
+        let url = format!("http://{addr}/live/playlist.m3u8");
+        let probed = engine::probe_url(&url, &StreamOptions::default())
+            .await
+            .expect("the stream opens");
+        Engine::build(probed, &options()).expect("the pipeline builds")
+    }
+
+    /// Take frames, as a host does, until `done` or the stream ends.
+    /// Returns how the stream ended, if it did.
+    async fn watch(engine: &Engine, done: impl Fn(u64) -> bool) -> Option<EndReason> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            while engine
+                .mailbox
+                .take_due(ClockTime::NONE, DEFAULT_MAX_LATENESS)
+                .is_some()
+            {}
+            let presented = engine.mailbox.stats().presented;
+            if let Some(reason) = engine.mailbox.end_reason()
+                && !engine.mailbox.has_frame()
+            {
+                return Some(reason);
+            }
+            if done(presented) {
+                return None;
+            }
+            assert!(Instant::now() < deadline, "stuck at {presented} frames");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// An on-demand presentation through the player's own graph: every
+    /// frame the encoder made is a frame the host is handed, and the run
+    /// ends because the playlist does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_finished_presentation_plays_to_its_end() {
+        let segments = fixture::segments(4).await;
+        let site = fixture::site(&segments);
+        site.lock().unwrap().insert(
+            "/live/playlist.m3u8".into(),
+            fixture::playlist(0, 4, &[], true),
+        );
+        let addr = fixture::serve(site).await;
+        let engine = open(addr).await;
+
+        assert!(!engine.is_live());
+        assert_eq!(engine.source.duration, ClockTime::from_secs(4));
+        let video = engine.source.video.as_ref().expect("a picture");
+        assert_eq!(video.codec, VideoCodecKind::H264);
+        assert!(engine.source.audio.is_none(), "the fixture has no sound");
+        assert_eq!(
+            engine.source.location.label(),
+            format!("{addr}/live/playlist.m3u8")
+        );
+
+        let end = watch(&engine, |_| false).await;
+        assert!(matches!(end, Some(EndReason::Eos)), "{end:?}");
+        assert_eq!(engine.mailbox.stats().presented, 4 * u64::from(FPS));
+        engine.teardown().await;
+    }
+
+    /// The break an advertisement makes: two encodings, each starting its
+    /// timestamps from zero, spliced behind `#EXT-X-DISCONTINUITY`. The
+    /// picture does not freeze at the join — every frame of both is shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_discontinuity_mid_stream_does_not_freeze_the_picture() {
+        let first = fixture::segments(2).await;
+        let second = fixture::segments(3).await;
+        let both: Vec<Vec<u8>> = first.into_iter().chain(second).collect();
+        let site = fixture::site(&both);
+        site.lock().unwrap().insert(
+            "/live/playlist.m3u8".into(),
+            fixture::playlist(0, 5, &[2], true),
+        );
+        let engine = open(fixture::serve(site).await).await;
+
+        let end = watch(&engine, |_| false).await;
+        assert!(matches!(end, Some(EndReason::Eos)), "{end:?}");
+        assert_eq!(
+            engine.mailbox.stats().presented,
+            5 * u64::from(FPS),
+            "both sides of the break, whole"
+        );
+        engine.teardown().await;
+    }
+
+    /// A playlist still being written: joined near its edge, followed as it
+    /// grows, and over when it says it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_presentation_is_followed_until_it_ends() {
+        let segments = fixture::segments(8).await;
+        let site = fixture::site(&segments);
+        let list = |listed, ended| fixture::playlist(0, listed, &[], ended);
+        site.lock()
+            .unwrap()
+            .insert("/live/playlist.m3u8".into(), list(5, false));
+        let engine = open(fixture::serve(site.clone()).await).await;
+
+        assert!(engine.is_live());
+        assert_eq!(
+            engine.source.duration,
+            ClockTime::NONE,
+            "live has no length"
+        );
+        // Joined three segments back from the end: 2, 3 and 4.
+        let fps = u64::from(FPS);
+        assert!(watch(&engine, |shown| shown >= 3 * fps - 1).await.is_none());
+        let hls = engine.hls.clone().expect("an HLS source");
+        assert!(hls.is_live());
+
+        // The broadcast goes on, then stops.
+        site.lock()
+            .unwrap()
+            .insert("/live/playlist.m3u8".into(), list(8, true));
+        let end = watch(&engine, |_| false).await;
+        assert!(matches!(end, Some(EndReason::Eos)), "{end:?}");
+        assert_eq!(engine.mailbox.stats().presented, 6 * fps, "segments 2 to 7");
+        assert_eq!(hls.segments_skipped(), 0);
+        engine.teardown().await;
+    }
+
+    /// A stream with no sound says so in its tables, and the probe takes
+    /// its word: it does not read on, megabyte after megabyte, for an audio
+    /// frame that is not coming.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_with_no_sound_is_not_waited_on() {
+        let segment = fixture::segments(1).await.remove(0);
+        let mut demux = TsDemux::new();
+        let mut head = Head::default();
+        let mut read = 0;
+        for packet in segment.chunks(188 * 8) {
+            head.take(&demux.push(packet).unwrap());
+            head.declare(&demux);
+            read += packet.len();
+            if head.settled() {
+                break;
+            }
+        }
+        assert!(head.settled(), "the table and the first picture are enough");
+        assert_eq!(head.video, Some(TsStreamType::H264));
+        assert_eq!(head.audio, None);
+        // Settled on the first access unit that completed — a keyframe and
+        // the start of the next — not at the end of the segment.
+        assert!(
+            read < segment.len() / 2,
+            "read {read} of {} bytes",
+            segment.len()
+        );
+
+        // Before any table has been read, nothing is settled: "no audio
+        // yet" is not "no audio".
+        assert!(!Head::default().settled());
+    }
+
+    /// What the probe took out of the source goes back exactly as it came:
+    /// the same bytes, in the same buffers, with the metadata the source
+    /// put on them. Checked against a second source that was never probed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_probe_read_is_replayed_as_the_source_produced_it() {
+        let segments = fixture::segments(3).await;
+        let site = fixture::site(&segments);
+        // The first segment sits behind a discontinuity, as a stream that
+        // opens on an advertisement does: its first buffer is flagged.
+        site.lock().unwrap().insert(
+            "/live/playlist.m3u8".into(),
+            fixture::playlist(0, 3, &[0], true),
+        );
+        let addr = fixture::serve(site).await;
+        let url = format!("http://{addr}/live/playlist.m3u8");
+
+        async fn drain(source: &mut impl AsyncSource) -> Vec<(Vec<u8>, bool, ClockTime, bool)> {
+            let mut out = Vec::new();
+            loop {
+                let mut ctx = ProduceContext::without_buffer();
+                match source.produce(&mut ctx).await.unwrap() {
+                    ProduceResult::OwnBuffer(buffer) => {
+                        let meta = buffer.metadata();
+                        out.push((
+                            buffer.as_bytes().to_vec(),
+                            meta.is_discont(),
+                            meta.pts,
+                            meta.format.is_some(),
+                        ));
+                    }
+                    ProduceResult::Eos => return out,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut plain = HlsSrc::open(&url, HlsSrcConfig::default()).await.unwrap();
+        let expected = drain(&mut plain).await;
+        assert!(expected[0].1, "the stream opens on a discontinuity");
+        assert_eq!(expected[0].2, ClockTime::NONE);
+
+        let mut probed = HlsSrc::open(&url, HlsSrcConfig::default()).await.unwrap();
+        let (taken, head) = read_head(&mut probed).await.unwrap();
+        assert!(!taken.chunks.is_empty(), "the probe took something");
+        assert_eq!(head.video, Some(TsStreamType::H264));
+        let mut replayed = Replayed::new(taken, probed);
+        assert_eq!(drain(&mut replayed).await, expected);
+    }
+
+    /// What the source says while it is being probed is not lost with the
+    /// probe: its variant menu, and — here — its warning that the variant's
+    /// sound is somewhere this player does not fetch it from. Dropped, that
+    /// warning is a stream that plays silent with no reason given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_source_said_during_the_probe_reaches_the_bus() {
+        let segments = fixture::segments(2).await;
+        let site = fixture::site(&segments);
+        {
+            let mut files = site.lock().unwrap();
+            files.insert(
+                "/live/master.m3u8".into(),
+                b"#EXTM3U\n\
+                  #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",URI=\"audio.m3u8\"\n\
+                  #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=160x120,CODECS=\"avc1.42001f\",AUDIO=\"aac\"\n\
+                  playlist.m3u8\n\
+                  #EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=80x60,CODECS=\"avc1.42001f\",AUDIO=\"aac\"\n\
+                  playlist.m3u8\n"
+                    .to_vec(),
+            );
+            files.insert(
+                "/live/playlist.m3u8".into(),
+                fixture::playlist(0, 2, &[], true),
+            );
+        }
+        let addr = fixture::serve(site).await;
+        let url = format!("http://{addr}/live/master.m3u8");
+        let probed = engine::probe_url(&url, &StreamOptions::default())
+            .await
+            .unwrap();
+        let mut engine = Engine::build(probed, &options()).unwrap();
+        // The picture size came from the playlist, the stream not saying.
+        let video = engine.source.video.clone().unwrap();
+        assert_eq!((video.width, video.height), (160, 120));
+
+        let mut said = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.mailbox.end_reason().is_none() || engine.mailbox.has_frame() {
+            assert!(Instant::now() < deadline);
+            while engine
+                .mailbox
+                .take_due(ClockTime::NONE, DEFAULT_MAX_LATENESS)
+                .is_some()
+            {}
+            said.extend(engine.poll_bus().into_iter().map(|message| message.kind));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        said.extend(engine.poll_bus().into_iter().map(|message| message.kind));
+
+        assert!(
+            said.iter().any(|kind| matches!(
+                kind,
+                MessageKind::Warning { warning, .. } if warning.contains("no sound")
+            )),
+            "the silent-stream warning: {said:?}"
+        );
+        assert!(
+            said.iter().any(|kind| matches!(
+                kind,
+                MessageKind::StreamCollection { streams } if streams.len() == 2
+            )),
+            "the variant menu"
+        );
+        engine.teardown().await;
+    }
+
+    /// A stream with sound, through the player's own audio branch: the ADTS
+    /// decoder, the downmix, the conform stage, the gain and the sink. The
+    /// device is ALSA's `null`, which needs no sound card and takes samples
+    /// as fast as they are written — so this shows the branch *plays*, every
+    /// frame of it, and nothing about whether sound and picture stay in
+    /// step: that needs a device that keeps time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_with_sound_plays_through_the_audio_branch() {
+        let seconds = 3;
+        let segments = fixture::segments_with_sound(seconds).await;
+        let site = fixture::site(&segments);
+        site.lock().unwrap().insert(
+            "/live/playlist.m3u8".into(),
+            fixture::playlist(0, seconds as usize, &[], true),
+        );
+        let addr = fixture::serve(site).await;
+        let url = format!("http://{addr}/live/playlist.m3u8");
+        let probed = engine::probe_url(&url, &StreamOptions::default())
+            .await
+            .unwrap();
+
+        // The probe heard the sound and what it is.
+        let audio = probed
+            .description
+            .audio
+            .clone()
+            .expect("the stream has sound");
+        assert_eq!(audio.codec, AudioCodecKind::AacAdts);
+        assert_eq!((audio.sample_rate, audio.channels), (48_000, 1));
+
+        let options = Options {
+            audio: true,
+            audio_device: "null".into(),
+            ..options()
+        };
+        let engine = Engine::build(probed, &options).unwrap();
+        if let Some(why) = &engine.audio_problem {
+            // No ALSA configuration at all on this machine: there is no
+            // audio branch to test, and saying so beats pretending.
+            eprintln!("skipped: ALSA's null device is unavailable ({why})");
+            engine.teardown().await;
+            return;
+        }
+        assert!(engine.has_audio());
+
+        let end = watch(&engine, |_| false).await;
+        assert!(matches!(end, Some(EndReason::Eos)), "{end:?}");
+        assert_eq!(
+            engine.mailbox.stats().presented,
+            seconds * u64::from(FPS),
+            "every picture, with the audio branch running beside it"
+        );
+        engine.teardown().await;
+    }
+
+    /// A network share that nothing has mounted is refused by name, not
+    /// handed to an HTTP client to fail in its own words.
+    #[tokio::test]
+    async fn a_share_that_is_not_mounted_is_refused_in_words() {
+        let probed = engine::probe_url("smb://nas/films/a.mkv", &StreamOptions::default()).await;
+        let Err(error) = probed else {
+            panic!("a share was opened as a stream");
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("smb://"), "{text}");
+        assert!(text.contains("mounted"), "{text}");
+    }
+
+    /// What is not a stream says so before there is a pipeline.
+    #[tokio::test]
+    async fn an_address_that_is_not_a_playlist_is_refused_in_words() {
+        let site = fixture::site(&[]);
+        site.lock()
+            .unwrap()
+            .insert("/film.mp4".into(), b"not a playlist".to_vec());
+        let addr = fixture::serve(site).await;
+        let options = StreamOptions::default();
+
+        let film = engine::probe_url(&format!("http://{addr}/film.mp4"), &options)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{film:#}").contains("only HLS playlists"),
+            "{film:#}"
+        );
+
+        let gone = engine::probe_url(&format!("http://{addr}/live/playlist.m3u8"), &options)
+            .await
+            .unwrap_err();
+        assert!(format!("{gone:#}").contains("404"), "{gone:#}");
+    }
+
+    #[test]
+    fn a_quality_is_read_the_way_it_is_written() {
+        let pick = |quality: Option<&str>| {
+            StreamOptions {
+                quality: quality.map(str::to_string),
+            }
+            .variant()
+        };
+        assert_eq!(pick(None), VariantSelect::Best);
+        assert_eq!(pick(Some("best")), VariantSelect::Best);
+        assert_eq!(pick(Some("lowest")), VariantSelect::Lowest);
+        assert_eq!(pick(Some("720")), VariantSelect::MaxHeight(720));
+        assert_eq!(pick(Some("480p")), VariantSelect::MaxHeight(480));
+        // A name that happens to start with a height is still a name.
+        assert_eq!(pick(Some("720p60")), VariantSelect::Named("720p60".into()));
+        assert_eq!(
+            pick(Some("1080p60 (source)")),
+            VariantSelect::Named("1080p60 (source)".into())
+        );
+        assert_eq!(
+            pick(Some("audio_only")),
+            VariantSelect::Named("audio_only".into())
+        );
+    }
+
+    #[test]
+    fn only_a_playlist_address_is_taken_for_one() {
+        assert!(looks_like_a_playlist(
+            "https://x.example/live/master.m3u8?token=1"
+        ));
+        assert!(looks_like_a_playlist("https://x.example/A.M3U8"));
+        assert!(!looks_like_a_playlist("https://x.example/film.mp4"));
+        assert!(!looks_like_a_playlist("https://x.example/watch?v=a.m3u8"));
+    }
+}

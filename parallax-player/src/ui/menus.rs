@@ -143,6 +143,39 @@ pub fn options(player: &Player) -> Element<'_, Message> {
         );
     }
 
+    // A network stream's qualities (#350). Choosing one rebuilds the
+    // pipeline, as choosing a track does: another quality can be another
+    // codec.
+    let qualities = player.qualities();
+    if qualities.len() >= 2 {
+        list = list.push(separator()).push(heading("Quality"));
+        // "Auto" is the best there is, and is where a choice is undone. It
+        // names what it turned out to be while it is the one in force.
+        let auto = player.quality_is_auto();
+        let playing = qualities.iter().find(|quality| quality.selected);
+        list = list.push(choice(
+            match playing {
+                Some(quality) if auto => format!("Auto ({})", quality.name),
+                _ => "Auto".into(),
+            },
+            auto,
+            Message::SelectQuality(None),
+        ));
+        for quality in qualities {
+            let label = match quality.resolution {
+                Some((_, height)) if !quality.name.contains(&height.to_string()) => {
+                    format!("{} ({height}p)", quality.name)
+                }
+                _ => quality.name.clone(),
+            };
+            list = list.push(choice(
+                label,
+                !auto && quality.selected,
+                Message::SelectQuality(Some(quality.name.clone())),
+            ));
+        }
+    }
+
     if let Some(source) = player.source() {
         let audio: Vec<_> = source
             .tracks
@@ -190,7 +223,7 @@ pub fn options(player: &Player) -> Element<'_, Message> {
             }
             for path in entry.map(|e| e.sidecars.as_slice()).unwrap_or_default() {
                 list = list.push(choice(
-                    crate::sidecar::label(path, entry.map(|e| e.path.as_path())),
+                    crate::sidecar::label(path, entry.and_then(|e| e.location.path())),
                     sidecar == Some(path),
                     Message::ShowSidecar(path.clone()),
                 ));
@@ -271,6 +304,7 @@ pub fn main(player: &Player) -> Element<'_, Message> {
     container(
         column![
             item("Open…", "O", Some(Message::OpenDialog)),
+            item("Open Location…", "Ctrl+L", Some(Message::OpenLocation)),
             item("Queue", "P", Some(Message::TogglePlaylist)),
             separator(),
             item("Take Snapshot", "C", playing.then_some(Message::Snapshot)),

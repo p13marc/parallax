@@ -216,7 +216,7 @@ pub fn bottom(player: &Player, alpha: f32) -> Element<'_, Message> {
     }
 
     bar = bar.push(title_row(player, alpha));
-    bar = bar.push(scrubber(shown, duration, alpha));
+    bar = bar.push(scrubber(shown, duration, alpha, player.live_badge()));
     bar = bar.push(times(player, shown, duration, alpha));
 
     let bar = container(bar)
@@ -301,7 +301,21 @@ fn title_row(player: &Player, alpha: f32) -> Element<'_, Message> {
 }
 
 /// The seek bar, measured so a hover can become a preview (#282).
-fn scrubber<'a>(shown: u64, duration: ClockTime, alpha: f32) -> Element<'a, Message> {
+fn scrubber<'a>(
+    shown: u64,
+    duration: ClockTime,
+    alpha: f32,
+    live: Option<String>,
+) -> Element<'a, Message> {
+    // A live stream has no bar to draw: there is no length to be a fraction
+    // of, and nowhere to drag to. What stands there instead says so, and how
+    // far behind the broadcaster the picture is (#350).
+    if let Some(badge) = live {
+        return container(text(badge).size(12).color(style::white(0.9 * alpha)))
+            .padding([0, 4])
+            .width(Length::Fill)
+            .into();
+    }
     match duration.to_option() {
         Some(total) if total.nanos() > 0 => {
             let fraction = (shown as f64 / total.nanos() as f64).clamp(0.0, 1.0) as f32;
@@ -326,11 +340,11 @@ fn scrubber<'a>(shown: u64, duration: ClockTime, alpha: f32) -> Element<'a, Mess
             .on_hide(Message::ScrubLeave)
             .into()
         }
-        // No duration means the container never said — a live stream, or an
-        // MKV without one. There is nothing to scrub against, so say so
+        // No duration means the container never said — an MKV without one,
+        // a transport stream. There is nothing to scrub against, so say so
         // rather than draw a bar that cannot mean anything.
         _ => container(
-            text("live / unknown length")
+            text("unknown length")
                 .size(12)
                 .color(style::white(0.7 * alpha)),
         )

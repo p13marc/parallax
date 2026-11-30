@@ -155,9 +155,110 @@ pub fn destination(source: &Path, at: u64) -> PathBuf {
     source.parent().unwrap_or(Path::new(".")).join(name)
 }
 
+/// The name a snapshot of a network stream is filed under: in the user's
+/// pictures directory, called after the stream.
+///
+/// A file's snapshot goes beside the file. A stream has no "beside" — and
+/// the obvious stand-in, a bare relative name, is the process's working
+/// directory: `/` from a desktop launcher, the application's own directory
+/// in a sandbox, neither of them somewhere to find a picture later, nor
+/// necessarily somewhere that can be written to.
+pub fn stream_source(label: &str) -> PathBuf {
+    // What a file name cannot hold, what would make the name a path — and
+    // the dots, because `destination` takes the name's stem and would read
+    // `twitch.tv_somebody` as a file called `twitch` with a long extension.
+    let name: String = label
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '?' | '#' | '&' | '.' | '\0' => '_',
+            c => c,
+        })
+        .collect();
+    pictures_dir().join(name)
+}
+
+/// The user's pictures directory: what `xdg-user-dirs` recorded, else
+/// `~/Pictures` if there is one, else home.
+fn pictures_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    let recorded = config
+        .and_then(|dir| std::fs::read_to_string(dir.join("user-dirs.dirs")).ok())
+        .and_then(|text| user_dir(&text, "XDG_PICTURES_DIR", home.as_deref()));
+    recorded
+        .filter(|dir| dir.is_dir())
+        .or_else(|| {
+            home.as_ref()
+                .map(|home| home.join("Pictures"))
+                .filter(|dir| dir.is_dir())
+        })
+        .or(home)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// One entry of `user-dirs.dirs`, which is shell-flavoured:
+/// `XDG_PICTURES_DIR="$HOME/Images"`. Only the two forms the specification
+/// allows are read — `$HOME/…` and an absolute path.
+fn user_dir(config: &str, key: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let value = config.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix(key)?.trim_start().strip_prefix('=')?;
+        Some(rest.trim().trim_matches('"'))
+    })?;
+    match value.strip_prefix("$HOME") {
+        Some(rest) => Some(home?.join(rest.trim_start_matches('/'))),
+        None => Path::new(value).is_absolute().then(|| PathBuf::from(value)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream's snapshot has a real directory to go to, and a name that
+    /// is a name.
+    #[test]
+    fn a_stream_snapshot_goes_to_the_pictures_directory() {
+        let home = Path::new("/home/someone");
+        let config = "# written by xdg-user-dirs-update\n\
+                      XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n\
+                      XDG_PICTURES_DIR=\"$HOME/Images\"\n\
+                      XDG_VIDEOS_DIR=\"/mnt/films\"\n";
+        assert_eq!(
+            user_dir(config, "XDG_PICTURES_DIR", Some(home)),
+            Some(PathBuf::from("/home/someone/Images"))
+        );
+        assert_eq!(
+            user_dir(config, "XDG_VIDEOS_DIR", Some(home)),
+            Some(PathBuf::from("/mnt/films"))
+        );
+        // Not recorded, not absolute, or no home to resolve against: no
+        // answer, and the caller falls back.
+        assert_eq!(user_dir(config, "XDG_MUSIC_DIR", Some(home)), None);
+        assert_eq!(
+            user_dir(
+                "XDG_PICTURES_DIR=\"Images\"",
+                "XDG_PICTURES_DIR",
+                Some(home)
+            ),
+            None
+        );
+        assert_eq!(user_dir(config, "XDG_PICTURES_DIR", None), None);
+
+        let source = stream_source("twitch.tv/somebody");
+        assert!(source.is_absolute(), "{}", source.display());
+        assert_eq!(source.file_name().unwrap(), "twitch_tv_somebody");
+        // And so the snapshot itself lands in that directory, not in the
+        // process's working directory.
+        let png = destination(&source, 61_500_000_000);
+        assert_eq!(png.parent(), source.parent());
+        assert_eq!(
+            png.file_name().unwrap(),
+            "twitch_tv_somebody-00h01m01.500s.png"
+        );
+    }
 
     use parallax::buffer::{Buffer, MemoryHandle};
     use parallax::clock::ClockTime;

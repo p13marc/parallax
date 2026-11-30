@@ -9,7 +9,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,15 +18,21 @@ use anyhow::{Context, bail};
 
 use parallax::clock::ClockTime;
 use parallax::control::Controllable;
-use parallax::elements::transform::AudioDownmix;
+use parallax::elements::streaming::HlsSrcHandle;
+use parallax::elements::transform::{AudioConform, AudioDownmix};
 use parallax::elements::{
     AacDecoder, AlsaFormat, AlsaSampleFormat, AlsaSink, AppVideoSink, AudioDecoderElement,
-    Dav1dDecoder, Eac3Decoder, Gain, GainControl, H264Decoder, MkvCodec, MkvDemux, MkvTrackType,
-    Mp4Codec, Mp4Demux, Mp4DemuxSource, Mp4TrackType, OpusDecoder, VorbisDecoder, VpxDecoder,
+    Dav1dDecoder, Eac3Decoder, FileSrc, Gain, GainControl, H264Decoder, MkvCodec, MkvDemux,
+    MkvTrackType, Mp4Codec, Mp4Demux, Mp4DemuxSource, Mp4TrackType, OpusDecoder, TsDemux,
+    TsDemuxElement, VorbisDecoder, VpxDecoder,
 };
+use parallax::format::{AudioFormat, SampleFormat};
 use parallax::pipeline::typefind::{MediaType, TypeFindRegistry};
 use parallax::pipeline::{Bus, Executor, ExecutorConfig, LinkPolicy, Pipeline, PipelineHandle};
 use parallax::video::FrameMailbox;
+
+use crate::location::Location;
+use crate::stream::{self, StreamOptions, TsFront, TsSource};
 
 /// Whether to attempt hardware decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -131,6 +137,9 @@ impl std::fmt::Display for VideoCodecKind {
 pub enum AudioCodecKind {
     /// AAC-LC.
     Aac,
+    /// AAC-LC in ADTS framing — what a transport stream carries. The same
+    /// codec, configured by the stream instead of by the container.
+    AacAdts,
     /// Opus.
     Opus,
     /// Vorbis.
@@ -147,7 +156,7 @@ pub enum AudioCodecKind {
 impl std::fmt::Display for AudioCodecKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AudioCodecKind::Aac => write!(f, "AAC"),
+            AudioCodecKind::Aac | AudioCodecKind::AacAdts => write!(f, "AAC"),
             AudioCodecKind::Opus => write!(f, "Opus"),
             AudioCodecKind::Vorbis => write!(f, "Vorbis"),
             AudioCodecKind::Eac3 => write!(f, "E-AC-3"),
@@ -244,11 +253,11 @@ pub struct AudioStream {
     pub extradata: Option<Vec<u8>>,
 }
 
-/// What a file holds, and what the player will do with it.
+/// What a file or a stream holds, and what the player will do with it.
 #[derive(Debug, Clone)]
 pub struct SourceDescription {
-    /// The file this describes.
-    pub path: PathBuf,
+    /// What this describes — as the user named it.
+    pub location: Location,
     /// The selected video track.
     pub video: Option<VideoStream>,
     /// The selected audio track.
@@ -286,15 +295,16 @@ pub enum TrackKind {
 impl SourceDescription {
     /// A one-line summary for the interface.
     pub fn summary(&self) -> String {
-        let name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.path.display().to_string());
+        let name = self.location.label();
         let video = self
             .video
             .as_ref()
-            .map(|v| format!("{} {}x{}", v.codec, v.width, v.height))
+            // A transport stream does not state its picture size anywhere
+            // the probe reads; say the codec and leave the rest out.
+            .map(|v| match (v.width, v.height) {
+                (0, _) | (_, 0) => v.codec.to_string(),
+                (width, height) => format!("{} {width}x{height}", v.codec),
+            })
             .unwrap_or_else(|| "no video".into());
         let audio = self
             .audio
@@ -311,6 +321,8 @@ impl SourceDescription {
 pub(crate) enum ProbedSource {
     Mp4(Box<ThumbMp4>),
     Mkv(Box<ThumbMkv>),
+    /// A transport stream: a `.ts` file, or HLS (#350).
+    Ts(Box<TsSource>),
 }
 
 /// The MP4 demuxer shape `probe` builds, named so another module can hold one.
@@ -425,13 +437,48 @@ pub fn probe(path: &Path) -> anyhow::Result<Probed> {
             let description = describe_mkv(path, &demux);
             (ProbedSource::Mkv(Box::new(demux)), description)
         }
+        MediaType::MpegTs => {
+            drop(file);
+            let (source, description) = stream::probe_file(path)?;
+            (ProbedSource::Ts(Box::new(source)), description)
+        }
         other => bail!(
-            "{}: {other:?} detected — only MP4 and MKV/WebM are supported for now",
+            "{}: {other:?} detected — only MP4, MKV/WebM and MPEG-TS are supported for now",
             path.display()
         ),
     };
-    description.path = path.to_path_buf();
+    description.location = path.into();
+    playable(&description)?;
 
+    Ok(Probed {
+        source,
+        description,
+    })
+}
+
+/// Open an address and describe what it serves (#350).
+pub async fn probe_url(url: &str, options: &StreamOptions) -> anyhow::Result<Probed> {
+    let (source, description) = stream::probe_url(url, options).await?;
+    playable(&description)?;
+    Ok(Probed {
+        source: ProbedSource::Ts(Box::new(source)),
+        description,
+    })
+}
+
+/// Open whatever `location` is. The file half blocks, so it runs on the
+/// blocking pool; the network half is async all the way down.
+pub async fn probe_location(location: Location, options: StreamOptions) -> anyhow::Result<Probed> {
+    match location {
+        Location::File(path) => tokio::task::spawn_blocking(move || probe(&path))
+            .await
+            .context("the probe task panicked")?,
+        Location::Url(url) => probe_url(&url, &options).await,
+    }
+}
+
+/// Refuse now what would otherwise fail three seconds into playback.
+fn playable(description: &SourceDescription) -> anyhow::Result<()> {
     let Some(video) = &description.video else {
         bail!("no video track — nothing to play");
     };
@@ -448,11 +495,7 @@ pub fn probe(path: &Path) -> anyhow::Result<Probed> {
         ),
         _ => {}
     }
-
-    Ok(Probed {
-        source,
-        description,
-    })
+    Ok(())
 }
 
 fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescription {
@@ -487,7 +530,7 @@ fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescrip
             })
         });
     SourceDescription {
-        path: path.to_path_buf(),
+        location: path.into(),
         video,
         audio,
         duration: ClockTime::from_nanos(demux.duration_ns()),
@@ -544,7 +587,7 @@ fn describe_mkv(path: &Path, demux: &MkvDemux<BufReader<File>>) -> SourceDescrip
         })
     });
     SourceDescription {
-        path: path.to_path_buf(),
+        location: path.into(),
         video,
         audio,
         // MKV without a Segment Duration legitimately does not know: that is
@@ -661,6 +704,14 @@ fn audio_branch(
                 }
             }
         }
+        // A transport stream's AAC configures itself from the stream; the
+        // rate and channel count here are what its first frame said, and
+        // `AudioConform` is what holds the device to them if a later one
+        // says otherwise.
+        AudioCodecKind::AacAdts => (
+            AudioDec::Aac(AudioDecoderElement::new(AacDecoder::adts())),
+            AlsaSampleFormat::F32LE,
+        ),
         AudioCodecKind::Opus => {
             // Opus always decodes at 48 kHz; the track's declared rate is the
             // original input rate, not the decode rate.
@@ -783,8 +834,12 @@ pub struct Engine {
     pub decoder: String,
     /// The graph as GraphViz, captured before `start` moved the elements.
     dot: String,
-    /// The demuxer's gapless-loop switch, cloned before `start`.
-    looping: parallax::control::LoopControl,
+    /// The demuxer's gapless-loop switch, cloned before `start`. A
+    /// transport stream has none: it is not a thing with an end to loop at.
+    looping: Option<parallax::control::LoopControl>,
+    /// The network source's counters and quality menu, when the source is
+    /// HLS (#350) — which is also how the interface knows a stream is live.
+    pub hls: Option<HlsSrcHandle>,
 }
 
 impl Engine {
@@ -815,8 +870,9 @@ impl Engine {
             .tracer_registry()
             .add(Box::new(DropCounter(Arc::clone(&dropped))));
 
-        // Assigned by whichever demuxer arm runs: both hand out the switch.
+        // Assigned by whichever demuxer arm runs.
         let looping;
+        let mut hls = None;
         // Without an audio branch the video-only source keeps the audio pad
         // from existing at all, so nothing warns about an unlinked pad.
         let src = match source {
@@ -835,7 +891,7 @@ impl Engine {
                     selected.drop_audio()
                 }
                 .with_loop(opts.looping);
-                looping = s.control();
+                looping = Some(s.control());
                 pipeline.add_demuxer("demux", s)
             }
             ProbedSource::Mkv(demux) => {
@@ -857,8 +913,32 @@ impl Engine {
                     None => selected,
                 };
                 let selected = selected.with_loop(opts.looping);
-                looping = selected.control();
+                looping = Some(selected.control());
                 pipeline.add_demuxer("demux", selected)
+            }
+            // A transport stream (#350): the bytes come from a file or from
+            // HLS, and the demuxer is fed them. The rest of the graph links
+            // to its `video` and `audio` pads exactly as it does to a
+            // container demuxer's.
+            ProbedSource::Ts(ts) => {
+                let TsSource { front, hls: handle } = *ts;
+                hls = handle;
+                let front = match front {
+                    TsFront::File(path) => pipeline.add_source("file", FileSrc::new(path)),
+                    TsFront::Hls(src) => pipeline.add_async_source("hls", *src),
+                };
+                // With nothing to play the sound through, the audio stream is
+                // not demuxed at all: an unlinked pad would warn about every
+                // frame it dropped.
+                let demux = if audio.is_some() {
+                    TsDemux::new()
+                } else {
+                    TsDemux::video_only()
+                };
+                let node = pipeline.add_demuxer("demux", TsDemuxElement::with_demux(demux));
+                pipeline.link(front, node)?;
+                looping = None;
+                node
             }
         };
 
@@ -950,6 +1030,19 @@ impl Engine {
                 AudioDec::Eac3(d) => pipeline.add_transform("audiodec", d),
             };
             let adownmix = pipeline.add_filter("adownmix", AudioDownmix::new());
+            // A stream is several encodings spliced together and they need
+            // not agree: an advertisement at 44.1 kHz in a 48 kHz programme
+            // would play fast and sharp through a device opened for the
+            // programme. Whatever arrives is brought to the device's format;
+            // audio already in it passes through untouched.
+            let conform = description
+                .audio
+                .as_ref()
+                .filter(|a| a.codec == AudioCodecKind::AacAdts)
+                .map(|a| {
+                    AudioFormat::new(a.sample_rate, a.channels.min(2) as u16, SampleFormat::F32)
+                })
+                .map(|target| pipeline.add_filter("aconform", AudioConform::new(target)));
             // Format-aware software volume: it reads each buffer's AudioRaw
             // metadata, so it sits safely on the S16 and F32 branches alike.
             // The handle must be taken BEFORE start moves the element.
@@ -960,7 +1053,15 @@ impl Engine {
             // ~2 s of audio read-ahead at ~20 ms per packet.
             pipeline.link_pads_full(src, "audio", adec, "sink", LinkPolicy::Block, Some(96))?;
             pipeline.link(adec, adownmix)?;
-            pipeline.link(adownmix, avolume)?;
+            match conform {
+                Some(conform) => {
+                    pipeline.link(adownmix, conform)?;
+                    pipeline.link(conform, avolume)?;
+                }
+                None => {
+                    pipeline.link(adownmix, avolume)?;
+                }
+            }
             pipeline.link(avolume, aout)?;
         }
 
@@ -992,6 +1093,7 @@ impl Engine {
             decoder,
             dot,
             looping,
+            hls,
         })
     }
 
@@ -1034,7 +1136,15 @@ impl Engine {
     /// lap finish, and on after the stream already ended changes nothing —
     /// the player's end-of-stream path replays the file in that case.
     pub fn set_looping(&self, on: bool) {
-        self.looping.set_enabled(on);
+        if let Some(looping) = &self.looping {
+            looping.set_enabled(on);
+        }
+    }
+
+    /// Whether this is a live stream: nowhere to seek to, no length, and an
+    /// end that is somebody else's decision.
+    pub fn is_live(&self) -> bool {
+        self.hls.as_ref().is_some_and(HlsSrcHandle::is_live)
     }
 
     /// Whether this run has audio at all.
@@ -1067,6 +1177,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// The 2 s H.264/AAC fixture: 20 frames at 10 fps, keyframe every 5.
     fn fixture() -> PathBuf {

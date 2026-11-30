@@ -14,8 +14,10 @@
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
+
+use crate::location::Location;
 
 use iced::futures::Stream;
 use tokio::runtime::Runtime;
@@ -36,7 +38,7 @@ const INTERFACE: &str = "org.freedesktop.Application";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Play these files now, as the file manager's "Open" means.
-    Open(Vec<PathBuf>),
+    Open(Vec<Location>),
     /// Come to the front.
     Activate,
 }
@@ -65,10 +67,7 @@ impl Application {
     }
 
     fn open(&self, uris: Vec<String>, _platform_data: HashMap<String, OwnedVariant>) {
-        let files: Vec<PathBuf> = uris
-            .iter()
-            .filter_map(|u| crate::dialog::path_of(u))
-            .collect();
+        let files: Vec<Location> = uris.iter().filter_map(|u| location_of(u)).collect();
         tracing::info!("another launch handed over {} file(s)", files.len());
         let request = if files.is_empty() {
             Request::Activate
@@ -92,7 +91,7 @@ impl Application {
 ///
 /// Runs on `runtime`, which must outlive the returned connection: zbus
 /// drives the connection from tasks spawned there.
-pub fn claim(runtime: &Runtime, files: &[PathBuf]) -> Claim {
+pub fn claim(runtime: &Runtime, files: &[Location]) -> Claim {
     runtime.block_on(async {
         let connection = match zbus::Connection::session().await {
             Ok(connection) => connection,
@@ -131,7 +130,7 @@ pub fn claim(runtime: &Runtime, files: &[PathBuf]) -> Claim {
 }
 
 /// Hand `files` (or a bare activation) to the running instance.
-async fn forward(connection: &zbus::Connection, files: &[PathBuf]) -> zbus::Result<()> {
+async fn forward(connection: &zbus::Connection, files: &[Location]) -> zbus::Result<()> {
     let mut platform_data: HashMap<&str, Variant<'_>> = HashMap::new();
     // The launcher's token, per the spec, so the running instance may take
     // focus. Wayland refuses focus to a window that asks without one.
@@ -154,7 +153,14 @@ async fn forward(connection: &zbus::Connection, files: &[PathBuf]) -> zbus::Resu
             .await?;
     } else {
         // Absolute: the running instance has its own working directory.
-        let uris: Vec<String> = files.iter().map(|f| file_uri(f)).collect();
+        // An address is already a URI, and goes as it is.
+        let uris: Vec<String> = files
+            .iter()
+            .map(|f| match f {
+                Location::File(path) => file_uri(path),
+                Location::Url(url) => url.clone(),
+            })
+            .collect();
         connection
             .call_method(
                 Some(APP_ID),
@@ -206,6 +212,12 @@ pub fn notify_failure(runtime: &Runtime, summary: &str, body: &str) {
     }
 }
 
+/// What a URI handed over by another launch points at: a file, or — since
+/// the player opens them (#350) — a network address.
+fn location_of(uri: &str) -> Option<Location> {
+    Location::of_uri(uri)
+}
+
 /// A `file://` URI for `path`, made absolute against this process's
 /// working directory. The inverse of [`crate::dialog::path_of`].
 pub fn file_uri(path: &Path) -> String {
@@ -240,6 +252,7 @@ pub fn requests() -> impl Stream<Item = Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn a_path_round_trips_through_its_uri() {
@@ -288,8 +301,9 @@ mod tests {
         };
         let mut incoming = Box::pin(requests());
         let files = vec![
-            PathBuf::from("/tmp/one.mp4"),
-            PathBuf::from("/tmp/two words.mkv"),
+            Location::File(PathBuf::from("/tmp/one.mp4")),
+            Location::File(PathBuf::from("/tmp/two words.mkv")),
+            Location::Url("https://twitch.tv/somebody".into()),
         ];
         assert!(matches!(claim(&runtime, &files), Claim::Forwarded));
         let got = runtime.block_on(async {

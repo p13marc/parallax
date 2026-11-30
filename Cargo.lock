@@ -4826,6 +4826,7 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "smithay-client-toolkit 0.20.0",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -354,13 +354,6 @@ impl Resolver {
     /// A hook for `HlsSrcConfig::with_url_refresher`: resolves `target`
     /// again when the playlist stops accepting the token it was opened
     /// with, so a long session does not end when the token does.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its caller is the player opening a URL (#350); until then, the tests"
-        )
-    )]
     pub fn refresher(&self, target: Target) -> UrlRefresher {
         let resolver = self.clone();
         std::sync::Arc::new(move || {

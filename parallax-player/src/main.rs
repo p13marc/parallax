@@ -14,14 +14,18 @@ mod engine;
 mod headless;
 mod inhibit;
 mod instance;
+mod location;
 mod playlist;
 mod recent;
 mod settings;
 mod sidecar;
 mod snapshot;
+mod stream;
 mod thumbnail;
 mod twitch;
 mod ui;
+
+use location::Location;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -141,7 +145,10 @@ fn notice_expired(level: Level, age: Duration) -> bool {
 struct Request {
     seq: u64,
     index: usize,
-    path: PathBuf,
+    location: Location,
+    /// For a network stream, the quality to ask for: the entry's own choice
+    /// if it has one, else the command line's.
+    quality: Option<String>,
     /// Whether to offer to resume where the file was left last time.
     ///
     /// Only when the user chose this file: an auto-advance or a rebuild for
@@ -233,6 +240,19 @@ fn give_up(failures: usize, entries: usize) -> bool {
     entries > 1 && failures >= entries
 }
 
+/// Subtitle files apart from everything else. Only a file can be one.
+fn split_subtitles(items: Vec<Location>) -> (Vec<PathBuf>, Vec<Location>) {
+    let mut subtitles = Vec::new();
+    let mut films = Vec::new();
+    for item in items {
+        match item {
+            Location::File(path) if sidecar::is_subtitle(&path) => subtitles.push(path),
+            other => films.push(other),
+        }
+    }
+    (subtitles, films)
+}
+
 /// A probe result exactly one reader may take.
 ///
 /// An Iced `Message` must be `Clone`, and a probe result is not: it owns an
@@ -252,18 +272,21 @@ impl ProbeCell {
     }
 }
 
-/// Read a file for what it contains, off the interface's thread.
+/// Read a file — or open an address — for what it contains, off the
+/// interface's thread.
 ///
-/// An MP4 index parse on a large file is 100 ms and more.
+/// An MP4 index parse on a large file is 100 ms and more; an address is a
+/// round trip or three to somebody else's server.
 fn probe(request: Request) -> Task<Message> {
     let seq = request.seq;
+    let stream = stream::StreamOptions {
+        quality: request.quality.clone(),
+    };
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
-                engine::probe(&request.path).map_err(|e| format!("{e:#}"))
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("probe panicked: {e}")))
+            engine::probe_location(request.location, stream)
+                .await
+                .map_err(|e| format!("{e:#}"))
         },
         move |result| Message::Probed(seq, ProbeCell::new(result)),
     )
@@ -316,8 +339,10 @@ fn stats_line(position: ClockTime, dropped: u64, stats: &parallax::video::FrameS
     about = "A video player built on parallax and Iced"
 )]
 struct Args {
-    /// MP4/MOV or MKV/WebM files to play, in order.
-    files: Vec<PathBuf>,
+    /// What to play, in order: MP4/MOV, MKV/WebM or MPEG-TS files, HLS
+    /// playlist addresses, or twitch.tv channels and videos.
+    #[arg(value_parser = |text: &str| Ok::<_, std::convert::Infallible>(Location::parse(text)))]
+    files: Vec<Location>,
 
     /// Play without audio.
     #[arg(long)]
@@ -405,6 +430,11 @@ struct Args {
     #[arg(long)]
     new_window: bool,
 
+    /// For a network stream, the quality to play: `best` (the default),
+    /// `lowest`, a height such as `720`, or a variant's name (`720p60`).
+    #[arg(long, value_name = "NAME")]
+    quality: Option<String>,
+
     /// Print the HLS playlist a twitch.tv address resolves to, and exit.
     ///
     /// For finding out which half failed when a stream will not play: the
@@ -433,6 +463,12 @@ impl Args {
             video_track: self.video_track,
             audio_track: self.audio_track,
             subtitle_track: self.subtitle_track,
+        }
+    }
+
+    fn stream_options(&self) -> stream::StreamOptions {
+        stream::StreamOptions {
+            quality: self.quality.clone(),
         }
     }
 }
@@ -586,10 +622,10 @@ enum Message {
     /// The previous engine finished tearing down; start whatever waits.
     TornDown,
     /// Add files to the playlist, playing the first if nothing is.
-    Enqueue(Vec<PathBuf>),
+    Enqueue(Vec<Location>),
     /// Add files to the playlist and play the first of them now — what
     /// "Open…" and a drop mean, whatever is already playing.
-    Open(Vec<PathBuf>),
+    Open(Vec<Location>),
     /// Play the playlist entry at this index.
     PlayIndex(usize),
     /// Drop the playlist entry at this index.
@@ -606,6 +642,15 @@ enum Message {
     AudioDevice(String),
     /// Play this track of the current file instead.
     SelectTrack(engine::TrackKind, u64),
+    /// Play a network stream at this quality, by the name its menu gives
+    /// it — or, with `None`, at the best there is ("Auto").
+    SelectQuality(Option<String>),
+    /// "Open Location…": show (or put away) the line an address is typed in.
+    OpenLocation,
+    /// The address being typed.
+    LocationEdited(String),
+    /// Enter, in the address line.
+    LocationSubmitted,
     /// Play/pause.
     TogglePause,
     /// Seek by a number of seconds, relative to where the transport is headed.
@@ -752,6 +797,10 @@ struct ResumeAt {
 
 struct Player {
     options: Options,
+    /// What to ask of a network stream: which quality (#350).
+    stream: stream::StreamOptions,
+    /// The address being typed into "Open Location…", while it is open.
+    location_input: Option<String>,
     engine: Option<Engine>,
     /// Where the open chain is. `Engine` exists only in `Stage::Playing`.
     stage: Stage,
@@ -882,6 +931,8 @@ impl Player {
         }
         let player = Self {
             options: args.options(),
+            stream: args.stream_options(),
+            location_input: None,
             engine: None,
             stage: Stage::Idle,
             seq: 0,
@@ -936,7 +987,7 @@ impl Player {
         // `--sub` goes through the same routing as a dropped `.srt`: it
         // attaches to the first film on the command line.
         let mut files = args.files;
-        files.extend(args.sidecar);
+        files.extend(args.sidecar.map(Location::File));
         let task = if files.is_empty() {
             Task::none()
         } else {
@@ -1071,12 +1122,13 @@ impl Player {
     /// What the bottom bar calls the file: its name, without the extension.
     fn media_title(&self) -> String {
         self.source()
-            .map(|source| {
-                source
-                    .path
+            .map(|source| match &source.location {
+                location::Location::File(path) => path
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| source.path.display().to_string())
+                    .unwrap_or_else(|| path.display().to_string()),
+                // An address has no extension to take off.
+                address => address.label(),
             })
             .unwrap_or_default()
     }
@@ -1108,7 +1160,11 @@ impl Player {
             .target()
             .or_else(|| self.position.to_option().map(|p| p.nanos()));
         let keep = at.and_then(|at| recent::worth_resuming(at, self.duration()));
-        recent::set_position(&engine.source.path, keep);
+        // Files only: a live stream has no position to come back to, and a
+        // recording's address is remembered when it is opened.
+        if engine.source.location.path().is_some() {
+            recent::set_position(&engine.source.location, keep);
+        }
         self.recent = recent::load();
     }
 
@@ -1228,6 +1284,55 @@ impl Player {
         self.engine.as_ref().map(|e| &e.source)
     }
 
+    /// Whether what is playing is a live stream (#350): no length, nowhere
+    /// to seek, and a rate that is the broadcaster's.
+    fn live(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::is_live)
+    }
+
+    /// Refuse something a live stream cannot do, saying why. `true` when it
+    /// was refused.
+    ///
+    /// A key that does nothing looks like a broken key; the seek keys on a
+    /// live stream would otherwise be exactly that.
+    fn refuse_live(&mut self, what: &str) -> bool {
+        if !self.live() {
+            return false;
+        }
+        self.note(Level::Info, format!("This is a live stream — {what}"));
+        true
+    }
+
+    /// The qualities a network stream offers, for the options menu. Empty
+    /// for a file, and for a stream that is a single playlist.
+    fn qualities(&self) -> &[parallax::elements::streaming::HlsVariantInfo] {
+        self.engine
+            .as_ref()
+            .and_then(|e| e.hls.as_ref())
+            .map_or(&[], |hls| hls.variants())
+    }
+
+    /// Whether the stream is playing at "the best there is" rather than at
+    /// a quality somebody picked: nothing was chosen, or Auto was.
+    fn quality_is_auto(&self) -> bool {
+        let chosen = self
+            .playlist
+            .current_entry()
+            .and_then(|entry| entry.quality.as_deref())
+            .or(self.stream.quality.as_deref());
+        matches!(chosen, None | Some("best" | "auto" | "source"))
+    }
+
+    /// What stands where the seek bar would be on a live stream: that it is
+    /// live, and how far behind the broadcaster when the stream says.
+    fn live_badge(&self) -> Option<String> {
+        let hls = self.engine.as_ref()?.hls.as_ref().filter(|h| h.is_live())?;
+        Some(match hls.live_latency() {
+            Some(behind) => format!("● LIVE · {:.0} s behind", behind.as_secs_f64()),
+            None => "● LIVE".to_string(),
+        })
+    }
+
     fn duration(&self) -> ClockTime {
         self.source().map(|s| s.duration).unwrap_or(ClockTime::NONE)
     }
@@ -1294,8 +1399,7 @@ impl Player {
                 self.activity();
                 // A drop ends the drag: no separate "left" event follows it.
                 self.drop_hover = false;
-                let (subtitles, films): (Vec<_>, Vec<_>) =
-                    paths.into_iter().partition(|p| sidecar::is_subtitle(p));
+                let (subtitles, films) = split_subtitles(paths);
                 let first = self.playlist.extend(films);
                 let attached = self.attach_subtitles(subtitles, first);
                 // A second file turns "repeat all" from a loop into a cycle.
@@ -1313,8 +1417,7 @@ impl Player {
                 self.drop_hover = false;
                 // Subtitles first, before anything is torn down: a dropped
                 // `.srt` used to stop the film and then fail to probe (#315).
-                let (subtitles, films): (Vec<_>, Vec<_>) =
-                    paths.into_iter().partition(|p| sidecar::is_subtitle(p));
+                let (subtitles, films) = split_subtitles(paths);
                 // Played now rather than queued: opening a file while another
                 // plays and seeing nothing change looks like the open failed.
                 // Anything already queued stays queued, before it.
@@ -1409,6 +1512,47 @@ impl Player {
                 self.activity();
                 self.show_playlist = !self.show_playlist;
                 Task::none()
+            }
+            Message::SelectQuality(name) => {
+                self.activity();
+                self.menu = None;
+                // A different quality is a different playlist, possibly a
+                // different codec: a rebuild, like a track change (#278).
+                // The choice is this entry's and goes no further — a
+                // variant's name is one stream's own word for it. "Auto" is
+                // written down as `best` rather than as nothing, so that it
+                // also undoes a `--quality` given on the command line.
+                if let Some(entry) = self.playlist.current_entry_mut() {
+                    entry.quality = Some(name.unwrap_or_else(|| "best".into()));
+                }
+                self.reopen_current()
+            }
+            Message::OpenLocation => {
+                self.activity();
+                self.menu = None;
+                self.location_input = match self.location_input {
+                    Some(_) => None,
+                    None => Some(String::new()),
+                };
+                match self.location_input {
+                    Some(_) => iced::widget::operation::focus(ui::LOCATION_INPUT),
+                    None => Task::none(),
+                }
+            }
+            Message::LocationEdited(text) => {
+                if self.location_input.is_some() {
+                    self.location_input = Some(text);
+                }
+                Task::none()
+            }
+            Message::LocationSubmitted => {
+                let Some(text) = self.location_input.take() else {
+                    return Task::none();
+                };
+                if text.trim().is_empty() {
+                    return Task::none();
+                }
+                self.handle(Message::Open(vec![Location::parse(&text)]))
             }
             Message::SelectTrack(kind, id) => {
                 self.activity();
@@ -1583,7 +1727,7 @@ impl Player {
             Message::OpenDialog => {
                 self.activity();
                 Task::perform(dialog::open_files(), |result| match result {
-                    Ok(paths) => Message::Open(paths),
+                    Ok(paths) => Message::Open(paths.into_iter().map(Location::from).collect()),
                     // The portal is missing or the user cancelled; either way
                     // there is nothing to open and something to say.
                     Err(reason) => Message::DialogFailed(reason),
@@ -1597,6 +1741,9 @@ impl Player {
                 self.activity();
                 // The nearest thing first: an open menu, then the shortcuts
                 // sheet, then fullscreen — and only then the window itself.
+                if self.location_input.take().is_some() {
+                    return Task::none();
+                }
                 if self.menu.take().is_some() {
                     return Task::none();
                 }
@@ -1757,7 +1904,10 @@ impl Player {
             }
             Message::ShowInFiles => {
                 self.activity();
-                let Some(path) = self.source().map(|s| s.path.clone()) else {
+                let Some(path) = self
+                    .source()
+                    .and_then(|s| s.location.path().map(PathBuf::from))
+                else {
                     return Task::none();
                 };
                 Task::perform(dialog::show_in_files(path), Message::ShownInFiles)
@@ -1820,17 +1970,24 @@ impl Player {
     fn play_with(&mut self, index: usize, offer: bool) -> Task<Message> {
         // Whatever is playing is being left: remember where.
         self.save_position();
-        let Some(path) = self.playlist.select(index) else {
+        let Some(location) = self.playlist.select(index) else {
             return Task::none();
         };
         self.seq += 1;
+        let quality = self
+            .playlist
+            .entries()
+            .get(index)
+            .and_then(|entry| entry.quality.clone())
+            .or_else(|| self.stream.quality.clone());
         let request = Request {
             seq: self.seq,
             index,
-            path,
+            location,
+            quality,
             offer,
         };
-        self.status = format!("opening {}…", request.path.display());
+        self.status = format!("opening {}…", request.location.label());
         self.reset_transport();
 
         match self.stage.open() {
@@ -1911,7 +2068,7 @@ impl Player {
         let probed = match result {
             Ok(p) => p,
             Err(e) => {
-                self.note(Level::Error, format!("{}: {e}", request.path.display()));
+                self.note(Level::Error, format!("{}: {e}", request.location.label()));
                 self.status = "no file open".into();
                 return self.skip_failed(request.index);
             }
@@ -1935,15 +2092,22 @@ impl Player {
                 // Previews are for *this* file now. Nothing is opened here —
                 // the second demuxer costs another index parse, and a file
                 // nobody scrubs should not pay it (#282).
-                self.previews.open(request.path.clone());
-                let left_at = recent::position_of(&self.recent, &request.path);
-                recent::remember(&request.path);
+                // A stream has no index to preview from, and a live one no
+                // length to scrub.
+                match request.location.path() {
+                    Some(path) => self.previews.open(path.to_path_buf()),
+                    None => self.previews.close(),
+                }
+                let left_at = recent::position_of(&self.recent, &request.location);
+                recent::remember(&request.location);
                 self.recent = recent::load();
                 // Subtitle files beside the film are offered in the menu, not
                 // shown: the film may well carry its own (#316).
                 let mut load = Task::none();
                 if let Some(entry) = self.playlist.entry_mut(request.index) {
-                    entry.offer(sidecar::detect(&request.path));
+                    if let Some(path) = request.location.path() {
+                        entry.offer(sidecar::detect(path));
+                    }
                     if let Some(shown) = entry.subtitle.clone() {
                         load = self.load_sidecar(shown);
                     }
@@ -2021,6 +2185,20 @@ impl Player {
         }
     }
 
+    /// A live stream has ended: the broadcast stopped, or the playlist did.
+    ///
+    /// Not an error, and not the end of a file. There is nothing to play
+    /// again — "repeat one" would reopen a stream that is over, for ever —
+    /// so the list is not advanced through it; the last picture stays up
+    /// with the transport showing Play, as at the end of a playlist.
+    fn live_ended(&mut self) -> Task<Message> {
+        self.status = "the stream has ended".into();
+        self.note(Level::Info, "The stream has ended");
+        self.ended = true;
+        self.paused = true;
+        Task::none()
+    }
+
     /// One machine-readable line, for `scripts/decode_matrix.py` and #270.
     fn report(&self) {
         let stats = self
@@ -2049,7 +2227,12 @@ impl Player {
             self.note(Level::Warning, "no frame has been shown yet");
             return Task::none();
         };
-        let source = engine.source.path.clone();
+        // A file's snapshot goes beside the file. A stream has no beside:
+        // its goes to the pictures directory, named after the stream.
+        let source = match &engine.source.location {
+            location::Location::File(path) => path.clone(),
+            address => snapshot::stream_source(&address.label()),
+        };
         let at = self.position.to_option().map(|p| p.nanos()).unwrap_or(0);
 
         Task::perform(
@@ -2237,6 +2420,9 @@ impl Player {
         }
 
         if ended && matches!(self.stage, Stage::Playing) {
+            if self.live() {
+                return self.live_ended();
+            }
             return self.advance();
         }
         Task::none()
@@ -2260,7 +2446,18 @@ impl Player {
         // A paused film stays paused across a track or device change, and
         // nothing of its opening is seen or heard on the way (#315).
         let play = !self.paused && !self.ended;
-        self.resume_at = (at > 0 || !play).then_some(ResumeAt { at, play });
+        // A live stream has no "where it was": it is rejoined at the edge.
+        // Nor has anything else that cannot seek — an on-demand stream,
+        // until #346 — and asking it to would only say so.
+        let seekable = self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.handle().seekable());
+        self.resume_at = if self.live() || !seekable {
+            None
+        } else {
+            (at > 0 || !play).then_some(ResumeAt { at, play })
+        };
         self.play(index)
     }
 
@@ -2318,6 +2515,9 @@ impl Player {
     }
 
     fn seek_relative(&mut self, secs: i64) {
+        if self.refuse_live("there is nothing to skip to") {
+            return;
+        }
         // From where the last press aimed, not from `position()`: until the
         // seek's Segment lands that still reports the old position, so a
         // second press would walk from there and undo the first.
@@ -2356,6 +2556,9 @@ impl Player {
     /// backwards is what the engine cannot do; seeking backwards it does
     /// every time an arrow key is pressed.
     fn step(&mut self, frames: i32) -> Task<Message> {
+        if self.refuse_live("it cannot be stepped through") {
+            return Task::none();
+        }
         let Some(frame) = self
             .source()
             .and_then(|s| s.video.as_ref())
@@ -2467,6 +2670,11 @@ impl Player {
     /// rate so the clock — which that sink provides — stays true and video
     /// stays locked to it.
     fn set_speed(&mut self, rate: f64) {
+        // 1x is always allowed: it is how a rate carried over from a file
+        // is put back.
+        if rate != 1.0 && self.refuse_live("it plays at the speed it is sent") {
+            return;
+        }
         let Some(engine) = &self.engine else {
             return;
         };
@@ -2544,8 +2752,11 @@ impl Player {
         let mut subs = vec![
             iced::time::every(TICK).map(|_| Message::Tick),
             keyboard::listen()
-                .with(())
-                .filter_map(|(_, event)| match event {
+                .with(self.location_input.is_some())
+                .filter_map(|(typing, event)| match event {
+                    keyboard::Event::KeyPressed { key, .. } if typing => {
+                        shortcut_while_typing(&key)
+                    }
                     keyboard::Event::KeyPressed { key, modifiers, .. } => {
                         shortcut_with(&key, modifiers)
                     }
@@ -2570,7 +2781,7 @@ impl Player {
         // says so in its own documentation, and this player enables both
         // backends — so Wayland drops come from `dnd.rs` below.
         subs.push(iced::window::events().filter_map(|(_, event)| match event {
-            iced::window::Event::FileDropped(path) => Some(Message::Open(vec![path])),
+            iced::window::Event::FileDropped(path) => Some(Message::Open(vec![path.into()])),
             iced::window::Event::FileHovered(_) => Some(Message::DropHover(true)),
             iced::window::Event::FilesHoveredLeft => Some(Message::DropHover(false)),
             iced::window::Event::Opened { size, .. } => Some(Message::WindowOpened(size)),
@@ -2666,8 +2877,24 @@ fn shortcut(key: &Key) -> Option<Message> {
 fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> {
     match key {
         Key::Named(Named::F10) if modifiers.shift() => Some(Message::OpenMenu(Menu::Options)),
+        Key::Character(c) if modifiers.control() && c.as_str() == "l" => {
+            Some(Message::OpenLocation)
+        }
+        // A chord that is not ours is somebody else's — the compositor's,
+        // usually — and must not fall through to the letter it contains:
+        // Ctrl+Q is not `q`.
+        _ if modifiers.control() || modifiers.alt() || modifiers.logo() => None,
         _ => shortcut(key),
     }
+}
+
+/// What a key does while an address is being typed: nothing, except Escape.
+///
+/// The key map is letters — `q` quits, `f` goes fullscreen — and a text
+/// field does not stop the window from hearing them. Typing an address with
+/// a `q` in it must not close the player.
+fn shortcut_while_typing(key: &Key) -> Option<Message> {
+    matches!(key, Key::Named(Named::Escape)).then_some(Message::Escape)
 }
 
 /// A key, as the shortcuts sheet names it and as [`shortcut_with`] matches
@@ -2680,6 +2907,8 @@ pub enum Hotkey {
     Char(&'static str),
     /// A named key with Shift held.
     Shift(Named),
+    /// A character key with Ctrl held.
+    Ctrl(&'static str),
 }
 
 impl Hotkey {
@@ -2700,6 +2929,7 @@ impl Hotkey {
             Self::Named(key) => named(key),
             Self::Char(c) => c.to_uppercase(),
             Self::Shift(key) => format!("Shift+{}", named(key)),
+            Self::Ctrl(c) => format!("Ctrl+{}", c.to_uppercase()),
         }
     }
 
@@ -2710,6 +2940,7 @@ impl Hotkey {
             Self::Named(key) => (Key::Named(key), Modifiers::empty()),
             Self::Char(c) => (Key::Character(c.into()), Modifiers::empty()),
             Self::Shift(key) => (Key::Named(key), Modifiers::SHIFT),
+            Self::Ctrl(c) => (Key::Character(c.into()), Modifiers::CTRL),
         }
     }
 }
@@ -2780,6 +3011,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
         "General",
         &[
             (&[Hotkey::Char("o")], "Open…"),
+            (&[Hotkey::Ctrl("l")], "Open Location…"),
             (&[Hotkey::Char("c")], "Take snapshot"),
             (&[Hotkey::Char("d")], "Write the pipeline graph"),
             (&[Hotkey::Char("q")], "Quit"),
@@ -3037,7 +3269,8 @@ mod tests {
         Request {
             seq,
             index: 0,
-            path: PathBuf::from("f.mp4"),
+            location: "f.mp4".into(),
+            quality: None,
             offer: false,
         }
     }
@@ -3123,6 +3356,403 @@ mod tests {
     fn idle_player() -> Player {
         let args = Args::try_parse_from(["parallax-player"]).expect("no arguments parse");
         Player::boot(args, None).0
+    }
+
+    /// A player in the middle of a live stream: a real pipeline, fed by a
+    /// playlist on a local server that lists five segments and has not
+    /// ended. The site is returned so a test can move the broadcast along.
+    async fn live_player() -> (Player, stream::fixture::Site) {
+        use stream::fixture;
+        let site = fixture::site(&fixture::segments(6).await);
+        site.lock().unwrap().insert(
+            "/live/playlist.m3u8".into(),
+            fixture::playlist(0, 5, &[], false),
+        );
+        let addr = fixture::serve(site.clone()).await;
+        let url = format!("http://{addr}/live/playlist.m3u8");
+        let probed = engine::probe_url(&url, &stream::StreamOptions::default())
+            .await
+            .expect("the stream opens");
+        let options = Options {
+            hwdec: engine::HwDec::Off,
+            audio: false,
+            sync: false,
+            ..Options::default()
+        };
+        let mut player = idle_player();
+        player.playlist.extend([Location::Url(url)]);
+        player.playlist.select(0);
+        player.engine = Some(Engine::build(probed, &options).expect("the pipeline builds"));
+        player.stage = Stage::Playing;
+        (player, site)
+    }
+
+    fn last_notice(player: &Player) -> &str {
+        player
+            .notices
+            .back()
+            .map_or("", |notice| notice.text.as_str())
+    }
+
+    /// The seek keys, the frame step and the speed control do nothing on a
+    /// live stream — and say so, because a key that silently does nothing
+    /// looks like a broken key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_stream_refuses_what_it_cannot_do_and_says_why() {
+        let (mut player, _site) = live_player().await;
+        assert!(player.live());
+        assert!(player.live_badge().unwrap().starts_with("● LIVE"));
+        assert_eq!(player.duration(), ClockTime::NONE);
+
+        let _ = player.update(Message::SeekBy(10));
+        assert!(
+            last_notice(&player).contains("live stream"),
+            "{}",
+            last_notice(&player)
+        );
+        assert_eq!(player.seek.target(), None, "nothing was aimed at");
+
+        let before = player.notices.len();
+        let _ = player.update(Message::StepBy(1));
+        assert_eq!(player.notices.len(), before + 1);
+        assert!(last_notice(&player).contains("stepped"));
+
+        let _ = player.update(Message::SpeedTo(2.0));
+        assert_eq!(player.speed, 1.0);
+        assert!(last_notice(&player).contains("speed"));
+
+        // Pausing is the one transport control a live stream has.
+        let _ = player.update(Message::TogglePause);
+        assert!(player.paused);
+        let _ = player.update(Message::TogglePause);
+        assert!(!player.paused);
+
+        player.engine.take().unwrap().teardown().await;
+    }
+
+    /// A broadcast that stops is a stream that has ended: said in those
+    /// words, as information — not an error, and not a reason to start the
+    /// same address again because "repeat" is on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_stream_that_ends_is_over_not_failed() {
+        use stream::fixture;
+        let (mut player, site) = live_player().await;
+        player.playlist.repeat = playlist::Repeat::One;
+        site.lock().unwrap().insert(
+            "/live/playlist.m3u8".into(),
+            fixture::playlist(0, 6, &[], true),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !player.ended {
+            assert!(Instant::now() < deadline, "the end never arrived");
+            // The host's two jobs, by hand: take frames, and tick.
+            if let Some(engine) = &player.engine {
+                while engine
+                    .mailbox
+                    .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
+                    .is_some()
+                {}
+            }
+            let _ = player.update(Message::Tick);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(player.status, "the stream has ended");
+        assert!(player.paused, "the transport offers Play");
+        assert!(
+            matches!(player.stage, Stage::Playing),
+            "nothing was reopened"
+        );
+        assert!(
+            player
+                .notices
+                .iter()
+                .all(|notice| notice.level != Level::Error),
+            "an ending is not an error"
+        );
+        assert!(
+            player
+                .notices
+                .iter()
+                .any(|n| n.text == "The stream has ended")
+        );
+
+        player.engine.take().unwrap().teardown().await;
+    }
+
+    /// A live stream paused until its window has moved on is rejoined at
+    /// the live edge when it resumes — and says so, because the picture
+    /// jumps and the viewer should know it was not a fault.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_stream_paused_past_its_window_rejoins_at_the_edge() {
+        use stream::fixture;
+        let site = fixture::site(&fixture::segments(12).await);
+        let list = |first, listed, ended| fixture::playlist_of(first, listed, &[], ended, 0.2);
+        site.lock()
+            .unwrap()
+            .insert("/live/playlist.m3u8".into(), list(0, 5, false));
+        let addr = fixture::serve(site.clone()).await;
+        let url = format!("http://{addr}/live/playlist.m3u8");
+        let probed = engine::probe_url(&url, &stream::StreamOptions::default())
+            .await
+            .unwrap();
+        let options = Options {
+            hwdec: engine::HwDec::Off,
+            audio: false,
+            sync: false,
+            ..Options::default()
+        };
+        let mut player = idle_player();
+        player.playlist.extend([Location::Url(url)]);
+        player.playlist.select(0);
+        player.engine = Some(Engine::build(probed, &options).unwrap());
+        player.stage = Stage::Playing;
+
+        let _ = player.update(Message::TogglePause);
+        assert!(player.paused);
+        // While it is paused the broadcast goes on, and then stops: what the
+        // player joined at (segments 2 to 4) is long out of the window.
+        site.lock()
+            .unwrap()
+            .insert("/live/playlist.m3u8".into(), list(8, 4, true));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = player.update(Message::TogglePause);
+        assert!(!player.paused);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !player.ended {
+            assert!(Instant::now() < deadline, "the stream never ended");
+            if let Some(engine) = &player.engine {
+                while engine
+                    .mailbox
+                    .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
+                    .is_some()
+                {}
+            }
+            let _ = player.update(Message::Tick);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            player
+                .notices
+                .iter()
+                .any(|n| n.text.contains("fell behind") && n.text.contains("the live edge")),
+            "{:?}",
+            player.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+        let engine = player.engine.take().unwrap();
+        // What was already in hand (2, 3, 4), then three from the edge
+        // (9, 10, 11): six seconds of picture, none of it from in between.
+        assert_eq!(
+            engine.mailbox.stats().presented,
+            6 * u64::from(fixture::FPS)
+        );
+        let hls = engine.hls.clone().unwrap();
+        assert_eq!(hls.segments_skipped(), 4, "5 to 8 were never asked for");
+        engine.teardown().await;
+    }
+
+    /// The network goes away and comes back. The stream is not over and the
+    /// run has not failed: the source keeps asking, the player says what is
+    /// happening while it does, and the picture carries on when it can.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_stream_survives_the_playlist_going_away() {
+        use stream::fixture;
+        let (mut player, site) = live_player().await;
+        // The playlist answers 404 from here on: the origin is unreachable.
+        let playlist = site.lock().unwrap().remove("/live/playlist.m3u8");
+        assert!(playlist.is_some());
+
+        let host = |player: &mut Player| {
+            if let Some(engine) = &player.engine {
+                while engine
+                    .mailbox
+                    .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
+                    .is_some()
+                {}
+            }
+            let _ = player.update(Message::Tick);
+        };
+        let said = |player: &Player, what: &str| {
+            player
+                .notices
+                .iter()
+                .any(|notice| notice.text.contains(what))
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !said(&player, "playlist reload failed") {
+            assert!(Instant::now() < deadline, "the failure was never reported");
+            host(&mut player);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Said as a warning, with the run still going.
+        assert!(!player.ended, "an unreachable playlist is not the end");
+        assert!(matches!(player.stage, Stage::Playing));
+        assert!(
+            player
+                .notices
+                .iter()
+                .all(|notice| notice.level != Level::Error),
+            "and not an error"
+        );
+
+        // It comes back, with what was broadcast meanwhile, and then ends.
+        site.lock().unwrap().insert(
+            "/live/playlist.m3u8".into(),
+            fixture::playlist(0, 6, &[], true),
+        );
+        while !player.ended {
+            assert!(Instant::now() < deadline, "the stream never resumed");
+            host(&mut player);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(player.status, "the stream has ended");
+        let engine = player.engine.take().unwrap();
+        // Joined at 2 of 0..5; segment 5 arrived after the outage.
+        assert_eq!(
+            engine.mailbox.stats().presented,
+            4 * u64::from(fixture::FPS),
+            "nothing was lost to the outage"
+        );
+        assert_eq!(engine.hls.as_ref().unwrap().segments_skipped(), 0);
+        engine.teardown().await;
+    }
+
+    /// A quality is chosen for the stream it was chosen on. `720p60` is one
+    /// channel's name for one of its variants; carried over to the next
+    /// address opened it would be refused, or mean something else.
+    #[test]
+    fn a_quality_belongs_to_the_stream_it_was_chosen_for() {
+        let asked = |player: &Player| match &player.stage {
+            Stage::Probing(request) => request.quality.clone(),
+            other => panic!("not probing: {other:?}"),
+        };
+        let streams = || {
+            [
+                Location::Url("https://example.com/a/master.m3u8".into()),
+                Location::Url("https://example.com/b/master.m3u8".into()),
+            ]
+        };
+
+        let mut player = idle_player();
+        let _ = player.update(Message::Open(streams().into()));
+        assert_eq!(asked(&player), None, "nothing chosen: the best");
+        assert!(player.quality_is_auto());
+
+        let _ = player.update(Message::SelectQuality(Some("720p60".into())));
+        assert_eq!(asked(&player).as_deref(), Some("720p60"));
+        assert!(!player.quality_is_auto());
+
+        // The next stream starts from nothing chosen.
+        let _ = player.update(Message::PlayIndex(1));
+        assert_eq!(asked(&player), None);
+        assert!(player.quality_is_auto());
+        // And the first one still has its choice when it is come back to.
+        let _ = player.update(Message::PlayIndex(0));
+        assert_eq!(asked(&player).as_deref(), Some("720p60"));
+
+        // "Auto" is the way back.
+        let _ = player.update(Message::SelectQuality(None));
+        assert_eq!(asked(&player).as_deref(), Some("best"));
+        assert!(player.quality_is_auto());
+
+        // A quality given on the command line is every stream's starting
+        // point — and Auto undoes that too, for the stream it is chosen on.
+        let args = Args::try_parse_from(["parallax-player", "--quality", "480"]).unwrap();
+        let mut player = Player::boot(args, None).0;
+        let _ = player.update(Message::Open(streams().into()));
+        assert_eq!(asked(&player).as_deref(), Some("480"));
+        assert!(!player.quality_is_auto());
+        let _ = player.update(Message::SelectQuality(None));
+        assert_eq!(asked(&player).as_deref(), Some("best"));
+        let _ = player.update(Message::PlayIndex(1));
+        assert_eq!(asked(&player).as_deref(), Some("480"));
+    }
+
+    /// "Open Location…" takes an address, and while it is being typed the
+    /// key map is off: it is made of letters, and so is an address.
+    #[test]
+    fn typing_an_address_does_not_press_the_keys_it_is_made_of() {
+        let mut player = idle_player();
+        let (key, modifiers) = Hotkey::Ctrl("l").event();
+        assert!(matches!(
+            shortcut_with(&key, modifiers),
+            Some(Message::OpenLocation)
+        ));
+        let _ = player.update(Message::OpenLocation);
+        assert_eq!(player.location_input.as_deref(), Some(""));
+
+        // `q` quits and `f` goes fullscreen — from the key map. Not from here.
+        for letter in ["q", "f", "o", " "] {
+            assert!(shortcut_while_typing(&Key::Character(letter.into())).is_none());
+        }
+        assert!(matches!(
+            shortcut_while_typing(&Key::Named(Named::Escape)),
+            Some(Message::Escape)
+        ));
+        // And a chord that is not the player's does not fall through to its
+        // letter: Ctrl+Q is the compositor's business, not `q`.
+        assert!(shortcut_with(&Key::Character("q".into()), Modifiers::CTRL).is_none());
+
+        let _ = player.update(Message::LocationEdited("twitch.tv/somebody".into()));
+        assert_eq!(player.location_input.as_deref(), Some("twitch.tv/somebody"));
+        // Escape puts the line away and nothing else: the window stays.
+        let _ = player.update(Message::Escape);
+        assert_eq!(player.location_input, None);
+
+        // Enter opens what was typed, as an address, at the front.
+        let _ = player.update(Message::OpenLocation);
+        let _ = player.update(Message::LocationEdited(" twitch.tv/somebody ".into()));
+        let _ = player.update(Message::LocationSubmitted);
+        assert_eq!(player.location_input, None);
+        let entry = player.playlist.current_entry().expect("it was opened");
+        assert_eq!(
+            entry.location,
+            Location::Url("https://twitch.tv/somebody".into())
+        );
+        assert_eq!(entry.label(), "twitch.tv/somebody");
+        assert_eq!(player.status, "opening twitch.tv/somebody…");
+
+        // An empty line opens nothing.
+        let mut player = idle_player();
+        let _ = player.update(Message::OpenLocation);
+        let _ = player.update(Message::LocationSubmitted);
+        assert!(player.playlist.is_empty());
+    }
+
+    /// A dropped or handed-over address is played, not looked for on disk;
+    /// a subtitle file beside it is still a subtitle file.
+    #[test]
+    fn addresses_and_files_are_told_apart_when_opened() {
+        let (subtitles, films) = split_subtitles(vec![
+            Location::Url("https://example.com/live/master.m3u8".into()),
+            "film.mkv".into(),
+            "film.en.srt".into(),
+            // An address that ends like a subtitle is still an address.
+            Location::Url("https://example.com/subs.srt".into()),
+        ]);
+        assert_eq!(subtitles, [PathBuf::from("film.en.srt")]);
+        assert_eq!(films.len(), 3);
+
+        let parsed = Args::try_parse_from([
+            "parallax-player",
+            "https://example.com/a.m3u8",
+            "twitch.tv/somebody",
+            "film.mkv",
+            "--quality",
+            "720p60",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.files,
+            [
+                Location::Url("https://example.com/a.m3u8".into()),
+                Location::Url("https://twitch.tv/somebody".into()),
+                Location::File("film.mkv".into()),
+            ]
+        );
+        assert_eq!(parsed.stream_options().quality.as_deref(), Some("720p60"));
     }
 
     #[test]
@@ -3343,7 +3973,7 @@ mod tests {
             .expect("arguments parse");
         let (mut player, _) = Player::boot(args.clone(), None);
         let mut files = args.files;
-        files.extend(args.sidecar);
+        files.extend(args.sidecar.map(Location::File));
         let _ = player.update(Message::Enqueue(files));
         let entries = player.playlist.entries();
         assert_eq!(entries.len(), 2);

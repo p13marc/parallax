@@ -281,22 +281,41 @@ async fn an_accurate_seek_on_vbr_iterates_to_the_target() {
         "landed at {landed}, past the 15s target's tolerance"
     );
 
+    // A frame near the target is not yet the end of the seek. A round that
+    // lands within reach of the target but outside the refinement threshold
+    // — 14.3 s, say — delivers its first frames before the corrected seek
+    // flushes them, and one of those is what the loop above may have seen.
+    // Stopping there stops the pipeline mid-refinement, with the completion
+    // never posted: this test did exactly that, about one run in eight on a
+    // loaded machine, from the day the demuxer stopped reading ahead of its
+    // own arena (#342) and the rounds began landing where they do now. So
+    // wait for the completion itself; the puller keeps the stream moving.
+    let mut time_dones = Vec::new();
+    let collect = |bus: &mut parallax::pipeline::bus::Bus, into: &mut Vec<Option<u64>>| {
+        while let Some(msg) = bus.poll() {
+            if let MessageKind::SeekDone {
+                format, position, ..
+            } = msg.kind
+                && format == SegmentFormat::Time
+            {
+                into.push(position);
+            }
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while time_dones.is_empty() && tokio::time::Instant::now() < deadline {
+        collect(&mut bus, &mut time_dones);
+        while rx.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
     handle.stop();
     let _ = puller.await;
     handle.wait().await.unwrap();
 
     // Exactly one TIME completion, reported near the target — the refinement
     // rounds held it back until the landing was worth reporting.
-    let mut time_dones = Vec::new();
-    while let Some(msg) = bus.poll() {
-        if let MessageKind::SeekDone {
-            format, position, ..
-        } = msg.kind
-            && format == SegmentFormat::Time
-        {
-            time_dones.push(position);
-        }
-    }
+    collect(&mut bus, &mut time_dones);
     assert_eq!(
         time_dones.len(),
         1,

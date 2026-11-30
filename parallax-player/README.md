@@ -6,6 +6,8 @@ A video player built on the [parallax](../) pipeline engine and
 ```bash
 cargo run -p parallax-player --release -- movie.mp4
 cargo run -p parallax-player --release -- one.mp4 two.mkv three.webm
+cargo run -p parallax-player --release -- https://example.com/live/master.m3u8
+cargo run -p parallax-player --release -- twitch.tv/somechannel
 ```
 
 Several files are a playlist: it plays through them and stops, or repeats one
@@ -37,8 +39,71 @@ The host decides when to show it, because only the host knows when the next
 vertical blank is.
 
 MP4/MOV and MKV/WebM, with H.264, VP8, VP9 and AV1 video and AAC, Opus, Vorbis
-and AC-3/E-AC-3 audio. VA-API is tried first for H.264/VP8/VP9 and falls back to
-software without comment when the driver has not got it.
+and AC-3/E-AC-3 audio; MPEG-TS files and HLS streams with H.264 and AAC. VA-API
+is tried first for H.264/VP8/VP9 and falls back to software without comment
+when the driver has not got it.
+
+## Network streams
+
+An address plays like a file: on the command line, dropped onto the window
+(a link dragged out of a browser), or typed into **Open Location…**
+(`Ctrl+L`, or the ☰ menu). What it can be:
+
+- a **twitch.tv** channel or video — resolved to its playlist first, see
+  [Twitch addresses](#twitch-addresses);
+- an **HLS playlist** (`….m3u8`), live or on demand, with MPEG-TS segments.
+
+Anything else over HTTP — a plain `.mp4` on a server — is refused with a
+sentence saying so; progressive download needs a seekable network reader the
+engine does not have yet.
+
+The graph is the file graph with a different front:
+
+```text
+HlsSrc ─▶ TsDemux ─┬─ video ─▶ decode ─▶ AppVideoSink
+                   └─ audio ─▶ AAC ─▶ downmix ─▶ conform ─▶ gain ─▶ AlsaSink
+```
+
+A transport stream says nothing up front about what is in it, so the head of
+the stream is read before the pipeline is built — whether there is sound, and
+at what rate the device should be opened — and then handed back to the
+pipeline, since a live stream cannot be rewound (`src/stream.rs`). `conform`
+is there because a stream is several encodings spliced together: an
+advertisement at 44.1 kHz in a 48 kHz programme would otherwise play fast and
+sharp through a device opened for the programme.
+
+**A live stream is not a file with the end missing**, and the interface says
+so rather than offering controls that do nothing:
+
+- where the seek bar would be there is `● LIVE`, and how far behind the
+  broadcaster the picture is when the stream says;
+- the seek keys, the frame step and the speed control answer with a notice —
+  "This is a live stream — there is nothing to skip to" — instead of silence;
+- **pause** works, and holds the picture. Resumed inside the playlist's
+  window, it carries on where it was; resumed after the window has moved on,
+  it rejoins near the live edge and says that it did;
+- the ⚙ menu lists the **qualities** the stream offers, under **Auto** (the
+  best there is, and the way back from a choice). Choosing one rebuilds the
+  pipeline, as choosing an audio track does — another quality can be
+  another codec — and the choice is that stream's: the next address opened
+  starts from Auto, or from `--quality` if the command line gave one;
+- a stream that **ends** — the broadcast stops — is "The stream has ended",
+  not an error, and is not started again by a repeat mode;
+- a lost connection is retried, with the reason shown as it happens.
+
+The desktop entry takes addresses (`%U`), so a launcher hands a film on a
+network share over as `smb://…` rather than as a path. The player asks GIO
+where the share is mounted (`gio info`) and plays the file from there; a
+share that is not mounted is refused by name.
+
+A snapshot (`c`) of a stream goes to the pictures directory, named after
+the stream — a file's goes beside the file, and a stream has no beside.
+
+Recently played remembers the address that was opened — `twitch.tv/somebody`
+— never the playlist it resolved to, whose token is good for minutes.
+
+`--headless` takes an address too, which is how `just play-twitch <channel>`
+checks the whole path without a display.
 
 ## The interface
 
@@ -156,6 +221,7 @@ therefore the video, at wall rate.
 | `--sub FILE.srt` | a SubRip file to show over the first file |
 | `--exit-after N` | quit after N seconds, printing the summary |
 | `--new-window` | a separate player, rather than handing the files to the running one |
+| `--quality NAME` | for a network stream: `best` (default), `lowest`, a height (`720`), or a variant's name (`720p60`) |
 | `--resolve URL` | print the HLS playlist a twitch.tv address resolves to, and exit |
 
 ## Twitch addresses
@@ -174,7 +240,7 @@ integrity check for the request.
 
 ```bash
 parallax-player --resolve https://twitch.tv/somechannel   # the playlist URL, or why not
-just play-twitch somechannel                              # resolve, then play for 20 s
+just play-twitch somechannel                              # play it headless for 20 s
 ```
 
 The URL `--resolve` prints carries a playback token: anonymous and good for

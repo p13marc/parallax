@@ -28,8 +28,8 @@
 //! holds a `wl_keyboard` of its own purely to hear `enter`/`leave`, and each
 //! one makes a fresh device, which is then the newest — the one a drag finds.
 
+use crate::location::Location;
 use std::io::Read;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use iced::futures::Stream;
@@ -74,7 +74,7 @@ pub enum DragEvent {
     /// A drag carrying files entered the window (`true`) or left it.
     Hover(bool),
     /// Files were dropped.
-    Dropped(Vec<PathBuf>),
+    Dropped(Vec<Location>),
 }
 
 /// The drags over the window, for as long as the subscription lives.
@@ -195,15 +195,17 @@ fn drag_offer(device: &WlDataDevice) -> Option<DragOffer> {
     device.data::<DataDeviceData>()?.drag_offer()
 }
 
-/// The local files a `text/uri-list` names, in order.
+/// What a `text/uri-list` names, in order: local files, and — since the
+/// player opens them (#350) — `http(s)` addresses, which is what a browser
+/// hands over when a link or its address bar is dragged out of it.
 ///
-/// Comment lines (`#`) and anything that is not a `file://` URI are skipped:
-/// a browser can drag an `https://` link, and that is not a file to open.
-pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+/// Comment lines (`#`) and what is not a location are skipped. A network
+/// share (`smb://…`) is the file it is mounted as, where it is mounted.
+pub fn parse_uri_list(text: &str) -> Vec<Location> {
     text.lines()
         .map(|line| line.trim_end_matches('\r').trim())
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(crate::dialog::path_of)
+        .filter_map(Location::of_uri)
         .collect()
 }
 
@@ -450,19 +452,23 @@ delegate_data_device!(State);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn a_uri_list_becomes_the_files_it_names() {
         let list = "# dragged from Files\r\n\
                     file:///home/someone/Videos/a%20film.mkv\r\n\
-                    https://example.com/not-a-file.mp4\r\n\
+                    https://www.twitch.tv/somebody\r\n\
+                    mailto:someone@example.com\r\n\
                     \r\n\
                     file:///tmp/clip.webm\r\n";
         assert_eq!(
             parse_uri_list(list),
             vec![
-                PathBuf::from("/home/someone/Videos/a film.mkv"),
-                PathBuf::from("/tmp/clip.webm"),
+                Location::File(PathBuf::from("/home/someone/Videos/a film.mkv")),
+                // A link dragged out of a browser is an address to play.
+                Location::Url("https://www.twitch.tv/somebody".into()),
+                Location::File(PathBuf::from("/tmp/clip.webm")),
             ]
         );
         assert!(parse_uri_list("").is_empty());

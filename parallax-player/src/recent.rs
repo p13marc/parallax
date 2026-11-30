@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::location::Location;
+
 use parallax::clock::ClockTime;
 
 /// How many are remembered. A list long enough to scroll is a file manager.
@@ -24,8 +26,9 @@ const RESUME_CEILING: f64 = 0.95;
 /// One remembered file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// Where it is.
-    pub path: PathBuf,
+    /// Where it is. For a stream, the address the user gave — never the
+    /// playlist it resolved to, whose token is good for minutes (#350).
+    pub location: Location,
     /// Where it was left, when that is worth offering to resume.
     pub position_ms: Option<u64>,
 }
@@ -33,8 +36,8 @@ pub struct Entry {
 impl Entry {
     fn line(&self) -> String {
         match self.position_ms {
-            Some(ms) => format!("{ms}\t{}\n", self.path.display()),
-            None => format!("{}\n", self.path.display()),
+            Some(ms) => format!("{ms}\t{}\n", self.location),
+            None => format!("{}\n", self.location),
         }
     }
 
@@ -50,12 +53,12 @@ impl Entry {
             && !path.is_empty()
         {
             return Some(Self {
-                path: PathBuf::from(path),
+                location: stored(path),
                 position_ms: Some(ms),
             });
         }
         Some(Self {
-            path: PathBuf::from(line),
+            location: stored(line),
             position_ms: None,
         })
     }
@@ -79,6 +82,18 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
         _ => PathBuf::from(std::env::var("HOME").ok()?).join(".local/state"),
     };
     Some(base.join("parallax-player"))
+}
+
+/// A line of the list, read back. Not [`Location::parse`]: that reads what
+/// a person typed and will take `twitch.tv/x` for an address; this reads
+/// what the player wrote, where an address always has its scheme and
+/// anything else is a path, spaces and all.
+fn stored(text: &str) -> Location {
+    if crate::location::is_address(text) {
+        Location::Url(text.to_string())
+    } else {
+        Location::File(PathBuf::from(text))
+    }
 }
 
 /// The files opened lately, newest first.
@@ -125,18 +140,18 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()>
 
 /// Record that a file was opened, moving it to the front. Where it was left
 /// is kept: opening a file is not the same as finishing it.
-pub fn remember(path: &Path) {
-    save(&promote(&load(), path));
+pub fn remember(location: &Location) {
+    save(&promote(&load(), location));
 }
 
 /// Record where a file was left — or, with `None`, that there is nothing to
 /// resume. A file not in the list is added at the front.
-pub fn set_position(path: &Path, position_ms: Option<u64>) {
+pub fn set_position(location: &Location, position_ms: Option<u64>) {
     let mut entries = load();
-    match entries.iter_mut().find(|entry| entry.path == path) {
+    match entries.iter_mut().find(|entry| &entry.location == location) {
         Some(entry) => entry.position_ms = position_ms,
         None => {
-            entries = promote(&entries, path);
+            entries = promote(&entries, location);
             entries[0].position_ms = position_ms;
         }
     }
@@ -144,10 +159,10 @@ pub fn set_position(path: &Path, position_ms: Option<u64>) {
 }
 
 /// Where `path` was left, in milliseconds, if it is worth resuming.
-pub fn position_of(entries: &[Entry], path: &Path) -> Option<u64> {
+pub fn position_of(entries: &[Entry], location: &Location) -> Option<u64> {
     entries
         .iter()
-        .find(|entry| entry.path == path)
+        .find(|entry| &entry.location == location)
         .and_then(|entry| entry.position_ms)
 }
 
@@ -169,17 +184,20 @@ pub fn worth_resuming(position_ns: u64, duration: ClockTime) -> Option<u64> {
 }
 
 /// `path` at the front, whatever it was before, capped at [`LIMIT`].
-fn promote(existing: &[Entry], path: &Path) -> Vec<Entry> {
-    let kept = existing.iter().find(|entry| entry.path == path).cloned();
+fn promote(existing: &[Entry], location: &Location) -> Vec<Entry> {
+    let kept = existing
+        .iter()
+        .find(|entry| &entry.location == location)
+        .cloned();
     let mut out = Vec::with_capacity(existing.len() + 1);
     out.push(kept.unwrap_or_else(|| Entry {
-        path: path.to_path_buf(),
+        location: location.clone(),
         position_ms: None,
     }));
     out.extend(
         existing
             .iter()
-            .filter(|other| other.path.as_path() != path)
+            .filter(|other| &other.location != location)
             .cloned(),
     );
     out.truncate(LIMIT);
@@ -192,34 +210,43 @@ mod tests {
 
     fn entry(path: &str, position_ms: Option<u64>) -> Entry {
         Entry {
-            path: PathBuf::from(path),
+            location: Location::File(PathBuf::from(path)),
             position_ms,
         }
     }
 
     fn paths(entries: &[Entry]) -> Vec<&str> {
-        entries.iter().map(|e| e.path.to_str().unwrap()).collect()
+        entries
+            .iter()
+            .map(|e| e.location.path().unwrap().to_str().unwrap())
+            .collect()
     }
 
     #[test]
     fn the_newest_goes_first_and_is_not_listed_twice() {
         let existing = vec![entry("a.mp4", None), entry("b.mp4", None)];
-        let after = promote(&existing, Path::new("c.mp4"));
+        let after = promote(&existing, &Location::from(Path::new("c.mp4")));
         assert_eq!(paths(&after), ["c.mp4", "a.mp4", "b.mp4"]);
 
         // Re-opening something already in the list moves it rather than
         // adding a second copy.
-        let again = promote(&after, Path::new("b.mp4"));
+        let again = promote(&after, &Location::from(Path::new("b.mp4")));
         assert_eq!(paths(&again), ["b.mp4", "c.mp4", "a.mp4"]);
     }
 
     #[test]
     fn reopening_a_file_keeps_where_it_was_left() {
         let existing = vec![entry("a.mp4", None), entry("b.mp4", Some(61_000))];
-        let after = promote(&existing, Path::new("b.mp4"));
+        let after = promote(&existing, &Location::from(Path::new("b.mp4")));
         assert_eq!(after[0], entry("b.mp4", Some(61_000)));
-        assert_eq!(position_of(&after, Path::new("b.mp4")), Some(61_000));
-        assert_eq!(position_of(&after, Path::new("a.mp4")), None);
+        assert_eq!(
+            position_of(&after, &Location::from(Path::new("b.mp4"))),
+            Some(61_000)
+        );
+        assert_eq!(
+            position_of(&after, &Location::from(Path::new("a.mp4"))),
+            None
+        );
     }
 
     #[test]
@@ -227,9 +254,9 @@ mod tests {
         let existing: Vec<Entry> = (0..LIMIT)
             .map(|i| entry(&format!("{i}.mp4"), None))
             .collect();
-        let after = promote(&existing, Path::new("new.mp4"));
+        let after = promote(&existing, &Location::from(Path::new("new.mp4")));
         assert_eq!(after.len(), LIMIT);
-        assert_eq!(after[0].path, PathBuf::from("new.mp4"));
+        assert_eq!(after[0].location, Location::File(PathBuf::from("new.mp4")));
         // The oldest fell off the end.
         assert!(!paths(&after).contains(&format!("{}.mp4", LIMIT - 1).as_str()));
     }
@@ -257,6 +284,39 @@ mod tests {
             Some(entry("odd\tname.mp4", None))
         );
         assert_eq!(Entry::parse("   "), None);
+    }
+
+    /// A stream is remembered by the address it was opened with, and comes
+    /// back as an address — not as a file called `https:`.
+    #[test]
+    fn an_address_is_remembered_as_an_address() {
+        let stream = Entry {
+            location: Location::Url("https://twitch.tv/somebody".into()),
+            position_ms: None,
+        };
+        assert_eq!(stream.line(), "https://twitch.tv/somebody\n");
+        assert_eq!(
+            Entry::parse("https://twitch.tv/somebody"),
+            Some(stream.clone())
+        );
+        // And is one entry however often it is opened.
+        let again = promote(&[entry("a.mp4", None), stream.clone()], &stream.location);
+        assert_eq!(again.len(), 2);
+        assert_eq!(again[0], stream);
+        // Whatever case the scheme was typed in, it is read back as it was
+        // written: an address.
+        let shouting = Location::parse("HTTPS://Example.com/Live.m3u8");
+        let entry_for = Entry {
+            location: shouting.clone(),
+            position_ms: None,
+        };
+        assert_eq!(Entry::parse(entry_for.line().trim_end()), Some(entry_for));
+        assert!(matches!(shouting, Location::Url(_)));
+        // A file whose name merely looks like one stays a file.
+        assert_eq!(
+            Entry::parse("twitch.tv/somebody"),
+            Some(entry("twitch.tv/somebody", None))
+        );
     }
 
     #[test]

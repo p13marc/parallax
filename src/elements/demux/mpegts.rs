@@ -1580,6 +1580,21 @@ impl TsDemux {
         self.discontinuities
     }
 
+    /// The elementary streams the programme table has declared so far, of
+    /// those this demuxer was built to take. Empty until a PMT has been
+    /// read.
+    ///
+    /// What a stream *holds*, as opposed to what has arrived: a caller
+    /// deciding whether to wait for sound can stop waiting the moment the
+    /// table says there is none, instead of when its patience runs out.
+    pub fn stream_types(&self) -> Vec<TsStreamType> {
+        self.ctx
+            .collectors
+            .iter()
+            .map(|collector| collector.lock().unwrap().stream_type)
+            .collect()
+    }
+
     /// The input's timeline breaks here: what was pushed so far and what
     /// comes next have unrelated timestamps, and possibly different streams.
     ///

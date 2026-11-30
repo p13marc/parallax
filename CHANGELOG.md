@@ -51,6 +51,31 @@ The plugin ABI is now **16**.
   - Factory name `hlssrc` (`parse_async`); `examples/65_hls_play.rs`.
   - Not yet: seeking (#346), low-latency parts (#347), fMP4 segments
     (#348). Encrypted playlists are refused by name.
+- **`parallax-player` opens addresses, and knows a live stream from a
+  file** (#350). `parallax-player twitch.tv/somebody`, an HLS playlist URL,
+  a link dropped on the window, or **Open Location…** (`Ctrl+L`). The graph
+  is `HlsSrc → TsDemuxElement → H.264 / AAC`, and the same graph behind
+  `FileSrc` plays a local `.ts` file, which nothing in the player could
+  before. A live stream shows `● LIVE` and its latency where the seek bar
+  would be; the seek keys, frame step and speed control say why they do
+  nothing; a pause that outlasts the playlist's window rejoins at the live
+  edge and says so; the ⚙ menu lists the stream's qualities (`--quality`
+  from the command line); a broadcast that stops is "The stream has ended",
+  not an error. Recents remember the address, not the token-bearing
+  playlist it resolved to. `--headless` takes an address.
+- **`AudioConform`** (#350): an element that brings whatever audio arrives
+  to one fixed rate and channel count, reading the input format per buffer
+  and passing matching buffers through untouched. For the sink behind a
+  stream whose encodings need not agree — a 44.1 kHz advertisement spliced
+  into a 48 kHz programme played 8.8 % fast through a device opened for the
+  programme.
+- **Fixed — `AudioResample` clicked at every buffer boundary.** Both its
+  kernels interpolated the last output samples of each block against input
+  that had not arrived yet — read as zero (cubic) or as a repeat of the last
+  sample (linear) — so anything that went through `audioresample`, which
+  negotiation inserts by itself, carried a discontinuity every 21 ms. Output
+  is now produced only once the samples it depends on have arrived; where
+  the input is cut into blocks no longer shows.
 - **Fixed — an HTTP error quoted the whole URL, query string included.**
   `HttpClient` names the URL in its errors without the query — where a
   signed URL keeps its credential — and then appended reqwest's own message,

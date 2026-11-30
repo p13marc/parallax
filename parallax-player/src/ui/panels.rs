@@ -2,7 +2,7 @@
 //! statistics, the queue, the shortcuts, the resume prompt, and the drop
 //! target.
 
-use iced::widget::{Space, button, center, column, container, row, scrollable, text};
+use iced::widget::{Space, button, center, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Font, Length, font};
 
 use parallax::clock::ClockTime;
@@ -320,6 +320,27 @@ pub fn resume(player: &Player, at_ns: u64) -> Element<'_, Message> {
     .spacing(24);
 
     center(tiles).into()
+}
+
+/// "Open Location…": one line to type or paste an address into (#350).
+///
+/// Enter opens it and Escape puts the line away. While it is up the key map
+/// is off — it is made of letters, and an address is too.
+pub fn location(typed: &str) -> Element<'_, Message> {
+    let field = text_input("https://…/playlist.m3u8  ·  twitch.tv/channel", typed)
+        .id(super::LOCATION_INPUT)
+        .on_input(Message::LocationEdited)
+        .on_submit(Message::LocationSubmitted)
+        .padding(10)
+        .size(15);
+    let panel = container(
+        column![text("Open Location").size(14).font(BOLD), field]
+            .spacing(10)
+            .width(Length::Fixed(520.0)),
+    )
+    .padding(18)
+    .style(style::panel);
+    center(panel).into()
 }
 
 /// "Drop Video to Play", while a file is dragged over the window.

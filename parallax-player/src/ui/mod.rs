@@ -25,6 +25,10 @@ use parallax::clock::ClockTime;
 
 use crate::{Message, Player};
 
+/// The address line of "Open Location…", so it can be given the keyboard
+/// when it appears.
+pub const LOCATION_INPUT: iced::widget::Id = iced::widget::Id::new("open-location");
+
 pub use chrome::TOP_STRIP;
 pub use menus::speed_label;
 pub use welcome::welcome;
@@ -90,6 +94,9 @@ pub fn overlay(player: &Player) -> Element<'_, Message> {
 
     if let Some(at) = player.resume_offer {
         layers = layers.push(panels::resume(player, at));
+    }
+    if let Some(typed) = &player.location_input {
+        layers = layers.push(panels::location(typed));
     }
     if player.drop_hover {
         layers = layers.push(panels::drop_target());
