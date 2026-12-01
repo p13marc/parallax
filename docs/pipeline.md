@@ -98,6 +98,13 @@ p.link_pads_with(src, "src", preview, "sink", LinkPolicy::DropNewest)?;
 p.link_pads_full(src, "src", rec, "sink", LinkPolicy::Block, Some(64))?;  // deeper queue
 ```
 
+A link keeps what it was given when negotiation splices a converter into it (`a → b` becoming
+`a → videoconvert → b`): the hop that enters `b` is still the link you made — same policy, same
+capacity, same `LinkId`, same flow handle from `monitor_link` — because those are all about the
+queue in front of the consumer, and that is still that queue. The hops inside the chain are
+ordinary blocking links. A `LinkId` names the link for the life of the pipeline, whatever the
+graph is edited into.
+
 **EOS and in-band events are never dropped or evicted**, whatever the policy — a sink that
 missed them would wait forever. Only buffers are. Dropped buffers are reported to
 `TracerRegistry::notify_drop` (so `DropTracer` counts them) and to the

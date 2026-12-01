@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use parallax::buffer::{Buffer, MemoryHandle};
-use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
+use parallax::element::{AsyncSink, ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
 use parallax::error::Result;
 use parallax::format::{
     AudioFormatCaps, CapsValue, ElementMediaCaps, FormatMemoryCap, Framerate, MemoryCaps,
@@ -19,7 +19,7 @@ use parallax::format::{
 };
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
-use parallax::pipeline::{ConverterPolicy, Pipeline};
+use parallax::pipeline::{ConverterPolicy, LinkPolicy, Pipeline};
 
 /// Bytes in one frame of this geometry and pixel format.
 fn frame_size(width: u32, height: u32, pixel_format: PixelFormat) -> usize {
@@ -69,11 +69,14 @@ impl Source for PinnedSource {
         if self.remaining == 0 {
             return Ok(ProduceResult::Eos);
         }
-        self.remaining -= 1;
-
         let size = frame_size(self.width, self.height, self.pixel_format);
         self.arena.reclaim();
-        let mut slot = self.arena.acquire().expect("arena slot");
+        // Every slot out in the pipeline is not an error: it is a pipeline
+        // with deep queues, and the frame waits for one to come back.
+        let Some(mut slot) = self.arena.acquire() else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        self.remaining -= 1;
         slot.data_mut().fill(0x40);
 
         let mut metadata = Metadata::from_sequence(self.remaining as u64);
@@ -434,4 +437,193 @@ fn matching_audio_formats_insert_nothing() {
 
     pipeline.prepare().unwrap();
     assert!(auto_nodes(&pipeline).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// #362: a converter spliced into a link leaves the link what it was
+// ---------------------------------------------------------------------------
+
+/// The link the application made keeps its shape when negotiation puts a
+/// converter on it: the hop that enters the consumer is still lossy, still
+/// two deep, still the one its `LinkId` names and its flow handle watches.
+#[test]
+fn a_spliced_link_keeps_its_policy_capacity_and_id() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("camera", PinnedSource::new(64, 48, PixelFormat::I420, 1));
+    let plain_sink = |name: &str, pipeline: &mut Pipeline| {
+        pipeline.add_sink(
+            name,
+            PinnedSink {
+                width: 64,
+                height: 48,
+                pixel_format: PixelFormat::I420,
+                seen: Arc::default(),
+            },
+        )
+    };
+    // Three links off one source, and the one that needs a converter is
+    // the *middle* one. Taking an edge out of the graph moves the last
+    // edge into its place, so the splice renumbers the third link too —
+    // which is what an id that was an edge index could not survive.
+    let before = plain_sink("before", &mut pipeline);
+    let first = pipeline.link(src, before).unwrap();
+    let sink = pipeline.add_sink(
+        "encoder",
+        PinnedSink {
+            width: 32,
+            height: 24,
+            pixel_format: PixelFormat::I420,
+            seen: Arc::default(),
+        },
+    );
+    let link = pipeline
+        .link_pads_full(src, "src", sink, "sink", LinkPolicy::DropOldest, Some(2))
+        .unwrap();
+    let after = plain_sink("after", &mut pipeline);
+    let last = pipeline.link(src, after).unwrap();
+    let watched = pipeline.monitor_link(link).unwrap();
+    let watched_last = pipeline.monitor_link(last).unwrap();
+
+    pipeline.prepare_with_auto_converters().unwrap();
+    assert_eq!(auto_nodes(&pipeline).len(), 1);
+
+    // The id still names a link, and it is the one into the consumer.
+    let info = pipeline.get_link(link).expect("the id survives the splice");
+    assert_eq!(info.sink_name, "encoder");
+    assert!(info.source_name.starts_with("auto_videoscale"), "{info:?}");
+    assert!(info.negotiated_format.is_some(), "and it was negotiated");
+    // The links beside it are still themselves — the one made after it
+    // included, whose edge the splice moved.
+    assert_eq!(pipeline.get_link(first).unwrap().sink_name, "before");
+    let moved = pipeline.get_link(last).unwrap();
+    assert_eq!(
+        (moved.source_name.as_str(), moved.sink_name.as_str()),
+        ("camera", "after")
+    );
+    assert!(Arc::ptr_eq(
+        &watched_last,
+        &pipeline.monitor_link(last).unwrap()
+    ));
+    assert!(!Arc::ptr_eq(&watched_last, &watched));
+
+    let parents = pipeline.parents(sink);
+    let (_, hop) = parents.first().expect("the consumer has an input");
+    assert_eq!(hop.policy, LinkPolicy::DropOldest);
+    assert_eq!(hop.capacity, Some(2));
+    // Monitoring it again is the same watch, not a second one on some
+    // other edge.
+    let again = pipeline.monitor_link(link).unwrap();
+    assert!(Arc::ptr_eq(&watched, &again));
+
+    // The hop into the converter is the chain's own: it blocks, like any
+    // link nobody said otherwise about.
+    let scaler = pipeline.get_node_id(&auto_nodes(&pipeline)[0]).unwrap();
+    let parents = pipeline.parents(scaler);
+    assert_eq!(parents[0].1.policy, LinkPolicy::Block);
+    assert_eq!(parents[0].1.capacity, None);
+    // Every link is one link: no two share an id.
+    let mut ids: Vec<_> = pipeline.links().map(|link| link.id).collect();
+    ids.sort_by_key(|id| id.index());
+    ids.dedup();
+    assert_eq!(ids.len(), pipeline.links().count());
+}
+
+/// A consumer that takes nothing until it is told to — then everything.
+struct HeldSink {
+    width: u32,
+    height: u32,
+    release: Arc<std::sync::atomic::AtomicBool>,
+    seen: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AsyncSink for HeldSink {
+    async fn consume(&mut self, _ctx: &ConsumeContext<'_>) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        while !self.release.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        self.seen.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        pinned(self.width, self.height, PixelFormat::I420)
+    }
+}
+
+/// A consumer that counts, and says when it has had them all.
+struct CountingSink {
+    expect: usize,
+    seen: usize,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Sink for CountingSink {
+    fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+        self.seen += 1;
+        if self.seen == self.expect {
+            self.done.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        pinned(64, 48, PixelFormat::I420)
+    }
+}
+
+/// What the policy is *for*. One source, two branches: a recorder that must
+/// see every frame, and a preview that is allowed to fall behind — declared
+/// lossy — and here needs a scaler in front of it. The preview takes nothing
+/// until the recorder has had the whole stream. Lossy all the way to the
+/// preview, that costs the recorder nothing; with the splice's hop into the
+/// preview back to `Block`, the scaler fills, the source waits on it, and
+/// the recorder never gets its frames at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lossy_branch_stays_lossy_behind_a_spliced_converter() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const FRAMES: usize = 200;
+
+    let recorded = Arc::new(AtomicBool::new(false));
+    let previewed = Arc::new(AtomicUsize::new(0));
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "camera",
+        PinnedSource::new(64, 48, PixelFormat::I420, FRAMES),
+    );
+    let recorder = pipeline.add_sink(
+        "recorder",
+        CountingSink {
+            expect: FRAMES,
+            seen: 0,
+            done: recorded.clone(),
+        },
+    );
+    let preview = pipeline.add_async_sink(
+        "preview",
+        HeldSink {
+            width: 32,
+            height: 24,
+            release: recorded.clone(),
+            seen: previewed.clone(),
+        },
+    );
+    pipeline.link(src, recorder).unwrap();
+    pipeline
+        .link_pads_full(src, "src", preview, "sink", LinkPolicy::DropOldest, Some(2))
+        .unwrap();
+    pipeline.prepare_with_auto_converters().unwrap();
+    assert_eq!(auto_nodes(&pipeline).len(), 1, "the preview needs a scaler");
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), pipeline.run())
+        .await
+        .expect("the recorder is not held up by the preview")
+        .unwrap();
+    assert!(recorded.load(Ordering::Acquire), "every frame was recorded");
+    let previewed = previewed.load(Ordering::Acquire);
+    assert!(
+        (1..FRAMES).contains(&previewed),
+        "the preview fell behind and dropped: it saw {previewed} of {FRAMES}"
+    );
 }

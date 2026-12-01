@@ -33,15 +33,33 @@ impl NodeId {
     }
 }
 
-/// Unique identifier for a link (edge) in the pipeline.
+/// Unique identifier for a link in the pipeline.
+///
+/// It names the link the application made, for as long as the pipeline
+/// exists — not a slot in the graph. That matters because the graph is
+/// edited after linking: removing a link renumbers the edges, and
+/// negotiation may replace `a → b` with `a → converter → b` (#362). Then
+/// the id is the hop that enters `b`: the one whose queue the application
+/// sized, whose policy it chose and whose fullness it monitors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LinkId(pub(crate) EdgeIndex);
+pub struct LinkId(pub(crate) u64);
 
 impl LinkId {
-    /// Get the underlying index.
+    /// Where this link falls in the order links were made, from zero.
     pub fn index(&self) -> usize {
-        self.0.index()
+        self.0 as usize
     }
+}
+
+/// Whether a link going into the graph is a new one or one that was
+/// already there under an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    /// A link nobody holds an id for: it takes the next one.
+    New,
+    /// The replacement for a link that was removed: it keeps `Link::order`,
+    /// and with it the id the application holds.
+    Kept,
 }
 
 /// Information about a link in the pipeline, including negotiation results.
@@ -1603,19 +1621,55 @@ impl Pipeline {
         // Create the link
         let mut link = Link::with_pads(src_pad, sink_pad).with_policy(policy);
         link.capacity = capacity;
-        link.order = self.link_counter;
-        self.link_counter += 1;
-
-        // Add edge (daggy ensures no cycles)
-        let edge = self
-            .graph
-            .add_edge(src.0, sink.0, link)
-            .map_err(|_| Error::Pipeline("linking would create a cycle".into()))?;
+        let id = self
+            .add_link(src.0, sink.0, link, Identity::New)
+            .map_err(|()| Error::Pipeline("linking would create a cycle".into()))?;
 
         // Invalidate negotiation since the graph has changed
         self.negotiation = None;
 
-        Ok(LinkId(edge))
+        Ok(id)
+    }
+
+    /// Put `link` in the graph. **The only place an edge is added**, because
+    /// it is where a link gets its identity: a [`LinkId`] is the link's
+    /// `order`, so an edge added with the default one would answer to the
+    /// first link's id. A new link takes the next number; the hop that
+    /// stands in for a spliced link keeps the number it had.
+    fn add_link(
+        &mut self,
+        src: NodeIndex,
+        sink: NodeIndex,
+        mut link: Link,
+        identity: Identity,
+    ) -> std::result::Result<LinkId, ()> {
+        if identity == Identity::New {
+            link.order = self.link_counter;
+            self.link_counter += 1;
+        }
+        let id = LinkId(link.order);
+        debug_assert!(
+            self.edge_of(id).is_none(),
+            "two links would answer to {id:?}"
+        );
+        // daggy refuses an edge that would close a cycle.
+        self.graph.add_edge(src, sink, link).map_err(|_| ())?;
+        Ok(id)
+    }
+
+    /// The edge `id` is today. Edge indices move when the graph is edited;
+    /// a link's `order` does not, and is what its id holds.
+    fn edge_of(&self, id: LinkId) -> Option<EdgeIndex> {
+        self.graph
+            .graph()
+            .edge_references()
+            .find(|edge| edge.weight().order == id.0)
+            .map(|edge| edge.id())
+    }
+
+    /// What negotiation settled for the edge at `edge`, if it has run.
+    fn negotiated(&self, edge: EdgeIndex) -> Option<&crate::negotiation::LinkNegotiation> {
+        self.negotiation.as_ref()?.link_caps.get(&edge.index())
     }
 
     /// Get all source nodes (nodes with no incoming edges).
@@ -2042,16 +2096,14 @@ impl Pipeline {
             let src_idx = edge.source();
             let sink_idx = edge.target();
             let link = edge.weight();
-            let link_id = LinkId(edge.id());
+            let link_id = LinkId(link.order);
 
             let src_node = self.graph.node_weight(src_idx).unwrap();
             let sink_node = self.graph.node_weight(sink_idx).unwrap();
 
             // Look up negotiation results if available
             let (negotiated_format, negotiated_memory) = self
-                .negotiation
-                .as_ref()
-                .and_then(|neg| neg.link_caps.get(&link_id.index()))
+                .negotiated(edge.id())
                 .map(|cap| (Some(cap.format.clone()), Some(cap.memory_type)))
                 .unwrap_or((None, None));
 
@@ -2071,15 +2123,14 @@ impl Pipeline {
 
     /// Get information about a specific link by ID.
     pub fn get_link(&self, id: LinkId) -> Option<LinkInfo> {
-        let (src_idx, sink_idx) = self.graph.graph().edge_endpoints(id.0)?;
-        let link = self.graph.edge_weight(id.0)?;
+        let edge = self.edge_of(id)?;
+        let (src_idx, sink_idx) = self.graph.graph().edge_endpoints(edge)?;
+        let link = self.graph.edge_weight(edge)?;
         let src_node = self.graph.node_weight(src_idx)?;
         let sink_node = self.graph.node_weight(sink_idx)?;
 
         let (negotiated_format, negotiated_memory) = self
-            .negotiation
-            .as_ref()
-            .and_then(|neg| neg.link_caps.get(&id.index()))
+            .negotiated(edge)
             .map(|cap| (Some(cap.format.clone()), Some(cap.memory_type)))
             .unwrap_or((None, None));
 
@@ -2116,8 +2167,8 @@ impl Pipeline {
     /// carries no channel to observe).
     pub fn monitor_link(&mut self, id: LinkId) -> Result<crate::pipeline::flow::FlowStateHandle> {
         let link = self
-            .graph
-            .edge_weight_mut(id.0)
+            .edge_of(id)
+            .and_then(|edge| self.graph.edge_weight_mut(edge))
             .ok_or_else(|| Error::Pipeline("link not found".into()))?;
         let state = link
             .flow_state
@@ -2134,8 +2185,8 @@ impl Pipeline {
     ) -> Result<crate::pipeline::flow::FlowStateHandle> {
         {
             let link = self
-                .graph
-                .edge_weight_mut(id.0)
+                .edge_of(id)
+                .and_then(|edge| self.graph.edge_weight_mut(edge))
                 .ok_or_else(|| Error::Pipeline("link not found".into()))?;
             link.watermarks = Some(marks);
         }
@@ -2146,19 +2197,14 @@ impl Pipeline {
     ///
     /// Returns `None` if negotiation hasn't been run or the link doesn't exist.
     pub fn link_format(&self, id: LinkId) -> Option<&MediaFormat> {
-        self.negotiation
-            .as_ref()
-            .and_then(|neg| neg.link_caps.get(&id.index()))
-            .map(|cap| &cap.format)
+        self.negotiated(self.edge_of(id)?).map(|cap| &cap.format)
     }
 
     /// Get the negotiated memory type for a specific link.
     ///
     /// Returns `None` if negotiation hasn't been run or the link doesn't exist.
     pub fn link_memory_type(&self, id: LinkId) -> Option<MemoryType> {
-        self.negotiation
-            .as_ref()
-            .and_then(|neg| neg.link_caps.get(&id.index()))
+        self.negotiated(self.edge_of(id)?)
             .map(|cap| cap.memory_type)
     }
 
@@ -2181,7 +2227,8 @@ impl Pipeline {
             .children(id.0)
             .iter(&self.graph)
             .next()
-            .and_then(|(edge_idx, _)| self.link_memory_type(LinkId(edge_idx)))
+            .and_then(|(edge_idx, _)| self.negotiated(edge_idx))
+            .map(|cap| cap.memory_type)
     }
 
     /// Get the full negotiation result (if negotiation has been run).
@@ -2320,40 +2367,43 @@ impl Pipeline {
             }
 
             // Remove the original edge once, then splice the chain in sequence.
-            let edge_to_remove = self
-                .graph
-                .graph()
-                .edge_references()
-                .find(|e| e.source() == src_idx && e.target() == sink_idx)
-                .map(|e| e.id());
+            // Found by what it is, not by its ends: two nodes can be linked
+            // twice, pad to pad.
+            let edge_to_remove = self.edge_of(LinkId(link.order));
 
             if let Some(edge_idx) = edge_to_remove {
                 self.graph.remove_edge(edge_idx);
             }
 
-            let cycle = |_| Error::Negotiation("converter insertion would create a cycle".into());
+            let cycle = |()| Error::Negotiation("converter insertion would create a cycle".into());
 
             let mut upstream = src_idx;
             let mut upstream_pad = link.src_pad.clone();
             for converter_id in &chain_ids {
-                self.graph
-                    .add_edge(
-                        upstream,
-                        converter_id.0,
-                        Link::with_pads(&upstream_pad, "sink"),
-                    )
+                // A hop of the chain's own: one element's output feeding
+                // the next. A link like any other, with an identity of its
+                // own.
+                let hop = Link::with_pads(&upstream_pad, "sink");
+                self.add_link(upstream, converter_id.0, hop, Identity::New)
                     .map_err(cycle)?;
                 upstream = converter_id.0;
                 upstream_pad = "src".to_string();
             }
 
-            // The last hop is the one the original sink sees, so it keeps the
-            // original link's place in link order: a converter in front of a
-            // muxer must not change which pad that input lands on (#351).
-            let mut last = Link::with_pads(&upstream_pad, &link.sink_pad);
-            last.order = link.order;
-            self.graph
-                .add_edge(upstream, sink_idx, last)
+            // The last hop is the one the original sink sees, and it *is*
+            // the link the application made, with another element feeding
+            // it. So it keeps everything that link was given (#362): its
+            // place in link order — a converter in front of a muxer must
+            // not change which pad that input lands on (#351) — and its
+            // policy, capacity and monitoring. Those are about the queue in
+            // front of the consumer, and this is that queue. Dropped, a
+            // branch declared lossy so that it could not hold up its
+            // siblings went back to blocking them the moment negotiation
+            // put a `videoconvert` on it, and the `LinkId` the application
+            // held named nothing.
+            let mut last = link.clone();
+            last.src_pad = upstream_pad;
+            self.add_link(upstream, sink_idx, last, Identity::Kept)
                 .map_err(cycle)?;
         }
 
