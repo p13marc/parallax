@@ -12,6 +12,16 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **A link keeps what it was given when a converter is spliced into it**
+  (#362). Auto-inserting `videoconvert` on `a → b` replaced the link with
+  default ones: a branch made lossy (`link_lossy`, `LinkPolicy::DropOldest`)
+  so that it could not hold up its siblings went back to blocking them, a
+  capacity set on purpose became the executor's default, and the `LinkId`
+  the application held named some other edge. The hop that enters `b` is
+  now the link that was made — policy, capacity, watermarks, the
+  `monitor_link` handle. **`LinkId` is stable**: it names the link for the
+  life of the pipeline (it was an edge index, which removing any link
+  renumbers), and `LinkId::index()` is now the order the link was made in.
 - **`HlsSrc` keeps a segment to its byte range, whatever the server sends**
   (#371). A segment that is a range of a larger file (`#EXT-X-BYTERANGE`)
   was forwarded as whatever the request for it brought back — and a server
