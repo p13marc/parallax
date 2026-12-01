@@ -148,6 +148,9 @@ fn create_av1enc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(q) = props.get_usize("quantizer")? {
         config.quantizer = q;
     }
+    if let Some(n) = props.get_u64("keyframe-interval")? {
+        config.keyframe_interval = n;
+    }
     if let Some(b) = props.get_usize("bitrate")? {
         config.bitrate = b;
     }

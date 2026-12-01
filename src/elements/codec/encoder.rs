@@ -44,6 +44,11 @@ pub struct Rav1eConfig {
     pub pixel_format: PixelFormat,
     /// Bit depth (8 or 10).
     pub bit_depth: usize,
+    /// The most frames between two key frames; 0 leaves it to rav1e (240).
+    ///
+    /// A key frame is where a decoder can start — a late viewer, a segment
+    /// cut — so this is how long either may have to wait.
+    pub keyframe_interval: u64,
 }
 
 impl Default for Rav1eConfig {
@@ -56,6 +61,7 @@ impl Default for Rav1eConfig {
             timebase_den: 30,
             pixel_format: PixelFormat::I420,
             bit_depth: 8,
+            keyframe_interval: 0,
         }
     }
 }
@@ -96,6 +102,12 @@ impl Rav1eConfig {
     /// Set bit depth (8 or 10).
     pub fn bit_depth(mut self, depth: usize) -> Self {
         self.bit_depth = if depth >= 10 { 10 } else { 8 };
+        self
+    }
+
+    /// Set the most frames between two key frames (0: rav1e's default).
+    pub fn keyframe_interval(mut self, frames: u64) -> Self {
+        self.keyframe_interval = frames;
         self
     }
 }
@@ -146,6 +158,9 @@ pub struct Rav1eEncoder {
     inputs: std::collections::BTreeMap<u64, crate::metadata::Metadata>,
     /// Frames sent to the current context: the next one's number.
     sent: u64,
+    /// Whether frames are coming in with descriptions at all — they are as
+    /// an `Element`, and are not through `VideoEncoder`.
+    described: bool,
     /// Whether the rav1e context has been flushed.
     flushed: bool,
 }
@@ -178,12 +193,13 @@ impl Rav1eEncoder {
             ready: std::collections::VecDeque::new(),
             inputs: std::collections::BTreeMap::new(),
             sent: 0,
+            described: false,
             flushed: false,
         })
     }
 
     fn build_config(config: &Rav1eConfig, width: usize, height: usize) -> Result<rav1e::Config> {
-        let enc = rav1e::EncoderConfig {
+        let mut enc = rav1e::EncoderConfig {
             width,
             height,
             speed_settings: rav1e::config::SpeedSettings::from_preset(config.speed as u8),
@@ -192,6 +208,11 @@ impl Rav1eEncoder {
             time_base: rav1e::data::Rational::new(config.timebase_num, config.timebase_den),
             ..Default::default()
         };
+        if config.keyframe_interval > 0 {
+            enc.max_key_frame_interval = config.keyframe_interval;
+            // rav1e refuses a minimum above the maximum.
+            enc.min_key_frame_interval = enc.min_key_frame_interval.min(config.keyframe_interval);
+        }
 
         let cfg = rav1e::Config::new()
             .with_encoder_config(enc)
@@ -292,6 +313,7 @@ impl Rav1eEncoder {
             .map_err(|e| Error::Element(format!("rav1e send_frame failed: {:?}", e)))?;
         if let Some(input) = input {
             self.inputs.insert(self.sent, input);
+            self.described = true;
         }
         self.sent += 1;
 
@@ -309,10 +331,22 @@ impl Rav1eEncoder {
             match self.context_mut()?.receive_packet() {
                 Ok(packet) => {
                     self.frame_count += 1;
+                    let input = self.inputs.remove(&packet.input_frameno);
+                    if input.is_none() && self.described {
+                        // Every frame that went in was recorded under its
+                        // number, so this is rav1e numbering them some
+                        // other way than this code believes. The packet
+                        // leaves unstamped; better known than silent.
+                        tracing::warn!(
+                            "rav1e: packet for frame {} matches no frame sent — \
+                             it leaves without timestamps",
+                            packet.input_frameno
+                        );
+                    }
                     self.ready.push_back(Encoded {
                         key: packet.frame_type == rav1e::prelude::FrameType::KEY,
                         dims,
-                        input: self.inputs.remove(&packet.input_frameno),
+                        input,
                         data: packet.data,
                     });
                 }
@@ -643,6 +677,47 @@ mod tests {
             assert_eq!(meta.coded_video_dims(), Some((side, side)), "#{n}");
             assert_eq!(meta.is_keyframe(), n == 0 || n == 10, "#{n}");
         }
+    }
+
+    /// One buffer leaves per call, and rav1e releases packets in bursts —
+    /// a mini-GOP at a time, and a whole lookahead's worth when a resize
+    /// ends a context. Neither is a delay that stays: a burst is followed
+    /// by as many calls that release nothing, and the tail of the old
+    /// context leaves while the new one is still filling its lookahead.
+    #[test]
+    fn a_resize_leaves_no_standing_backlog() {
+        let mut encoder = Rav1eEncoder::new(Rav1eConfig::default().speed(10)).unwrap();
+        let mut input = frames(64, 0, 80);
+        input.extend(frames(32, 80, 80));
+        let mut waiting = Vec::new();
+        let mut left = Vec::new();
+        for buffer in input {
+            left.push(encoder.process(buffer).unwrap().is_some());
+            waiting.push(encoder.ready.len());
+        }
+        let most = |calls: std::ops::Range<usize>| waiting[calls].iter().copied().max().unwrap();
+        let steady = most(40..80);
+        assert!(steady < 8, "a mini-GOP's worth at most: {waiting:?}");
+        assert!(most(80..100) > steady, "the resize did release a tail");
+        assert_eq!(most(120..160), steady, "and it is gone: {waiting:?}");
+        // No call goes without a buffer once the stream is under way, on
+        // either side of the resize or across it.
+        assert!(left[40..].iter().all(|out| *out), "{left:?}");
+    }
+
+    /// `keyframe_interval` is the longest a decoder joining the stream has
+    /// to wait, and the flag is on exactly those packets.
+    #[test]
+    fn key_frames_come_at_the_interval_asked_for() {
+        let config = Rav1eConfig::default().speed(10).keyframe_interval(20);
+        let mut encoder = Rav1eEncoder::new(config).unwrap();
+        let (out, _) = encode_all(&mut encoder, frames(64, 0, 60));
+        let keys: Vec<u64> = out
+            .iter()
+            .filter(|buffer| buffer.metadata().is_keyframe())
+            .map(|buffer| buffer.metadata().sequence)
+            .collect();
+        assert_eq!(keys, [0, 20, 40]);
     }
 
     /// The other way in — `VideoEncoder`, pictures rather than buffers —

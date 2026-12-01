@@ -28,7 +28,8 @@ The plugin ABI is now **16**.
   video. Packets now carry their own frame's timestamps, `SYNC_POINT` on
   key frames only, and `Video(Av1)` with the coded size. A resize's drained
   tail leaves ahead of the new context's packets instead of at end of
-  stream.
+  stream. New: `Rav1eConfig::keyframe_interval` (factory:
+  `keyframe-interval`), the longest a decoder joining the stream waits.
 - **A URL's user and password no longer appear in errors and element names**
   (#367). `https://user:secret@host/…` is sent as Basic auth, and was quoted
   whole by every message that named the address — `HttpSrc`, `HttpCacheSrc`,
