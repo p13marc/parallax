@@ -473,13 +473,20 @@ impl std::fmt::Debug for MetaValue {
 /// assert_eq!(meta.sequence, 42);
 /// assert_eq!(meta.get::<u32>("app/frame_number"), Some(&1234));
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Metadata {
     /// Presentation timestamp (when this buffer should be displayed).
     pub pts: ClockTime,
 
     /// Decode timestamp (when this buffer should be decoded).
-    /// Usually same as PTS except for B-frames.
+    ///
+    /// [`ClockTime::NONE`] unless a producer states one — which is the
+    /// default (#357), and what every producer that does not reorder leaves
+    /// it at. It used to default to zero, like `pts`, and then "no decode
+    /// time stated" and "decode time zero" were the same value: every
+    /// consumer that orders by decode time had to refuse to believe a zero.
+    /// Read it with [`effective_dts`](Self::effective_dts), which answers
+    /// the PTS when there is none.
     pub dts: ClockTime,
 
     /// Duration of this buffer's content.
@@ -561,6 +568,35 @@ pub struct Metadata {
     /// or two scalar entries fit the inline capacity), a linear scan beats
     /// hashing at that size, and cloning inline entries touches no heap.
     custom: smallvec::SmallVec<[(&'static str, MetaValue); 2]>,
+}
+
+impl Default for Metadata {
+    /// Everything empty or zero — except [`dts`](Self::dts), which is
+    /// [`ClockTime::NONE`]: nothing has said when this decodes.
+    ///
+    /// `pts` stays zero. That one is not an oversight left behind: sources
+    /// that stamp nothing are told apart by other means (the executor's
+    /// lazy initial segment asks the source what it counts in), and the
+    /// tree is full of test fixtures and generators whose first buffer
+    /// really is at time zero by default.
+    fn default() -> Self {
+        Self {
+            pts: ClockTime::default(),
+            dts: ClockTime::NONE,
+            duration: ClockTime::default(),
+            sequence: 0,
+            stream_id: 0,
+            flags: BufferFlags::default(),
+            rtp: None,
+            format: None,
+            planes: None,
+            coded: None,
+            color: None,
+            display: None,
+            offset: None,
+            custom: smallvec::SmallVec::new(),
+        }
+    }
 }
 
 impl Metadata {
@@ -1563,9 +1599,17 @@ mod tests {
             .with_dts(ClockTime::NONE);
         assert_eq!(meta.effective_dts().millis(), 100);
 
-        // When DTS is default (ZERO), it's considered "set" and returns 0
+        // Nothing said: there is no decode time, and the answer is the PTS
+        // (#357 — the default used to be zero, and the answer zero).
         let meta = Metadata::new().with_pts(ClockTime::from_millis(100));
-        assert_eq!(meta.effective_dts().millis(), 0); // DTS defaults to ZERO
+        assert!(meta.dts.is_none());
+        assert_eq!(meta.effective_dts().millis(), 100);
+
+        // A decode time of zero is a decode time.
+        let meta = Metadata::new()
+            .with_pts(ClockTime::from_millis(80))
+            .with_dts(ClockTime::ZERO);
+        assert_eq!(meta.effective_dts(), ClockTime::ZERO);
     }
 
     // ========================================================================
