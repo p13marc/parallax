@@ -429,21 +429,42 @@ fn describe(error: reqwest::Error) -> String {
 /// sight, which the client sends as Basic auth. An error message travels:
 /// to a bus, a log file, a bug report.
 pub(crate) fn redact(url: &str) -> std::borrow::Cow<'_, str> {
-    let base = url.split_once('?').map_or(url, |(base, _)| base);
-    // The authority runs from `://` to the first `/` (or to a fragment, in
-    // a URL with no path); userinfo is what precedes its last `@`. An `@`
-    // further on is part of a path and stays.
-    let Some(scheme) = base.find("://") else {
-        return base.into();
+    fn without_query(url: &str) -> &str {
+        url.split_once('?').map_or(url, |(base, _)| base)
+    }
+    let Some(scheme) = url.find("://") else {
+        return without_query(url).into();
     };
     let host = scheme + 3;
-    let authority = base[host..]
-        .find(['/', '#'])
-        .map_or(base.len(), |at| host + at);
-    match base[host..authority].rfind('@') {
-        Some(at) => format!("{}{}", &base[..host], &base[host + at + 1..]).into(),
-        None => base.into(),
+    let rest = &url[host..];
+    // The authority runs to the first `/`, `?` or `#`; userinfo is what
+    // precedes its last `@`. An `@` further on is part of a path, and stays.
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let cut = match authority.rfind('@') {
+        Some(at) => Some(at + 1),
+        // A password pasted raw may hold one of those three characters,
+        // and then the authority *appears* to end inside it:
+        // `http://u:pa/ss@host` reads as host `u`, port `pa`. No such URL
+        // parses — and the parse error is just the message that quotes it.
+        // What gives it away is a "port" that is not a number; the userinfo
+        // then runs to the last `@` there is.
+        None if cut_short(authority) => rest.rfind('@').map(|at| at + 1),
+        None => None,
+    };
+    match cut {
+        Some(cut) => format!("{}{}", &url[..host], without_query(&rest[cut..])).into(),
+        None => without_query(url).into(),
     }
+}
+
+/// Whether `authority` — with no `@` in it — ends where a host and port
+/// cannot: after a `:` followed by something that is not a port number.
+fn cut_short(authority: &str) -> bool {
+    // An IPv6 literal is colons all the way through.
+    !authority.starts_with('[')
+        && authority
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -503,6 +524,14 @@ mod tests {
             // An `@` past the authority is a path, and stays.
             ("https://host/@handle/video", "https://host/@handle/video"),
             ("https://host/a?next=x@y", "https://host/a"),
+            ("https://host:8443/@handle", "https://host:8443/@handle"),
+            ("http://[::1]:8080/@handle?t=1", "http://[::1]:8080/@handle"),
+            // A password pasted raw, with a character that ends an
+            // authority in it. The URL will not parse, and the error that
+            // says so is where it would be read.
+            ("http://u:pa/ss@host/a", "http://host/a"),
+            ("http://u:p#w@host", "http://host"),
+            ("http://u:p?w@host/a?t=1", "http://host/a"),
             // Not a URL with an authority: nothing to take out.
             ("user@host/path", "user@host/path"),
         ] {
