@@ -51,6 +51,17 @@ impl LinkId {
     }
 }
 
+/// Whether a link going into the graph is a new one or one that was
+/// already there under an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    /// A link nobody holds an id for: it takes the next one.
+    New,
+    /// The replacement for a link that was removed: it keeps `Link::order`,
+    /// and with it the id the application holds.
+    Kept,
+}
+
 /// Information about a link in the pipeline, including negotiation results.
 #[derive(Debug, Clone)]
 pub struct LinkInfo {
@@ -1610,18 +1621,39 @@ impl Pipeline {
         // Create the link
         let mut link = Link::with_pads(src_pad, sink_pad).with_policy(policy);
         link.capacity = capacity;
-        let id = LinkId(self.link_counter);
-        link.order = id.0;
-        self.link_counter += 1;
-
-        // Add edge (daggy ensures no cycles)
-        self.graph
-            .add_edge(src.0, sink.0, link)
-            .map_err(|_| Error::Pipeline("linking would create a cycle".into()))?;
+        let id = self
+            .add_link(src.0, sink.0, link, Identity::New)
+            .map_err(|()| Error::Pipeline("linking would create a cycle".into()))?;
 
         // Invalidate negotiation since the graph has changed
         self.negotiation = None;
 
+        Ok(id)
+    }
+
+    /// Put `link` in the graph. **The only place an edge is added**, because
+    /// it is where a link gets its identity: a [`LinkId`] is the link's
+    /// `order`, so an edge added with the default one would answer to the
+    /// first link's id. A new link takes the next number; the hop that
+    /// stands in for a spliced link keeps the number it had.
+    fn add_link(
+        &mut self,
+        src: NodeIndex,
+        sink: NodeIndex,
+        mut link: Link,
+        identity: Identity,
+    ) -> std::result::Result<LinkId, ()> {
+        if identity == Identity::New {
+            link.order = self.link_counter;
+            self.link_counter += 1;
+        }
+        let id = LinkId(link.order);
+        debug_assert!(
+            self.edge_of(id).is_none(),
+            "two links would answer to {id:?}"
+        );
+        // daggy refuses an edge that would close a cycle.
+        self.graph.add_edge(src, sink, link).map_err(|_| ())?;
         Ok(id)
     }
 
@@ -2343,19 +2375,16 @@ impl Pipeline {
                 self.graph.remove_edge(edge_idx);
             }
 
-            let cycle = |_| Error::Negotiation("converter insertion would create a cycle".into());
+            let cycle = |()| Error::Negotiation("converter insertion would create a cycle".into());
 
             let mut upstream = src_idx;
             let mut upstream_pad = link.src_pad.clone();
             for converter_id in &chain_ids {
                 // A hop of the chain's own: one element's output feeding
                 // the next. A link like any other, with an identity of its
-                // own — the default one would be the first link's.
-                let mut hop = Link::with_pads(&upstream_pad, "sink");
-                hop.order = self.link_counter;
-                self.link_counter += 1;
-                self.graph
-                    .add_edge(upstream, converter_id.0, hop)
+                // own.
+                let hop = Link::with_pads(&upstream_pad, "sink");
+                self.add_link(upstream, converter_id.0, hop, Identity::New)
                     .map_err(cycle)?;
                 upstream = converter_id.0;
                 upstream_pad = "src".to_string();
@@ -2374,8 +2403,7 @@ impl Pipeline {
             // held named nothing.
             let mut last = link.clone();
             last.src_pad = upstream_pad;
-            self.graph
-                .add_edge(upstream, sink_idx, last)
+            self.add_link(upstream, sink_idx, last, Identity::Kept)
                 .map_err(cycle)?;
         }
 

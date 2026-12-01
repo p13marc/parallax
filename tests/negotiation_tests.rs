@@ -450,18 +450,23 @@ fn matching_audio_formats_insert_nothing() {
 fn a_spliced_link_keeps_its_policy_capacity_and_id() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("camera", PinnedSource::new(64, 48, PixelFormat::I420, 1));
-    // A link made first and then removed: after it, a link's place in the
-    // graph and the order it was made in are no longer the same number.
-    let spare = pipeline.add_sink(
-        "spare",
-        PinnedSink {
-            width: 64,
-            height: 48,
-            pixel_format: PixelFormat::I420,
-            seen: Arc::default(),
-        },
-    );
-    let plain = pipeline.link(src, spare).unwrap();
+    let plain_sink = |name: &str, pipeline: &mut Pipeline| {
+        pipeline.add_sink(
+            name,
+            PinnedSink {
+                width: 64,
+                height: 48,
+                pixel_format: PixelFormat::I420,
+                seen: Arc::default(),
+            },
+        )
+    };
+    // Three links off one source, and the one that needs a converter is
+    // the *middle* one. Taking an edge out of the graph moves the last
+    // edge into its place, so the splice renumbers the third link too —
+    // which is what an id that was an edge index could not survive.
+    let before = plain_sink("before", &mut pipeline);
+    let first = pipeline.link(src, before).unwrap();
     let sink = pipeline.add_sink(
         "encoder",
         PinnedSink {
@@ -474,7 +479,10 @@ fn a_spliced_link_keeps_its_policy_capacity_and_id() {
     let link = pipeline
         .link_pads_full(src, "src", sink, "sink", LinkPolicy::DropOldest, Some(2))
         .unwrap();
+    let after = plain_sink("after", &mut pipeline);
+    let last = pipeline.link(src, after).unwrap();
     let watched = pipeline.monitor_link(link).unwrap();
+    let watched_last = pipeline.monitor_link(last).unwrap();
 
     pipeline.prepare_with_auto_converters().unwrap();
     assert_eq!(auto_nodes(&pipeline).len(), 1);
@@ -484,8 +492,19 @@ fn a_spliced_link_keeps_its_policy_capacity_and_id() {
     assert_eq!(info.sink_name, "encoder");
     assert!(info.source_name.starts_with("auto_videoscale"), "{info:?}");
     assert!(info.negotiated_format.is_some(), "and it was negotiated");
-    // The other link is still the other link.
-    assert_eq!(pipeline.get_link(plain).unwrap().sink_name, "spare");
+    // The links beside it are still themselves — the one made after it
+    // included, whose edge the splice moved.
+    assert_eq!(pipeline.get_link(first).unwrap().sink_name, "before");
+    let moved = pipeline.get_link(last).unwrap();
+    assert_eq!(
+        (moved.source_name.as_str(), moved.sink_name.as_str()),
+        ("camera", "after")
+    );
+    assert!(Arc::ptr_eq(
+        &watched_last,
+        &pipeline.monitor_link(last).unwrap()
+    ));
+    assert!(!Arc::ptr_eq(&watched_last, &watched));
 
     let parents = pipeline.parents(sink);
     let (_, hop) = parents.first().expect("the consumer has an input");
