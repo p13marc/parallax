@@ -549,13 +549,20 @@ impl TimestampDebug {
                 let warning_str = warning
                     .map(|w| format!(" warning={}", w))
                     .unwrap_or_default();
+                // A time that is not there is not eighteen quintillion
+                // nanoseconds — and since #357 that is what an unstated
+                // `dts` would print as, on every buffer an encoder emits.
+                let raw = |time: ClockTime| {
+                    time.to_option()
+                        .map_or_else(|| "none".to_string(), |time| time.nanos().to_string())
+                };
                 eprintln!(
                     "{}seq={} pts={} dts={} dur={} len={} stream={}{warning_str}",
                     prefix,
                     meta.sequence,
-                    meta.pts.nanos(),
-                    meta.dts.nanos(),
-                    meta.duration.nanos(),
+                    raw(meta.pts),
+                    raw(meta.dts),
+                    raw(meta.duration),
                     buffer.len(),
                     meta.stream_id
                 );
