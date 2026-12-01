@@ -358,8 +358,8 @@ pub struct CollectedInput {
 ///
 /// So this is a merge, not a sort: at each step it takes the head of
 /// whichever pad is earliest, and a pad's own order is never disturbed. A
-/// head is placed by its decode time when the buffer states one that means
-/// something (set, non-zero, earlier than the PTS), else by its PTS. Ties go
+/// head is placed by its decode time when the buffer states one (and it is
+/// not later than the PTS, which no decode time is), else by its PTS. Ties go
 /// to video, then to the lower pad — a keyframe and the audio frame that
 /// shares its time come out keyframe first, deterministically, where the
 /// pads' hash order used to decide.
@@ -367,11 +367,8 @@ fn interleave(per_pad: Vec<VecDeque<CollectedInput>>) -> Vec<CollectedInput> {
     fn key(input: &CollectedInput) -> (ClockTime, bool, u32) {
         let metadata = input.buffer.metadata();
         let (pts, dts) = (metadata.pts, metadata.dts);
-        let decode = if dts.is_some() && dts > ClockTime::ZERO && dts < pts {
-            dts
-        } else {
-            pts
-        };
+        // A decode time of zero is one (#357): only `NONE` is "not stated".
+        let decode = if dts.is_some() && dts < pts { dts } else { pts };
         (
             decode,
             input.stream_type != StreamType::Video,
@@ -975,5 +972,41 @@ mod tests {
         // Live auto mode should behave like loose
         let sync = MuxerSyncState::new(MuxerSyncConfig::new().with_mode(SyncMode::Auto).live());
         assert_eq!(sync.effective_mode(), SyncMode::Loose);
+    }
+
+    /// A decode time of zero is a decode time (#357). The first frame of a
+    /// reordered stream decodes at zero and presents later; while "zero"
+    /// also meant "not stated" it was placed by its PTS, behind the audio
+    /// that plays before it is shown.
+    #[test]
+    fn a_frame_that_decodes_at_zero_goes_first() {
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+
+        let mut first = make_buffer(80, 0);
+        first.metadata_mut().dts = ClockTime::ZERO;
+        sync.push(video, first).unwrap();
+        // Says nothing about decode order: placed by when it presents.
+        let unstated = make_buffer(120, 1);
+        assert!(unstated.metadata().dts.is_none());
+        sync.push(video, unstated).unwrap();
+        sync.push(audio, make_buffer(20, 0)).unwrap();
+        sync.push(audio, make_buffer(100, 1)).unwrap();
+
+        let order: Vec<(StreamType, u64)> = sync
+            .flush()
+            .iter()
+            .map(|input| (input.stream_type, input.buffer.metadata().pts.millis()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (StreamType::Video, 80),
+                (StreamType::Audio, 20),
+                (StreamType::Audio, 100),
+                (StreamType::Video, 120),
+            ]
+        );
     }
 }

@@ -39,6 +39,16 @@ The plugin ABI is now **16**.
     is the writer beside `parse_date_time`.
   - Removed: `SegmentWriter::mark_keyframe`, which nothing called and which
     set "starts with a keyframe" under a name that said "contains one".
+- **`Metadata::dts` defaults to `ClockTime::NONE`** (#357) — it was zero,
+  like `pts`, so "no decode time stated" and "decodes at zero" were one
+  value. Every encoder here leaves `dts` alone, which meant every frame said
+  it decoded at zero, and each consumer ordering by decode time had to
+  refuse to believe a zero: `TsMux` dropped the DTS of a reordered stream's
+  first frame (and took its first PCR from the PTS), `effective_dts()`
+  answered zero instead of the PTS on fresh metadata, the `@media` zenoh
+  attachment published `dts_ns: 0` on every frame. `pts` and `duration`
+  still default to zero. **If you compared `dts` with zero to mean
+  "unset", compare with `is_some()`.**
 - **`HlsSrc` keeps a segment to its byte range, whatever the server sends**
   (#371). A segment that is a range of a larger file (`#EXT-X-BYTERANGE`)
   was forwarded as whatever the request for it brought back — and a server

@@ -925,15 +925,11 @@ impl PesOptions {
 /// metadata — is a legitimate thing to want.
 ///
 /// The DTS is written only when it says something the PTS does not: set,
-/// non-zero and strictly earlier. The field exists for streams that reorder.
-///
-/// "Non-zero" is the same ambiguity, and here it cannot be resolved the other
-/// way: `Metadata::default().dts` is zero too, and every encoder in the tree
-/// leaves it there. Reading zero as a decode time would stamp DTS 0 on every
-/// frame those encoders produce, and pin the PCR to it. The cost is one
-/// access unit: a reordered stream whose **first** frame really is at DTS 0
-/// loses that frame's DTS (and takes its first PCR from the PTS). Until
-/// `Metadata::dts` defaults to `NONE`, that is the right side to err on.
+/// and strictly earlier. The field exists for streams that reorder. Zero is
+/// a decode time like any other — `Metadata::dts` defaults to `NONE` (#357),
+/// so an encoder that states none leaves none, and a reordered stream whose
+/// first frame decodes at zero keeps that frame's DTS and takes its first
+/// PCR from it.
 pub(crate) fn pes_timestamps(
     metadata: &crate::metadata::Metadata,
     timed: bool,
@@ -945,7 +941,7 @@ pub(crate) fn pes_timestamps(
     let dts = metadata
         .dts
         .to_option()
-        .filter(|dts| *dts > ClockTime::ZERO && pts.is_some_and(|pts| *dts < pts));
+        .filter(|dts| pts.is_some_and(|pts| *dts < pts));
     (pts, dts)
 }
 
@@ -1392,6 +1388,28 @@ mod tests {
         let earlier = ClockTime::from_millis(40);
         let reordered = Metadata::from_pts(pts).with_dts(earlier);
         assert_eq!(pes_timestamps(&reordered, true), (Some(pts), Some(earlier)));
+    }
+
+    /// Zero is a decode time, and "nothing said" is not zero (#357). The
+    /// two used to be one value — `Metadata::dts` defaulted to zero — so a
+    /// reordered stream lost the DTS of the one frame that decodes at zero,
+    /// its first, and took its first PCR from that frame's PTS instead.
+    #[test]
+    fn a_decode_time_of_zero_is_written_and_none_is_not() {
+        use crate::metadata::Metadata;
+
+        let pts = ClockTime::from_millis(80);
+        let first = Metadata::from_pts(pts).with_dts(ClockTime::ZERO);
+        assert_eq!(
+            pes_timestamps(&first, true),
+            (Some(pts), Some(ClockTime::ZERO))
+        );
+        // What every encoder in the tree emits: a PTS and no word on
+        // decode order.
+        assert_eq!(
+            pes_timestamps(&Metadata::from_pts(pts), true),
+            (Some(pts), None)
+        );
     }
 
     /// The whole point of #344 at this layer: with head-only PSI (the default)

@@ -83,10 +83,10 @@ impl FrameMeta {
     /// otherwise carry a redundant field.
     ///
     /// Note that a `ClockTime` of ZERO is a *real* timestamp, not an absent
-    /// one — only `ClockTime::NONE` means absent. A producer that stamps `pts`
-    /// and leaves `dts` at its default therefore publishes `dts_ns: Some(0)`,
-    /// which is faithful to the buffer it was handed. If that is wrong, it is
-    /// wrong at the producer.
+    /// one — only `ClockTime::NONE` means absent. `Metadata::dts` defaults to
+    /// `NONE` (#357), so a producer that stamps `pts` and says nothing about
+    /// decode order publishes no `dts_ns`; it used to publish `Some(0)` on
+    /// every frame, faithfully and wrongly.
     pub fn from_metadata(metadata: &Metadata, width: u32, height: u32) -> Self {
         let pts_ns = clock_ns(metadata.pts);
         let dts_ns = clock_ns(metadata.dts).filter(|dts| Some(*dts) != pts_ns);
@@ -200,6 +200,13 @@ mod tests {
         // A zero timestamp is a real one and must survive as zero.
         let zeroed = Metadata::new();
         assert_eq!(FrameMeta::from_metadata(&zeroed, 0, 0).pts_ns, Some(0));
+        // And a decode time nobody stated is not one (#357): fresh metadata
+        // used to publish `dts_ns: 0` on every frame stamped after zero.
+        let stamped = Metadata::from_pts(ClockTime::from_millis(40));
+        assert_eq!(FrameMeta::from_metadata(&stamped, 0, 0).dts_ns, None);
+        let mut reordered = stamped.clone();
+        reordered.dts = ClockTime::ZERO;
+        assert_eq!(FrameMeta::from_metadata(&reordered, 0, 0).dts_ns, Some(0));
     }
 
     #[cfg(feature = "zenoh")]
