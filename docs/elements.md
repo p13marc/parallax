@@ -66,7 +66,7 @@ Feature-gated:
 | `wssrc` / `wssink` | `websocket` | `url` (req); sink: `mode` = binary\|text |
 | `h264enc` | `h264` | `bitrate` (bps), `fps`, `qp`, `keyframe-interval`, `threads`, `scene-change` (bool), `max-slice-len`, `skip-frames` (bool), `profile` = baseline\|main\|high, `complexity` = low\|medium\|high, `usage` = camera\|screen\|camera-offline\|screen-offline |
 | `h264dec` | `h264` | — |
-| `av1enc` | `av1-encode` | `speed`, `quantizer`, `bitrate` |
+| `av1enc` | `av1-encode` | `speed`, `quantizer`, `bitrate`, `keyframe-interval` (frames; default rav1e's 240) |
 | `av1dec` | `av1-decode` | `threads` (0 = auto), `max-frame-delay` (0 = auto; small values bound dav1d's picture pool and latency but measurably raise decode CPU — constrained frame-threading keeps the workers busier), `apply-grain` (bool, default true) |
 | `vp8dec` / `vp9dec` | `vpx` | — |
 | `vaapih264dec` / `vaapivp8dec` / `vaapivp9dec` | `vaapi` | — (naming one asks for the video engine: construction failing is an error, not a fallback) |
@@ -308,7 +308,7 @@ Codec surface rule (#160): video decoders implement `Element` directly; audio co
 |-------|-------|---------|-------|
 | H.264 | `H264Encoder`, `H264Decoder` (impl `Element` directly) | `h264` | OpenH264 (BSD-2); needs a C++ compiler. Live bitrate/GOP/QP via `EncoderControl`; resolution follows the buffer's metadata. Knobs: `rate_control`, `skip_frames`, `max_slice_len`, `profile`, `complexity`, `usage_type` |
 | H.264 hardware encode | `V4l2M2mH264Encoder` (impl `VideoEncoder`; wrap: `EncoderElement::new(enc)`) | `v4l2-m2m` | V4L2 M2M stateful encoder (RPi, i.MX, Rockchip…); locate with `find_m2m_encoder(b"H264")`; building needs libclang + kernel headers; VAAPI backend planned |
-| AV1 encode | `Rav1eEncoder` (impl `VideoEncoder`; wrap: `EncoderElement::new(enc)`) | `av1-encode` | rav1e, pure Rust; install nasm for SIMD |
+| AV1 encode | `Rav1eEncoder` — an `Element` itself: `pipeline.add_filter("av1enc", Rav1eEncoder::new(cfg)?)`. Each packet carries the timestamps of the frame it encodes (rav1e looks ahead), `SYNC_POINT` on key frames only, and `Video(Av1)` with its coded size. It also implements `VideoEncoder`, but `EncoderElement` sees only bytes and cannot do any of that for it | `av1-encode` | rav1e, pure Rust; install nasm for SIMD |
 | AV1 decode | `Dav1dDecoder` (impl `Element`) | `av1-decode` | libdav1d system library |
 | VP8/VP9 decode | `VpxDecoder::vp8()/vp9()` (impl `Element`) | `vpx` | libvpx system library (`libvpx-devel`; bindings generated via bindgen, needs libclang at build time); I420 output, display-order 1:1 timestamps, mid-stream resolution changes. **VP9 emits `MemoryType::External` zero-copy** when the link negotiates it (#198) — libvpx decodes into buffers parallax supplies and the frame carries their strides; VP8 cannot (libvpx's caller-supplied frame buffers are VP9-only) and declares CPU-only caps |
 | FLAC/MP3/AAC/Vorbis one-shot file decode | `SymphoniaDecoder::decode_chunk` (convenience, not an element) | `audio-flac`/`-mp3`/`-aac`/`-vorbis` | Symphonia, pure Rust |

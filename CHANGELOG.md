@@ -20,6 +20,16 @@ The plugin ABI is now **16**.
   answer is a `200`, and never longer than was asked for. A range more than
   32 MiB into an answer that ignored it fails the segment, and so does one
   that starts past the end of what the server has.
+- **`Rav1eEncoder` describes each packet by the frame it encodes** (#354).
+  As an `Element` it gave every packet a clone of the metadata of whichever
+  frame was going in at the time. rav1e looks ahead, so that was a later
+  frame: timestamps ran late by the lookahead; every packet was flagged a
+  keyframe, because every raw frame is one; and the stream was labelled raw
+  video. Packets now carry their own frame's timestamps, `SYNC_POINT` on
+  key frames only, and `Video(Av1)` with the coded size. A resize's drained
+  tail leaves ahead of the new context's packets instead of at end of
+  stream. New: `Rav1eConfig::keyframe_interval` (factory:
+  `keyframe-interval`), the longest a decoder joining the stream waits.
 - **A URL's user and password no longer appear in errors and element names**
   (#367). `https://user:secret@host/…` is sent as Basic auth, and was quoted
   whole by every message that named the address — `HttpSrc`, `HttpCacheSrc`,
