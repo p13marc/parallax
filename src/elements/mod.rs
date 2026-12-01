@@ -362,6 +362,6 @@ pub use streaming::{
 };
 #[cfg(feature = "hls")]
 pub use streaming::{
-    HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, HlsVariantInfo, UrlRefresher,
-    VariantSelect,
+    HlsMaster, HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, HlsVariantInfo,
+    UrlRefresher, VariantSelect,
 };

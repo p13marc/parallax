@@ -38,7 +38,8 @@ use iced::widget::{center, container, stack};
 use iced::{Animation, Element, Size, Subscription, Task, Theme};
 
 use parallax::clock::ClockTime;
-use parallax::event::{SeekEvent, SeekFlags};
+use parallax::elements::streaming::HlsMaster;
+use parallax::event::{Event, SeekEvent, SeekFlags, SeekPosition, SegmentFormat};
 use parallax::pipeline::MessageKind;
 use parallax::video::FrameMailbox;
 
@@ -56,6 +57,11 @@ const SEEK_DEBOUNCE: Duration = Duration::from_millis(120);
 /// lost or a demuxer is genuinely stuck — and then a superseding seek is the
 /// right answer, not an unresponsive transport.
 const SEEK_SUPERSEDE: Duration = Duration::from_secs(1);
+
+/// How soon after one jump to the live edge another is taken. Each is a
+/// playlist fetched and a pipeline flushed, and a held key repeats thirty
+/// times a second.
+const LIVE_JUMP_EVERY: Duration = Duration::from_secs(2);
 
 /// How often the interface re-reads position, drops and the bus.
 const TICK: Duration = Duration::from_millis(50);
@@ -151,6 +157,10 @@ struct Request {
     quality: Option<String>,
     /// `--low-latency`.
     low_latency: bool,
+    /// For a rebuild of the stream that is playing: the playlist it was
+    /// opened from, so that it is opened in the same viewing session
+    /// ([`stream::StreamOptions::session`]).
+    session: Option<HlsMaster>,
     /// Whether to offer to resume where the file was left last time.
     ///
     /// Only when the user chose this file: an auto-advance or a rebuild for
@@ -284,6 +294,7 @@ fn probe(request: Request) -> Task<Message> {
     let stream = stream::StreamOptions {
         quality: request.quality.clone(),
         low_latency: request.low_latency,
+        session: request.session.clone(),
     };
     Task::perform(
         async move {
@@ -503,6 +514,7 @@ impl Args {
         stream::StreamOptions {
             quality: self.quality.clone(),
             low_latency: self.low_latency,
+            session: None,
         }
     }
 }
@@ -937,6 +949,11 @@ struct Player {
     /// A resume seek in flight: playback starts when its `SeekDone` lands,
     /// or after `SEEK_SUPERSEDE` if it never does.
     resume_after: Option<(u64, Instant)>,
+    /// The playlist the next request is to be opened from: set by a rebuild
+    /// of what is playing, taken by the request it makes.
+    session: Option<HlsMaster>,
+    /// When a live stream was last sent to its live edge.
+    live_jump: Option<Instant>,
     status: String,
     /// What the pipeline has said lately, newest last.
     notices: VecDeque<Notice>,
@@ -1010,6 +1027,8 @@ impl Player {
             window_size: WINDOW_SIZE,
             resume_offer: None,
             resume_after: None,
+            session: None,
+            live_jump: None,
             status: "no file open".into(),
             notices: VecDeque::new(),
             diagnostics: Diagnostics::default(),
@@ -2020,6 +2039,7 @@ impl Player {
             location,
             quality,
             low_latency: self.stream.low_latency,
+            session: self.session.take(),
             offer,
         };
         self.status = format!("opening {}…", request.location.label());
@@ -2313,6 +2333,7 @@ impl Player {
         self.repause_from = None;
         self.hushed = false;
         self.seek = SeekState::default();
+        self.live_jump = None;
         self.resume_offer = None;
         self.resume_after = None;
         // The bar that reported the hover is about to be unmounted, and an
@@ -2496,6 +2517,14 @@ impl Player {
         } else {
             (at > 0 || !play).then_some(ResumeAt { at, play })
         };
+        // The same stream, so the same viewing session where there is such
+        // a thing: on Twitch a quality change that asked for the stream
+        // anew sat through its advertisement anew.
+        self.session = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.hls.as_ref())
+            .and_then(|hls| hls.master());
         self.play(index)
     }
 
@@ -2553,7 +2582,15 @@ impl Player {
     }
 
     fn seek_relative(&mut self, secs: i64) {
-        if self.refuse_live("there is nothing to skip to") {
+        if self.live() {
+            // Forwards on a live stream there is one place to go: where
+            // the broadcast is now. Backwards there is none — the window
+            // behind is the origin's, and it is seconds long.
+            if secs > 0 {
+                self.go_live();
+            } else {
+                self.refuse_live("it cannot be wound back");
+            }
             return;
         }
         // From where the last press aimed, not from `position()`: until the
@@ -2573,6 +2610,45 @@ impl Player {
             target = target.min(total.nanos().saturating_sub(1) as i64);
         }
         self.aim(target as u64);
+    }
+
+    /// Put a live stream back at its live edge (#350): what a viewer who
+    /// paused, or whose machine fell behind, presses → for.
+    ///
+    /// A seek to the end, which is the one seek a live `HlsSrc` takes —
+    /// flushing, so what the pipeline still holds of the old position is
+    /// dropped and the jump is seen at once. Not a rebuild: nothing is
+    /// opened again, so nothing of the stream's opening is sat through
+    /// again either.
+    fn go_live(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        if self.ended {
+            self.note(Level::Info, "The stream has ended");
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .live_jump
+            .is_some_and(|at| now.saturating_duration_since(at) < LIVE_JUMP_EVERY)
+        {
+            return;
+        }
+        // Past the seekability gate, which is about positions: a live
+        // stream has none, and declares itself unseekable.
+        let seek = SeekEvent::new(SegmentFormat::Time, SeekPosition::end(0));
+        if !engine.handle().dispatch_event_upstream(Event::Seek(seek)) {
+            return;
+        }
+        self.live_jump = Some(now);
+        // Going live is watching live: a paused stream at "the edge" would
+        // be behind it again by the time it was resumed.
+        if self.paused {
+            engine.handle().resume();
+            self.paused = false;
+        }
+        self.flash("Live");
     }
 
     fn aim(&mut self, target_ns: u64) {
@@ -3000,7 +3076,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
                     Hotkey::Named(Named::ArrowLeft),
                     Hotkey::Named(Named::ArrowRight),
                 ],
-                "Back / forward 10 seconds",
+                "Back / forward 10 seconds — live: → to the live edge",
             ),
             (
                 &[Hotkey::Char(","), Hotkey::Char(".")],
@@ -3310,6 +3386,7 @@ mod tests {
             location: "f.mp4".into(),
             quality: None,
             low_latency: false,
+            session: None,
             offer: false,
         }
     }
@@ -3407,8 +3484,14 @@ mod tests {
             "/live/playlist.m3u8".into(),
             fixture::playlist(0, 5, &[], false),
         );
-        let addr = fixture::serve(site.clone()).await;
-        let url = format!("http://{addr}/live/playlist.m3u8");
+        let player = playing(&site, "/live/playlist.m3u8").await;
+        (player, site)
+    }
+
+    /// A player playing what `site` serves at `path`.
+    async fn playing(site: &stream::fixture::Site, path: &str) -> Player {
+        let addr = stream::fixture::serve(site.clone()).await;
+        let url = format!("http://{addr}{path}");
         let probed = engine::probe_url(&url, &stream::StreamOptions::default())
             .await
             .expect("the stream opens");
@@ -3423,7 +3506,7 @@ mod tests {
         player.playlist.select(0);
         player.engine = Some(Engine::build(probed, &options).expect("the pipeline builds"));
         player.stage = Stage::Playing;
-        (player, site)
+        player
     }
 
     fn last_notice(player: &Player) -> &str {
@@ -3443,9 +3526,10 @@ mod tests {
         assert!(player.live_badge().unwrap().starts_with("● LIVE"));
         assert_eq!(player.duration(), ClockTime::NONE);
 
-        let _ = player.update(Message::SeekBy(10));
+        let _ = player.update(Message::SeekBy(-10));
         assert!(
-            last_notice(&player).contains("live stream"),
+            last_notice(&player).contains("live stream")
+                && last_notice(&player).contains("wound back"),
             "{}",
             last_notice(&player)
         );
@@ -3467,6 +3551,120 @@ mod tests {
         assert!(!player.paused);
 
         player.engine.take().unwrap().teardown().await;
+    }
+
+    /// → on a live stream is "take me to where the broadcast is now" —
+    /// what a viewer who paused wants next. It is a seek, not a rebuild:
+    /// the pipeline that was playing goes on playing, from the live edge,
+    /// and what lay between is never fetched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_forward_key_puts_a_live_stream_back_at_its_edge() {
+        use stream::fixture;
+        let site = fixture::site(&fixture::segments(14).await);
+        let list = |listed| fixture::playlist(0, listed, &[], false);
+        site.lock()
+            .unwrap()
+            .insert("/live/playlist.m3u8".into(), list(5));
+        let mut player = playing(&site, "/live/playlist.m3u8").await;
+
+        // Joined at segment 2 of five, and paused there; the broadcast
+        // goes on to fourteen. Nothing has slid out of the window, so
+        // nothing but the viewer says "skip ahead".
+        let _ = player.update(Message::TogglePause);
+        assert!(player.paused);
+        site.lock()
+            .unwrap()
+            .insert("/live/playlist.m3u8".into(), list(14));
+
+        let _ = player.update(Message::SeekBy(10));
+        assert!(!player.paused, "going live is watching live");
+        assert_eq!(
+            player.osd.as_ref().map(|(label, _)| label.as_str()),
+            Some("Live")
+        );
+        assert!(matches!(player.stage, Stage::Playing), "not a rebuild");
+        assert!(player.notices.is_empty(), "{:?}", last_notice(&player));
+        // A held key is one jump, not thirty playlist requests a second.
+        let jumped = player.live_jump;
+        let _ = player.update(Message::SeekBy(10));
+        assert_eq!(player.live_jump, jumped);
+
+        // Three back from the end of fourteen is segment 11: the picture
+        // gets there, and nothing from segments 6 to 10 is ever shown.
+        let second = |n: u64| ClockTime::from_secs(n);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut shown = Vec::new();
+        while shown.last().is_none_or(|pts| *pts < second(11)) {
+            assert!(
+                Instant::now() < deadline,
+                "never got to the edge: {shown:?}"
+            );
+            if let Some(engine) = &player.engine {
+                while let Some(paced) = engine
+                    .mailbox
+                    .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
+                {
+                    shown.push(paced.frame.data.metadata().pts);
+                }
+            }
+            let _ = player.update(Message::Tick);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let between: Vec<_> = shown
+            .iter()
+            .filter(|pts| (second(6)..second(11)).contains(*pts))
+            .collect();
+        assert!(between.is_empty(), "played on the way: {between:?}");
+        let hls = player.engine.as_ref().unwrap().hls.clone().unwrap();
+        assert!(hls.media_sequence() >= Some(11));
+        assert_eq!(hls.segments_skipped(), 0);
+
+        player.engine.take().unwrap().teardown().await;
+    }
+
+    /// Changing quality rebuilds the pipeline, and the rebuild asks for the
+    /// stream in the session it was playing in — the playlist it was opened
+    /// from goes with the request. Choosing the entry again does not: that
+    /// is opening it, and an opening is a new session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quality_change_stays_in_the_streams_session() {
+        use stream::fixture;
+        let site = fixture::site(&fixture::segments(6).await);
+        {
+            let mut files = site.lock().unwrap();
+            files.insert(
+                "/live/master.m3u8".into(),
+                b"#EXTM3U\n\
+                  #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=160x120,CODECS=\"avc1.42001f\"\n\
+                  playlist.m3u8\n\
+                  #EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=80x60,CODECS=\"avc1.42001f\"\n\
+                  low.m3u8\n"
+                    .to_vec(),
+            );
+            for name in ["playlist", "low"] {
+                files.insert(
+                    format!("/live/{name}.m3u8"),
+                    fixture::playlist(0, 5, &[], false),
+                );
+            }
+        }
+        let mut player = playing(&site, "/live/master.m3u8").await;
+        assert_eq!(player.qualities().len(), 2);
+        let next = |player: &Player| match &player.stage {
+            Stage::TearingDown {
+                next: Some(request),
+            } => request.clone(),
+            other => panic!("not rebuilding: {other:?}"),
+        };
+
+        let _ = player.update(Message::SelectQuality(Some("lowest".into())));
+        let request = next(&player);
+        assert_eq!(request.quality.as_deref(), Some("lowest"));
+        let session = request.session.expect("the playlist it was opened from");
+        assert_eq!(session.playlist().variants.len(), 2);
+
+        let _ = player.update(Message::PlayIndex(0));
+        assert!(next(&player).session.is_none(), "an opening, not a rebuild");
     }
 
     /// A broadcast that stops is a stream that has ended: said in those
