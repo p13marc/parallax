@@ -949,9 +949,13 @@ struct Player {
     /// A resume seek in flight: playback starts when its `SeekDone` lands,
     /// or after `SEEK_SUPERSEDE` if it never does.
     resume_after: Option<(u64, Instant)>,
-    /// The playlist the next request is to be opened from: set by a rebuild
-    /// of what is playing, taken by the request it makes.
-    session: Option<HlsMaster>,
+    /// The playlist the next request is to be opened from, and the address
+    /// it is that address's playlist of: set by a rebuild of what is
+    /// playing, and taken — used or not — by the next attempt to play
+    /// anything. It is only ever used for the address it came from: a
+    /// session is one stream's, and opened under another entry's name it
+    /// would play the wrong stream with nothing to say so.
+    session: Option<(Location, HlsMaster)>,
     /// When a live stream was last sent to its live edge.
     live_jump: Option<Instant>,
     status: String,
@@ -2023,9 +2027,15 @@ impl Player {
     fn play_with(&mut self, index: usize, offer: bool) -> Task<Message> {
         // Whatever is playing is being left: remember where.
         self.save_position();
+        // Taken before anything can return: a session left behind would be
+        // waiting for whatever is opened next.
+        let session = self.session.take();
         let Some(location) = self.playlist.select(index) else {
             return Task::none();
         };
+        let session = session
+            .filter(|(of, _)| *of == location)
+            .map(|(_, master)| master);
         self.seq += 1;
         let quality = self
             .playlist
@@ -2039,7 +2049,7 @@ impl Player {
             location,
             quality,
             low_latency: self.stream.low_latency,
-            session: self.session.take(),
+            session,
             offer,
         };
         self.status = format!("opening {}…", request.location.label());
@@ -2524,7 +2534,9 @@ impl Player {
             .engine
             .as_ref()
             .and_then(|engine| engine.hls.as_ref())
-            .and_then(|hls| hls.master());
+            .and_then(|hls| hls.master())
+            .zip(self.playlist.entries().get(index))
+            .map(|(master, entry)| (entry.location.clone(), master));
         self.play(index)
     }
 
@@ -3665,6 +3677,21 @@ mod tests {
 
         let _ = player.update(Message::PlayIndex(0));
         assert!(next(&player).session.is_none(), "an opening, not a rebuild");
+
+        // A session is one address's. Left over — however that came about —
+        // it is not what another entry is opened from, and it does not
+        // outlive the attempt that passed it by.
+        let stream = player.playlist.entries()[0].location.clone();
+        let other = Location::Url("https://example.com/other/master.m3u8".into());
+        player.playlist.extend([other]);
+        player.session = Some((stream.clone(), session.clone()));
+        let _ = player.update(Message::PlayIndex(1));
+        assert!(next(&player).session.is_none(), "another stream's session");
+        assert!(player.session.is_none());
+        // Nor does one survive a request that could not be made.
+        player.session = Some((stream, session));
+        let _ = player.play(99);
+        assert!(player.session.is_none());
     }
 
     /// A broadcast that stops is a stream that has ended: said in those
