@@ -29,7 +29,7 @@ use parallax::control::Controllable;
 use parallax::element::{AsyncSource, ProduceContext, ProduceResult};
 use parallax::elements::streaming::m3u8::Container;
 use parallax::elements::streaming::{
-    HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, VariantSelect,
+    HlsMaster, HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, VariantSelect,
 };
 use parallax::elements::{FMp4Demux, HttpClient, TsDemux, TsFrame, TsStreamType};
 use parallax::memory::{OutputArena, OutputBudget, defaults};
@@ -221,6 +221,12 @@ pub struct StreamOptions {
     /// Play a live stream as close to the broadcast as the origin allows
     /// (`--low-latency`, #347).
     pub low_latency: bool,
+    /// The multivariant playlist this address was last opened from, when
+    /// what is being opened is the stream already playing — another
+    /// quality of it, most often. Opened from that, it stays in the
+    /// viewing session it was in; asked for again, Twitch starts a new
+    /// one, and a new one starts with the advertisement.
+    pub session: Option<HlsMaster>,
 }
 
 impl StreamOptions {
@@ -263,33 +269,74 @@ pub(crate) async fn probe_url(
         .with_low_latency(options.low_latency);
 
     let twitch = twitch::Target::parse(url);
-    let playlist = match &twitch {
-        Some(target) => {
-            let resolver = twitch::Resolver::new(client).low_latency(options.low_latency);
+    let resolver =
+        (twitch.is_some()).then(|| twitch::Resolver::new(client).low_latency(options.low_latency));
+    if let (Some(target), Some(resolver)) = (&twitch, &resolver) {
+        config = config.with_url_refresher(resolver.refresher(target.clone()));
+        if !matches!(target, twitch::Target::Channel(_)) {
+            // A recording plays from its start, including one of a
+            // broadcast still going — which looks live to the playlist.
+            config = config.with_start(HlsStart::Beginning);
+        }
+    }
+
+    // The stream that is already playing, opened again: from the playlist
+    // it was opened from, so that it is the same session. That playlist's
+    // addresses are the origin's to expire, and when they have, this is a
+    // new session after all.
+    let again = match &options.session {
+        Some(master) => match HlsSrc::open_master(master.clone(), config.clone()).await {
+            Ok(src) => Some(src),
+            Err(e) => {
+                tracing::info!("the session this stream was playing in is over ({e})");
+                None
+            }
+        },
+        None => None,
+    };
+    let src = match again {
+        Some(src) => src,
+        None => {
+            open_anew(
+                url,
+                &location,
+                config,
+                twitch.as_ref().zip(resolver.as_ref()),
+            )
+            .await?
+        }
+    };
+    head_of(src, location).await
+}
+
+/// Open `url` from the top: a `twitch.tv` page through its resolver, which
+/// is a new viewing session; anything else as the playlist it must be.
+async fn open_anew(
+    url: &str,
+    location: &Location,
+    config: HlsSrcConfig,
+    twitch: Option<(&twitch::Target, &twitch::Resolver)>,
+) -> anyhow::Result<HlsSrc> {
+    let resolved = match twitch {
+        Some((target, resolver)) => {
             let resolved = resolver.resolve(target).await?;
             for quality in &resolved.restricted_qualities {
                 tracing::info!("{quality} needs a subscription and will not be offered");
             }
-            config = config.with_url_refresher(resolver.refresher(target.clone()));
-            if !resolved.live {
-                // A recording plays from its start, including one of a
-                // broadcast still going — which looks live to the playlist.
-                config = config.with_start(HlsStart::Beginning);
-            }
-            Some((resolver, resolved))
+            Some(resolved)
         }
         None => None,
     };
-    let address = playlist
+    let address = resolved
         .as_ref()
-        .map_or(url, |(_, resolved)| resolved.playlist_url.as_str());
+        .map_or(url, |resolved| resolved.playlist_url.as_str());
 
-    let mut src = match HlsSrc::open(address, config).await {
-        Ok(src) => src,
+    match HlsSrc::open(address, config).await {
+        Ok(src) => Ok(src),
         Err(e) => {
             // The API said this would play and the playlist server says
             // otherwise: ask it why, in its own terms.
-            if let (Some(target), Some((resolver, resolved))) = (&twitch, &playlist) {
+            if let (Some((target, resolver)), Some(resolved)) = (twitch, &resolved) {
                 resolver.check(target, &resolved.playlist_url).await?;
             }
             if twitch.is_none() && !looks_like_a_playlist(url) {
@@ -299,9 +346,17 @@ pub(crate) async fn probe_url(
                     location.label()
                 );
             }
-            return Err(e).with_context(|| format!("cannot open {}", location.label()));
+            Err(e).with_context(|| format!("cannot open {}", location.label()))
         }
-    };
+    }
+}
+
+/// Read the head of what `src` serves: what it holds, and the source with
+/// those bytes put back in front of it.
+async fn head_of(
+    mut src: HlsSrc,
+    location: Location,
+) -> anyhow::Result<(TsSource, SourceDescription)> {
     let hls = src.control();
 
     let picked = hls.variant();
@@ -1131,6 +1186,84 @@ mod tests {
         assert_eq!(drain(&mut replayed).await, expected);
     }
 
+    /// The stream that is playing, opened again — for another quality —
+    /// is opened from the playlist it was first opened from. Where a
+    /// request for that playlist starts a viewing session (Twitch, which
+    /// starts every one with an advertisement), asking again is sitting
+    /// through the opening again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_opened_again_stays_in_its_session() {
+        let site = fixture::site(&fixture::segments(2).await);
+        let master = |low: &str| {
+            format!(
+                "#EXTM3U\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=160x120,CODECS=\"avc1.42001f\"\n\
+                 playlist.m3u8\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=80x60,CODECS=\"avc1.42001f\"\n\
+                 {low}.m3u8\n"
+            )
+            .into_bytes()
+        };
+        {
+            let mut files = site.lock().unwrap();
+            files.insert("/live/master.m3u8".into(), master("low"));
+            for name in ["playlist", "low"] {
+                files.insert(
+                    format!("/live/{name}.m3u8"),
+                    fixture::playlist(0, 2, &[], true),
+                );
+            }
+        }
+        let addr = fixture::serve(site.clone()).await;
+        let url = format!("http://{addr}/live/master.m3u8");
+        let size = |engine: &Engine| {
+            let video = engine.source.video.as_ref().unwrap();
+            (video.width, video.height)
+        };
+
+        let probed = engine::probe_url(&url, &StreamOptions::default())
+            .await
+            .unwrap();
+        let engine = Engine::build(probed, &options()).unwrap();
+        assert_eq!(size(&engine), (160, 120));
+        let session = engine.hls.as_ref().unwrap().master();
+        assert!(session.is_some());
+        engine.teardown().await;
+
+        // Asked again, this origin has nothing to answer with: opening at
+        // all means it was not asked.
+        site.lock().unwrap().remove("/live/master.m3u8");
+        let again = StreamOptions {
+            quality: Some("lowest".into()),
+            session,
+            ..Default::default()
+        };
+        let probed = engine::probe_url(&url, &again)
+            .await
+            .expect("opened from the playlist in hand");
+        let engine = Engine::build(probed, &options()).unwrap();
+        assert_eq!(size(&engine), (80, 60), "and it is the quality asked for");
+        engine.teardown().await;
+
+        // A session ends when the origin says so: its addresses stop
+        // working. Then the address is opened as if for the first time.
+        {
+            let mut files = site.lock().unwrap();
+            files.remove("/live/low.m3u8");
+            files.insert("/live/master.m3u8".into(), master("fresh"));
+            files.insert(
+                "/live/fresh.m3u8".into(),
+                fixture::playlist(0, 2, &[], true),
+            );
+        }
+        let probed = engine::probe_url(&url, &again)
+            .await
+            .expect("a new session, since the old one is over");
+        let engine = Engine::build(probed, &options()).unwrap();
+        assert_eq!(size(&engine), (80, 60));
+        engine.teardown().await;
+    }
+
     /// What the source says while it is being probed is not lost with the
     /// probe: its variant menu, and — here — its warning that the variant's
     /// sound is somewhere this player does not fetch it from. Dropped, that
@@ -1293,8 +1426,8 @@ mod tests {
     fn a_quality_is_read_the_way_it_is_written() {
         let pick = |quality: Option<&str>| {
             StreamOptions {
-                low_latency: false,
                 quality: quality.map(str::to_string),
+                ..Default::default()
             }
             .variant()
         };

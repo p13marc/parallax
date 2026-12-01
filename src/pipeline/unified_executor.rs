@@ -3975,6 +3975,20 @@ async fn handle_upstream_hop(
             HopOutcome::NONE
         }
         EventResult::NotHandled if !parents.is_empty() => {
+            // A seek this task translated earlier and never saw answered is
+            // over once a newer one goes by: whoever answers now answers the
+            // newer one. Kept, it would wait for the next flush to come
+            // down — this seek's — and take the segment behind it for its
+            // own answer, re-anchoring the pads around a target nobody went
+            // to. A live `HlsSrc` is where that happens: it refuses a seek
+            // to a time, which the demuxer had passed on, and takes a later
+            // one to its live edge, which the demuxer leaves alone.
+            if pending_translation
+                .as_ref()
+                .is_some_and(|pt| pt.epoch < seek.epoch())
+            {
+                *pending_translation = None;
+            }
             // Not ours — keep it travelling toward the sources.
             forward_to_parents(parents, event);
             HopOutcome::NONE

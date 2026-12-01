@@ -12,6 +12,26 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **A live HLS stream can be caught up with, and changes quality without
+  starting over** (#350, from the first desktop session with it).
+  - **`HlsSrc` takes a seek to the end of a live presentation** —
+    `SeekEvent::new(SegmentFormat::Time, SeekPosition::end(0))` — as "put me
+    back at the live edge": the playlist is loaded again and the stream is
+    taken up `with_live_edge` segments from its end. Flushing, so it is seen
+    at once. The source is still not *seekable* (there is no range), so the
+    seek goes through `PipelineHandle::send_event_upstream`. In
+    `parallax-player` that is what `→` does on a live stream; it used to
+    answer "there is nothing to skip to", which after a pause was not true.
+  - **`HlsSrc::open_master`** opens another variant of a presentation from
+    the multivariant playlist a source already read (`HlsSrc::master()`,
+    `HlsSrcHandle::master()` → `HlsMaster`) instead of fetching it again.
+    Twitch starts a viewing session — and an advertisement — with every
+    request for that playlist, so the player's quality menu replayed the ad
+    on every choice. It now stays in the session; when the origin has
+    stopped honouring it, it opens a new one.
+  - Fixed on the way: a fed demuxer that had passed a seek on and never saw
+    it answered took the flush of the *next*, unrelated seek for the answer,
+    and re-anchored its pads around the old target.
 - **Fragmented MP4: `FMp4Demux`, and `EXT-X-MAP` in `HlsSrc`** (#348).
   Modern HLS is mostly not MPEG-TS: an initialization segment (`ftyp` +
   `moov`), then fragments of `moof` + `mdat`. Both halves of playing it:

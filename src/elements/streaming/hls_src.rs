@@ -419,6 +419,44 @@ impl HlsSrcConfig {
     }
 }
 
+/// A multivariant playlist as a source read it: what another source is
+/// opened from to play **another variant of the same presentation**
+/// ([`HlsSrc::open_master`]) without asking the origin for it again.
+///
+/// That matters where the request for the multivariant playlist is what
+/// starts a viewing session. Twitch is such an origin: every fetch of it
+/// answers with new media playlist addresses whose timeline begins at an
+/// advertisement, while every variant listed by *one* answer is the same
+/// session at another bitrate. A quality change that fetches again sits
+/// through the advertisement again; one that reuses the answer does not.
+///
+/// Taken from [`HlsSrc::master`] or [`HlsSrcHandle::master`]. The addresses
+/// in it are the origin's to expire: a source opened from one that no longer
+/// works fails to open, and the application starts over from the URL.
+#[derive(Clone)]
+pub struct HlsMaster {
+    /// Where it was served from, which its relative URIs resolve against.
+    url: String,
+    playlist: Arc<MasterPlaylist>,
+}
+
+impl HlsMaster {
+    /// The playlist itself.
+    pub fn playlist(&self) -> &MasterPlaylist {
+        &self.playlist
+    }
+}
+
+impl std::fmt::Debug for HlsMaster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The address carries the session's token in its query.
+        f.debug_struct("HlsMaster")
+            .field("url", &redact(&self.url))
+            .field("variants", &self.playlist.variants.len())
+            .finish()
+    }
+}
+
 /// One variant of the presentation, as offered to the application.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HlsVariantInfo {
@@ -458,6 +496,7 @@ struct HlsCounters {
 pub struct HlsSrcHandle {
     counters: Arc<HlsCounters>,
     variants: Arc<Vec<HlsVariantInfo>>,
+    master: Option<HlsMaster>,
     live: bool,
     container: Container,
 }
@@ -481,6 +520,13 @@ impl HlsSrcHandle {
     /// The variant being played.
     pub fn variant(&self) -> Option<&HlsVariantInfo> {
         self.variants.iter().find(|v| v.selected)
+    }
+
+    /// The multivariant playlist the variants came from, to open another
+    /// of them with ([`HlsSrc::open_master`]). `None` when the source was
+    /// given a media playlist, which has no other variants.
+    pub fn master(&self) -> Option<HlsMaster> {
+        self.master.clone()
     }
 
     /// Whether the presentation is live (no `#EXT-X-ENDLIST` when opened).
@@ -596,9 +642,8 @@ pub struct HlsSrc {
     sequence: u64,
     output: OutputArena,
     handle: HlsSrcHandle,
-    /// What a seek restarts the fetch task from. `None` for a live
-    /// presentation, which is how "not seekable" is spelled here.
-    launch: Option<Launch>,
+    /// What a seek restarts the fetch task from.
+    launch: Launch,
     /// The variant menu, posted on the first `produce`.
     collection: Option<MessageKind>,
     /// Total duration, for a presentation that has one.
@@ -612,6 +657,25 @@ impl Drop for HlsSrc {
     }
 }
 
+/// Where a fetch task starts reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// At this segment of the playlist in hand.
+    At(u64),
+    /// At the live edge of a playlist loaded for the purpose: the one in
+    /// hand is as old as the source is, and says nothing about where the
+    /// broadcast is now.
+    LiveEdge,
+}
+
+/// Where a live playlist is joined: `back` segments from its end (§6.3.3).
+fn live_edge(playlist: &MediaPlaylist, back: usize) -> u64 {
+    playlist
+        .end_sequence()
+        .saturating_sub(back as u64)
+        .max(playlist.media_sequence)
+}
+
 /// What it takes to start the fetch task: at `open`, and again at a seek.
 struct Launch {
     loader: Loader,
@@ -623,10 +687,10 @@ struct Launch {
 }
 
 impl Launch {
-    /// Start fetching at segment `start`.
+    /// Start fetching at `start`.
     fn spawn(
         &self,
-        start: u64,
+        start: Start,
         notice: Option<String>,
     ) -> (mpsc::Receiver<Item>, tokio::task::JoinHandle<()>) {
         // A few chunks of slack between the fetch task and the pipeline.
@@ -642,7 +706,12 @@ impl Launch {
             config: self.config.clone(),
             media_url: self.media_url.clone(),
             playlist: self.playlist.clone(),
-            next_sequence: start,
+            next_sequence: match start {
+                Start::At(sequence) => sequence,
+                // Decided by the playlist the task loads first.
+                Start::LiveEdge => self.playlist.media_sequence,
+            },
+            to_edge: start == Start::LiveEdge,
             pending_discont: false,
             counters: self.counters.clone(),
             tx: tx.clone(),
@@ -675,32 +744,54 @@ impl HlsSrc {
     /// uses something this source cannot play.
     pub async fn open(url: impl Into<String>, config: HlsSrcConfig) -> Result<Self> {
         let url = url.into();
-        let client = match &config.client {
-            Some(client) => client.clone(),
-            None => HttpClient::shared()?,
+        let loader = Loader::new(&config)?;
+        let (first_url, first) = loader.playlist(&url).await?;
+        let first = match first {
+            Playlist::Media(playlist) => Opened::Media(first_url, playlist),
+            Playlist::Master(master) => Opened::Master(HlsMaster {
+                url: first_url,
+                playlist: Arc::new(master),
+            }),
         };
+        Self::start(&url, loader, first, config).await
+    }
+
+    /// Open another variant of a presentation a source has already opened,
+    /// from the multivariant playlist that source read ([`HlsMaster`]) —
+    /// which is not fetched again; only the media playlist of the variant
+    /// `config` selects is.
+    ///
+    /// This is how a quality change stays in one viewing session on an
+    /// origin that starts a session per multivariant request. It fails as
+    /// [`open`](Self::open) does, and also when the origin no longer
+    /// accepts the addresses the playlist holds: then the session is over,
+    /// and `open` starts another.
+    pub async fn open_master(master: HlsMaster, config: HlsSrcConfig) -> Result<Self> {
+        let loader = Loader::new(&config)?;
+        let url = master.url.clone();
+        Self::start(&url, loader, Opened::Master(master), config).await
+    }
+
+    /// The rest of opening, from the first playlist: `url` is what the
+    /// source is named after.
+    async fn start(url: &str, loader: Loader, first: Opened, config: HlsSrcConfig) -> Result<Self> {
         let name = config
             .name
             .clone()
-            .unwrap_or_else(|| name_from_url("hlssrc", &url));
+            .unwrap_or_else(|| name_from_url("hlssrc", url));
 
-        let loader = Loader {
-            client,
-            headers: config.headers.clone(),
-            timeout: config.timeout,
-            hints: config.low_latency,
-        };
-        let (first_url, first) = loader.playlist(&url).await?;
-
-        let (media_url, playlist, variants, notice) = match first {
-            Playlist::Media(playlist) => (first_url, playlist, Vec::new(), None),
-            Playlist::Master(master) => {
-                let (chosen, variants) = choose(&master, &config)?;
-                let notice = separate_audio(&master, &master.variants[chosen]);
-                let media_url = join(&first_url, &master.variants[chosen].uri)?;
+        let (media_url, playlist, variants, notice, master) = match first {
+            Opened::Media(url, playlist) => (url, playlist, Vec::new(), None, None),
+            Opened::Master(master) => {
+                let listed = &master.playlist;
+                let (chosen, variants) = choose(listed, &config)?;
+                let notice = separate_audio(listed, &listed.variants[chosen]);
+                let media_url = join(&master.url, &listed.variants[chosen].uri)?;
                 let (media_url, media) = loader.playlist(&media_url).await?;
                 match media {
-                    Playlist::Media(playlist) => (media_url, playlist, variants, notice),
+                    Playlist::Media(playlist) => {
+                        (media_url, playlist, variants, notice, Some(master))
+                    }
                     Playlist::Master(_) => {
                         return Err(Error::Element(format!(
                             "HLS: {} is a master playlist inside a master playlist",
@@ -724,10 +815,7 @@ impl HlsSrc {
         // Live joins `live_edge` segments back from the end (§6.3.3); on
         // demand — or when told to — starts at the beginning.
         let start = if live && config.start == HlsStart::Auto {
-            playlist
-                .end_sequence()
-                .saturating_sub(config.live_edge as u64)
-                .max(playlist.media_sequence)
+            live_edge(&playlist, config.live_edge)
         } else {
             playlist.media_sequence
         };
@@ -746,6 +834,7 @@ impl HlsSrc {
         let handle = HlsSrcHandle {
             counters: counters.clone(),
             variants: Arc::new(variants),
+            master,
             live,
             container: playlist.container(),
         };
@@ -759,17 +848,14 @@ impl HlsSrc {
             counters,
             live,
         };
-        let (items, task) = launch.spawn(start, notice);
+        let (items, task) = launch.spawn(Start::At(start), notice);
 
         Ok(Self {
             name,
             chunk_size: config.chunk_size,
             items,
             task,
-            // A finished presentation can be started again anywhere in it,
-            // which is what a seek is. A live one cannot: its playlist is
-            // whatever the last reload said, and that is the task's.
-            launch: (!live).then_some(launch),
+            launch,
             leftover: Bytes::new(),
             discont_next: false,
             sequence: 0,
@@ -807,6 +893,19 @@ impl HlsSrc {
     pub fn variants(&self) -> &[HlsVariantInfo] {
         self.handle.variants()
     }
+
+    /// The multivariant playlist the variants came from: see
+    /// [`HlsSrcHandle::master`].
+    pub fn master(&self) -> Option<HlsMaster> {
+        self.handle.master()
+    }
+}
+
+/// The first playlist of a presentation, however it was come by.
+enum Opened {
+    /// A media playlist, and where it was served from.
+    Media(String, MediaPlaylist),
+    Master(HlsMaster),
 }
 
 impl Controllable for HlsSrc {
@@ -912,8 +1011,12 @@ impl AsyncSource for HlsSrc {
     /// A live one is not, and neither is one still being written
     /// (`PLAYLIST-TYPE:EVENT` with no end yet): seeking inside a window that
     /// moves, or back into a recording in progress, is a different feature.
+    /// The one place in such a presentation that can be asked for is its
+    /// live edge — see [`handle_upstream_event`](Self::handle_upstream_event)
+    /// — and that is not what "seekable" promises an application: there is
+    /// no range to draw a bar over.
     fn is_seekable(&self) -> bool {
-        self.launch.is_some()
+        !self.launch.live
     }
 
     /// Seek, in **playlist time** — the running sum of `EXTINF`, zero at
@@ -934,44 +1037,76 @@ impl AsyncSource for HlsSrc {
     /// The transport stream's own timestamps are another axis — they start
     /// wherever the encoder's clock did — and mapping one onto the other is
     /// `TsDemuxElement`'s side of this, not the source's.
+    ///
+    /// # A live presentation: back to the edge
+    ///
+    /// A live presentation has no time to seek to, but it has an end, and
+    /// a viewer who has fallen behind it — a pause does that; so does a
+    /// pipeline slower than the broadcast — wants to be put back there. A
+    /// TIME seek **to the end** (`SeekPosition::end(0)`) is that request:
+    /// the playlist is loaded again and the stream is taken up
+    /// [`with_live_edge`](HlsSrcConfig::with_live_edge) segments from its
+    /// end, as at `open`. With `FLUSH`, which is the point of asking — what
+    /// the pipeline holds of the old position is dropped, so the jump is
+    /// seen at once.
+    ///
+    /// The source does not declare itself seekable for this, so
+    /// [`PipelineHandle::seek`](crate::pipeline::PipelineHandle::seek)
+    /// declines it; send it with `send_event_upstream`. It is answered
+    /// before the playlist has been read, so what it reports is a position
+    /// of zero: the content clock of a live stream is counted from where it
+    /// was last joined. An offset back from the end is not taken — that is
+    /// a seek inside the window.
     fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
         let Event::Seek(seek) = event else {
             return EventResult::NotHandled;
         };
-        let Some(launch) = &self.launch else {
-            return EventResult::NotHandled;
-        };
-        // An absolute time, played forwards: the only question a playlist
-        // can answer. A reverse walk would be the segments backwards, each
+        // Played forwards, in time: the only questions a playlist can
+        // answer. A reverse walk would be the segments backwards, each
         // decoded whole; nothing here does that.
-        if seek.format != SegmentFormat::Time
-            || seek.start.seek_type != SeekType::Set
-            || seek.rate <= 0.0
-        {
+        if seek.format != SegmentFormat::Time || seek.rate <= 0.0 {
             return EventResult::NotHandled;
         }
-        let target = seek.start.position.max(0) as f64 / 1e9;
-        let playlist = &launch.playlist;
-        let Some((mut index, mut start)) = playlist.locate(target) else {
-            return EventResult::NotHandled;
+        let launch = &self.launch;
+        let (start, landing) = if launch.live {
+            if seek.start.seek_type != SeekType::End || seek.start.position < 0 {
+                return EventResult::NotHandled;
+            }
+            tracing::debug!("hlssrc: seek to the live edge");
+            (Start::LiveEdge, Duration::ZERO)
+        } else {
+            // An absolute time. `End` has a meaning here too, and nobody has
+            // needed it.
+            if seek.start.seek_type != SeekType::Set {
+                return EventResult::NotHandled;
+            }
+            let target = seek.start.position.max(0) as f64 / 1e9;
+            let playlist = &launch.playlist;
+            let Some((mut index, mut start)) = playlist.locate(target) else {
+                return EventResult::NotHandled;
+            };
+            let length = playlist.segments[index].duration;
+            let next = index + 1 < playlist.segments.len();
+            let forward = match seek.flags.snap() {
+                Some(SeekSnap::After) => target > start,
+                Some(SeekSnap::Nearest) => target - start > start + length - target,
+                Some(SeekSnap::Before) | None => false,
+            };
+            if forward && next {
+                index += 1;
+                start += length;
+            }
+            let sequence = playlist.media_sequence + index as u64;
+            tracing::debug!(
+                "hlssrc: seek to {target:.3}s lands on segment {sequence}, at {start:.3}s"
+            );
+            (Start::At(sequence), span(start))
         };
-        let length = playlist.segments[index].duration;
-        let next = index + 1 < playlist.segments.len();
-        let forward = match seek.flags.snap() {
-            Some(SeekSnap::After) => target > start,
-            Some(SeekSnap::Nearest) => target - start > start + length - target,
-            Some(SeekSnap::Before) | None => false,
-        };
-        if forward && next {
-            index += 1;
-            start += length;
-        }
 
         // The old task goes, and with it every download it had under way;
         // what it already handed over goes too.
         self.task.abort();
-        let sequence = playlist.media_sequence + index as u64;
-        let (items, task) = launch.spawn(sequence, None);
+        let (items, task) = launch.spawn(start, None);
         self.items = items;
         self.task = task;
         self.leftover = Bytes::new();
@@ -979,8 +1114,7 @@ impl AsyncSource for HlsSrc {
         // nothing else will tell the demuxer so.
         self.discont_next = true;
         self.ended = false;
-        tracing::debug!("hlssrc: seek to {target:.3}s lands on segment {sequence}, at {start:.3}s");
-        EventResult::handled_at(span(start).as_nanos() as i64)
+        EventResult::handled_at(landing.as_nanos() as i64)
     }
 
     /// The presentation's length, in **time**, when it has one.
@@ -1009,6 +1143,18 @@ struct Loader {
 }
 
 impl Loader {
+    fn new(config: &HlsSrcConfig) -> Result<Self> {
+        Ok(Self {
+            client: match &config.client {
+                Some(client) => client.clone(),
+                None => HttpClient::shared()?,
+            },
+            headers: config.headers.clone(),
+            timeout: config.timeout,
+            hints: config.low_latency,
+        })
+    }
+
     fn get(&self, url: &str) -> crate::elements::network::http_client::HttpRequest {
         self.client
             .get(url)
@@ -1542,6 +1688,10 @@ struct Follower {
     playlist: MediaPlaylist,
     /// The next segment to start downloading.
     next_sequence: u64,
+    /// Nothing is started from the playlist in hand: the next one loaded
+    /// says where the live edge is, and that is where reading begins
+    /// ([`Start::LiveEdge`]).
+    to_edge: bool,
     /// The next segment started is not continuous with the last.
     pending_discont: bool,
     counters: Arc<HlsCounters>,
@@ -1589,7 +1739,14 @@ impl Follower {
         if let Some(notice) = self.notice.take() {
             self.warn(notice).await?;
         }
-        self.announce_date_ranges().await?;
+        if self.to_edge {
+            // The playlist in hand is only good for its address.
+            if let Some(end) = self.reload().await? {
+                return Ok(end);
+            }
+        } else {
+            self.announce_date_ranges().await?;
+        }
         let downloads = self.downloads.clone();
         loop {
             // Everything the playlist lists that has not been started.
@@ -1800,7 +1957,12 @@ impl Follower {
         // of the wait. Counting from here instead adds a download time to
         // every cycle, and the source drifts back from the live edge until
         // a reload brings two segments at once.
-        let mut due = self.loaded_at + reload_delay(&self.playlist, forced, true);
+        let mut due = if self.to_edge {
+            // Asked for now, and the playlist in hand times nothing.
+            Instant::now()
+        } else {
+            self.loaded_at + reload_delay(&self.playlist, forced, true)
+        };
         // The stream timeout counts time spent *here*, asking and being
         // told nothing new — not time since a segment last went by, which
         // a paused pipeline stretches without the origin having stopped.
@@ -1884,7 +2046,13 @@ impl Follower {
             // playlist that merely has no hints ends before `next_sequence`
             // without having gone back at all; taken for a restart, the
             // window would be played again from its top.
-            if playlist.end_sequence() < self.next_sequence
+            if std::mem::take(&mut self.to_edge) {
+                // Asked to go to the edge of whatever this is: nothing in
+                // it is "less than was played", and nothing was skipped.
+                self.next_sequence = live_edge(&playlist, self.config.live_edge);
+                self.listed = playlist.listed_end_sequence();
+                self.playlist = playlist;
+            } else if playlist.end_sequence() < self.next_sequence
                 && playlist.listed_end_sequence() < self.listed
             {
                 // It lists less than has already been played. Almost always
@@ -1919,10 +2087,7 @@ impl Follower {
                         "the oldest segment still listed",
                     ),
                     HlsRejoin::LiveEdge => (
-                        self.playlist
-                            .end_sequence()
-                            .saturating_sub(self.config.live_edge as u64)
-                            .max(self.playlist.media_sequence),
+                        live_edge(&self.playlist, self.config.live_edge),
                         "the live edge",
                     ),
                 };
@@ -3293,6 +3458,89 @@ mod tests {
         assert_eq!(menu[0].tags.get_bool(tags::TRACK_SELECTED), Some(false));
     }
 
+    /// An origin that starts a viewing session with every request for the
+    /// multivariant playlist — each answer lists addresses of its own.
+    /// Another variant of the *same* answer is the same session; this is
+    /// how it is opened without asking again.
+    #[tokio::test]
+    async fn another_variant_is_opened_from_the_master_already_read() {
+        let segments = segments(2);
+        let served = segments.clone();
+        let sessions = Arc::new(AtomicU64::new(0));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (count, shut) = (sessions.clone(), closed.clone());
+        let server = serve_with(move |request: &Request| {
+            let path = request.path.as_str();
+            if path == "/show/master.m3u8" {
+                let session = count.fetch_add(1, Ordering::SeqCst) + 1;
+                return Response::ok(
+                    MASTER.replace("/playlist.m3u8", &format!("/s{session}.m3u8")),
+                );
+            }
+            if shut.load(Ordering::SeqCst) {
+                return Response::status(403, "the session is over");
+            }
+            let one = |segment: &str| {
+                Response::ok(format!(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n{segment}\n#EXT-X-ENDLIST\n"
+                ))
+            };
+            match path {
+                "/show/mid/s1.m3u8" => one("0.ts"),
+                "/show/low/s1.m3u8" => one("1.ts"),
+                "/show/mid/0.ts" => Response::ok(served[0].clone()),
+                "/show/low/1.ts" => Response::ok(served[1].clone()),
+                _ => Response::not_found(),
+            }
+        });
+        let mut src = HlsSrc::open(
+            format!("http://{}/show/master.m3u8", server.addr),
+            config().with_variant(VariantSelect::MaxHeight(720)),
+        )
+        .await
+        .unwrap();
+        let master = src.master().expect("it was opened from a master playlist");
+        assert_eq!(master.playlist().variants.len(), 5);
+        let mut played = Played::default();
+        play(&mut src, &mut played, |_| false).await;
+        assert_eq!(played.bytes, segments[0]);
+
+        // Another quality: the second session's addresses (`s2`) do not
+        // exist on this server, so playing at all means none was started.
+        let mut low =
+            HlsSrc::open_master(master.clone(), config().with_variant(VariantSelect::Lowest))
+                .await
+                .unwrap();
+        assert_eq!(sessions.load(Ordering::SeqCst), 1, "asked for once");
+        assert_eq!(low.control().variant().unwrap().name, "160p");
+        assert_eq!(low.variants().len(), 4, "the menu is the same one");
+        assert!(low.master().is_some(), "and can be handed on again");
+        let mut played = Played::default();
+        play(&mut low, &mut played, |_| false).await;
+        assert_eq!(played.bytes, segments[1]);
+
+        // Its token is not in what a log line shows of it.
+        let shown = format!("{master:?}");
+        assert!(
+            shown.contains("variants: 5") && !shown.contains('?'),
+            "{shown}"
+        );
+
+        // When the origin stops honouring those addresses, opening fails —
+        // which is the application's cue to start over from the URL.
+        closed.store(true, Ordering::SeqCst);
+        let gone = HlsSrc::open_master(master, config()).await;
+        assert!(gone.is_err());
+        assert_eq!(sessions.load(Ordering::SeqCst), 1);
+
+        // A media playlist has no other variants to open.
+        closed.store(false, Ordering::SeqCst);
+        let media = HlsSrc::open(format!("http://{}/show/mid/s1.m3u8", server.addr), config())
+            .await
+            .unwrap();
+        assert!(media.master().is_none());
+    }
+
     /// What cannot be played is refused when it is opened, by name.
     #[tokio::test]
     async fn an_unplayable_presentation_is_refused_at_open() {
@@ -3909,6 +4157,210 @@ mod tests {
             src.handle_upstream_event(&seek_to(1.0, crate::event::SeekFlags::FLUSH)),
             EventResult::NotHandled
         ));
+    }
+
+    /// The one seek a live presentation takes: to its end, which is "put
+    /// me back at the live edge". The playlist is read again and the stream
+    /// taken up where it would be joined now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seek_to_the_end_of_a_live_playlist_rejoins_at_its_edge() {
+        use crate::event::{SeekEvent, SeekPosition};
+
+        let origin = origin(30, 6);
+        let server = serve_origin(origin.clone());
+        let mut src = open(&server, config()).await;
+        let all = origin.lock().unwrap().segments.clone();
+
+        // Joined at 3, and read no further than its first segment.
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.bytes.len() >= all[3].len()).await;
+
+        let to_end = |offset: i64| {
+            Event::Seek(SeekEvent::new(
+                SegmentFormat::Time,
+                SeekPosition::end(offset),
+            ))
+        };
+        {
+            // The broadcast goes on without us: the window is now 12..20.
+            // The origin is held while the seek is taken — it answers
+            // nobody meanwhile — so the task being replaced cannot learn of
+            // the new window first and skip ahead by itself.
+            let mut origin = origin.lock().unwrap();
+            origin.first = 12;
+            origin.published = 20;
+            // Back from the end is a seek inside the window: not this.
+            assert!(matches!(
+                src.handle_upstream_event(&to_end(-2_000_000_000)),
+                EventResult::NotHandled
+            ));
+            // Answered at once, before the playlist is read: the position
+            // a live stream is counted from is wherever it was last joined.
+            assert!(matches!(
+                src.handle_upstream_event(&to_end(0)),
+                EventResult::Handled { position: Some(0) }
+            ));
+        }
+        assert!(!src.is_seekable(), "it still has no range to seek in");
+
+        // Three back from the end of what is listed *now*: 17, 18, 19 —
+        // nothing of what was in hand, and nothing in between.
+        let mut after = Played::default();
+        let edge = all[17..20].concat();
+        play(&mut src, &mut after, |p| p.bytes.len() >= edge.len()).await;
+        assert_eq!(after.bytes, edge);
+        assert_eq!(after.disconts, [0], "the jump is flagged, once");
+        assert!(warnings(&after).is_empty(), "{:?}", warnings(&after));
+        assert_eq!(src.control().segments_skipped(), 0, "asked for, not lost");
+
+        // And it is followed from there like any live stream.
+        origin.lock().unwrap().published = 22;
+        let more = all[17..22].concat();
+        play(&mut src, &mut after, |p| p.bytes.len() >= more.len()).await;
+        assert_eq!(after.bytes, more);
+        assert_eq!(after.disconts, [0]);
+    }
+
+    /// The same through a pipeline, `hlssrc → tsdemux → appsink`: the seek
+    /// is not the demuxer's to place — it has no time to translate — so it
+    /// reaches the source as it was sent, and the source's flush is what
+    /// the pads re-anchor behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "holding the origin still while a seek is taken is the point: \
+                  only the fixture's server threads ever wait for it"
+    )]
+    async fn a_seek_to_the_live_edge_flushes_through_the_demuxer() {
+        use crate::elements::{AppSink, Pulled, TsDemuxElement};
+        use crate::event::{SeekEvent, SeekPosition};
+        use crate::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
+        use crate::pipeline::{Executor, Pipeline};
+
+        // Where segment `n` starts on the stream's own clock, in ms.
+        let starts = |n: u64| 1_000 + n * FRAMES_PER_SEGMENT * 1000 / FPS;
+
+        let origin = origin(60, 6);
+        let server = serve_origin(origin.clone());
+        let src = open(&server, config().with_name("hls")).await;
+
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_async_source("hls", src);
+        let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+        let sink = AppSink::with_max_buffers(4);
+        let pulls = sink.handle();
+        let snk = pipeline.add_async_sink("sink", sink);
+        pipeline.link(src, demux).unwrap();
+        pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+        // Every segment the sink is handed: (start, stream time), in ms.
+        let segments = Arc::new(Mutex::new(Vec::<(i64, i64)>::new()));
+        let seen = segments.clone();
+        let _ = pipeline.add_probe(PadRef::sink(snk), ProbeType::EVENT_DOWN, move |data| {
+            if let ProbeData::Event(Event::Segment(segment)) = data {
+                seen.lock()
+                    .unwrap()
+                    .push((segment.start / 1_000_000, segment.position / 1_000_000));
+            }
+            ProbeReturn::Ok
+        });
+
+        let mut handle = Executor::new().start(&mut pipeline).unwrap();
+        let mut bus = handle.take_bus().unwrap();
+        assert!(!handle.seekable(), "a live presentation has no range");
+
+        // The first frame at or past `from` ms, letting go of whatever is
+        // still on its way from before.
+        let landing = |from: u64| {
+            let pulls = &pulls;
+            async move {
+                loop {
+                    let pulled = tokio::time::timeout(Duration::from_secs(10), pulls.pull_buffer())
+                        .await
+                        .expect("a frame within ten seconds");
+                    match pulled {
+                        Pulled::Buffer(buffer) => {
+                            let pts = buffer.metadata().pts.nanos() / 1_000_000;
+                            if pts >= from {
+                                return pts;
+                            }
+                        }
+                        Pulled::Ended(_) => panic!("a live stream ended"),
+                        Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+                    }
+                }
+            }
+        };
+        let to_edge = || Event::Seek(SeekEvent::new(SegmentFormat::Time, SeekPosition::end(0)));
+
+        // Joined three back from the end of 0..6, and then not read: the
+        // pipeline fills, and the broadcast leaves it behind.
+        assert_eq!(landing(0).await, starts(3));
+        // The gate is for seeks to a position; this is not one.
+        let gated = SeekEvent::new(SegmentFormat::Time, SeekPosition::end(0));
+        assert!(!handle.seek(gated).await);
+        // Move the broadcast on and send the seek, with the origin held
+        // until the source has taken it: it answers nobody meanwhile, so
+        // the fetch task being replaced cannot find the new window first
+        // and go there by itself, ahead of the flush.
+        let mut done = Vec::new();
+        let pulls = &pulls;
+        let mut jump = async |first: usize, published: usize, events: Vec<Event>| {
+            let mut origin = origin.lock().unwrap();
+            origin.first = first;
+            origin.published = published;
+            for event in events {
+                assert!(handle.send_event_upstream(event).await);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let taken = done.len();
+            while done.len() == taken {
+                assert!(Instant::now() < deadline, "the seek was never taken");
+                // Taking frames meanwhile: a sink waiting for room in its
+                // queue is not looking at its seeks. They are the old
+                // position's — nothing new can be fetched while the origin
+                // is held.
+                let _ = tokio::time::timeout(Duration::from_millis(2), pulls.pull_buffer()).await;
+                while let Some(message) = bus.poll() {
+                    if let MessageKind::SeekDone {
+                        source, position, ..
+                    } = message.kind
+                    {
+                        done.push((source, position));
+                    }
+                }
+            }
+        };
+        jump(40, 50, vec![to_edge()]).await;
+        assert_eq!(landing(starts(47)).await, starts(47), "three back from 50");
+        // The pads' segment begins at the first frame of the edge, and the
+        // content clock starts again there.
+        assert_eq!(
+            segments.lock().unwrap().last(),
+            Some(&(starts(47) as i64, 0))
+        );
+
+        // A seek to a *time* is refused by the source — after the demuxer,
+        // which now knows its source counts in time, has passed it on and
+        // is waiting for an answer. The next seek to the edge is not that
+        // answer: its segment must not be shaped around five seconds
+        // nobody went to.
+        let refused = SeekEvent::new_time(ClockTime::from_secs(5));
+        jump(50, 60, vec![Event::Seek(refused), to_edge()]).await;
+        assert_eq!(landing(starts(57)).await, starts(57));
+        assert_eq!(
+            segments.lock().unwrap().last(),
+            Some(&(starts(57) as i64, 0))
+        );
+        // Still a stream: the frames after the landing follow it.
+        assert_eq!(landing(0).await, starts(57) + 1000 / FPS);
+
+        // Each seek to the edge was answered once, by the source, and the
+        // seek to a time by nobody.
+        assert_eq!(
+            done,
+            [("hls".to_string(), Some(0)), ("hls".to_string(), Some(0))]
+        );
+        handle.stop();
     }
 
     /// #346, end to end: `hlssrc → tsdemux → appsink`, sought in time.

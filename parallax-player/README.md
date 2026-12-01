@@ -83,16 +83,23 @@ so rather than offering controls that do nothing:
 
 - where the seek bar would be there is `● LIVE`, and how far behind the
   broadcaster the picture is when the stream says;
-- the seek keys, the frame step and the speed control answer with a notice —
-  "This is a live stream — there is nothing to skip to" — instead of silence;
+- the frame step and the speed control answer with a notice — "This is a
+  live stream — it plays at the speed it is sent" — instead of silence, and
+  so does `←`: there is nothing behind to wind back to;
 - **pause** works, and holds the picture. Resumed inside the playlist's
-  window, it carries on where it was; resumed after the window has moved on,
-  it rejoins near the live edge and says that it did;
+  window, it carries on where it was — behind the broadcast by as long as
+  it was paused; resumed after the window has moved on, it rejoins near the
+  live edge and says that it did;
+- **`→` catches up**: it puts the stream back at its live edge, at once,
+  and un-pauses it if it was paused. It is a seek, not a reopening, so
+  nothing of the stream's opening is sat through again;
 - the ⚙ menu lists the **qualities** the stream offers, under **Auto** (the
   best there is, and the way back from a choice). Choosing one rebuilds the
   pipeline, as choosing an audio track does — another quality can be
   another codec — and the choice is that stream's: the next address opened
-  starts from Auto, or from `--quality` if the command line gave one;
+  starts from Auto, or from `--quality` if the command line gave one. The
+  rebuild stays in the viewing session the stream was opened in, so on
+  twitch.tv a quality change does not bring the opening advertisement back;
 - a stream that **ends** — the broadcast stops — is "The stream has ended",
   not an error, and is not started again by a repeat mode;
 - a lost connection is retried, with the reason shown as it happens.
@@ -182,7 +189,7 @@ this far — the player will not open it at all.
 | | |
 |---|---|
 | `Space`, click | play / pause |
-| `←` `→` | seek 10 s |
+| `←` `→` | seek 10 s; on a live stream `→` goes to the live edge |
 | `↑` `↓`, wheel | volume |
 | `m` | mute |
 | `f`, double-click | fullscreen |

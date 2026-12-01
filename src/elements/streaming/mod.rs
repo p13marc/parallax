@@ -101,7 +101,7 @@ pub use dash::{DashAdaptationSet, DashConfig, DashRepresentation, DashSink, Dash
 pub use hls::{HlsConfig, HlsSink, HlsStats, HlsVariant};
 #[cfg(feature = "hls")]
 pub use hls_src::{
-    HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, HlsVariantInfo, UrlRefresher,
-    VariantSelect,
+    HlsMaster, HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, HlsVariantInfo,
+    UrlRefresher, VariantSelect,
 };
 pub use segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter};
