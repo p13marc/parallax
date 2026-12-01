@@ -421,13 +421,29 @@ fn describe(error: reqwest::Error) -> String {
     message
 }
 
-/// A URL fit for a log line or an error: without its query string.
+/// A URL fit for a log line or an error: without its query string, and
+/// without the user and password in front of its host.
 ///
-/// Signed URLs carry their credential there — a playback token, a CDN
-/// signature — and an error message travels: to a bus, a log file, a bug
-/// report.
-pub(crate) fn redact(url: &str) -> &str {
-    url.split_once('?').map_or(url, |(base, _)| base)
+/// Signed URLs carry their credential in the query — a playback token, a
+/// CDN signature — and `https://user:secret@host/…` carries one in plain
+/// sight, which the client sends as Basic auth. An error message travels:
+/// to a bus, a log file, a bug report.
+pub(crate) fn redact(url: &str) -> std::borrow::Cow<'_, str> {
+    let base = url.split_once('?').map_or(url, |(base, _)| base);
+    // The authority runs from `://` to the first `/` (or to a fragment, in
+    // a URL with no path); userinfo is what precedes its last `@`. An `@`
+    // further on is part of a path and stays.
+    let Some(scheme) = base.find("://") else {
+        return base.into();
+    };
+    let host = scheme + 3;
+    let authority = base[host..]
+        .find(['/', '#'])
+        .map_or(base.len(), |at| host + at);
+    match base[host..authority].rfind('@') {
+        Some(at) => format!("{}{}", &base[..host], &base[host + at + 1..]).into(),
+        None => base.into(),
+    }
 }
 
 #[cfg(test)]
@@ -466,6 +482,54 @@ mod tests {
             "https://cdn.example/v1/playlist.m3u8"
         );
         assert_eq!(redact("http://host/path"), "http://host/path");
+    }
+
+    /// `https://user:secret@host/…` is a legal URL and the client sends it
+    /// as Basic auth; quoted whole, the password is in every error and
+    /// element name that mentions the address.
+    #[test]
+    fn a_url_is_logged_without_its_user_and_password() {
+        for (url, shown) in [
+            (
+                "https://user:secret@host/live/a.m3u8",
+                "https://host/live/a.m3u8",
+            ),
+            ("https://user@host:8443/a?t=1", "https://host:8443/a"),
+            // A password may hold an `@` of its own: the host follows the
+            // last one.
+            ("http://u:p@ss@host/a", "http://host/a"),
+            ("http://u:p@host", "http://host"),
+            ("http://u:p@host#top", "http://host#top"),
+            // An `@` past the authority is a path, and stays.
+            ("https://host/@handle/video", "https://host/@handle/video"),
+            ("https://host/a?next=x@y", "https://host/a"),
+            // Not a URL with an authority: nothing to take out.
+            ("user@host/path", "user@host/path"),
+        ] {
+            assert_eq!(redact(url), shown, "{url}");
+        }
+        assert_eq!(
+            crate::elements::network::http::name_from_url("httpsrc", "http://u:pw@host/a.ts"),
+            "httpsrc-http://host/a.ts"
+        );
+    }
+
+    /// And the same end to end: a request that fails names where it was
+    /// going, not who it was going as.
+    #[tokio::test]
+    async fn a_failed_request_does_not_quote_the_password_it_was_sent_with() {
+        let client = HttpClient::new().unwrap();
+        let error = client
+            .get("http://viewer:hunter2@127.0.0.1:9/v1/playlist.m3u8")
+            .timeout(Some(Duration::from_secs(5)))
+            .send()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("127.0.0.1:9/v1/playlist.m3u8"), "{error}");
+        for leaked in ["viewer", "hunter2", "@"] {
+            assert!(!error.contains(leaked), "{leaked:?} is in: {error}");
+        }
     }
 
     /// Real TLS against the real internet: certificate verification with the

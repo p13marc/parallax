@@ -12,6 +12,11 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **A URL's user and password no longer appear in errors and element names**
+  (#367). `https://user:secret@host/…` is sent as Basic auth, and was quoted
+  whole by every message that named the address — `HttpSrc`, `HttpCacheSrc`,
+  `HttpSink`, `HlsSrc`. The query string was already left out; the userinfo
+  now is too.
 - **A live HLS stream can be caught up with, and changes quality without
   starting over** (#350, from the first desktop session with it).
   - **`HlsSrc` takes a seek to the end of a live presentation** —
