@@ -50,6 +50,12 @@ use crate::element::{ExecutionHints, SimpleSink};
 use crate::error::{Error, Result};
 
 /// HLS output sink configuration.
+///
+/// One default is not what the name of its field suggests:
+/// [`enable_discontinuity`](Self::enable_discontinuity) is **on**. It was
+/// off until #355, and nothing read it, so `..Default::default()` now gets
+/// `#EXT-X-DISCONTINUITY` tags where it got none — in a stream whose
+/// timeline breaks, which without them does not play correctly anywhere.
 #[derive(Debug, Clone)]
 pub struct HlsConfig {
     /// Output directory for segments and playlists.
@@ -482,6 +488,9 @@ impl HlsSink {
 impl SimpleSink for HlsSink {
     fn consume(&mut self, buffer: &Buffer) -> Result<()> {
         let data = buffer.as_bytes();
+        // An unstamped buffer is where the last one was: it belongs to the
+        // segment being written and moves nothing — in particular it is not
+        // a step back to zero, which would read as a break.
         let pts = if buffer.metadata().pts.is_none() {
             self.current_pts
         } else {
@@ -894,6 +903,38 @@ mod tests {
         let playlist = written(sink, &dir);
         assert!(playlist.segments.iter().all(|s| !s.discontinuity));
         assert_eq!(playlist.segments.len(), 2);
+    }
+
+    /// A buffer with no timestamp — bytes a muxer emitted between two
+    /// stamped ones — belongs to the segment being written. It is not a
+    /// timestamp of zero: read as one, an hour into a stream it would be a
+    /// step back of an hour, and every such buffer a break and a
+    /// one-buffer segment.
+    #[test]
+    fn an_unstamped_buffer_is_not_a_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = sink_in(&dir, HlsConfig::default());
+        let arena = SharedArena::new(64, 4).unwrap();
+        let unstamped = |sink: &mut HlsSink| {
+            let slot = arena.acquire().unwrap();
+            let metadata = Metadata::new().with_pts(ClockTime::NONE);
+            sink.consume(&Buffer::new(MemoryHandle::with_len(slot, 64), metadata))
+                .unwrap();
+            arena.reclaim();
+        };
+        // An hour in, so that "zero" would be far behind.
+        feed(&mut sink, 3_600_000, 5, |m| m);
+        unstamped(&mut sink);
+        feed(&mut sink, 3_600_500, 5, |m| m);
+        unstamped(&mut sink);
+        feed(&mut sink, 3_601_000, 10, |m| m);
+        let playlist = written(sink, &dir);
+        let segments: Vec<(f64, bool)> = playlist
+            .segments
+            .iter()
+            .map(|s| (s.duration, s.discontinuity))
+            .collect();
+        assert_eq!(segments, [(1.0, false), (1.0, false)]);
     }
 
     /// In a live window the tag leaves with its segment, and the playlist
