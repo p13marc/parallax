@@ -84,6 +84,12 @@ fn create_hlssink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(vod) = props.get_bool("vod")? {
         config.is_vod = vod;
     }
+    if let Some(on) = props.get_bool("discontinuity")? {
+        config.enable_discontinuity = on;
+    }
+    if let Some(on) = props.get_bool("program-date-time")? {
+        config.program_date_time = on;
+    }
     let sink = HlsSink::new(config)?;
     Ok(DynAsyncElement::new_box(PipelineElementAdapter::new(Snk(
         sink,

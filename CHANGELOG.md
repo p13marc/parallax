@@ -22,6 +22,23 @@ The plugin ABI is now **16**.
   `monitor_link` handle. **`LinkId` is stable**: it names the link for the
   life of the pipeline (it was an edge index, which removing any link
   renumbers), and `LinkId::index()` is now the order the link was made in.
+- **`HlsSink`: breaks in the timeline, an honest last segment, dated
+  segments** (#355).
+  - A buffer flagged `DISCONT` — or one whose timestamp is more than a
+    segment behind the last — starts a new segment and is written as
+    `#EXT-X-DISCONTINUITY`, with `EXT-X-DISCONTINUITY-SEQUENCE` counting the
+    tags that have left a live window. `HlsConfig::enable_discontinuity`
+    existed and was never read; it is read now and **defaults to `true`**.
+    A stream that restarted its timestamps used to produce one segment as
+    long as it took the new timeline to catch up with the old.
+  - The last segment's `EXTINF` covers its last buffer (`…2.000, 2.000,
+    1.967` is now `2.000`), and so does the segment before a break.
+    `DashSink` takes the same fix.
+  - `HlsConfig::program_date_time` (factory: `program-date-time`) writes
+    `#EXT-X-PROGRAM-DATE-TIME` on every segment; `m3u8::format_date_time`
+    is the writer beside `parse_date_time`.
+  - Removed: `SegmentWriter::mark_keyframe`, which nothing called and which
+    set "starts with a keyframe" under a name that said "contains one".
 - **`HlsSrc` keeps a segment to its byte range, whatever the server sends**
   (#371). A segment that is a range of a larger file (`#EXT-X-BYTERANGE`)
   was forwarded as whatever the request for it brought back — and a server

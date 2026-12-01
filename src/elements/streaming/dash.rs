@@ -581,8 +581,15 @@ impl DashSink {
                 self.current_buffer.clear();
             }
 
-            // Finalize segment
-            if let Some(segment_info) = self.segment_writer.finalize(pts)? {
+            // Finalize segment. Cut by a buffer that continues the stream,
+            // it ends at that buffer; cut because the timeline went back
+            // (#355), it ends where it had got to.
+            let end = if self.boundary_detector.is_break(pts) {
+                self.boundary_detector.segment_end()
+            } else {
+                pts
+            };
+            if let Some(segment_info) = self.segment_writer.finalize(end)? {
                 self.total_duration += segment_info.duration;
                 self.segments.push_back(segment_info);
                 self.total_segments += 1;
@@ -632,9 +639,12 @@ impl DashSink {
             self.current_buffer.clear();
         }
 
-        // Finalize last segment
+        // Finalize last segment: to the end of its last buffer, not that
+        // buffer's start (#355).
         if self.segment_writer.is_open()
-            && let Some(segment_info) = self.segment_writer.finalize(self.current_pts)?
+            && let Some(segment_info) = self
+                .segment_writer
+                .finalize(self.boundary_detector.segment_end())?
         {
             self.total_duration += segment_info.duration;
             self.segments.push_back(segment_info);
@@ -689,6 +699,10 @@ impl SimpleSink for DashSink {
         // Check if we should rotate segments
         if self.boundary_detector.should_cut(pts, is_keyframe) {
             self.rotate_segment(pts)?;
+        }
+        if let Some(duration) = buffer.metadata().duration.to_option() {
+            self.boundary_detector
+                .note_duration(duration.nanos() as i64);
         }
 
         // Buffer the data
