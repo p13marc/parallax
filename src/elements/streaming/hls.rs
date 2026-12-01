@@ -69,8 +69,26 @@ pub struct HlsConfig {
     pub is_vod: bool,
     /// Multiple variants for ABR (optional).
     pub variants: Vec<HlsVariant>,
-    /// Enable discontinuity markers.
+    /// Write `#EXT-X-DISCONTINUITY` where the stream's timeline breaks
+    /// (default: `true`).
+    ///
+    /// A break is a buffer flagged [`DISCONT`](crate::metadata::BufferFlags),
+    /// or one whose timestamp is more than a segment behind the last. Either
+    /// way a new segment starts there; this decides whether the playlist
+    /// says so. A playlist that hides a break plays it wrong — a player
+    /// reads the new timestamps against the old timeline — so the reason to
+    /// turn this off is a consumer that cannot read the tag.
     pub enable_discontinuity: bool,
+    /// Write `#EXT-X-PROGRAM-DATE-TIME` on every segment (default: `false`).
+    ///
+    /// The first segment is dated when its first buffer arrives, by the
+    /// wall clock; the ones after it by how far their timestamps are from
+    /// the first one's — media time, so a pipeline running faster or slower
+    /// than real time still dates its segments a segment apart. After a
+    /// break the wall clock is read again. It is what a client measures its
+    /// distance from the live edge against (`HlsSrcHandle::live_latency`,
+    /// behind the `hls` feature — which is why that is not a link).
+    pub program_date_time: bool,
 }
 
 impl Default for HlsConfig {
@@ -84,7 +102,8 @@ impl Default for HlsConfig {
             hls_version: 3,
             is_vod: false,
             variants: Vec::new(),
-            enable_discontinuity: false,
+            enable_discontinuity: true,
+            program_date_time: false,
         }
     }
 }
@@ -152,7 +171,15 @@ pub struct HlsSink {
     /// Segment boundary detector.
     boundary_detector: SegmentBoundaryDetector,
     /// Recent segments for playlist.
-    segments: VecDeque<SegmentInfo>,
+    segments: VecDeque<Listed>,
+    /// What the playlist will say of the segment being written.
+    open: Marks,
+    /// `#EXT-X-DISCONTINUITY` tags that have slid out of the window with
+    /// their segments: `EXT-X-DISCONTINUITY-SEQUENCE`.
+    discontinuity_sequence: u64,
+    /// Where wall-clock time and the stream's timestamps were last tied
+    /// together: `(pts, nanoseconds since the Unix epoch)`.
+    date_anchor: Option<(i64, u64)>,
     /// Current buffer for accumulating data.
     current_buffer: Vec<u8>,
     /// Current segment start PTS.
@@ -196,6 +223,9 @@ impl HlsSink {
             segment_writer,
             boundary_detector,
             segments: VecDeque::new(),
+            open: Marks::default(),
+            discontinuity_sequence: 0,
+            date_anchor: None,
             current_buffer: Vec::with_capacity(1024 * 1024), // 1MB initial
             current_pts: 0,
             last_keyframe_pts: None,
@@ -235,17 +265,35 @@ impl HlsSink {
         let target_duration = self
             .segments
             .iter()
-            .map(|s| s.duration.ceil() as u32)
+            .map(|s| s.info.duration.ceil() as u32)
             .max()
             .unwrap_or(self.config.segment_duration.ceil() as u32);
 
         playlist.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", target_duration));
         playlist.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", self.media_sequence));
+        // How many breaks came before the first segment listed: without it
+        // a client that joins after one has slid out of the window cannot
+        // line this playlist's timelines up with another rendition's.
+        if self.discontinuity_sequence > 0 {
+            playlist.push_str(&format!(
+                "#EXT-X-DISCONTINUITY-SEQUENCE:{}\n",
+                self.discontinuity_sequence
+            ));
+        }
 
         // Add segments
         for segment in &self.segments {
-            playlist.push_str(&format!("#EXTINF:{:.3},\n", segment.duration));
-            playlist.push_str(&format!("{}\n", segment.filename));
+            if segment.marks.discontinuity {
+                playlist.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            if let Some(at) = segment.marks.date_time {
+                playlist.push_str(&format!(
+                    "#EXT-X-PROGRAM-DATE-TIME:{}\n",
+                    super::m3u8::format_date_time(at)
+                ));
+            }
+            playlist.push_str(&format!("#EXTINF:{:.3},\n", segment.info.duration));
+            playlist.push_str(&format!("{}\n", segment.info.filename));
         }
 
         // `#EXT-X-ENDLIST` means "no more segments are coming". That is true
@@ -306,8 +354,10 @@ impl HlsSink {
         playlist
     }
 
-    /// Rotate to a new segment.
-    fn rotate_segment(&mut self, pts: i64) -> Result<()> {
+    /// Rotate to a new segment, which starts at `pts`. `broke`: the buffer
+    /// at `pts` does not continue the stream — the segment being closed ends
+    /// where it had got to, not at `pts`, and the new one follows a break.
+    fn rotate_segment(&mut self, pts: i64, broke: bool) -> Result<()> {
         // Finalize current segment if open
         if self.segment_writer.is_open() {
             // Write buffered data
@@ -318,17 +368,25 @@ impl HlsSink {
             }
 
             // Finalize segment
-            if let Some(segment_info) = self.segment_writer.finalize(pts)? {
-                self.segments.push_back(segment_info);
-                self.total_segments += 1;
+            let end = if broke {
+                self.boundary_detector.segment_end()
+            } else {
+                pts
+            };
+            if let Some(segment_info) = self.segment_writer.finalize(end)? {
+                self.list(segment_info);
 
                 // Remove old segments for live streams
                 if self.config.playlist_length > 0 {
                     while self.segments.len() > self.config.playlist_length as usize {
                         if let Some(old) = self.segments.pop_front() {
                             // Delete old segment file
-                            let _ = fs::remove_file(&old.path);
+                            let _ = fs::remove_file(&old.info.path);
                             self.media_sequence += 1;
+                            // Its tag went with it.
+                            if old.marks.discontinuity {
+                                self.discontinuity_sequence += 1;
+                            }
                         }
                     }
                 }
@@ -340,11 +398,45 @@ impl HlsSink {
 
         // Start new segment
         let is_keyframe = self.last_keyframe_pts == Some(pts);
+        self.open_segment(pts, is_keyframe, broke)
+    }
+
+    /// Start writing the segment that begins at `pts`.
+    fn open_segment(&mut self, pts: i64, is_keyframe: bool, broke: bool) -> Result<()> {
         self.segment_writer.start_segment(pts, is_keyframe)?;
         self.boundary_detector.segment_cut(pts);
         self.current_pts = pts;
 
+        let date_time = self.config.program_date_time.then(|| {
+            // Dated from the wall clock where the timeline starts — at the
+            // top, and again after a break, where the old tie between the
+            // two says nothing — and from the timestamps in between.
+            let (from, at) = match self.date_anchor {
+                Some(anchor) if !broke => anchor,
+                _ => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| since.as_nanos() as u64);
+                    *self.date_anchor.insert((pts, now))
+                }
+            };
+            at.saturating_add_signed(pts - from)
+        });
+        self.open = Marks {
+            discontinuity: broke && self.config.enable_discontinuity,
+            date_time,
+        };
         Ok(())
+    }
+
+    /// Add a finished segment to the playlist, as the segment that was
+    /// being written.
+    fn list(&mut self, info: SegmentInfo) {
+        self.segments.push_back(Listed {
+            info,
+            marks: self.open,
+        });
+        self.total_segments += 1;
     }
 
     /// Get statistics.
@@ -366,12 +458,14 @@ impl HlsSink {
             self.current_buffer.clear();
         }
 
-        // Finalize last segment
+        // Finalize last segment. It ends where its last buffer does: at
+        // that buffer's PTS it would be one frame short of what it holds.
         if self.segment_writer.is_open()
-            && let Some(segment_info) = self.segment_writer.finalize(self.current_pts)?
+            && let Some(segment_info) = self
+                .segment_writer
+                .finalize(self.boundary_detector.segment_end())?
         {
-            self.segments.push_back(segment_info);
-            self.total_segments += 1;
+            self.list(segment_info);
         }
 
         // Set before the write: this playlist is the final one, so it closes.
@@ -405,17 +499,24 @@ impl SimpleSink for HlsSink {
             self.last_keyframe_pts = Some(pts);
         }
 
-        // Start first segment
         if self.first_segment {
-            self.segment_writer.start_segment(pts, is_keyframe)?;
-            self.boundary_detector.segment_cut(pts);
-            self.current_pts = pts;
+            // Start first segment. A break in front of the first thing
+            // there is has nothing before it to be discontinuous with.
+            self.open_segment(pts, is_keyframe, false)?;
             self.first_segment = false;
+        } else if buffer.metadata().is_discont() || self.boundary_detector.is_break(pts) {
+            // The timeline breaks here (#355): the source said so, or the
+            // timestamps did. What follows cannot share a segment with what
+            // came before — a segment has one timeline — whatever its
+            // length and whether or not this is a keyframe.
+            self.rotate_segment(pts, true)?;
+        } else if self.boundary_detector.should_cut(pts, is_keyframe) {
+            // Check if we should rotate segments
+            self.rotate_segment(pts, false)?;
         }
-
-        // Check if we should rotate segments
-        if self.boundary_detector.should_cut(pts, is_keyframe) {
-            self.rotate_segment(pts)?;
+        if let Some(duration) = buffer.metadata().duration.to_option() {
+            self.boundary_detector
+                .note_duration(duration.nanos() as i64);
         }
 
         // Buffer the data
@@ -460,6 +561,22 @@ impl Drop for HlsSink {
     }
 }
 
+/// What a playlist says about a segment besides its length and its name.
+#[derive(Debug, Clone, Copy, Default)]
+struct Marks {
+    /// `#EXT-X-DISCONTINUITY` in front of it.
+    discontinuity: bool,
+    /// `#EXT-X-PROGRAM-DATE-TIME`: nanoseconds since the Unix epoch.
+    date_time: Option<u64>,
+}
+
+/// A segment in the playlist.
+#[derive(Debug, Clone)]
+struct Listed {
+    info: SegmentInfo,
+    marks: Marks,
+}
+
 /// HLS sink statistics.
 #[derive(Debug, Clone)]
 pub struct HlsStats {
@@ -499,13 +616,26 @@ mod tests {
 
     #[test]
     fn test_media_playlist_generation() {
-        let config = HlsConfig::default();
+        // Somewhere of its own: the sink writes its playlist when it is
+        // dropped, and that used to be the directory the tests ran in.
+        let dir = tempfile::tempdir().unwrap();
+        let config = HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let listed = |info| Listed {
+            info,
+            marks: Marks::default(),
+        };
         let sink = HlsSink {
             config,
-            segment_writer: SegmentWriter::new(PathBuf::from("/tmp"), "seg", "ts").unwrap(),
+            segment_writer: SegmentWriter::new(dir.path().to_path_buf(), "seg", "ts").unwrap(),
             boundary_detector: SegmentBoundaryDetector::new(6.0),
+            open: Marks::default(),
+            discontinuity_sequence: 0,
+            date_anchor: None,
             segments: VecDeque::from([
-                SegmentInfo {
+                listed(SegmentInfo {
                     sequence: 1,
                     duration: 6.0,
                     filename: "segment_000001.ts".to_string(),
@@ -513,8 +643,8 @@ mod tests {
                     start_pts: 0,
                     end_pts: 6_000_000_000,
                     starts_with_keyframe: true,
-                },
-                SegmentInfo {
+                }),
+                listed(SegmentInfo {
                     sequence: 2,
                     duration: 6.0,
                     filename: "segment_000002.ts".to_string(),
@@ -522,7 +652,7 @@ mod tests {
                     start_pts: 6_000_000_000,
                     end_pts: 12_000_000_000,
                     starts_with_keyframe: true,
-                },
+                }),
             ]),
             current_buffer: Vec::new(),
             current_pts: 0,
@@ -571,7 +701,9 @@ mod tests {
 
     #[test]
     fn test_master_playlist_generation() {
+        let dir = tempfile::tempdir().unwrap();
         let config = HlsConfig {
+            output_dir: dir.path().to_path_buf(),
             variants: vec![
                 HlsVariant::new("1080p", 5_000_000)
                     .with_resolution(1920, 1080)
@@ -585,8 +717,11 @@ mod tests {
 
         let sink = HlsSink {
             config,
-            segment_writer: SegmentWriter::new(PathBuf::from("/tmp"), "seg", "ts").unwrap(),
+            segment_writer: SegmentWriter::new(dir.path().to_path_buf(), "seg", "ts").unwrap(),
             boundary_detector: SegmentBoundaryDetector::new(6.0),
+            open: Marks::default(),
+            discontinuity_sequence: 0,
+            date_anchor: None,
             segments: VecDeque::new(),
             current_buffer: Vec::new(),
             current_pts: 0,
@@ -616,5 +751,247 @@ mod tests {
         assert_eq!(parsed.variants[0].bandwidth, 5_000_000);
         assert_eq!(parsed.variants[0].resolution, Some((1920, 1080)));
         assert_eq!(parsed.variants[1].codecs, ["avc1.64001f", "mp4a.40.2"]);
+    }
+
+    // ---- #355 ---------------------------------------------------------
+
+    use crate::buffer::MemoryHandle;
+    use crate::clock::ClockTime;
+    use crate::elements::streaming::m3u8::{self, MediaPlaylist, Playlist};
+    use crate::memory::SharedArena;
+    use crate::metadata::Metadata;
+
+    /// A sink writing one-second segments into `dir`, keeping them all.
+    fn sink_in(dir: &tempfile::TempDir, config: HlsConfig) -> HlsSink {
+        HlsSink::new(HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 1.0,
+            playlist_length: 0,
+            ..config
+        })
+        .unwrap()
+    }
+
+    /// Feed `sink` ten buffers a second from `from_ms` for `count` buffers,
+    /// every tenth a keyframe; `first` is put on the first one's metadata.
+    fn feed(sink: &mut HlsSink, from_ms: u64, count: u64, first: impl Fn(Metadata) -> Metadata) {
+        let arena = SharedArena::new(64, 4).unwrap();
+        for n in 0..count {
+            let mut metadata =
+                Metadata::from_sequence(n).with_pts(ClockTime::from_millis(from_ms + n * 100));
+            if n % 10 == 0 {
+                metadata = metadata.keyframe();
+            }
+            if n == 0 {
+                metadata = first(metadata);
+            }
+            let slot = arena.acquire().unwrap();
+            sink.consume(&Buffer::new(MemoryHandle::with_len(slot, 64), metadata))
+                .unwrap();
+            arena.reclaim();
+        }
+    }
+
+    /// The playlist `sink` leaves behind, as the parser next door reads it.
+    fn written(mut sink: HlsSink, dir: &tempfile::TempDir) -> MediaPlaylist {
+        sink.finalize().unwrap();
+        let text = std::fs::read_to_string(dir.path().join("playlist.m3u8")).unwrap();
+        match m3u8::parse(&text).unwrap() {
+            Playlist::Media(playlist) => playlist,
+            Playlist::Master(_) => panic!("a media playlist"),
+        }
+    }
+
+    /// Every segment's length says what is in it — the last one too. It
+    /// used to end at its last buffer's *start*, so every stream's final
+    /// `EXTINF` was one frame short: `…1.000, 1.000, 0.900`.
+    #[test]
+    fn the_last_segment_is_as_long_as_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = sink_in(&dir, HlsConfig::default());
+        feed(&mut sink, 0, 30, |m| m);
+        let playlist = written(sink, &dir);
+        let lengths: Vec<f64> = playlist.segments.iter().map(|s| s.duration).collect();
+        assert_eq!(lengths, [1.0, 1.0, 1.0]);
+        assert!(playlist.end_list);
+
+        // A buffer that says how long it lasts is believed over the step
+        // between the two before it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = sink_in(&dir, HlsConfig::default());
+        feed(&mut sink, 0, 10, |m| m);
+        feed(&mut sink, 1_000, 1, |m| {
+            m.with_duration(ClockTime::from_millis(250))
+        });
+        let playlist = written(sink, &dir);
+        let lengths: Vec<f64> = playlist.segments.iter().map(|s| s.duration).collect();
+        assert_eq!(lengths, [1.0, 0.25]);
+    }
+
+    /// A break in the timeline starts a segment and is written as one.
+    /// Two kinds: a buffer the source flagged `DISCONT`, and one that is
+    /// simply an hour behind the last — which, measured as this segment's
+    /// length, was a negative number that nothing cut on until the new
+    /// timeline had caught up with the old.
+    #[test]
+    fn a_break_in_the_stream_is_a_discontinuity_in_the_playlist() {
+        let stream = |sink: &mut HlsSink| {
+            feed(sink, 0, 15, |m| m);
+            // Flagged, mid-segment, and far ahead.
+            feed(sink, 3_600_000, 10, Metadata::discont);
+            // Unflagged, and back to the top.
+            feed(sink, 0, 12, |m| m);
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = sink_in(&dir, HlsConfig::default());
+        stream(&mut sink);
+        let playlist = written(sink, &dir);
+        let segments: Vec<(f64, bool)> = playlist
+            .segments
+            .iter()
+            .map(|s| (s.duration, s.discontinuity))
+            .collect();
+        assert_eq!(
+            segments,
+            [
+                (1.0, false),
+                // Cut short by the break, and as long as what it holds —
+                // not an hour, and not less than nothing.
+                (0.5, false),
+                (1.0, true),
+                (1.0, true),
+                (0.2, false),
+            ]
+        );
+        assert_eq!(playlist.discontinuity_sequence, 0);
+
+        // Switched off, the segments are the same ones and the playlist
+        // does not say why.
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = sink_in(
+            &dir,
+            HlsConfig {
+                enable_discontinuity: false,
+                ..Default::default()
+            },
+        );
+        stream(&mut sink);
+        let playlist = written(sink, &dir);
+        assert_eq!(playlist.segments.len(), 5);
+        assert!(playlist.segments.iter().all(|s| !s.discontinuity));
+    }
+
+    /// A step back that is interleave — sound a little behind picture — is
+    /// not a break.
+    #[test]
+    fn a_small_step_back_is_not_a_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = sink_in(&dir, HlsConfig::default());
+        feed(&mut sink, 0, 8, |m| m);
+        feed(&mut sink, 500, 1, |m| m);
+        feed(&mut sink, 800, 12, |m| m);
+        let playlist = written(sink, &dir);
+        assert!(playlist.segments.iter().all(|s| !s.discontinuity));
+        assert_eq!(playlist.segments.len(), 2);
+    }
+
+    /// In a live window the tag leaves with its segment, and the playlist
+    /// counts the ones that have gone.
+    #[test]
+    fn discontinuities_that_left_the_window_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = HlsSink::new(HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 1.0,
+            playlist_length: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        // Four timelines of one segment each: three breaks.
+        for timeline in 0..4u64 {
+            feed(&mut sink, timeline * 100_000, 10, Metadata::discont);
+        }
+        // Listed while live: the last two finished segments, the second and
+        // third timelines'. The first break's tag is in the window still —
+        // it is on the second timeline's segment — so none has left.
+        let live = |sink: &HlsSink| match m3u8::parse(&sink.generate_media_playlist()).unwrap() {
+            Playlist::Media(playlist) => playlist,
+            Playlist::Master(_) => unreachable!(),
+        };
+        let playlist = live(&sink);
+        assert_eq!(playlist.media_sequence, 2);
+        assert_eq!(playlist.discontinuity_sequence, 0);
+        assert!(playlist.segments.iter().all(|s| s.discontinuity));
+
+        // Two more timelines push two tagged segments out.
+        for timeline in 4..6u64 {
+            feed(&mut sink, timeline * 100_000, 10, Metadata::discont);
+        }
+        let playlist = live(&sink);
+        assert_eq!(playlist.media_sequence, 4);
+        assert_eq!(playlist.discontinuity_sequence, 2);
+    }
+
+    /// Dated segments: the first by the wall clock when it began, the rest
+    /// by how far their timestamps are from it — and the wall clock again
+    /// after a break, where timestamps say nothing about elapsed time.
+    #[test]
+    fn segments_are_dated_from_the_wall_clock_and_the_timestamps() {
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = sink_in(
+            &dir,
+            HlsConfig {
+                program_date_time: true,
+                ..Default::default()
+            },
+        );
+        let before = now();
+        feed(&mut sink, 5_000, 30, |m| m);
+        let between = now();
+        feed(&mut sink, 900_000, 10, Metadata::discont);
+        let after = now();
+        let playlist = written(sink, &dir);
+
+        // In milliseconds, which is what the tag is written to (and the
+        // reader goes through a float, so the last digits of a nanosecond
+        // count are not to be compared).
+        let ms = |ns: u64| (ns + 500_000) / 1_000_000;
+        let dates: Vec<u64> = playlist
+            .segments
+            .iter()
+            .map(|s| ms(s.program_date_time.expect("every segment is dated")))
+            .collect();
+        assert_eq!(dates.len(), 4);
+        assert!(
+            (before / 1_000_000..=ms(between)).contains(&dates[0]),
+            "{dates:?}"
+        );
+        // A second of stream is a second of date, however fast it was fed.
+        assert_eq!(dates[1] - dates[0], 1_000);
+        assert_eq!(dates[2] - dates[0], 2_000);
+        // The break is dated when it happened, not fifteen minutes on.
+        assert!(
+            (between / 1_000_000..=ms(after)).contains(&dates[3]),
+            "{dates:?}"
+        );
+
+        // Not asked for, not written.
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = sink_in(&dir, HlsConfig::default());
+        feed(&mut sink, 0, 10, |m| m);
+        let playlist = written(sink, &dir);
+        assert!(
+            playlist
+                .segments
+                .iter()
+                .all(|s| s.program_date_time.is_none())
+        );
     }
 }

@@ -47,7 +47,7 @@ Always available:
 | `unixsrc` / `unixsink` | `UnixSrc`/`UnixSink` | `path` (req), `listen` (bool), `timeout-ms`; src: `buffer-size` |
 | `multicastsrc` / `multicastsink` | `UdpMulticastSrc`/`Sink` | `group` (req), `port` (req); src: `buffer-size`, `timeout-ms`; sink: `ttl`, `loopback` |
 | `ipcsrc` / `ipcsink` | `IpcSrc`/`IpcSink` | `path` (req); sink: `capacity` |
-| `hlssink` | `HlsSink` | `location` (dir), `target-duration` (s), `playlist-length`, `playlist-name`, `segment-prefix`, `vod` (bool) |
+| `hlssink` | `HlsSink` | `location` (dir), `target-duration` (s), `playlist-length`, `playlist-name`, `segment-prefix`, `vod` (bool), `discontinuity` (bool, default true), `program-date-time` (bool) |
 | `dashsink` | `DashSink` | `location` (dir), `segment-duration` (s), `segment-window`, `manifest-name`, `segment-prefix`, `live` (bool) |
 
 Feature-gated:
@@ -581,7 +581,7 @@ Not feature-gated (pure Rust).
 
 | Element | Description |
 |---------|-------------|
-| `HlsSink` | HLS: MPEG-TS segments + M3U8 playlists; live (sliding window) or VOD; multi-variant master playlist for ABR (`HlsVariant`). **A segment starts on a buffer flagged `SYNC_POINT`** once the target duration is reached — feed it `TsMuxElement`, which flags the buffers that open with a video keyframe and writes PAT/PMT ahead of them, and set the encoder's keyframe interval to divide the segment duration. With no sync points it force-cuts at twice the target and warns. `examples/25_hls_output.rs` is the whole pipeline |
+| `HlsSink` | HLS: MPEG-TS segments + M3U8 playlists; live (sliding window) or VOD; multi-variant master playlist for ABR (`HlsVariant`). **A segment starts on a buffer flagged `SYNC_POINT`** once the target duration is reached — feed it `TsMuxElement`, which flags the buffers that open with a video keyframe and writes PAT/PMT ahead of them, and set the encoder's keyframe interval to divide the segment duration. With no sync points it force-cuts at twice the target and warns. **A break in the timeline** — a buffer flagged `DISCONT`, or a timestamp more than a segment behind the last — starts a segment whatever its length and is written as `#EXT-X-DISCONTINUITY` (`HlsConfig::enable_discontinuity`, on by default), with `EXT-X-DISCONTINUITY-SEQUENCE` counting the ones that have left a live window. `HlsConfig::program_date_time` (factory: `program-date-time`) writes `#EXT-X-PROGRAM-DATE-TIME` on every segment, which is what a client measures live latency from. `examples/25_hls_output.rs` is the whole pipeline |
 | `DashSink` | MPEG-DASH: fragmented MP4 + MPD manifest; live or static; adaptation sets with multiple representations. Cuts on `SYNC_POINT` like `HlsSink`; an initialization segment arriving in band is the buffer flagged `HEADER` (or call `write_init_segment`). **There is no fMP4 muxer in the tree**, so nothing here produces its input yet |
 | `SegmentWriter` / `SegmentBoundaryDetector` | Keyframe-aligned segmentation helpers shared by both |
 

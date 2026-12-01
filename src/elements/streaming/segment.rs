@@ -113,11 +113,6 @@ impl SegmentWriter {
         }
     }
 
-    /// Mark that the current segment contains a keyframe.
-    pub fn mark_keyframe(&mut self) {
-        self.has_keyframe = true;
-    }
-
     /// Finalize the current segment.
     ///
     /// Returns segment info if a segment was finalized.
@@ -207,6 +202,11 @@ pub struct SegmentBoundaryDetector {
     segment_start_pts: i64,
     /// Last seen PTS.
     last_pts: i64,
+    /// How long a buffer lasts, as far as the stream has shown: the last
+    /// forward step between two of them.
+    last_step: i64,
+    /// How long the last buffer says it lasts, when it says.
+    last_duration: Option<i64>,
     /// Whether we've seen any data.
     started: bool,
 }
@@ -224,6 +224,8 @@ impl SegmentBoundaryDetector {
             max_duration: target_duration * 2.0, // Force cut at 200% of target
             segment_start_pts: 0,
             last_pts: 0,
+            last_step: 0,
+            last_duration: None,
             started: false,
         }
     }
@@ -236,6 +238,8 @@ impl SegmentBoundaryDetector {
             max_duration,
             segment_start_pts: 0,
             last_pts: 0,
+            last_step: 0,
+            last_duration: None,
             started: false,
         }
     }
@@ -253,11 +257,27 @@ impl SegmentBoundaryDetector {
     pub fn should_cut(&mut self, pts: i64, is_keyframe: bool) -> bool {
         if !self.started {
             self.segment_start_pts = pts;
+            self.last_pts = pts;
             self.started = true;
             return false; // First frame, don't cut yet
         }
 
-        self.last_pts = pts;
+        // A timestamp far behind the last one is another timeline, not this
+        // segment going on (#355). Measured against the segment's start it
+        // is a negative duration, and nothing here would cut again until
+        // the new timeline had caught up with the old one — an hour, for a
+        // stream that restarts an hour in. The segment ends where it had
+        // got to; `last_pts` is left alone so that `segment_end` still says
+        // where that was.
+        if self.is_break(pts) {
+            return true;
+        }
+
+        if pts > self.last_pts {
+            self.last_step = pts - self.last_pts;
+        }
+        self.last_pts = self.last_pts.max(pts);
+        self.last_duration = None;
 
         let duration_ns = pts - self.segment_start_pts;
         let duration = duration_ns as f64 / 1_000_000_000.0;
@@ -288,6 +308,40 @@ impl SegmentBoundaryDetector {
     /// Call this after cutting a segment to reset the detector.
     pub fn segment_cut(&mut self, pts: i64) {
         self.segment_start_pts = pts;
+        self.last_pts = pts;
+        self.last_duration = None;
+        self.started = true;
+    }
+
+    /// Whether `pts` cannot belong to the segment being written: it is more
+    /// than a target duration *behind* the last timestamp seen.
+    ///
+    /// Streams interleave — audio a little behind video is the ordinary
+    /// case — so a step back is not by itself a break. A step back longer
+    /// than a whole segment is: the source restarted, or was switched.
+    pub fn is_break(&self, pts: i64) -> bool {
+        self.started && (self.last_pts - pts) as f64 / 1_000_000_000.0 > self.target_duration
+    }
+
+    /// Say how long the buffer just offered to [`should_cut`](Self::should_cut)
+    /// lasts, when it states a duration.
+    pub fn note_duration(&mut self, duration_ns: i64) {
+        if duration_ns > 0 {
+            self.last_duration = Some(duration_ns);
+        }
+    }
+
+    /// Where the segment being written ends, in nanoseconds: the end of the
+    /// last buffer in it, not its start.
+    ///
+    /// A cut at a buffer that continues the stream ends the segment at that
+    /// buffer's PTS, exactly. At the end of the stream, and at a break,
+    /// there is no such buffer — and "the last PTS seen" leaves the last
+    /// frame out of the duration, so every stream's final `EXTINF` was a
+    /// frame short. The last buffer's own duration is used when it states
+    /// one, else the step between the two before it.
+    pub fn segment_end(&self) -> i64 {
+        self.last_pts + self.last_duration.unwrap_or(self.last_step)
     }
 
     /// Get the current segment duration in seconds.
@@ -308,6 +362,8 @@ impl SegmentBoundaryDetector {
     pub fn reset(&mut self) {
         self.segment_start_pts = 0;
         self.last_pts = 0;
+        self.last_step = 0;
+        self.last_duration = None;
         self.started = false;
     }
 }
@@ -394,5 +450,40 @@ mod tests {
         assert_eq!(info.sequence, 1);
         assert_eq!(info.duration, 6.0);
         assert!(info.starts_with_keyframe);
+    }
+
+    /// A timestamp a long way behind the last one ends the segment (#355):
+    /// measured against the segment's start it is a negative length, and
+    /// nothing used to cut until the new timeline caught up with the old.
+    #[test]
+    fn a_timeline_that_goes_back_ends_the_segment() {
+        let second = 1_000_000_000i64;
+        let mut detector = SegmentBoundaryDetector::new(2.0);
+        detector.segment_cut(3_600 * second);
+        for n in 1..=5 {
+            assert!(!detector.should_cut(3_600 * second + n * second / 10, false));
+        }
+        // A little behind is interleave.
+        assert!(!detector.is_break(3_600 * second));
+        assert!(!detector.should_cut(3_600 * second + second / 5, false));
+        // An hour behind is not.
+        assert!(detector.is_break(0));
+        assert!(
+            detector.should_cut(0, false),
+            "not a keyframe, and still a cut"
+        );
+        // The segment ends where it had got to: its last buffer, and one
+        // buffer's worth past it.
+        assert_eq!(detector.segment_end(), 3_600 * second + 6 * second / 10);
+        // A stated duration is believed over the step.
+        detector.note_duration(second / 4);
+        assert_eq!(
+            detector.segment_end(),
+            3_600 * second + second / 2 + second / 4
+        );
+        // And the new segment starts clean.
+        detector.segment_cut(0);
+        assert!(!detector.is_break(0));
+        assert!(!detector.should_cut(second / 10, false));
     }
 }

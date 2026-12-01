@@ -758,9 +758,57 @@ pub fn parse_date_time(text: &str) -> Option<u64> {
     (nanos >= 0.0).then_some(nanos as u64)
 }
 
+/// The reverse of [`parse_date_time`]: nanoseconds since the Unix epoch as
+/// `2026-11-30T12:34:56.789Z` — UTC, to the millisecond, which is what
+/// `EXT-X-PROGRAM-DATE-TIME` is written with.
+pub fn format_date_time(unix_ns: u64) -> String {
+    let millis = unix_ns / 1_000_000;
+    let (days, of_day) = ((millis / 86_400_000) as i64, millis % 86_400_000);
+
+    // The civil date from days since the epoch (Howard Hinnant's algorithm,
+    // the other way round).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        of_day / 3_600_000,
+        of_day / 60_000 % 60,
+        of_day / 1_000 % 60,
+        of_day % 1_000
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `HlsSink` writes, `parse_date_time` reads back — across a leap
+    /// day, a year's end and the epoch itself.
+    #[test]
+    fn a_date_time_is_written_the_way_it_is_read() {
+        assert_eq!(format_date_time(0), "1970-01-01T00:00:00.000Z");
+        for text in [
+            "2024-02-29T23:59:59.999Z",
+            "2026-12-01T12:34:56.789Z",
+            "1999-12-31T00:00:00.001Z",
+            "2000-03-01T06:07:08.090Z",
+            "2100-01-01T00:00:00.000Z",
+        ] {
+            let ns = parse_date_time(text).unwrap();
+            // The reader goes through a float; to the millisecond is what
+            // the tag carries.
+            let ns = (ns + 500_000) / 1_000_000 * 1_000_000;
+            assert_eq!(format_date_time(ns), text);
+        }
+    }
 
     fn media(text: &str) -> MediaPlaylist {
         match parse(text).unwrap() {
