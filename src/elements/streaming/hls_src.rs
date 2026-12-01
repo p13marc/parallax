@@ -1482,6 +1482,11 @@ type MapKey = (String, Option<(u64, u64)>);
 /// than this is not one.
 const MAX_INIT_SEGMENT: usize = 16 * 1024 * 1024;
 
+/// How far into an answer a segment's byte range is looked for when the
+/// server sent the whole resource instead of the range. Past this the
+/// segment fails: every segment would cost the file up to it.
+const MAX_RANGE_SKIP: u64 = 32 * 1024 * 1024;
+
 enum Part {
     Data(Bytes),
     /// The segment arrived whole.
@@ -1550,16 +1555,59 @@ impl SegmentJob {
                 }
             }
         };
+        // A range is a request (#371). A server, or a cache in front of
+        // one, may answer with the whole resource instead — 200, not 206 —
+        // and forwarded as it came that is the whole file once per segment
+        // that names a piece of it. So the range is cut out of whatever the
+        // answer is: `skip` bytes are let go by, and at most `left` are
+        // forwarded, which also holds a 206 to the length that was asked
+        // for.
+        let (mut skip, mut left) = match self.byte_range {
+            Some((len, offset)) if response.status() != 206 => (offset, Some(len)),
+            Some((len, _)) => (0, Some(len)),
+            None => (0, None),
+        };
+        if skip > MAX_RANGE_SKIP {
+            // Reading up to each segment from the top of the file is the
+            // file downloaded once per segment.
+            let _ = parts.send(Part::Failed(format!(
+                "{what}: its byte range was not honoured (status {}), and it starts \
+                 {skip} bytes in",
+                response.status()
+            )));
+            return;
+        }
+        let mut forwarded = false;
         // From here on the segment has begun, and may already be on its way
         // downstream, so a failure cannot be retried from the first byte
         // without sending those bytes twice. It ends the segment where it
         // is, and the forwarder starts the next one discontinuous.
         loop {
             let part = match body_chunk(&mut response, self.timeout).await {
-                Ok(Some(bytes)) => {
+                Ok(Some(mut bytes)) => {
                     self.counters.bytes.add(bytes.len() as u64);
+                    if skip > 0 {
+                        let gone = skip.min(bytes.len() as u64);
+                        let _ = bytes.split_to(gone as usize);
+                        skip -= gone;
+                    }
+                    if let Some(left) = &mut left {
+                        bytes.truncate((*left).min(bytes.len() as u64) as usize);
+                        *left -= bytes.len() as u64;
+                    }
+                    if bytes.is_empty() && left != Some(0) {
+                        continue;
+                    }
+                    forwarded |= !bytes.is_empty();
                     Part::Data(bytes)
                 }
+                // The body ended before the range began: the resource is
+                // shorter than the playlist says, and there is nothing of
+                // this segment to play. (One that ends part way through
+                // the range is a short segment, as a short 206 is.)
+                Ok(None) if !forwarded && left.is_some_and(|left| left > 0) => Part::Failed(
+                    format!("{what}: its byte range starts past the end of what the server sent"),
+                ),
                 Ok(None) => {
                     self.counters
                         .segments_fetched
@@ -1570,6 +1618,15 @@ impl SegmentJob {
             };
             let last = !matches!(part, Part::Data(_));
             if parts.send(part).is_err() || last {
+                return;
+            }
+            if left == Some(0) {
+                // All of the range: the rest of the answer, if there is
+                // any, is not this segment's and is not read.
+                self.counters
+                    .segments_fetched
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = parts.send(Part::Done);
                 return;
             }
         }
@@ -5269,6 +5326,121 @@ mod tests {
         );
         // It did ask for the range.
         assert_eq!(ranges.lock().unwrap().as_slice(), [Some(16)]);
+    }
+
+    /// A presentation kept in one file, each segment a byte range of it
+    /// (#371). What is played is the ranges, whatever the server makes of
+    /// being asked for them: honoured; ignored, with the whole file sent
+    /// each time; or honoured at the start only, with the file sent from
+    /// there to its end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_segments_byte_range_is_kept_to_whatever_the_server_sends() {
+        let segments = segments(3);
+        // Something that is no segment's in front, as an init segment or
+        // an index would be.
+        let whole: Vec<u8> = [&[0xEEu8; 48][..], &segments.concat()].concat();
+        let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n");
+        let mut offset = 48;
+        for segment in &segments {
+            playlist.push_str(&format!(
+                "#EXTINF:0.400,\n#EXT-X-BYTERANGE:{}@{offset}\nwhole.ts\n",
+                segment.len()
+            ));
+            offset += segment.len();
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+
+        #[derive(Clone, Copy, Debug)]
+        enum Server {
+            Honours,
+            Ignores,
+            OpenEnded,
+        }
+        for kind in [Server::Honours, Server::Ignores, Server::OpenEnded] {
+            let (file, list) = (whole.clone(), playlist.clone());
+            let lengths: Vec<usize> = segments.iter().map(Vec::len).collect();
+            // By where it starts, not by which request it is: two downloads
+            // are in flight, and they need not arrive in order.
+            let sizes: std::collections::HashMap<usize, usize> = lengths
+                .iter()
+                .scan(48usize, |at, len| {
+                    let start = *at;
+                    *at += len;
+                    Some((start, *len))
+                })
+                .collect();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let log = asked.clone();
+            let server = serve_with(move |request: &Request| match request.path.as_str() {
+                "/v/playlist.m3u8" => Response::ok(list.clone()),
+                "/v/whole.ts" => {
+                    let start = request.range_start.unwrap_or(0) as usize;
+                    log.lock().unwrap().push(request.range_start);
+                    match kind {
+                        Server::Honours => {
+                            Response::status(206, file[start..start + sizes[&start]].to_vec())
+                        }
+                        Server::Ignores => Response::ok(file.clone()),
+                        Server::OpenEnded => Response::status(206, file[start..].to_vec()),
+                    }
+                }
+                _ => Response::not_found(),
+            });
+            let mut src = HlsSrc::open(format!("http://{}/v/playlist.m3u8", server.addr), config())
+                .await
+                .unwrap();
+            let mut played = Played::default();
+            play(&mut src, &mut played, |p| p.ended).await;
+            assert!(played.error.is_none(), "{kind:?}: {:?}", played.error);
+            assert!(
+                played.bytes == segments.concat(),
+                "{kind:?}: {} bytes played, {} in the segments",
+                played.bytes.len(),
+                segments.concat().len()
+            );
+            assert_eq!(src.control().segments_fetched(), 3, "{kind:?}");
+            // The range was asked for each time, in order.
+            let mut starts = asked.lock().unwrap().clone();
+            starts.sort();
+            let expected: Vec<Option<u64>> = lengths
+                .iter()
+                .scan(48u64, |at, len| {
+                    let start = *at;
+                    *at += *len as u64;
+                    Some(Some(start))
+                })
+                .collect();
+            assert_eq!(starts, expected, "{kind:?}");
+        }
+    }
+
+    /// A range that lies past the end of what the server has is a segment
+    /// that is not there — said so, not played as nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_byte_range_past_the_end_of_the_file_fails_the_segment() {
+        let segment = segments(1).remove(0);
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n\
+             #EXTINF:0.400,\n#EXT-X-BYTERANGE:{len}@0\nwhole.ts\n\
+             #EXTINF:0.400,\n#EXT-X-BYTERANGE:{len}@{past}\nwhole.ts\n#EXT-X-ENDLIST\n",
+            len = segment.len(),
+            past = segment.len() * 4
+        );
+        let file = segment.clone();
+        let server = serve_with(move |request: &Request| match request.path.as_str() {
+            "/v/playlist.m3u8" => Response::ok(playlist.clone()),
+            // The whole file, whatever was asked for.
+            "/v/whole.ts" => Response::ok(file.clone()),
+            _ => Response::not_found(),
+        });
+        let mut src = HlsSrc::open(format!("http://{}/v/playlist.m3u8", server.addr), config())
+            .await
+            .unwrap();
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended || p.error.is_some()).await;
+        assert_eq!(played.bytes, segment, "the first one is whole");
+        let error = played.error.expect("on demand, a hole is an error");
+        assert!(error.contains("byte range starts past the end"), "{error}");
     }
 
     /// Without its initialization segment a fragment cannot be read, so a

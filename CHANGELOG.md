@@ -12,6 +12,14 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **`HlsSrc` keeps a segment to its byte range, whatever the server sends**
+  (#371). A segment that is a range of a larger file (`#EXT-X-BYTERANGE`)
+  was forwarded as whatever the request for it brought back — and a server
+  or cache that ignores `Range` brings back the whole file, once per
+  segment. The range is now cut out of the answer: skipped up to, when the
+  answer is a `200`, and never longer than was asked for. A range more than
+  32 MiB into an answer that ignored it fails the segment, and so does one
+  that starts past the end of what the server has.
 - **A URL's user and password no longer appear in errors and element names**
   (#367). `https://user:secret@host/…` is sent as Basic auth, and was quoted
   whole by every message that named the address — `HttpSrc`, `HttpCacheSrc`,
