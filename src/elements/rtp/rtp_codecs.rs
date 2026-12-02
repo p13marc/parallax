@@ -39,12 +39,31 @@ use crate::metadata::{BufferFlags, RtpMeta};
 
 use bytes::Bytes;
 use rtp::codecs::av1::Av1Payloader;
-use rtp::codecs::h264::{H264Packet, H264Payloader};
 use rtp::codecs::h265::HevcPayloader;
 use rtp::codecs::opus::{OpusPacket, OpusPayloader};
 use rtp::codecs::vp8::{Vp8Packet, Vp8Payloader};
 use rtp::codecs::vp9::{Vp9Packet, Vp9Payloader};
 use rtp::packetizer::{Depacketizer, Payloader};
+
+use super::h264_packet::{Assembly, H264Depacketizer, H264Packetizer, Pushed};
+
+/// A buffer's bytes as the `Bytes` the `rtp` crate takes — the bytes
+/// themselves, in the arena, not a copy of them (#381).
+///
+/// Every element that still packetizes through that crate used to copy its
+/// whole input to have a `Bytes` to give. This lends the slot instead: the
+/// clone is of the handle, two atomic increments, and what the heap is asked
+/// for is the few words `Bytes` keeps about an owner — the same whatever
+/// the payload's size.
+fn lend(buffer: &Buffer) -> Bytes {
+    struct Lent(crate::buffer::MemoryHandle);
+    impl AsRef<[u8]> for Lent {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_slice()
+        }
+    }
+    Bytes::from_owner(Lent(buffer.memory().clone()))
+}
 
 /// Default MTU for RTP payloaders.
 const DEFAULT_MTU: usize = 1400;
@@ -108,10 +127,14 @@ fn length_prefixed_has_entry_point(data: &[u8], codec: crate::codec::annexb::Nal
 /// ```
 pub struct RtpH264Depay {
     name: String,
-    /// Mirrors `depacketizer.is_avc`: the keyframe scan needs to know which
-    /// framing it is reading.
+    /// Mirrors the depacketizer's framing: the keyframe scan needs to know
+    /// which it is reading.
     is_avc: bool,
-    depacketizer: H264Packet,
+    depacketizer: H264Depacketizer,
+    /// The NAL units being put together, in the arena slot they leave in.
+    assembly: Assembly,
+    /// Packets dropped as undecodable, for rate-limiting the warning.
+    dropped: u64,
     stats: DepayStats,
     output: OutputArena,
 }
@@ -122,7 +145,9 @@ impl RtpH264Depay {
         Self {
             name: "rtp-h264-depay".into(),
             is_avc: false,
-            depacketizer: H264Packet::default(),
+            depacketizer: H264Depacketizer::default(),
+            assembly: Assembly::default(),
+            dropped: 0,
             stats: DepayStats::default(),
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT)
                 .with_min_slot_size(defaults::VIDEO_ENCODED_SLOT_SIZE)
@@ -132,7 +157,7 @@ impl RtpH264Depay {
 
     /// Set AVC output format (4-byte length prefix instead of Annex B start codes).
     pub fn avc_format(mut self) -> Self {
-        self.depacketizer.is_avc = true;
+        self.depacketizer.avc(true);
         self.is_avc = true;
         self
     }
@@ -161,58 +186,80 @@ impl Element for RtpH264Depay {
     }
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
         self.stats.packets_in += 1;
 
-        match self.depacketizer.depacketize(&payload) {
-            Ok(output) => {
-                if output.is_empty() {
-                    // Fragment not complete yet
-                    return Ok(None);
-                }
-
-                self.stats.frames_out += 1;
-                self.stats.bytes_out += output.len() as u64;
-
-                let mut slot = self.output.acquire(output.len(), "rtph264depay")?;
-                slot.data_mut()[..output.len()].copy_from_slice(output.as_ref());
-
-                let handle = crate::buffer::MemoryHandle::with_len(slot, output.len());
-
-                // Preserve metadata, update format
-                let mut metadata = buffer.metadata().clone();
-                metadata.format = Some(MediaFormat::Video(VideoCodec::H264));
-
-                // Scan every NAL, not just the first (#239). The canonical
-                // keyframe an encoder or RTSP server ships is a STAP-A of
-                // `SPS | PPS | IDR`, so reading only `output[4]` saw the SPS
-                // (type 7), decided "not a keyframe", and left the one access
-                // unit that carries the parameter sets unflagged.
-                let entry_point = if self.is_avc {
-                    length_prefixed_has_entry_point(&output, crate::codec::annexb::NalCodec::H264)
-                } else {
-                    crate::codec::annexb::is_entry_point(
-                        &output,
-                        crate::codec::annexb::NalCodec::H264,
-                    )
-                };
-                metadata.flags = if entry_point {
-                    metadata.flags.insert(BufferFlags::SYNC_POINT)
-                } else {
-                    // The inherited flag came from RtpSrc, which sets
-                    // SYNC_POINT from the RTP *marker* bit — "last packet of an
-                    // access unit", not "keyframe". Carrying it through would
-                    // be worse than saying nothing.
-                    metadata.flags.remove(BufferFlags::SYNC_POINT)
-                };
-
-                Ok(Some(Buffer::new(handle, metadata)))
-            }
-            Err(e) => {
+        // The packet is read where it lies and the NAL unit is written
+        // where it will leave from (#381). A fragment that is not the last
+        // produces nothing; a packet this cannot decode is *dropped*, never
+        // returned as an error — an `Err` out of an element winds the run
+        // down (#191), and one corrupt datagram is not the end of a stream.
+        match self.depacketizer.push(
+            buffer.as_bytes(),
+            &mut self.assembly,
+            &mut self.output,
+            "rtph264depay",
+        )? {
+            Pushed::Complete => {}
+            Pushed::Partial => return Ok(None),
+            Pushed::Dropped(reason) => {
                 self.stats.errors += 1;
-                Err(Error::Element(format!("H.264 depacketize error: {}", e)))
+                self.dropped += 1;
+                if is_power_of_ten(self.dropped) {
+                    tracing::warn!(
+                        "{}: dropping an undecodable H.264 packet ({reason:?}, {} total)",
+                        self.name,
+                        self.dropped
+                    );
+                }
+                return Ok(None);
             }
         }
+
+        // Scan every NAL, not just the first (#239). The canonical
+        // keyframe an encoder or RTSP server ships is a STAP-A of
+        // `SPS | PPS | IDR`, so reading only the first header saw the SPS
+        // (type 7), decided "not a keyframe", and left the one access
+        // unit that carries the parameter sets unflagged.
+        let output = self.assembly.bytes();
+        let entry_point = if self.is_avc {
+            length_prefixed_has_entry_point(output, crate::codec::annexb::NalCodec::H264)
+        } else {
+            crate::codec::annexb::is_entry_point(output, crate::codec::annexb::NalCodec::H264)
+        };
+        let Some((slot, len)) = self.assembly.take() else {
+            return Ok(None);
+        };
+
+        self.stats.frames_out += 1;
+        self.stats.bytes_out += len as u64;
+
+        let handle = crate::buffer::MemoryHandle::with_len(slot, len);
+
+        // Preserve metadata, update format
+        let mut metadata = buffer.metadata().clone();
+        metadata.format = Some(MediaFormat::Video(VideoCodec::H264));
+        metadata.flags = if entry_point {
+            metadata.flags.insert(BufferFlags::SYNC_POINT)
+        } else {
+            // The inherited flag came from RtpSrc, which sets
+            // SYNC_POINT from the RTP *marker* bit — "last packet of an
+            // access unit", not "keyframe". Carrying it through would
+            // be worse than saying nothing.
+            metadata.flags.remove(BufferFlags::SYNC_POINT)
+        };
+
+        Ok(Some(Buffer::new(handle, metadata)))
+    }
+
+    /// A flush or a seek abandons any half-reassembled NAL unit.
+    fn handle_downstream_event(
+        &mut self,
+        event: crate::event::Event,
+    ) -> Option<crate::event::Event> {
+        if matches!(event, crate::event::Event::FlushStart) {
+            self.depacketizer.reset(&mut self.assembly);
+        }
+        Some(event)
     }
 
     fn name(&self) -> &str {
@@ -297,24 +344,48 @@ impl PayStamp {
             slot.data_mut()[offset..offset + packet.len()].copy_from_slice(packet.as_ref());
             offset += packet.len();
         }
+        Ok(self.stamp(
+            slot,
+            packets.iter().map(|packet| packet.len()),
+            input,
+            format,
+            stats,
+        ))
+    }
+
+    /// One buffer per packet over `slot`, which already holds the packets
+    /// back to back at these lengths.
+    fn stamp(
+        &mut self,
+        slot: crate::memory::SharedSlotRef,
+        lens: impl ExactSizeIterator<Item = usize> + Clone,
+        input: &Buffer,
+        format: MediaFormat,
+        stats: &mut PayStats,
+    ) -> Output {
+        let count = lens.len();
+        if count == 0 {
+            return Output::None;
+        }
+        let total: usize = lens.clone().sum();
         let whole = crate::buffer::MemoryHandle::with_len(slot, total);
 
         let ts = RtpMeta::clock_to_timestamp(input.metadata().pts, self.clock_rate);
-        let last = packets.len() - 1;
-        let mut out = Vec::with_capacity(packets.len());
+        let last = count - 1;
+        let mut out = Vec::with_capacity(count);
         let mut offset = 0;
-        for (i, packet) in packets.iter().enumerate() {
+        for (i, len) in lens.enumerate() {
             let mut metadata = input.metadata().clone();
             metadata.format = Some(format.clone());
             metadata.rtp = Some(RtpMeta::new(self.next_seq, ts, 0, 0, i == last));
             self.next_seq = self.next_seq.wrapping_add(1);
-            out.push(Buffer::new(whole.slice(offset, packet.len()), metadata));
-            offset += packet.len();
+            out.push(Buffer::new(whole.slice(offset, len), metadata));
+            offset += len;
         }
 
-        stats.packets_out += packets.len() as u64;
+        stats.packets_out += count as u64;
         stats.bytes_out += total as u64;
-        Ok(Output::Multiple(out))
+        Output::Multiple(out)
     }
 }
 
@@ -342,7 +413,10 @@ pub struct RtpH264Pay {
     name: String,
     /// Per-packet RTP header stamping (#218).
     stamp: PayStamp,
-    payloader: H264Payloader,
+    packetizer: H264Packetizer,
+    /// The lengths of one access unit's packets, kept between calls so
+    /// that listing them asks the heap for nothing.
+    lens: Vec<usize>,
     mtu: usize,
     stats: PayStats,
     output: OutputArena,
@@ -354,7 +428,8 @@ impl RtpH264Pay {
         Self {
             name: "rtp-h264-pay".into(),
             stamp: PayStamp::new(VIDEO_CLOCK_RATE),
-            payloader: H264Payloader::default(),
+            packetizer: H264Packetizer::default(),
+            lens: Vec::new(),
             mtu: DEFAULT_MTU,
             stats: PayStats::default(),
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT)
@@ -394,23 +469,38 @@ impl Transform for RtpH264Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
         self.stats.frames_in += 1;
-
-        match self.payloader.payload(self.mtu, &payload) {
-            Ok(packets) => self.stamp.emit(
-                &packets,
-                &buffer,
-                MediaFormat::Rtp(RtpFormat::H264),
-                &mut self.output,
-                &mut self.stats,
-                "rtph264pay",
-            ),
-            Err(e) => {
-                self.stats.errors += 1;
-                Err(Error::Element(format!("H.264 packetize error: {}", e)))
-            }
+        let access_unit = buffer.as_bytes();
+        if access_unit.is_empty() || self.mtu == 0 {
+            return Ok(Output::None);
         }
+
+        // The slot first, sized for the most this access unit can come to:
+        // with none to be had nothing has been packetized, and the
+        // parameter sets the packetizer is holding are still held. Then the
+        // packets are written into it from the access unit where it lies
+        // (#381) — no copy of the input, and no packet built anywhere but
+        // where it leaves from.
+        let bound = H264Packetizer::bound(access_unit.len(), self.mtu);
+        let mut slot = self.output.acquire(bound, "rtph264pay")?;
+        self.lens.clear();
+        let packetized = self.packetizer.packetize(
+            self.mtu,
+            access_unit,
+            &mut slot.data_mut()[..bound],
+            &mut self.lens,
+        );
+        if let Err(e) = packetized {
+            self.stats.errors += 1;
+            return Err(e);
+        }
+        Ok(self.stamp.stamp(
+            slot,
+            self.lens.iter().copied(),
+            &buffer,
+            MediaFormat::Rtp(RtpFormat::H264),
+            &mut self.stats,
+        ))
     }
 
     /// A payloader accepts the codec it packetizes and emits RTP (#218).
@@ -461,6 +551,8 @@ pub struct RtpH265Depay {
     name: String,
     /// parallax's own (#240) — the `rtp` crate's returns the payload verbatim.
     depacketizer: super::h265_depacket::H265Depacketizer,
+    /// The NAL units being put together, in the arena slot they leave in.
+    assembly: Assembly,
     stats: DepayStats,
     output: OutputArena,
     /// Rate-limits the drop warning, on the ladder the executor's shed
@@ -474,6 +566,7 @@ impl RtpH265Depay {
         Self {
             name: "rtp-h265-depay".into(),
             depacketizer: super::h265_depacket::H265Depacketizer::new(),
+            assembly: Assembly::default(),
             stats: DepayStats::default(),
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT)
                 .with_min_slot_size(defaults::VIDEO_ENCODED_SLOT_SIZE)
@@ -523,10 +616,15 @@ impl Element for RtpH265Depay {
         // cannot decode is *dropped*, never returned as an error. An `Err` out
         // of a transform kills the element task and winds the run down (#191),
         // so one corrupt datagram would end a live stream.
-        let output = match self.depacketizer.push(buffer.as_bytes()) {
-            Ok(Some(output)) => output,
-            Ok(None) => return Ok(None),
-            Err(reason) => {
+        match self.depacketizer.push(
+            buffer.as_bytes(),
+            &mut self.assembly,
+            &mut self.output,
+            "rtph265depay",
+        )? {
+            Pushed::Complete => {}
+            Pushed::Partial => return Ok(None),
+            Pushed::Dropped(reason) => {
                 self.stats.errors += 1;
                 self.dropped += 1;
                 if is_power_of_ten(self.dropped) {
@@ -538,26 +636,27 @@ impl Element for RtpH265Depay {
                 }
                 return Ok(None);
             }
-        };
-
-        self.stats.frames_out += 1;
-        self.stats.bytes_out += output.len() as u64;
-
-        let mut slot = self.output.acquire(output.len(), "rtph265depay")?;
-        slot.data_mut()[..output.len()].copy_from_slice(&output);
-
-        let handle = crate::buffer::MemoryHandle::with_len(slot, output.len());
-
-        let mut metadata = buffer.metadata().clone();
-        metadata.format = Some(MediaFormat::Video(VideoCodec::H265));
+        }
 
         // H.265 had no keyframe detection at all (#239), and inherited
         // a SYNC_POINT that RtpSrc set from the RTP marker bit — which
         // means "end of access unit", not "keyframe".
-        metadata.flags = if crate::codec::annexb::is_entry_point(
-            &output,
+        let entry_point = crate::codec::annexb::is_entry_point(
+            self.assembly.bytes(),
             crate::codec::annexb::NalCodec::H265,
-        ) {
+        );
+        let Some((slot, len)) = self.assembly.take() else {
+            return Ok(None);
+        };
+
+        self.stats.frames_out += 1;
+        self.stats.bytes_out += len as u64;
+
+        let handle = crate::buffer::MemoryHandle::with_len(slot, len);
+
+        let mut metadata = buffer.metadata().clone();
+        metadata.format = Some(MediaFormat::Video(VideoCodec::H265));
+        metadata.flags = if entry_point {
             metadata.flags.insert(BufferFlags::SYNC_POINT)
         } else {
             metadata.flags.remove(BufferFlags::SYNC_POINT)
@@ -572,7 +671,7 @@ impl Element for RtpH265Depay {
         event: crate::event::Event,
     ) -> Option<crate::event::Event> {
         if matches!(event, crate::event::Event::FlushStart) {
-            self.depacketizer.reset();
+            self.depacketizer.reset(&mut self.assembly);
         }
         Some(event)
     }
@@ -643,7 +742,7 @@ impl Transform for RtpH265Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
+        let payload = lend(&buffer);
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -736,7 +835,7 @@ impl Element for RtpVp8Depay {
     }
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
+        let payload = lend(&buffer);
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
@@ -843,7 +942,7 @@ impl Transform for RtpVp8Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
+        let payload = lend(&buffer);
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -936,7 +1035,7 @@ impl Element for RtpVp9Depay {
     }
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
+        let payload = lend(&buffer);
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
@@ -1041,7 +1140,7 @@ impl Transform for RtpVp9Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
+        let payload = lend(&buffer);
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -1134,7 +1233,7 @@ impl Element for RtpOpusDepay {
     }
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
+        let payload = lend(&buffer);
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
@@ -1240,7 +1339,7 @@ impl Transform for RtpOpusPay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
+        let payload = lend(&buffer);
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -1349,7 +1448,7 @@ impl Transform for RtpAv1Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = Bytes::copy_from_slice(buffer.as_bytes());
+        let payload = lend(&buffer);
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -1525,7 +1624,7 @@ mod tests {
     fn test_h264_depay_creation() {
         let depay = RtpH264Depay::new();
         assert_eq!(Element::name(&depay), "rtp-h264-depay");
-        assert!(!depay.depacketizer.is_avc);
+        assert!(!depay.is_avc);
     }
 
     /// Opus pay -> depay round-trip: one frame per packet (RFC 7587), the
@@ -1646,7 +1745,7 @@ mod tests {
     #[test]
     fn test_h264_depay_avc_format() {
         let depay = RtpH264Depay::new().avc_format();
-        assert!(depay.depacketizer.is_avc);
+        assert!(depay.is_avc);
     }
 
     #[test]

@@ -475,6 +475,38 @@ impl Measured {
         self.heap.bytes as f64 / self.payload.max(1) as f64
     }
 
+    /// Hold an element that returns several buffers per call to what that
+    /// costs and nothing more: the list they are returned in.
+    ///
+    /// `Output::Multiple` is a `Vec<Buffer>`, so a payloader that makes
+    /// forty packets of a keyframe asks the heap for forty handles' room.
+    /// That is bookkeeping per *buffer*, not payload — but against packets
+    /// of a kilobyte it is no small share, and `PAYLOAD_FREE` would call it
+    /// a copy. So the claim is made exactly: not one byte more than a handle
+    /// for each buffer that came out.
+    fn handles_only(&self) {
+        let handle = std::mem::size_of::<parallax::buffer::Buffer>() as u64;
+        let mean = (self.payload / self.buffers.max(1)).max(1);
+        self.row(
+            handle as f64 / mean as f64,
+            "(one handle per buffer: the list they are returned in)",
+        );
+        assert!(
+            self.buffers > 0,
+            "{}: nothing came out to measure",
+            self.name
+        );
+        assert!(
+            self.heap.bytes <= self.buffers * handle,
+            "{}: {} heap bytes for {} buffers — more than the {} a list of their handles takes; \
+             something of the payload is going through the heap",
+            self.name,
+            self.heap.bytes,
+            self.buffers,
+            self.buffers * handle
+        );
+    }
+
     /// Print the row, and hold it to `budget` (a heap share).
     fn within(&self, budget: f64, debt: &str) {
         self.row(budget, debt);
@@ -890,21 +922,15 @@ mod heap_share {
         decoded.hold(super::PAYLOAD_FREE);
     }
 
+    /// The packets of `units` as `pay` makes them, in buffers of this
+    /// harness's own: the payloader's would pin its arena while they wait.
     #[cfg(feature = "rtp")]
-    #[test]
-    fn rtp_h264_heap_share() {
-        use parallax::element::{Element, Output, Transform};
-        use parallax::elements::rtp::{RtpH264Depay, RtpH264Pay};
+    fn packets_of(pay: &mut dyn parallax::element::Transform, units: Vec<Buffer>) -> Vec<Buffer> {
+        use parallax::element::Output;
 
-        let mut pay = RtpH264Pay::new();
-        let paid = steady("RtpH264Pay", access_units(100), 30, |unit| {
-            many(pay.transform(unit).unwrap())
-        });
-
-        let mut again = RtpH264Pay::new();
         let mut packets: Vec<(Vec<u8>, Metadata)> = Vec::new();
-        for unit in access_units(100) {
-            let out = match again.transform(unit).unwrap() {
+        for unit in units {
+            let out = match pay.transform(unit).unwrap() {
                 Output::None => Vec::new(),
                 Output::Single(buffer) => vec![buffer],
                 Output::Multiple(buffers) => buffers,
@@ -915,23 +941,77 @@ mod heap_share {
         }
         let largest = packets.iter().map(|(p, _)| p.len()).max().unwrap();
         let arena = SharedArena::new(largest, packets.len()).unwrap();
-        let input: Vec<Buffer> = packets
+        packets
             .into_iter()
             .map(|(packet, metadata)| {
                 let mut slot = arena.acquire().unwrap();
                 slot.data_mut()[..packet.len()].copy_from_slice(&packet);
                 Buffer::new(MemoryHandle::with_len(slot, packet.len()), metadata)
             })
-            .collect();
+            .collect()
+    }
+
+    /// RTP, both ways. A packet is a few header bytes and a run of the
+    /// access unit, and a NAL unit is a start code and the runs of some
+    /// packets: there is nothing here to build anywhere but in the slot it
+    /// leaves in. Through the `rtp` crate every fragment was a `BytesMut` of
+    /// its own, around a copy of the input to have a `Bytes` to give it —
+    /// 2.5 heap bytes per byte packetized, 5.3 per byte put back together.
+    #[cfg(feature = "rtp")]
+    #[test]
+    fn rtp_h264_heap_share() {
+        use parallax::element::{Element, Transform};
+        use parallax::elements::rtp::{RtpH264Depay, RtpH264Pay};
+
+        let mut pay = RtpH264Pay::new();
+        let paid = steady("RtpH264Pay", access_units(100), 30, |unit| {
+            many(pay.transform(unit).unwrap())
+        });
+
+        let input = packets_of(&mut RtpH264Pay::new(), access_units(100));
         let mut depay = RtpH264Depay::new();
         let warm = input.len() / 3;
         let depaid = steady("RtpH264Depay", input, warm, |packet| {
             one(depay.process(packet).unwrap())
         });
 
-        paid.row(3.5, "(#381: RTP)");
-        depaid.row(7.0, "(#381: RTP)");
-        paid.hold(3.5);
-        depaid.hold(7.0);
+        // H.265, whose depacketizer writes into the slot the same way.
+        // Its packets are made here: fragmentation units (RFC 7798 §4.4.3)
+        // of a slice, in runs of an MTU.
+        let units = access_units(100);
+        let runs: Vec<(Vec<u8>, Metadata)> = units
+            .iter()
+            .flat_map(|unit| {
+                let body = unit.as_bytes();
+                let last = body.len().div_ceil(1200) - 1;
+                body.chunks(1200)
+                    .enumerate()
+                    .map(|(n, run)| {
+                        let (start, end) = ((n == 0) as u8, (n == last) as u8);
+                        // Payload header: type 49 (FU). FU header: S, E, and
+                        // the unit's own type — 1, a trailing picture.
+                        let mut packet = vec![49 << 1, 1, start << 7 | end << 6 | 1];
+                        packet.extend_from_slice(run);
+                        (packet, unit.metadata().clone())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let input = buffers(runs.len(), 1203, |n, data| {
+            data[..runs[n].0.len()].copy_from_slice(&runs[n].0);
+            (runs[n].0.len(), runs[n].1.clone())
+        });
+        drop(units);
+        let mut depay = parallax::elements::rtp::RtpH265Depay::new();
+        let warm = input.len() / 3;
+        let depaid_265 = steady("RtpH265Depay", input, warm, |packet| {
+            one(depay.process(packet).unwrap())
+        });
+
+        paid.handles_only();
+        depaid.row(super::PAYLOAD_FREE, "");
+        depaid_265.row(super::PAYLOAD_FREE, "");
+        depaid.hold(super::PAYLOAD_FREE);
+        depaid_265.hold(super::PAYLOAD_FREE);
     }
 }

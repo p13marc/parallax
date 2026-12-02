@@ -32,6 +32,31 @@ The plugin ABI is now **16**.
   - A consumer holding every slot of `TsMuxElement`'s arena no longer costs
     anything but time: inputs wait unmuxed, with the stream's continuity
     counters and PCR where they were.
+- **H.264 over RTP is packetized and reassembled in the arena** (#381).
+  `RtpH264Pay` and `RtpH264Depay` went through the `rtp` crate, which
+  builds every FU-A fragment in a `BytesMut` of its own and every
+  reassembled NAL unit in a growing one, around a copy of each input made
+  to have a `Bytes` to give it: 2.5 heap bytes per byte packetized, 5.3 per
+  byte put back together, eighteen allocations per access unit. Both are
+  parallax's own now and write straight into the slot the data leaves in.
+  The depayloader asks the heap for nothing; the payloader for the list its
+  packets are returned in.
+  - The packets are byte for byte the ones the crate makes (a test holds
+    the packetizer to that).
+  - **`RtpH264Depay` no longer fails on a bad packet.** A malformed or
+    unsupported payload is dropped and counted (`DepayStats::errors`, a
+    rate-limited warning), as `RtpH265Depay` has done since #240. It
+    returned an error, and an error out of an element ends the run: one
+    corrupt datagram stopped a camera.
+  - A fragmented NAL unit whose last fragment is lost is no longer glued to
+    the next unit, and one whose first is lost no longer comes out without
+    its head: a start fragment opens a unit, and a fragment with no start
+    before it is dropped. `FlushStart` abandons a unit half put together.
+  - One-byte NAL units (end of sequence, end of stream) pass; they were
+    refused as too short.
+  - `RtpH265Depay` reassembles into the slot the same way, and the
+    payloaders still on the `rtp` crate (H.265, VP8, VP9, Opus, AV1) are
+    lent their input instead of copying it.
 - **A link keeps what it was given when a converter is spliced into it**
   (#362). Auto-inserting `videoconvert` on `a → b` replaced the link with
   default ones: a branch made lossy (`link_lossy`, `LinkPolicy::DropOldest`)
