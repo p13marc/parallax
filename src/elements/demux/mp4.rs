@@ -45,7 +45,8 @@ use crate::event::SeekSnap;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::{BufferFlags, Metadata};
 
-use super::mp4_extra::{PatchedReader, config_first_patches};
+use super::mp4_extra::{PatchedReader, SharedReader, config_first_patches};
+use super::mp4_samples::SampleCursor;
 use mp4::{MediaType, Mp4Reader, TrackType};
 use std::io::{Read, Seek};
 
@@ -656,6 +657,30 @@ pub struct Mp4DemuxStats {
 // MP4 Demuxer
 // ============================================================================
 
+/// What the tables (or the crate) say of one sample, apart from its bytes.
+struct SampleFacts {
+    /// Decode time, in the track's ticks.
+    start_time: u64,
+    duration: u32,
+    /// Presentation − decode.
+    rendering_offset: i32,
+    is_sync: bool,
+    /// The sample's length in the file.
+    len: usize,
+}
+
+/// The parameter sets, each behind a start code, at the front of `out`.
+/// Returns how much of it they took.
+fn write_params(cfg: &crate::codec::annexb::NalConfig, out: &mut [u8]) -> usize {
+    let mut pos = 0;
+    for nal in &cfg.params {
+        out[pos..pos + 4].copy_from_slice(&[0, 0, 0, 1]);
+        out[pos + 4..pos + 4 + nal.len()].copy_from_slice(nal);
+        pos += 4 + nal.len();
+    }
+    pos
+}
+
 /// MP4/MOV container demuxer.
 ///
 /// Extracts elementary streams from MP4 containers using the `mp4` crate (pure Rust).
@@ -688,7 +713,20 @@ pub struct Mp4DemuxStats {
 pub struct Mp4Demux<R: Read + Seek> {
     /// The crate's reader, over the file with each first sample entry's
     /// configuration box moved to the front (#305, `config_first_patches`).
-    reader: Mp4Reader<PatchedReader<R>>,
+    reader: Mp4Reader<SharedReader<PatchedReader<R>>>,
+    /// The same reader, for reading samples into arena slots (#389).
+    file: SharedReader<PatchedReader<R>>,
+    /// The file's length, as the reader has it: no sample lies past it,
+    /// whatever a table says.
+    file_len: u64,
+    /// Where the last lookup in each track's sample tables stopped. A
+    /// track is in here when its samples are found that way — which is
+    /// every track but one whose samples are in fragments.
+    cursors: std::collections::HashMap<u32, SampleCursor>,
+    /// A sample on its way to a slot when it cannot be read into one
+    /// directly (NAL lengths of one or two bytes: its Annex-B form is
+    /// longer than it is). Kept, so that it is asked for once.
+    scratch: Vec<u8>,
     tracks: Vec<Mp4Track>,
     stats: Mp4DemuxStats,
     /// Current sample index per track (track_id -> next sample index).
@@ -735,9 +773,24 @@ impl<R: Read + Seek> Mp4Demux<R> {
         let patches = config_first_patches(&mut reader).unwrap_or_default();
         let reader = PatchedReader::new(reader, patches)
             .map_err(|e| Error::Config(format!("Failed to read MP4 header: {}", e)))?;
+        let file = SharedReader::new(reader);
 
-        let mp4_reader = Mp4Reader::read_header(reader, size)
+        let mp4_reader = Mp4Reader::read_header(file.share(), size)
             .map_err(|e| Error::Config(format!("Failed to read MP4 header: {}", e)))?;
+        // A track whose samples are in fragments has empty tables; the
+        // crate reads those from the fragments, and goes on doing so.
+        let cursors = mp4_reader
+            .tracks()
+            .iter()
+            .filter(|(_, track)| track.trafs.is_empty())
+            .map(|(id, _)| (*id, SampleCursor::default()))
+            .collect();
+        // The bound on where a sample may lie is the reader's own length,
+        // not `size`: that argument only ever told the header parse where
+        // to stop looking for boxes, and a caller who passed less than the
+        // file — enough to cover the `moov` — has always been able to play
+        // all of it.
+        let file_len = file.len().unwrap_or(size);
 
         let mut tracks = Vec::new();
         let mut sample_indices = std::collections::HashMap::new();
@@ -905,6 +958,10 @@ impl<R: Read + Seek> Mp4Demux<R> {
 
         Ok(Self {
             reader: mp4_reader,
+            file,
+            file_len,
+            cursors,
+            scratch: Vec::new(),
             tracks,
             stats: Mp4DemuxStats::default(),
             sample_indices,
@@ -1223,70 +1280,65 @@ impl<R: Read + Seek> Mp4Demux<R> {
             return Ok(None); // No more samples
         }
 
-        // Read the sample
-        let sample = self
-            .reader
-            .read_sample(track_id, sample_index)
-            .map_err(|e| Error::Config(format!("Failed to read sample: {}", e)))?;
-
-        let sample = match sample {
-            Some(s) => s,
-            None => return Ok(None),
-        };
-
-        // Build the outgoing payload directly in the arena slot (#144):
-        // H.264 converts to a self-contained Annex-B access unit (exact size
-        // via a length-prefix pre-pass), ADTS-wrapped AAC gets its 7-byte
-        // header prepended, everything else copies through once.
-        use crate::codec::annexb;
-        let handle = if let Some(cfg) = self.nal_configs.get(&track_id) {
-            let params_len: usize = if sample.is_sync {
-                cfg.params.iter().map(|n| 4 + n.len()).sum()
-            } else {
-                0
-            };
-            let total = params_len + annexb::annex_b_len(&sample.bytes, cfg.length_size)?;
-            let mut slot = self.output.acquire(total, "mp4demux")?;
-            {
-                let out = &mut slot.data_mut()[..total];
-                let mut pos = 0usize;
-                if sample.is_sync {
-                    for nal in &cfg.params {
-                        out[pos..pos + 4].copy_from_slice(&[0, 0, 0, 1]);
-                        out[pos + 4..pos + 4 + nal.len()].copy_from_slice(nal);
-                        pos += 4 + nal.len();
-                    }
-                }
-                annexb::avcc_to_annex_b_into_slice(
-                    &sample.bytes,
-                    cfg.length_size,
-                    &mut out[pos..],
-                )?;
+        // Where the sample is and what it is, and then its bytes into the
+        // slot they leave in (#144, #389).
+        let adts = (self.adts_aac && codec == Mp4Codec::Aac)
+            .then_some(adts_fields)
+            .flatten();
+        let (sample, handle) = match self.cursors.get_mut(&track_id) {
+            // By the track's tables: the sample is read from the file into
+            // the slot. The crate would read it for us — into a `Vec` of
+            // its own, the size of the sample, per sample.
+            Some(cursor) => {
+                let tables = self
+                    .reader
+                    .tracks()
+                    .get(&track_id)
+                    .ok_or_else(|| Error::Config(format!("Track {} not found", track_id)))?;
+                let Some(at) = cursor.locate(tables, sample_index)? else {
+                    return Ok(None);
+                };
+                let handle = self.slot_from_file(track_id, &at, adts)?;
+                (
+                    SampleFacts {
+                        start_time: at.start_time,
+                        duration: at.duration,
+                        rendering_offset: at.rendering_offset,
+                        is_sync: at.is_sync,
+                        len: at.size as usize,
+                    },
+                    handle,
+                )
             }
-            MemoryHandle::with_len(slot, total)
-        } else {
-            let adts_header = if self.adts_aac && codec == Mp4Codec::Aac {
-                adts_fields.and_then(|(ot, fi, cc)| {
-                    Mp4AudioInfo::adts_header_from(ot, fi, cc, sample.bytes.len())
-                })
-            } else {
-                None
-            };
-            let header = adts_header.as_ref().map(|h| &h[..]).unwrap_or(&[]);
-            let total = header.len() + sample.bytes.len();
-            let mut slot = self.output.acquire(total, "mp4demux")?;
-            {
-                let out = &mut slot.data_mut()[..total];
-                out[..header.len()].copy_from_slice(header);
-                out[header.len()..].copy_from_slice(&sample.bytes);
+            // A track in fragments: the crate's reading of it.
+            None => {
+                let sample = self
+                    .reader
+                    .read_sample(track_id, sample_index)
+                    .map_err(|e| Error::Config(format!("Failed to read sample: {}", e)))?;
+                let Some(sample) = sample else {
+                    return Ok(None);
+                };
+                let handle = self.slot_from_bytes(track_id, &sample.bytes, sample.is_sync, adts)?;
+                (
+                    SampleFacts {
+                        start_time: sample.start_time,
+                        duration: sample.duration,
+                        rendering_offset: sample.rendering_offset,
+                        is_sync: sample.is_sync,
+                        len: sample.bytes.len(),
+                    },
+                    handle,
+                )
             }
-            MemoryHandle::with_len(slot, total)
         };
         // Presentation time for the PTS, decode time for the DTS (#304) —
         // once, for both the buffer's metadata and the returned sample.
         let shift = self.edit_shifts.get(&track_id).copied().unwrap_or(0);
         let times = sample_times_ns(sample.start_time, sample.rendering_offset, shift, timescale);
-        let buffer = self.finish_buffer(handle, track_id, &sample, times, timescale);
+        let metadata =
+            self.sample_metadata(track_id, times, sample.duration, timescale, sample.is_sync);
+        let buffer = Buffer::new(handle, metadata);
         let (pts_ns, dts_ns) = times.unwrap_or((0, 0));
 
         let timescale = timescale as u128;
@@ -1296,7 +1348,7 @@ impl<R: Read + Seek> Mp4Demux<R> {
 
         // Update statistics
         self.stats.samples_read += 1;
-        self.stats.bytes_read += sample.bytes.len() as u64;
+        self.stats.bytes_read += sample.len as u64;
 
         if track_type == Mp4TrackType::Video {
             self.stats.video_samples += 1;
@@ -1322,20 +1374,122 @@ impl<R: Read + Seek> Mp4Demux<R> {
         }))
     }
 
-    /// Wrap an already-written arena handle with the sample's metadata.
-    ///
-    /// `times` is the sample's `(pts, dts)` from `sample_times_ns`.
-    fn finish_buffer(
+    /// A sample's bytes, held in memory, as the buffer they leave in: a
+    /// self-contained Annex-B access unit for a track of length-prefixed
+    /// NAL units (exact size by a pre-pass over the prefixes), the sample
+    /// behind an ADTS header where that was asked for, the sample as it is
+    /// otherwise.
+    fn slot_from_bytes(
         &mut self,
-        handle: MemoryHandle,
         track_id: u32,
-        sample: &mp4::Mp4Sample,
-        times: Option<(u64, u64)>,
-        timescale: u32,
-    ) -> Buffer {
-        let metadata =
-            self.sample_metadata(track_id, times, sample.duration, timescale, sample.is_sync);
-        Buffer::new(handle, metadata)
+        bytes: &[u8],
+        is_sync: bool,
+        adts: Option<(u8, u8, u8)>,
+    ) -> Result<MemoryHandle> {
+        use crate::codec::annexb;
+        if let Some(cfg) = self.nal_configs.get(&track_id) {
+            let params_len: usize = if is_sync {
+                cfg.params.iter().map(|n| 4 + n.len()).sum()
+            } else {
+                0
+            };
+            let total = params_len + annexb::annex_b_len(bytes, cfg.length_size)?;
+            let mut slot = self.output.acquire(total, "mp4demux")?;
+            let out = &mut slot.data_mut()[..total];
+            let pos = if is_sync { write_params(cfg, out) } else { 0 };
+            annexb::avcc_to_annex_b_into_slice(bytes, cfg.length_size, &mut out[pos..])?;
+            Ok(MemoryHandle::with_len(slot, total))
+        } else {
+            let adts_header = adts
+                .and_then(|(ot, fi, cc)| Mp4AudioInfo::adts_header_from(ot, fi, cc, bytes.len()));
+            let header = adts_header.as_ref().map(|h| &h[..]).unwrap_or(&[]);
+            let total = header.len() + bytes.len();
+            let mut slot = self.output.acquire(total, "mp4demux")?;
+            let out = &mut slot.data_mut()[..total];
+            out[..header.len()].copy_from_slice(header);
+            out[header.len()..].copy_from_slice(bytes);
+            Ok(MemoryHandle::with_len(slot, total))
+        }
+    }
+
+    /// [`slot_from_bytes`](Self::slot_from_bytes) for a sample still in
+    /// the file: read into the slot, and made what it has to be there.
+    ///
+    /// The slot is taken before anything is read, so with none to be had
+    /// nothing has moved and the sample is read when it is asked for again.
+    fn slot_from_file(
+        &mut self,
+        track_id: u32,
+        at: &super::mp4_samples::Located,
+        adts: Option<(u8, u8, u8)>,
+    ) -> Result<MemoryHandle> {
+        use crate::codec::annexb;
+        let size = at.size as usize;
+        // Checked before a slot is sized by it: these numbers are the
+        // file's, and a slot is real memory.
+        if at
+            .offset
+            .checked_add(u64::from(at.size))
+            .is_none_or(|end| end > self.file_len)
+        {
+            return Err(Error::Config(format!(
+                "MP4 track {track_id}: a sample of {size} bytes at {} lies outside the file \
+                 ({} bytes)",
+                at.offset, self.file_len
+            )));
+        }
+        let failed = |e: std::io::Error| Error::Config(format!("Failed to read sample: {e}"));
+
+        match self.nal_configs.get(&track_id) {
+            // Four-byte lengths, which is nearly every file: a start code
+            // is four bytes too, so the sample is converted where it was
+            // read.
+            Some(cfg) if cfg.length_size == 4 => {
+                let params_len: usize = if at.is_sync {
+                    cfg.params.iter().map(|n| 4 + n.len()).sum()
+                } else {
+                    0
+                };
+                let total = params_len + size;
+                let mut slot = self.output.acquire(total, "mp4demux")?;
+                let out = &mut slot.data_mut()[..total];
+                let pos = if at.is_sync {
+                    write_params(cfg, out)
+                } else {
+                    0
+                };
+                self.file
+                    .read_at(at.offset, &mut out[pos..])
+                    .map_err(failed)?;
+                let len = annexb::avcc4_to_annex_b_in_place(&mut out[pos..])?;
+                Ok(MemoryHandle::with_len(slot, pos + len))
+            }
+            // Shorter lengths: the Annex-B form is longer than the sample,
+            // so it cannot be made in place. By way of a buffer kept for
+            // the purpose.
+            Some(_) => {
+                let mut scratch = std::mem::take(&mut self.scratch);
+                scratch.resize(size, 0);
+                let read = self.file.read_at(at.offset, &mut scratch).map_err(failed);
+                let handle =
+                    read.and_then(|()| self.slot_from_bytes(track_id, &scratch, at.is_sync, adts));
+                self.scratch = scratch;
+                handle
+            }
+            None => {
+                let adts_header =
+                    adts.and_then(|(ot, fi, cc)| Mp4AudioInfo::adts_header_from(ot, fi, cc, size));
+                let header = adts_header.as_ref().map(|h| &h[..]).unwrap_or(&[]);
+                let total = header.len() + size;
+                let mut slot = self.output.acquire(total, "mp4demux")?;
+                let out = &mut slot.data_mut()[..total];
+                out[..header.len()].copy_from_slice(header);
+                self.file
+                    .read_at(at.offset, &mut out[header.len()..])
+                    .map_err(failed)?;
+                Ok(MemoryHandle::with_len(slot, total))
+            }
+        }
     }
 
     /// The decoder configuration of a track whose samples are
@@ -1962,6 +2116,161 @@ impl<R: Read + Seek> std::fmt::Debug for Mp4Demux<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::super::mp4_samples::FILES;
+
+    /// Every sample of `file` two ways: read from the file into its slot,
+    /// and read by the crate into a `Vec` and copied — which is how all of
+    /// them were read before #389. `prepare` is applied to both demuxers.
+    fn both_ways(
+        name: &str,
+        file: &[u8],
+        prepare: impl Fn(&mut Mp4Demux<std::io::Cursor<Vec<u8>>>),
+    ) -> usize {
+        let open = || {
+            let mut demux =
+                Mp4Demux::new(std::io::Cursor::new(file.to_vec()), file.len() as u64).unwrap();
+            prepare(&mut demux);
+            demux
+        };
+        let (mut ours, mut theirs) = (open(), open());
+        assert!(!ours.cursors.is_empty(), "{name}: read by the tables");
+        theirs.cursors.clear();
+
+        let mut compared = 0;
+        let tracks: Vec<u32> = ours.tracks().iter().map(|track| track.id).collect();
+        for track in tracks {
+            loop {
+                let (a, b) = (
+                    ours.read_sample(track).unwrap(),
+                    theirs.read_sample(track).unwrap(),
+                );
+                assert_eq!(
+                    a.is_some(),
+                    b.is_some(),
+                    "{name} track {track}: one ended before the other"
+                );
+                let (Some(a), Some(b)) = (a, b) else {
+                    break;
+                };
+                let at = format!("{name} track {track} sample {}", a.sample_index);
+                assert_eq!(a.buffer.as_bytes(), b.buffer.as_bytes(), "{at}");
+                assert_eq!(
+                    format!("{:?}", a.buffer.metadata()),
+                    format!("{:?}", b.buffer.metadata()),
+                    "{at}"
+                );
+                assert_eq!(
+                    (
+                        a.pts_ns,
+                        a.dts_ns,
+                        a.duration_ns,
+                        a.is_keyframe,
+                        a.sample_index
+                    ),
+                    (
+                        b.pts_ns,
+                        b.dts_ns,
+                        b.duration_ns,
+                        b.is_keyframe,
+                        b.sample_index
+                    ),
+                    "{at}"
+                );
+                compared += 1;
+            }
+        }
+        assert_eq!(ours.stats().bytes_read, theirs.stats().bytes_read, "{name}");
+        compared
+    }
+
+    /// A sample read from the file straight into its slot is, to the byte
+    /// and to the last field of its metadata, the sample the crate read
+    /// into a `Vec` for us to copy.
+    #[test]
+    fn a_sample_read_into_its_slot_is_the_sample_that_was_copied_there() {
+        let mut compared = 0;
+        for (name, file) in FILES {
+            compared += both_ways(name, file, |_| {});
+        }
+        assert!(compared > 100, "{compared} samples compared");
+    }
+
+    /// NAL lengths of two bytes cannot be converted in place — the Annex-B
+    /// form is longer than the sample — and go by way of a kept buffer.
+    /// No fixture is written that way, but a sample with four-byte lengths
+    /// *is* one with two-byte lengths in which every unit is preceded by
+    /// an empty one, as long as no unit reaches 64 kB: so the fixtures are
+    /// read as that.
+    #[test]
+    fn short_nal_lengths_go_by_the_kept_buffer_and_arrive_the_same() {
+        let mut compared = 0;
+        for (name, file) in &FILES[..3] {
+            compared += both_ways(name, file, |demux| {
+                assert!(!demux.nal_configs.is_empty(), "{name}: a NAL track");
+                for config in demux.nal_configs.values_mut() {
+                    assert_eq!(config.length_size, 4);
+                    config.length_size = 2;
+                }
+            });
+        }
+        assert!(compared > 60, "{compared} samples compared");
+    }
+
+    /// The `size` a caller gives bounds the header parse and nothing
+    /// else: with less than the file, as long as the `moov` is inside it,
+    /// every sample is still read — where it lies is checked against the
+    /// reader, not against that number.
+    #[test]
+    fn a_size_short_of_the_file_still_plays_all_of_it() {
+        let mut played = 0;
+        for (name, file) in FILES {
+            let open =
+                |size: usize| Mp4Demux::new(std::io::Cursor::new(file.to_vec()), size as u64);
+            let mut whole = open(file.len()).unwrap();
+            // The shortest sizes under which the header still parses are
+            // the interesting ones; a file whose `moov` is at its end has
+            // none, and is skipped.
+            let Some(mut short) = [file.len() / 4, file.len() / 2, file.len() - 1]
+                .into_iter()
+                .find_map(|size| open(size).ok().filter(|demux| !demux.tracks().is_empty()))
+            else {
+                continue;
+            };
+            assert!(short.file_len == file.len() as u64, "{name}");
+            let tracks: Vec<u32> = whole.tracks().iter().map(|track| track.id).collect();
+            for track in tracks {
+                loop {
+                    let (a, b) = (
+                        whole.read_sample(track).unwrap(),
+                        short.read_sample(track).unwrap(),
+                    );
+                    assert_eq!(a.is_some(), b.is_some(), "{name} track {track}");
+                    let (Some(a), Some(b)) = (a, b) else { break };
+                    assert_eq!(
+                        a.buffer.as_bytes(),
+                        b.buffer.as_bytes(),
+                        "{name} track {track}"
+                    );
+                }
+            }
+            played += 1;
+        }
+        assert!(played > 0, "no fixture opens with a short size");
+    }
+
+    /// A table that puts a sample past the end of the file is refused
+    /// before a slot is sized by it.
+    #[test]
+    fn a_sample_the_file_does_not_hold_is_an_error() {
+        let (_, file) = FILES[0];
+        let mut demux =
+            Mp4Demux::new(std::io::Cursor::new(file.to_vec()), file.len() as u64).unwrap();
+        demux.file_len = 64;
+        let track = demux.tracks()[0].id;
+        let error = demux.read_sample(track).unwrap_err().to_string();
+        assert!(error.contains("lies outside the file"), "{error}");
+    }
 
     #[test]
     fn test_mp4_codec_display() {

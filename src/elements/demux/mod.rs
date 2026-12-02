@@ -181,6 +181,8 @@ mod mp4;
 mod fmp4;
 #[cfg(feature = "mp4-demux")]
 mod mp4_extra;
+#[cfg(feature = "mp4-demux")]
+mod mp4_samples;
 
 #[cfg(feature = "mkv-demux")]
 mod mkv;

@@ -1079,9 +1079,7 @@ mod heap_share {
         let demux = Mp4Demux::new(std::io::Cursor::new(FILE.to_vec()), FILE.len() as u64).unwrap();
         let mut source = Mp4DemuxSource::new(demux).with_loop(true);
         let measured = steady_calls("Mp4DemuxSource", 40, 400, || produce(&mut source));
-        // The `mp4` crate reads a sample into a `Vec` of its own before we
-        // see it: exactly one heap byte per byte emitted.
-        measured.within(1.05, "(#389: the mp4 crate reads each sample into a Vec)");
+        measured.within(super::PAYLOAD_FREE, "");
     }
 
     #[cfg(feature = "mkv-demux")]

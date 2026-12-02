@@ -502,6 +502,37 @@ pub fn avcc_to_annex_b_into_slice(
     Ok(pos)
 }
 
+/// [`avcc_to_annex_b`] where the sample lies, for the usual 4-byte length
+/// prefix: a start code is four bytes too, so each prefix is overwritten
+/// with one and nothing moves. Returns the Annex-B length — the sample's
+/// own, less four bytes for every zero-length NAL unit, which the
+/// conversion drops (what follows one is moved down over it).
+///
+/// This is what lets a demuxer read a sample from a file straight into the
+/// buffer it leaves in (#389). The sample is checked whole before a byte
+/// is written: on `Err` — the errors [`avcc_to_annex_b`] gives — `data` is
+/// as it was.
+pub fn avcc4_to_annex_b_in_place(data: &mut [u8]) -> crate::error::Result<usize> {
+    annex_b_len(data, 4)?;
+    let (mut read, mut write) = (0usize, 0usize);
+    while read < data.len() {
+        let len = u32::from_be_bytes([data[read], data[read + 1], data[read + 2], data[read + 3]])
+            as usize;
+        read += 4;
+        if len > 0 {
+            data[write..write + 4].copy_from_slice(&[0, 0, 0, 1]);
+            // Only once a zero-length unit has been dropped is there
+            // anything to move, and then always towards the front.
+            if write + 4 != read {
+                data.copy_within(read..read + len, write + 4);
+            }
+            write += 4 + len;
+        }
+        read += len;
+    }
+    Ok(write)
+}
+
 /// Walk the length-prefixed NALs of an AVCC sample, calling `emit` for each
 /// non-empty one. Shared validation for every conversion flavour above.
 fn walk_avcc(
@@ -883,6 +914,53 @@ mod tests {
         assert_eq!(round, orig, "payloads survive the round trip");
         let types: Vec<_> = nal_units(&back).map(|n| n.nal_type()).collect();
         assert_eq!(types, vec![NAL_SPS, NAL_PPS, NAL_IDR]);
+    }
+
+    /// Converted where it lies, a sample is what the conversion into a new
+    /// buffer makes of it — zero-length units dropped, and a torn sample
+    /// refused with the same words and left as it was.
+    #[test]
+    fn avcc_converts_in_place_to_what_it_converts_to_elsewhere() {
+        let unit = |len: usize, seed: u8| -> Vec<u8> {
+            let mut unit = (len as u32).to_be_bytes().to_vec();
+            unit.extend((0..len).map(|i| seed.wrapping_add(i as u8) | 0x80));
+            unit
+        };
+        let samples: Vec<Vec<u8>> = vec![
+            vec![],
+            unit(1, 1),
+            unit(300, 2),
+            [unit(5, 3), unit(70_000, 4), unit(1, 5)].concat(),
+            // Zero-length units: at the front, in the middle, twice
+            // running, at the end, and nothing else.
+            [unit(0, 0), unit(9, 6)].concat(),
+            [unit(9, 7), unit(0, 0), unit(4, 8)].concat(),
+            [unit(2, 9), unit(0, 0), unit(0, 0), unit(3, 10), unit(0, 0)].concat(),
+            unit(0, 0),
+            [unit(0, 0), unit(0, 0)].concat(),
+        ];
+        for sample in samples {
+            let expected = avcc_to_annex_b(&sample, 4).unwrap();
+            let mut place = sample.clone();
+            let len = avcc4_to_annex_b_in_place(&mut place).unwrap();
+            assert_eq!(&place[..len], &expected[..], "{} bytes in", sample.len());
+        }
+
+        let torn: Vec<Vec<u8>> = vec![
+            vec![0, 0, 0],                        // half a prefix
+            vec![0, 0, 0, 9, 1, 2, 3],            // a unit longer than the sample
+            [unit(4, 1), vec![0, 0]].concat(),    // a good unit, then half a prefix
+            [unit(4, 1), vec![0xff; 4]].concat(), // then a length of four gigabytes
+        ];
+        for sample in torn {
+            let expected = avcc_to_annex_b(&sample, 4).unwrap_err().to_string();
+            let mut place = sample.clone();
+            let error = avcc4_to_annex_b_in_place(&mut place)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, expected);
+            assert_eq!(place, sample, "untouched");
+        }
     }
 
     #[test]

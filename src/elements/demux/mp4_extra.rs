@@ -474,6 +474,65 @@ impl<R: Seek> Seek for PatchedReader<R> {
     }
 }
 
+/// One reader, two holders: the `mp4` crate, which reads the header through
+/// it and keeps it, and the demuxer, which reads samples through it into
+/// arena slots (#389). The crate gives no way back to a reader it was
+/// handed, so it is handed this.
+///
+/// The lock is never contended — both holders are inside one `Mp4Demux`,
+/// behind one `&mut` — and is there so that the demuxer stays `Send`.
+#[derive(Debug)]
+pub(crate) struct SharedReader<R>(std::sync::Arc<std::sync::Mutex<R>>);
+
+impl<R> SharedReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(inner)))
+    }
+
+    /// The other holder's handle.
+    pub(crate) fn share(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, R> {
+        // A panic while reading leaves nothing half-done that a later read
+        // could trip over: every read here begins with a seek.
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl<R: Seek> SharedReader<R> {
+    /// How much there is to read, by asking the reader. It is left at its
+    /// end, which nothing minds: every read through this begins with a
+    /// seek.
+    pub(crate) fn len(&self) -> std::io::Result<u64> {
+        self.lock().seek(SeekFrom::End(0))
+    }
+}
+
+impl<R: Read + Seek> SharedReader<R> {
+    /// Fill `out` from `offset`.
+    pub(crate) fn read_at(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        let mut reader = self.lock();
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(out)
+    }
+}
+
+impl<R: Read> Read for SharedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.lock().read(buf)
+    }
+}
+
+impl<R: Seek> Seek for SharedReader<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.lock().seek(to)
+    }
+}
+
 fn scan_trak<R: Read + Seek>(
     r: &mut R,
     trak_start: u64,

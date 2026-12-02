@@ -73,12 +73,27 @@ The plugin ABI is now **16**.
     built three lists per fragment. It reads a box where it lies and keeps
     its lists. What is left is the list of handles a fragment's samples
     leave in.
-  - `Mp4DemuxSource` is the one left: the `mp4` crate reads each sample
-    into a `Vec` before we see it (#389).
 - **`V4l2Src` copies a frame once** (#381). On the mmap path every frame
   went from the driver's mapping into a `Vec` and from the `Vec` into the
   arena slot — for raw video, megabytes through the heap per frame. It
   goes from the mapping into the slot. (The dma-buf path never copied.)
+- **`Mp4Demux` reads a sample from the file into the buffer it leaves in**
+  (#389). The `mp4` crate read each one into a `Vec` of its own, from
+  which it was copied — every sample of every MP4 played, once through the
+  heap. The demuxer now finds a sample from the track's tables itself
+  (`demux/mp4_samples.rs`, held to the crate's answers sample for sample)
+  and reads it into the arena slot; H.264 and HEVC are turned into Annex-B
+  where they were read. One heap byte per byte emitted, now none.
+  - Reading in order no longer rescans the tables for every sample. The
+    crate's lookups start from the top each time, and `ctts` has an entry
+    per sample in a stream with B-frames: quadratic in the length of the
+    file.
+  - Tables that contradict themselves — a chunk of no samples, chunk
+    zero, a sample the `stts` gives no time — are errors. In the crate
+    they are a division by zero, an underflow and an `unwrap`.
+  - A sample a table places outside the file is refused before memory is
+    sized by it.
+  - `codec::annexb::avcc4_to_annex_b_in_place` is the conversion.
 - **A link keeps what it was given when a converter is spliced into it**
   (#362). Auto-inserting `videoconvert` on `a → b` replaced the link with
   default ones: a branch made lossy (`link_lossy`, `LinkPolicy::DropOldest`)
