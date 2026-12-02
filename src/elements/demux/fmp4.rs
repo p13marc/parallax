@@ -333,8 +333,11 @@ fn read_moof(
     resource_start: u64,
     init: &Init,
     next_decode: &mut HashMap<u32, u64>,
+    mut samples: Vec<SampleRef>,
 ) -> Vec<SampleRef> {
-    let mut samples = Vec::new();
+    // The caller's list, emptied: a stream is thousands of fragments, and
+    // the list one of them needs is the list the next one needs.
+    samples.clear();
     // Where the previous track fragment's data ended: the base for one that
     // names none of its own.
     let mut previous_end: Option<u64> = None;
@@ -345,7 +348,7 @@ fn read_moof(
         }
         let mut header = None;
         let mut base_decode = None;
-        let mut runs = Vec::new();
+        let mut runs = smallvec::SmallVec::<[&[u8]; 4]>::new();
         children(traf, |kind, payload| match kind {
             b"tfhd" => header = read_tfhd(payload),
             b"tfdt" => base_decode = read_tfdt(payload),
@@ -439,6 +442,11 @@ fn read_moof(
     samples
 }
 
+/// A sample on its way out of a fragment: when it decodes and where it
+/// stood in the fragment's list (together, the order it leaves in), its
+/// pad, its times, its track's timescale, and where it is.
+type Timed = (u64, usize, PadId, Option<(u64, u64)>, u32, SampleRef);
+
 /// A sample copied out of its fragment, waiting for an arena slot.
 struct Staged {
     pad: PadId,
@@ -482,6 +490,11 @@ pub struct FMp4Demux {
     init: Option<Init>,
     /// A `moof`'s samples, waiting for the `mdat` behind it.
     fragment: Option<Vec<SampleRef>>,
+    /// The last fragment's list, for the next to be read into.
+    spare: Vec<SampleRef>,
+    /// A fragment's samples in the order they leave: [`Self::stage`]'s
+    /// working list, kept between fragments.
+    timed: Vec<Timed>,
     next_decode: HashMap<u32, u64>,
     /// One call's samples, back to back, and where each is.
     staging: Vec<u8>,
@@ -524,6 +537,8 @@ impl FMp4Demux {
             ftyp: Vec::new(),
             init: None,
             fragment: None,
+            spare: Vec::new(),
+            timed: Vec::new(),
             next_decode: HashMap::new(),
             staging: Vec::new(),
             staged: Vec::new(),
@@ -674,57 +689,84 @@ impl FMp4Demux {
 
             let size = head.size as usize;
             let start = self.base;
-            let boxed: Vec<u8> = self.pending.drain(..size).collect();
-            self.base += size as u64;
             // A file opens with one of these; anything else continues the
             // file the stream was already in.
             if matches!(&head.kind, b"ftyp" | b"styp") {
                 self.resource = Some(start);
             }
             let resource = *self.resource.get_or_insert(start);
-            match &head.kind {
-                b"ftyp" => self.ftyp = boxed,
-                b"moov" => {
-                    let mut init = Init::read(&self.ftyp, &boxed)?;
-                    if !self.audio {
-                        init.audio = None;
-                    }
-                    self.init = Some(init);
-                    self.next_decode.clear();
-                    self.stats.init_segments += 1;
-                }
-                b"moof" => match &self.init {
-                    Some(init) => {
-                        self.fragment = Some(read_moof(
-                            &boxed[head.header..],
-                            start,
-                            resource,
-                            init,
-                            &mut self.next_decode,
-                        ));
-                    }
-                    None => tracing::warn!(
-                        "fmp4demux: a fragment before any init segment — it cannot be read"
-                    ),
-                },
-                b"mdat" => {
-                    let samples = self.fragment.take().unwrap_or_default();
-                    self.stage(samples, start, &boxed);
-                    self.stats.fragments += 1;
-                }
-                // styp, sidx, emsg, prft, free…: nothing a demuxer acts on.
-                _ => {}
-            }
+
+            // The box is read where it lies. It used to be copied out of
+            // `pending` into a `Vec` of its own first — every box, and an
+            // `mdat` is the media: the whole stream through the heap once
+            // more than it needed (#381). `pending` is set aside while the
+            // box is read so that the rest of `self` can be worked on.
+            let pending = std::mem::take(&mut self.pending);
+            let read = self.read_box(&head, start, resource, &pending[..size]);
+            self.pending = pending;
+            self.pending.drain(..size);
+            self.base += size as u64;
+            read?;
         }
+    }
+
+    /// Act on one whole box. `start` is where it begins in the stream.
+    fn read_box(&mut self, head: &BoxHead, start: u64, resource: u64, boxed: &[u8]) -> Result<()> {
+        match &head.kind {
+            b"ftyp" => {
+                self.ftyp.clear();
+                self.ftyp.extend_from_slice(boxed);
+            }
+            b"moov" => {
+                let mut init = Init::read(&self.ftyp, boxed)?;
+                if !self.audio {
+                    init.audio = None;
+                }
+                self.init = Some(init);
+                self.next_decode.clear();
+                self.stats.init_segments += 1;
+            }
+            b"moof" => match &self.init {
+                Some(init) => {
+                    // A fragment whose `mdat` never came leaves its list
+                    // here; it is as good a list as the spare one.
+                    let list = self
+                        .fragment
+                        .take()
+                        .unwrap_or_else(|| std::mem::take(&mut self.spare));
+                    self.fragment = Some(read_moof(
+                        &boxed[head.header..],
+                        start,
+                        resource,
+                        init,
+                        &mut self.next_decode,
+                        list,
+                    ));
+                }
+                None => tracing::warn!(
+                    "fmp4demux: a fragment before any init segment — it cannot be read"
+                ),
+            },
+            b"mdat" => {
+                let samples = self.fragment.take().unwrap_or_default();
+                self.stage(&samples, start, boxed);
+                self.spare = samples;
+                self.stats.fragments += 1;
+            }
+            // styp, sidx, emsg, prft, free…: nothing a demuxer acts on.
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Copy a fragment's samples out of its `mdat`, interleaved by decode
     /// time across its tracks.
-    fn stage(&mut self, samples: Vec<SampleRef>, mdat_start: u64, mdat: &[u8]) {
+    fn stage(&mut self, samples: &[SampleRef], mdat_start: u64, mdat: &[u8]) {
         let Self {
             init,
             staging,
             staged,
+            timed,
             discont,
             stats,
             ..
@@ -733,25 +775,32 @@ impl FMp4Demux {
             return;
         };
 
-        let mut timed: Vec<(u64, PadId, Option<(u64, u64)>, u32, SampleRef)> = samples
-            .into_iter()
-            .filter_map(|sample| {
-                let pad = init.pad_of(sample.track)?;
-                let timescale = init.tracks.track(sample.track)?.timescale;
-                let times = sample_times_ns(
-                    sample.decode,
-                    sample.composition,
-                    init.tracks.edit_shift(sample.track),
-                    timescale,
-                );
-                Some((times.map_or(0, |t| t.1), pad, times, timescale, sample))
-            })
-            .collect();
-        // Stable: within a track, and between samples of one instant, the
-        // fragment's own order stands.
-        timed.sort_by_key(|(decode, ..)| *decode);
+        timed.clear();
+        timed.extend(samples.iter().enumerate().filter_map(|(listed, &sample)| {
+            let pad = init.pad_of(sample.track)?;
+            let timescale = init.tracks.track(sample.track)?.timescale;
+            let times = sample_times_ns(
+                sample.decode,
+                sample.composition,
+                init.tracks.edit_shift(sample.track),
+                timescale,
+            );
+            Some((
+                times.map_or(0, |t| t.1),
+                listed,
+                pad,
+                times,
+                timescale,
+                sample,
+            ))
+        }));
+        // By decode time; within a track, and between samples of one
+        // instant, the fragment's own order stands. Sorted in place on
+        // that pair: a stable sort on the time alone says the same thing
+        // and allocates to say it.
+        timed.sort_unstable_by_key(|&(decode, listed, ..)| (decode, listed));
 
-        for (_, pad, times, timescale, sample) in timed {
+        for &(_, _, pad, times, timescale, sample) in timed.iter() {
             let data = sample
                 .offset
                 .checked_sub(mdat_start)
@@ -845,6 +894,9 @@ impl FMp4Demux {
         };
         slot.data_mut()[..self.staging.len()].copy_from_slice(&self.staging);
         let run = MemoryHandle::with_len(slot, total);
+        // A fragment is tens of samples and the list is of handles: asked
+        // for once at its size, not grown to it.
+        routed.0.reserve_exact(self.staged.len());
 
         // A new timeline's first batch: tell the executor where it starts,
         // so the pads re-anchor there and running time carries on. Not for
@@ -1320,6 +1372,7 @@ mod tests {
             0,
             &init,
             &mut HashMap::new(),
+            Vec::new(),
         );
         assert!(samples.is_empty());
         assert!(began.elapsed() < std::time::Duration::from_secs(1));
@@ -1332,6 +1385,7 @@ mod tests {
             0,
             &init,
             &mut HashMap::new(),
+            Vec::new(),
         );
         let at: Vec<(u64, u32, u64)> = samples
             .iter()
@@ -1365,6 +1419,7 @@ mod tests {
             u64::MAX - 3,
             &init,
             &mut HashMap::new(),
+            Vec::new(),
         );
         assert_eq!(samples.len(), 4);
         assert!(samples.iter().all(|s| s.offset >= u64::MAX - 10));

@@ -588,6 +588,42 @@ mod heap_share {
         }
     }
 
+    /// [`steady`] for an element nothing is fed to — a source, or a
+    /// demuxer that owns its reader: `warm` calls for nothing, then `calls`
+    /// measured.
+    pub(super) fn steady_calls(
+        name: &'static str,
+        warm: usize,
+        calls: usize,
+        mut step: impl FnMut() -> (u64, u64),
+    ) -> Measured {
+        for _ in 0..warm {
+            step();
+        }
+        let ((buffers, payload), heap) = heap_of(|| {
+            let mut out = (0, 0);
+            for _ in 0..calls {
+                let (buffers, bytes) = step();
+                out = (out.0 + buffers, out.1 + bytes);
+            }
+            out
+        });
+        Measured {
+            name,
+            buffers,
+            payload,
+            heap,
+        }
+    }
+
+    /// What a demuxer routed to its pads.
+    pub(super) fn routed(out: &parallax::element::RoutedOutput) -> (u64, u64) {
+        (
+            out.0.len() as u64,
+            out.0.iter().map(|(_, buffer)| buffer.len() as u64).sum(),
+        )
+    }
+
     /// What came out of a 1-in/≤1-out element.
     pub(super) fn one(out: Option<Buffer>) -> (u64, u64) {
         out.map_or((0, 0), |buffer| (1, buffer.len() as u64))
@@ -1014,5 +1050,189 @@ mod heap_share {
         depaid_265.row(super::PAYLOAD_FREE, "");
         depaid.hold(super::PAYLOAD_FREE);
         depaid_265.hold(super::PAYLOAD_FREE);
+    }
+
+    // ---- the containers ---------------------------------------------------
+    //
+    // The fixtures are a second of 64×64 video: a sample is a few hundred
+    // bytes, so what a demuxer keeps per sample that is *not* payload — a
+    // boxed event, a `SmallVec` spilling — weighs more against it here than
+    // it would against real media. A payload copied through the heap still
+    // reads as a share of one or more, and that is what these rows are for.
+
+    /// One call of a demuxer that owns its reader.
+    #[cfg(any(feature = "mp4-demux", feature = "mkv-demux"))]
+    fn produce(demux: &mut impl parallax::element::Demuxer) -> (u64, u64) {
+        use parallax::element::DemuxerProduce;
+        match demux.produce().unwrap() {
+            DemuxerProduce::Routed(out) => routed(&out),
+            DemuxerProduce::WouldBlock | DemuxerProduce::Eos => (0, 0),
+        }
+    }
+
+    #[cfg(feature = "mp4-demux")]
+    #[test]
+    fn mp4_demux_heap_share() {
+        use parallax::elements::demux::{Mp4Demux, Mp4DemuxSource};
+
+        const FILE: &[u8] = include_bytes!("fixtures/tiny_h264_ac3.mp4");
+        let demux = Mp4Demux::new(std::io::Cursor::new(FILE.to_vec()), FILE.len() as u64).unwrap();
+        let mut source = Mp4DemuxSource::new(demux).with_loop(true);
+        let measured = steady_calls("Mp4DemuxSource", 40, 400, || produce(&mut source));
+        // The `mp4` crate reads a sample into a `Vec` of its own before we
+        // see it: exactly one heap byte per byte emitted.
+        measured.within(1.05, "(#389: the mp4 crate reads each sample into a Vec)");
+    }
+
+    #[cfg(feature = "mkv-demux")]
+    #[test]
+    fn mkv_demux_heap_share() {
+        use parallax::elements::demux::MkvDemux;
+
+        const FILE: &[u8] = include_bytes!("fixtures/tiny_h264_aac.mkv");
+        let mut demux = MkvDemux::new(std::io::Cursor::new(FILE.to_vec()))
+            .unwrap()
+            .with_loop(true);
+        let measured = steady_calls("MkvDemux", 40, 400, || produce(&mut demux));
+        measured.within(super::PAYLOAD_FREE, "");
+    }
+
+    #[cfg(feature = "mp4-demux")]
+    #[test]
+    fn fmp4_demux_heap_share() {
+        use parallax::element::Demuxer;
+        use parallax::elements::demux::FMp4Demux;
+
+        const INIT: &[u8] = include_bytes!("fixtures/fmp4/h264/init.mp4");
+        const SEGMENTS: [&[u8]; 2] = [
+            include_bytes!("fixtures/fmp4/h264/seg0.m4s"),
+            include_bytes!("fixtures/fmp4/h264/seg1.m4s"),
+        ];
+        // The init segment and then the two media segments over and over,
+        // cut as a download cuts them: at a segment's start and wherever
+        // the network likes after it.
+        const PIECE: usize = 1400;
+        let mut pieces: Vec<&[u8]> = vec![INIT];
+        for lap in 0..40 {
+            pieces.extend(SEGMENTS[lap % 2].chunks(PIECE));
+        }
+        let stream = buffers(pieces.len(), PIECE.max(INIT.len()), |n, data| {
+            data[..pieces[n].len()].copy_from_slice(pieces[n]);
+            (pieces[n].len(), Metadata::new())
+        });
+
+        let mut demux = FMp4Demux::new();
+        let measured = steady("FMp4Demux", stream, 30, |piece| {
+            routed(&demux.demux(piece).unwrap())
+        });
+        // A fragment's samples leave as one list of handles, and the list
+        // is all that is asked of the heap: a `(PadId, Buffer)` per sample,
+        // asked for once at its size. Against this fixture's hundred-byte
+        // samples that is five times the payload, so the claim is made
+        // exactly rather than by a share: not a byte beyond the list.
+        let entry = std::mem::size_of::<(parallax::element::PadId, Buffer)>() as u64;
+        measured.row(
+            entry as f64 * measured.buffers as f64 / measured.payload as f64,
+            "(the handle list)",
+        );
+        assert!(measured.buffers > 500, "{} samples", measured.buffers);
+        assert!(
+            measured.heap.bytes <= measured.buffers * entry,
+            "FMp4Demux: {} bytes of heap for {} samples — more than the {} their handles take",
+            measured.heap.bytes,
+            measured.buffers,
+            measured.buffers * entry,
+        );
+    }
+
+    #[cfg(all(feature = "mkv-demux", feature = "audio-aac"))]
+    #[test]
+    fn aac_decoder_heap_share() {
+        use parallax::element::{Demuxer, DemuxerProduce, Transform};
+        use parallax::elements::AacDecoder;
+        use parallax::elements::codec::AudioDecoderElement;
+        use parallax::elements::demux::MkvDemux;
+
+        const FILE: &[u8] = include_bytes!("fixtures/tiny_h264_aac.mkv");
+        let mut demux = MkvDemux::new(std::io::Cursor::new(FILE.to_vec())).unwrap();
+        let asc = demux
+            .audio_track()
+            .and_then(|track| track.audio_info.as_ref())
+            .and_then(|info| info.codec_private.clone())
+            .expect("the fixture's AAC track has its configuration");
+        let audio = (0u32..).find(|pad| demux.pad_name(parallax::element::PadId(*pad)) == "audio");
+        let audio = parallax::element::PadId(audio.unwrap());
+
+        // The file's access units, three times over: a decoder does not
+        // mind hearing the same second again.
+        let mut units: Vec<Vec<u8>> = Vec::new();
+        while let DemuxerProduce::Routed(out) = demux.produce().unwrap() {
+            for (pad, buffer) in &out.0 {
+                if *pad == audio {
+                    units.push(buffer.as_bytes().to_vec());
+                }
+            }
+        }
+        assert!(units.len() > 20, "{} AAC access units", units.len());
+        let units: Vec<Vec<u8>> = units
+            .iter()
+            .cycle()
+            .take(units.len() * 3)
+            .cloned()
+            .collect();
+
+        let mut decode = AudioDecoderElement::new(AacDecoder::from_asc(&asc).unwrap());
+        let measured = steady(
+            "AudioDecoderElement<Aac>",
+            replay(&units, |_, m| m),
+            20,
+            |unit| many(decode.transform(unit).unwrap()),
+        );
+        measured.within(super::PAYLOAD_FREE, "");
+    }
+
+    // ---- sinks that write files ------------------------------------------
+    //
+    // A sink emits nothing, so its share is of what it was given: heap
+    // bytes asked for per byte consumed.
+
+    #[cfg(feature = "mp4-demux")]
+    #[test]
+    fn mp4_file_sink_heap_share() {
+        use parallax::element::{ConsumeContext, Sink};
+        use parallax::elements::mux::{Mp4FileSink, Mp4FileSinkConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink =
+            Mp4FileSink::new(dir.path().join("out.mp4"), Mp4FileSinkConfig::new(640, 360)).unwrap();
+        let measured = steady("Mp4FileSink", access_units(150), 30, |unit| {
+            let len = unit.len() as u64;
+            sink.consume(&ConsumeContext::new(&unit)).unwrap();
+            (1, len)
+        });
+        measured.within(super::PAYLOAD_FREE, "");
+    }
+
+    #[test]
+    fn hls_sink_heap_share() {
+        use parallax::element::SimpleSink;
+        use parallax::elements::{HlsConfig, HlsSink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = HlsSink::new(HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 1.0,
+            ..HlsConfig::default()
+        })
+        .unwrap();
+        // Six seconds of it, a keyframe a second: segments are cut and the
+        // playlist rewritten inside the measured stretch, as they are in a
+        // stream that lasts.
+        let measured = steady("HlsSink", access_units(150), 30, |unit| {
+            let len = unit.len() as u64;
+            sink.consume(&unit).unwrap();
+            (1, len)
+        });
+        measured.within(super::PAYLOAD_FREE, "");
     }
 }

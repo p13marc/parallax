@@ -57,6 +57,24 @@ The plugin ABI is now **16**.
   - `RtpH265Depay` reassembles into the slot the same way, and the
     payloaders still on the `rtp` crate (H.265, VP8, VP9, Opus, AV1) are
     lent their input instead of copying it.
+- **The containers are measured, and two of them stop copying** (#381).
+  `tests/media_alloc_tests.rs` has a row for `Mp4DemuxSource`, `MkvDemux`,
+  `FMp4Demux`, `AudioDecoderElement<AacDecoder>`, `Mp4FileSink` and
+  `HlsSink`. `MkvDemux`, the AAC decoder and `HlsSink` asked the heap for
+  nothing already. Two did not:
+  - `Mp4FileSink` and `Mp4MuxTransform` converted every access unit to
+    AVCC in a `Vec` and had `Mp4Mux` copy that into a `Bytes`: two heap
+    bytes per byte written. `Mp4Mux` keeps one scratch that it takes back
+    after each sample, and `Mp4Mux::write_video_sample_annex_b` converts
+    into it. 14 kB of heap per 7 kB sample, now 16 bytes; the file is byte
+    for byte what it was.
+  - `FMp4Demux` copied every box out of its input into a `Vec` of its own
+    before reading it — the `mdat`, which is the media, included — and
+    built three lists per fragment. It reads a box where it lies and keeps
+    its lists. What is left is the list of handles a fragment's samples
+    leave in.
+  - `Mp4DemuxSource` is the one left: the `mp4` crate reads each sample
+    into a `Vec` before we see it (#389).
 - **A link keeps what it was given when a converter is spliced into it**
   (#362). Auto-inserting `videoconvert` on `a → b` replaced the link with
   default ones: a branch made lossy (`link_lossy`, `LinkPolicy::DropOldest`)

@@ -308,6 +308,12 @@ pub struct Mp4Mux<W: Write + Seek> {
     #[allow(dead_code)]
     timescale: u32,
     track_count: u32,
+    /// Where a sample is put together for the `mp4` crate, which takes
+    /// each one as a `Bytes`. One allocation, the size of the largest
+    /// sample so far: a sample is split off the front and frozen, the
+    /// writer copies it to the file and lets go, and with nothing else
+    /// holding the storage the next sample takes it back from the start.
+    scratch: bytes::BytesMut,
 }
 
 impl<W: Write + Seek> Mp4Mux<W> {
@@ -344,6 +350,7 @@ impl<W: Write + Seek> Mp4Mux<W> {
             stats: Mp4MuxStats::default(),
             timescale: config.timescale,
             track_count: 0,
+            scratch: bytes::BytesMut::new(),
         })
     }
 
@@ -472,25 +479,82 @@ impl<W: Write + Seek> Mp4Mux<W> {
         duration_ms: u32,
         is_sync: bool,
     ) -> Result<()> {
+        self.scratch.clear();
+        self.scratch.extend_from_slice(data);
+        self.write_scratch(track_id, pts_ms, dts_ms, duration_ms, is_sync)
+    }
+
+    /// Write what is in `scratch` as one sample.
+    fn write_scratch(
+        &mut self,
+        track_id: u32,
+        pts_ms: u64,
+        dts_ms: u64,
+        duration_ms: u32,
+        is_sync: bool,
+    ) -> Result<()> {
+        // The sample used to be a fresh `Bytes` copy of the caller's slice
+        // — and for H.264 a copy of a `Vec` the AVCC conversion had just
+        // made: two allocations the size of the sample, per sample (#381).
+        let bytes = self.scratch.split().freeze();
+        let len = bytes.len();
         let sample = Mp4Sample {
             start_time: dts_ms,
             duration: duration_ms,
             rendering_offset: (pts_ms as i64 - dts_ms as i64) as i32,
             is_sync,
-            bytes: bytes::Bytes::copy_from_slice(data),
+            bytes,
         };
 
-        self.writer
-            .write_sample(track_id, &sample)
-            .map_err(|e| Error::Config(format!("Failed to write sample: {}", e)))?;
+        let written = self.writer.write_sample(track_id, &sample);
+        // Let go before anything else: it is what gives `scratch` its
+        // storage back.
+        drop(sample);
+        written.map_err(|e| Error::Config(format!("Failed to write sample: {}", e)))?;
 
         self.stats.samples_written += 1;
-        self.stats.bytes_written += data.len() as u64;
+        self.stats.bytes_written += len as u64;
 
         if is_sync {
             self.stats.keyframes += 1;
         }
 
+        Ok(())
+    }
+
+    /// Write an H.264 or HEVC access unit given in Annex-B form: each start
+    /// code becomes the 4-byte length MP4 stores, as
+    /// [`annex_b_to_avcc`](crate::codec::annexb::annex_b_to_avcc) would make
+    /// it, without the sample existing anywhere but on its way to the file.
+    pub fn write_video_sample_annex_b(
+        &mut self,
+        track_id: u32,
+        access_unit: &[u8],
+        pts_ms: u64,
+        duration_ms: u32,
+        is_keyframe: bool,
+    ) -> Result<()> {
+        self.scratch.clear();
+        for nal in crate::codec::annexb::nal_units(access_unit) {
+            self.scratch
+                .extend_from_slice(&(nal.data.len() as u32).to_be_bytes());
+            self.scratch.extend_from_slice(nal.data);
+        }
+        self.write_video_scratch(track_id, pts_ms, duration_ms, is_keyframe)
+    }
+
+    /// Write what is in `scratch` as one video sample, decoded when it is
+    /// shown. The one way a video sample is counted, whichever form the
+    /// caller had it in.
+    fn write_video_scratch(
+        &mut self,
+        track_id: u32,
+        pts_ms: u64,
+        duration_ms: u32,
+        is_keyframe: bool,
+    ) -> Result<()> {
+        self.write_scratch(track_id, pts_ms, pts_ms, duration_ms, is_keyframe)?;
+        self.stats.video_samples += 1;
         Ok(())
     }
 
@@ -511,9 +575,9 @@ impl<W: Write + Seek> Mp4Mux<W> {
         duration_ms: u32,
         is_keyframe: bool,
     ) -> Result<()> {
-        self.write_sample(track_id, data, pts_ms, pts_ms, duration_ms, is_keyframe)?;
-        self.stats.video_samples += 1;
-        Ok(())
+        self.scratch.clear();
+        self.scratch.extend_from_slice(data);
+        self.write_video_scratch(track_id, pts_ms, duration_ms, is_keyframe)
     }
 
     /// Write an audio sample.
@@ -674,6 +738,9 @@ impl Mp4FileSink {
     /// Convert Annex-B format to AVCC (length-prefixed) format, as MP4 requires.
     ///
     /// Delegates to [`annexb::annex_b_to_avcc`](crate::codec::annexb::annex_b_to_avcc).
+    /// The sink itself no longer calls it: it hands the access unit to
+    /// [`Mp4Mux::write_video_sample_annex_b`], which writes the same bytes
+    /// without making this `Vec`.
     pub fn annex_b_to_avcc(data: &[u8]) -> Vec<u8> {
         crate::codec::annexb::annex_b_to_avcc(data)
     }
@@ -797,15 +864,14 @@ impl Sink for Mp4FileSink {
         let muxer = self.muxer.as_mut().unwrap();
         let track_id = self.video_track.unwrap();
 
-        // Convert from Annex-B to AVCC format
-        let avcc_data = Self::annex_b_to_avcc(data);
-
         // Calculate PTS and duration
         let pts_ms = self.frame_count * self.frame_duration_ms;
         let duration_ms = self.frame_duration_ms as u32;
 
         // Write sample
-        muxer.write_video_sample(track_id, &avcc_data, pts_ms, duration_ms, is_keyframe)?;
+        // Annex-B in, the length-prefixed form MP4 stores out — converted
+        // on the way to the file.
+        muxer.write_video_sample_annex_b(track_id, data, pts_ms, duration_ms, is_keyframe)?;
         self.frame_count += 1;
 
         if self.frame_count.is_multiple_of(30) {
@@ -1054,9 +1120,6 @@ impl Element for Mp4MuxTransform {
         let muxer = self.muxer.as_mut().unwrap();
         let track_id = self.video_track.unwrap();
 
-        // Convert from Annex-B to AVCC format
-        let avcc_data = Mp4FileSink::annex_b_to_avcc(data);
-
         // Use buffer PTS if available, otherwise calculate from frame count
         // This ensures proper timing when frames are dropped or arrive at variable rate
         let pts_ms = {
@@ -1071,7 +1134,9 @@ impl Element for Mp4MuxTransform {
         let duration_ms = self.frame_duration_ms as u32;
 
         // Write sample
-        muxer.write_video_sample(track_id, &avcc_data, pts_ms, duration_ms, is_keyframe)?;
+        // Annex-B in, the length-prefixed form MP4 stores out — converted
+        // on the way to the file.
+        muxer.write_video_sample_annex_b(track_id, data, pts_ms, duration_ms, is_keyframe)?;
         self.frame_count += 1;
 
         if self.frame_count.is_multiple_of(30) {
@@ -1180,6 +1245,60 @@ mod tests {
         let buffer = Cursor::new(Vec::new());
         let mux = Mp4Mux::new(buffer, Mp4MuxConfig::default());
         assert!(mux.is_ok());
+    }
+
+    /// An access unit written from Annex-B is the file it was when the
+    /// caller converted it first — and samples of every size, larger and
+    /// smaller than the one before, come out whole from a scratch that is
+    /// taken back between them.
+    #[test]
+    fn an_annex_b_sample_is_written_as_its_avcc_form_was() {
+        let unit = |n: usize| {
+            // What an encoder does not send, and a sink is handed all the
+            // same: the two ways of writing must agree on these too.
+            match n {
+                // Nothing at all, and bytes with no start code in them.
+                36 => return Vec::new(),
+                37 => return vec![0x41, 0x9a, 0x02, 0x03],
+                // Zeros after the last unit, and a start code with nothing
+                // behind it.
+                38 => return vec![0, 0, 1, 0x41, 0x9a, 0x80, 0, 0, 0],
+                39 => return vec![0, 0, 0, 1, 0x41, 0x9a, 0x80, 0, 0, 0, 1],
+                _ => {}
+            }
+            // Start codes of both lengths.
+            let mut unit = vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 1, 0x68, 0xce];
+            unit.extend_from_slice(&[0, 0, 0, 1, if n.is_multiple_of(5) { 0x65 } else { 0x41 }]);
+            // Never a start code; a different length every time.
+            unit.extend((0..(n * 7919) % 9000 + 3).map(|i| 0x80 | (i as u8 & 0x3f)));
+            unit
+        };
+        let write = |annex_b: bool| {
+            let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::h264()).unwrap();
+            let track = mux
+                .add_video_track(Mp4VideoTrackConfig::h264(
+                    64,
+                    48,
+                    &[0x67, 0x42, 0x00, 0x1f],
+                    &[0x68, 0xce],
+                ))
+                .unwrap();
+            for n in 0..40usize {
+                let (unit, pts, key) = (unit(n), n as u64 * 40, n.is_multiple_of(5));
+                if annex_b {
+                    mux.write_video_sample_annex_b(track, &unit, pts, 40, key)
+                        .unwrap();
+                } else {
+                    let avcc = crate::codec::annexb::annex_b_to_avcc(&unit);
+                    mux.write_video_sample(track, &avcc, pts, 40, key).unwrap();
+                }
+            }
+            assert_eq!(mux.stats().video_samples, 40);
+            mux.finish().unwrap().into_inner()
+        };
+        let (direct, converted) = (write(true), write(false));
+        assert!(direct.len() > 40 * 3);
+        assert_eq!(direct, converted);
     }
 
     #[test]
