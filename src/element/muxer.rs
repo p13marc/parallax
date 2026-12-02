@@ -318,19 +318,6 @@ impl PadState {
     fn oldest_pts(&self) -> Option<ClockTime> {
         self.queue.front().map(|b| b.pts)
     }
-
-    /// Pop buffers up to the target PTS.
-    fn pop_up_to(&mut self, target_pts: ClockTime) -> Vec<Buffer> {
-        let mut buffers = Vec::new();
-        while let Some(front) = self.queue.front() {
-            if front.pts <= target_pts {
-                buffers.push(self.queue.pop_front().unwrap().buffer);
-            } else {
-                break;
-            }
-        }
-        buffers
-    }
 }
 
 // ============================================================================
@@ -348,47 +335,31 @@ pub struct CollectedInput {
     pub stream_type: StreamType,
 }
 
-/// Merge each pad's buffers into one sequence **without reordering any pad**.
+/// Where a pad's head stands in the merged sequence: the least goes first.
 ///
-/// A pad delivers its stream in the order the stream must be written: decode
-/// order. For audio that is presentation order too. For video with B-frames
-/// it is not — a B-frame presents before the P-frame it was decoded after —
-/// and this used to sort everything by PTS, which put that B-frame ahead of
-/// its own reference in the muxed output.
+/// The pads are merged **without reordering any of them**. A pad delivers
+/// its stream in the order the stream must be written: decode order. For
+/// audio that is presentation order too. For video with B-frames it is not —
+/// a B-frame presents before the P-frame it was decoded after — and this
+/// used to sort everything by PTS, which put that B-frame ahead of its own
+/// reference in the muxed output.
 ///
-/// So this is a merge, not a sort: at each step it takes the head of
-/// whichever pad is earliest, and a pad's own order is never disturbed. A
-/// head is placed by its decode time when the buffer states one (and it is
-/// not later than the PTS, which no decode time is), else by its PTS. Ties go
-/// to video, then to the lower pad — a keyframe and the audio frame that
-/// shares its time come out keyframe first, deterministically, where the
-/// pads' hash order used to decide.
-fn interleave(per_pad: Vec<VecDeque<CollectedInput>>) -> Vec<CollectedInput> {
-    fn key(input: &CollectedInput) -> (ClockTime, bool, u32) {
-        let metadata = input.buffer.metadata();
-        let (pts, dts) = (metadata.pts, metadata.dts);
-        // A decode time of zero is one (#357): only `NONE` is "not stated".
-        let decode = if dts.is_some() && dts < pts { dts } else { pts };
-        (
-            decode,
-            input.stream_type != StreamType::Video,
-            input.pad_id.0,
-        )
-    }
-
-    let mut per_pad = per_pad;
-    let mut out = Vec::with_capacity(per_pad.iter().map(VecDeque::len).sum());
-    loop {
-        let earliest = per_pad
-            .iter()
-            .enumerate()
-            .filter_map(|(i, queue)| queue.front().map(|head| (key(head), i)))
-            .min();
-        match earliest {
-            Some((_, i)) => out.extend(per_pad[i].pop_front()),
-            None => return out,
-        }
-    }
+/// So it is a merge, not a sort: at each step the head of whichever pad is
+/// earliest is taken ([`MuxerSyncState::pop_next`]), and a pad's own order
+/// is never disturbed. A head is placed by its decode time when the buffer
+/// states one (and it is not later than the PTS, which no decode time is),
+/// else by its PTS. Ties go to video, then to the lower pad — a keyframe and
+/// the audio frame that shares its time come out keyframe first,
+/// deterministically, where the pads' hash order used to decide.
+fn decode_key(
+    metadata: &crate::metadata::Metadata,
+    stream_type: StreamType,
+    pad: PadId,
+) -> (ClockTime, bool, u32) {
+    let (pts, dts) = (metadata.pts, metadata.dts);
+    // A decode time of zero is one (#357): only `NONE` is "not stated".
+    let decode = if dts.is_some() && dts < pts { dts } else { pts };
+    (decode, stream_type != StreamType::Video, pad.0)
 }
 
 // ============================================================================
@@ -591,23 +562,37 @@ impl MuxerSyncState {
     /// time where a buffer states one and by PTS otherwise; video wins a tie.
     pub fn collect_for_output(&mut self) -> Vec<CollectedInput> {
         let target = self.target_pts;
-        let per_pad = self
+        std::iter::from_fn(|| self.pop_next(Some(target))).collect()
+    }
+
+    /// The next input to write: the head of whichever pad is earliest, taken
+    /// off its queue. With a `limit`, only heads at or before it count — an
+    /// interval's worth, one at a time; with none, everything, in order.
+    ///
+    /// This is [`collect_for_output`](Self::collect_for_output) without the
+    /// list: a muxer that takes inputs from here as it writes them asks the
+    /// heap for nothing per interval, where collecting them built a vector
+    /// per pad and another to merge them into (#381).
+    pub fn pop_next(&mut self, limit: Option<ClockTime>) -> Option<CollectedInput> {
+        let (&pad_id, _) = self
             .pads
-            .iter_mut()
-            .map(|(&pad_id, state)| {
-                let stream_type = state.info.stream_type;
-                state
-                    .pop_up_to(target)
-                    .into_iter()
-                    .map(|buffer| CollectedInput {
-                        pad_id,
-                        buffer,
-                        stream_type,
-                    })
-                    .collect()
+            .iter()
+            .filter_map(|(pad, state)| {
+                let head = state.queue.front()?;
+                limit.is_none_or(|limit| head.pts <= limit).then(|| {
+                    let key = decode_key(head.buffer.metadata(), state.info.stream_type, *pad);
+                    (pad, key)
+                })
             })
-            .collect();
-        interleave(per_pad)
+            .min_by_key(|(_, key)| *key)?;
+        let state = self.pads.get_mut(&pad_id)?;
+        let stream_type = state.info.stream_type;
+        let buffer = state.queue.pop_front()?.buffer;
+        Some(CollectedInput {
+            pad_id,
+            buffer,
+            stream_type,
+        })
     }
 
     /// Advance the target PTS by one interval.
@@ -630,23 +615,7 @@ impl MuxerSyncState {
     /// Returns all buffered data regardless of target PTS, interleaved the
     /// way [`collect_for_output`](Self::collect_for_output) does.
     pub fn flush(&mut self) -> Vec<CollectedInput> {
-        let per_pad = self
-            .pads
-            .iter_mut()
-            .map(|(&pad_id, state)| {
-                let stream_type = state.info.stream_type;
-                state
-                    .queue
-                    .drain(..)
-                    .map(|ts_buf| CollectedInput {
-                        pad_id,
-                        buffer: ts_buf.buffer,
-                        stream_type,
-                    })
-                    .collect()
-            })
-            .collect();
-        interleave(per_pad)
+        std::iter::from_fn(|| self.pop_next(None)).collect()
     }
 
     /// Reset the sync state.

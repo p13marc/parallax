@@ -12,6 +12,26 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **MPEG-TS is muxed and demuxed without the heap** (#381).
+  - `TsMuxElement` writes transport packets straight into the arena slot
+    they leave in. An access unit used to be copied into a PES, the PES into
+    packets, the packets into a vector, that into the interval's, and that
+    into the slot: 48 kB asked of the heap for a 7.6 kB buffer. It is now
+    3 bytes. The stream is byte for byte what it was — a test pins it.
+  - `TsMux::write_pes_into(pid, data, pts, dts, options, out)` is the form
+    that does it, with `TsMux::pes_bound(len)` for the room it needs;
+    `write_pes`/`write_pes_with` remain, as the same thing into a `Vec`.
+  - `TsDemux` reads its input where it lies. Every call used to copy the
+    whole input so that a packet cut in two by the end of the last one could
+    be put in front of it; that one packet is now put back together on its
+    own. `TsDemux::push_into(data, &mut frames)` is `push` into a list of
+    the caller's. 14 kB per 7.3 kB of output, now 14 bytes — for input cut
+    on the packet grid and off it alike.
+  - `MuxerSyncState::pop_next(limit)` takes the next input to write off the
+    pads' queues; `collect_for_output` and `flush` are that, collected.
+  - A consumer holding every slot of `TsMuxElement`'s arena no longer costs
+    anything but time: inputs wait unmuxed, with the stream's continuity
+    counters and PCR where they were.
 - **A link keeps what it was given when a converter is spliced into it**
   (#362). Auto-inserting `videoconvert` on `a → b` replaced the link with
   default ones: a branch made lossy (`link_lossy`, `LinkPolicy::DropOldest`)

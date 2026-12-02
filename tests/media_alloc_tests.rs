@@ -736,7 +736,7 @@ mod heap_share {
         let measured = steady("TsMuxElement", access_units(150), 50, |unit| {
             one(mux.mux(MuxerInput::new(pad, unit)).unwrap())
         });
-        measured.within(8.0, "(#381: TsMuxElement)");
+        measured.within(super::PAYLOAD_FREE, "");
     }
 
     #[cfg(feature = "mpeg-ts")]
@@ -761,15 +761,32 @@ mod heap_share {
             (chunks[n].len(), Metadata::new())
         });
 
-        let mut demux = TsDemuxElement::new();
-        let measured = steady("TsDemuxElement", stream, 20, |chunk| {
-            let routed = Demuxer::demux(&mut demux, chunk).unwrap();
-            (
-                routed.0.len() as u64,
-                routed.0.iter().map(|(_, buffer)| buffer.len() as u64).sum(),
-            )
+        // The same stream as a socket delivers it: in pieces that end where
+        // the network says, which is never where a packet does. Every piece
+        // leaves a packet cut in two for the next to finish — the ordinary
+        // case, and the one that used to copy the whole input to handle.
+        let bytes: Vec<u8> = chunks.concat();
+        const DATAGRAM: usize = 4096;
+        let pieces: Vec<&[u8]> = bytes.chunks(DATAGRAM).collect();
+        let network = buffers(pieces.len(), DATAGRAM, |n, data| {
+            data[..pieces[n].len()].copy_from_slice(pieces[n]);
+            (pieces[n].len(), Metadata::new())
         });
-        measured.within(2.5, "(#381: TsDemuxElement)");
+
+        for (name, stream) in [
+            ("TsDemuxElement", stream),
+            ("TsDemuxElement (network chunks)", network),
+        ] {
+            let mut demux = TsDemuxElement::new();
+            let measured = steady(name, stream, 20, |chunk| {
+                let routed = Demuxer::demux(&mut demux, chunk).unwrap();
+                (
+                    routed.0.len() as u64,
+                    routed.0.iter().map(|(_, buffer)| buffer.len() as u64).sum(),
+                )
+            });
+            measured.within(super::PAYLOAD_FREE, "");
+        }
     }
 
     /// Raw video in, raw video out, both in arenas: nothing of a frame has

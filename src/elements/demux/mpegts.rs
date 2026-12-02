@@ -1485,6 +1485,9 @@ pub struct TsDemux {
     discontinuities: u64,
     /// Partial packet buffer for handling non-aligned input.
     partial_packet: Vec<u8>,
+    /// Whether `partial_packet` starts on the packet grid: it is the head
+    /// of a packet, as opposed to bytes sync has not been found in.
+    partial_on_grid: bool,
     /// Absolute byte offset of the next byte to be consumed, in the *source's*
     /// address space. Advanced by `push`, re-anchored by
     /// [`set_stream_position`](Self::set_stream_position) after a seek — which
@@ -1514,6 +1517,7 @@ impl TsDemux {
             jump_ticks: Some(Self::DEFAULT_JUMP.as_millis() as u64 * 90),
             discontinuities: 0,
             partial_packet: Vec::new(),
+            partial_on_grid: false,
             stream_pos: 0,
             index: TsByteIndex::default(),
             continuity: Continuity::default(),
@@ -1537,6 +1541,7 @@ impl TsDemux {
             jump_ticks: Some(Self::DEFAULT_JUMP.as_millis() as u64 * 90),
             discontinuities: 0,
             partial_packet: Vec::new(),
+            partial_on_grid: false,
             stream_pos: 0,
             index: TsByteIndex::default(),
             continuity: Continuity::default(),
@@ -1695,10 +1700,17 @@ impl TsDemux {
     /// one slot); it is what a standalone caller holding on to more batches
     /// than the arena has slots sees.
     fn take_frames(&mut self) -> Vec<TsFrame> {
+        let mut frames = Vec::new();
+        self.take_frames_into(&mut frames);
+        frames
+    }
+
+    /// [`take_frames`](Self::take_frames), onto the end of `out`.
+    fn take_frames_into(&mut self, out: &mut Vec<TsFrame>) {
         let mut staging = self.output.lock().unwrap();
         if staging.frames.is_empty() {
             staging.bytes.clear();
-            return Vec::new();
+            return;
         }
 
         let total = staging.bytes.len();
@@ -1713,25 +1725,20 @@ impl TsDemux {
                         staging.frames.len()
                     );
                 }
-                return Vec::new();
+                return;
             }
         };
         slot.data_mut()[..total].copy_from_slice(&staging.bytes);
         let run = MemoryHandle::with_len(slot, total);
 
-        let frames = staging
-            .frames
-            .drain(..)
-            .map(|f| TsFrame {
-                buffer: Buffer::new(run.slice(f.start, f.len), f.metadata),
-                pid: f.pid,
-                stream_type: f.stream_type,
-                pts: f.pts,
-                dts: f.dts,
-            })
-            .collect();
+        out.extend(staging.frames.drain(..).map(|f| TsFrame {
+            buffer: Buffer::new(run.slice(f.start, f.len), f.metadata),
+            pid: f.pid,
+            stream_type: f.stream_type,
+            pts: f.pts,
+            dts: f.dts,
+        }));
         staging.bytes.clear();
-        frames
     }
 
     /// Whether extracted access units are waiting for an output slot.
@@ -1780,20 +1787,62 @@ impl TsDemux {
     /// Returns extracted frames. Input data can be any size; the demuxer
     /// handles packet boundary alignment internally.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<TsFrame>> {
-        // Combine with any partial packet from previous push
-        let to_process = if self.partial_packet.is_empty() {
-            data.to_vec()
+        let mut frames = Vec::new();
+        self.push_into(data, &mut frames)?;
+        Ok(frames)
+    }
+
+    /// [`push`](Self::push), adding the access units to a list of the
+    /// caller's. A caller that keeps the list between calls — the element
+    /// does — has it allocated once, where `push` makes one per call.
+    pub fn push_into(&mut self, data: &[u8], frames: &mut Vec<TsFrame>) -> Result<()> {
+        // The input is read where it lies (#381). It used to be copied
+        // whole, every call, so that a packet cut in two by the end of the
+        // last call could be put in front of it.
+        //
+        // That packet is put back together on its own instead: its head is
+        // what was left over — less than a packet, starting on the packet
+        // grid — and its tail is the first bytes of `data`. Network chunks
+        // are never a multiple of 188, so this is the ordinary case and not
+        // an edge of it.
+        let head = self.partial_packet.len();
+        if self.partial_on_grid
+            && (1..TS_PACKET_SIZE).contains(&head)
+            && self.partial_packet[0] == 0x47
+            && data.len() >= TS_PACKET_SIZE - head
+            // The byte after the packet is the next one's sync byte, or the
+            // stream slipped between the two calls and sync is to be found
+            // again — below, the way it is found the first time.
+            && data.get(TS_PACKET_SIZE - head).is_none_or(|next| *next == 0x47)
+        {
+            let tail = TS_PACKET_SIZE - head;
+            let mut packet = [0u8; TS_PACKET_SIZE];
+            packet[..head].copy_from_slice(&self.partial_packet);
+            packet[head..].copy_from_slice(&data[..tail]);
+            self.partial_packet.clear();
+            self.push_aligned(&packet, frames);
+            // With nothing left over now, the rest takes the in-place path.
+            return self.push_into(&data[tail..], frames);
+        }
+
+        // Anything else left over — bytes that never found the grid — is
+        // combined with the input, as before: it is how sync is found again,
+        // and it is not the steady state.
+        let combined;
+        let to_process: &[u8] = if self.partial_packet.is_empty() {
+            data
         } else {
-            let mut combined = std::mem::take(&mut self.partial_packet);
-            combined.extend_from_slice(data);
-            combined
+            let mut joined = std::mem::take(&mut self.partial_packet);
+            joined.extend_from_slice(data);
+            combined = joined;
+            &combined
         };
 
         // Find a *confirmed* packet boundary: a lone 0x47 is an ordinary
         // payload byte, and locking onto one desynchronises the rest of the
         // stream. With nothing confirmable, keep the data as partial and wait
         // for more rather than guessing.
-        let start = match find_sync(&to_process) {
+        let start = match find_sync(to_process) {
             Some(start) => start,
             None => {
                 if !to_process.is_empty() {
@@ -1803,7 +1852,9 @@ impl TsDemux {
                 let keep = to_process.len().saturating_sub(TS_PACKET_SIZE * 3);
                 self.stream_pos += keep as u64;
                 self.partial_packet = to_process[keep..].to_vec();
-                return Ok(self.take_frames());
+                self.partial_on_grid = false;
+                self.take_frames_into(frames);
+                return Ok(());
             }
         };
         if start > 0 {
@@ -1813,11 +1864,25 @@ impl TsDemux {
         let aligned = &to_process[start..];
         self.stream_pos += start as u64;
 
+        let complete_bytes = aligned.len() / TS_PACKET_SIZE * TS_PACKET_SIZE;
+        self.push_aligned(&aligned[..complete_bytes], frames);
+
+        // What is left is the head of a packet whose tail has not arrived.
+        // Kept in the buffer it was kept in last time: no allocation.
+        self.partial_packet.clear();
+        self.partial_packet
+            .extend_from_slice(&aligned[complete_bytes..]);
+        self.partial_on_grid = true;
+        Ok(())
+    }
+
+    /// Demux `aligned`: whole packets, starting on the packet grid. The
+    /// access units they completed are added to `frames`.
+    fn push_aligned(&mut self, aligned: &[u8], frames: &mut Vec<TsFrame>) {
         // Calculate how many complete packets we have
         let complete_packets = aligned.len() / TS_PACKET_SIZE;
         let complete_bytes = complete_packets * TS_PACKET_SIZE;
 
-        let mut frames = Vec::new();
         if complete_bytes > 0 {
             // Index before demuxing: the PCR sits in the adaptation field and
             // needs no PSI, so this works from the very first packet — before
@@ -1838,7 +1903,7 @@ impl TsDemux {
                 if let Observed::Jump { from, to } = seen {
                     self.demux.push(&mut self.ctx, &aligned[parsed..at]);
                     parsed = at;
-                    frames.extend(self.take_frames());
+                    self.take_frames_into(frames);
                     tracing::info!(
                         "tsdemux: the program clock jumped at byte {} with no discontinuity \
                          announced — starting a new timeline there",
@@ -1868,14 +1933,8 @@ impl TsDemux {
             self.stream_pos += complete_bytes as u64;
         }
 
-        // Save remaining partial packet
-        if complete_bytes < aligned.len() {
-            self.partial_packet = aligned[complete_bytes..].to_vec();
-        }
-
         // Collect extracted frames
-        frames.extend(self.take_frames());
-        Ok(frames)
+        self.take_frames_into(frames);
     }
 
     /// End of stream: emit the access unit each PID is still assembling.
@@ -2047,6 +2106,9 @@ pub struct TsDemuxElement {
     /// Access units of a new timeline, held until its origin is known and
     /// the segment that re-anchors on it can go out ahead of them (#343).
     held: Vec<TsFrame>,
+    /// The list one call's access units are gathered in, kept between
+    /// calls so that gathering them allocates nothing (#381).
+    scratch: Vec<TsFrame>,
     /// A discontinuity was crossed and its segment has not been staged yet.
     reanchoring: bool,
     /// How many of the demuxer's discontinuities already have their
@@ -2116,6 +2178,7 @@ impl TsDemuxElement {
             started: false,
             anchored: 0,
             held: Vec::new(),
+            scratch: Vec::new(),
             reanchoring: false,
             staged_down: None,
         }
@@ -2137,9 +2200,14 @@ impl TsDemuxElement {
         }
     }
 
-    fn route(frames: Vec<TsFrame>) -> crate::element::RoutedOutput {
+    fn route(mut frames: Vec<TsFrame>) -> crate::element::RoutedOutput {
+        Self::route_from(&mut frames)
+    }
+
+    /// [`route`](Self::route), leaving the emptied list to be used again.
+    fn route_from(frames: &mut Vec<TsFrame>) -> crate::element::RoutedOutput {
         let mut routed = crate::element::RoutedOutput::new();
-        for frame in frames {
+        for frame in frames.drain(..) {
             routed.push(Self::pad_for(frame.stream_type), frame.buffer);
         }
         routed
@@ -2334,14 +2402,23 @@ impl crate::element::Demuxer for TsDemuxElement {
         // buffer after the break — `HlsSrc` after `#EXT-X-DISCONTINUITY`
         // (the precedent is `RtspSrc`'s resume, #206). The break is *before*
         // this buffer's bytes.
-        let mut frames = if buffer.metadata().is_discont() {
-            self.demux.discontinuity()
-        } else {
-            Vec::new()
-        };
-        frames.extend(self.demux.push(buffer.as_bytes())?);
+        let mut frames = std::mem::take(&mut self.scratch);
+        if buffer.metadata().is_discont() {
+            frames.append(&mut self.demux.discontinuity());
+        }
+        if let Err(e) = self.demux.push_into(buffer.as_bytes(), &mut frames) {
+            // The list goes back with whatever is in it: the access units
+            // of a discontinuity crossed above are not this error's to lose.
+            self.scratch = frames;
+            return Err(e);
+        }
         self.maybe_refine(&frames);
-        Ok(Self::route(self.sequence(frames, false)))
+        let mut frames = self.sequence(frames, false);
+        let routed = Self::route_from(&mut frames);
+        // Whichever list came back — this call's, emptied, when no
+        // timeline is being crossed — is the next call's.
+        self.scratch = frames;
+        Ok(routed)
     }
 
     fn produce(&mut self) -> Result<crate::element::DemuxerProduce> {
@@ -2716,6 +2793,112 @@ mod tests {
         // The clincher: a misaligned parse finds no PCR at all, because the
         // adaptation-field bits land on payload.
         assert_eq!(demux.index().len(), 3, "PCRs were found, so alignment held");
+    }
+
+    /// A program as a muxer writes it: video access units of every size
+    /// from a few bytes to many packets, and a data stream beside them.
+    fn muxed_program() -> Vec<u8> {
+        use crate::elements::mux::{PesOptions, TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack};
+        let mut mux = TsMux::new(
+            TsMuxConfig::new()
+                .add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video())
+                .add_track(TsMuxTrack::new(258, TsMuxStreamType::Klv).private_data()),
+        );
+        let mut stream = Vec::new();
+        for n in 0..60usize {
+            let len = [9, 150, 700, 3_000, 12_000][n % 5];
+            let mut unit = vec![0, 0, 0, 1, 0x41];
+            // Never a start code, and never a sync byte.
+            unit.extend((0..len).map(|i| 0x80 | ((i + n) as u8 & 0x3f)));
+            let pts = ClockTime::from_millis(1_000 + n as u64 * 40);
+            let options = PesOptions {
+                random_access: n % 10 == 0,
+            };
+            stream.extend(
+                mux.write_pes_with(256, &unit, Some(pts), None, options)
+                    .unwrap(),
+            );
+            if n % 3 == 0 {
+                let data: Vec<u8> = (0..40).map(|i| 0x90 | ((i + n) as u8 & 0x0f)).collect();
+                stream.extend(mux.write_pes(258, &data, Some(pts), None).unwrap());
+            }
+        }
+        stream
+    }
+
+    /// What came out of a demuxer, as something two runs can be compared by.
+    fn told(frames: &[TsFrame]) -> Vec<(u16, Option<ClockTime>, Vec<u8>)> {
+        frames
+            .iter()
+            .map(|f| (f.pid, f.pts, f.buffer.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// The input is read where it lies now (#381), and a packet cut in two
+    /// by the end of a call is put back together on its own. However the
+    /// stream is cut — on the packet grid, a byte off it, a byte at a time,
+    /// at the sizes a socket delivers — the access units are the ones the
+    /// whole stream gives in one call.
+    #[test]
+    fn however_the_stream_is_cut_the_access_units_are_the_same() {
+        let stream = muxed_program();
+        let whole = {
+            let mut demux = TsDemux::new();
+            let mut frames = demux.push(&stream).unwrap();
+            frames.extend(demux.flush());
+            told(&frames)
+        };
+        assert!(whole.len() > 70, "{} access units", whole.len());
+
+        for cut in [1, 7, 187, 188, 189, 376, 1_000, 1_316, 4_096, 65_536] {
+            let mut demux = TsDemux::new();
+            // Told as they come and let go of: a consumer holding every
+            // access unit of a stream holds every slot of the arena.
+            let mut frames = Vec::new();
+            for chunk in stream.chunks(cut) {
+                frames.extend(told(&demux.push(chunk).unwrap()));
+            }
+            frames.extend(told(&demux.flush()));
+            assert!(frames == whole, "cut every {cut} bytes");
+            let stats = demux.stats();
+            assert_eq!(stats.sync_errors, 0, "cut every {cut} bytes");
+            assert_eq!(
+                stats.bytes_processed,
+                stream.len() as u64,
+                "cut every {cut} bytes"
+            );
+        }
+    }
+
+    /// A packet's head is only joined to the bytes that follow when those
+    /// bytes are its tail. If the stream slipped between two calls — bytes
+    /// lost on the way — sync is found again as it is found the first
+    /// time, and the stream carries on.
+    #[test]
+    fn a_stream_that_slips_between_two_calls_is_found_again() {
+        let stream = muxed_program();
+        let whole = {
+            let mut demux = TsDemux::new();
+            let mut frames = demux.push(&stream).unwrap();
+            frames.extend(demux.flush());
+            told(&frames)
+        };
+
+        // Sixty bytes into a packet, then fifty bytes that never arrive.
+        let cut = 20 * TS_PACKET_SIZE + 60;
+        let mut demux = TsDemux::new();
+        let mut frames = told(&demux.push(&stream[..cut]).unwrap());
+        frames.extend(told(&demux.push(&stream[cut + 50..]).unwrap()));
+        frames.extend(told(&demux.flush()));
+
+        assert!(demux.stats().sync_errors >= 1, "the slip was noticed");
+        assert!(
+            frames.len() + 3 >= whole.len(),
+            "{} of {}",
+            frames.len(),
+            whole.len()
+        );
+        assert_eq!(frames.last(), whole.last(), "and the stream carried on");
     }
 
     #[test]

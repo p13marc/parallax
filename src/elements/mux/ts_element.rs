@@ -121,14 +121,24 @@ pub struct TsMuxElement {
     /// Arena for output buffer allocation.
     output: OutputArena,
     /// Finished output awaiting handout. `Muxer::mux` and `Muxer::flush`
-    /// return one buffer per call, and one interval can now yield several —
-    /// the part before a keyframe and the part from it — so the rest waits
-    /// here. Held as bytes, not as arena slots: a slot is taken at handout, so
-    /// a backlog never eats into the budget the executor sized for buffers
-    /// actually in flight. It cannot outgrow the sync queues either — a round
+    /// return one buffer per call, and one interval can yield several — the
+    /// part before a keyframe and the part from it — so the rest waits here.
+    ///
+    /// As buffers: the packets are written straight into an arena slot
+    /// (#381). They used to be assembled as bytes and copied into a slot at
+    /// handout, so that a backlog would not hold slots the executor sized
+    /// for buffers in flight — which bought that by putting every output
+    /// byte through the heap, several times. The backlog is small (a round
     /// yields at most one chunk per input it consumed, and every call that
-    /// pushes an input also hands a chunk out.
-    ready: std::collections::VecDeque<Chunk>,
+    /// pushes an input hands a chunk out), and when it does meet a full
+    /// arena nothing is lost: see `held`.
+    ready: std::collections::VecDeque<Buffer>,
+    /// Inputs collected for output and not yet muxed, with whether each is
+    /// the last of the interval it was collected in. Normally empty between
+    /// calls. An input stays here only while there is no slot to mux it
+    /// into — untouched, so the stream's continuity counters and PCR have
+    /// not moved, and it is muxed as soon as a slot is free.
+    held: std::collections::VecDeque<(CollectedInput, bool)>,
 }
 
 impl TsMuxElement {
@@ -193,6 +203,7 @@ impl TsMuxElement {
                 .with_min_slot_size(188 * 64)
                 .grow_to_fit(),
             ready: std::collections::VecDeque::new(),
+            held: std::collections::VecDeque::new(),
         })
     }
 
@@ -224,35 +235,25 @@ impl TsMuxElement {
     ///
     /// Returns `None` if not ready to output.
     pub fn pull(&mut self) -> Result<Option<Buffer>> {
-        self.fill_ready()?;
-        self.hand_out()
+        let filled = self.fill_ready();
+        self.hand_out(filled)
     }
 
-    /// Turn the oldest finished chunk into an output buffer.
-    fn hand_out(&mut self) -> Result<Option<Buffer>> {
-        let Some(chunk) = self.ready.front() else {
-            return Ok(None);
-        };
-
-        // `acquire`, not `try_acquire`: a muxer must not shed. A lost batch
-        // breaks continuity counters and PCR, so it relies on the budget being
-        // big enough — which, now that `Muxer` carries `set_output_budget`, it
-        // actually is. Exhaustion stays fatal, exactly as it was before; the
-        // chunk is only popped once it has a slot, so a retry loses nothing.
-        let mut slot = self.output.acquire(chunk.data.len(), "tsmux")?;
-        slot.data_mut()[..chunk.data.len()].copy_from_slice(&chunk.data);
-        let handle = MemoryHandle::with_len(slot, chunk.data.len());
-
-        // The PTS of the first access unit in the buffer. It used to be the
-        // sync target *after* `advance()` — the next interval's — so every
-        // buffer was stamped one interval late.
-        let mut metadata = Metadata::from_pts(chunk.pts).with_format(MediaFormat::MpegTs);
-        if chunk.sync_point {
-            metadata = metadata.keyframe();
+    /// Hand out the oldest finished buffer, given how the muxing that
+    /// preceded it went.
+    ///
+    /// A muxer must not shed: a lost batch breaks continuity counters and
+    /// PCR. So running out of slots is not a loss here — the inputs that
+    /// found none are still in `held`, unmuxed — and while there is finished
+    /// output it is not even an error: handing that out is what frees a
+    /// slot. With nothing to hand out it is reported, as it always was.
+    fn hand_out(&mut self, muxed: Result<()>) -> Result<Option<Buffer>> {
+        match muxed {
+            Ok(()) => {}
+            Err(Error::PoolExhausted) if !self.ready.is_empty() => {}
+            Err(e) => return Err(e),
         }
-
-        self.ready.pop_front();
-        Ok(Some(Buffer::new(handle, metadata)))
+        Ok(self.ready.pop_front())
     }
 
     /// Mux every interval that is complete into `ready`.
@@ -265,9 +266,10 @@ impl TsMuxElement {
     /// `flush` (#344). A gap far longer than the interval is crossed in one
     /// step rather than walked.
     fn fill_ready(&mut self) -> Result<()> {
+        // Whatever found no slot last time goes first.
+        self.mux_held()?;
         while self.sync.ready_to_output() {
-            let inputs = self.sync.collect_for_output();
-            if inputs.is_empty() {
+            if !self.hold(Some(self.sync.target_pts())) {
                 match self.sync.oldest_pts() {
                     Some(next) if next > self.sync.target_pts() => self.sync.advance_to(next),
                     // Ready with nothing queued: every required pad is at EOS.
@@ -275,78 +277,123 @@ impl TsMuxElement {
                 }
                 continue;
             }
-            self.mux_inputs(inputs)?;
+            // Collected is collected: the interval is over whether or not
+            // there is a slot for it this instant.
             self.sync.advance();
+            self.mux_held()?;
         }
         Ok(())
     }
 
-    /// Mux collected inputs into `ready`, one buffer per entry point.
-    fn mux_inputs(&mut self, inputs: Vec<CollectedInput>) -> Result<()> {
-        let mut chunk = Chunk::default();
-        for input in inputs {
-            let pid = *self
-                .pad_to_pid
-                .get(&input.pad_id)
-                .ok_or_else(|| Error::Element(format!("Unknown pad: {:?}", input.pad_id)))?;
-
-            let metadata = input.buffer.metadata();
-            let is_video = input.stream_type == StreamType::Video;
-            let keyframe = is_video && metadata.is_keyframe();
-            // Every audio frame is an entry point; a data PES makes no claim.
-            let random_access = keyframe || input.stream_type == StreamType::Audio;
-
-            if keyframe && !chunk.data.is_empty() {
-                self.finish_chunk(std::mem::take(&mut chunk));
-            }
-
-            let tables_before = self.inner.stats().pat_packets;
-            let (pts, dts) = pes_timestamps(metadata, input.stream_type != StreamType::Data);
-            let ts_packets = self.inner.write_pes_with(
-                pid,
-                input.buffer.as_bytes(),
-                pts,
-                dts,
-                PesOptions { random_access },
-            )?;
-
-            if chunk.data.is_empty() {
-                chunk.pts = metadata.pts;
-                let opens_with_tables = self.inner.stats().pat_packets > tables_before;
-                // With no video track there are no keyframes; the sync point
-                // follows the tables instead (see the type docs).
-                chunk.sync_point = keyframe || (self.video_count == 0 && opens_with_tables);
-            }
-            chunk.data.extend(ts_packets);
+    /// Take the inputs due by `limit` (all of them, with none) for muxing,
+    /// one at a time off the sync queues — no list of them is made. `false`
+    /// if there were none.
+    fn hold(&mut self, limit: Option<crate::clock::ClockTime>) -> bool {
+        let before = self.held.len();
+        while let Some(input) = self.sync.pop_next(limit) {
+            self.held.push_back((input, false));
         }
-        self.finish_chunk(chunk);
+        if self.held.len() == before {
+            return false;
+        }
+        // The last of them ends the interval, and with it the buffer.
+        if let Some((_, last)) = self.held.back_mut() {
+            *last = true;
+        }
+        true
+    }
+
+    /// Whether `input` is a video keyframe: where an output buffer begins.
+    fn is_keyframe(input: &CollectedInput) -> bool {
+        input.stream_type == StreamType::Video && input.buffer.metadata().is_keyframe()
+    }
+
+    /// Mux what is held into `ready`, one buffer per entry point, each
+    /// written straight into the arena slot it leaves in.
+    ///
+    /// A buffer is an interval's inputs up to the next video keyframe. Its
+    /// slot is taken before any of them is touched, sized for the most they
+    /// can come to ([`TsMux::pes_bound`]) — so with no slot to be had,
+    /// nothing has been consumed and nothing has been counted.
+    fn mux_held(&mut self) -> Result<()> {
+        while !self.held.is_empty() {
+            // How many inputs this buffer takes: to the end of the interval,
+            // or to the keyframe that opens the next one.
+            let mut count = 0;
+            for (n, (input, last)) in self.held.iter().enumerate() {
+                if n > 0 && Self::is_keyframe(input) {
+                    break;
+                }
+                count = n + 1;
+                if *last {
+                    break;
+                }
+            }
+            let bound: usize = self
+                .held
+                .iter()
+                .take(count)
+                .map(|(input, _)| TsMux::pes_bound(input.buffer.len()))
+                .sum();
+            let mut slot = self.output.acquire(bound, "tsmux")?;
+
+            let mut written = 0;
+            // The PTS of the first access unit in the buffer. It used to be
+            // the sync target *after* `advance()` — the next interval's — so
+            // every buffer was stamped one interval late.
+            let mut first_pts = crate::clock::ClockTime::NONE;
+            let mut sync_point = false;
+            for (n, (input, _)) in self.held.drain(..count).enumerate() {
+                let pid = *self
+                    .pad_to_pid
+                    .get(&input.pad_id)
+                    .ok_or_else(|| Error::Element(format!("Unknown pad: {:?}", input.pad_id)))?;
+
+                let metadata = input.buffer.metadata();
+                let keyframe = Self::is_keyframe(&input);
+                // Every audio frame is an entry point; a data PES makes no claim.
+                let random_access = keyframe || input.stream_type == StreamType::Audio;
+
+                let tables_before = self.inner.stats().pat_packets;
+                let (pts, dts) = pes_timestamps(metadata, input.stream_type != StreamType::Data);
+                written += self.inner.write_pes_into(
+                    pid,
+                    input.buffer.as_bytes(),
+                    pts,
+                    dts,
+                    PesOptions { random_access },
+                    &mut slot.data_mut()[written..bound],
+                )?;
+
+                if n == 0 {
+                    first_pts = metadata.pts;
+                    let opens_with_tables = self.inner.stats().pat_packets > tables_before;
+                    // With no video track there are no keyframes; the sync point
+                    // follows the tables instead (see the type docs).
+                    sync_point = keyframe || (self.video_count == 0 && opens_with_tables);
+                }
+            }
+
+            let mut metadata = Metadata::from_pts(first_pts).with_format(MediaFormat::MpegTs);
+            if sync_point {
+                metadata = metadata.keyframe();
+            }
+            self.ready
+                .push_back(Buffer::new(MemoryHandle::with_len(slot, written), metadata));
+        }
         Ok(())
     }
 
     /// Flush all remaining data.
     pub fn flush_all(&mut self) -> Result<Vec<Buffer>> {
         self.drain_sync()?;
-        let mut outputs = Vec::with_capacity(self.ready.len());
-        while let Some(buffer) = self.hand_out()? {
-            outputs.push(buffer);
-        }
-        Ok(outputs)
+        Ok(self.ready.drain(..).collect())
     }
 
     /// Mux whatever the sync state still holds, regardless of the target.
     fn drain_sync(&mut self) -> Result<()> {
-        let remaining = self.sync.flush();
-        if remaining.is_empty() {
-            return Ok(());
-        }
-        self.mux_inputs(remaining)
-    }
-
-    /// Queue a finished chunk for handout.
-    fn finish_chunk(&mut self, chunk: Chunk) {
-        if !chunk.data.is_empty() {
-            self.ready.push_back(chunk);
-        }
+        self.hold(None);
+        self.mux_held()
     }
 
     /// Add a dynamic track.
@@ -423,6 +470,7 @@ impl TsMuxElement {
         self.inner.reset();
         self.sync.reset();
         self.ready.clear();
+        self.held.clear();
     }
 }
 
@@ -474,19 +522,9 @@ impl Muxer for TsMuxElement {
         // One buffer per call until drained (the Muxer::flush contract).
         // Draining the sync state fills `ready`, which already holds whatever
         // `mux` had finished and not yet handed out — those go first.
-        self.drain_sync()?;
-        self.hand_out()
+        let drained = self.drain_sync();
+        self.hand_out(drained)
     }
-}
-
-/// The transport packets accumulating toward one output buffer.
-#[derive(Default)]
-struct Chunk {
-    data: Vec<u8>,
-    /// PTS of the first access unit written into it.
-    pts: crate::clock::ClockTime,
-    /// Whether a decoder can start at its first byte.
-    sync_point: bool,
 }
 
 // ============================================================================
@@ -1002,5 +1040,63 @@ mod tests {
             let leads_with_pat = pid_of(&buffer.ts[..188]) == 0;
             assert_eq!(buffer.sync_point, leads_with_pat);
         }
+    }
+
+    /// The packets go straight into arena slots now (#381), so finished
+    /// output holds slots while it waits — and a consumer that holds every
+    /// slot leaves none to mux into. That must cost nothing but time: the
+    /// inputs wait unmuxed, with the stream's counters where they were, and
+    /// the stream that comes out in the end is the one an unhurried muxer
+    /// writes.
+    #[test]
+    fn a_full_arena_delays_the_stream_and_changes_nothing_in_it() {
+        fn run(budget: OutputBudget, hold: bool) -> (Vec<u8>, usize) {
+            let config =
+                TsMuxConfig::new().add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video());
+            let mut mux = TsMuxElement::new(config).unwrap();
+            mux.set_output_budget(budget);
+            let pad = mux.inputs()[0].0;
+
+            let mut stream = Vec::new();
+            let mut kept: Vec<Buffer> = Vec::new();
+            let mut refused = 0;
+            let mut take = |output: Result<Option<Buffer>>, kept: &mut Vec<Buffer>| match output {
+                Ok(Some(buffer)) if hold => kept.push(buffer),
+                Ok(Some(buffer)) => stream.extend_from_slice(buffer.as_bytes()),
+                Ok(None) => {}
+                Err(Error::PoolExhausted) => {
+                    assert!(hold, "nothing was held: there is always a slot");
+                    refused += 1;
+                    // The consumer lets go; nothing was lost meanwhile.
+                    for buffer in kept.drain(..) {
+                        stream.extend_from_slice(buffer.as_bytes());
+                    }
+                }
+                Err(e) => panic!("{e}"),
+            };
+            for n in 0..40u64 {
+                let mut unit = make_buffer(n * 40, &[0, 0, 0, 1, 0x41, n as u8, 0x80, 0x81]);
+                if n % 10 == 0 {
+                    unit.metadata_mut().flags |= crate::metadata::BufferFlags::SYNC_POINT;
+                }
+                take(mux.mux(MuxerInput::new(pad, unit)), &mut kept);
+            }
+            loop {
+                match Muxer::flush(&mut mux) {
+                    Ok(None) => break,
+                    output => take(output, &mut kept),
+                }
+            }
+            for buffer in kept.drain(..) {
+                stream.extend_from_slice(buffer.as_bytes());
+            }
+            (stream, refused)
+        }
+
+        let (unhurried, _) = run(OutputBudget::new(64, 4), false);
+        let (starved, refused) = run(OutputBudget::new(1, 1), true);
+        assert!(refused > 3, "the arena ran out {refused} time(s)");
+        assert!(unhurried.len() > 40 * 188);
+        assert_eq!(starved, unhurried);
     }
 }

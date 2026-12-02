@@ -397,13 +397,15 @@ impl TsMux {
 
     /// Generate PSI tables (PAT + PMT).
     pub fn write_psi(&mut self) -> Vec<u8> {
-        let mut output = Vec::new();
+        let mut output = vec![0u8; PSI_BYTES];
+        self.write_psi_into(&mut output);
+        output
+    }
 
-        // Write PAT
-        output.extend(self.write_pat());
-
-        // Write PMT
-        output.extend(self.write_pmt());
+    /// The tables, into the first [`PSI_BYTES`] of `out`.
+    fn write_psi_into(&mut self, out: &mut [u8]) {
+        out[..TS_PACKET_SIZE].copy_from_slice(&self.write_pat());
+        out[TS_PACKET_SIZE..PSI_BYTES].copy_from_slice(&self.write_pmt());
 
         self.psi_written = true;
         // The interval counts packets *since the last PSI*. It used to be
@@ -411,11 +413,10 @@ impl TsMux {
         // there and PAT/PMT went in front of every PES for the rest of the
         // stream (#344).
         self.packet_counter = 0;
-        output
     }
 
     /// Generate PAT (Program Association Table).
-    fn write_pat(&mut self) -> Vec<u8> {
+    fn write_pat(&mut self) -> [u8; TS_PACKET_SIZE] {
         let mut packet = [0u8; TS_PACKET_SIZE];
 
         // TS header
@@ -482,11 +483,11 @@ impl TsMux {
         self.stats.packets_written += 1;
         self.stats.bytes_written += TS_PACKET_SIZE as u64;
 
-        packet.to_vec()
+        packet
     }
 
     /// Generate PMT (Program Map Table).
-    fn write_pmt(&mut self) -> Vec<u8> {
+    fn write_pmt(&mut self) -> [u8; TS_PACKET_SIZE] {
         let mut packet = [0u8; TS_PACKET_SIZE];
 
         // TS header
@@ -572,7 +573,7 @@ impl TsMux {
         self.stats.packets_written += 1;
         self.stats.bytes_written += TS_PACKET_SIZE as u64;
 
-        packet.to_vec()
+        packet
     }
 
     /// Write a PES packet for a given PID.
@@ -615,127 +616,108 @@ impl TsMux {
         dts: Option<ClockTime>,
         options: PesOptions,
     ) -> Result<Vec<u8>> {
-        // Find track
+        // The packets as a `Vec`: the muxer used by hand. An element gives
+        // `write_pes_into` its arena slot instead, and no `Vec` exists.
+        let mut output = vec![0u8; Self::pes_bound(data.len())];
+        let written = self.write_pes_into(pid, data, pts, dts, options, &mut output)?;
+        output.truncate(written);
+        Ok(output)
+    }
+
+    /// The most bytes [`write_pes_into`](Self::write_pes_into) can write for
+    /// an access unit of `len` bytes: the tables, the PES header, and the
+    /// payload at its least dense — a first packet that also carries a PCR.
+    pub fn pes_bound(len: usize) -> usize {
+        let packets = (PES_HEADER_MAX + len).div_ceil(MAX_PAYLOAD_SIZE) + 1;
+        PSI_BYTES + packets * TS_PACKET_SIZE
+    }
+
+    /// [`write_pes_with`](Self::write_pes_with), into memory of the
+    /// caller's: the transport packets are written straight into `out` and
+    /// their total length returned.
+    ///
+    /// This is the form a pipeline uses (#381). The access unit is read from
+    /// where it lies and each packet is put together in place — it used to
+    /// be copied into a PES, the PES into packets, the packets into a
+    /// vector that was returned, and that vector into the caller's.
+    ///
+    /// `out` must hold [`pes_bound`](Self::pes_bound)`(data.len())` bytes.
+    /// It is checked before anything is written or counted, so an error
+    /// here leaves the stream's continuity as it was.
+    pub fn write_pes_into(
+        &mut self,
+        pid: u16,
+        data: &[u8],
+        pts: Option<ClockTime>,
+        dts: Option<ClockTime>,
+        options: PesOptions,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        // Find track. Three facts are wanted from it; cloning it for them
+        // copied its descriptors, per access unit.
         let track = self
             .config
             .tracks
             .iter()
             .find(|t| t.pid == pid)
-            .ok_or_else(|| Error::Element(format!("Unknown PID: {}", pid)))?
-            .clone();
+            .ok_or_else(|| Error::Element(format!("Unknown PID: {}", pid)))?;
+        let (stream_id, is_video, is_pcr_pid) = (
+            track.stream_id,
+            track.stream_type.is_video(),
+            track.is_pcr_pid,
+        );
+        if out.len() < Self::pes_bound(data.len()) {
+            return Err(Error::Element(format!(
+                "TsMux: {} bytes of output for an access unit of {} — it may need {}",
+                out.len(),
+                data.len(),
+                Self::pes_bound(data.len())
+            )));
+        }
 
         // Ensure track state exists
         self.track_states.entry(pid).or_default();
 
-        let mut output = Vec::new();
-        let entry_point = options.random_access && track.stream_type.is_video();
+        let mut written = 0;
+        let entry_point = options.random_access && is_video;
 
         // Check if we should write PSI
         if self.config.include_psi && (!self.psi_written || self.should_write_psi() || entry_point)
         {
-            output.extend(self.write_psi());
+            self.write_psi_into(out);
+            written = PSI_BYTES;
         }
 
-        // Build PES packet
-        let pes_packet = self.build_pes_packet(&track, data, pts, dts);
+        // The PES header, on the stack; the payload stays where it is.
+        let (header, header_len) = pes_header(stream_id, is_video, data.len(), pts, dts);
 
         // The PCR is a *decode*-time clock: with reordering the PTS runs ahead
         // of the DTS, and a PCR taken from it would tell the receiver the
         // access unit is already late.
         let clock = dts.or(pts);
-        let pcr = (track.is_pcr_pid && (entry_point || self.should_write_pcr(clock)))
+        let pcr = (is_pcr_pid && (entry_point || self.should_write_pcr(clock)))
             .then_some(clock)
             .flatten();
 
-        // Split PES packet into TS packets
-        let ts_packets = self.packetize_pes(pid, &pes_packet, pcr, options.random_access);
-        output.extend(ts_packets);
+        // Split the PES — header, then payload — into TS packets
+        written += self.packetize_pes(
+            pid,
+            &header[..header_len],
+            data,
+            pcr,
+            options.random_access,
+            &mut out[written..],
+        );
 
         self.stats.pes_packets += 1;
-        Ok(output)
+        Ok(written)
     }
 
-    /// Build a PES packet header + payload.
-    fn build_pes_packet(
-        &self,
-        track: &TsMuxTrack,
-        data: &[u8],
-        pts: Option<ClockTime>,
-        dts: Option<ClockTime>,
-    ) -> Vec<u8> {
-        // PES start code (00 00 01) then stream ID
-        let mut pes = vec![0x00, 0x00, 0x01, track.stream_id];
-
-        // Calculate header extension length
-        let has_pts = pts.is_some();
-        let has_dts = dts.is_some() && pts.is_some();
-        let header_data_length = if has_pts && has_dts {
-            10 // PTS + DTS
-        } else if has_pts {
-            5 // PTS only
-        } else {
-            0
-        };
-
-        // PES packet length (0 = unbounded for video)
-        let pes_packet_length = if track.stream_type.is_video() {
-            0 // Unbounded for video
-        } else {
-            // 3 (header) + header_data_length + data length
-            let len = 3 + header_data_length + data.len();
-            if len > 65535 {
-                0 // Too large, use unbounded
-            } else {
-                len as u16
-            }
-        };
-        pes.push((pes_packet_length >> 8) as u8);
-        pes.push((pes_packet_length & 0xFF) as u8);
-
-        // PES header flags
-        // Byte 1: '10' + scrambling(2) + priority(1) + alignment(1) + copyright(1) + original(1)
-        pes.push(0x80); // '10' + no scrambling, etc.
-
-        // Byte 2: PTS_DTS_flags(2) + ESCR(1) + ES_rate(1) + DSM_trick(1) + additional_copy(1) + CRC(1) + extension(1)
-        let pts_dts_flags = if has_pts && has_dts {
-            0xC0 // Both PTS and DTS
-        } else if has_pts {
-            0x80 // PTS only
-        } else {
-            0x00 // Neither
-        };
-        pes.push(pts_dts_flags);
-
-        // PES header data length
-        pes.push(header_data_length as u8);
-
-        // Write PTS
-        if let Some(pts_time) = pts {
-            let pts_90khz = to_90khz(pts_time);
-            if has_dts {
-                // PTS with DTS flag (0011)
-                pes.extend(encode_timestamp(pts_90khz, 0x03));
-            } else {
-                // PTS only flag (0010)
-                pes.extend(encode_timestamp(pts_90khz, 0x02));
-            }
-        }
-
-        // Write DTS
-        if let Some(dts_time) = dts
-            && has_pts
-        {
-            let dts_90khz = to_90khz(dts_time);
-            pes.extend(encode_timestamp(dts_90khz, 0x01));
-        }
-
-        // Payload
-        pes.extend_from_slice(data);
-
-        pes
-    }
-
-    /// Split a PES packet into TS packets.
+    /// Split a PES packet into TS packets, written into `out`. Returns the
+    /// bytes written.
+    ///
+    /// The PES is `header` followed by `payload`: two slices, read in turn,
+    /// so that the access unit is never copied to be put after its header.
     ///
     /// The first packet carries the adaptation-field signalling (`pcr`,
     /// `random_access`); the last carries whatever stuffing the PES needs to
@@ -746,16 +728,20 @@ impl TsMux {
     fn packetize_pes(
         &mut self,
         pid: u16,
-        pes_data: &[u8],
+        header: &[u8],
+        payload: &[u8],
         pcr: Option<ClockTime>,
         random_access: bool,
-    ) -> Vec<u8> {
-        let mut output = Vec::with_capacity(pes_data.len() / MAX_PAYLOAD_SIZE * TS_PACKET_SIZE);
+        out: &mut [u8],
+    ) -> usize {
+        let total = header.len() + payload.len();
+        let mut written = 0;
         let mut offset = 0;
         let mut first_packet = true;
 
-        while offset < pes_data.len() {
-            let mut packet = [0xFFu8; TS_PACKET_SIZE];
+        while offset < total {
+            let packet = &mut out[written..written + TS_PACKET_SIZE];
+            packet.fill(0xFF);
 
             // Get continuity counter
             let state = self.track_states.get_mut(&pid).unwrap();
@@ -784,7 +770,7 @@ impl TsMux {
                 (_, None) => 1,
             };
 
-            let remaining = pes_data.len() - offset;
+            let remaining = total - offset;
             let unpadded = if signalled > 0 { 1 + signalled } else { 0 };
             let shortfall = (MAX_PAYLOAD_SIZE - unpadded).saturating_sub(remaining);
             // The whole field, length byte included. A lone byte of stuffing
@@ -821,11 +807,23 @@ impl TsMux {
 
             let payload_start = 4 + field;
             let copy_len = remaining.min(TS_PACKET_SIZE - payload_start);
-            packet[payload_start..payload_start + copy_len]
-                .copy_from_slice(&pes_data[offset..offset + copy_len]);
+            // From the header while there is header left, then the payload.
+            let mut at = payload_start;
+            let mut from = offset;
+            if from < header.len() {
+                let part = (header.len() - from).min(copy_len);
+                packet[at..at + part].copy_from_slice(&header[from..from + part]);
+                at += part;
+                from += part;
+            }
+            let rest = payload_start + copy_len - at;
+            if rest > 0 {
+                let start = from - header.len();
+                packet[at..at + rest].copy_from_slice(&payload[start..start + rest]);
+            }
             debug_assert_eq!(payload_start + copy_len, TS_PACKET_SIZE);
 
-            output.extend_from_slice(&packet);
+            written += TS_PACKET_SIZE;
             offset += copy_len;
             first_packet = false;
 
@@ -834,7 +832,7 @@ impl TsMux {
             self.packet_counter += 1;
         }
 
-        output
+        written
     }
 
     /// Check if we should write PCR based on interval.
@@ -962,6 +960,92 @@ pub(crate) fn pes_timestamps(
 fn to_90khz(time: ClockTime) -> u64 {
     let ticks = (time.nanos() as u128 * CLOCK_90KHZ as u128 + 500_000_000) / 1_000_000_000;
     ticks as u64 & 0x1_FFFF_FFFF
+}
+
+/// The most bytes a PES header takes here: start code and stream id (4),
+/// length (2), flags (2), header length (1), PTS (5), DTS (5).
+const PES_HEADER_MAX: usize = 19;
+
+/// The tables as written: one packet of PAT, one of PMT.
+const PSI_BYTES: usize = 2 * TS_PACKET_SIZE;
+
+/// A PES header for an access unit of `payload_len` bytes, and its length.
+///
+/// On the stack: the access unit follows it in the stream, not in memory.
+fn pes_header(
+    stream_id: u8,
+    is_video: bool,
+    payload_len: usize,
+    pts: Option<ClockTime>,
+    dts: Option<ClockTime>,
+) -> ([u8; PES_HEADER_MAX], usize) {
+    let mut pes = [0u8; PES_HEADER_MAX];
+    // PES start code (00 00 01) then stream ID
+    pes[2] = 0x01;
+    pes[3] = stream_id;
+
+    // Calculate header extension length
+    let has_pts = pts.is_some();
+    let has_dts = dts.is_some() && pts.is_some();
+    let header_data_length = if has_pts && has_dts {
+        10 // PTS + DTS
+    } else if has_pts {
+        5 // PTS only
+    } else {
+        0
+    };
+
+    // PES packet length (0 = unbounded for video)
+    let pes_packet_length = if is_video {
+        0 // Unbounded for video
+    } else {
+        // 3 (header) + header_data_length + data length
+        let len = 3 + header_data_length + payload_len;
+        if len > 65535 {
+            0 // Too large, use unbounded
+        } else {
+            len as u16
+        }
+    };
+    pes[4] = (pes_packet_length >> 8) as u8;
+    pes[5] = (pes_packet_length & 0xFF) as u8;
+
+    // PES header flags
+    // Byte 1: '10' + scrambling(2) + priority(1) + alignment(1) + copyright(1) + original(1)
+    pes[6] = 0x80; // '10' + no scrambling, etc.
+
+    // Byte 2: PTS_DTS_flags(2) + ESCR(1) + ES_rate(1) + DSM_trick(1) + additional_copy(1) + CRC(1) + extension(1)
+    pes[7] = if has_pts && has_dts {
+        0xC0 // Both PTS and DTS
+    } else if has_pts {
+        0x80 // PTS only
+    } else {
+        0x00 // Neither
+    };
+
+    // PES header data length
+    pes[8] = header_data_length as u8;
+    let mut len = 9;
+
+    // Write PTS
+    if let Some(pts_time) = pts {
+        let pts_90khz = to_90khz(pts_time);
+        // PTS with DTS flag (0011), or PTS only (0010)
+        let marker = if has_dts { 0x03 } else { 0x02 };
+        pes[len..len + 5].copy_from_slice(&encode_timestamp(pts_90khz, marker));
+        len += 5;
+    }
+
+    // Write DTS
+    if let Some(dts_time) = dts
+        && has_pts
+    {
+        let dts_90khz = to_90khz(dts_time);
+        pes[len..len + 5].copy_from_slice(&encode_timestamp(dts_90khz, 0x01));
+        len += 5;
+    }
+
+    (pes, len)
 }
 
 /// Encode a 33-bit timestamp for PES header.
@@ -1512,5 +1596,88 @@ mod tests {
             | (u64::from(p[9]) << 1)
             | (u64::from(p[10]) >> 7);
         assert_eq!(base, 100 * 90, "100 ms in 90 kHz ticks");
+    }
+
+    /// FNV-1a, enough to say "these are the same bytes".
+    fn fingerprint(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// A stream with everything in it that changes what a packet looks
+    /// like: access units that end short of, on and past a packet boundary,
+    /// with and without a PCR in the first packet; reordered video (a DTS);
+    /// audio with a bounded PES length; a data PES with no timestamp; the
+    /// tables at the head, at entry points and — in the second muxer — on a
+    /// packet-count interval.
+    fn corpus(mux: &mut TsMux) -> Vec<u8> {
+        const VIDEO: u16 = 256;
+        const AUDIO: u16 = 257;
+        const DATA: u16 = 258;
+        let mut out = Vec::new();
+        let payload = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len).map(|i| (i * 7 + seed * 13) as u8).collect()
+        };
+        let sizes = [
+            1usize, 2, 150, 163, 164, 165, 170, 171, 175, 176, 177, 183, 184, 185, 367, 368, 369,
+            1_000, 6_000, 40_000,
+        ];
+        for (n, len) in sizes.iter().enumerate() {
+            let pts = ClockTime::from_millis(1_000 + n as u64 * 40);
+            let dts = (n % 3 == 1).then(|| ClockTime::from_millis(960 + n as u64 * 40));
+            let options = PesOptions {
+                random_access: n % 5 == 0,
+            };
+            out.extend(
+                mux.write_pes_with(VIDEO, &payload(*len, n), Some(pts), dts, options)
+                    .unwrap(),
+            );
+            out.extend(
+                mux.write_pes_with(
+                    AUDIO,
+                    &payload(len % 700 + 1, n + 100),
+                    Some(pts),
+                    None,
+                    PesOptions::random_access(),
+                )
+                .unwrap(),
+            );
+            if n % 4 == 0 {
+                out.extend(
+                    mux.write_pes(DATA, &payload(len % 300 + 1, n + 200), None, None)
+                        .unwrap(),
+                );
+            }
+        }
+        out
+    }
+
+    fn corpus_mux(psi_interval: u32) -> TsMux {
+        TsMux::new(
+            TsMuxConfig::new()
+                .add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video())
+                .add_track(TsMuxTrack::new(257, TsMuxStreamType::AacAdts).audio())
+                .add_track(TsMuxTrack::new(258, TsMuxStreamType::Klv).private_data())
+                .psi_interval(psi_interval),
+        )
+    }
+
+    /// The muxer's output, pinned. It was taken from the muxer as it stood
+    /// before packets were written straight into the caller's memory (#381)
+    /// — a rewrite of every line that places a byte — and it is what says
+    /// that rewrite changed where the bytes are put and not what they are.
+    #[test]
+    fn the_stream_is_byte_for_byte_what_it_was() {
+        let head_only = corpus(&mut corpus_mux(0));
+        let repeated = corpus(&mut corpus_mux(40));
+        assert_eq!(
+            (head_only.len(), fingerprint(&head_only)),
+            (64_296, 0x29f8_b565_7ec7_4f7d)
+        );
+        assert_eq!(
+            (repeated.len(), fingerprint(&repeated)),
+            (65_048, 0x645b_3988_9191_4b09)
+        );
     }
 }
