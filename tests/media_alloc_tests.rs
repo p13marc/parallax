@@ -477,6 +477,13 @@ impl Measured {
 
     /// Print the row, and hold it to `budget` (a heap share).
     fn within(&self, budget: f64, debt: &str) {
+        self.row(budget, debt);
+        self.hold(budget);
+    }
+
+    /// Print the row. Apart from [`hold`](Self::hold) so that a test which
+    /// measures two elements can show both before either can fail it.
+    fn row(&self, budget: f64, debt: &str) {
         let n = self.buffers.max(1) as f64;
         println!(
             "heap-per-buffer | {:<34} | {:>5.1} allocs | {:>9.0} heap B | {:>9.0} payload B | share {:>5.2} | budget {budget:.2} {debt}",
@@ -486,6 +493,10 @@ impl Measured {
             self.payload as f64 / n,
             self.share(),
         );
+    }
+
+    /// Hold the element to `budget` (a heap share).
+    fn hold(&self, budget: f64) {
         assert!(
             self.buffers > 0,
             "{}: nothing came out to measure",
@@ -550,7 +561,9 @@ mod heap_share {
         out.map_or((0, 0), |buffer| (1, buffer.len() as u64))
     }
 
-    /// `count` buffers of `len(n)` bytes, 40 ms apart, filled by `fill`.
+    /// `count` buffers, 40 ms apart, each in a slot of `slot` bytes that
+    /// `make` fills: it is given the buffer's number and the slot, and
+    /// returns how much of the slot the buffer is, and its metadata.
     pub(super) fn buffers(
         count: usize,
         slot: usize,
@@ -846,8 +859,10 @@ mod heap_share {
 
         // A packet is a few hundred bytes and the encoder element asks the
         // heap for twelve thousand to make it.
-        encoded.within(48.0, "(#381: audio encoders)");
-        decoded.within(super::PAYLOAD_FREE, "");
+        encoded.row(48.0, "(#381: audio encoders)");
+        decoded.row(super::PAYLOAD_FREE, "");
+        encoded.hold(48.0);
+        decoded.hold(super::PAYLOAD_FREE);
     }
 
     #[cfg(feature = "rtp")]
@@ -889,7 +904,9 @@ mod heap_share {
             one(depay.process(packet).unwrap())
         });
 
-        paid.within(3.5, "(#381: RTP)");
-        depaid.within(7.0, "(#381: RTP)");
+        paid.row(3.5, "(#381: RTP)");
+        depaid.row(7.0, "(#381: RTP)");
+        paid.hold(3.5);
+        depaid.hold(7.0);
     }
 }
