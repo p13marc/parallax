@@ -37,7 +37,7 @@
 //! - **Arch**: `sudo pacman -S libfdk-aac`
 //! - **macOS**: `brew install fdk-aac`
 
-use super::audio_traits::{AudioEncoder, AudioSampleFormat, AudioSamplesRef};
+use super::audio_traits::{AudioEncoder, AudioPacketSink, AudioSamplesRef, S16Frames};
 use crate::error::{Error, Result};
 
 use fdk_aac::enc::{AudioObjectType, BitRate, ChannelMode, Encoder, EncoderParams};
@@ -68,13 +68,8 @@ pub struct AacEncoder {
     bitrate: u32,
     /// Frame size (samples per channel per frame).
     frame_size: usize,
-    /// Internal buffer for accumulating samples.
-    buffer: Vec<i16>,
-    /// Reusable output buffer handed to `aacEncEncode`.
-    ///
-    /// FDK writes into caller memory rather than allocating, so this is
-    /// allocated once at construction and reused for every frame.
-    scratch: Vec<u8>,
+    /// Samples waiting to make a whole frame.
+    frames: S16Frames,
     /// Packets produced.
     packets_out: u64,
 }
@@ -129,8 +124,7 @@ impl AacEncoder {
             channels,
             bitrate,
             frame_size,
-            buffer: Vec::new(),
-            scratch: vec![0u8; MAX_AU_BYTES_PER_CHANNEL * channels as usize],
+            frames: S16Frames::new(frame_size * channels as usize),
             packets_out: 0,
         })
     }
@@ -150,90 +144,66 @@ impl AacEncoder {
         self.frame_size
     }
 
-    /// Encode a single frame (internal).
+    /// Encode every whole frame that is waiting, each straight into the
+    /// memory `out` gives for it: FDK writes into caller memory, so the
+    /// access unit is never anywhere but the buffer that leaves.
     ///
-    /// Returns `None` when the encoder consumed the frame without emitting an
-    /// access unit — FDK primes its filter bank on the first call, and a
-    /// zero-length packet downstream is not the same thing as no packet.
-    fn encode_frame(&mut self, frame: &[i16]) -> Result<Option<Vec<u8>>> {
-        let info = self
-            .encoder
-            .encode(frame, &mut self.scratch)
-            .map_err(|e| Error::Element(format!("AAC encode error: {:?}", e)))?;
-
-        if info.output_size == 0 {
-            return Ok(None);
-        }
-
-        self.packets_out += 1;
-        Ok(Some(self.scratch[..info.output_size].to_vec()))
+    /// A frame FDK consumes without emitting anything — it primes its
+    /// filter bank on the first call — is `fill` returning 0, which `out`
+    /// reads as no packet: a zero-length packet downstream is not the same
+    /// thing as none.
+    fn encode_waiting(&mut self, out: &mut dyn AudioPacketSink) -> Result<()> {
+        let Self {
+            encoder,
+            frames,
+            packets_out,
+            frame_size,
+            channels,
+            ..
+        } = self;
+        let capacity = MAX_AU_BYTES_PER_CHANNEL * *channels as usize;
+        frames.each_frame(|frame| {
+            out.write(capacity, *frame_size, &mut |unit| {
+                let info = encoder
+                    .encode(frame, unit)
+                    .map_err(|e| Error::Element(format!("AAC encode error: {:?}", e)))?;
+                if info.output_size > 0 {
+                    *packets_out += 1;
+                }
+                Ok(info.output_size)
+            })
+        })
     }
 }
 
 impl AudioEncoder for AacEncoder {
-    type Packet = Vec<u8>;
-
-    fn encode(&mut self, samples: AudioSamplesRef<'_>) -> Result<Vec<Self::Packet>> {
-        // Convert input to S16 if needed
-        let input_s16: Vec<i16> = match samples.format {
-            AudioSampleFormat::S16 => samples
-                .as_s16()
-                .ok_or_else(|| Error::Element("Failed to get S16 samples".to_string()))?
-                .to_vec(),
-            AudioSampleFormat::F32 => {
-                // Convert F32 to S16
-                samples
-                    .as_f32()
-                    .ok_or_else(|| Error::Element("Failed to get F32 samples".to_string()))?
-                    .iter()
-                    .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
-                    .collect()
-            }
-            AudioSampleFormat::S32 => {
-                // Convert S32 to S16
-                let s32_data = unsafe {
-                    std::slice::from_raw_parts(
-                        samples.data.as_ptr() as *const i32,
-                        samples.data.len() / 4,
-                    )
-                };
-                s32_data.iter().map(|&s| (s >> 16) as i16).collect()
-            }
-        };
-
-        // Add to buffer
-        self.buffer.extend_from_slice(&input_s16);
-
-        // Encode complete frames
-        let frame_samples = self.frame_size * self.channels as usize;
-        let mut packets = Vec::new();
-
-        while self.buffer.len() >= frame_samples {
-            let frame: Vec<i16> = self.buffer.drain(..frame_samples).collect();
-            if let Some(packet) = self.encode_frame(&frame)? {
-                packets.push(packet);
-            }
-        }
-
-        Ok(packets)
+    fn codec(&self) -> crate::format::AudioCodec {
+        crate::format::AudioCodec::Aac
     }
 
-    fn flush(&mut self) -> Result<Vec<Self::Packet>> {
-        if self.buffer.is_empty() {
-            return Ok(Vec::new());
+    fn encode(
+        &mut self,
+        samples: AudioSamplesRef<'_>,
+        out: &mut dyn AudioPacketSink,
+    ) -> Result<()> {
+        self.frames.push(samples)?;
+        self.encode_waiting(out)
+    }
+
+    fn flush(&mut self, out: &mut dyn AudioPacketSink) -> Result<()> {
+        // What is left is less than a frame: filled out with silence.
+        if self.frames.pad() {
+            self.encode_waiting(out)?;
         }
+        Ok(())
+    }
 
-        // Pad remaining samples with silence to complete a frame
-        let frame_samples = self.frame_size * self.channels as usize;
-        let padding_needed = frame_samples - self.buffer.len();
-        self.buffer
-            .extend(std::iter::repeat_n(0i16, padding_needed));
-
-        // `mem::take`, not `drain(..).collect()`: same result, one fewer
-        // allocation. This is the flush path — the buffer is not reused after
-        // it, so surrendering its capacity costs nothing.
-        let frame: Vec<i16> = std::mem::take(&mut self.buffer);
-        Ok(self.encode_frame(&frame)?.into_iter().collect())
+    fn reset(&mut self) {
+        // The samples go. FDK's own overlap stays — the binding has no
+        // call that clears it short of a new encoder, which would prime
+        // again — and is one frame of the old position's audio, faded
+        // under the first packet after the seek.
+        self.frames.clear();
     }
 
     fn frame_size(&self) -> Option<usize> {
@@ -247,7 +217,7 @@ impl AudioEncoder for AacEncoder {
     }
 
     fn has_pending(&self) -> bool {
-        !self.buffer.is_empty()
+        !self.frames.is_empty()
     }
 
     fn output_sample_rate(&self) -> u32 {
@@ -262,6 +232,20 @@ impl AudioEncoder for AacEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drive the encoder by hand: samples in, their packets as vectors.
+    fn encode(encoder: &mut AacEncoder, samples: AudioSamplesRef<'_>) -> Result<Vec<Vec<u8>>> {
+        let mut out = crate::elements::codec::OwnedAudioPackets::default();
+        AudioEncoder::encode(encoder, samples, &mut out)?;
+        Ok(out.into_bytes())
+    }
+
+    /// What the encoder still held.
+    fn flush(encoder: &mut AacEncoder) -> Result<Vec<Vec<u8>>> {
+        let mut out = crate::elements::codec::OwnedAudioPackets::default();
+        AudioEncoder::flush(encoder, &mut out)?;
+        Ok(out.into_bytes())
+    }
     use crate::elements::codec::audio_traits::AudioSamples;
 
     #[test]
@@ -284,7 +268,7 @@ mod tests {
         let pcm: Vec<i16> = vec![0i16; 1024 * 2];
         let samples = AudioSamples::from_s16(&pcm, 2, 44100);
 
-        let packets = encoder.encode(samples.as_view()).unwrap();
+        let packets = encode(&mut encoder, samples.as_view()).unwrap();
         // Should produce exactly 1 packet
         assert_eq!(packets.len(), 1);
         // AAC packet should have data
@@ -299,13 +283,13 @@ mod tests {
         let small_input: Vec<i16> = vec![0i16; 512 * 2];
         let samples = AudioSamples::from_s16(&small_input, 2, 44100);
 
-        let packets = encoder.encode(samples.as_view()).unwrap();
+        let packets = encode(&mut encoder, samples.as_view()).unwrap();
         // Should buffer, no output yet
         assert!(packets.is_empty());
         assert!(encoder.has_pending());
 
         // Send more samples to complete the frame
-        let packets = encoder.encode(samples.as_view()).unwrap();
+        let packets = encode(&mut encoder, samples.as_view()).unwrap();
         // Now should output a packet
         assert_eq!(packets.len(), 1);
     }
@@ -317,10 +301,10 @@ mod tests {
         // Send partial frame
         let small_input: Vec<i16> = vec![0i16; 100 * 2];
         let samples = AudioSamples::from_s16(&small_input, 2, 44100);
-        encoder.encode(samples.as_view()).unwrap();
+        encode(&mut encoder, samples.as_view()).unwrap();
 
         // Flush should pad and encode remaining
-        let packets = encoder.flush().unwrap();
+        let packets = flush(&mut encoder).unwrap();
         assert_eq!(packets.len(), 1);
         assert!(!encoder.has_pending());
     }

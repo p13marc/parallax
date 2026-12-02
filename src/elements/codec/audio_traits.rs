@@ -233,8 +233,12 @@ impl<'a> AudioSamplesRef<'a> {
 /// }
 /// ```
 pub trait AudioEncoder: Send {
-    /// Encoded packet type (usually `Vec<u8>`).
-    type Packet: AsRef<[u8]> + Send;
+    /// Which codec this encoder produces.
+    ///
+    /// The element stamps it on every packet: an encoded packet that keeps
+    /// its input's `AudioRaw` format tells whatever is downstream that it
+    /// holds samples (the audio half of #236).
+    fn codec(&self) -> crate::format::AudioCodec;
 
     /// Encode audio samples.
     ///
@@ -242,15 +246,29 @@ pub trait AudioEncoder: Send {
     /// copying; an encoder that needs the samples beyond the call copies
     /// them into its own accumulator (they all do anyway).
     ///
-    /// Returns zero or more encoded packets. The encoder may buffer
-    /// samples internally to form complete frames.
-    fn encode(&mut self, samples: AudioSamplesRef<'_>) -> Result<Vec<Self::Packet>>;
+    /// Whatever packets the samples complete — none while a frame is still
+    /// filling, several when a buffer holds more than one frame — go to
+    /// `out`, which is pipeline memory: see [`AudioPacketSink`].
+    fn encode(&mut self, samples: AudioSamplesRef<'_>, out: &mut dyn AudioPacketSink)
+    -> Result<()>;
 
-    /// Flush any buffered samples at end-of-stream.
+    /// Flush any buffered samples at end-of-stream, into `out`.
     ///
     /// Must be called after all samples have been sent to drain the
     /// encoder's internal buffers.
-    fn flush(&mut self) -> Result<Vec<Self::Packet>>;
+    fn flush(&mut self, out: &mut dyn AudioPacketSink) -> Result<()>;
+
+    /// Forget the stream so far: called when the pipeline flushes (a seek).
+    ///
+    /// The samples still waiting to make a frame belong to the position
+    /// being left, and so does whatever the codec carries from one frame
+    /// into the next. [`AudioDecoder::reset`] is the same hook on the
+    /// other side.
+    ///
+    /// The default does nothing, which is right for an encoder that holds
+    /// nothing between calls. One that accumulates samples must drop them
+    /// here: they would otherwise open the first packet after the seek.
+    fn reset(&mut self) {}
 
     /// Get the required frame size in samples per channel.
     ///
@@ -278,6 +296,188 @@ pub trait AudioEncoder: Send {
 
     /// Get the number of output channels.
     fn output_channels(&self) -> u32;
+}
+
+/// Where an audio encoder puts what it produces: straight into pipeline
+/// memory. The audio twin of [`PacketSink`](super::PacketSink) (#381).
+///
+/// An audio packet is identified by what it holds, not by a frame number:
+/// `samples` is how many samples per channel it encodes. The element keeps
+/// a sample clock from that, and a packet's timestamp is the time of its
+/// first sample — a count from where the stream was last anchored, never a
+/// sum of rounded durations, and never "the timestamp of the buffer that
+/// happened to be going in", which is what every packet used to get.
+pub trait AudioPacketSink {
+    /// Produce a packet of at most `capacity` bytes in place: `fill` is
+    /// given that much pipeline memory and returns how much it used. Opus
+    /// and FDK encode into memory they are handed, so for them this is no
+    /// copy at all.
+    ///
+    /// `fill` returning 0 is "nothing came out" — an encoder priming its
+    /// filter bank consumes a frame and emits none — and no packet is made.
+    fn write(
+        &mut self,
+        capacity: usize,
+        samples: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    ) -> Result<()>;
+
+    /// Take a packet the encoder holds: copied once, here.
+    fn copy(&mut self, data: &[u8], samples: usize) -> Result<()> {
+        self.write(data.len(), samples, &mut |slot| {
+            slot[..data.len()].copy_from_slice(data);
+            Ok(data.len())
+        })
+    }
+}
+
+/// An [`AudioPacketSink`] that keeps packets as vectors: for an encoder
+/// driven by hand, outside a pipeline. It is the allocation per packet a
+/// pipeline does not make.
+#[derive(Debug, Default)]
+pub struct OwnedAudioPackets {
+    /// What was produced, in order: samples per channel, and the bytes.
+    pub packets: Vec<(usize, Vec<u8>)>,
+}
+
+impl OwnedAudioPackets {
+    /// The packets' bytes, in order.
+    pub fn into_bytes(self) -> Vec<Vec<u8>> {
+        self.packets.into_iter().map(|(_, data)| data).collect()
+    }
+}
+
+impl AudioPacketSink for OwnedAudioPackets {
+    fn write(
+        &mut self,
+        capacity: usize,
+        samples: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    ) -> Result<()> {
+        let mut data = vec![0u8; capacity];
+        let len = fill(&mut data)?;
+        if len > 0 {
+            data.truncate(len);
+            self.packets.push((samples, data));
+        }
+        Ok(())
+    }
+}
+
+/// Samples waiting to make whole frames: what an encoder with a fixed frame
+/// size keeps between calls.
+///
+/// S16 interleaved, because that is what Opus and FDK take. Input in
+/// another format is converted on its way in, sample by sample, with no
+/// buffer in between; and a frame is encoded from where it lies. Once its
+/// capacity has grown to a call's worth it asks the heap for nothing.
+#[cfg_attr(
+    not(all(feature = "opus", feature = "aac-encode")),
+    allow(
+        dead_code,
+        reason = "used by the Opus and AAC encoders, either of which may not be compiled"
+    )
+)]
+#[derive(Debug)]
+pub(crate) struct S16Frames {
+    pending: Vec<i16>,
+    /// Samples in a frame, all channels.
+    frame: usize,
+}
+
+#[cfg_attr(
+    not(all(feature = "opus", feature = "aac-encode")),
+    allow(
+        dead_code,
+        reason = "used by the Opus and AAC encoders, either of which may not be compiled"
+    )
+)]
+impl S16Frames {
+    /// For frames of `frame` samples (all channels).
+    pub(crate) fn new(frame: usize) -> Self {
+        Self {
+            pending: Vec::with_capacity(frame * 4),
+            frame,
+        }
+    }
+
+    /// Change the frame length. What is pending stays.
+    pub(crate) fn set_frame(&mut self, frame: usize) {
+        self.frame = frame;
+    }
+
+    /// Whether nothing is waiting.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Drop what is waiting. The room it took is kept.
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Take in `samples`, as S16.
+    pub(crate) fn push(&mut self, samples: AudioSamplesRef<'_>) -> Result<()> {
+        match samples.format {
+            AudioSampleFormat::S16 => {
+                let s16 = samples.as_s16().ok_or_else(|| {
+                    crate::error::Error::Element("Failed to get S16 samples".to_string())
+                })?;
+                self.pending.extend_from_slice(s16);
+            }
+            AudioSampleFormat::F32 => {
+                let f32s = samples.as_f32().ok_or_else(|| {
+                    crate::error::Error::Element("Failed to get F32 samples".to_string())
+                })?;
+                self.pending
+                    .extend(f32s.iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
+            }
+            AudioSampleFormat::S32 => {
+                let (words, _) = samples.data.as_chunks::<4>();
+                self.pending.extend(
+                    words
+                        .iter()
+                        .map(|bytes| (i32::from_le_bytes(*bytes) >> 16) as i16),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand every whole frame to `encode`, in order. A frame `encode`
+    /// refuses — no room for its packet just now — stays, with everything
+    /// after it, for the next call.
+    pub(crate) fn each_frame(
+        &mut self,
+        mut encode: impl FnMut(&[i16]) -> Result<()>,
+    ) -> Result<()> {
+        let mut done = 0;
+        let mut result = Ok(());
+        while self.pending.len() - done >= self.frame && self.frame > 0 {
+            if let Err(e) = encode(&self.pending[done..done + self.frame]) {
+                result = Err(e);
+                break;
+            }
+            done += self.frame;
+        }
+        // Moves what is left to the front; allocates nothing.
+        self.pending.drain(..done);
+        result
+    }
+
+    /// At the end of the stream: fill the last, partial frame out with
+    /// silence. `false` if there was nothing to fill out.
+    pub(crate) fn pad(&mut self) -> bool {
+        if self.pending.is_empty() || self.frame == 0 {
+            return false;
+        }
+        let over = self.pending.len() % self.frame;
+        if over > 0 {
+            self.pending
+                .extend(std::iter::repeat_n(0i16, self.frame - over));
+        }
+        true
+    }
 }
 
 /// Trait for audio decoders.

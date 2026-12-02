@@ -914,11 +914,12 @@ mod heap_share {
             |packet| many(decode.transform(packet).unwrap()),
         );
 
-        // A packet is a few hundred bytes and the encoder element asks the
-        // heap for twelve thousand to make it.
-        encoded.row(48.0, "(#381: audio encoders)");
+        // Opus encodes into the slot it is handed. The element used to ask
+        // the heap for twelve kilobytes to make a three-hundred-byte packet
+        // (39 bytes of heap per byte produced, #381).
+        encoded.row(super::PAYLOAD_FREE, "");
         decoded.row(super::PAYLOAD_FREE, "");
-        encoded.hold(48.0);
+        encoded.hold(super::PAYLOAD_FREE);
         decoded.hold(super::PAYLOAD_FREE);
     }
 

@@ -84,6 +84,28 @@ The plugin ABI is now **16**.
     is the writer beside `parse_date_time`.
   - Removed: `SegmentWriter::mark_keyframe`, which nothing called and which
     set "starts with a keyframe" under a name that said "contains one".
+- **Breaking: audio encoders are handed the arena too, and packets are
+  stamped from a sample clock** (part of #381).
+  - `AudioEncoder::encode(samples, &mut dyn AudioPacketSink)` and
+    `flush(&mut dyn AudioPacketSink)`; the `Packet` associated type is gone
+    and `codec()` is required. Opus and FDK-AAC encode straight into the
+    arena slot. Measured per packet through `AudioEncoderElement<Opus>`: 6
+    allocations and 12.6 kB of heap for a 321-byte packet → **0 and 0**.
+  - `AudioEncoderElement` gave every packet the timestamp of the buffer
+    that was going in — the same one for two packets out of one buffer, and
+    nobody's when the codec's frame is not the source's period. A packet is
+    now stamped with the time of its first sample, by count, with its
+    `duration`; a jump in the input re-anchors and is flagged `DISCONT`.
+  - Encoded audio says what it is: `Metadata.format` is `Audio(codec)`,
+    where it kept the input's `AudioRaw`.
+  - The end-of-stream drain returns every packet (it returned the first).
+  - New: `AudioPacketSink`, `OwnedAudioPackets`.
+  - `AudioEncoderElement` starts over on a flush: the clock is
+    un-anchored (a seek to zero is stamped zero, where mid-stream a zero
+    reads as "unstamped"), the encoder is told through the new defaulted
+    `AudioEncoder::reset()`, and the end-of-stream drain is re-armed — the
+    executor drains on every seek and discards it, so the first seek of a
+    run used to cost the stream its last packet.
 - **Breaking: an encoder is handed the arena; it no longer returns packets**
   (#376, part of #381). `VideoEncoder::encode` returned `Vec<Self::Packet>`
   with `Packet = Vec<u8>`, and `EncoderElement` copied each packet into a

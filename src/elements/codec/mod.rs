@@ -131,7 +131,8 @@ pub use traits::{FrameType, VideoEncoder};
 // Audio codec traits
 mod audio_traits;
 pub use audio_traits::{
-    AudioDecoder, AudioEncoder, AudioSampleFormat, AudioSamples, AudioSamplesRef,
+    AudioDecoder, AudioEncoder, AudioPacketSink, AudioSampleFormat, AudioSamples, AudioSamplesRef,
+    OwnedAudioPackets,
 };
 
 // Video element wrappers.

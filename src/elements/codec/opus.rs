@@ -51,7 +51,8 @@
 //! - **macOS**: `brew install opus`
 
 use super::audio_traits::{
-    AudioDecoder, AudioEncoder, AudioSampleFormat, AudioSamples, AudioSamplesRef,
+    AudioDecoder, AudioEncoder, AudioPacketSink, AudioSampleFormat, AudioSamples, AudioSamplesRef,
+    S16Frames,
 };
 use crate::error::{Error, Result};
 
@@ -126,11 +127,14 @@ pub struct OpusEncoder {
     bitrate: u32,
     /// Frame size in samples per channel (default: 960 = 20ms at 48kHz).
     frame_size: usize,
-    /// Internal buffer for accumulating samples.
-    buffer: Vec<i16>,
+    /// Samples waiting to make a whole frame.
+    frames: S16Frames,
     /// Packets produced.
     packets_out: u64,
 }
+
+/// The largest packet Opus is asked to make.
+const MAX_OPUS_PACKET: usize = 4000;
 
 impl OpusEncoder {
     /// Create a new Opus encoder.
@@ -173,7 +177,7 @@ impl OpusEncoder {
             channels,
             bitrate,
             frame_size,
-            buffer: Vec::new(),
+            frames: S16Frames::new(frame_size * channels as usize),
             packets_out: 0,
         })
     }
@@ -187,6 +191,8 @@ impl OpusEncoder {
         match duration_us {
             2500 | 5000 | 10000 | 20000 | 40000 | 60000 => {
                 self.frame_size = samples_per_channel;
+                self.frames
+                    .set_frame(samples_per_channel * self.channels as usize);
                 Ok(())
             }
             _ => Err(Error::Config(format!(
@@ -201,78 +207,57 @@ impl OpusEncoder {
         self.packets_out
     }
 
-    /// Encode a single frame (internal).
-    fn encode_frame(&mut self, frame: &[i16]) -> Result<Vec<u8>> {
-        // Maximum Opus packet size
-        let output = self
-            .encoder
-            .encode_vec(frame, 4000)
-            .map_err(|e| Error::Element(format!("Opus encode error: {:?}", e)))?;
-
-        self.packets_out += 1;
-        Ok(output)
+    /// Encode every whole frame that is waiting, each straight into the
+    /// memory `out` gives for it: Opus writes where it is told, so a packet
+    /// is never anywhere but the buffer that leaves.
+    fn encode_waiting(&mut self, out: &mut dyn AudioPacketSink) -> Result<()> {
+        let Self {
+            encoder,
+            frames,
+            packets_out,
+            frame_size,
+            ..
+        } = self;
+        frames.each_frame(|frame| {
+            out.write(MAX_OPUS_PACKET, *frame_size, &mut |packet| {
+                encoder
+                    .encode(frame, packet)
+                    .map_err(|e| Error::Element(format!("Opus encode error: {:?}", e)))
+            })?;
+            *packets_out += 1;
+            Ok(())
+        })
     }
 }
 
 impl AudioEncoder for OpusEncoder {
-    type Packet = Vec<u8>;
-
-    fn encode(&mut self, samples: AudioSamplesRef<'_>) -> Result<Vec<Self::Packet>> {
-        // Convert input to S16 if needed
-        let input_s16: Vec<i16> = match samples.format {
-            AudioSampleFormat::S16 => samples
-                .as_s16()
-                .ok_or_else(|| Error::Element("Failed to get S16 samples".to_string()))?
-                .to_vec(),
-            AudioSampleFormat::F32 => {
-                // Convert F32 to S16
-                samples
-                    .as_f32()
-                    .ok_or_else(|| Error::Element("Failed to get F32 samples".to_string()))?
-                    .iter()
-                    .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
-                    .collect()
-            }
-            AudioSampleFormat::S32 => {
-                // Convert S32 to S16
-                let s32_data = unsafe {
-                    std::slice::from_raw_parts(
-                        samples.data.as_ptr() as *const i32,
-                        samples.data.len() / 4,
-                    )
-                };
-                s32_data.iter().map(|&s| (s >> 16) as i16).collect()
-            }
-        };
-
-        // Add to buffer
-        self.buffer.extend_from_slice(&input_s16);
-
-        // Encode complete frames
-        let frame_samples = self.frame_size * self.channels as usize;
-        let mut packets = Vec::new();
-
-        while self.buffer.len() >= frame_samples {
-            let frame: Vec<i16> = self.buffer.drain(..frame_samples).collect();
-            packets.push(self.encode_frame(&frame)?);
-        }
-
-        Ok(packets)
+    fn codec(&self) -> crate::format::AudioCodec {
+        crate::format::AudioCodec::Opus
     }
 
-    fn flush(&mut self) -> Result<Vec<Self::Packet>> {
-        if self.buffer.is_empty() {
-            return Ok(Vec::new());
+    fn encode(
+        &mut self,
+        samples: AudioSamplesRef<'_>,
+        out: &mut dyn AudioPacketSink,
+    ) -> Result<()> {
+        self.frames.push(samples)?;
+        self.encode_waiting(out)
+    }
+
+    fn flush(&mut self, out: &mut dyn AudioPacketSink) -> Result<()> {
+        // What is left is less than a frame: filled out with silence.
+        if self.frames.pad() {
+            self.encode_waiting(out)?;
         }
+        Ok(())
+    }
 
-        // Pad remaining samples with silence to complete a frame
-        let frame_samples = self.frame_size * self.channels as usize;
-        let padding_needed = frame_samples - self.buffer.len();
-        self.buffer
-            .extend(std::iter::repeat_n(0i16, padding_needed));
-
-        let frame = std::mem::take(&mut self.buffer);
-        Ok(vec![self.encode_frame(&frame)?])
+    fn reset(&mut self) {
+        self.frames.clear();
+        // The predictor and the overlap are of the audio before the seek.
+        if let Err(e) = self.encoder.reset_state() {
+            tracing::warn!("opus encoder reset failed: {e:?}");
+        }
     }
 
     fn frame_size(&self) -> Option<usize> {
@@ -286,7 +271,7 @@ impl AudioEncoder for OpusEncoder {
     }
 
     fn has_pending(&self) -> bool {
-        !self.buffer.is_empty()
+        !self.frames.is_empty()
     }
 
     fn output_sample_rate(&self) -> u32 {
@@ -422,6 +407,20 @@ impl AudioDecoder for OpusDecoder {
 mod tests {
     use super::*;
 
+    /// Drive the encoder by hand: samples in, their packets as vectors.
+    fn encode(encoder: &mut OpusEncoder, samples: AudioSamplesRef<'_>) -> Result<Vec<Vec<u8>>> {
+        let mut out = crate::elements::codec::OwnedAudioPackets::default();
+        AudioEncoder::encode(encoder, samples, &mut out)?;
+        Ok(out.into_bytes())
+    }
+
+    /// What the encoder still held.
+    fn flush(encoder: &mut OpusEncoder) -> Result<Vec<Vec<u8>>> {
+        let mut out = crate::elements::codec::OwnedAudioPackets::default();
+        AudioEncoder::flush(encoder, &mut out)?;
+        Ok(out.into_bytes())
+    }
+
     #[test]
     fn test_opus_encoder_creation() {
         let encoder = OpusEncoder::new(48000, 2, 128000, OpusApplication::Audio);
@@ -462,7 +461,7 @@ mod tests {
         }
 
         let input = AudioSamples::from_s16(&pcm, 2, 48000);
-        let packets = encoder.encode(input.as_view()).unwrap();
+        let packets = encode(&mut encoder, input.as_view()).unwrap();
 
         // Should produce exactly 1 packet for 20ms frame
         assert_eq!(packets.len(), 1);
@@ -484,13 +483,13 @@ mod tests {
         let small_input: Vec<i16> = vec![0i16; 480 * 2]; // 480 samples stereo
         let samples = AudioSamples::from_s16(&small_input, 2, 48000);
 
-        let packets = encoder.encode(samples.as_view()).unwrap();
+        let packets = encode(&mut encoder, samples.as_view()).unwrap();
         // Should buffer, no output yet
         assert!(packets.is_empty());
         assert!(encoder.has_pending());
 
         // Send more samples to complete the frame
-        let packets = encoder.encode(samples.as_view()).unwrap();
+        let packets = encode(&mut encoder, samples.as_view()).unwrap();
         // Now should output a packet
         assert_eq!(packets.len(), 1);
     }
@@ -502,10 +501,10 @@ mod tests {
         // Send partial frame
         let small_input: Vec<i16> = vec![0i16; 100 * 2]; // 100 samples stereo
         let samples = AudioSamples::from_s16(&small_input, 2, 48000);
-        encoder.encode(samples.as_view()).unwrap();
+        encode(&mut encoder, samples.as_view()).unwrap();
 
         // Flush should pad and encode remaining
-        let packets = encoder.flush().unwrap();
+        let packets = flush(&mut encoder).unwrap();
         assert_eq!(packets.len(), 1);
         assert!(!encoder.has_pending());
     }

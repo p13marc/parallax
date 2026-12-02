@@ -26,7 +26,7 @@
 
 use parallax::elements::codec::{
     AudioDecoder, AudioDecoderElement, AudioEncoder, AudioEncoderElement, AudioSamples,
-    OpusApplication, OpusDecoder, OpusEncoder,
+    OpusApplication, OpusDecoder, OpusEncoder, OwnedAudioPackets,
 };
 use parallax::error::Result;
 use std::f32::consts::PI;
@@ -82,13 +82,16 @@ fn main() -> Result<()> {
 
     // Encode
     println!("Encoding...");
-    let mut all_packets = Vec::new();
-    let packets = encoder.encode(input_samples.as_view())?;
-    all_packets.extend(packets);
+    // Driven by hand, the encoder is given somewhere to keep its packets:
+    // vectors, here. In a pipeline `AudioEncoderElement` gives it arena
+    // slots instead, and a packet is encoded straight into the buffer that
+    // leaves.
+    let mut out = OwnedAudioPackets::default();
+    encoder.encode(input_samples.as_view(), &mut out)?;
 
     // Flush any remaining buffered samples
-    let flush_packets = encoder.flush()?;
-    all_packets.extend(flush_packets);
+    encoder.flush(&mut out)?;
+    let all_packets = out.into_bytes();
 
     let total_encoded_bytes: usize = all_packets.iter().map(|p| p.len()).sum();
     println!("  Encoded to {} packets", all_packets.len());
@@ -177,7 +180,9 @@ fn demonstrate_frame_sizes() -> Result<()> {
         let pcm: Vec<i16> = vec![0i16; samples * channels as usize];
         let input = AudioSamples::from_s16(&pcm, channels, sample_rate);
 
-        let packets = encoder.encode(input.as_view())?;
+        let mut out = OwnedAudioPackets::default();
+        encoder.encode(input.as_view(), &mut out)?;
+        let packets = out.into_bytes();
         if let Some(packet) = packets.first() {
             println!(
                 "  {} ({} samples): {} bytes encoded",
