@@ -1233,4 +1233,162 @@ mod heap_share {
         });
         measured.within(super::PAYLOAD_FREE, "");
     }
+
+    /// Payloads of `len` bytes, for a sink that hands each to a library.
+    ///
+    /// What such a sink asks of the heap has two parts: what the library
+    /// needs to send anything at all — a request's headers, a frame's — and
+    /// whatever of the payload goes with it. The first is the same for a
+    /// kilobyte and a megabyte; the second is the copy. So these sinks are
+    /// measured at two sizes, and the larger must cost no more than the
+    /// smaller.
+    #[cfg(any(feature = "http", feature = "websocket"))]
+    fn payloads(count: usize, len: usize) -> Vec<Buffer> {
+        buffers(count, len, |n, data| {
+            for (i, byte) in data.iter_mut().enumerate() {
+                *byte = b'a' + ((i + n) % 26) as u8;
+            }
+            (len, Metadata::new())
+        })
+    }
+
+    /// The cost of a payload must not follow its size: `large` buffers are
+    /// held to what `small` ones cost, with room for the difference in the
+    /// digits of a length.
+    #[cfg(any(feature = "http", feature = "websocket"))]
+    fn same_at_any_size(small: &Measured, large: &Measured) {
+        small.row(
+            small.share(),
+            "(what the library asks per message, whatever its size)",
+        );
+        large.row(super::PAYLOAD_FREE, "");
+        let per = |m: &Measured| m.heap.bytes / m.buffers.max(1);
+        assert!(
+            per(large) <= per(small) + 256,
+            "{}: {} heap bytes per buffer against {} for {}: it grows with the payload",
+            large.name,
+            per(large),
+            per(small),
+            small.name
+        );
+        large.hold(super::PAYLOAD_FREE);
+    }
+
+    /// `HttpSink` against a server that reads what it is sent and answers
+    /// 200. The server is on a thread of its own, which this allocator
+    /// does not count; the client — `reqwest`, and the connection it
+    /// drives — runs on this one, so what is counted is everything our side
+    /// of the socket does to post a buffer.
+    #[cfg(feature = "http")]
+    #[test]
+    fn http_sink_heap_share() {
+        use parallax::element::{AsyncSink, ConsumeContext};
+        use parallax::elements::{HttpMethod, HttpSink};
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut seen = Vec::new();
+                    let mut chunk = [0u8; 64 * 1024];
+                    loop {
+                        // One request: its head, then as many bytes as the
+                        // head says the body has.
+                        let head = loop {
+                            if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                            match stream.read(&mut chunk) {
+                                Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                                _ => return,
+                            }
+                        };
+                        let text = String::from_utf8_lossy(&seen[..head]).to_ascii_lowercase();
+                        let body: usize = text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map(|n| n.trim().parse().unwrap())
+                            .unwrap_or(0);
+                        while seen.len() < head + body {
+                            match stream.read(&mut chunk) {
+                                Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                                _ => return,
+                            }
+                        }
+                        seen.drain(..head + body);
+                        if stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sink = HttpSink::new(url.as_str(), HttpMethod::Post).unwrap();
+        let mut post = |name, len| {
+            steady(name, payloads(60, len), 20, |unit| {
+                let len = unit.len() as u64;
+                runtime
+                    .block_on(sink.consume(&ConsumeContext::new(&unit)))
+                    .unwrap();
+                (1, len)
+            })
+        };
+        let small = post("HttpSink (8 kB)", 8 * 1024);
+        let large = post("HttpSink (512 kB)", 512 * 1024);
+        same_at_any_size(&small, &large);
+    }
+
+    /// `WebSocketSink` against a server that reads every message. The
+    /// socket write is on tokio's blocking pool — another thread, not
+    /// counted — so what is counted is what the element does to have a
+    /// message to send: it used to be a copy of the payload.
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn websocket_sink_heap_share() {
+        use parallax::element::{AsyncSink, ConsumeContext};
+        use parallax::elements::WebSocketSink;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let Ok(mut socket) = tungstenite::accept(stream) else {
+                        return;
+                    };
+                    while socket.read().is_ok() {}
+                });
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sink = WebSocketSink::new(url.as_str()).unwrap();
+        let mut send = |name, len| {
+            steady(name, payloads(60, len), 20, |unit| {
+                let len = unit.len() as u64;
+                runtime
+                    .block_on(sink.consume(&ConsumeContext::new(&unit)))
+                    .unwrap();
+                (1, len)
+            })
+        };
+        let small = send("WebSocketSink (8 kB)", 8 * 1024);
+        let large = send("WebSocketSink (512 kB)", 512 * 1024);
+        same_at_any_size(&small, &large);
+    }
 }

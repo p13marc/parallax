@@ -47,24 +47,6 @@ use rtp::packetizer::{Depacketizer, Payloader};
 
 use super::h264_packet::{Assembly, H264Depacketizer, H264Packetizer, Pushed};
 
-/// A buffer's bytes as the `Bytes` the `rtp` crate takes — the bytes
-/// themselves, in the arena, not a copy of them (#381).
-///
-/// Every element that still packetizes through that crate used to copy its
-/// whole input to have a `Bytes` to give. This lends the slot instead: the
-/// clone is of the handle, two atomic increments, and what the heap is asked
-/// for is the few words `Bytes` keeps about an owner — the same whatever
-/// the payload's size.
-fn lend(buffer: &Buffer) -> Bytes {
-    struct Lent(crate::buffer::MemoryHandle);
-    impl AsRef<[u8]> for Lent {
-        fn as_ref(&self) -> &[u8] {
-            self.0.as_slice()
-        }
-    }
-    Bytes::from_owner(Lent(buffer.memory().clone()))
-}
-
 /// Default MTU for RTP payloaders.
 const DEFAULT_MTU: usize = 1400;
 
@@ -742,7 +724,7 @@ impl Transform for RtpH265Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = lend(&buffer);
+        let payload = buffer.lend();
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -835,7 +817,7 @@ impl Element for RtpVp8Depay {
     }
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        let payload = lend(&buffer);
+        let payload = buffer.lend();
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
@@ -942,7 +924,7 @@ impl Transform for RtpVp8Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = lend(&buffer);
+        let payload = buffer.lend();
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -1035,7 +1017,7 @@ impl Element for RtpVp9Depay {
     }
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        let payload = lend(&buffer);
+        let payload = buffer.lend();
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
@@ -1140,7 +1122,7 @@ impl Transform for RtpVp9Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = lend(&buffer);
+        let payload = buffer.lend();
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -1233,7 +1215,7 @@ impl Element for RtpOpusDepay {
     }
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        let payload = lend(&buffer);
+        let payload = buffer.lend();
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
@@ -1339,7 +1321,7 @@ impl Transform for RtpOpusPay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = lend(&buffer);
+        let payload = buffer.lend();
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {
@@ -1448,7 +1430,7 @@ impl Transform for RtpAv1Pay {
 
     /// One buffer per RTP packet (#218).
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let payload = lend(&buffer);
+        let payload = buffer.lend();
         self.stats.frames_in += 1;
 
         match self.payloader.payload(self.mtu, &payload) {

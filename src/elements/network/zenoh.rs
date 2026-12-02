@@ -1284,22 +1284,13 @@ fn copy_zbytes_into(payload: &zenoh::bytes::ZBytes, dst: &mut [u8]) {
 
 /// A payload published straight out of the producer's arena (#226).
 ///
-/// `bytes::Bytes::from_owner` keeps this alive for exactly as long as zenoh
-/// holds the slice, and a parallax `Buffer` clone is two atomic increments and
-/// no syscall — so a frame reaches the wire with **no** payload copy at all.
-/// Before this the sink did `ctx.input().to_vec()` and zenoh copied that into
-/// its own `ZBuf`: two copies per frame.
-struct ArenaPayload(Buffer);
-
-impl AsRef<[u8]> for ArenaPayload {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_bytes()
-    }
-}
-
-/// Wrap a buffer as a zero-copy zenoh payload.
+/// [`Buffer::lend`] keeps the slot taken for exactly as long as zenoh holds
+/// the slice, and costs two atomic increments and no syscall — so a frame
+/// reaches the wire with **no** payload copy at all. Before this the sink
+/// did `ctx.input().to_vec()` and zenoh copied that into its own `ZBuf`: two
+/// copies per frame.
 fn from_arena(buffer: &Buffer) -> zenoh::bytes::ZBytes {
-    zenoh::bytes::ZBytes::from(bytes::Bytes::from_owner(ArenaPayload(buffer.clone())))
+    zenoh::bytes::ZBytes::from(buffer.lend())
 }
 
 /// How many published payloads zenoh may still be holding (#226).

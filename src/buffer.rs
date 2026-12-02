@@ -472,6 +472,36 @@ impl<T> Buffer<T> {
         self.memory.as_slice()
     }
 
+    /// The buffer's bytes as a [`bytes::Bytes`]: the bytes themselves, where
+    /// they lie, not a copy of them.
+    ///
+    /// A library that wants to own what it is given — an HTTP client its
+    /// request body, a pub/sub session its payload, an RTP packetizer its
+    /// access unit — takes a `Bytes`, and the way to have one used to be
+    /// to copy the payload into it. This lends the memory instead: what is
+    /// cloned is the handle (two atomic increments, no syscall), and what
+    /// the heap is asked for is the few words `Bytes` keeps about an owner,
+    /// the same whatever the payload's size (#381).
+    ///
+    /// The memory stays taken for as long as the `Bytes`, or any slice of
+    /// it, is alive. For an arena slot that means the producer cannot have
+    /// it back until the library lets go: an element that hands these out
+    /// and returns before they are dropped holds buffers past delivery, and
+    /// says how many through `retained_buffers`.
+    ///
+    /// It reads what [`as_bytes`](Self::as_bytes) reads, the same way, for
+    /// every kind of memory — an arena slot, a dma-buf's mapping, memory a
+    /// codec owns — and holds it as a clone of the buffer would.
+    pub fn lend(&self) -> bytes::Bytes {
+        struct Lent(MemoryHandle);
+        impl AsRef<[u8]> for Lent {
+            fn as_ref(&self) -> &[u8] {
+                self.0.as_slice()
+            }
+        }
+        bytes::Bytes::from_owner(Lent(self.memory.clone()))
+    }
+
     /// Get the buffer data as a mutable byte slice.
     ///
     /// This allows in-place modification of buffer data without
@@ -616,6 +646,42 @@ mod tests {
         let len = size.min(slot.len());
         let handle = MemoryHandle::with_len(slot, len);
         Buffer::new(handle, Metadata::from_sequence(42))
+    }
+
+    /// Lent, a buffer's bytes are the bytes in the slot — the same
+    /// address, and for a slice of a buffer the slice — and the slot stays
+    /// taken until the last piece of the loan is dropped.
+    #[test]
+    fn lent_bytes_are_the_slot_and_hold_it() {
+        let arena = SharedArena::new(4096, 1).unwrap();
+        let mut buffer = make_test_buffer(&arena, 1000);
+        for (i, byte) in buffer.as_bytes_mut().iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+
+        let whole = buffer.lend();
+        assert_eq!(whole.as_ptr(), buffer.as_bytes().as_ptr(), "not a copy");
+        assert_eq!(&whole[..], buffer.as_bytes());
+
+        let part = buffer.slice(100, 300);
+        let lent_part = part.lend();
+        assert_eq!(lent_part.len(), 300);
+        assert_eq!(lent_part.as_ptr(), part.as_bytes().as_ptr());
+        assert_eq!(&lent_part[..], &buffer.as_bytes()[100..400]);
+
+        // The buffers go; a piece of one loan is all that is left.
+        let tail = whole.slice(990..);
+        drop((buffer, part, lent_part, whole));
+        arena.reclaim();
+        assert!(arena.acquire().is_none(), "the slot is still lent");
+        assert_eq!(
+            &tail[..],
+            &[222, 223, 224, 225, 226, 227, 228, 229, 230, 231]
+        );
+
+        drop(tail);
+        arena.reclaim();
+        assert!(arena.acquire().is_some(), "and comes back with the loan");
     }
 
     #[test]
@@ -835,6 +901,36 @@ mod dmabuf_handle_tests {
         drop(buf);
         assert_eq!(fired.load(AtomicOrdering::SeqCst), 0);
         drop(clone);
+        assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// A loan of memory that is not an arena's reads through the same
+    /// mapping `as_bytes` does, and holds the producer's buffer as a clone
+    /// would: it goes back — once — when the loan is dropped.
+    #[test]
+    fn a_dmabuf_is_lent_through_its_mapping_and_held_like_a_clone() {
+        let fired = Arc::new(AtomicU32::new(0));
+        let hook_fired = fired.clone();
+        let slot = Arc::new(DmaBufSlot::with_release(
+            Arc::new(memfd_segment(1024)),
+            3,
+            Box::new(move |_| {
+                hook_fired.fetch_add(1, AtomicOrdering::SeqCst);
+            }),
+        ));
+        let mut buf = Buffer::<()>::new(
+            MemoryHandle::from_dmabuf_with_len(slot, 16, 512),
+            Metadata::from_sequence(0),
+        );
+        buf.as_bytes_mut()[..5].copy_from_slice(b"hello");
+
+        let lent = buf.lend();
+        assert_eq!(lent.len(), 512);
+        assert_eq!(lent.as_ptr(), buf.as_bytes().as_ptr());
+        drop(buf);
+        assert_eq!(fired.load(AtomicOrdering::SeqCst), 0, "still lent");
+        assert_eq!(&lent[..5], b"hello");
+        drop(lent);
         assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
     }
 

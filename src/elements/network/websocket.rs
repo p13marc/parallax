@@ -365,12 +365,21 @@ impl AsyncSink for WebSocketSink {
         let data = ctx.input();
         let len = data.len() as u64;
 
+        // The message is the buffer's own memory, lent (#381); it was a
+        // copy of the payload into a `Vec`, per message. The send is
+        // awaited here and the message dropped with it, so the slot is
+        // back when this returns. The exception is this future being
+        // dropped mid-send, which only `abort()` does: the blocking task
+        // then keeps the message until its write returns.
+        let lent = ctx.buffer().lend();
         let message = match self.message_type {
-            WsMessageType::Binary => Message::binary(data.to_vec()),
-            WsMessageType::Text => {
-                let text = String::from_utf8_lossy(data).into_owned();
-                Message::text(text)
-            }
+            WsMessageType::Binary => Message::Binary(lent),
+            // Text has to be UTF-8, which is checked where it lies. What is
+            // not is sent as it always was: repaired, in a copy.
+            WsMessageType::Text => match tungstenite::Utf8Bytes::try_from(lent) {
+                Ok(text) => Message::Text(text),
+                Err(_) => Message::text(String::from_utf8_lossy(data).into_owned()),
+            },
         };
 
         let taken = self.socket.take();
@@ -455,6 +464,86 @@ pub struct WebSocketStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that takes one connection and hands back what it read.
+    fn listen() -> (String, std::sync::mpsc::Receiver<Message>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let (messages, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            while let Ok(message) = socket.read() {
+                if messages.send(message).is_err() {
+                    return;
+                }
+            }
+        });
+        (url, received)
+    }
+
+    fn buffer_of(arena: &crate::memory::SharedArena, bytes: &[u8]) -> crate::buffer::Buffer {
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
+        crate::buffer::Buffer::new(
+            crate::buffer::MemoryHandle::with_len(slot, bytes.len()),
+            crate::metadata::Metadata::new(),
+        )
+    }
+
+    /// A message is the buffer's bytes — sent from the slot, which the
+    /// sink has let go of by the time `consume` returns: with an arena of
+    /// one slot, the next buffer can only be made if it has.
+    #[tokio::test]
+    async fn a_binary_message_is_the_buffer_and_the_slot_comes_back() {
+        let (url, received) = listen();
+        let mut sink = WebSocketSink::new(url).unwrap();
+        let arena = crate::memory::SharedArena::new(64 * 1024, 1).unwrap();
+
+        for n in 0..3u8 {
+            let body: Vec<u8> = (0..40_000u32)
+                .map(|i| (i as u8).wrapping_mul(n + 1))
+                .collect();
+            let buffer = buffer_of(&arena, &body);
+            sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
+            drop(buffer);
+            arena.reclaim();
+
+            let message = received
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            assert!(matches!(&message, Message::Binary(got) if got[..] == body[..]));
+        }
+        assert_eq!(sink.messages_sent(), 3);
+        assert_eq!(sink.stats().bytes_transferred, 120_000);
+    }
+
+    /// Text that is UTF-8 goes as it is. Text that is not goes as it
+    /// always did: with the bytes that are not replaced.
+    #[tokio::test]
+    async fn text_is_sent_as_it_is_or_repaired() {
+        let (url, received) = listen();
+        let mut sink = WebSocketSink::new(url)
+            .unwrap()
+            .with_message_type(WsMessageType::Text);
+        let arena = crate::memory::SharedArena::new(1024, 2).unwrap();
+
+        let cases: [(&[u8], &str); 2] = [
+            ("hé, wörld — ok".as_bytes(), "hé, wörld — ok"),
+            (b"ok \xff\xfe then more", "ok \u{fffd}\u{fffd} then more"),
+        ];
+        for (bytes, expected) in cases {
+            let buffer = buffer_of(&arena, bytes);
+            sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
+            let message = received
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            assert!(
+                matches!(&message, Message::Text(text) if text.as_str() == expected),
+                "{message:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_websocket_src_creation() {

@@ -686,19 +686,30 @@ impl HttpSink {
 
 impl AsyncSink for HttpSink {
     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
-        let payload = ctx.input();
-        let len = payload.len() as u64;
+        let len = ctx.input().len() as u64;
         let request = match self.method {
             HttpMethod::Post => self.client.post(self.url.clone()),
             HttpMethod::Put => self.client.put(self.url.clone()),
             HttpMethod::Patch => self.client.patch(self.url.clone()),
         };
-        // One copy, into the request body: the buffer is borrowed for this
-        // call only and the body has to outlive the send.
+        // The body is the buffer's own memory, lent (#381): it has to
+        // outlive the send, and it used to be made to by copying the
+        // payload into a `Bytes` — every buffer posted, once through the
+        // heap.
+        //
+        // The request is awaited here, and a server answers a request it
+        // has read: by then the connection has written the body and let it
+        // go, so in a run that goes on the slot is back when this returns
+        // and nothing is declared through `retained_buffers`. It can be
+        // held a little longer where this returns an error — a refusal
+        // sent before the body was read, the timeout — until the
+        // connection task drops the request it was writing. Those end the
+        // run, and a run that is ending has no producer waiting for a
+        // slot.
         let response = request
             .header("Content-Type", self.content_type.clone())
             .headers(self.headers.iter().cloned())
-            .body(Bytes::copy_from_slice(payload))
+            .body(ctx.buffer().lend())
             .timeout(self.timeout)
             .send()
             .await?;
@@ -1608,6 +1619,36 @@ mod tests {
             *server.bodies.lock().unwrap(),
             [b"first".to_vec(), b"second buffer".to_vec()]
         );
+    }
+
+    /// The request body is the buffer's own memory, lent to the client
+    /// (#381) — and given back by the time the request is answered: from an
+    /// arena of one slot, the next buffer can only be made if it was.
+    #[tokio::test]
+    async fn http_sink_lends_the_slot_for_the_request_and_no_longer() {
+        let server = serve(Vec::new(), ServerOpts::default());
+        let mut sink = HttpSink::new(server.url(), HttpMethod::Post).unwrap();
+        let arena = crate::memory::SharedArena::new(256 * 1024, 1).unwrap();
+
+        let mut sent = Vec::new();
+        for n in 0..4u8 {
+            let body: Vec<u8> = (0..200_000u32).map(|i| (i as u8).wrapping_add(n)).collect();
+            let mut slot = arena.acquire().expect("the slot came back");
+            // Not at the front of the slot: a buffer is where its handle
+            // says, and so is what is lent of it.
+            slot.data_mut()[7..7 + body.len()].copy_from_slice(&body);
+            let whole = Buffer::new(
+                MemoryHandle::with_len(slot, 7 + body.len()),
+                Metadata::new(),
+            );
+            let buffer = whole.slice(7, body.len());
+            drop(whole);
+            sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
+            drop(buffer);
+            arena.reclaim();
+            sent.push(body);
+        }
+        assert_eq!(*server.bodies.lock().unwrap(), sent);
     }
 
     /// A server that refuses the upload ends the run; it is not counted as

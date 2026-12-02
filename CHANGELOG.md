@@ -12,6 +12,18 @@ commit messages and the Forgejo releases.
 
 The plugin ABI is now **16**.
 
+- **`HttpSink` and `WebSocketSink` send a buffer from where it lies** (#381).
+  Each copied the payload to have something a client library could own —
+  `Bytes::copy_from_slice` for the request body, `to_vec()` for the
+  message. They lend the arena slot instead. Per 512 kB buffer: `HttpSink`
+  544 kB of heap → 19 kB, which is what `reqwest` asks for any request
+  and is the same for an 8 kB one; `WebSocketSink` 525 kB → 709 bytes.
+  - New: `Buffer::lend() -> bytes::Bytes`, the buffer's bytes themselves
+    as a `Bytes` — the handle cloned, nothing copied, the slot held until
+    the last piece of the loan is dropped. `ZenohSink` and the RTP
+    payloaders each had a private copy of it and now use this one.
+  - `WebSocketSink` in text mode sends valid UTF-8 as it is, checked in
+    place; text that is not valid is still sent repaired, from a copy.
 - **MPEG-TS is muxed and demuxed without the heap** (#381).
   - `TsMuxElement` writes transport packets straight into the arena slot
     they leave in. An access unit used to be copied into a PES, the PES into
