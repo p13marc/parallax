@@ -12,6 +12,7 @@ struct TrackingAllocator;
 std::thread_local! {
     static ALLOC_TRACKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ALLOC_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ALLOC_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for TrackingAllocator {
@@ -19,6 +20,11 @@ unsafe impl GlobalAlloc for TrackingAllocator {
         ALLOC_TRACKING.with(|tracking| {
             if tracking.get() {
                 ALLOC_COUNT.with(|count| count.set(count.get() + 1));
+                // A growing `Vec` comes through here again at its new size
+                // (the default `realloc` is alloc + copy + dealloc), so this
+                // counts bytes *requested*, which for a buffer that grows is
+                // more than it ends up holding. It errs towards noticing.
+                ALLOC_BYTES.with(|bytes| bytes.set(bytes.get() + layout.size() as u64));
             }
         });
         unsafe { System.alloc(layout) }
@@ -38,6 +44,23 @@ fn tracked<R>(f: impl FnOnce() -> R) -> (R, u64) {
     let r = f();
     ALLOC_TRACKING.with(|t| t.set(false));
     (r, ALLOC_COUNT.with(|c| c.get()) - start)
+}
+
+/// What a stretch of work asked of the heap: how many times, and for how
+/// many bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)] // each measurement is behind a feature; with none on, none reads it
+struct Heap {
+    allocs: u64,
+    bytes: u64,
+}
+
+#[allow(dead_code)]
+fn heap_of<R>(f: impl FnOnce() -> R) -> (R, Heap) {
+    let bytes = ALLOC_BYTES.with(|b| b.get());
+    let (r, allocs) = tracked(f);
+    let bytes = ALLOC_BYTES.with(|b| b.get()) - bytes;
+    (r, Heap { allocs, bytes })
 }
 
 // ============================================================================
@@ -402,5 +425,471 @@ mod muxer_steady_state {
             "muxer per-branch steady state: {per_branch:.2} allocs/buffer/branch \
              (budget {PER_BRANCH_BUDGET})"
         );
+    }
+}
+
+// ============================================================================
+// Payload on the heap: per-element budgets in BYTES
+// ============================================================================
+//
+// The budgets above count allocations, which is the right unit for the
+// executor — a box per buffer per hop — and the wrong one for an element. An
+// element that copies its whole payload into a `Vec` on the way to the arena
+// makes *one* allocation, and passes any ceiling that was set by counting.
+//
+// Parallax's claim is that a payload is produced into pipeline memory — an
+// arena slot — and from there on only handles move. What that leaves the heap
+// to hold, per buffer, is nothing that grows with the payload. So the unit
+// here is heap bytes per buffer against the size of what was produced:
+// `heap share` is the first divided by the second, and for an element that
+// keeps the claim it is ~0 whatever the bitrate or the resolution.
+//
+// Each element below is driven directly, on this thread, in steady state —
+// after its arenas exist and its codec is primed — because the counters are
+// thread-local and a pipeline's tasks are not on this thread.
+//
+// A budget above zero is a debt with an issue number on it. It is the
+// measured value plus headroom, so that it cannot grow unnoticed while the
+// debt is open; paying the debt means setting it to `PAYLOAD_FREE`.
+
+/// The share of its output an element may put through the heap when it
+/// keeps the claim: bookkeeping, not payload. A few hundred bytes of
+/// `SmallVec` spill or a boxed event against kilobytes of media.
+#[allow(dead_code)]
+const PAYLOAD_FREE: f64 = 0.05;
+
+/// One element's steady-state cost per buffer.
+#[allow(dead_code)]
+struct Measured {
+    name: &'static str,
+    /// Buffers that came out during the measured stretch.
+    buffers: u64,
+    /// Bytes in them.
+    payload: u64,
+    heap: Heap,
+}
+
+#[allow(dead_code)]
+impl Measured {
+    fn share(&self) -> f64 {
+        self.heap.bytes as f64 / self.payload.max(1) as f64
+    }
+
+    /// Print the row, and hold it to `budget` (a heap share).
+    fn within(&self, budget: f64, debt: &str) {
+        let n = self.buffers.max(1) as f64;
+        println!(
+            "heap-per-buffer | {:<34} | {:>5.1} allocs | {:>9.0} heap B | {:>9.0} payload B | share {:>5.2} | budget {budget:.2} {debt}",
+            self.name,
+            self.heap.allocs as f64 / n,
+            self.heap.bytes as f64 / n,
+            self.payload as f64 / n,
+            self.share(),
+        );
+        assert!(
+            self.buffers > 0,
+            "{}: nothing came out to measure",
+            self.name
+        );
+        assert!(
+            self.share() <= budget,
+            "{}: {:.2} of every payload byte goes through the heap (budget {budget:.2}) — \
+             {} bytes of heap for {} bytes produced",
+            self.name,
+            self.share(),
+            self.heap.bytes,
+            self.payload,
+        );
+    }
+}
+
+#[allow(dead_code)] // which helpers are used depends on the features that are on
+mod heap_share {
+    use super::{Measured, heap_of};
+    use parallax::buffer::{Buffer, MemoryHandle};
+    use parallax::clock::ClockTime;
+    use parallax::memory::SharedArena;
+    use parallax::metadata::Metadata;
+
+    /// Run `step` over `input`: the first `warm` for nothing, the rest
+    /// measured. `step` says what one input produced — how many buffers and
+    /// how many bytes — and lets go of them, as a pipeline's next hop would:
+    /// held here they would pin the element's arena, and collecting them
+    /// would be this harness's allocation in the element's count.
+    pub(super) fn steady(
+        name: &'static str,
+        input: Vec<Buffer>,
+        warm: usize,
+        mut step: impl FnMut(Buffer) -> (u64, u64),
+    ) -> Measured {
+        let mut input = input.into_iter();
+        for buffer in input.by_ref().take(warm) {
+            step(buffer);
+        }
+        // Built before the measured stretch, as the executor hands an
+        // element buffers that already exist.
+        let rest: Vec<Buffer> = input.collect();
+        let ((buffers, payload), heap) = heap_of(|| {
+            let mut out = (0, 0);
+            for buffer in rest {
+                let (buffers, bytes) = step(buffer);
+                out = (out.0 + buffers, out.1 + bytes);
+            }
+            out
+        });
+        Measured {
+            name,
+            buffers,
+            payload,
+            heap,
+        }
+    }
+
+    /// What came out of a 1-in/≤1-out element.
+    pub(super) fn one(out: Option<Buffer>) -> (u64, u64) {
+        out.map_or((0, 0), |buffer| (1, buffer.len() as u64))
+    }
+
+    /// `count` buffers of `len(n)` bytes, 40 ms apart, filled by `fill`.
+    pub(super) fn buffers(
+        count: usize,
+        slot: usize,
+        mut make: impl FnMut(usize, &mut [u8]) -> (usize, Metadata),
+    ) -> Vec<Buffer> {
+        let arena = SharedArena::new(slot, count).unwrap();
+        (0..count)
+            .map(|n| {
+                let mut slot = arena.acquire().unwrap();
+                let (len, metadata) = make(n, slot.data_mut());
+                Buffer::new(
+                    MemoryHandle::with_len(slot, len),
+                    metadata
+                        .with_sequence(n as u64)
+                        .with_pts(ClockTime::from_millis(1_000 + n as u64 * 40)),
+                )
+            })
+            .collect()
+    }
+
+    // A C codec allocates with the C library's `malloc`, which this
+    // allocator never sees: what is counted around openh264 is exactly the
+    // Rust on our side of it. A codec written in Rust is the opposite —
+    // rav1e asks this allocator for megabytes of its own working memory per
+    // frame — so the wrappers around such codecs are measured with a
+    // stand-in that allocates nothing, and what is left is the wrapper.
+
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 360;
+
+    /// What an element with several outputs per input produced.
+    pub(super) fn many(out: parallax::element::Output) -> (u64, u64) {
+        use parallax::element::Output;
+        match out {
+            Output::None => (0, 0),
+            Output::Single(buffer) => (1, buffer.len() as u64),
+            Output::Multiple(buffers) => (
+                buffers.len() as u64,
+                buffers.iter().map(|b| b.len() as u64).sum(),
+            ),
+        }
+    }
+
+    /// Copies of `payloads` as pipeline buffers, stamped by `stamp`.
+    fn replay(payloads: &[Vec<u8>], stamp: impl Fn(usize, Metadata) -> Metadata) -> Vec<Buffer> {
+        let largest = payloads.iter().map(Vec::len).max().unwrap_or(1);
+        buffers(payloads.len(), largest, |n, data| {
+            data[..payloads[n].len()].copy_from_slice(&payloads[n]);
+            (payloads[n].len(), stamp(n, Metadata::new()))
+        })
+    }
+
+    /// I420 frames with enough in them that a packet is kilobytes.
+    fn frames(count: usize) -> Vec<Buffer> {
+        let size = (WIDTH * HEIGHT) as usize * 3 / 2;
+        let mut seed = 0x2545_F491u32;
+        buffers(count, size, |n, data| {
+            for (i, byte) in data[..size].iter_mut().enumerate() {
+                // Texture that moves: xorshift noise over a drifting ramp.
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *byte = ((i + n * 7) as u8 & 0x7f) | (seed as u8 & 0x3f);
+            }
+            let mut metadata = Metadata::new();
+            metadata.set_video_dims(WIDTH, HEIGHT, parallax::format::PixelFormat::I420);
+            (size, metadata)
+        })
+    }
+
+    #[cfg(feature = "h264")]
+    #[test]
+    fn h264_encoder_heap_share() {
+        use parallax::element::Element;
+        use parallax::elements::{H264Encoder, H264EncoderConfig};
+
+        let mut encoder = H264Encoder::new(H264EncoderConfig::new()).unwrap();
+        let measured = steady("H264Encoder", frames(40), 10, |frame| {
+            one(encoder.process(frame).unwrap())
+        });
+        // openh264's bitstream → `to_vec()` → the slot: every packet goes
+        // through the heap on its way to the arena.
+        measured.within(1.5, "(#376)");
+    }
+
+    /// A stand-in encoder: hands back the same bytes for every frame and
+    /// allocates nothing doing it, so that what the heap is asked for is
+    /// the wrapper's own doing.
+    #[cfg(feature = "h264")]
+    struct Canned(&'static [u8]);
+
+    #[cfg(feature = "h264")]
+    impl parallax::elements::codec::VideoEncoder for Canned {
+        type Packet = &'static [u8];
+
+        fn codec(&self) -> parallax::format::VideoCodec {
+            parallax::format::VideoCodec::H264
+        }
+
+        fn encode(
+            &mut self,
+            _frame: parallax::elements::codec::VideoFrameRef<'_>,
+        ) -> parallax::error::Result<Vec<Self::Packet>> {
+            Ok(vec![self.0])
+        }
+
+        fn flush(&mut self) -> parallax::error::Result<Vec<Self::Packet>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(feature = "h264")]
+    #[test]
+    fn encoder_element_heap_share() {
+        use parallax::element::Transform;
+        use parallax::elements::codec::EncoderElement;
+
+        static PACKET: [u8; 24_000] = [0x5a; 24_000];
+        let mut element = EncoderElement::new(Canned(&PACKET));
+        let measured = steady("EncoderElement<stand-in>", frames(30), 10, |frame| {
+            many(element.transform(frame).unwrap())
+        });
+        // The wrapper copies every packet into a `Vec` of its own before it
+        // copies it into the slot.
+        measured.within(1.5, "(#376)");
+    }
+
+    /// Annex-B access units the size of real ones: a 40 kB keyframe every
+    /// 25th, 6 kB between.
+    fn access_units(count: usize) -> Vec<Buffer> {
+        buffers(count, 48 * 1024, |n, data| {
+            let key = n % 25 == 0;
+            let len = if key { 40_000 } else { 6_000 };
+            let head: &[u8] = if key {
+                &[
+                    0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65,
+                ]
+            } else {
+                &[0, 0, 0, 1, 0x41]
+            };
+            data[..head.len()].copy_from_slice(head);
+            for (i, byte) in data[head.len()..len].iter_mut().enumerate() {
+                // Never a start code.
+                *byte = 0x80 | (i as u8 & 0x3f);
+            }
+            let metadata = Metadata::new();
+            (len, if key { metadata.keyframe() } else { metadata })
+        })
+    }
+
+    #[cfg(feature = "mpeg-ts")]
+    fn ts_mux() -> (
+        parallax::elements::mux::TsMuxElement,
+        parallax::element::PadId,
+    ) {
+        use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxTrack};
+        let config =
+            TsMuxConfig::new().add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video());
+        let mux = TsMuxElement::new(config).unwrap();
+        let pad = mux.pad_for_pid(256).unwrap();
+        (mux, pad)
+    }
+
+    #[cfg(feature = "mpeg-ts")]
+    #[test]
+    fn ts_mux_heap_share() {
+        use parallax::element::{Muxer, MuxerInput};
+
+        let (mut mux, pad) = ts_mux();
+        let measured = steady("TsMuxElement", access_units(150), 50, |unit| {
+            one(mux.mux(MuxerInput::new(pad, unit)).unwrap())
+        });
+        measured.within(8.0, "(#381: TsMuxElement)");
+    }
+
+    #[cfg(feature = "mpeg-ts")]
+    #[test]
+    fn ts_demux_heap_share() {
+        use parallax::element::{Demuxer, Muxer, MuxerInput};
+        use parallax::elements::TsDemuxElement;
+
+        // A transport stream to feed it, in chunks of this harness's own:
+        // the muxer's buffers would pin its arena while they wait here.
+        let (mut mux, pad) = ts_mux();
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        for unit in access_units(150) {
+            if let Some(chunk) = mux.mux(MuxerInput::new(pad, unit)).unwrap() {
+                chunks.push(chunk.as_bytes().to_vec());
+            }
+        }
+        assert!(chunks.len() > 60, "{} chunks to demux", chunks.len());
+        let largest = chunks.iter().map(Vec::len).max().unwrap();
+        let stream = buffers(chunks.len(), largest, |n, data| {
+            data[..chunks[n].len()].copy_from_slice(&chunks[n]);
+            (chunks[n].len(), Metadata::new())
+        });
+
+        let mut demux = TsDemuxElement::new();
+        let measured = steady("TsDemuxElement", stream, 20, |chunk| {
+            let routed = Demuxer::demux(&mut demux, chunk).unwrap();
+            (
+                routed.0.len() as u64,
+                routed.0.iter().map(|(_, buffer)| buffer.len() as u64).sum(),
+            )
+        });
+        measured.within(2.5, "(#381: TsDemuxElement)");
+    }
+
+    /// Raw video in, raw video out, both in arenas: nothing of a frame has
+    /// any business on the heap.
+    #[test]
+    fn video_convert_heap_share() {
+        use parallax::converters::PixelFormat;
+        use parallax::element::Element;
+        use parallax::elements::transform::VideoConvertElement;
+
+        let mut convert = VideoConvertElement::new()
+            .with_input_format(PixelFormat::I420)
+            .with_output_format(PixelFormat::Rgba)
+            .with_size(WIDTH, HEIGHT);
+        let measured = steady("VideoConvertElement", frames(24), 8, |frame| {
+            one(convert.process(frame).unwrap())
+        });
+        measured.within(super::PAYLOAD_FREE, "");
+    }
+
+    #[cfg(feature = "h264")]
+    #[test]
+    fn h264_decoder_heap_share() {
+        use parallax::element::Element;
+        use parallax::elements::{H264Decoder, H264Encoder, H264EncoderConfig};
+
+        let mut encoder = H264Encoder::new(H264EncoderConfig::new()).unwrap();
+        let packets: Vec<Vec<u8>> = frames(40)
+            .into_iter()
+            .filter_map(|frame| encoder.process(frame).unwrap())
+            .map(|packet| packet.as_bytes().to_vec())
+            .collect();
+        let mut decoder = H264Decoder::new().unwrap();
+        let measured = steady("H264Decoder", replay(&packets, |_, m| m), 10, |packet| {
+            one(decoder.process(packet).unwrap())
+        });
+        measured.within(super::PAYLOAD_FREE, "");
+    }
+
+    /// 20 ms buffers of 48 kHz stereo S16: a tone, not silence.
+    #[cfg(feature = "opus")]
+    fn tone(count: usize) -> Vec<Buffer> {
+        const SAMPLES: usize = 960 * 2;
+        buffers(count, SAMPLES * 2, |n, data| {
+            for i in 0..SAMPLES {
+                let sample = (((i / 2 + n * 960) as f32 * 0.05).sin() * 12_000.0) as i16;
+                data[i * 2..i * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+            }
+            (SAMPLES * 2, Metadata::new())
+        })
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_elements_heap_share() {
+        use parallax::element::{Output, Transform};
+        use parallax::elements::codec::{
+            AudioDecoderElement, AudioEncoderElement, OpusApplication, OpusDecoder, OpusEncoder,
+        };
+
+        let element = || {
+            let encoder = OpusEncoder::new(48_000, 2, 128_000, OpusApplication::Audio).unwrap();
+            AudioEncoderElement::new_s16(encoder, 48_000, 2).unwrap()
+        };
+        let mut encode = element();
+        let encoded = steady("AudioEncoderElement<Opus>", tone(120), 20, |samples| {
+            many(encode.transform(samples).unwrap())
+        });
+
+        // The same again, unmeasured, for something to decode.
+        let mut again = element();
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        for samples in tone(120) {
+            match again.transform(samples).unwrap() {
+                Output::Single(b) => packets.push(b.as_bytes().to_vec()),
+                Output::Multiple(bs) => packets.extend(bs.iter().map(|b| b.as_bytes().to_vec())),
+                Output::None => {}
+            }
+        }
+        let mut decode = AudioDecoderElement::new(OpusDecoder::new(48_000, 2).unwrap());
+        let decoded = steady(
+            "AudioDecoderElement<Opus>",
+            replay(&packets, |_, m| m),
+            20,
+            |packet| many(decode.transform(packet).unwrap()),
+        );
+
+        // A packet is a few hundred bytes and the encoder element asks the
+        // heap for twelve thousand to make it.
+        encoded.within(48.0, "(#381: audio encoders)");
+        decoded.within(super::PAYLOAD_FREE, "");
+    }
+
+    #[cfg(feature = "rtp")]
+    #[test]
+    fn rtp_h264_heap_share() {
+        use parallax::element::{Element, Output, Transform};
+        use parallax::elements::rtp::{RtpH264Depay, RtpH264Pay};
+
+        let mut pay = RtpH264Pay::new();
+        let paid = steady("RtpH264Pay", access_units(100), 30, |unit| {
+            many(pay.transform(unit).unwrap())
+        });
+
+        let mut again = RtpH264Pay::new();
+        let mut packets: Vec<(Vec<u8>, Metadata)> = Vec::new();
+        for unit in access_units(100) {
+            let out = match again.transform(unit).unwrap() {
+                Output::None => Vec::new(),
+                Output::Single(buffer) => vec![buffer],
+                Output::Multiple(buffers) => buffers,
+            };
+            for buffer in out {
+                packets.push((buffer.as_bytes().to_vec(), buffer.metadata().clone()));
+            }
+        }
+        let largest = packets.iter().map(|(p, _)| p.len()).max().unwrap();
+        let arena = SharedArena::new(largest, packets.len()).unwrap();
+        let input: Vec<Buffer> = packets
+            .into_iter()
+            .map(|(packet, metadata)| {
+                let mut slot = arena.acquire().unwrap();
+                slot.data_mut()[..packet.len()].copy_from_slice(&packet);
+                Buffer::new(MemoryHandle::with_len(slot, packet.len()), metadata)
+            })
+            .collect();
+        let mut depay = RtpH264Depay::new();
+        let warm = input.len() / 3;
+        let depaid = steady("RtpH264Depay", input, warm, |packet| {
+            one(depay.process(packet).unwrap())
+        });
+
+        paid.within(3.5, "(#381: RTP)");
+        depaid.within(7.0, "(#381: RTP)");
     }
 }
