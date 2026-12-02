@@ -75,6 +75,10 @@ The plugin ABI is now **16**.
     leave in.
   - `Mp4DemuxSource` is the one left: the `mp4` crate reads each sample
     into a `Vec` before we see it (#389).
+- **`V4l2Src` copies a frame once** (#381). On the mmap path every frame
+  went from the driver's mapping into a `Vec` and from the `Vec` into the
+  arena slot — for raw video, megabytes through the heap per frame. It
+  goes from the mapping into the slot. (The dma-buf path never copied.)
 - **A link keeps what it was given when a converter is spliced into it**
   (#362). Auto-inserting `videoconvert` on `a → b` replaced the link with
   default ones: a branch made lossy (`link_lossy`, `LinkPolicy::DropOldest`)

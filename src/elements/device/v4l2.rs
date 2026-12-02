@@ -280,18 +280,16 @@ impl V4l2Src {
     ///
     /// V4L2 provides absolute timestamps (usually CLOCK_MONOTONIC).
     /// We convert to relative time from the first captured frame.
-    fn calculate_pts(&self, ts: &v4l::timestamp::Timestamp) -> ClockTime {
+    ///
+    /// Takes the one field it needs, not `self`: it is called while the
+    /// frame still borrows the stream.
+    fn calculate_pts(first: &AtomicI64, ts: &v4l::timestamp::Timestamp) -> ClockTime {
         let current_usec = v4l2_timestamp_to_usec(ts);
 
         // Try to set the first timestamp atomically (only first frame sets it)
-        let _ = self.first_timestamp_usec.compare_exchange(
-            i64::MIN,
-            current_usec,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        let _ = first.compare_exchange(i64::MIN, current_usec, Ordering::SeqCst, Ordering::SeqCst);
 
-        let first_usec = self.first_timestamp_usec.load(Ordering::SeqCst);
+        let first_usec = first.load(Ordering::SeqCst);
         let relative_usec = (current_usec - first_usec).max(0) as u64;
 
         // Convert microseconds to nanoseconds
@@ -799,14 +797,21 @@ impl Source for V4l2Src {
         let (buffer, meta) = stream.next().map_err(DeviceError::V4l2)?;
         let len = buffer.len();
 
-        // Copy timestamp info and frame data before releasing the borrow
         let timestamp = meta.timestamp;
         let sequence = meta.sequence;
-        let frame_data: Vec<u8> = buffer.to_vec();
+        // Every frame dequeued is timed, whether or not it finds a slot:
+        // the first one sets the origin the rest are measured from.
+        let pts = Self::calculate_pts(&self.first_timestamp_usec, &timestamp);
 
-        // Calculate PTS from V4L2 timestamp (after releasing stream borrow)
-        let pts = self.calculate_pts(&timestamp);
-
+        // One copy: from the driver's mapping into the memory the frame
+        // leaves in (#381). The mapping goes back to the driver on the next
+        // `next()`, so the frame cannot stay where it is — but it used to
+        // be copied into a `Vec` first, to end the borrow of the stream
+        // before anything else of `self` was touched, and from the `Vec`
+        // into the slot: every frame through the heap, megabytes at a time
+        // for raw video. `self.output` is a field of its own and can be
+        // borrowed beside the stream, as the PTS origin above is; what
+        // needs the whole of `self` waits until the copy is made.
         if !ctx.has_buffer() || len > ctx.capacity() {
             // No buffer provided or buffer too small, return our own buffer
             // from the arena. `acquire` vets the length, so a frame larger than
@@ -815,7 +820,7 @@ impl Source for V4l2Src {
             let Some(mut slot) = self.output.try_acquire(len, "v4l2src")? else {
                 return Ok(ProduceResult::WouldBlock);
             };
-            slot.data_mut()[..len].copy_from_slice(&frame_data);
+            slot.data_mut()[..len].copy_from_slice(buffer);
 
             let handle = MemoryHandle::with_len(slot, len);
 
@@ -829,7 +834,7 @@ impl Source for V4l2Src {
             return Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)));
         }
 
-        ctx.output()[..len].copy_from_slice(&frame_data);
+        ctx.output()[..len].copy_from_slice(buffer);
         ctx.set_pts(pts);
         ctx.set_sequence(sequence as u64);
         self.stamp_geometry(ctx.metadata_mut());
