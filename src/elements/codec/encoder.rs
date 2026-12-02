@@ -19,7 +19,7 @@ use crate::element::{Element, ExecutionHints};
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
-use super::common::{PixelFormat, VideoFrameRef};
+use super::common::{FrameId, InFlight, PacketOf, PacketSink, PixelFormat, VideoFrameRef};
 use super::traits::VideoEncoder;
 
 /// Configuration for the rav1e AV1 encoder.
@@ -155,7 +155,10 @@ pub struct Rav1eEncoder {
     /// *one of these* — with a lookahead, of one sent some frames ago — and
     /// its description is that frame's, not the one that happened to be
     /// going in when it came out.
-    inputs: std::collections::BTreeMap<u64, crate::metadata::Metadata>,
+    inputs: InFlight,
+    /// The same, for frames that came through [`VideoEncoder`]: the number
+    /// the caller knows each by, under the number rav1e does.
+    ids: std::collections::BTreeMap<u64, FrameId>,
     /// Frames sent to the current context: the next one's number.
     sent: u64,
     /// Whether frames are coming in with descriptions at all — they are as
@@ -175,6 +178,8 @@ struct Encoded {
     /// The description of the frame it encodes, when the frame came in
     /// with one (the `VideoEncoder` path passes pictures, not buffers).
     input: Option<crate::metadata::Metadata>,
+    /// The caller's number for that frame, when it came with one.
+    id: Option<FrameId>,
 }
 
 impl Rav1eEncoder {
@@ -191,7 +196,8 @@ impl Rav1eEncoder {
             output: OutputArena::new(defaults::VIDEO_ENCODER_SLOT_COUNT)
                 .with_min_slot_size(1024 * 1024),
             ready: std::collections::VecDeque::new(),
-            inputs: std::collections::BTreeMap::new(),
+            inputs: InFlight::default(),
+            ids: std::collections::BTreeMap::new(),
             sent: 0,
             described: false,
             flushed: false,
@@ -246,6 +252,7 @@ impl Rav1eEncoder {
         self.dims = Some((width, height));
         // Frame numbers are the context's own, and start again with it.
         self.inputs.clear();
+        self.ids.clear();
         self.sent = 0;
         self.flushed = false;
         Ok(())
@@ -283,6 +290,7 @@ impl Rav1eEncoder {
         &mut self,
         source: VideoFrameRef<'_>,
         input: Option<crate::metadata::Metadata>,
+        id: Option<FrameId>,
     ) -> Result<()> {
         let (width, height) = (source.width as usize, source.height as usize);
         self.ensure_context(width, height)?;
@@ -290,8 +298,9 @@ impl Rav1eEncoder {
         // Create rav1e frame
         let mut frame = self.context_mut()?.new_frame();
 
-        let planes: Vec<_> = (0..3).filter_map(|i| source.plane(i)).collect();
-        let [y_plane, u_plane, v_plane] = planes.as_slice() else {
+        let (Some(y_plane), Some(u_plane), Some(v_plane)) =
+            (source.plane(0), source.plane(1), source.plane(2))
+        else {
             return Err(Error::Element(format!(
                 "Input buffer too small: {}x{} I420 does not fit in {} bytes",
                 width,
@@ -312,8 +321,11 @@ impl Rav1eEncoder {
             .send_frame(frame)
             .map_err(|e| Error::Element(format!("rav1e send_frame failed: {:?}", e)))?;
         if let Some(input) = input {
-            self.inputs.insert(self.sent, input);
+            self.inputs.push(FrameId(self.sent), input);
             self.described = true;
+        }
+        if let Some(id) = id {
+            self.ids.insert(self.sent, id);
         }
         self.sent += 1;
 
@@ -331,7 +343,7 @@ impl Rav1eEncoder {
             match self.context_mut()?.receive_packet() {
                 Ok(packet) => {
                     self.frame_count += 1;
-                    let input = self.inputs.remove(&packet.input_frameno);
+                    let input = self.inputs.claim(FrameId(packet.input_frameno));
                     if input.is_none() && self.described {
                         // Every frame that went in was recorded under its
                         // number, so this is rav1e numbering them some
@@ -347,6 +359,7 @@ impl Rav1eEncoder {
                         key: packet.frame_type == rav1e::prelude::FrameType::KEY,
                         dims,
                         input,
+                        id: self.ids.remove(&packet.input_frameno),
                         data: packet.data,
                     });
                 }
@@ -408,9 +421,31 @@ impl Rav1eEncoder {
         )))
     }
 
-    /// The packets waiting in `ready`, as bytes: the `VideoEncoder` shape.
-    fn take_ready(&mut self) -> Vec<Vec<u8>> {
-        self.ready.drain(..).map(|packet| packet.data).collect()
+    /// Hand the packets waiting in `ready` to `out`: the `VideoEncoder`
+    /// shape. One copy each, from the `Vec` rav1e made into the slot — the
+    /// `Vec` is rav1e's own, and there is no asking it to encode elsewhere.
+    fn deliver(&mut self, out: &mut dyn PacketSink) -> Result<()> {
+        while let Some(packet) = self.ready.front() {
+            let Some(frame) = packet.id else {
+                // A frame that came in as a buffer, not through the trait:
+                // the two ways in are not for mixing on one encoder. The
+                // packet is let go of, so that the error is this call's and
+                // not every later one's.
+                self.ready.pop_front();
+                return Err(Error::Element(
+                    "Rav1eEncoder: a packet for a frame that was not encoded through \
+                     VideoEncoder — use it as an Element or through the trait, not both"
+                        .into(),
+                ));
+            };
+            let of = PacketOf {
+                frame,
+                keyframe: Some(packet.key),
+            };
+            out.copy(&packet.data, of)?;
+            self.ready.pop_front();
+        }
+        Ok(())
     }
 }
 
@@ -451,7 +486,7 @@ impl Element for Rav1eEncoder {
             layout,
         };
 
-        self.encode_frame(source, Some(buffer.metadata().clone()))?;
+        self.encode_frame(source, Some(buffer.metadata().clone()), None)?;
         // One buffer per call is what this trait returns. rav1e gives one
         // packet per frame once its lookahead is full, so `ready` holds more
         // than one only after a resize drained the old context — and then
@@ -487,9 +522,12 @@ impl VideoEncoder for Rav1eEncoder {
         crate::format::VideoCodec::Av1
     }
 
-    type Packet = Vec<u8>;
-
-    fn encode(&mut self, frame: VideoFrameRef<'_>) -> Result<Vec<Self::Packet>> {
+    fn encode(
+        &mut self,
+        frame: VideoFrameRef<'_>,
+        id: FrameId,
+        out: &mut dyn PacketSink,
+    ) -> Result<()> {
         // Validate frame format
         if frame.format != PixelFormat::I420 {
             return Err(Error::InvalidCaps(format!(
@@ -500,15 +538,14 @@ impl VideoEncoder for Rav1eEncoder {
 
         // No config dimensions to disagree with: the frame is authoritative,
         // and ensure_context rebuilds if it differs from the last one.
-
-        // Encode the frame; nothing comes back while rav1e is buffering.
-        self.encode_frame(frame, None)?;
-        Ok(self.take_ready())
+        // Nothing comes out while rav1e is still filling its lookahead.
+        self.encode_frame(frame, None, Some(id))?;
+        self.deliver(out)
     }
 
-    fn flush(&mut self) -> Result<Vec<Self::Packet>> {
+    fn flush(&mut self, out: &mut dyn PacketSink) -> Result<()> {
         self.drain_context()?;
-        Ok(self.take_ready())
+        self.deliver(out)
     }
 
     fn accepts_strided_input(&self) -> bool {
@@ -720,26 +757,49 @@ mod tests {
         assert_eq!(keys, [0, 20, 40]);
     }
 
-    /// The other way in — `VideoEncoder`, pictures rather than buffers —
-    /// returns every packet a call released, not at most one.
+    /// The other way in: behind `EncoderElement`, through `VideoEncoder`.
+    /// The wrapper used to be handed bytes and nothing else, so it stamped
+    /// each packet from the frame going in — late by the lookahead — and
+    /// could not call any AV1 packet a keyframe (#376). The encoder now
+    /// says which frame a packet is, and the wrapper puts that frame's
+    /// description on it.
     #[test]
-    fn the_encoder_trait_returns_every_packet_it_has() {
-        let mut encoder = Rav1eEncoder::new(Rav1eConfig::default().speed(10)).unwrap();
-        let mut packets = 0;
-        for buffer in frames(64, 0, 20) {
-            let layout = buffer.metadata().plane_layout().unwrap();
-            let frame = VideoFrameRef {
-                width: 64,
-                height: 64,
-                format: PixelFormat::I420,
-                pts: buffer.metadata().pts.nanos() as i64,
-                data: buffer.as_bytes(),
-                layout,
-            };
-            packets += encoder.encode(frame).unwrap().len();
+    fn behind_the_wrapper_a_packet_is_still_its_own_frames() {
+        use crate::element::{Output, Transform};
+        use crate::elements::codec::EncoderElement;
+        use crate::format::{MediaFormat, VideoCodec};
+
+        const COUNT: u64 = 60;
+        let encoder = Rav1eEncoder::new(Rav1eConfig::default().speed(10)).unwrap();
+        let mut element = EncoderElement::new(encoder);
+        let mut out = Vec::new();
+        let mut during = 0;
+        let collect = |output: Output, out: &mut Vec<Buffer>| match output {
+            Output::None => {}
+            Output::Single(buffer) => out.push(buffer),
+            Output::Multiple(buffers) => out.extend(buffers),
+        };
+        for frame in frames(64, 0, COUNT) {
+            collect(element.transform(frame).unwrap(), &mut out);
+            during = out.len();
         }
-        packets += VideoEncoder::flush(&mut encoder).unwrap().len();
-        assert_eq!(packets, 20);
+        // One call, everything that was left.
+        collect(element.flush().unwrap(), &mut out);
+        assert!(matches!(element.flush().unwrap(), Output::None));
+
+        assert_eq!(out.len() as u64, COUNT);
+        assert!(
+            (1..COUNT as usize).contains(&during),
+            "{during} packets left before the flush: the lookahead case"
+        );
+        for (n, buffer) in out.iter().enumerate() {
+            let meta = buffer.metadata();
+            assert_eq!(meta.pts.nanos() / 1_000_000, 1_000 + n as u64 * 40, "#{n}");
+            assert_eq!(meta.sequence, n as u64, "#{n}");
+            assert_eq!(meta.format, Some(MediaFormat::Video(VideoCodec::Av1)));
+            assert_eq!(meta.coded_video_dims(), Some((64, 64)));
+            assert_eq!(meta.is_keyframe(), n == 0, "#{n}");
+        }
     }
 
     #[test]

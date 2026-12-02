@@ -3,40 +3,40 @@
 //! This module provides [`EncoderElement`], a wrapper that adapts any
 //! [`VideoEncoder`] to work as a pipeline element.
 //!
-//! # Features
+//! # What it does for the encoder
 //!
-//! - Handles variable output (0, 1, or multiple packets per frame)
-//! - Automatic flush at end-of-stream
-//! - Timestamp preservation
-//! - Statistics tracking
+//! - hands it each frame as a borrowed view, and a place to put packets
+//!   that *is* the pipeline's memory ([`PacketSink`]): a packet is written
+//!   or copied once, into an arena slot, and never visits the heap (#376);
+//! - numbers the frames and keeps what each said about itself, so a packet
+//!   that comes out several frames later — a lookahead, a reorder — carries
+//!   the timestamps of the frame it encodes and not of the one going in;
+//! - says what every packet is: the codec, the coded size, and whether a
+//!   decoder can start there (from the encoder when it knows, else from the
+//!   bitstream);
+//! - runtime control: bitrate, GOP, QP, keyframe requests;
+//! - drains the encoder at end of stream.
 //!
 //! # Example
 //!
 //! ```rust,ignore
-//! use parallax::elements::codec::{EncoderElement, Rav1eEncoder, Rav1eConfig};
+//! use parallax::elements::codec::{EncoderElement, V4l2M2mH264Encoder};
 //!
-//! let encoder = Rav1eEncoder::new(Rav1eConfig::default())?;
 //! let element = EncoderElement::new(encoder);
-//!
-//! pipeline.add_node("encoder", DynAsyncElement::new_box(TransformAdapter::new(element)));
+//! pipeline.add_transform("encoder", element);
 //! ```
 
-use super::common::VideoFrameRef;
+use super::common::{FrameId, InFlight, PacketOf, PacketSink, VideoFrameRef};
 use super::traits::VideoEncoder;
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::{Error, Result};
 use crate::format::MediaFormat;
 use crate::memory::{OutputArena, OutputBudget, defaults};
-use std::collections::VecDeque;
 
 /// Wraps a [`VideoEncoder`] to work as a pipeline [`Transform`] element.
 ///
-/// This wrapper handles:
-/// - Viewing input buffers as [`VideoFrameRef`]s (no copy)
-/// - Managing encoder buffering (B-frames, lookahead)
-/// - Flushing remaining packets at EOS
-/// - Preserving timestamps
+/// See the module docs for what it takes off the encoder's hands.
 ///
 /// # Usage
 ///
@@ -56,10 +56,11 @@ use std::collections::VecDeque;
 pub struct EncoderElement<E: VideoEncoder> {
     /// The underlying encoder.
     encoder: E,
-    /// Queue of pending output packets (for multiple outputs per frame).
-    pending_packets: VecDeque<(Vec<u8>, i64)>, // (data, pts)
-    /// Whether we've started flushing.
-    flushing: bool,
+    /// Where the encoder's packets go: the output arena, and what each
+    /// frame inside the encoder said about itself.
+    packets: Packets,
+    /// The number the next frame is handed to the encoder under.
+    next_frame: u64,
     /// Whether flush is complete.
     flushed: bool,
     /// Current input format, learned from the first buffer's `Metadata` and
@@ -82,9 +83,146 @@ pub struct EncoderElement<E: VideoEncoder> {
     stats: crate::control::EncoderStatsHandle,
     /// The control generation last applied to the encoder.
     applied_generation: u64,
+}
+
+/// The [`PacketSink`] an encoder is handed: packets become pipeline
+/// buffers here, in one step.
+struct Packets {
     /// Arena for output buffer allocation, sized from the first frame and
     /// from the executor's link-capacity budget.
-    output: OutputArena,
+    arena: OutputArena,
+    /// What the frames inside the encoder said about themselves.
+    frames: InFlight,
+    /// What the packets are: the codec, and the coded size when known.
+    codec: crate::format::VideoCodec,
+    size: Option<(u32, u32)>,
+    /// What this call produced. One packet is the ordinary case and takes
+    /// no allocation to hold; more than one is a lookahead emptying.
+    first: Option<Buffer>,
+    more: Vec<Buffer>,
+    /// Bytes in them, for the statistics.
+    bytes: usize,
+    /// Whether a packet has had to be matched to a frame by order.
+    guessed: bool,
+}
+
+impl Packets {
+    fn new(codec: crate::format::VideoCodec) -> Self {
+        Self {
+            arena: OutputArena::new(defaults::VIDEO_ENCODER_SLOT_COUNT),
+            frames: InFlight::default(),
+            codec,
+            size: None,
+            first: None,
+            more: Vec::new(),
+            bytes: 0,
+            guessed: false,
+        }
+    }
+
+    /// What was produced since the last call: how many packets, how many
+    /// bytes, and the packets as an element's output.
+    fn take(&mut self) -> (usize, usize, Output) {
+        let bytes = std::mem::take(&mut self.bytes);
+        let more = std::mem::take(&mut self.more);
+        match (self.first.take(), more.is_empty()) {
+            (None, _) => (0, bytes, Output::None),
+            (Some(only), true) => (1, bytes, Output::Single(only)),
+            (Some(first), false) => {
+                let mut all = Vec::with_capacity(1 + more.len());
+                all.push(first);
+                all.extend(more);
+                (all.len(), bytes, Output::Multiple(all))
+            }
+        }
+    }
+}
+
+impl PacketSink for Packets {
+    fn write(
+        &mut self,
+        capacity: usize,
+        of: PacketOf,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    ) -> Result<()> {
+        let written = self
+            .arena
+            .acquire(capacity, "encoderelement")
+            .and_then(|mut slot| {
+                let len = fill(&mut slot.data_mut()[..capacity])?;
+                if len > capacity {
+                    return Err(Error::Element(format!(
+                        "EncoderElement: the encoder reports a {len}-byte packet in {capacity} bytes"
+                    )));
+                }
+                Ok((slot, len))
+            });
+        let (slot, len) = match written {
+            Ok(written) => written,
+            Err(e) => {
+                // The packet is lost — no slot for it, most likely — and
+                // what its frame said about itself has no further use. Left
+                // waiting, it would be handed to some later packet that
+                // names no frame.
+                self.frames.claim(of.frame);
+                return Err(e);
+            }
+        };
+
+        // What the frame said about itself — its timestamps, its sequence
+        // number, whatever else rode on its buffer.
+        let mut metadata = match self.frames.claim(of.frame) {
+            Some(metadata) => metadata,
+            // A packet that names a frame which was never handed in: the
+            // encoder does not echo the number (a V4L2 driver that does not
+            // copy timestamps would do this). Such an encoder still emits
+            // in order, so the frame that has waited longest is the best
+            // answer there is — and it is said, once, that it is a guess.
+            None => {
+                if !std::mem::replace(&mut self.guessed, true) {
+                    tracing::warn!(
+                        "EncoderElement: a packet names frame {}, which was never handed \
+                         in — packets are being matched to frames in order instead",
+                        of.frame.0
+                    );
+                }
+                self.frames.claim_oldest().unwrap_or_default()
+            }
+        };
+        // Stamp what actually came out (#236) rather than what went in: the
+        // codec, and the coded size — the encoder does not rescale.
+        match self.size {
+            Some((width, height)) if width > 0 && height > 0 => {
+                metadata.set_coded_video_dims(self.codec, width, height);
+            }
+            _ => {
+                metadata.format = Some(MediaFormat::Video(self.codec));
+                metadata.planes = None;
+            }
+        }
+        // `SYNC_POINT` says what the *packet* is (#344). The frame's own
+        // flag says nothing: every raw frame is a sync point.
+        let key = of
+            .keyframe
+            .unwrap_or_else(|| super::common::is_entry_point(self.codec, &slot.data()[..len]));
+        metadata.flags = if key {
+            metadata
+                .flags
+                .insert(crate::metadata::BufferFlags::SYNC_POINT)
+        } else {
+            metadata
+                .flags
+                .remove(crate::metadata::BufferFlags::SYNC_POINT)
+        };
+
+        self.bytes += len;
+        let buffer = Buffer::new(MemoryHandle::with_len(slot, len), metadata);
+        match self.first {
+            None => self.first = Some(buffer),
+            Some(_) => self.more.push(buffer),
+        }
+        Ok(())
+    }
 }
 
 impl<E: VideoEncoder> EncoderElement<E> {
@@ -99,9 +237,9 @@ impl<E: VideoEncoder> EncoderElement<E> {
     /// needs a `VideoConvert` upstream.
     pub fn new(encoder: E) -> Self {
         Self {
+            packets: Packets::new(encoder.codec()),
             encoder,
-            pending_packets: VecDeque::new(),
-            flushing: false,
+            next_frame: 0,
             flushed: false,
             format: None,
             frames_in: 0,
@@ -109,7 +247,6 @@ impl<E: VideoEncoder> EncoderElement<E> {
             control: super::EncoderControl::new(),
             stats: crate::control::EncoderStatsHandle::default(),
             applied_generation: 0,
-            output: OutputArena::new(defaults::VIDEO_ENCODER_SLOT_COUNT),
         }
     }
 
@@ -191,7 +328,7 @@ impl<E: VideoEncoder> EncoderElement<E> {
                     self.format = Some(vf);
                     // The arena is sized from the frame; a new geometry needs a
                     // new one.
-                    self.output.reset();
+                    self.packets.arena.reset();
                 }
             }
             _ => {
@@ -249,106 +386,6 @@ impl<E: VideoEncoder> EncoderElement<E> {
             .map(|f| (f.width as usize, f.height as usize))
             .unwrap_or((0, 0));
         (w * h * 3).max(4096)
-    }
-
-    /// Convert encoded packet to output buffer, preserving input metadata.
-    fn packet_to_buffer(
-        &mut self,
-        data: Vec<u8>,
-        pts: i64,
-        input_metadata: &crate::metadata::Metadata,
-    ) -> Result<Buffer> {
-        self.output.set_min_slot_size(self.slot_ceiling());
-        let mut slot = self.output.acquire(data.len(), "encoderelement")?;
-        slot.data_mut()[..data.len()].copy_from_slice(&data);
-
-        // Preserve input metadata and update PTS
-        let mut metadata = input_metadata.clone();
-        metadata.pts = crate::clock::ClockTime::from_nanos(pts as u64);
-        // Stamp what actually came out (#236) rather than propagating the
-        // input's `VideoRaw`. The codec comes from the wrapped encoder, the
-        // geometry from the frame we fed it.
-        self.stamp_coded_format(&mut metadata);
-        self.stamp_entry_point(&mut metadata, &data);
-
-        Ok(Buffer::new(
-            MemoryHandle::with_len(slot, data.len()),
-            metadata,
-        ))
-    }
-
-    /// Make `SYNC_POINT` say what the *packet* is.
-    ///
-    /// The metadata here is a clone of the raw input frame's, and every raw
-    /// frame is a sync point — `videotestsrc` and the capture sources flag
-    /// them all, correctly. Carried through unchanged, that made every encoded
-    /// packet claim to be a keyframe, so anything cutting on the flag (an HLS
-    /// segmenter, a keyframe-gated publisher) cut on P-frames (#344). The
-    /// flag is the format half of #236 over again: an encoder that propagates
-    /// its input's description is describing its input.
-    ///
-    /// [`VideoEncoder::encode`] returns bytes and nothing else, so the answer
-    /// is read from the bitstream. Where there is no parser for the codec the
-    /// flag is **cleared**: unknown is not a claim, and a consumer that waits
-    /// for a keyframe it never sees fails visibly, where one that trusts a
-    /// false flag fails as a corrupt picture.
-    fn stamp_entry_point(&self, metadata: &mut crate::metadata::Metadata, data: &[u8]) {
-        use crate::codec::annexb::{self, NalCodec};
-        use crate::format::VideoCodec;
-        use crate::metadata::BufferFlags;
-
-        let entry_point = match self.encoder.codec() {
-            VideoCodec::H264 => annexb::is_entry_point(data, NalCodec::H264),
-            VideoCodec::H265 => annexb::is_entry_point(data, NalCodec::H265),
-            VideoCodec::Vp8 => crate::codec::vpx::vp8_is_keyframe(data).unwrap_or(false),
-            VideoCodec::Vp9 => crate::codec::vpx::vp9_is_keyframe(data).unwrap_or(false),
-            // Every JPEG decodes on its own.
-            VideoCodec::Mjpeg => true,
-            // No OBU parser here. `Rav1eEncoder` is the only AV1 encoder and
-            // is normally used as an `Element` in its own right.
-            VideoCodec::Av1 => false,
-        };
-        metadata.flags = if entry_point {
-            metadata.flags.insert(BufferFlags::SYNC_POINT)
-        } else {
-            metadata.flags.remove(BufferFlags::SYNC_POINT)
-        };
-    }
-
-    /// Convert encoded packet to output buffer during flush (no input metadata).
-    fn packet_to_buffer_flush(&mut self, data: Vec<u8>, pts: i64) -> Result<Buffer> {
-        self.output.set_min_slot_size(self.slot_ceiling());
-        let mut slot = self.output.acquire(data.len(), "encoderelement")?;
-        slot.data_mut()[..data.len()].copy_from_slice(&data);
-
-        let mut metadata =
-            crate::metadata::Metadata::from_pts(crate::clock::ClockTime::from_nanos(pts as u64));
-        // The drain tail must describe itself the same way the steady state
-        // does (#236) — it used to emit `format: None`, so the last packets of
-        // every stream disagreed with the ones before them.
-        self.stamp_coded_format(&mut metadata);
-        self.stamp_entry_point(&mut metadata, &data);
-
-        Ok(Buffer::new(
-            MemoryHandle::with_len(slot, data.len()),
-            metadata,
-        ))
-    }
-
-    /// Stamp `format` (and coded geometry, when known) for what this encoder
-    /// produces. `self.format` is the *input* geometry latched in `process`,
-    /// which is also the coded geometry — the encoder does not rescale.
-    fn stamp_coded_format(&self, metadata: &mut crate::metadata::Metadata) {
-        let codec = self.encoder.codec();
-        match self.format {
-            Some(vf) if vf.width > 0 && vf.height > 0 => {
-                metadata.set_coded_video_dims(codec, vf.width, vf.height);
-            }
-            _ => {
-                metadata.format = Some(crate::format::MediaFormat::Video(codec));
-                metadata.planes = None;
-            }
-        }
     }
 }
 
@@ -417,7 +454,7 @@ impl<E: VideoEncoder + 'static> EncoderElement<E> {
 
 impl<E: VideoEncoder + 'static> Transform for EncoderElement<E> {
     fn set_output_budget(&mut self, budget: OutputBudget) {
-        self.output.set_budget(budget);
+        self.packets.arena.set_budget(budget);
     }
 
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
@@ -426,7 +463,7 @@ impl<E: VideoEncoder + 'static> Transform for EncoderElement<E> {
         // leaves a hole the decoder cannot fill until the next IDR. Skipping the
         // input keeps the bitstream coherent and just lowers the frame rate,
         // which is what the existing `skip_frames` knob does deliberately.
-        self.output.admit()?;
+        self.packets.arena.admit()?;
 
         // Runtime reconfiguration (bitrate / GOP / QP) from the control handle.
         self.apply_pending_control();
@@ -445,75 +482,53 @@ impl<E: VideoEncoder + 'static> Transform for EncoderElement<E> {
 
         // Convert buffer to frame (may renegotiate the input format)
         let frame = self.buffer_to_frame(&buffer)?;
-        let input_metadata = buffer.metadata();
-        let pts = frame.pts;
         self.frames_in += 1;
+
+        // Where the packets will go, and what they will be told they are.
+        self.packets.codec = self.encoder.codec();
+        self.packets.size = self.format.map(|format| (format.width, format.height));
+        self.packets.arena.set_min_slot_size(self.slot_ceiling());
+        // The frame goes in under a number, and what it says about itself
+        // waits here for the packet that comes out under the same one —
+        // which with a lookahead is not this call's.
+        let id = FrameId(self.next_frame);
+        self.next_frame += 1;
+        self.packets.frames.push(id, buffer.metadata().clone());
 
         // Encode frame
         let started = std::time::Instant::now();
-        let packets = self.encoder.encode(frame)?;
+        self.encoder.encode(frame, id, &mut self.packets)?;
         // One clock read gives both the encode duration and the rate meters
         // their timestamp; taking a second would double the hot path's
         // clock cost for nothing.
         let finished = std::time::Instant::now();
         let elapsed_ns = finished.duration_since(started).as_nanos() as u64;
 
+        let (count, bytes, output) = self.packets.take();
         // If no packets, the encoder is buffering (lookahead) or rate control
         // swallowed the frame. Either way nothing came out for this input.
-        if packets.is_empty() {
+        if count == 0 {
             self.stats.record_rc_drop_at(elapsed_ns, finished);
             return Ok(Output::None);
         }
-
-        // Convert packets to buffers, preserving input metadata
-        let mut buffers = Vec::with_capacity(packets.len());
-        let mut encoded_bytes = 0usize;
-        for packet in packets {
-            let data = packet.as_ref().to_vec();
-            encoded_bytes += data.len();
-            buffers.push(self.packet_to_buffer(data, pts, input_metadata)?);
-            self.packets_out += 1;
-        }
-        self.stats
-            .record_frame_at(encoded_bytes, elapsed_ns, finished);
-
-        Ok(Output::from(buffers))
+        self.packets_out += count as u64;
+        self.stats.record_frame_at(bytes, elapsed_ns, finished);
+        Ok(output)
     }
 
+    /// Everything the encoder still holds, in one output: this is called
+    /// once at end of stream, and what it does not return is lost. (It used
+    /// to hand back one packet per call, to a caller that calls once.)
     fn flush(&mut self) -> Result<Output> {
         if self.flushed {
             return Ok(Output::None);
         }
-
-        // Check for pending packets from previous flush call
-        if let Some((data, pts)) = self.pending_packets.pop_front() {
-            self.packets_out += 1;
-            return Ok(Output::single(self.packet_to_buffer_flush(data, pts)?));
-        }
-
-        // First flush call: get all remaining packets
-        if !self.flushing {
-            self.flushing = true;
-            let packets = self.encoder.flush()?;
-
-            for packet in packets {
-                let data = packet.as_ref().to_vec();
-                // Use 0 as PTS for flushed packets (could be improved)
-                self.pending_packets.push_back((data, 0));
-            }
-        }
-
-        // Return next pending packet
-        match self.pending_packets.pop_front() {
-            Some((data, pts)) => {
-                self.packets_out += 1;
-                Ok(Output::single(self.packet_to_buffer_flush(data, pts)?))
-            }
-            None => {
-                self.flushed = true;
-                Ok(Output::None)
-            }
-        }
+        self.flushed = true;
+        self.packets.arena.set_min_slot_size(self.slot_ceiling());
+        self.encoder.flush(&mut self.packets)?;
+        let (count, _, output) = self.packets.take();
+        self.packets_out += count as u64;
+        Ok(output)
     }
 
     fn name(&self) -> &str {
@@ -576,7 +591,7 @@ impl<E: VideoEncoder> std::fmt::Debug for EncoderElement<E> {
             .field("format", &self.format)
             .field("frames_in", &self.frames_in)
             .field("packets_out", &self.packets_out)
-            .field("flushing", &self.flushing)
+            .field("in_encoder", &self.packets.frames.len())
             .field("flushed", &self.flushed)
             .finish()
     }
@@ -588,6 +603,15 @@ mod tests {
     use crate::format::{Framerate, PixelFormat, VideoFormat};
     use crate::memory::SharedArena;
     use crate::metadata::Metadata;
+
+    /// A packet of frame `id`, from an encoder that does not say what kind:
+    /// the element reads the bitstream, as it always did.
+    fn unsaid(id: FrameId) -> PacketOf {
+        PacketOf {
+            frame: id,
+            keyframe: None,
+        }
+    }
 
     /// A no-op encoder that records the frames it is given.
     struct RecordingEncoder {
@@ -604,18 +628,22 @@ mod tests {
             crate::format::VideoCodec::H264
         }
 
-        type Packet = Vec<u8>;
-        fn encode(&mut self, frame: VideoFrameRef<'_>) -> Result<Vec<Vec<u8>>> {
+        fn encode(
+            &mut self,
+            frame: VideoFrameRef<'_>,
+            id: FrameId,
+            out: &mut dyn PacketSink,
+        ) -> Result<()> {
             let planes = (0..4)
                 .filter_map(|i| frame.plane(i))
                 .map(|p| (p.offset, p.stride))
                 .collect();
             self.frames
                 .push((frame.width, frame.height, frame.format, planes));
-            Ok(vec![vec![0xAB]])
+            out.copy(&[0xAB], unsaid(id))
         }
-        fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
+        fn flush(&mut self, _out: &mut dyn PacketSink) -> Result<()> {
+            Ok(())
         }
         fn accepts_strided_input(&self) -> bool {
             true
@@ -659,14 +687,19 @@ mod tests {
             crate::format::VideoCodec::H264
         }
 
-        type Packet = Vec<u8>;
-        fn encode(&mut self, _frame: VideoFrameRef<'_>) -> Result<Vec<Vec<u8>>> {
+        fn encode(
+            &mut self,
+            _frame: VideoFrameRef<'_>,
+            id: FrameId,
+            out: &mut dyn PacketSink,
+        ) -> Result<()> {
             let nal = if self.frames == 0 { 0x65 } else { 0x41 };
             self.frames += 1;
-            Ok(vec![vec![0, 0, 0, 1, nal, 0x88]])
+            out.copy(&[0, 0, 0, 1, nal, 0x88], unsaid(id))
         }
-        fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
-            Ok(vec![vec![0, 0, 0, 1, 0x41, 0x88]])
+        fn flush(&mut self, out: &mut dyn PacketSink) -> Result<()> {
+            // A tail that belongs to no frame the element still knows of.
+            out.copy(&[0, 0, 0, 1, 0x41, 0x88], unsaid(FrameId(u64::MAX)))
         }
     }
 
@@ -841,12 +874,16 @@ mod tests {
                 crate::format::VideoCodec::H264
             }
 
-            type Packet = Vec<u8>;
-            fn encode(&mut self, _frame: VideoFrameRef<'_>) -> Result<Vec<Vec<u8>>> {
-                Ok(Vec::new())
+            fn encode(
+                &mut self,
+                _frame: VideoFrameRef<'_>,
+                _id: FrameId,
+                _out: &mut dyn PacketSink,
+            ) -> Result<()> {
+                Ok(())
             }
-            fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
-                Ok(Vec::new())
+            fn flush(&mut self, _out: &mut dyn PacketSink) -> Result<()> {
+                Ok(())
             }
         }
 
@@ -910,5 +947,118 @@ mod tests {
                 ((64 + PAD) * 48 + (32 + PAD) * 24, 32 + PAD),
             ]
         );
+    }
+
+    /// Holds two frames and lets them go the other way round: what an
+    /// encoder with B-frames does to the order, in miniature.
+    struct Reordering {
+        held: Vec<(FrameId, u8)>,
+    }
+
+    impl VideoEncoder for Reordering {
+        fn codec(&self) -> crate::format::VideoCodec {
+            crate::format::VideoCodec::H264
+        }
+        fn encode(
+            &mut self,
+            frame: VideoFrameRef<'_>,
+            id: FrameId,
+            out: &mut dyn PacketSink,
+        ) -> Result<()> {
+            // Which frame this is, read off its timestamp: 100 ms, 140 ms, …
+            let mark = ((frame.pts / 1_000_000 - 100) / 40) as u8;
+            self.held.push((id, mark));
+            if self.held.len() == 2 {
+                self.flush(out)?;
+            }
+            Ok(())
+        }
+        fn flush(&mut self, out: &mut dyn PacketSink) -> Result<()> {
+            while let Some((id, mark)) = self.held.pop() {
+                let of = PacketOf {
+                    frame: id,
+                    keyframe: Some(mark % 2 == 0),
+                };
+                out.copy(&[mark], of)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// A packet that cannot be written takes its frame's description with
+    /// it. Left waiting, the description would outlive the frame — and an
+    /// encoder that names no frames would have it handed to a later packet.
+    #[test]
+    fn a_packet_that_is_lost_leaves_nothing_waiting() {
+        struct Failing;
+        impl VideoEncoder for Failing {
+            fn codec(&self) -> crate::format::VideoCodec {
+                crate::format::VideoCodec::H264
+            }
+            fn encode(
+                &mut self,
+                _frame: VideoFrameRef<'_>,
+                id: FrameId,
+                out: &mut dyn PacketSink,
+            ) -> Result<()> {
+                let of = PacketOf {
+                    frame: id,
+                    keyframe: None,
+                };
+                out.write(16, of, &mut |_| Err(Error::Element("no packet".into())))
+            }
+            fn flush(&mut self, _out: &mut dyn PacketSink) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut element = EncoderElement::new(Failing);
+        let buffer = frame_buffer(Some(video_format(64, 48, PixelFormat::I420)));
+        assert!(element.transform(buffer).is_err());
+        assert_eq!(element.packets.frames.len(), 0);
+    }
+
+    /// A packet carries what *its* frame said — timestamps, sequence, the
+    /// lot — however long the encoder kept the frame and in whatever order
+    /// it let go of it (#376). The wrapper used to stamp every packet from
+    /// the frame that happened to be going in, and to hand back one packet
+    /// of the end-of-stream drain where it was asked, once, for all of them.
+    #[test]
+    fn a_packet_is_described_by_its_own_frame_in_any_order() {
+        let mut element = EncoderElement::new(Reordering { held: Vec::new() });
+        let frame = |n: u8| {
+            let mut buffer = frame_buffer(Some(video_format(64, 48, PixelFormat::I420)));
+            let metadata = buffer.metadata_mut();
+            metadata.pts = crate::clock::ClockTime::from_millis(100 + u64::from(n) * 40);
+            metadata.sequence = u64::from(n);
+            buffer
+        };
+        let read = |output: Output| -> Vec<(u8, u64, u64, bool)> {
+            let buffers = match output {
+                Output::None => Vec::new(),
+                Output::Single(buffer) => vec![buffer],
+                Output::Multiple(buffers) => buffers,
+            };
+            buffers
+                .iter()
+                .map(|b| {
+                    let m = b.metadata();
+                    (b.as_bytes()[0], m.pts.millis(), m.sequence, m.is_keyframe())
+                })
+                .collect()
+        };
+
+        assert!(read(element.transform(frame(0)).unwrap()).is_empty());
+        // Frame 1 goes in; frames 1 and 0 come out, in that order, each as
+        // itself — and the encoder's word on which is a keyframe is taken.
+        assert_eq!(
+            read(element.transform(frame(1)).unwrap()),
+            [(1, 140, 1, false), (0, 100, 0, true)]
+        );
+        assert!(read(element.transform(frame(2)).unwrap()).is_empty());
+        // The end of the stream: what is left, all of it, in one answer.
+        assert_eq!(read(element.flush().unwrap()), [(2, 180, 2, true)]);
+        assert!(read(element.flush().unwrap()).is_empty());
+        assert_eq!(element.packets_out(), 3);
     }
 }

@@ -1,30 +1,28 @@
-//! Codec traits for video encoders and decoders.
+//! The trait a video encoder implements to sit behind
+//! [`EncoderElement`](super::EncoderElement).
 //!
-//! This module defines standard traits that codecs must implement to work
-//! with the pipeline element wrappers.
-//!
-//! # Overview
-//!
-//! - [`VideoEncoder`] - Trait for video encoders (produce packets from frames)
-//! - [`VideoDecoder`] - Trait for video decoders (produce frames from packets)
-//!
-//! # Example: Implementing VideoEncoder
+//! There is no decoder twin: video decoders are elements in their own right
+//! (#160). An encoder is behind a trait because the wrapper has real work to
+//! share — the output arena, each frame's metadata kept until its packet
+//! comes out, runtime control — and the trait is shaped so that none of it
+//! costs a copy: frames come in as borrowed views, and packets go out
+//! through a [`PacketSink`] that *is* the arena (#376).
 //!
 //! ```rust,ignore
 //! impl VideoEncoder for MyEncoder {
-//!     type Packet = Vec<u8>;
+//!     fn codec(&self) -> VideoCodec { VideoCodec::H264 }
 //!
-//!     fn encode(&mut self, frame: VideoFrameRef<'_>) -> Result<Vec<Self::Packet>> {
-//!         // Encode frame, may return 0 or more packets
+//!     fn encode(&mut self, frame: VideoFrameRef<'_>, id: FrameId, out: &mut dyn PacketSink) -> Result<()> {
+//!         // Zero or more packets, each naming the frame it encodes.
 //!     }
 //!
-//!     fn flush(&mut self) -> Result<Vec<Self::Packet>> {
-//!         // Drain any buffered frames at EOS
+//!     fn flush(&mut self, out: &mut dyn PacketSink) -> Result<()> {
+//!         // Whatever is still inside, at end of stream.
 //!     }
 //! }
 //! ```
 
-use super::common::VideoFrameRef;
+use super::common::{FrameId, PacketSink, VideoFrameRef};
 use crate::error::{Error, Result};
 
 /// Frame type hint for encoded frames.
@@ -43,38 +41,35 @@ pub enum FrameType {
 
 /// Trait for video encoders.
 ///
-/// Video encoders take raw video frames and produce encoded packets.
-/// Due to buffering (lookahead, B-frames), there may not be a 1:1
-/// correspondence between input frames and output packets.
+/// A video encoder takes raw frames and produces encoded packets — into
+/// pipeline memory, through the [`PacketSink`] it is handed, never as
+/// vectors of its own for someone else to copy (#376).
 ///
-/// # Buffering Behavior
+/// Due to buffering (lookahead, B-frames) there is no 1:1 correspondence
+/// between input frames and output packets:
 ///
-/// - `encode()` may return 0 packets (encoder is buffering)
-/// - `encode()` may return 1 packet (typical case)
-/// - `encode()` may return multiple packets (flushing lookahead)
-/// - `flush()` must be called at EOS to drain all remaining packets
+/// - `encode()` may produce nothing (the encoder is buffering);
+/// - one packet (the typical case);
+/// - several (a lookahead emptying);
+/// - and `flush()` at EOS drains what is left.
+///
+/// Which is why every packet says which frame it is ([`PacketOf::frame`](super::PacketOf::frame)):
+/// the element numbered the frame on its way in, and puts that frame's
+/// timestamps and metadata on the packet when it comes out.
 ///
 /// # Example
 ///
 /// ```rust,ignore
-/// let mut encoder = MyEncoder::new(config)?;
-///
-/// // Encode frames
-/// for frame in frames {
-///     for packet in encoder.encode(frame.as_view())? {
-///         // Process encoded packet
+/// fn encode(&mut self, frame: VideoFrameRef<'_>, id: FrameId, out: &mut dyn PacketSink) -> Result<()> {
+///     self.inner.send(frame, id.0)?;
+///     while let Some(packet) = self.inner.receive()? {
+///         let of = PacketOf { frame: FrameId(packet.user_data), keyframe: Some(packet.is_key) };
+///         out.copy(&packet.data, of)?;
 ///     }
-/// }
-///
-/// // Flush remaining frames at EOS
-/// for packet in encoder.flush()? {
-///     // Process remaining packets
+///     Ok(())
 /// }
 /// ```
 pub trait VideoEncoder: Send {
-    /// Encoded packet type (usually `Vec<u8>`).
-    type Packet: AsRef<[u8]> + Send;
-
     /// Which codec this encoder produces (#236).
     ///
     /// [`EncoderElement`](super::EncoderElement) is generic and has no other
@@ -85,20 +80,25 @@ pub trait VideoEncoder: Send {
 
     /// Encode a video frame.
     ///
-    /// Takes a borrowed view so callers can feed pipeline buffers without
+    /// The frame is a borrowed view, so a pipeline buffer is fed without
     /// copying; an encoder that needs the data beyond the call copies it
-    /// into its own structures (they all do anyway).
+    /// into its own structures (they all do anyway). `id` is the frame's
+    /// number, to be said back with the packets made of it.
     ///
-    /// Returns zero or more encoded packets. The encoder may buffer
-    /// frames internally (for B-frame reordering, lookahead, etc.),
-    /// so not every input frame produces immediate output.
-    fn encode(&mut self, frame: VideoFrameRef<'_>) -> Result<Vec<Self::Packet>>;
+    /// Whatever packets are ready — none, one, several, and not necessarily
+    /// this frame's — go to `out`.
+    fn encode(
+        &mut self,
+        frame: VideoFrameRef<'_>,
+        id: FrameId,
+        out: &mut dyn PacketSink,
+    ) -> Result<()>;
 
-    /// Flush any buffered frames at end-of-stream.
+    /// Flush any buffered frames at end-of-stream, into `out`.
     ///
     /// Must be called after all frames have been sent to drain the
     /// encoder's internal buffers.
-    fn flush(&mut self) -> Result<Vec<Self::Packet>>;
+    fn flush(&mut self, out: &mut dyn PacketSink) -> Result<()>;
 
     /// Get codec-specific header data (optional).
     ///

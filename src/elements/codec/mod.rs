@@ -112,7 +112,9 @@
 
 // Common types (video frames, pixel formats)
 mod common;
-pub use common::{VideoFrame, VideoFrameRef};
+pub use common::{
+    FrameId, InFlight, OwnedPackets, PacketOf, PacketSink, VideoFrame, VideoFrameRef,
+};
 
 // Runtime control handles. These live in `crate::control` — the one module that
 // documents the clone-before-start invariant — and are re-exported here so the

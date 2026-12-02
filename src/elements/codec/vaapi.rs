@@ -43,7 +43,7 @@ use crate::gpu::vaapi::{VaDisplay, VaFrame, VaFramePool};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 
-use super::common::SegmentClip;
+use super::common::{FrameId, InFlight, SegmentClip};
 
 /// How many decoded frames the pipeline may hold on top of what the codec
 /// needs for its own references.
@@ -193,7 +193,7 @@ pub struct VaapiDecoder {
     /// Output arena for the readback copy.
     output: OutputArena,
     /// Input metadata awaiting the frame it becomes, oldest first.
-    pending_meta: VecDeque<Metadata>,
+    pending_meta: InFlight,
     /// Frames the decoder has finished but we have not emitted yet.
     ready: VecDeque<Handle>,
     /// Access units the decoder has not finished swallowing, oldest first.
@@ -337,7 +337,7 @@ impl VaapiDecoder {
             codec,
             pool: VaFramePool::new(Resolution::from((0, 0)), Resolution::from((0, 0))),
             output: OutputArena::new(defaults::VIDEO_DECODER_SLOT_COUNT),
-            pending_meta: VecDeque::new(),
+            pending_meta: InFlight::new(MAX_PENDING_METADATA),
             ready: VecDeque::new(),
             pending_input: VecDeque::new(),
             refusals: 0,
@@ -576,20 +576,10 @@ impl VaapiDecoder {
     /// VP9 has no reorder, so this is normally the front of the queue; the
     /// PTS match is what keeps it honest if that ever stops being true.
     fn claim_meta_for(&mut self, pts: u64) -> Metadata {
-        if let Some(idx) = self
-            .pending_meta
-            .iter()
-            .position(|m| m.pts.nanos() == pts)
-            .or(if self.pending_meta.is_empty() {
-                None
-            } else {
-                Some(0)
-            })
-        {
-            self.pending_meta.remove(idx).unwrap_or_default()
-        } else {
-            Metadata::default()
-        }
+        self.pending_meta
+            .claim(FrameId(pts))
+            .or_else(|| self.pending_meta.claim_oldest())
+            .unwrap_or_default()
     }
 
     /// Emit the oldest decoded frame that the current segment wants.
@@ -756,10 +746,10 @@ impl Element for VaapiDecoder {
 impl VaapiDecoder {
     /// Record an access unit's metadata, bounded.
     fn push_meta(&mut self, metadata: Metadata) {
-        if self.pending_meta.len() >= MAX_PENDING_METADATA {
-            self.pending_meta.pop_front();
-        }
-        self.pending_meta.push_back(metadata);
+        // Under its timestamp: that is what the decoder hands back with the
+        // picture.
+        self.pending_meta
+            .push(FrameId(metadata.pts.nanos()), metadata);
     }
 }
 

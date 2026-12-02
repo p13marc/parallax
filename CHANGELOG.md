@@ -59,6 +59,33 @@ The plugin ABI is now **16**.
     is the writer beside `parse_date_time`.
   - Removed: `SegmentWriter::mark_keyframe`, which nothing called and which
     set "starts with a keyframe" under a name that said "contains one".
+- **Breaking: an encoder is handed the arena; it no longer returns packets**
+  (#376, part of #381). `VideoEncoder::encode` returned `Vec<Self::Packet>`
+  with `Packet = Vec<u8>`, and `EncoderElement` copied each packet into a
+  second `Vec` before copying it into an arena slot — three homes for every
+  packet, two of them on the heap — with nothing but bytes to say which
+  frame it encoded.
+  - `encode(frame, FrameId, &mut dyn PacketSink)` and
+    `flush(&mut dyn PacketSink)`; the `Packet` associated type is gone.
+    `PacketSink::write` lets an encoder produce straight into the slot,
+    `PacketSink::copy` takes bytes it holds: one copy, into pipeline memory,
+    and none on the heap. Measured per packet: `EncoderElement` 3
+    allocations and 24.5 kB of heap → **0 and 0**; `H264Encoder` 10.4 kB →
+    **0**.
+  - A packet names its frame (`PacketOf { frame, keyframe }`) and the
+    wrapper puts that frame's metadata on it. Behind `EncoderElement`,
+    timestamps are now right under lookahead and reorder, AV1 keyframes are
+    flagged, and the end-of-stream drain returns every packet (it returned
+    the first).
+  - New: `FrameId`, `PacketOf`, `PacketSink`, `InFlight`, `OwnedPackets`
+    (the sink for driving an encoder by hand).
+  - `V4l2M2mH264Encoder` puts the frame's number, not its PTS, in the
+    buffer timestamp the driver echoes.
+  - `InFlight` is the one queue of frames-inside-a-codec: `H264Decoder`,
+    `VaapiDecoder` and `Rav1eEncoder` each kept their own, written by hand
+    the same way. They differ only in how the codec names the frame that
+    came out — by number (`claim`), in the order fed (`claim_oldest`), in
+    display order (`claim_earliest`).
 - **`Metadata::dts` defaults to `ClockTime::NONE`** (#357) — it was zero,
   like `pts`, so "no decode time stated" and "decodes at zero" were one
   value. Every encoder here leaves `dts` alone, which meant every frame said

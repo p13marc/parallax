@@ -30,7 +30,7 @@
 //! }
 //! ```
 
-use super::common::{FramePlane, VideoFrameRef};
+use super::common::{FrameId, FramePlane, InFlight, PacketOf, PacketSink, VideoFrameRef};
 use crate::buffer::Buffer;
 use crate::control::{EncoderStatsHandle, RateControlMode};
 use crate::element::Element;
@@ -504,10 +504,7 @@ impl H264Encoder {
     /// on every parameter step would be a silent memory leak in a long-running
     /// sensor.
     fn rebuild_encoder(&mut self) -> Result<()> {
-        self.encoder = build_encoder(&self.config)?;
-        // A new encoder starts a new sequence; make its first frame an IDR so
-        // decoders pick up the new parameter sets immediately.
-        self.encoder.force_intra_frame();
+        self.encoder = restarted_encoder(&self.config)?;
         Ok(())
     }
 
@@ -627,34 +624,64 @@ impl H264Encoder {
     /// A size different from the last frame's re-initialises the encoder and
     /// starts a fresh IDR, so the switch is a clean decoder entry point. There is
     /// no configured resolution to contradict: geometry comes from the data.
+    ///
+    /// The packet comes back as a `Vec`: this is the encoder used by hand,
+    /// outside a pipeline. As an element, and behind
+    /// [`EncoderElement`](super::EncoderElement), a packet is written
+    /// straight into pipeline memory and no `Vec` exists.
     pub fn encode_yuv420_at(
         &mut self,
         yuv_data: &[u8],
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>> {
-        self.encode_i420(VideoFrameRef {
-            width,
-            height,
-            format: super::common::PixelFormat::I420,
-            pts: 0,
-            data: yuv_data,
-            layout: crate::format::PlaneLayout::packed(
-                crate::format::PixelFormat::I420,
-                width,
-                height,
-            ),
-        })
+        let mut out = super::common::OwnedPackets::default();
+        self.encode_i420(packed_i420(yuv_data, width, height), FrameId(0), &mut out)?;
+        // openh264 makes one packet of a frame, or none.
+        Ok(out.into_bytes().pop().unwrap_or_default())
     }
 
     /// Encode one I420 frame, reading its planes through the declared
     /// layout — packed or strided alike (#196).
-    fn encode_i420(&mut self, frame: VideoFrameRef<'_>) -> Result<Vec<u8>> {
+    ///
+    /// The packet goes from openh264's own buffer into `out` — one copy,
+    /// into wherever `out` keeps packets — and `out` hears nothing when
+    /// rate control swallowed the frame.
+    fn encode_i420(
+        &mut self,
+        frame: VideoFrameRef<'_>,
+        id: FrameId,
+        out: &mut dyn PacketSink,
+    ) -> Result<()> {
+        Self::encode_into(
+            &mut self.encoder,
+            &mut self.dims,
+            &self.stats,
+            &self.config,
+            frame,
+            id,
+            out,
+        )
+    }
+
+    /// [`encode_i420`](Self::encode_i420) over the fields it needs, so that
+    /// a caller can lend another field — the output arena — to `out` for
+    /// the duration.
+    fn encode_into(
+        encoder: &mut Encoder,
+        dims: &mut Option<(u32, u32)>,
+        stats: &crate::control::EncoderStatsHandle,
+        config: &H264EncoderConfig,
+        frame: VideoFrameRef<'_>,
+        id: FrameId,
+        out: &mut dyn PacketSink,
+    ) -> Result<()> {
         let (width, height) = (frame.width, frame.height);
         check_resolution(width, height)?;
 
-        let planes: Vec<_> = (0..3).filter_map(|i| frame.plane(i)).collect();
-        let Ok(planes): std::result::Result<[_; 3], _> = planes.try_into() else {
+        // An array, not a `Vec`: three plane descriptors per frame is no
+        // reason to ask the heap for anything.
+        let (Some(y), Some(u), Some(v)) = (frame.plane(0), frame.plane(1), frame.plane(2)) else {
             return Err(Error::Config(format!(
                 "YUV data too small: {}x{} I420 does not fit in {} bytes",
                 width,
@@ -662,8 +689,9 @@ impl H264Encoder {
                 frame.data.len()
             )));
         };
+        let planes = [y, u, v];
 
-        if let Some(previous) = self.dims
+        if let Some(previous) = *dims
             && previous != (width, height)
         {
             tracing::info!(
@@ -678,9 +706,11 @@ impl H264Encoder {
             // bitrate applied since through SetOption. Rebuilding from our own
             // config keeps the config authoritative. A resolution change forces
             // a fresh IDR either way, so this costs nothing extra.
-            self.rebuild_encoder()?;
+            // The same rebuild a parameter change does (`rebuild_encoder`),
+            // by the same function: this path cannot borrow `self`.
+            *encoder = restarted_encoder(config)?;
         }
-        self.dims = Some((width, height));
+        *dims = Some((width, height));
 
         let yuv = YuvFrame {
             planes,
@@ -692,28 +722,47 @@ impl H264Encoder {
         // SetOption(SVC_ENCODE_PARAM_EXT) and forces an IDR. We only have to
         // stop pinning the size and let the frame through.
         let started = std::time::Instant::now();
-        let bitstream = self
-            .encoder
+        let bitstream = encoder
             .encode(&yuv)
             .map_err(|e| Error::Config(format!("H.264 encode failed: {:?}", e)))?;
 
-        let encoded = bitstream.to_vec();
         // One clock read gives both the encode duration and the rate meters
         // their timestamp; taking a second would double the hot path's
         // clock cost for nothing.
         let finished = std::time::Instant::now();
         let elapsed_ns = finished.duration_since(started).as_nanos() as u64;
 
-        if encoded.is_empty() {
+        let len = usize::try_from(bitstream.raw_info().iFrameSizeInBytes).unwrap_or(0);
+        if len == 0 {
             // Rate control swallowed the frame. Routine once skip_frames is on,
             // and counted nowhere before this.
-            self.stats.record_rc_drop_at(elapsed_ns, finished);
-        } else {
-            self.stats
-                .record_frame_at(encoded.len(), elapsed_ns, finished);
+            stats.record_rc_drop_at(elapsed_ns, finished);
+            return Ok(());
         }
+        stats.record_frame_at(len, elapsed_ns, finished);
 
-        Ok(encoded)
+        let of = PacketOf {
+            frame: id,
+            keyframe: Some(matches!(
+                bitstream.frame_type(),
+                openh264::encoder::FrameType::IDR
+            )),
+        };
+        out.write(len, of, &mut |slot| {
+            // The NAL units, one after another, into the slot: a `&mut [u8]`
+            // writes at its front and shrinks, so what is left of it says
+            // how much went in.
+            let mut rest: &mut [u8] = slot;
+            bitstream.write(&mut rest).map_err(|e| {
+                // The slot is the size openh264 reported for the frame. If
+                // its NAL layers come to more, this is where that shows.
+                Error::Config(format!(
+                    "H.264 bitstream copy failed: the encoder reported a frame of {len} \
+                     bytes and its NAL units do not fit in that ({e:?})"
+                ))
+            })?;
+            Ok(len - rest.len())
+        })
     }
 
     /// Force the next frame to be a keyframe (IDR frame).
@@ -797,6 +846,58 @@ fn check_resolution(width: u32, height: u32) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// An encoder built from `config` that opens its stream anew.
+///
+/// A new encoder starts a new sequence; its first frame is made an IDR so
+/// that decoders pick up the new parameter sets immediately. The one place
+/// an encoder is replaced — a parameter step and a resolution change both
+/// come here, so neither can do less than the other.
+fn restarted_encoder(config: &H264EncoderConfig) -> Result<Encoder> {
+    let mut encoder = build_encoder(config)?;
+    encoder.force_intra_frame();
+    Ok(encoder)
+}
+
+/// A packed I420 frame of this size over `data`.
+fn packed_i420(data: &[u8], width: u32, height: u32) -> VideoFrameRef<'_> {
+    VideoFrameRef {
+        width,
+        height,
+        format: super::common::PixelFormat::I420,
+        pts: 0,
+        data,
+        layout: crate::format::PlaneLayout::packed(crate::format::PixelFormat::I420, width, height),
+    }
+}
+
+/// A [`PacketSink`] for the element: the packet in a slot of its arena.
+/// openh264 makes at most one per frame.
+struct OneSlot<'a> {
+    arena: &'a mut OutputArena,
+    /// The slot, how much of it the packet is, and whether the encoder
+    /// called it a keyframe.
+    taken: Option<(crate::memory::SharedSlotRef, usize, Option<bool>)>,
+}
+
+impl PacketSink for OneSlot<'_> {
+    fn write(
+        &mut self,
+        capacity: usize,
+        of: PacketOf,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    ) -> Result<()> {
+        let mut slot = self.arena.acquire(capacity, "h264encoder")?;
+        let len = fill(&mut slot.data_mut()[..capacity])?;
+        if len > capacity {
+            return Err(Error::Element(format!(
+                "h264encoder: a packet of {len} bytes was reported written into {capacity}"
+            )));
+        }
+        self.taken = Some((slot, len, of.keyframe));
+        Ok(())
+    }
 }
 
 /// Returns true if the Annex-B bitstream contains an IDR NAL unit (type 5).
@@ -913,18 +1014,32 @@ impl Element for H264Encoder {
             )));
         }
 
-        let input_data = buffer.as_bytes();
-        let encoded = self.encode_yuv420_at(input_data, width, height)?;
-
-        if encoded.is_empty() {
+        // Straight into a slot: the packet's first home outside openh264 is
+        // the buffer that leaves (#376). It used to be a `Vec`, copied here.
+        let frame = packed_i420(buffer.as_bytes(), width, height);
+        let mut into = OneSlot {
+            arena: &mut self.output,
+            taken: None,
+        };
+        // `self.output` is lent to `into` while the rest of `self` encodes;
+        // the encode is a function of the other fields for that reason.
+        Self::encode_into(
+            &mut self.encoder,
+            &mut self.dims,
+            &self.stats,
+            &self.config,
+            frame,
+            FrameId(0),
+            &mut into,
+        )?;
+        let Some((slot, len, keyframe)) = into.taken else {
             return Ok(None);
-        }
-        let is_keyframe = contains_idr(&encoded);
+        };
+        // openh264 said what kind of frame it made; the bitstream is read
+        // only if it somehow did not.
+        let is_keyframe = keyframe.unwrap_or_else(|| contains_idr(&slot.data()[..len]));
 
-        let mut slot = self.output.acquire(encoded.len(), "h264encoder")?;
-        slot.data_mut()[..encoded.len()].copy_from_slice(&encoded);
-
-        let handle = crate::buffer::MemoryHandle::with_len(slot, encoded.len());
+        let handle = crate::buffer::MemoryHandle::with_len(slot, len);
         // Preserve input buffer's PTS for proper timing, update sequence number
         let mut metadata = buffer.metadata().clone();
         metadata.sequence = self.frame_count().saturating_sub(1);
@@ -996,19 +1111,17 @@ impl super::traits::VideoEncoder for H264Encoder {
         crate::format::VideoCodec::H264
     }
 
-    type Packet = Vec<u8>;
-
-    fn encode(&mut self, frame: super::common::VideoFrameRef<'_>) -> Result<Vec<Self::Packet>> {
+    fn encode(
+        &mut self,
+        frame: super::common::VideoFrameRef<'_>,
+        id: FrameId,
+        out: &mut dyn PacketSink,
+    ) -> Result<()> {
         // A frame of a different size is not an error: OpenH264 re-initialises
         // and emits a fresh IDR, which is exactly how a live resolution change
-        // is supposed to look.
-        let encoded = self.encode_i420(frame)?;
-
-        if encoded.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Ok(vec![encoded])
-        }
+        // is supposed to look. openh264 holds nothing back, so the packet
+        // that comes out is this frame's.
+        self.encode_i420(frame, id, out)
     }
 
     fn accepts_strided_input(&self) -> bool {
@@ -1016,9 +1129,9 @@ impl super::traits::VideoEncoder for H264Encoder {
         true
     }
 
-    fn flush(&mut self) -> Result<Vec<Self::Packet>> {
+    fn flush(&mut self, _out: &mut dyn PacketSink) -> Result<()> {
         // OpenH264 doesn't buffer frames, so flush is a no-op
-        Ok(Vec::new())
+        Ok(())
     }
 
     fn codec_data(&self) -> Option<Vec<u8>> {
@@ -1092,7 +1205,7 @@ pub struct H264Decoder {
     /// hands back an earlier one. Output is in *display* order, so the entry to
     /// stamp a frame with is the one with the smallest PTS still in flight,
     /// which degenerates to plain FIFO for a stream without B-frames.
-    pending: VecDeque<Metadata>,
+    pending: InFlight,
     /// Frames drained by [`Element::flush`], handed out one per call.
     ///
     /// `None` outside a drain; `Some(remaining)` while one is being handed
@@ -1184,7 +1297,7 @@ impl H264Decoder {
             bytes_decoded: 0,
             output,
             last_dims: None,
-            pending: VecDeque::new(),
+            pending: InFlight::new(MAX_PENDING_METADATA),
             flushed: None,
             frames_out: 0,
             skipped_aus: 0,
@@ -1208,7 +1321,7 @@ impl H264Decoder {
     fn yuv_to_slot(
         output: &mut OutputArena,
         last_dims: &mut Option<(u32, u32)>,
-        pending: &mut VecDeque<Metadata>,
+        pending: &mut InFlight,
         frames_out: &mut u64,
         yuv: &openh264::decoder::DecodedYUV<'_>,
     ) -> Result<Buffer> {
@@ -1246,32 +1359,15 @@ impl H264Decoder {
         }
         let handle = crate::buffer::MemoryHandle::with_len(slot, total);
 
-        let mut metadata = Self::claim_pending(pending).unwrap_or_default();
+        let mut metadata = pending.claim_earliest().unwrap_or_default();
         metadata.sequence = *frames_out;
         *frames_out += 1;
         metadata.set_video_dims(dims.0, dims.1, crate::format::PixelFormat::I420);
         Ok(Buffer::new(handle, metadata))
     }
 
-    /// Field-level version of [`take_pending_metadata`](Self::take_pending_metadata),
-    /// callable while the decoder is borrowed.
-    fn claim_pending(pending: &mut VecDeque<Metadata>) -> Option<Metadata> {
-        let oldest = pending
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, meta)| meta.pts)
-            .map(|(index, _)| index)?;
-        pending.remove(oldest)
-    }
-
     fn take_pending_metadata(&mut self) -> Option<Metadata> {
-        let oldest = self
-            .pending
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, meta)| meta.pts)
-            .map(|(index, _)| index)?;
-        self.pending.remove(oldest)
+        self.pending.claim_earliest()
     }
 
     /// Build an output buffer for a decoded frame, carrying `source` forward.
@@ -1409,10 +1505,13 @@ impl Element for H264Decoder {
 
         // Remember this AU's timing before decoding: the frame that comes out
         // may belong to an earlier one.
-        if self.pending.len() >= MAX_PENDING_METADATA {
-            self.pending.pop_front();
-        }
-        self.pending.push_back(buffer.metadata().clone());
+        // Numbered by its timestamp for want of anything else: openh264 says
+        // nothing about which picture it hands back, so the claim is by
+        // display order (`claim_earliest`) and the number goes unread.
+        self.pending.push(
+            FrameId(buffer.metadata().pts.nanos()),
+            buffer.metadata().clone(),
+        );
 
         self.bytes_decoded += buffer.as_bytes().len() as u64;
 
@@ -1428,7 +1527,7 @@ impl Element for H264Decoder {
                 // dsRefLost. Skip the AU — the pictures were unpresentable
                 // anyway — and withdraw its metadata (no frame will ever
                 // claim it). Only a stream that never recovers is an error.
-                self.pending.pop_back();
+                self.pending.withdraw_newest();
                 self.skipped_aus += 1;
                 if self.skipped_aus > MAX_CONSECUTIVE_DECODE_SKIPS {
                     return Err(Error::Config(format!(
@@ -2232,10 +2331,11 @@ mod tests {
             layout: crate::format::PlaneLayout::packed(crate::format::PixelFormat::I420, 160, 120),
         };
 
-        let packets = encoder
-            .encode(frame.as_view())
+        let mut packets = crate::elements::codec::OwnedPackets::default();
+        encoder
+            .encode(frame.as_view(), FrameId(0), &mut packets)
             .expect("a resize is not an error");
-        assert!(!packets.is_empty());
+        assert!(!packets.packets.is_empty());
     }
 
     #[test]

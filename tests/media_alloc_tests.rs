@@ -644,9 +644,9 @@ mod heap_share {
         let measured = steady("H264Encoder", frames(40), 10, |frame| {
             one(encoder.process(frame).unwrap())
         });
-        // openh264's bitstream → `to_vec()` → the slot: every packet goes
-        // through the heap on its way to the arena.
-        measured.within(1.5, "(#376)");
+        // openh264's bitstream is copied once, into the slot. It used to go
+        // by way of a `Vec` (1.02 of every byte, #376).
+        measured.within(super::PAYLOAD_FREE, "");
     }
 
     /// A stand-in encoder: hands back the same bytes for every frame and
@@ -657,8 +657,6 @@ mod heap_share {
 
     #[cfg(feature = "h264")]
     impl parallax::elements::codec::VideoEncoder for Canned {
-        type Packet = &'static [u8];
-
         fn codec(&self) -> parallax::format::VideoCodec {
             parallax::format::VideoCodec::H264
         }
@@ -666,12 +664,21 @@ mod heap_share {
         fn encode(
             &mut self,
             _frame: parallax::elements::codec::VideoFrameRef<'_>,
-        ) -> parallax::error::Result<Vec<Self::Packet>> {
-            Ok(vec![self.0])
+            id: parallax::elements::codec::FrameId,
+            out: &mut dyn parallax::elements::codec::PacketSink,
+        ) -> parallax::error::Result<()> {
+            let of = parallax::elements::codec::PacketOf {
+                frame: id,
+                keyframe: Some(false),
+            };
+            out.copy(self.0, of)
         }
 
-        fn flush(&mut self) -> parallax::error::Result<Vec<Self::Packet>> {
-            Ok(Vec::new())
+        fn flush(
+            &mut self,
+            _out: &mut dyn parallax::elements::codec::PacketSink,
+        ) -> parallax::error::Result<()> {
+            Ok(())
         }
     }
 
@@ -686,9 +693,10 @@ mod heap_share {
         let measured = steady("EncoderElement<stand-in>", frames(30), 10, |frame| {
             many(element.transform(frame).unwrap())
         });
-        // The wrapper copies every packet into a `Vec` of its own before it
-        // copies it into the slot.
-        measured.within(1.5, "(#376)");
+        // The encoder is handed the slot. The wrapper used to copy every
+        // packet into a `Vec` of its own first (1.02 of every byte, #376) —
+        // after the encoder had made one to return it in.
+        measured.within(super::PAYLOAD_FREE, "");
     }
 
     /// Annex-B access units the size of real ones: a 40 kB keyframe every

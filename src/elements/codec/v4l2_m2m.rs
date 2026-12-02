@@ -50,7 +50,7 @@ use v4l2r::memory::MmapHandle;
 use v4l2r::nix::sys::time::{TimeVal, TimeValLike};
 use v4l2r::{Format, QueueType};
 
-use super::common::{PixelFormat, VideoFrameRef};
+use super::common::{FrameId, PacketOf, PacketSink, PixelFormat, VideoFrameRef};
 use super::traits::VideoEncoder;
 use crate::error::{Error, Result};
 
@@ -226,6 +226,9 @@ pub struct V4l2M2mH264Encoder {
     streaming: Option<Streaming>,
     /// Cached SPS+PPS (Annex-B) from the first keyframe packet.
     codec_data: Option<Vec<u8>>,
+    /// Parameter sets the driver emitted in a buffer of their own, until
+    /// the picture they precede comes out.
+    held: Vec<u8>,
 }
 
 /// The queues, poller and negotiated format for one geometry.
@@ -262,6 +265,7 @@ impl V4l2M2mH264Encoder {
             config,
             streaming: None,
             codec_data: None,
+            held: Vec::new(),
         })
     }
 
@@ -448,32 +452,108 @@ impl V4l2M2mH264Encoder {
             tracing::debug!("V4L2 M2M: prepend SPS/PPS control unsupported: {e}");
         }
     }
+}
 
-    /// The streaming state, or an error naming why there isn't one.
-    fn streaming_mut(&mut self) -> Result<&mut Streaming> {
-        self.streaming.as_mut().ok_or_else(|| {
-            Error::Element(
-                "V4L2 M2M: no frame has been encoded yet, so the queues are not configured".into(),
-            )
-        })
-    }
+/// What the encoder keeps of its own output between capture buffers.
+struct CodecData<'a> {
+    /// Whether the stream is H.264: the only coded format whose buffers are
+    /// read here.
+    h264: bool,
+    /// The SPS/PPS of the first keyframe, for `codec_data()`.
+    found: &'a mut Option<Vec<u8>>,
+    /// Parameter sets that came in a capture buffer of their own, waiting
+    /// for the picture they go in front of. See [`deliver`].
+    held: &'a mut Vec<u8>,
+}
 
-    /// Cache SPS/PPS from the first keyframe packet (H.264 only).
-    fn cache_codec_data(&mut self, packets: &[(Vec<u8>, BufferFlags)]) {
-        if self.codec_data.is_some() || self.config.coded_format != V4l2CodedFormat::H264 {
+impl CodecData<'_> {
+    fn look(&mut self, data: &[u8], headers_expected: bool) {
+        if !self.h264 || self.found.is_some() || !headers_expected {
             return;
         }
-        for (data, flags) in packets {
-            if !flags.contains(BufferFlags::KEYFRAME) {
-                continue;
-            }
-            let headers = extract_sps_pps(data);
-            if !headers.is_empty() {
-                self.codec_data = Some(headers);
-                return;
-            }
+        let headers = extract_sps_pps(data);
+        if !headers.is_empty() {
+            *self.found = Some(headers);
         }
     }
+}
+
+/// Whether an H.264 capture buffer holds a picture: any coded slice (NAL
+/// unit types 1 to 5). One that does not is parameter sets, SEI or
+/// delimiters on their own.
+fn has_picture(data: &[u8]) -> bool {
+    crate::codec::annexb::nal_units(data).any(|nal| (1..=5).contains(&nal.nal_type()))
+}
+
+/// The frame a capture buffer is the encoding of.
+///
+/// A V4L2 mem2mem driver copies the timestamp of the frame it took to the
+/// packet it made of it, untouched — it is the interface's way of saying
+/// which is which. So the frame's number goes in as its timestamp
+/// ([`frame_stamp`]) and comes back here.
+///
+/// Counted from one. A buffer the driver made of no frame in particular —
+/// or a driver that copies no timestamps at all — carries zero, and zero
+/// must not be some frame's number: it comes back as a number no frame
+/// has, which the element answers by matching packets to frames in order.
+fn frame_of(seconds: i64, microseconds: i64) -> FrameId {
+    let stamp = (seconds as u64)
+        .wrapping_mul(1_000_000)
+        .wrapping_add(microseconds as u64);
+    FrameId(stamp.wrapping_sub(1))
+}
+
+/// [`frame_of`]'s other half.
+fn frame_stamp(id: FrameId) -> TimeVal {
+    TimeVal::microseconds(id.0.wrapping_add(1) as i64)
+}
+
+/// Hand one capture buffer's packet to `out`: copied once, from the
+/// driver's mapping into the slot. It used to be copied into a `Vec` here,
+/// into another in the element, and then into the slot.
+///
+/// A buffer with no picture in it is not a packet. Some stateful encoders
+/// emit the parameter sets in a capture buffer of their own ahead of the
+/// first keyframe — the more so where the prepend-SPS/PPS control is not
+/// supported, which `configure_controls` tolerates. Delivered as a packet
+/// it would be taken for a frame's (with a zero timestamp, for the first
+/// frame's), and every packet after it would carry the next frame's
+/// description. It is kept and written in front of the picture that
+/// follows, which is where a decoder wants it.
+fn deliver(
+    mapping: &[u8],
+    flags: BufferFlags,
+    frame: FrameId,
+    codec_data: &mut CodecData<'_>,
+    out: &mut dyn PacketSink,
+) -> Result<()> {
+    if mapping.is_empty() {
+        return Ok(());
+    }
+    if codec_data.h264 && !has_picture(mapping) {
+        codec_data.look(mapping, true);
+        codec_data.held.extend_from_slice(mapping);
+        return Ok(());
+    }
+    codec_data.look(mapping, flags.contains(BufferFlags::KEYFRAME));
+    let of = PacketOf {
+        frame,
+        keyframe: Some(flags.contains(BufferFlags::KEYFRAME)),
+    };
+    if codec_data.held.is_empty() {
+        return out.copy(mapping, of);
+    }
+    let held = std::mem::take(codec_data.held);
+    let written = out.write(held.len() + mapping.len(), of, &mut |slot| {
+        slot[..held.len()].copy_from_slice(&held);
+        slot[held.len()..held.len() + mapping.len()].copy_from_slice(mapping);
+        Ok(held.len() + mapping.len())
+    });
+    // The buffer back, emptied: parameter sets are no reason to allocate
+    // twice.
+    *codec_data.held = held;
+    codec_data.held.clear();
+    written
 }
 
 impl Streaming {
@@ -485,12 +565,13 @@ impl Streaming {
         }
     }
 
-    /// Drain every CAPTURE packet the hardware has ready, without blocking.
-    ///
-    /// Returns each packet with its buffer flags so the caller can pick out
-    /// the keyframe that carries SPS/PPS.
-    fn drain_capture(&mut self) -> Result<Vec<(Vec<u8>, BufferFlags)>> {
-        let mut packets = Vec::new();
+    /// Drain every CAPTURE packet the hardware has ready, without blocking,
+    /// into `out`.
+    fn drain_capture(
+        &mut self,
+        codec_data: &mut CodecData<'_>,
+        out: &mut dyn PacketSink,
+    ) -> Result<()> {
         loop {
             match self.capture_queue.try_dequeue() {
                 Ok(dqbuf) => {
@@ -499,9 +580,9 @@ impl Streaming {
                         let mapping = dqbuf.get_plane_mapping(0).ok_or_else(|| {
                             Error::Element("V4L2 M2M: map capture plane".to_string())
                         })?;
-                        if !mapping.is_empty() {
-                            packets.push((mapping.to_vec(), flags));
-                        }
+                        let stamp = dqbuf.data.timestamp();
+                        let frame = frame_of(stamp.tv_sec, stamp.tv_usec);
+                        deliver(&mapping, flags, frame, codec_data, out)?;
                     }
                     drop(dqbuf);
                     // Immediately hand the slot back to the hardware.
@@ -524,7 +605,7 @@ impl Streaming {
                 }
             }
         }
-        Ok(packets)
+        Ok(())
     }
 
     /// Wait for a device event, mapping poll failures/timeouts to errors.
@@ -591,9 +672,12 @@ impl VideoEncoder for V4l2M2mH264Encoder {
         crate::format::VideoCodec::H264
     }
 
-    type Packet = Vec<u8>;
-
-    fn encode(&mut self, frame: VideoFrameRef<'_>) -> Result<Vec<Vec<u8>>> {
+    fn encode(
+        &mut self,
+        frame: VideoFrameRef<'_>,
+        id: FrameId,
+        out: &mut dyn PacketSink,
+    ) -> Result<()> {
         if frame.format != self.config.pixel_format {
             return Err(Error::Element(format!(
                 "V4L2 M2M: frame is {:?}, encoder configured for {:?}",
@@ -606,7 +690,13 @@ impl VideoEncoder for V4l2M2mH264Encoder {
         self.ensure_streaming(frame.width, frame.height)?;
 
         let device = Arc::clone(&self.device);
-        let streaming = self.streaming_mut()?;
+        // The field, not `streaming_mut()`: the packets found below also
+        // want `codec_data`, and a method borrows all of `self`.
+        let streaming = self.streaming.as_mut().ok_or_else(|| {
+            Error::Element(
+                "V4L2 M2M: no frame has been encoded yet, so the queues are not configured".into(),
+            )
+        })?;
 
         // Resume after a flush(). ENC_CMD_START clears the mem2mem stopped
         // state, but vb2's last_buffer_dequeued flag — the source of the
@@ -652,17 +742,22 @@ impl VideoEncoder for V4l2M2mH264Encoder {
         let bytes_used = fill_output_plane(&mut mapping, &streaming.output_format, frame)?;
         drop(mapping);
 
-        let timestamp = TimeVal::microseconds(frame.pts / 1_000);
-        qbuf.set_timestamp(timestamp)
+        // The frame's number, not its time: the driver hands this field
+        // back on the packet it makes of the frame, and that is how the
+        // packet is known for the frame's — whenever it comes out.
+        qbuf.set_timestamp(frame_stamp(id))
             .queue(&[bytes_used])
             .map_err(|e| Error::Element(format!("V4L2 M2M: queue output buffer: {e}")))?;
         streaming.frames_queued += 1;
 
         // Non-blocking: stateful encoders have pipeline latency, so early
-        // frames legitimately produce nothing (EncoderElement buffers).
-        let packets = streaming.drain_capture()?;
-        self.cache_codec_data(&packets);
-        Ok(packets.into_iter().map(|(data, _)| data).collect())
+        // frames legitimately produce nothing.
+        let mut codec_data = CodecData {
+            h264: self.config.coded_format == V4l2CodedFormat::H264,
+            found: &mut self.codec_data,
+            held: &mut self.held,
+        };
+        streaming.drain_capture(&mut codec_data, out)
     }
 
     fn accepts_strided_input(&self) -> bool {
@@ -671,19 +766,23 @@ impl VideoEncoder for V4l2M2mH264Encoder {
         true
     }
 
-    fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
+    fn flush(&mut self, out: &mut dyn PacketSink) -> Result<()> {
         // No streaming state means no frame was ever queued, so there is
         // nothing buffered in the hardware to drain.
         let Some(streaming) = self.streaming.as_mut() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         if streaming.drained || streaming.frames_queued == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
+        let mut codec_data = CodecData {
+            h264: self.config.coded_format == V4l2CodedFormat::H264,
+            found: &mut self.codec_data,
+            held: &mut self.held,
+        };
         ioctl::encoder_cmd::<_, ()>(&*self.device, &EncoderCommand::Stop(false))
             .map_err(|e| Error::Element(format!("V4L2 M2M: ENC_CMD_STOP: {e}")))?;
 
-        let mut packets = Vec::new();
         let deadline = Instant::now() + POLL_TIMEOUT;
         'drain: loop {
             match streaming.capture_queue.try_dequeue() {
@@ -694,9 +793,9 @@ impl VideoEncoder for V4l2M2mH264Encoder {
                         let mapping = dqbuf.get_plane_mapping(0).ok_or_else(|| {
                             Error::Element("V4L2 M2M: map capture plane".to_string())
                         })?;
-                        if !mapping.is_empty() {
-                            packets.push((mapping.to_vec(), flags));
-                        }
+                        let stamp = dqbuf.data.timestamp();
+                        let frame = frame_of(stamp.tv_sec, stamp.tv_usec);
+                        deliver(&mapping, flags, frame, &mut codec_data, out)?;
                     }
                     // Do NOT requeue during a drain: the queue must empty out.
                     drop(dqbuf);
@@ -730,8 +829,7 @@ impl VideoEncoder for V4l2M2mH264Encoder {
 
         streaming.reclaim_output_buffers();
         streaming.drained = true;
-        self.cache_codec_data(&packets);
-        Ok(packets.into_iter().map(|(data, _)| data).collect())
+        Ok(())
     }
 
     fn codec_data(&self) -> Option<Vec<u8>> {
@@ -987,6 +1085,133 @@ pub fn find_m2m_encoder(fourcc: &[u8; 4]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drive the encoder by hand: one frame in, its packets as vectors.
+    fn encode(encoder: &mut V4l2M2mH264Encoder, frame: VideoFrameRef<'_>) -> Result<Vec<Vec<u8>>> {
+        let mut out = crate::elements::codec::OwnedPackets::default();
+        encoder.encode(frame, FrameId(0), &mut out)?;
+        Ok(out.into_bytes())
+    }
+
+    /// A frame's number goes to the driver as a timestamp and comes back
+    /// as one — and a timestamp of zero, which is what a buffer made of no
+    /// frame in particular carries, is no frame's number.
+    #[test]
+    fn a_frame_number_survives_the_drivers_timestamp() {
+        for n in [0u64, 1, 999_998, 999_999, 1_000_000, 86_400 * 30 * 60] {
+            let stamp = frame_stamp(FrameId(n));
+            assert_eq!(
+                frame_of(stamp.tv_sec(), stamp.tv_usec()),
+                FrameId(n),
+                "frame {n}"
+            );
+            assert!(stamp.tv_sec() > 0 || stamp.tv_usec() > 0, "frame {n}");
+        }
+        assert_eq!(frame_of(0, 0), FrameId(u64::MAX));
+    }
+
+    /// Parameter sets in a capture buffer of their own are not a packet:
+    /// delivered as one they would be taken for the first frame's, and
+    /// every packet after would carry the next frame's description. They
+    /// ride in front of the picture that follows, under that picture's
+    /// frame.
+    #[test]
+    fn parameter_sets_in_a_buffer_of_their_own_ride_with_the_picture() {
+        const SPS: &[u8] = &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f];
+        const PPS: &[u8] = &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80];
+        const IDR: &[u8] = &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x33];
+        const SLICE: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a, 0x24];
+        let headers = [SPS, PPS].concat();
+
+        let (mut found, mut held) = (None, Vec::new());
+        let mut codec_data = CodecData {
+            h264: true,
+            found: &mut found,
+            held: &mut held,
+        };
+        let mut out = crate::elements::codec::OwnedPackets::default();
+
+        // The driver's first buffer: headers, no flags, no timestamp.
+        deliver(
+            &headers,
+            BufferFlags::empty(),
+            frame_of(0, 0),
+            &mut codec_data,
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            out.packets.is_empty(),
+            "no packet for a buffer with no picture"
+        );
+
+        let key = frame_stamp(FrameId(0));
+        deliver(
+            IDR,
+            BufferFlags::KEYFRAME,
+            frame_of(key.tv_sec(), key.tv_usec()),
+            &mut codec_data,
+            &mut out,
+        )
+        .unwrap();
+        let next = frame_stamp(FrameId(1));
+        deliver(
+            SLICE,
+            BufferFlags::empty(),
+            frame_of(next.tv_sec(), next.tv_usec()),
+            &mut codec_data,
+            &mut out,
+        )
+        .unwrap();
+
+        let packets: Vec<_> = out
+            .packets
+            .iter()
+            .map(|(of, data)| (of.frame, of.keyframe, data.as_slice()))
+            .collect();
+        assert_eq!(
+            packets,
+            [
+                (
+                    FrameId(0),
+                    Some(true),
+                    [&headers[..], IDR].concat().as_slice()
+                ),
+                (FrameId(1), Some(false), SLICE),
+            ]
+        );
+        assert_eq!(
+            found.as_deref(),
+            Some(&headers[..]),
+            "and codec_data has them"
+        );
+        assert!(held.is_empty());
+
+        // A format this does not read is passed through as it comes.
+        let (mut found, mut held) = (None, Vec::new());
+        let mut codec_data = CodecData {
+            h264: false,
+            found: &mut found,
+            held: &mut held,
+        };
+        let mut out = crate::elements::codec::OwnedPackets::default();
+        deliver(
+            &headers,
+            BufferFlags::empty(),
+            FrameId(3),
+            &mut codec_data,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.packets.len(), 1);
+    }
+
+    /// What the encoder still held.
+    fn flush(encoder: &mut V4l2M2mH264Encoder) -> Result<Vec<Vec<u8>>> {
+        let mut out = crate::elements::codec::OwnedPackets::default();
+        VideoEncoder::flush(encoder, &mut out)?;
+        Ok(out.into_bytes())
+    }
     use crate::elements::codec::common::VideoFrame;
 
     /// #38: the config carries no geometry at all — it cannot lie about a
@@ -1252,25 +1477,24 @@ mod tests {
         let mut packets = 0usize;
         for seq in 0..10 {
             let frame = test_frame(640, 480, input_format, seq);
-            packets += encoder.encode(frame.as_view()).expect("encode").len();
+            packets += encode(&mut encoder, frame.as_view()).expect("encode").len();
         }
-        packets += encoder.flush().expect("flush").len();
+        packets += flush(&mut encoder).expect("flush").len();
         assert_eq!(packets, 10, "every queued frame must come back encoded");
 
         // Re-arm after drain: the encoder must accept another stream.
         let mut packets = 0usize;
         for seq in 0..3 {
             let frame = test_frame(640, 480, input_format, seq);
-            packets += encoder
-                .encode(frame.as_view())
+            packets += encode(&mut encoder, frame.as_view())
                 .expect("encode after re-arm")
                 .len();
         }
-        packets += encoder.flush().expect("second flush").len();
+        packets += flush(&mut encoder).expect("second flush").len();
         assert_eq!(packets, 3, "encoder must restart cleanly after a drain");
 
         // Repeated flush without new input is a no-op.
-        assert!(encoder.flush().expect("idempotent flush").is_empty());
+        assert!(flush(&mut encoder).expect("idempotent flush").is_empty());
     }
 
     /// Hardware-gated: live bitrate and GOP changes on a *streaming* encoder.
@@ -1292,9 +1516,11 @@ mod tests {
         let input_format = encoder.config.pixel_format;
 
         for seq in 0..5 {
-            encoder
-                .encode(test_frame(640, 480, input_format, seq).as_view())
-                .expect("encode");
+            encode(
+                &mut encoder,
+                test_frame(640, 480, input_format, seq).as_view(),
+            )
+            .expect("encode");
         }
 
         // Mid-stream, on a live context.
@@ -1310,12 +1536,14 @@ mod tests {
         // Encoding must survive either outcome.
         let mut packets = 0;
         for seq in 5..10 {
-            packets += encoder
-                .encode(test_frame(640, 480, input_format, seq).as_view())
-                .expect("encoding must continue after a control change")
-                .len();
+            packets += encode(
+                &mut encoder,
+                test_frame(640, 480, input_format, seq).as_view(),
+            )
+            .expect("encoding must continue after a control change")
+            .len();
         }
-        packets += encoder.flush().expect("flush").len();
+        packets += flush(&mut encoder).expect("flush").len();
         assert!(
             packets > 0,
             "encoder stopped producing after a control change"
@@ -1340,9 +1568,9 @@ mod tests {
                 encoder.force_keyframe();
             }
             let frame = test_frame(640, 480, input_format, seq);
-            all_packets.extend(encoder.encode(frame.as_view()).expect("encode"));
+            all_packets.extend(encode(&mut encoder, frame.as_view()).expect("encode"));
         }
-        all_packets.extend(encoder.flush().expect("flush"));
+        all_packets.extend(flush(&mut encoder).expect("flush"));
 
         assert!(!all_packets.is_empty(), "hardware produced no packets");
         let first = &all_packets[0];
