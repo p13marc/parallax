@@ -182,9 +182,11 @@ check-simd:
 # `zenoh` rides along for `cli`'s sake: `tests/launch_cli.rs` is
 # `required-features = ["cli"]` and its async-constructor tests are
 # additionally `cfg(feature = "zenoh")`, so without both they never run (#255).
+# `mpeg-ts,audio-aac` likewise for `aac-encode`: the encoder → TS → decoder
+# round trip in `tests/ts_aac_tests.rs` needs all three (#361).
 check-feature-gates:
-    cargo nextest run --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png
-    cargo clippy --all-targets --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png -- -D warnings
+    cargo nextest run --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac
+    cargo clippy --all-targets --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac -- -D warnings
 
 # Check + test + lint VA-API hardware decode (#193). Build needs libva-devel
 # + libclang (cros-libva runs bindgen); the tests green-skip when no VA driver

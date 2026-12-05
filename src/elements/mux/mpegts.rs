@@ -32,6 +32,7 @@
 
 use crate::buffer::Buffer;
 use crate::clock::ClockTime;
+use crate::codec::adts::{self, AdtsConfig};
 use crate::error::{Error, Result};
 
 use std::collections::HashMap;
@@ -81,7 +82,11 @@ pub enum TsMuxStreamType {
     Av1,
     /// MPEG-2 video (0x02).
     Mpeg2Video,
-    /// AAC audio with ADTS transport (0x0F).
+    /// AAC audio with ADTS transport (0x0F): every access unit behind its
+    /// own 7-byte header. Fed raw access units — what an MP4 muxer wants,
+    /// and what `AacEncoder::new` makes — the track needs
+    /// [`TsMuxTrack::with_aac_config`] to write those headers; see
+    /// [`TsMux::write_unit_into`].
     AacAdts,
     /// AAC audio with LATM transport (0x11).
     AacLatm,
@@ -160,6 +165,10 @@ pub struct TsMuxTrack {
     pub descriptors: Vec<u8>,
     /// Whether this track carries PCR.
     pub is_pcr_pid: bool,
+    /// On an [`AacAdts`](TsMuxStreamType::AacAdts) track, the configuration
+    /// of the raw access units it is fed, from which the muxer writes each
+    /// one's ADTS header. `None` takes ADTS frames only.
+    pub aac_config: Option<AdtsConfig>,
 }
 
 impl TsMuxTrack {
@@ -184,7 +193,24 @@ impl TsMuxTrack {
             stream_id,
             descriptors: Vec::new(),
             is_pcr_pid: false,
+            aac_config: None,
         }
+    }
+
+    /// The stream this [`AacAdts`](TsMuxStreamType::AacAdts) track carries,
+    /// for an encoder that emits **raw** access units (#361).
+    ///
+    /// Stream type 0x0F promises ADTS: a 7-byte header on every frame,
+    /// which is where a decoder learns the object type, the rate and the
+    /// channels. An encoder writing for MP4 emits the bare access unit and
+    /// hands that configuration over separately, so muxed as given the
+    /// stream has no header anywhere and no player can decode its audio.
+    /// With the configuration the muxer writes each header itself;
+    /// `AacEncoder::adts_config` is this encoder's. Units that already are
+    /// ADTS frames are written as they come either way.
+    pub fn with_aac_config(mut self, config: AdtsConfig) -> Self {
+        self.aac_config = Some(config);
+        self
     }
 
     /// Set this track as the PCR PID.
@@ -624,11 +650,13 @@ impl TsMux {
         Ok(output)
     }
 
-    /// The most bytes [`write_pes_into`](Self::write_pes_into) can write for
-    /// an access unit of `len` bytes: the tables, the PES header, and the
-    /// payload at its least dense — a first packet that also carries a PCR.
+    /// The most bytes [`write_pes_into`](Self::write_pes_into) or
+    /// [`write_unit_into`](Self::write_unit_into) can write for an access
+    /// unit of `len` bytes: the tables, the PES header, an ADTS header the
+    /// muxer may write ahead of an AAC unit, and the payload at its least
+    /// dense — a first packet that also carries a PCR.
     pub fn pes_bound(len: usize) -> usize {
-        let packets = (PES_HEADER_MAX + len).div_ceil(MAX_PAYLOAD_SIZE) + 1;
+        let packets = (PES_HEADER_MAX + adts::HEADER_LEN + len).div_ceil(MAX_PAYLOAD_SIZE) + 1;
         PSI_BYTES + packets * TS_PACKET_SIZE
     }
 
@@ -644,10 +672,52 @@ impl TsMux {
     /// `out` must hold [`pes_bound`](Self::pes_bound)`(data.len())` bytes.
     /// It is checked before anything is written or counted, so an error
     /// here leaves the stream's continuity as it was.
+    ///
+    /// `data` is the PES payload exactly as given — a partial ADTS frame,
+    /// several frames, bytes that are not audio at all. That is what a
+    /// test of a demuxer wants to write; a pipeline hands the muxer access
+    /// units, and uses [`write_unit_into`](Self::write_unit_into).
     pub fn write_pes_into(
         &mut self,
         pid: u16,
         data: &[u8],
+        pts: Option<ClockTime>,
+        dts: Option<ClockTime>,
+        options: PesOptions,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        self.write_into(pid, data, Framing::AsGiven, pts, dts, options, out)
+    }
+
+    /// [`write_pes_into`](Self::write_pes_into) for one **access unit** of
+    /// the track's stream: what [`TsMuxElement`](super::TsMuxElement) and
+    /// [`write_buffer`](Self::write_buffer) write.
+    ///
+    /// The difference is the stream's framing. On an
+    /// [`AacAdts`](TsMuxStreamType::AacAdts) track the unit must come out as
+    /// ADTS (#361): one or more whole ADTS frames are written as they are;
+    /// a raw access unit is given its header from the track's
+    /// [`aac_config`](TsMuxTrack::with_aac_config); and a raw unit on a
+    /// track that has none is an error, before anything is written — muxed
+    /// as given it is a stream whose audio nothing can decode.
+    pub fn write_unit_into(
+        &mut self,
+        pid: u16,
+        data: &[u8],
+        pts: Option<ClockTime>,
+        dts: Option<ClockTime>,
+        options: PesOptions,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        self.write_into(pid, data, Framing::Unit, pts, dts, options, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_into(
+        &mut self,
+        pid: u16,
+        data: &[u8],
+        framing: Framing,
         pts: Option<ClockTime>,
         dts: Option<ClockTime>,
         options: PesOptions,
@@ -666,6 +736,10 @@ impl TsMux {
             track.stream_type.is_video(),
             track.is_pcr_pid,
         );
+        let adts_header = match framing {
+            Framing::AsGiven => None,
+            Framing::Unit => adts_header(track, data)?,
+        };
         if out.len() < Self::pes_bound(data.len()) {
             return Err(Error::Element(format!(
                 "TsMux: {} bytes of output for an access unit of {} — it may need {}",
@@ -688,8 +762,16 @@ impl TsMux {
             written = PSI_BYTES;
         }
 
-        // The PES header, on the stack; the payload stays where it is.
-        let (header, header_len) = pes_header(stream_id, is_video, data.len(), pts, dts);
+        // The PES header, on the stack, and behind it the unit's ADTS
+        // header when the muxer writes one; the payload stays where it is.
+        let prefix_len = adts_header.map_or(0, |h| h.len());
+        let (pes, pes_len) = pes_header(stream_id, is_video, prefix_len + data.len(), pts, dts);
+        let mut header = [0u8; PES_HEADER_MAX + adts::HEADER_LEN];
+        header[..pes_len].copy_from_slice(&pes[..pes_len]);
+        if let Some(adts_header) = adts_header {
+            header[pes_len..pes_len + prefix_len].copy_from_slice(&adts_header);
+        }
+        let header_len = pes_len + prefix_len;
 
         // The PCR is a *decode*-time clock: with reordering the PTS runs ahead
         // of the DTS, and a PCR taken from it would tell the receiver the
@@ -876,6 +958,9 @@ impl TsMux {
     /// [`ClockTime::NONE`] means "no timestamp"; on a data track zero still
     /// reads as unstamped, which is what asynchronous KLV wants. A DTS is
     /// written only when it is set, non-zero and earlier than the PTS.
+    ///
+    /// The buffer is one access unit of the track's stream, written by
+    /// [`write_unit_into`](Self::write_unit_into)'s rules.
     pub fn write_buffer(&mut self, pid: u16, buffer: &Buffer) -> Result<Vec<u8>> {
         let timed = self
             .config
@@ -887,8 +972,62 @@ impl TsMux {
         let options = PesOptions {
             random_access: buffer.metadata().is_keyframe(),
         };
-        self.write_pes_with(pid, buffer.as_bytes(), pts, dts, options)
+        let mut output = vec![0u8; Self::pes_bound(buffer.len())];
+        let written =
+            self.write_unit_into(pid, buffer.as_bytes(), pts, dts, options, &mut output)?;
+        output.truncate(written);
+        Ok(output)
     }
+}
+
+/// What [`TsMux::write_into`] may assume about the bytes it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// A PES payload, written as given.
+    AsGiven,
+    /// One access unit of the track's stream, which the muxer frames as the
+    /// stream type says it must be.
+    Unit,
+}
+
+/// The ADTS header to write ahead of `data` on `track`, if it needs one.
+///
+/// `None` for every track but [`AacAdts`](TsMuxStreamType::AacAdts), and on
+/// that one for a unit that is already ADTS — whole frames, one or several,
+/// nothing left over. A raw unit takes its header from the track's
+/// configuration, or is refused: see [`TsMux::write_unit_into`].
+fn adts_header(track: &TsMuxTrack, data: &[u8]) -> Result<Option<[u8; adts::HEADER_LEN]>> {
+    if track.stream_type != TsMuxStreamType::AacAdts || is_adts(data) {
+        return Ok(None);
+    }
+    let Some(config) = track.aac_config else {
+        return Err(Error::Element(format!(
+            "TsMux: PID {} is ADTS AAC (stream type 0x0F), and this {}-byte access unit \
+             is not an ADTS frame. Give the track the stream's configuration \
+             (TsMuxTrack::with_aac_config, e.g. from AacEncoder::adts_config) so the muxer \
+             writes each header, or feed it ADTS frames (AacEncoder::adts)",
+            track.pid,
+            data.len()
+        )));
+    };
+    config.header(data.len()).map(Some).ok_or_else(|| {
+        Error::Element(format!(
+            "TsMux: PID {}: an ADTS header cannot describe a {}-byte access unit of {config:?}",
+            track.pid,
+            data.len()
+        ))
+    })
+}
+
+/// Whether `data` is one or more whole ADTS frames and nothing else.
+///
+/// A raw access unit cannot pass for one by accident: it would have to open
+/// with twelve set bits, a valid header after them, and its length would
+/// have to come out at exactly the header's frame length.
+fn is_adts(data: &[u8]) -> bool {
+    let mut frames = adts::frames(data);
+    let whole = frames.by_ref().count();
+    whole > 0 && frames.remainder().is_empty()
 }
 
 /// Per-access-unit signalling for [`TsMux::write_pes_with`].
@@ -1533,6 +1672,67 @@ mod tests {
         assert_eq!(flags & 0x10, 0x10, "a PCR, whatever the interval says");
         assert_eq!(mux.stats().pcr_count, pcrs_before + 1);
         assert_eq!(elementary(&ts, VIDEO), [0, 0, 0, 1, 0x65]);
+    }
+
+    /// Write `data` as one access unit, as a pipeline does.
+    fn unit(mux: &mut TsMux, pid: u16, data: &[u8]) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; TsMux::pes_bound(data.len())];
+        let written = mux.write_unit_into(
+            pid,
+            data,
+            Some(ClockTime::ZERO),
+            None,
+            PesOptions::random_access(),
+            &mut out,
+        )?;
+        out.truncate(written);
+        Ok(out)
+    }
+
+    /// The opening bytes of an AAC-LC channel pair element: an access unit
+    /// as an MP4 muxer stores it, with no header.
+    const RAW_AAC: [u8; 8] = [0x21, 0x10, 0x05, 0x00, 0xA0, 0x19, 0x33, 0x87];
+
+    /// A raw AAC unit on an ADTS track is a stream nothing can decode
+    /// (#361): refused before anything is written, naming both fixes. The
+    /// PES path still writes what it is given — a demuxer's tests need it.
+    #[test]
+    fn a_raw_aac_unit_needs_the_track_configuration() {
+        let mut mux = av_mux(0);
+        let error = unit(&mut mux, AUDIO, &RAW_AAC).unwrap_err().to_string();
+        assert!(
+            error.contains("with_aac_config") && error.contains("AacEncoder::adts"),
+            "{error}"
+        );
+        assert_eq!(mux.stats().packets_written, 0, "nothing written");
+        assert!(mux.write_pes(AUDIO, &RAW_AAC, None, None).is_ok());
+    }
+
+    /// With the configuration a raw unit is given its header, and the PES
+    /// length counts it; ADTS frames, one or several, go as they come.
+    #[test]
+    fn a_raw_aac_unit_is_given_its_header_and_a_frame_is_not() {
+        let config = AdtsConfig::lc(48_000, 2).unwrap();
+        let mut mux = TsMux::new(
+            TsMuxConfig::new().add_track(
+                TsMuxTrack::new(AUDIO, TsMuxStreamType::AacAdts)
+                    .audio()
+                    .with_aac_config(config),
+            ),
+        );
+        let framed = [&config.header(RAW_AAC.len()).unwrap()[..], &RAW_AAC].concat();
+
+        let ts = unit(&mut mux, AUDIO, &RAW_AAC).unwrap();
+        assert_eq!(elementary(&ts, AUDIO), framed);
+        let pes = packets(&ts).into_iter().find(|p| p.pid == AUDIO).unwrap();
+        let length = usize::from(u16::from_be_bytes([pes.payload[4], pes.payload[5]]));
+        assert_eq!(length, 3 + 5 + framed.len(), "PES_packet_length");
+
+        let ts = unit(&mut mux, AUDIO, &framed).unwrap();
+        assert_eq!(elementary(&ts, AUDIO), framed, "not framed twice");
+        let two = [&framed[..], &framed].concat();
+        let ts = unit(&mut mux, AUDIO, &two).unwrap();
+        assert_eq!(elementary(&ts, AUDIO), two);
     }
 
     /// Audio entry points are announced but do not drag the tables along —

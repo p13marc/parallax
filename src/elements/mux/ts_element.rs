@@ -82,9 +82,16 @@ use std::collections::HashMap;
 /// # Example
 ///
 /// ```rust,ignore
+/// // Raw AAC access units (`AacEncoder::new`) need the track to know the
+/// // stream, to write each ADTS header; ADTS frames (`AacEncoder::adts`,
+/// // or a TS demuxer's output) need nothing.
 /// let config = TsMuxConfig::new()
 ///     .add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video())
-///     .add_track(TsMuxTrack::new(257, TsMuxStreamType::AacAdts).audio());
+///     .add_track(
+///         TsMuxTrack::new(257, TsMuxStreamType::AacAdts)
+///             .audio()
+///             .with_aac_config(aac.adts_config().unwrap()),
+///     );
 ///
 /// let mut mux = TsMuxElement::new(config)?;
 ///
@@ -356,7 +363,7 @@ impl TsMuxElement {
 
                 let tables_before = self.inner.stats().pat_packets;
                 let (pts, dts) = pes_timestamps(metadata, input.stream_type != StreamType::Data);
-                written += self.inner.write_pes_into(
+                written += self.inner.write_unit_into(
                     pid,
                     input.buffer.as_bytes(),
                     pts,
@@ -554,9 +561,17 @@ pub fn create_video_klv_muxer(h265: bool) -> Result<TsMuxElement> {
 ///
 /// This creates a TS muxer with:
 /// - Video track on PID 256
-/// - Audio track on PID 257 (AAC)
+/// - Audio track on PID 257 (AAC, carried as ADTS)
 /// - KLV data track on PID 258
-pub fn create_av_klv_muxer(h265: bool) -> Result<TsMuxElement> {
+///
+/// `aac` is the audio's configuration when it arrives as raw access units
+/// (`AacEncoder::new`, an MP4 demuxer): the muxer writes each one's ADTS
+/// header from it. `None` takes ADTS frames only (`AacEncoder::adts`, a TS
+/// demuxer), and a raw unit is then an error (#361).
+pub fn create_av_klv_muxer(
+    h265: bool,
+    aac: Option<crate::codec::adts::AdtsConfig>,
+) -> Result<TsMuxElement> {
     let video_type = if h265 {
         TsMuxStreamType::H265
     } else {
@@ -565,7 +580,10 @@ pub fn create_av_klv_muxer(h265: bool) -> Result<TsMuxElement> {
 
     let config = TsMuxConfig::new()
         .add_track(TsMuxTrack::new(256, video_type).video())
-        .add_track(TsMuxTrack::new(257, TsMuxStreamType::AacAdts).audio())
+        .add_track(TsMuxTrack {
+            aac_config: aac,
+            ..TsMuxTrack::new(257, TsMuxStreamType::AacAdts).audio()
+        })
         .add_track(TsMuxTrack::new(258, TsMuxStreamType::Klv).private_data());
 
     TsMuxElement::new(config)
@@ -762,7 +780,7 @@ mod tests {
 
     #[test]
     fn test_create_av_klv_muxer() {
-        let mux = create_av_klv_muxer(true).unwrap();
+        let mux = create_av_klv_muxer(true, None).unwrap();
         assert_eq!(mux.inputs().len(), 3);
     }
 
@@ -798,10 +816,20 @@ mod tests {
         buffer
     }
 
+    /// The stream the tests' placeholder audio is said to be: they feed raw
+    /// access units, which an ADTS track frames from this (#361).
+    fn aac_config() -> crate::codec::adts::AdtsConfig {
+        crate::codec::adts::AdtsConfig::lc(48_000, 2).unwrap()
+    }
+
     fn av_element() -> (TsMuxElement, PadId, PadId) {
         let config = TsMuxConfig::new()
             .add_track(TsMuxTrack::new(256, TsMuxStreamType::H264).video())
-            .add_track(TsMuxTrack::new(257, TsMuxStreamType::AacAdts).audio());
+            .add_track(
+                TsMuxTrack::new(257, TsMuxStreamType::AacAdts)
+                    .audio()
+                    .with_aac_config(aac_config()),
+            );
         let mux = TsMuxElement::new(config).unwrap();
         let (video, audio) = (mux.inputs()[0].0, mux.inputs()[1].0);
         (mux, video, audio)
@@ -1019,6 +1047,7 @@ mod tests {
             .add_track(
                 TsMuxTrack::new(257, TsMuxStreamType::AacAdts)
                     .audio()
+                    .with_aac_config(aac_config())
                     .with_pcr(),
             )
             .psi_interval(10);

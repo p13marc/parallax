@@ -62,6 +62,27 @@ pub struct AdtsConfig {
 }
 
 impl AdtsConfig {
+    /// The configuration of an AAC-LC stream at `sample_rate` Hz with
+    /// `channels` channels: what an ADTS header for an encoder's output
+    /// says.
+    ///
+    /// `None` when ADTS cannot name it: a rate outside [`SAMPLE_RATES`]
+    /// (ADTS has no room for the explicit-frequency escape), or a channel
+    /// count no configuration stands for — 0, 7, or more than 8.
+    pub fn lc(sample_rate: u32, channels: u32) -> Option<Self> {
+        let frequency_index = SAMPLE_RATES.iter().position(|&r| r == sample_rate)?;
+        let channel_configuration = match channels {
+            1..=6 => channels,
+            8 => 7,
+            _ => return None,
+        };
+        Some(Self {
+            object_type: 2,
+            frequency_index: frequency_index as u8,
+            channel_configuration: channel_configuration as u8,
+        })
+    }
+
     /// The sampling frequency in Hz.
     pub fn sample_rate(&self) -> u32 {
         // `AdtsHeader::parse` refuses an index outside the table, and the
@@ -362,6 +383,20 @@ mod tests {
         let mut out = config.header(payload_len).unwrap().to_vec();
         out.resize(HEADER_LEN + payload_len, fill);
         out
+    }
+
+    #[test]
+    fn an_lc_stream_is_named_by_its_rate_and_channels() {
+        let config = AdtsConfig::lc(48_000, 2).unwrap();
+        assert_eq!(config, LC_48K_STEREO);
+        assert_eq!(config.sample_rate(), 48_000);
+        assert_eq!(config.channels(), Some(2));
+        // Eight channels is configuration 7; there is none for seven.
+        assert_eq!(AdtsConfig::lc(44_100, 8).unwrap().channel_configuration, 7);
+        assert_eq!(AdtsConfig::lc(44_100, 7), None);
+        assert_eq!(AdtsConfig::lc(44_100, 0), None);
+        // A rate ADTS has no index for.
+        assert_eq!(AdtsConfig::lc(44_000, 2), None);
     }
 
     /// The writer and the parser agree on every field, at every sampling

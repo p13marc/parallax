@@ -587,3 +587,160 @@ mod decode {
         }
     }
 }
+
+/// An encoder's AAC through the transport stream and out of a decoder
+/// (#361). `AacEncoder::new` emits raw access units, as MP4 wants them,
+/// and stream type 0x0F promises ADTS: muxed as given, the stream had a
+/// header nowhere and its audio decoded nowhere. Both ways that now work
+/// are run, and the third is refused.
+#[cfg(all(feature = "aac-encode", feature = "audio-aac"))]
+mod encoded {
+    use super::*;
+    use parallax::buffer::{Buffer, MemoryHandle};
+    use parallax::element::{Muxer, MuxerInput};
+    use parallax::elements::codec::{
+        AacDecoder, AacEncoder, AudioDecoder, AudioEncoder, AudioSamples, OwnedAudioPackets,
+    };
+    use parallax::elements::mux::TsMuxElement;
+    use parallax::memory::SharedArena;
+    use parallax::metadata::Metadata;
+    use std::f32::consts::TAU;
+
+    const RATE: u32 = 48_000;
+    const TONE: f32 = 1_000.0;
+    const AMPLITUDE: f32 = 0.25;
+
+    /// Two seconds of a 1 kHz tone, stereo, encoded: one packet per frame.
+    fn encode(encoder: &mut AacEncoder) -> Vec<Vec<u8>> {
+        let pcm: Vec<i16> = (0..2 * RATE as usize)
+            .flat_map(|n| {
+                let v = (n as f32 * TONE * TAU / RATE as f32).sin() * AMPLITUDE;
+                let v = (v * f32::from(i16::MAX)) as i16;
+                [v, v]
+            })
+            .collect();
+        let mut out = OwnedAudioPackets::default();
+        for chunk in pcm.chunks(1024 * 2) {
+            let samples = AudioSamples::from_s16(chunk, 2, RATE);
+            encoder.encode(samples.as_view(), &mut out).unwrap();
+        }
+        encoder.flush(&mut out).unwrap();
+        out.into_bytes()
+    }
+
+    /// The packets through a `TsMuxElement` with `track`, a packet a buffer,
+    /// as a pipeline would hand them over: the transport stream, or the
+    /// first error.
+    fn mux(track: TsMuxTrack, packets: &[Vec<u8>]) -> parallax::error::Result<Vec<u8>> {
+        let mut mux = TsMuxElement::new(TsMuxConfig::new().add_track(track))?;
+        let pad = mux.inputs()[0].0;
+        let arena = SharedArena::new(2048, 256).unwrap();
+        let mut ts = Vec::new();
+        for (n, packet) in packets.iter().enumerate() {
+            arena.reclaim();
+            let mut slot = arena.acquire().unwrap();
+            slot.data_mut()[..packet.len()].copy_from_slice(packet);
+            let pts = ClockTime::from_nanos(n as u64 * 1024 * 1_000_000_000 / u64::from(RATE));
+            let buffer = Buffer::new(
+                MemoryHandle::with_len(slot, packet.len()),
+                Metadata::from_pts(pts).keyframe(),
+            );
+            if let Some(out) = mux.mux(MuxerInput::new(pad, buffer))? {
+                ts.extend_from_slice(out.as_bytes());
+            }
+        }
+        while let Some(out) = Muxer::flush(&mut mux)? {
+            ts.extend_from_slice(out.as_bytes());
+        }
+        Ok(ts)
+    }
+
+    /// The share of `x`'s energy at `freq`: 1.0 for a pure tone there and
+    /// nothing else, over a whole number of its periods.
+    fn tone_share(x: &[f32], freq: f32) -> f64 {
+        let coeff = 2.0 * f64::from(freq * TAU / RATE as f32).cos();
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for &v in x {
+            let s = f64::from(v) + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s;
+        }
+        let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+        let energy: f64 = x.iter().map(|v| f64::from(*v).powi(2)).sum();
+        2.0 * power / (x.len() as f64 * energy)
+    }
+
+    /// Demux the stream, decode every frame with a decoder told nothing, and
+    /// check that the tone came out: every packet a frame, every frame
+    /// 1024 samples of 48 kHz stereo, and in the middle of the stream a
+    /// 1 kHz tone at the level it went in.
+    fn decodes_to_the_tone(ts: &[u8], packets: usize) {
+        let frames = demux_all(ts);
+        assert_eq!(frames.len(), packets, "a frame per packet, none lost");
+
+        let mut decoder = AacDecoder::adts();
+        let mut left = Vec::new();
+        for f in &frames {
+            let pcm = decoder.decode(f.buffer.as_bytes()).unwrap();
+            assert_eq!((pcm.sample_rate, pcm.channels), (RATE, 2));
+            assert_eq!(pcm.samples_per_channel, 1024);
+            left.extend(pcm.as_f32().unwrap().iter().step_by(2));
+        }
+
+        // A whole number of periods (48 samples), clear of the encoder's
+        // priming at the start and its padding at the end.
+        let middle = &left[RATE as usize / 2..][..48 * 400];
+        let share = tone_share(middle, TONE);
+        assert!(share > 0.95, "{:.3} of the energy at 1 kHz", share);
+        let rms = (middle.iter().map(|v| v * v).sum::<f32>() / middle.len() as f32).sqrt();
+        let want = AMPLITUDE / 2f32.sqrt();
+        assert!(
+            (rms - want).abs() < want * 0.1,
+            "level {rms:.3}, went in at {want:.3}"
+        );
+    }
+
+    #[test]
+    fn raw_units_are_framed_from_the_track_configuration() {
+        let mut encoder = AacEncoder::new(RATE, 2, 128_000).unwrap();
+        let packets = encode(&mut encoder);
+        let track = TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts)
+            .audio()
+            .with_aac_config(encoder.adts_config().unwrap());
+        decodes_to_the_tone(&mux(track, &packets).unwrap(), packets.len());
+    }
+
+    #[test]
+    fn an_adts_encoder_needs_no_configuration() {
+        let mut encoder = AacEncoder::adts(RATE, 2, 128_000).unwrap();
+        let packets = encode(&mut encoder);
+        let track = TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts).audio();
+        decodes_to_the_tone(&mux(track, &packets).unwrap(), packets.len());
+    }
+
+    /// The configuration given and the frames already framed: written as
+    /// they come, not framed twice.
+    #[test]
+    fn adts_frames_are_not_framed_twice() {
+        let mut encoder = AacEncoder::adts(RATE, 2, 128_000).unwrap();
+        let packets = encode(&mut encoder);
+        let track = TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts)
+            .audio()
+            .with_aac_config(encoder.adts_config().unwrap());
+        decodes_to_the_tone(&mux(track, &packets).unwrap(), packets.len());
+    }
+
+    /// What used to make a file that played silent is an error, and the
+    /// error says what to do.
+    #[test]
+    fn raw_units_with_no_configuration_are_refused() {
+        let mut encoder = AacEncoder::new(RATE, 2, 128_000).unwrap();
+        let packets = encode(&mut encoder);
+        let track = TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts).audio();
+        let error = mux(track, &packets).unwrap_err().to_string();
+        assert!(
+            error.contains("with_aac_config") && error.contains("AacEncoder::adts"),
+            "{error}"
+        );
+    }
+}

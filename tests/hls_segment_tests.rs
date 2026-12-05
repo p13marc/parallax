@@ -17,6 +17,7 @@ use std::path::Path;
 
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
+use parallax::codec::adts::AdtsConfig;
 use parallax::codec::annexb::{self, NalCodec};
 use parallax::element::{Muxer, MuxerInput, SimpleSink};
 use parallax::elements::TsDemux;
@@ -164,7 +165,13 @@ fn segments_cut_from_the_muxer_start_at_keyframes() {
     let mut mux = TsMuxElement::new(
         TsMuxConfig::new()
             .add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video())
-            .add_track(TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts).audio()),
+            // The audio below is placeholder access units, raw: the muxer
+            // writes their ADTS headers (#361).
+            .add_track(
+                TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts)
+                    .audio()
+                    .with_aac_config(AdtsConfig::lc(48_000, 2).unwrap()),
+            ),
     )
     .expect("mux");
     let (video_pad, audio_pad) = (mux.inputs()[0].0, mux.inputs()[1].0);

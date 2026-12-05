@@ -28,6 +28,16 @@
 //! let packets = encoder.encode(samples.as_view())?;
 //! ```
 //!
+//! # Framing
+//!
+//! [`AacEncoder::new`] emits **raw** access units, as an MP4 or Matroska
+//! muxer wants them, with the configuration out of band
+//! ([`AacEncoder::adts_config`]). [`AacEncoder::adts`] emits **ADTS**
+//! frames — a 7-byte header on each — which is what MPEG-TS and HLS carry
+//! (#361). Into a `TsMuxElement` either works: raw units need the track's
+//! `TsMuxTrack::with_aac_config(encoder.adts_config()?)`, ADTS frames need
+//! nothing.
+//!
 //! # Build Dependencies
 //!
 //! Requires FDK-AAC library:
@@ -68,6 +78,8 @@ pub struct AacEncoder {
     bitrate: u32,
     /// Frame size (samples per channel per frame).
     frame_size: usize,
+    /// Whether each packet is an ADTS frame rather than a raw access unit.
+    adts: bool,
     /// Samples waiting to make a whole frame.
     frames: S16Frames,
     /// Packets produced.
@@ -89,6 +101,21 @@ impl AacEncoder {
     /// let encoder = AacEncoder::new(44100, 2, 128000)?;
     /// ```
     pub fn new(sample_rate: u32, channels: u32, bitrate: u32) -> Result<Self> {
+        Self::build(sample_rate, channels, bitrate, false)
+    }
+
+    /// An encoder whose packets are **ADTS frames**: each access unit behind
+    /// the 7-byte header that names its object type, rate and channels.
+    ///
+    /// What an MPEG-TS `AacAdts` track (stream type 0x0F) and an HLS
+    /// segment carry, and what `AacDecoder::adts` configures itself from.
+    /// For MP4 or Matroska use [`new`](Self::new): those containers store
+    /// the bare access unit.
+    pub fn adts(sample_rate: u32, channels: u32, bitrate: u32) -> Result<Self> {
+        Self::build(sample_rate, channels, bitrate, true)
+    }
+
+    fn build(sample_rate: u32, channels: u32, bitrate: u32, adts: bool) -> Result<Self> {
         let channel_mode = match channels {
             1 => ChannelMode::Mono,
             2 => ChannelMode::Stereo,
@@ -103,7 +130,11 @@ impl AacEncoder {
         let params = EncoderParams {
             bit_rate: BitRate::Cbr(bitrate),
             sample_rate,
-            transport: fdk_aac::enc::Transport::Raw,
+            transport: if adts {
+                fdk_aac::enc::Transport::Adts
+            } else {
+                fdk_aac::enc::Transport::Raw
+            },
             channels: channel_mode,
             // AAC-LC: what this encoder has always produced, and the only
             // profile the rest of the tree (ADTS wrapping, esds
@@ -124,6 +155,7 @@ impl AacEncoder {
             channels,
             bitrate,
             frame_size,
+            adts,
             frames: S16Frames::new(frame_size * channels as usize),
             packets_out: 0,
         })
@@ -144,6 +176,22 @@ impl AacEncoder {
         self.frame_size
     }
 
+    /// Whether this encoder's packets are ADTS frames ([`adts`](Self::adts))
+    /// rather than raw access units ([`new`](Self::new)).
+    pub fn is_adts(&self) -> bool {
+        self.adts
+    }
+
+    /// The stream this encoder makes, as an ADTS header names it: what a
+    /// muxer that writes ADTS needs to frame this encoder's **raw** access
+    /// units (`TsMuxTrack::with_aac_config`).
+    ///
+    /// `None` when ADTS cannot name the stream: a sampling rate outside the
+    /// standard table.
+    pub fn adts_config(&self) -> Option<crate::codec::adts::AdtsConfig> {
+        crate::codec::adts::AdtsConfig::lc(self.sample_rate, self.channels)
+    }
+
     /// Encode every whole frame that is waiting, each straight into the
     /// memory `out` gives for it: FDK writes into caller memory, so the
     /// access unit is never anywhere but the buffer that leaves.
@@ -159,9 +207,17 @@ impl AacEncoder {
             packets_out,
             frame_size,
             channels,
+            adts,
             ..
         } = self;
-        let capacity = MAX_AU_BYTES_PER_CHANNEL * *channels as usize;
+        // An ADTS frame is the access unit behind its header, which may
+        // carry a CRC.
+        let header = if *adts {
+            crate::codec::adts::HEADER_LEN_CRC
+        } else {
+            0
+        };
+        let capacity = MAX_AU_BYTES_PER_CHANNEL * *channels as usize + header;
         frames.each_frame(|frame| {
             out.write(capacity, *frame_size, &mut |unit| {
                 let info = encoder
@@ -252,6 +308,49 @@ mod tests {
     fn test_aac_encoder_creation() {
         let encoder = AacEncoder::new(44100, 2, 128000);
         assert!(encoder.is_ok());
+    }
+
+    /// `adts()` frames every packet; `new()` does not, and its
+    /// configuration is the one an ADTS header for the same stream names.
+    #[test]
+    fn the_adts_encoder_frames_what_the_raw_one_does_not() {
+        use crate::codec::adts::{AdtsHeader, frames};
+
+        let tone: Vec<i16> = (0..1024 * 8)
+            .flat_map(|n| {
+                let v =
+                    ((n as f32 * 1000.0 * std::f32::consts::TAU / 48_000.0).sin() * 8000.0) as i16;
+                [v, v]
+            })
+            .collect();
+        let samples = AudioSamples::from_s16(&tone, 2, 48_000);
+
+        let mut adts = AacEncoder::adts(48_000, 2, 128_000).unwrap();
+        assert!(adts.is_adts());
+        let packets = encode(&mut adts, samples.as_view()).unwrap();
+        assert!(!packets.is_empty());
+        let config = adts.adts_config().unwrap();
+        for packet in &packets {
+            let mut walk = frames(packet);
+            let frame = walk.next().expect("an ADTS frame");
+            assert_eq!(frame.header.config, config);
+            assert!(
+                walk.next().is_none() && walk.remainder().is_empty(),
+                "one frame, whole"
+            );
+        }
+
+        let mut raw = AacEncoder::new(48_000, 2, 128_000).unwrap();
+        assert!(!raw.is_adts());
+        let packets = encode(&mut raw, samples.as_view()).unwrap();
+        assert!(!packets.is_empty());
+        for packet in &packets {
+            assert!(
+                AdtsHeader::parse(packet).is_none_or(|h| h.frame_len != packet.len()),
+                "a raw access unit"
+            );
+        }
+        assert_eq!(raw.adts_config(), Some(config));
     }
 
     #[test]
