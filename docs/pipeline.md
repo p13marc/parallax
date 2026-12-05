@@ -351,6 +351,17 @@ Pause freezes the shared clock, so clock-paced sinks (e.g. `AutoVideoSink` with 
 
 A cooperative `stop()` additionally **detaches** the clock: one provided by a device stops when the device does, which is correct during playback and a deadlock on the way down, so from that point it runs at wall rate (never backwards — the device still wins while it plays out) and every paced branch can drain its tail.
 
+### A seek near the end
+
+A seek travels up from the sinks; the end of the stream travels down from the sources. When the user seeks during the last moments of a stream — or opens a short clip and immediately seeks into it — the two pass each other: the source has already produced its end, and the end is on its way to the sink, when the seek reaches the source. The seek still lands (#391):
+
+- **No task finishes at the end of the stream.** It passes the end on and keeps listening, until everything downstream of it has finished; the sinks finish first and the run winds down from there. A source that has reached its end still takes a flushing seek and starts again from where it landed; every task between passes the seek up and the flush back down.
+- **A sink holds the end while a seek it sent may still come back.** It ends the run only once the flush has arrived — then it is not the end — or every path upstream has answered without one. Each task records what it did with each seek (forwarded it, handled it with a flush, or ended it there) in a ledger the sink reads, so it never waits on a guess. As a guard against a seek nobody ever answers, the hold gives up after 10 s with a warning.
+- **Only a flushing seek restarts an ended stream.** Without a flush, the end already sent would stand in front of whatever came next; such a seek is refused with a warning.
+- **Nothing is refused in silence.** A seek that a source declines, or that cannot reach a task that has finished (a muxer still finishes at its end), is named on the bus with its seqnum.
+
+Muxer tasks and anything behind an RT bridge still finish at the end of the stream, as before.
+
 ### A/V synchronization
 
 Running time is `clock.now() - base`, where `base` is a **shared, re-anchorable** origin (`pipeline::SyncBase`) rather than a value snapshotted at `start()`. It matters because a flushing seek restarts every segment at running time zero while a master clock provided by an audio device keeps counting upward: without a shared origin the two sinks each guess, and the guesses disagree by however differently the two branches happened to restart.
@@ -421,8 +432,9 @@ Two completions reach the bus for one user seek, sharing a seqnum: the source's,
 
 - an index with fewer than two anchors (under ~200 ms of stream seen, or no usable PCR) **refuses** the seek rather than guessing;
 - a TS with head-only PSI is unseekable — a seek resets the parser, and a stream that never repeats its PAT/PMT never recovers (`TsMuxElement` repeats them ahead of every video keyframe; a stream written with bare `TsMux::write_pes` needs `psi_interval`);
-- `duration()` stays `NONE` for a fed TS: the last PCR seen is a floor, not a total;
-- a source that has already read to EOS is gone, and a seek arriving afterwards has nothing to act on. With a file small enough to fit entirely in the pipeline's channel buffers, that happens almost immediately.
+- `duration()` stays `NONE` for a fed TS: the last PCR seen is a floor, not a total.
+
+A file small enough to fit in the pipeline's links is read to the end before most seeks arrive; that is fine — see *A seek near the end* above.
 
 ## Pad probes
 

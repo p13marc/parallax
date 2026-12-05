@@ -43,6 +43,7 @@ pub(crate) fn channel<T>(capacity: usize) -> (LeakySender<T>, LeakyReceiver<T>) 
             tx_count: 1,
         }),
         waker: AtomicWaker::new(),
+        rx_gone: tokio::sync::Notify::new(),
         capacity: capacity.max(1),
         len: AtomicUsize::new(0),
     });
@@ -61,6 +62,9 @@ struct Shared<T> {
     /// `poll_recv` under the state lock; a register/wake race resolves in
     /// the waker's favor (AtomicWaker's contract).
     waker: AtomicWaker,
+    /// Wakes senders waiting in [`LeakySender::closed`] when the receiver
+    /// is dropped.
+    rx_gone: tokio::sync::Notify,
     /// The buffer bound. Control entries may push past it (see module docs).
     capacity: usize,
     /// Occupancy snapshot for flow monitors — readable without the lock.
@@ -161,6 +165,21 @@ impl<T> LeakySender<T> {
     pub(crate) fn len(&self) -> usize {
         self.shared.len.load(Ordering::Acquire)
     }
+
+    /// Complete once the receiver is gone — tokio's `Sender::closed`, for a
+    /// producer that has nothing to send and waits to learn its consumer
+    /// has finished (#391).
+    pub(crate) async fn closed(&self) {
+        loop {
+            let notified = self.shared.rx_gone.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.shared.state.lock().unwrap().rx_alive {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 pub(crate) struct LeakyReceiver<T> {
@@ -175,6 +194,8 @@ impl<T> Drop for LeakyReceiver<T> {
         // tokio Receiver does. Senders observe `Closed` on their next push.
         st.queue.clear();
         self.shared.len.store(0, Ordering::Release);
+        drop(st);
+        self.shared.rx_gone.notify_waiters();
     }
 }
 
@@ -237,6 +258,19 @@ impl<T> LeakyReceiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closed_completes_when_the_receiver_goes() {
+        let (tx, rx) = channel::<u32>(2);
+        let waiting = tokio::spawn(async move { tx.closed().await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "the receiver is still there");
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("closed() completed")
+            .unwrap();
+    }
 
     #[test]
     fn eviction_removes_the_oldest_droppable() {
