@@ -5929,6 +5929,16 @@ fn spawn_demuxer_task(
                                     name,
                                     event.name()
                                 );
+                                // In the ledger before it leaves (#391): the
+                                // round is a seek no sink sent, and a sink
+                                // holding its end must know a flush may
+                                // still come of it.
+                                if let (Some(marker), Event::Seek(seek)) =
+                                    (up_marker.as_ref(), &event)
+                                    && seek.flags.contains(crate::event::SeekFlags::FLUSH)
+                                {
+                                    marker.record(seek.epoch(), Did::Forwarded(seek.epoch()));
+                                }
                                 forward_to_parents(&up_parents, &event, &bus);
                                 true
                             }

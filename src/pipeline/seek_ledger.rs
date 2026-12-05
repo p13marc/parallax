@@ -16,7 +16,14 @@
 //! ancestors with them: a node that has not yet seen what was sent to it is
 //! still to answer; a node that flushed is a flush on its way down; a node
 //! that forwarded is answered by its own parents; anything else ended that
-//! path. Nodes that have finished count as having seen everything.
+//! path. Nodes that have finished count as having seen everything, and as
+//! having forwarded nothing: a flush above a finished node cannot come
+//! through it.
+//!
+//! The walk does not start from what the sink itself sent. A seek can begin
+//! between it and the source: a fed demuxer's ACCURATE refinement round
+//! (#173) is a newer seek the sink never asked for, and a flush it brings
+//! is as much on its way as one the sink's own seek did.
 //!
 //! Only flushing seeks reopen an ended stream, so only they are forwarded
 //! here: a non-flushing seek that reaches an ended source is refused.
@@ -76,19 +83,37 @@ impl SeekLedger {
     /// Whether anything upstream of the edge into `node` still owes an
     /// answer to the seek sent along it at epoch `sent`, or has a flush on
     /// its way; `answered` is the newest flush the asker has seen.
+    ///
+    /// Every live ancestor is visited, not only those the asker's own seek
+    /// went through: a node in between may have begun a newer one. A
+    /// finished node ends the walk — nothing above it comes through.
+    ///
+    /// There is no visited set, on purpose. A node reached by two paths is
+    /// asked two different questions — `sent` is what the node *below it on
+    /// that path* forwarded — so "visited" would have to be keyed by the
+    /// pair, and the answer to one does not settle the other. The cost is
+    /// one visit per path. Only a muxer has more than one parent (#183), so
+    /// paths multiply only where a fan-out rejoins at a muxer: two branches
+    /// of one source into one muxer walk that source twice, and it takes
+    /// diamonds stacked on diamonds to make that grow. And it runs only when
+    /// a sink reaches its end, then again at each ledger change while it
+    /// holds it — a seek or a task finishing, never per buffer.
     fn open(&self, node: usize, sent: u64, answered: u64) -> bool {
         let mark = &self.marks[node];
-        if mark.seen.load(Ordering::Acquire) < sent {
+        let seen = mark.seen.load(Ordering::Acquire);
+        if sent > answered && seen < sent {
             return true;
         }
         if mark.flushed.load(Ordering::Acquire) > answered {
             return true;
         }
+        if seen == FINISHED {
+            return false;
+        }
         let onward = mark.forwarded.load(Ordering::Acquire);
-        onward > answered
-            && self.parents[node]
-                .iter()
-                .any(|&parent| self.open(parent, onward, answered))
+        self.parents[node]
+            .iter()
+            .any(|&parent| self.open(parent, onward, answered))
     }
 }
 
@@ -119,15 +144,14 @@ impl SeekMarker {
         self.ledger.changed.notify_waiters();
     }
 
-    /// Whether a flushing seek this node sent upstream, newer than the
-    /// flush it last saw (`answered`, a `FlushStop` epoch), may still come
-    /// back to it as a flush.
+    /// Whether a flush newer than the one this node last saw (`answered`, a
+    /// `FlushStop` epoch) may still reach it: one its own seek brings back,
+    /// or one a seek that began above it does.
     pub(crate) fn awaits_flush(&self, answered: u64) -> bool {
         let sent = self.ledger.marks[self.me].forwarded.load(Ordering::Acquire);
-        sent > answered
-            && self.ledger.parents[self.me]
-                .iter()
-                .any(|&parent| self.ledger.open(parent, sent, answered))
+        self.ledger.parents[self.me]
+            .iter()
+            .any(|&parent| self.ledger.open(parent, sent, answered))
     }
 
     /// A future that completes at the next change anywhere in the ledger.
@@ -142,14 +166,24 @@ impl SeekMarker {
 }
 
 impl Drop for SeekMarker {
-    /// A finished node answers every seek: none reaches it any more.
+    /// A finished node answers every seek: none reaches it any more. And it
+    /// carries nothing down, which is why the walk stops at it: what it
+    /// forwarded may still be answered by a lingering parent with a flush,
+    /// which then goes into a channel nobody reads. A muxer does that — it
+    /// forwards, then finishes at its own end — and a walk that went on past
+    /// it held its sink to the backstop (#398's review). A flush it made
+    /// itself was sent before it finished, and still arrives: `flushed`
+    /// stays, and is still read.
     fn drop(&mut self) {
         self.ledger.marks[self.me]
             .seen
-            .store(u64::MAX, Ordering::Release);
+            .store(FINISHED, Ordering::Release);
         self.ledger.changed.notify_waiters();
     }
 }
+
+/// `seen` of a node that has finished.
+const FINISHED: u64 = u64::MAX;
 
 #[cfg(test)]
 mod tests {
@@ -216,6 +250,56 @@ mod tests {
         drop(demux);
         assert!(!sink.awaits_flush(0));
         drop(source);
+    }
+
+    /// A seek that began above the sink: a fed demuxer's refinement round,
+    /// sent after the sink's own seek was answered. Its flush is coming all
+    /// the same (#398's review: the walk used to stop at once, because the
+    /// sink's own seek was answered).
+    #[test]
+    fn a_seek_begun_above_the_sink_is_awaited_too() {
+        let (_ledger, marks) = chain();
+        marks[3].record(16, Did::Forwarded(16));
+        marks[2].record(16, Did::Forwarded(16));
+        marks[1].record(16, Did::Forwarded(16));
+        marks[0].record(16, Did::Flushed);
+        assert!(!marks[3].awaits_flush(16), "round 16, answered");
+
+        // The demuxer judges the landing and sends round 17.
+        marks[1].record(17, Did::Forwarded(17));
+        assert!(marks[3].awaits_flush(16), "the source has not seen 17");
+        marks[0].record(17, Did::Flushed);
+        assert!(marks[3].awaits_flush(16), "its flush is on the way");
+        assert!(!marks[3].awaits_flush(17));
+    }
+
+    /// A node that forwarded and then finished — a muxer at its own end —
+    /// carries no flush down any more: the sink does not wait on the
+    /// lingering source above it (#398's review).
+    #[test]
+    fn a_node_that_forwarded_and_finished_carries_nothing_down() {
+        let (_ledger, marks) = chain();
+        let [source, mux, decoder, sink] = <[SeekMarker; 4]>::try_from(marks).ok().unwrap();
+        sink.record(16, Did::Forwarded(16));
+        decoder.record(16, Did::Forwarded(16));
+        mux.record(16, Did::Forwarded(16));
+        drop(mux);
+        source.record(16, Did::Flushed);
+        assert!(!sink.awaits_flush(0), "the flush has nowhere to come down");
+    }
+
+    /// A node that flushed and then finished: its flush was sent first, and
+    /// is still awaited.
+    #[test]
+    fn a_flush_sent_before_finishing_is_still_awaited() {
+        let (_ledger, marks) = chain();
+        let [_source, demux, decoder, sink] = <[SeekMarker; 4]>::try_from(marks).ok().unwrap();
+        sink.record(16, Did::Forwarded(16));
+        decoder.record(16, Did::Forwarded(16));
+        demux.record(16, Did::Flushed);
+        drop(demux);
+        assert!(sink.awaits_flush(0));
+        assert!(!sink.awaits_flush(16));
     }
 
     /// Two sources into one sink: a flush from either is a flush.

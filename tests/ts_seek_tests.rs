@@ -890,3 +890,207 @@ async fn a_seek_after_the_whole_file_was_read_is_translated_and_lands() {
         "and from there, every frame to the end: {pts:?}"
     );
 }
+
+/// A file source that takes its time over a refinement round — a seek
+/// whose epoch is not its seqnum's first (`SeekEvent::epoch`) — so the
+/// round is on its way, and recorded nowhere but by whoever sent it, for
+/// long enough that the sink reaches the end in front of it. The wait is
+/// `block_in_place`, so the worker's other tasks move to another thread
+/// rather than wait with it.
+struct Slow(FileSrc);
+
+impl parallax::element::Source for Slow {
+    fn produce(
+        &mut self,
+        ctx: &mut parallax::element::ProduceContext,
+    ) -> parallax::error::Result<parallax::element::ProduceResult> {
+        self.0.produce(ctx)
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn preferred_buffer_size(&self) -> Option<usize> {
+        self.0.preferred_buffer_size()
+    }
+
+    fn handle_upstream_event(
+        &mut self,
+        event: &parallax::event::Event,
+    ) -> parallax::event::EventResult {
+        if let parallax::event::Event::Seek(seek) = event
+            && seek.epoch() % 16 != 0
+        {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(600)));
+        }
+        self.0.handle_upstream_event(event)
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.0.is_seekable()
+    }
+
+    fn query_duration(&self) -> Option<parallax::pipeline::seek::DurationQuery> {
+        self.0.query_duration()
+    }
+}
+
+/// #391, as #398's review found it: an ACCURATE refinement round is a seek
+/// no sink sent, and
+/// it can be on its way while the end of the stream is too. A short file
+/// whose frames grow fast, read whole into the link in front of the
+/// demuxer while the demuxer — held back by a one-buffer link — has
+/// indexed only its start: a far ACCURATE seek is estimated from the slow
+/// early slope, lands short, and is refined. The source reached its end
+/// again after the first round's flush, and takes its time over the next
+/// round, so the sink holds the first round's end while the next round is
+/// recorded only by the demuxer that sent it. It must wait for that
+/// round's flush rather than end the run on the mis-landing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refinement_round_after_the_end_still_lands() {
+    use parallax::event::{SeekEvent, SeekFlags};
+    use parallax::pipeline::LinkPolicy;
+
+    const SHORT: u64 = 75; // three seconds
+    let config = TsMuxConfig::new()
+        .add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video())
+        .psi_interval(10)
+        .pcr_interval_ms(40);
+    let mut mux = TsMux::new(config);
+    let mut bytes = Vec::new();
+    for frame in 0..SHORT {
+        let pts = ClockTime::from_nanos(frame * 1_000_000_000 / FPS);
+        // 64 B to 33 kB: the byte curve is a cubic in time.
+        let payload = vec![(frame % 251) as u8; 64 + 6 * (frame * frame) as usize];
+        bytes.extend(
+            mux.write_pes(VIDEO_PID, &payload, Some(pts), Some(pts))
+                .unwrap(),
+        );
+    }
+    let total = bytes.len() as u64;
+    let mut file = NamedTempFile::new().unwrap();
+    std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        Slow(FileSrc::new(file.path()).with_chunk_size(350 * 188)),
+    );
+    let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+    let sink = AppSink::with_max_buffers(1);
+    let pull = sink.handle();
+    let snk = pipeline.add_async_sink("sink", sink);
+    // Room for the whole file in front of the demuxer, one buffer behind it.
+    pipeline
+        .link_pads_full(src, "src", demux, "sink", LinkPolicy::Block, Some(64))
+        .unwrap();
+    pipeline
+        .link_pads_full(demux, "video", snk, "sink", LinkPolicy::Block, Some(1))
+        .unwrap();
+    let demuxed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let out = demuxed.clone();
+    let _ = pipeline.add_probe(
+        parallax::pipeline::probe::PadRef::src(demux),
+        parallax::pipeline::probe::ProbeType::BUFFER,
+        move |_| {
+            out.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            parallax::pipeline::probe::ProbeReturn::Ok
+        },
+    );
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = read.clone();
+    let _ = pipeline.add_probe(
+        parallax::pipeline::probe::PadRef::src(src),
+        parallax::pipeline::probe::ProbeType::BUFFER,
+        move |data| {
+            if let parallax::pipeline::probe::ProbeData::Buffer(buffer) = data {
+                counter.fetch_add(buffer.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            }
+            parallax::pipeline::probe::ProbeReturn::Ok
+        },
+    );
+
+    let executor = Executor::new();
+    let mut handle = executor.start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+
+    // The whole file read, nothing pulled. The demuxer has taken the first
+    // chunk (frames to 1.2 s), indexed all of it, and is stuck routing its
+    // frames into the one-buffer link: it reaches its loop head again only
+    // after some thirty pulls, and the sink, biased to its inbox, forwards
+    // the seek at the first. So the seek is translated from the first
+    // chunk's anchors, whatever the scheduling — the slow start of the
+    // curve — and lands short (at 1.96 s) by more than the refinement
+    // threshold.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while read.load(std::sync::atomic::Ordering::SeqCst) < total {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the file was not read: {} of {total}",
+            read.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let held = demuxed.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        held <= 8,
+        "precondition: the demuxer should be held at the start of the first chunk, \
+         and {held} frames are out — the link behind it holds more than it did"
+    );
+
+    let target = ClockTime::from_millis(2_600);
+    let seek = SeekEvent::new_time(target)
+        .with_flags(SeekFlags::FLUSH | SeekFlags::KEY_UNIT | SeekFlags::ACCURATE);
+    let started = std::time::Instant::now();
+    assert!(handle.seek(seek).await, "the seek was dispatched");
+    let mut pts = Vec::new();
+    let reason = loop {
+        match pull.pull_buffer().await {
+            Pulled::Buffer(buffer) => pts.push(buffer.metadata().pts.millis()),
+            Pulled::Flushing | Pulled::Empty => tokio::task::yield_now().await,
+            Pulled::Ended(reason) => break reason,
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), handle.wait())
+        .await
+        .expect("the run winds down")
+        .unwrap();
+    let took = started.elapsed();
+
+    let (mut time_done, mut rounds) = (Vec::new(), 0);
+    while let Some(msg) = bus.poll() {
+        if let MessageKind::SeekDone {
+            format, position, ..
+        } = msg.kind
+        {
+            match format {
+                SegmentFormat::Time => time_done.push(position),
+                SegmentFormat::Bytes => rounds += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        rounds >= 2,
+        "precondition not met: {rounds} round(s) placed — the first landing was \
+         close enough to stop at, so no refinement round ran and nothing was \
+         tested; the estimator changed, and the target or the curve should follow"
+    );
+    assert!(
+        matches!(reason, parallax::pipeline::EndReason::Eos),
+        "{reason:?}"
+    );
+    assert_eq!(time_done.len(), 1, "answered once, when refinement stopped");
+    let landed = time_done[0].expect("a landing") / 1_000_000;
+    assert!(
+        (2_100..=3_000).contains(&landed),
+        "SeekDone at {landed} ms, not near 2.6 s"
+    );
+    assert_eq!(pts.last(), Some(&2_960), "it ends at the end: {pts:?}");
+    assert!(
+        took < Duration::from_secs(8),
+        "{took:?}: the run ended by the backstop, not by the flush it waited for"
+    );
+}
