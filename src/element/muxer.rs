@@ -252,13 +252,8 @@ struct TimestampedBuffer {
     buffer: Buffer,
     /// Presentation timestamp (extracted from buffer metadata).
     pts: ClockTime,
-}
-
-impl TimestampedBuffer {
-    fn new(buffer: Buffer) -> Self {
-        let pts = buffer.metadata().pts;
-        Self { buffer, pts }
-    }
+    /// Its pad's timeline when it was pushed: see [`CollectedInput::timeline`].
+    timeline: u32,
 }
 
 // ============================================================================
@@ -278,6 +273,16 @@ struct PadState {
     eos: bool,
     /// Caps for this pad.
     caps: Caps,
+    /// How many discontinuities this pad has announced.
+    timeline: u32,
+    /// Whether anything has been pushed: a `DISCONT` on a pad's first buffer
+    /// breaks nothing.
+    started: bool,
+    /// The PTS of this pad's first buffer behind a break the merge has
+    /// written past — its old tail, or a pad that never flagged the break.
+    behind_since: ClockTime,
+    /// Said so, once: a pad left behind is muxed as it arrives.
+    warned_behind: bool,
 }
 
 impl PadState {
@@ -288,6 +293,10 @@ impl PadState {
             last_pts: ClockTime::ZERO,
             eos: false,
             caps: Caps::any(),
+            timeline: 0,
+            started: false,
+            behind_since: ClockTime::NONE,
+            warned_behind: false,
         }
     }
 
@@ -314,9 +323,9 @@ impl PadState {
         has_ready_data || has_passed_target || self.eos
     }
 
-    /// Get the oldest buffer's PTS.
-    fn oldest_pts(&self) -> Option<ClockTime> {
-        self.queue.front().map(|b| b.pts)
+    /// The head's place by timeline, then PTS: the least is the oldest.
+    fn oldest(&self) -> Option<(u32, ClockTime)> {
+        self.queue.front().map(|b| (b.timeline, b.pts))
     }
 }
 
@@ -333,6 +342,11 @@ pub struct CollectedInput {
     pub buffer: Buffer,
     /// The stream type.
     pub stream_type: StreamType,
+    /// How many discontinuities its pad had announced when it was pushed: a
+    /// buffer flagged [`DISCONT`](crate::metadata::BufferFlags::DISCONT)
+    /// starts the next one (#379). A muxer that sees this rise over what it
+    /// has written has met a break in the stream.
+    pub timeline: u32,
 }
 
 /// Where a pad's head stands in the merged sequence: the least goes first.
@@ -346,7 +360,24 @@ pub struct CollectedInput {
 ///
 /// So it is a merge, not a sort: at each step the head of whichever pad is
 /// earliest is taken ([`MuxerSyncState::pop_next`]), and a pad's own order
-/// is never disturbed. A head is placed by its decode time when the buffer
+/// is never disturbed. **Earliest is by timeline first** (#379): after a
+/// discontinuity the timestamps start again from wherever the new timeline
+/// does, often lower, and a pad that has crossed must not go ahead of
+/// what another pad still holds from before the break.
+///
+/// Timelines are counted per pad, from its own `DISCONT` flags — but a flag
+/// is a break only if the clock moved. A pad flags `DISCONT` for less than
+/// that: a jitter buffer after packet loss, an audio encoder re-anchoring,
+/// a reconnect. Those continue on the clock the other pads count on, so a
+/// flag is judged against them ([`MuxerSyncState::push`]): a pad behind a
+/// break the others have crossed joins it; a pad with nothing to be judged
+/// against breaks; otherwise it breaks only when its timestamp is more than
+/// [`TIMELINE_JUMP`] from where the others are. A pad that never announces a
+/// break the others made stays on the old count, and once the merge has
+/// written past it its buffers are due as soon as they arrive (see
+/// [`MuxerSyncState::pop_next`]).
+///
+/// A head is placed by its decode time when the buffer
 /// states one (and it is not later than the PTS, which no decode time is),
 /// else by its PTS. Ties go to video, then to the lower pad — a keyframe and
 /// the audio frame that shares its time come out keyframe first,
@@ -366,6 +397,11 @@ fn decode_key(
 // Muxer Sync State
 // ============================================================================
 
+/// How far a `DISCONT`-flagged buffer's timestamp must be from where the
+/// other pads are for the flag to be a break in the timeline rather than a
+/// gap on one pad (#379) — the jump `TsDemux` takes for a new PCR timeline.
+pub const TIMELINE_JUMP: ClockTime = ClockTime::from_secs(2);
+
 /// Synchronization state for a muxer element.
 ///
 /// This manages PTS-based synchronization across multiple input pads,
@@ -384,6 +420,10 @@ pub struct MuxerSyncState {
     interval: ClockTime,
     /// Whether we've seen any data yet.
     started: bool,
+    /// The furthest timeline taken off the queues. Anything queued from an
+    /// earlier one is from before a break that has been written: it is due
+    /// whatever its timestamp says (#379).
+    crossed: u32,
 }
 
 impl MuxerSyncState {
@@ -397,6 +437,7 @@ impl MuxerSyncState {
             target_pts: ClockTime::ZERO,
             interval,
             started: false,
+            crossed: 0,
         }
     }
 
@@ -438,22 +479,64 @@ impl MuxerSyncState {
     }
 
     /// Push a buffer to a pad.
+    ///
+    /// A buffer flagged `DISCONT` moves its pad to a new timeline only when
+    /// the flag is a break: when the other pads crossed it already, when
+    /// there is no started pad to judge it against, or when its timestamp
+    /// is more than [`TIMELINE_JUMP`] from where they are. Short of that it
+    /// is a gap on this pad — the other pads count on the same clock.
     pub fn push(&mut self, pad_id: PadId, buffer: Buffer) -> Result<()> {
         let state = self
             .pads
-            .get_mut(&pad_id)
+            .get(&pad_id)
             .ok_or_else(|| Error::Element(format!("Unknown pad ID: {:?}", pad_id)))?;
 
         if state.eos {
             return Err(Error::Element(format!("Pad {:?} already at EOS", pad_id)));
         }
 
-        let ts_buf = TimestampedBuffer::new(buffer);
-
-        // Update last PTS
-        if ts_buf.pts > state.last_pts {
-            state.last_pts = ts_buf.pts;
+        let pts = buffer.metadata().pts;
+        let moved = (buffer.metadata().is_discont() && state.started)
+            .then(|| self.timeline_after(pad_id, state.timeline, pts))
+            .flatten();
+        let crossed = self.crossed;
+        let state = self.pads.get_mut(&pad_id).expect("looked up above");
+        // A discontinuity starts this pad's next timeline, on which the
+        // furthest it has reached is where it is now — the old high-water
+        // mark would read as "past the target" for the whole span of a
+        // backward jump, and nothing would wait for this pad.
+        if let Some(timeline) = moved {
+            state.timeline = timeline;
+            state.last_pts = pts;
+        } else if pts > state.last_pts {
+            state.last_pts = pts;
         }
+        // Behind a break already written, a pad's buffers are due as they
+        // arrive. For its old tail that is right; for a pad that never
+        // flags the break it is the rest of the stream out of time order —
+        // say so once, when it has gone on for longer than a tail does.
+        if state.timeline < crossed && pts.is_some() {
+            if state.behind_since.is_none() {
+                state.behind_since = pts;
+            } else if !state.warned_behind && pts.saturating_sub(state.behind_since) > TIMELINE_JUMP
+            {
+                state.warned_behind = true;
+                tracing::warn!(
+                    "muxer: pad '{}' is still on the timeline before a break the other pads \
+                     crossed, {} on — it never flagged DISCONT, and is muxed as it arrives",
+                    state.info.name,
+                    pts.saturating_sub(state.behind_since)
+                );
+            }
+        } else {
+            state.behind_since = ClockTime::NONE;
+        }
+        state.started = true;
+        let ts_buf = TimestampedBuffer {
+            buffer,
+            pts,
+            timeline: state.timeline,
+        };
 
         // Initialize target PTS from first buffer
         if !self.started {
@@ -463,6 +546,50 @@ impl MuxerSyncState {
 
         state.queue.push_back(ts_buf);
         Ok(())
+    }
+
+    /// The timeline a `DISCONT` at `pts` moves `pad` (now on `own`) to, if
+    /// it is a break at all.
+    ///
+    /// The other pads count on the same clock: a flag that leaves the pad
+    /// near where they are is a gap on this pad — lost packets, an encoder
+    /// re-anchoring, a reconnect — and breaking the stream for it would
+    /// write a discontinuity where there is none and order the pads by
+    /// arrival until the end, the flagged one always last.
+    fn timeline_after(&self, pad: PadId, own: u32, pts: ClockTime) -> Option<u32> {
+        let others = || {
+            self.pads
+                .iter()
+                .filter(move |(id, state)| **id != pad && state.started && !state.eos)
+                .map(|(_, state)| state)
+        };
+        // Others have crossed a break this pad had not: this is its side of
+        // it.
+        if let Some(ahead) = others().map(|s| s.timeline).filter(|&t| t > own).max() {
+            return Some(ahead);
+        }
+        // Where the others are on this pad's timeline. With none to judge
+        // against, a flag is taken at its word.
+        let Some(position) = others()
+            .filter(|s| s.timeline == own && s.last_pts.is_some())
+            .map(|s| s.last_pts)
+            .max()
+        else {
+            return Some(own + 1);
+        };
+        if pts.is_none() {
+            return None;
+        }
+        let gap = ClockTime::from_nanos(pts.nanos().abs_diff(position.nanos()));
+        if gap > TIMELINE_JUMP {
+            Some(own + 1)
+        } else {
+            tracing::debug!(
+                "muxer: pad {pad:?} flagged DISCONT at {pts}, {gap} from the other pads — \
+                 a gap on one pad, not a new timeline"
+            );
+            None
+        }
     }
 
     /// Signal EOS on a pad.
@@ -579,19 +706,29 @@ impl MuxerSyncState {
             .iter()
             .filter_map(|(pad, state)| {
                 let head = state.queue.front()?;
-                limit.is_none_or(|limit| head.pts <= limit).then(|| {
+                // A head from before a break already written is late, not
+                // early: its timestamps are the old timeline's, and after a
+                // backward jump they would read as seconds ahead of a target
+                // that now counts the new one — with the pad's newer
+                // buffers stuck behind it.
+                let late = head.timeline < self.crossed;
+                (late || limit.is_none_or(|limit| head.pts <= limit)).then(|| {
                     let key = decode_key(head.buffer.metadata(), state.info.stream_type, *pad);
-                    (pad, key)
+                    (pad, (head.timeline, key))
                 })
             })
             .min_by_key(|(_, key)| *key)?;
         let state = self.pads.get_mut(&pad_id)?;
         let stream_type = state.info.stream_type;
-        let buffer = state.queue.pop_front()?.buffer;
+        let TimestampedBuffer {
+            buffer, timeline, ..
+        } = state.queue.pop_front()?;
+        self.crossed = self.crossed.max(timeline);
         Some(CollectedInput {
             pad_id,
             buffer,
             stream_type,
+            timeline,
         })
     }
 
@@ -600,9 +737,15 @@ impl MuxerSyncState {
         self.target_pts += self.interval;
     }
 
-    /// The earliest PTS queued on any pad, if anything is queued.
+    /// The PTS of the earliest head queued on any pad, if anything is
+    /// queued: earliest by timeline, then by PTS, as
+    /// [`pop_next`](Self::pop_next) takes them.
     pub fn oldest_pts(&self) -> Option<ClockTime> {
-        self.pads.values().filter_map(|s| s.oldest_pts()).min()
+        self.pads
+            .values()
+            .filter_map(|s| s.oldest())
+            .min()
+            .map(|(_, pts)| pts)
     }
 
     /// Advance the target PTS to a specific time.
@@ -624,9 +767,14 @@ impl MuxerSyncState {
             state.queue.clear();
             state.last_pts = ClockTime::ZERO;
             state.eos = false;
+            state.timeline = 0;
+            state.started = false;
+            state.behind_since = ClockTime::NONE;
+            state.warned_behind = false;
         }
         self.target_pts = ClockTime::ZERO;
         self.started = false;
+        self.crossed = 0;
     }
 
     /// Get statistics about the sync state.
@@ -690,6 +838,7 @@ mod tests {
 
     fn make_buffer(pts_ms: u64, seq: u64) -> Buffer {
         let arena = test_arena();
+        arena.reclaim();
         let slot = arena.acquire().unwrap();
         let handle = MemoryHandle::new(slot);
         let mut metadata = Metadata::from_sequence(seq);
@@ -941,6 +1090,161 @@ mod tests {
         // Live auto mode should behave like loose
         let sync = MuxerSyncState::new(MuxerSyncConfig::new().with_mode(SyncMode::Auto).live());
         assert_eq!(sync.effective_mode(), SyncMode::Loose);
+    }
+
+    fn discont(mut buffer: Buffer) -> Buffer {
+        let metadata = buffer.metadata_mut();
+        *metadata = std::mem::take(metadata).discont();
+        buffer
+    }
+
+    /// After a break the timestamps start again lower. A pad that has
+    /// crossed must not go ahead of what another still holds from before it:
+    /// the merge orders by timeline first (#379).
+    #[test]
+    fn a_timeline_break_is_merged_after_what_came_before_it() {
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+
+        // A pad's first buffer breaks nothing, flagged or not.
+        sync.push(video, discont(make_buffer(10_000, 0))).unwrap();
+        sync.push(video, make_buffer(10_040, 1)).unwrap();
+        sync.push(video, discont(make_buffer(0, 2))).unwrap();
+        sync.push(video, make_buffer(40, 3)).unwrap();
+        sync.push(audio, make_buffer(10_020, 0)).unwrap();
+        sync.push(audio, make_buffer(10_060, 1)).unwrap();
+        sync.push(audio, discont(make_buffer(20, 2))).unwrap();
+
+        let order: Vec<(StreamType, u64, u32)> = sync
+            .flush()
+            .iter()
+            .map(|input| {
+                (
+                    input.stream_type,
+                    input.buffer.metadata().pts.millis(),
+                    input.timeline,
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (StreamType::Video, 10_000, 0),
+                (StreamType::Audio, 10_020, 0),
+                (StreamType::Video, 10_040, 0),
+                (StreamType::Audio, 10_060, 0),
+                (StreamType::Video, 0, 1),
+                (StreamType::Audio, 20, 1),
+                (StreamType::Video, 40, 1),
+            ]
+        );
+    }
+
+    /// Once the break has been written, what a pad still sends from before
+    /// it is late, not early: its timestamps are the old timeline's, and
+    /// after a backward jump they read as far ahead of the target. It is due
+    /// at once — held, it would stop its pad for the whole span of the jump.
+    #[test]
+    fn what_comes_from_before_a_written_break_is_due_at_once() {
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+        sync.push(video, make_buffer(10_000, 0)).unwrap();
+        sync.push(video, discont(make_buffer(0, 1))).unwrap();
+        sync.push(audio, make_buffer(10_000, 0)).unwrap();
+
+        // The target is still the old timeline's.
+        let limit = Some(ClockTime::from_millis(10_000));
+        let taken: Vec<_> = std::iter::from_fn(|| sync.pop_next(limit))
+            .map(|input| (input.stream_type, input.timeline))
+            .collect();
+        assert_eq!(
+            taken,
+            [
+                (StreamType::Video, 0),
+                (StreamType::Audio, 0),
+                (StreamType::Video, 1),
+            ]
+        );
+
+        // The audio's last frame from before the break, which its pad never
+        // flagged: past the target, and due all the same.
+        sync.push(audio, make_buffer(10_021, 1)).unwrap();
+        let straggler = sync.pop_next(limit).expect("due, whatever its PTS");
+        assert_eq!(straggler.timeline, 0);
+        // What is on the new timeline still waits for its time.
+        sync.push(video, make_buffer(10_021, 2)).unwrap();
+        assert!(sync.pop_next(limit).is_none());
+    }
+
+    /// A pad behind a written break is muxed as it arrives. For an old tail
+    /// that is right and says nothing; a pad still there more than
+    /// [`TIMELINE_JUMP`] of its own stream later never flagged the break,
+    /// and is named once.
+    #[test]
+    fn a_pad_left_behind_a_break_is_named_once() {
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+        sync.push(video, make_buffer(10_000, 0)).unwrap();
+        sync.push(audio, make_buffer(10_000, 0)).unwrap();
+        // The video jumps far, so the flag is a break; the audio never says.
+        sync.push(video, discont(make_buffer(60_000, 1))).unwrap();
+        while sync.pop_next(None).is_some() {}
+        assert_eq!(sync.crossed, 1);
+
+        let behind = |sync: &MuxerSyncState| sync.pads[&audio].warned_behind;
+        for (n, at) in [10_021, 10_500, 11_000].into_iter().enumerate() {
+            sync.push(audio, make_buffer(at, 1 + n as u64)).unwrap();
+        }
+        assert!(!behind(&sync), "a second of tail is a tail");
+        sync.push(audio, make_buffer(12_100, 4)).unwrap();
+        assert!(behind(&sync), "two seconds on, it is a pad left behind");
+    }
+
+    /// A `DISCONT` on one pad that leaves it where the others are is a gap
+    /// on that pad — packet loss, an encoder re-anchoring — not a new
+    /// timeline: the merge stays in time order and nothing reads as a break
+    /// (#402's review). One that jumps away from them is still a break.
+    #[test]
+    fn a_one_sided_discont_on_the_same_clock_breaks_nothing() {
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+        sync.push(video, make_buffer(1_000, 0)).unwrap();
+        sync.push(audio, make_buffer(1_000, 0)).unwrap();
+        // The audio lost half a second of packets; the video did not.
+        sync.push(video, make_buffer(1_040, 1)).unwrap();
+        sync.push(video, make_buffer(1_080, 2)).unwrap();
+        sync.push(audio, discont(make_buffer(1_500, 1))).unwrap();
+        sync.push(video, make_buffer(1_520, 3)).unwrap();
+        sync.push(audio, make_buffer(1_521, 2)).unwrap();
+
+        let order: Vec<(u64, u32)> = sync
+            .flush()
+            .iter()
+            .map(|i| (i.buffer.metadata().pts.millis(), i.timeline))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (1_000, 0),
+                (1_000, 0),
+                (1_040, 0),
+                (1_080, 0),
+                (1_500, 0),
+                (1_520, 0),
+                (1_521, 0),
+            ],
+            "in time order, all on one timeline"
+        );
+
+        // A flag that leaves the clock is a break, flagged on one pad or not.
+        sync.push(video, make_buffer(1_560, 4)).unwrap();
+        sync.push(audio, discont(make_buffer(60_000, 3))).unwrap();
+        let audio_after = sync.flush();
+        assert_eq!(audio_after.last().unwrap().timeline, 1);
     }
 
     /// A decode time of zero is a decode time (#357). The first frame of a

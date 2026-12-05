@@ -364,6 +364,9 @@ pub struct TsMuxStats {
 struct TrackState {
     /// Continuity counter (4-bit, 0-15).
     continuity_counter: u8,
+    /// The next packet on this PID sets `discontinuity_indicator`: the
+    /// first since [`TsMux::discontinuity`].
+    discontinuity: bool,
 }
 
 // ============================================================================
@@ -829,6 +832,7 @@ impl TsMux {
             let state = self.track_states.get_mut(&pid).unwrap();
             let cc = state.continuity_counter;
             state.continuity_counter = (state.continuity_counter + 1) & 0x0F;
+            let discontinuity = first_packet && std::mem::take(&mut state.discontinuity);
 
             // TS header
             packet[0] = SYNC_BYTE;
@@ -844,6 +848,9 @@ impl TsMux {
             }
             if first_packet && random_access {
                 flags |= 0x40;
+            }
+            if discontinuity {
+                flags |= 0x80;
             }
             // Bytes after the length byte: the flags byte, then the PCR.
             let signalled = match (flags, pcr) {
@@ -915,6 +922,27 @@ impl TsMux {
         }
 
         written
+    }
+
+    /// The stream's timeline breaks here (#379): what is written next is on
+    /// a new time base.
+    ///
+    /// The transport stream says so the way ISO/IEC 13818-1 has it say so.
+    /// The first packet of every PID from here on sets the adaptation
+    /// field's `discontinuity_indicator`. On the PCR PID that packet carries
+    /// a fresh PCR, the first sample of the new clock: the PCR schedule is
+    /// restarted, because it measured the interval from the old clock's
+    /// last sample, and after a backward jump it wrote no PCR at all until
+    /// the new timeline caught up with the old one. PAT and PMT are written
+    /// again ahead of the next PES, because a reader that starts at the
+    /// break (an HLS segment cut there) needs them. The continuity counters
+    /// carry on: the packets are continuous, only the clock is not.
+    pub fn discontinuity(&mut self) {
+        for state in self.track_states.values_mut() {
+            state.discontinuity = true;
+        }
+        self.last_pcr = None;
+        self.psi_written = false;
     }
 
     /// Check if we should write PCR based on interval.
@@ -1733,6 +1761,74 @@ mod tests {
         let two = [&framed[..], &framed].concat();
         let ts = unit(&mut mux, AUDIO, &two).unwrap();
         assert_eq!(elementary(&ts, AUDIO), two);
+    }
+
+    /// After a break every PID's next packet says so, the PCR PID's carries
+    /// a PCR on the new clock — though it went backwards — and the tables
+    /// come first (#379). Packets after those carry no indicator, and the
+    /// continuity counters run on.
+    #[test]
+    fn a_discontinuity_is_announced_on_every_pid_once() {
+        let mut mux = av_mux(0);
+        let au = [0, 0, 0, 1, 0x41, 0x9A];
+        let at = |ms| Some(ClockTime::from_millis(ms));
+        let mut before = Vec::new();
+        before.extend(mux.write_pes(VIDEO, &au, at(10_000), None).unwrap());
+        before.extend(mux.write_pes(AUDIO, &[0xAA; 32], at(10_000), None).unwrap());
+
+        mux.discontinuity();
+        let mut after = Vec::new();
+        after.extend(mux.write_pes(AUDIO, &[0xAA; 32], at(500), None).unwrap());
+        after.extend(mux.write_pes(VIDEO, &au, at(500), None).unwrap());
+        after.extend(mux.write_pes(VIDEO, &au, at(540), None).unwrap());
+        after.extend(mux.write_pes(AUDIO, &[0xAA; 32], at(520), None).unwrap());
+
+        let flagged = |ts: &[u8], pid| {
+            packets(ts)
+                .iter()
+                .filter(|p| p.pid == pid && p.flags.is_some_and(|f| f & 0x80 != 0))
+                .count()
+        };
+        assert_eq!((flagged(&before, VIDEO), flagged(&before, AUDIO)), (0, 0));
+        assert_eq!(flagged(&after, VIDEO), 1);
+        assert_eq!(flagged(&after, AUDIO), 1);
+        assert_eq!(pat_count(&after), 1, "the tables, once, ahead of the break");
+        assert_eq!(packets(&after)[0].pid, 0, "and first");
+
+        // The first video packet after the break: the indicator and a PCR on
+        // the new clock, 500 ms — the old clock was at 10 s.
+        let first = packets(&after)
+            .into_iter()
+            .find(|p| p.pid == VIDEO)
+            .unwrap();
+        assert_eq!(first.flags.map(|f| f & 0x90), Some(0x90), "indicator + PCR");
+        let ts = &after[..];
+        let raw = ts
+            .as_chunks::<TS_PACKET_SIZE>()
+            .0
+            .iter()
+            .find(|p| ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) == VIDEO)
+            .unwrap();
+        let base = (u64::from(raw[6]) << 25)
+            | (u64::from(raw[7]) << 17)
+            | (u64::from(raw[8]) << 9)
+            | (u64::from(raw[9]) << 1)
+            | (u64::from(raw[10]) >> 7);
+        assert_eq!(base, 500 * 90, "the PCR is the new clock's");
+
+        // Continuity counters run on across the break.
+        let all = [before, after].concat();
+        let counters: Vec<u8> = all
+            .as_chunks::<TS_PACKET_SIZE>()
+            .0
+            .iter()
+            .filter(|p| ((u16::from(p[1] & 0x1F) << 8) | u16::from(p[2])) == VIDEO)
+            .map(|p| p[3] & 0x0F)
+            .collect();
+        assert!(
+            counters.windows(2).all(|w| w[1] == (w[0] + 1) & 0x0F),
+            "{counters:?}"
+        );
     }
 
     /// Audio entry points are announced but do not drag the tables along —

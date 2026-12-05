@@ -146,6 +146,10 @@ pub struct TsMuxElement {
     /// into — untouched, so the stream's continuity counters and PCR have
     /// not moved, and it is muxed as soon as a slot is free.
     held: std::collections::VecDeque<(CollectedInput, bool)>,
+    /// The furthest timeline written ([`CollectedInput::timeline`]): an
+    /// input beyond it is the first after a break, and breaks the stream
+    /// once (#379).
+    timeline: u32,
 }
 
 impl TsMuxElement {
@@ -211,6 +215,7 @@ impl TsMuxElement {
                 .grow_to_fit(),
             ready: std::collections::VecDeque::new(),
             held: std::collections::VecDeque::new(),
+            timeline: 0,
         })
     }
 
@@ -325,12 +330,16 @@ impl TsMuxElement {
     fn mux_held(&mut self) -> Result<()> {
         while !self.held.is_empty() {
             // How many inputs this buffer takes: to the end of the interval,
-            // or to the keyframe that opens the next one.
+            // or to what opens the next one — a keyframe, or the first input
+            // on a timeline not yet written (#379).
             let mut count = 0;
+            let mut timeline = self.timeline;
             for (n, (input, last)) in self.held.iter().enumerate() {
-                if n > 0 && Self::is_keyframe(input) {
+                let breaks = input.timeline > timeline;
+                if n > 0 && (Self::is_keyframe(input) || breaks) {
                     break;
                 }
+                timeline = timeline.max(input.timeline);
                 count = n + 1;
                 if *last {
                     break;
@@ -350,6 +359,7 @@ impl TsMuxElement {
             // every buffer was stamped one interval late.
             let mut first_pts = crate::clock::ClockTime::NONE;
             let mut sync_point = false;
+            let mut discont = false;
             for (n, (input, _)) in self.held.drain(..count).enumerate() {
                 let pid = *self
                     .pad_to_pid
@@ -357,6 +367,19 @@ impl TsMuxElement {
                     .ok_or_else(|| Error::Element(format!("Unknown pad: {:?}", input.pad_id)))?;
 
                 let metadata = input.buffer.metadata();
+                // The first input on a new timeline: the stream breaks here,
+                // once, however many pads announce it.
+                if input.timeline > self.timeline {
+                    self.timeline = input.timeline;
+                    self.inner.discontinuity();
+                    discont = true;
+                    // The sync target follows: it was counting on the old
+                    // timeline, and after a backward jump everything new
+                    // would be "due" for as long as the old one had run.
+                    if metadata.pts.is_some() {
+                        self.sync.advance_to(metadata.pts);
+                    }
+                }
                 let keyframe = Self::is_keyframe(&input);
                 // Every audio frame is an entry point; a data PES makes no claim.
                 let random_access = keyframe || input.stream_type == StreamType::Audio;
@@ -384,6 +407,9 @@ impl TsMuxElement {
             let mut metadata = Metadata::from_pts(first_pts).with_format(MediaFormat::MpegTs);
             if sync_point {
                 metadata = metadata.keyframe();
+            }
+            if discont {
+                metadata = metadata.discont();
             }
             self.ready
                 .push_back(Buffer::new(MemoryHandle::with_len(slot, written), metadata));
@@ -478,6 +504,7 @@ impl TsMuxElement {
         self.sync.reset();
         self.ready.clear();
         self.held.clear();
+        self.timeline = 0;
     }
 }
 
@@ -845,6 +872,7 @@ mod tests {
     struct Out {
         pts: ClockTime,
         sync_point: bool,
+        discont: bool,
         format: Option<MediaFormat>,
         ts: Vec<u8>,
     }
@@ -854,6 +882,7 @@ mod tests {
             Self {
                 pts: buffer.metadata().pts,
                 sync_point: buffer.metadata().is_keyframe(),
+                discont: buffer.metadata().is_discont(),
                 format: buffer.metadata().format.clone(),
                 ts: buffer.as_bytes().to_vec(),
             }
@@ -926,6 +955,163 @@ mod tests {
         for buffer in &out {
             assert_eq!(buffer.format, Some(MediaFormat::MpegTs));
         }
+    }
+
+    /// A break announced on the inputs (#379) opens one output buffer,
+    /// flagged `DISCONT` — a segmenter ends its segment there and says so —
+    /// and the transport stream says it too: the discontinuity indicator on
+    /// each PID's first packet after it, a PCR on the new clock. Every pad
+    /// flags the break; it is still one break.
+    #[test]
+    fn a_break_opens_one_buffer_flagged_discont() {
+        let discont = |mut buffer: Buffer| {
+            let metadata = buffer.metadata_mut();
+            *metadata = std::mem::take(metadata).discont();
+            buffer
+        };
+        let (mut mux, video, audio) = av_element();
+        let out = run(
+            &mut mux,
+            vec![
+                (video, frame(10_000, &IDR, true)),
+                (audio, frame(10_000, &[0xA0; 32], true)),
+                (video, frame(10_033, &SLICE, false)),
+                (audio, frame(10_021, &[0xA1; 32], true)),
+                // A second encoder run, its clock elsewhere — a forward jump,
+                // which the timestamp rule in a segmenter cannot see.
+                (video, discont(frame(60_000, &IDR, true))),
+                (audio, discont(frame(60_000, &[0xA2; 32], true))),
+                (video, frame(60_033, &SLICE, false)),
+                (audio, frame(60_021, &[0xA3; 32], true)),
+            ],
+        );
+
+        let flagged: Vec<_> = out.iter().filter(|b| b.discont).collect();
+        assert_eq!(flagged.len(), 1, "one break, one buffer");
+        let at = out.iter().position(|b| b.discont).unwrap();
+        assert_eq!(out[at].pts, ClockTime::from_millis(60_000));
+        assert!(
+            out[..at]
+                .iter()
+                .all(|b| b.pts < ClockTime::from_millis(60_000)),
+            "nothing from after the break before it"
+        );
+
+        let after: Vec<u8> = out[at..].iter().flat_map(|b| b.ts.clone()).collect();
+        let packets = after.as_chunks::<188>().0;
+        let indicated = |pid| {
+            packets
+                .iter()
+                .filter(|p| pid_of(&p[..]) == pid && p[3] & 0x20 != 0 && p[4] > 0)
+                .filter(|p| p[5] & 0x80 != 0)
+                .count()
+        };
+        assert_eq!(indicated(256), 1, "the video PID, on its first packet");
+        assert_eq!(indicated(257), 1, "the audio PID, on its first packet");
+        let before: Vec<u8> = out[..at].iter().flat_map(|b| b.ts.clone()).collect();
+        assert!(
+            before
+                .as_chunks::<188>()
+                .0
+                .iter()
+                .all(|p| !(p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x80 != 0)),
+            "and nowhere before the break"
+        );
+    }
+
+    /// A break backwards — a looped file, an encoder restarted on a clock
+    /// that starts lower: the sync target moves back with it. Left on the
+    /// old clock, every input of the new run would be "due" for as long as
+    /// the old one had lasted, and leave in a burst.
+    #[test]
+    fn a_break_backwards_moves_the_target_back() {
+        let discont = |mut buffer: Buffer| {
+            let metadata = buffer.metadata_mut();
+            *metadata = std::mem::take(metadata).discont();
+            buffer
+        };
+        let (mut mux, video, audio) = av_element();
+        let mut inputs = vec![
+            (video, frame(60_000, &IDR, true)),
+            (audio, frame(60_000, &[0xA0; 32], true)),
+            (video, frame(60_033, &SLICE, false)),
+            (audio, frame(60_021, &[0xA1; 32], true)),
+            (video, discont(frame(10_000, &IDR, true))),
+            (audio, discont(frame(10_000, &[0xA2; 32], true))),
+        ];
+        for n in 1..30u64 {
+            inputs.push((video, frame(10_000 + n * 33, &SLICE, false)));
+            inputs.push((audio, frame(10_000 + n * 21, &[0xA3; 32], true)));
+        }
+        let mut out = Vec::new();
+        for (pad, buffer) in inputs {
+            out.extend(
+                mux.mux(MuxerInput::new(pad, buffer))
+                    .unwrap()
+                    .map(Out::from),
+            );
+        }
+        let target = mux.sync.target_pts();
+        // On the new clock — at most an interval past its last input
+        // (10.957 s) — and nowhere near the old one's 60 s.
+        assert!(
+            (ClockTime::from_millis(10_000)..ClockTime::from_millis(12_000)).contains(&target),
+            "the target is on the new clock: {target}"
+        );
+        while let Some(buffer) = Muxer::flush(&mut mux).unwrap() {
+            out.push(buffer.into());
+        }
+        let at = out.iter().position(|b| b.discont).expect("a break");
+        assert_eq!(out.iter().filter(|b| b.discont).count(), 1);
+        assert_eq!(out[at].pts, ClockTime::from_millis(10_000));
+        assert!(
+            out[..at]
+                .iter()
+                .all(|b| b.pts >= ClockTime::from_millis(60_000))
+        );
+        assert!(
+            out[at..]
+                .iter()
+                .all(|b| b.pts < ClockTime::from_millis(60_000))
+        );
+    }
+
+    /// A `DISCONT` on one pad that stays on the others' clock — an RTP
+    /// jitter buffer after loss, an audio encoder re-anchoring — breaks
+    /// nothing: no buffer flagged `DISCONT`, no discontinuity indicator. A
+    /// segmenter downstream would otherwise write `#EXT-X-DISCONTINUITY` for
+    /// a lost packet.
+    #[test]
+    fn a_gap_on_one_pad_is_not_a_break() {
+        let discont = |mut buffer: Buffer| {
+            let metadata = buffer.metadata_mut();
+            *metadata = std::mem::take(metadata).discont();
+            buffer
+        };
+        let (mut mux, video, audio) = av_element();
+        let out = run(
+            &mut mux,
+            vec![
+                (video, frame(10_000, &IDR, true)),
+                (audio, frame(10_000, &[0xA0; 32], true)),
+                (video, frame(10_033, &SLICE, false)),
+                (audio, frame(10_021, &[0xA1; 32], true)),
+                (video, frame(10_066, &SLICE, false)),
+                // Three audio frames lost.
+                (audio, discont(frame(10_106, &[0xA2; 32], true))),
+                (video, frame(10_100, &SLICE, false)),
+                (audio, frame(10_127, &[0xA3; 32], true)),
+            ],
+        );
+        assert!(out.iter().all(|b| !b.discont), "no break");
+        let ts: Vec<u8> = out.iter().flat_map(|b| b.ts.clone()).collect();
+        assert!(
+            ts.as_chunks::<188>()
+                .0
+                .iter()
+                .all(|p| !(p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x80 != 0)),
+            "no discontinuity indicator"
+        );
     }
 
     /// A buffer's PTS is its first access unit's. It used to be the *next*

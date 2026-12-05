@@ -19,7 +19,7 @@ use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
 use parallax::codec::adts::AdtsConfig;
 use parallax::codec::annexb::{self, NalCodec};
-use parallax::element::{Muxer, MuxerInput, SimpleSink};
+use parallax::element::{Muxer, MuxerInput, PadId, SimpleSink};
 use parallax::elements::TsDemux;
 use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxTrack};
 use parallax::elements::streaming::{HlsConfig, HlsSink};
@@ -39,6 +39,8 @@ struct Segment {
     opens_with_tables: bool,
     /// The video access units a fresh demuxer finds in it, in order.
     video: Vec<Vec<u8>>,
+    /// The first of them's PTS.
+    first_video_pts: Option<ClockTime>,
 }
 
 impl Segment {
@@ -74,11 +76,16 @@ fn read_segments(dir: &Path, playlist: &str) -> Vec<Segment> {
                 .filter(|f| f.pid == VIDEO_PID)
                 .map(|f| f.buffer.as_bytes().to_vec())
                 .collect();
+            let first_video_pts = frames
+                .iter()
+                .find(|f| f.pid == VIDEO_PID)
+                .map(|f| f.buffer.metadata().pts);
 
             segments.push(Segment {
                 duration: duration.take().expect("an EXTINF before each segment"),
                 opens_with_tables,
                 video,
+                first_video_pts,
             });
         }
     }
@@ -220,6 +227,252 @@ fn segments_cut_from_the_muxer_start_at_keyframes() {
     assert_segments_start_clean(&segments);
     // 9 s at a 2 s target with a keyframe every second: 2+2+2+2+1.
     assert_eq!(segments.len(), 5);
+}
+
+/// One access unit to feed: its pad, bytes, PTS, and whether it is a
+/// keyframe. Built into a buffer only when fed — a whole stream of buffers
+/// would hold more than the test arena has.
+type Unit = (ClockTime, PadId, Vec<u8>, bool);
+
+/// Hand-built access units for `seconds` of stream from `start`: SPS + PPS +
+/// IDR once a second at 30 fps, AAC-sized raw audio frames interleaved, in
+/// the order a muxer is fed them.
+fn stream(start: ClockTime, seconds: u64, video: PadId, audio: PadId) -> Vec<Unit> {
+    const FPS: u64 = 30;
+    let audio_period = 1_000_000_000u64 * 1024 / 48_000;
+    let mut inputs = Vec::new();
+    for frame in 0..FPS * seconds {
+        let keyframe = frame % FPS == 0;
+        let mut au = Vec::new();
+        if keyframe {
+            au.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f]);
+            au.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
+            au.extend_from_slice(&[0, 0, 0, 1, 0x65]);
+        } else {
+            au.extend_from_slice(&[0, 0, 0, 1, 0x41]);
+        }
+        au.resize(if keyframe { 3000 } else { 400 }, (frame % 251) as u8);
+        let pts = start + ClockTime::from_nanos(frame * 1_000_000_000 / FPS);
+        inputs.push((pts, video, au, keyframe));
+    }
+    let mut t = 0;
+    while t < seconds * 1_000_000_000 {
+        inputs.push((
+            start + ClockTime::from_nanos(t),
+            audio,
+            vec![0xAC; 200],
+            true,
+        ));
+        t += audio_period;
+    }
+    inputs.sort_by_key(|(pts, pad, ..)| (*pts, *pad != video));
+    inputs
+}
+
+/// Two runs of an encoder, back to back into one muxer and one sink: four
+/// seconds from zero, then four from 100 s — another run's clock, *ahead*,
+/// which no timestamp rule in a segmenter can tell from a stream that just
+/// went on. The second run's first buffers are flagged `DISCONT`, as a
+/// restarted encoder's are. Returns the playlist's name.
+fn write_two_runs(dir: &Path) -> String {
+    let config = HlsConfig {
+        output_dir: dir.to_path_buf(),
+        segment_duration: TARGET,
+        playlist_length: 0,
+        is_vod: true,
+        ..Default::default()
+    };
+    let playlist = config.playlist_name.clone();
+    let mut sink = HlsSink::new(config).expect("hls sink");
+    let mut mux = TsMuxElement::new(
+        TsMuxConfig::new()
+            .add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video())
+            .add_track(
+                TsMuxTrack::new(AUDIO_PID, TsMuxStreamType::AacAdts)
+                    .audio()
+                    .with_aac_config(AdtsConfig::lc(48_000, 2).unwrap()),
+            ),
+    )
+    .expect("mux");
+    let (video, audio) = (mux.inputs()[0].0, mux.inputs()[1].0);
+
+    let first = stream(ClockTime::ZERO, 4, video, audio);
+    let second = stream(ClockTime::from_secs(100), 4, video, audio);
+    let mut flagged = Vec::new();
+    for (pts, pad, bytes, keyframe) in first.into_iter().chain(second) {
+        let mut buffer = buffer(&bytes, pts, keyframe);
+        if pts >= ClockTime::from_secs(100) && !flagged.contains(&pad) {
+            flagged.push(pad);
+            let metadata = buffer.metadata_mut();
+            *metadata = std::mem::take(metadata).discont();
+        }
+        if let Some(out) = mux.mux(MuxerInput::new(pad, buffer)).expect("mux") {
+            SimpleSink::consume(&mut sink, &out).expect("consume");
+        }
+    }
+    while let Some(out) = mux.flush().expect("flush") {
+        SimpleSink::consume(&mut sink, &out).expect("consume");
+    }
+    SimpleSink::finish(&mut sink, EndReason::Eos).expect("finish");
+    playlist
+}
+
+/// A break announced on the muxer's inputs reaches the playlist (#379): one
+/// `#EXT-X-DISCONTINUITY`, in front of the second run's first segment —
+/// which starts clean like every other.
+#[test]
+fn a_break_on_the_muxer_inputs_is_a_discontinuity_in_the_playlist() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let playlist = write_two_runs(dir.path());
+
+    let text = std::fs::read_to_string(dir.path().join(&playlist)).unwrap();
+    let mut uris_before_tag = Vec::new();
+    let mut uris = 0;
+    for line in text.lines() {
+        if line == "#EXT-X-DISCONTINUITY" {
+            uris_before_tag.push(uris);
+        } else if !line.starts_with('#') && !line.is_empty() {
+            uris += 1;
+        }
+    }
+    assert_eq!(
+        uris_before_tag,
+        [2],
+        "one break, ahead of segment 2:\n{text}"
+    );
+
+    let segments = read_segments(dir.path(), &playlist);
+    assert_segments_start_clean(&segments);
+    let starts: Vec<_> = segments.iter().map(|s| s.first_video_pts).collect();
+    assert_eq!(
+        starts,
+        [0, 2, 100, 102].map(|s| Some(ClockTime::from_secs(s))),
+        "the first run's two segments, then the second's"
+    );
+}
+
+/// The same presentation, played: `HlsSrc → TsDemuxElement` crosses the
+/// break with one re-anchor — one segment for the start, one for the break —
+/// and the first picture after it is the one flagged.
+///
+/// The break is now said three ways — the playlist's tag (a `DISCONT` from
+/// `HlsSrc`), the transport stream's discontinuity indicator and its PCR
+/// restarting — and it is still one break.
+#[cfg(feature = "hls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_presentation_with_a_break_plays_with_one_reanchor() {
+    use parallax::elements::streaming::{HlsSrc, HlsSrcConfig};
+    use parallax::elements::{AppSink, Pulled, TsDemuxElement};
+    use parallax::event::Event;
+    use parallax::pipeline::{Executor, PadRef, Pipeline, ProbeData, ProbeReturn, ProbeType};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let playlist = write_two_runs(dir.path());
+    let base = serve(dir.path().to_path_buf());
+
+    let src = HlsSrc::open(format!("{base}/{playlist}"), HlsSrcConfig::default())
+        .await
+        .expect("open the playlist");
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_async_source("hls", src);
+    let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+    let sink = AppSink::with_max_buffers(8);
+    let pull = sink.handle();
+    let snk = pipeline.add_async_sink("video", sink);
+    pipeline.link(src, demux).unwrap();
+    pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+
+    let segments = Arc::new(Mutex::new(Vec::new()));
+    let seen = segments.clone();
+    let _ = pipeline.add_probe(PadRef::sink(snk), ProbeType::EVENT_DOWN, move |data| {
+        if let ProbeData::Event(Event::Segment(segment)) = data {
+            seen.lock().unwrap().push(segment.clone());
+        }
+        ProbeReturn::Ok
+    });
+
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut pictures = Vec::new();
+    let reason = loop {
+        match pull.pull_buffer().await {
+            Pulled::Buffer(buffer) => {
+                pictures.push((buffer.metadata().pts, buffer.metadata().is_discont()))
+            }
+            Pulled::Flushing | Pulled::Empty => tokio::task::yield_now().await,
+            Pulled::Ended(reason) => break reason,
+        }
+    };
+    handle.wait().await.unwrap();
+    assert!(matches!(reason, EndReason::Eos), "{reason:?}");
+
+    assert_eq!(pictures.len(), 240, "every picture of both runs");
+    let flagged: Vec<_> = pictures.iter().filter(|(_, d)| *d).collect();
+    assert_eq!(
+        flagged,
+        [&(ClockTime::from_secs(100), true)],
+        "the first picture after the break, and no other"
+    );
+
+    let segments = segments.lock().unwrap();
+    assert_eq!(segments.len(), 2, "{segments:#?}");
+    let (first, after) = (&segments[0], &segments[1]);
+    assert_eq!(after.start, 100_000_000_000, "{after:?}");
+    // Running time goes on across the break: the second run starts where
+    // the first one ended, not at zero.
+    let at_break = after.base;
+    assert!(
+        (3_900_000_000..=4_100_000_000).contains(&at_break),
+        "the break is four seconds in: {first:?} then {after:?}"
+    );
+}
+
+/// Serve `dir` over HTTP/1.1 on a local port, keep-alive, a thread per
+/// connection. Returns the base URL.
+#[cfg(feature = "hls")]
+fn serve(dir: std::path::PathBuf) -> String {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if header == "\r\n" {
+                            break;
+                        }
+                    }
+                    let path = request.split_whitespace().nth(1).unwrap_or("/");
+                    let response = match std::fs::read(dir.join(path.trim_start_matches('/'))) {
+                        Ok(body) => [
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                                .into_bytes(),
+                            body,
+                        ]
+                        .concat(),
+                        Err(_) => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                    };
+                    if stream.write_all(&response).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
 }
 
 /// The pipeline the issue asks for: `videotestsrc → h264enc → tsmux → hlssink`.
