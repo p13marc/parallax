@@ -3466,6 +3466,7 @@ mod tests {
             width: 64,
             height: 64,
             frame_rate: rate,
+            bit_depth: None,
         };
         assert_eq!(stream(None).frame_duration(), None);
         assert_eq!(

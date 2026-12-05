@@ -285,17 +285,34 @@ impl Thumbnailer {
         }
 
         let (target_w, target_h) = target_size(&view, self.max_edge);
-        let scale_format: ConvertFormat = view
+        let format: ConvertFormat = view
             .format
             .try_into()
             .map_err(|_| anyhow!("cannot scale {:?}", view.format))?;
+        // The scaler takes 8-bit planes: a 10-bit frame is brought down to
+        // them first (#324), as the display branch does.
+        let eight;
+        let (bytes, layout, scale_format) = if format.is_high_bit_depth() {
+            eight = snapshot::convert_to(
+                format.eight_bit(),
+                frame.data.as_bytes(),
+                view.format,
+                view.layout,
+                view.color,
+                view.width,
+                view.height,
+            )?;
+            (&eight[..], None, format.eight_bit())
+        } else {
+            (frame.data.as_bytes(), view.layout, format)
+        };
         let engine = ScaleEngine::new(view.width, view.height, target_w, target_h, scale_format)
             .context("building the scaler")?;
 
         let mut scaled = vec![0u8; engine.output_size()];
-        let layout = view.layout.unwrap_or_else(|| engine.packed_input_layout());
+        let layout = layout.unwrap_or_else(|| engine.packed_input_layout());
         engine
-            .scale(frame.data.as_bytes(), layout, &mut scaled)
+            .scale(bytes, layout, &mut scaled)
             .context("scaling the frame")?;
 
         let rgba = snapshot::convert_to(
@@ -749,6 +766,38 @@ mod tests {
             thumb.rgba.iter().any(|&b| b != thumb.rgba[0]),
             "a uniform image means nothing was actually decoded"
         );
+    }
+
+    /// A 10-bit file previews (#324): the scaler takes 8-bit planes, so the
+    /// frame is brought down to them first. The fixture is one flat colour,
+    /// so every pixel of the preview is the reference's colour for it.
+    #[test]
+    fn a_ten_bit_file_previews() {
+        use parallax::format::{ColorMatrix, ColorRange};
+
+        for name in ["tiny_av1_10bit.mp4", "tiny_av1_10bit.mkv"] {
+            let path = std::path::Path::new("../tests/fixtures").join(name);
+            let mut t = Thumbnailer::open(&path, 160).expect("opening the 10-bit fixture");
+            let thumb = t.frame_at(0).expect("a preview at the start");
+            assert_eq!((thumb.width, thumb.height), (64, 64), "{name}");
+            let expect = parallax::video::color::yuv_to_rgb_at(
+                325,
+                361,
+                961,
+                10,
+                ColorMatrix::Bt709,
+                ColorRange::Limited,
+            );
+            for px in thumb.rgba.as_chunks::<4>().0 {
+                for c in 0..3 {
+                    // A step for the downshift, a step for the converter.
+                    assert!(
+                        px[c].abs_diff(expect[c]) <= 3,
+                        "{name}: got {px:?}, reference {expect:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// The demuxer and decoder stay open, so a second ask must land somewhere

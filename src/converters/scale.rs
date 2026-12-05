@@ -62,6 +62,14 @@ impl ScaleEngine {
             return Err(Error::Config("Dimensions must be non-zero".into()));
         }
 
+        // The converter reads 10-bit and writes 8 (#324); nothing here scales
+        // it. Convert first.
+        if format.is_high_bit_depth() {
+            return Err(Error::Config(format!(
+                "{format:?} cannot be scaled: convert it to 8 bits first"
+            )));
+        }
+
         // YUV formats require even dimensions
         if format.is_yuv()
             && (!input_width.is_multiple_of(2)
@@ -158,6 +166,10 @@ impl ScaleEngine {
             }
             PixelFormat::Nv12 => {
                 self.scale_nv12(input, input_layout, output);
+            }
+            // Refused by `new`.
+            PixelFormat::I420_10Le | PixelFormat::P010 => {
+                unreachable!("ScaleEngine::new refuses high-bit-depth formats")
             }
         }
 

@@ -195,6 +195,9 @@ pub struct MkvVideoInfo {
     /// id — so reading it would mean a raw EBML parse of our own. Out of
     /// scope for #266; `docs/formats.md` says so.
     pub display: Option<crate::format::DisplayGeometry>,
+    /// Bits per sample, when the track says (#324): from an AV1 track's
+    /// configuration record, else the `Colour` element's `BitsPerChannel`.
+    pub bit_depth: Option<u8>,
 }
 
 /// Derive the pixel aspect ratio from a track's display dimensions.
@@ -251,6 +254,27 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
         (a, b) = (b, a % b);
     }
     a.max(1)
+}
+
+/// A video track's bits per sample (#324). AV1's configuration record is
+/// mandatory and exact; `BitsPerChannel` is optional and, where a muxer
+/// writes it, says the same thing for any codec.
+fn bit_depth_of(
+    codec: &MkvCodec,
+    codec_private: Option<&[u8]>,
+    video: &matroska_demuxer::Video,
+) -> Option<u8> {
+    let from_record = (*codec == MkvCodec::Av1)
+        .then(|| codec_private.and_then(crate::codec::av1::Av1Config::parse))
+        .flatten()
+        .map(|config| config.bit_depth());
+    from_record.or_else(|| {
+        video
+            .colour()
+            .and_then(|colour| colour.bits_per_channel())
+            .and_then(|bits| u8::try_from(bits).ok())
+            .filter(|&bits| bits > 0)
+    })
 }
 
 /// Read a track's `Colour` element into a [`ColorInfo`](crate::format::ColorInfo).
@@ -546,6 +570,7 @@ impl<R: Read + Seek> MkvDemux<R> {
                     par,
                     rotation: crate::format::Rotation::None,
                 }),
+                bit_depth: bit_depth_of(&codec, entry.codec_private(), v),
             });
             let audio_info = entry.audio().map(|a| MkvAudioInfo {
                 sample_rate: a

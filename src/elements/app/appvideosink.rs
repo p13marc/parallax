@@ -90,7 +90,7 @@ use std::time::Duration;
 
 use crate::clock::ClockTime;
 use crate::element::{AsyncSink, ConsumeContext};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::event::SegmentEvent;
 use crate::pipeline::{Anchor, AnchorGate, EndReason, Pace, schedule};
 use crate::video::{
@@ -559,9 +559,26 @@ impl AppVideoSink {
     }
 }
 
+impl AppVideoSink {
+    /// A frame the host cannot draw ends the run with its name rather than
+    /// reaching the screen as noise: a 10-bit picture read as 8-bit planes is
+    /// the one that happens (#324).
+    fn drawable(&self, format: crate::format::PixelFormat) -> Result<()> {
+        if self.acceptance.formats.contains(&format) {
+            return Ok(());
+        }
+        Err(Error::Element(format!(
+            "appvideosink: the host draws {:?}, not {format:?} — convert before this sink \
+             (VideoConvertElement)",
+            self.acceptance.formats
+        )))
+    }
+}
+
 impl AsyncSink for AppVideoSink {
     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
         let view = FrameView::from_metadata(ctx.metadata(), ctx.len())?;
+        self.drawable(view.format)?;
 
         // The clock reaches an element only through its context, so the first
         // buffer is the earliest the host can be told how to read running
@@ -832,6 +849,18 @@ mod tests {
         let rendered = format!("{caps:?}");
         assert!(rendered.contains("Nv12"), "{rendered}");
         assert!(!rendered.contains("I420"), "{rendered}");
+    }
+
+    /// What the host does not draw is refused by name, not drawn as noise.
+    #[test]
+    fn a_frame_the_host_cannot_draw_is_refused() {
+        let sink = AppVideoSink::new();
+        for format in [PixelFormat::I420, PixelFormat::Nv12, PixelFormat::Bgra] {
+            sink.drawable(format).unwrap();
+        }
+        let err = sink.drawable(PixelFormat::I420_10Le).unwrap_err();
+        assert!(err.to_string().contains("I420_10Le"), "{err}");
+        assert!(err.to_string().contains("convert"), "{err}");
     }
 
     #[test]

@@ -32,6 +32,31 @@ The plugin ABI is now **17**.
     zenoh encoding `audio/flac`). It crosses the plugin boundary by value.
   - `parallax-player` plays both, in Matroska and in MPEG-TS.
 
+- **10-bit video plays** (#324): a 10-bit AV1 file — common for anime and
+  modern encodes — decoded and then had nowhere to go, because no
+  conversion engine read `I420_10Le` or `P010`. It plays now, shown at 8
+  bits; HDR (PQ/HLG, tone mapping) is the next step and is not this one.
+  - `converters::PixelFormat` grew `I420_10Le` and `P010`, which
+    `VideoConvert` **reads** — to I420 or NV12 from either (a rounded
+    division by four) and to RGB — in both the scalar and the SIMD arm,
+    each held to one reference; any other target is refused at
+    construction. It does not write them; `ScaleEngine` refuses them at
+    construction. `PixelFormat::ALL` is unchanged (the formats read *and*
+    written); `HIGH_BIT_DEPTH`, `is_high_bit_depth()` and `eight_bit()` are
+    new.
+  - New: `video::color::yuv_to_rgb_at(y, cb, cr, bits, matrix, range)`, the
+    colour reference at any depth (8 bits is `yuv_to_rgb` exactly).
+  - New: `codec::av1::Av1Config`, the `av1C` record's fixed part.
+    `Mp4VideoInfo` and `MkvVideoInfo` gained `bit_depth` (from it, and from
+    Matroska's `BitsPerChannel`) — breaking only for code that builds
+    either struct by hand.
+  - **Breaking:** `AppVideoSink` refuses a frame whose format its host does
+    not draw (`FrameAcceptance::formats`), naming it, instead of passing it
+    on to be drawn as noise. The list was already the sink's caps; a host
+    that declares fewer formats than it draws must now declare them all.
+  - `parallax-player` converts a 10-bit picture to I420 before the display
+    (the decoder label says `10-bit shown at 8`), and previews it.
+
 - **`HttpSink` and `WebSocketSink` send a buffer from where it lies** (#381).
   Each copied the payload to have something a client library could own —
   `Bytes::copy_from_slice` for the request body, `to_vec()` for the

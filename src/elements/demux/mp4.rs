@@ -260,6 +260,9 @@ pub struct Mp4VideoInfo {
     pub color: Option<crate::format::ColorInfo>,
     /// Pixel aspect ratio (`pasp`) and rotation (`tkhd` matrix), #266.
     pub display: Option<crate::format::DisplayGeometry>,
+    /// Bits per sample, when the sample entry says (#324): an AV1 track's
+    /// `av1C` record.
+    pub bit_depth: Option<u8>,
 }
 
 /// Audio track information.
@@ -876,6 +879,10 @@ impl<R: Read + Seek> Mp4Demux<R> {
                     frame_rate: Some(track.frame_rate()),
                     color: extra.and_then(|e| e.color),
                     display: extra.and_then(|e| e.display),
+                    bit_depth: extra
+                        .and_then(|e| e.av1c.as_deref())
+                        .and_then(crate::codec::av1::Av1Config::parse)
+                        .map(|config| config.bit_depth()),
                 })
             } else {
                 None

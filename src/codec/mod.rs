@@ -8,6 +8,7 @@
 
 pub mod adts;
 pub mod annexb;
+pub mod av1;
 pub mod id3;
 pub mod mpa;
 pub mod vpx;

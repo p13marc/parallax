@@ -171,6 +171,8 @@ impl Head {
             width: picture.map_or(0, |(width, _)| width),
             height: picture.map_or(0, |(_, height)| height),
             frame_rate,
+            // Neither codec's decoder here gives more than 8 bits.
+            bit_depth: None,
         });
         let audio = self.audio.map(|kind| match (kind, self.sound) {
             (TsStreamType::AacAdts, Some((sample_rate, channels))) => AudioStream {

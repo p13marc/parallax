@@ -26,6 +26,15 @@ use yuv::{
     bgr_to_yuv420,
     bgra_to_yuv_nv12,
     bgra_to_yuv420,
+    // 10-bit 4:2:0 -> 8-bit RGB (#324)
+    i010_to_bgr,
+    i010_to_bgra,
+    i010_to_rgb,
+    i010_to_rgba,
+    p010_to_bgr,
+    p010_to_bgra,
+    p010_to_rgb,
+    p010_to_rgba,
     rgb_to_yuv_nv12,
     rgb_to_yuv420,
     rgba_to_yuv_nv12,
@@ -73,6 +82,14 @@ pub enum PixelFormat {
     Bgra,
     /// Grayscale, 1 byte per pixel
     Gray8,
+    /// Planar YUV 4:2:0, 10 bits in the low bits of each little-endian
+    /// 16-bit sample — what dav1d decodes a 10-bit stream to. Read, never
+    /// written (#324): see [`PixelFormat::HIGH_BIT_DEPTH`].
+    I420_10Le,
+    /// Semi-planar YUV 4:2:0, 10 bits in the high bits of each
+    /// little-endian 16-bit sample — what hardware decoders emit. Read,
+    /// never written.
+    P010,
 }
 
 impl PixelFormat {
@@ -85,6 +102,7 @@ impl PixelFormat {
             PixelFormat::Rgb24 | PixelFormat::Bgr24 => Some(3),
             PixelFormat::Rgba | PixelFormat::Bgra => Some(4),
             PixelFormat::Gray8 => Some(1),
+            PixelFormat::I420_10Le | PixelFormat::P010 => None,
         }
     }
 
@@ -99,6 +117,8 @@ impl PixelFormat {
             PixelFormat::Rgb24 | PixelFormat::Bgr24 => w * h * 3,
             PixelFormat::Rgba | PixelFormat::Bgra => w * h * 4,
             PixelFormat::Gray8 => w * h,
+            // Two bytes a sample, the 4:2:0 sample count.
+            PixelFormat::I420_10Le | PixelFormat::P010 => 2 * (w * h + 2 * (w / 2) * (h / 2)),
         }
     }
 
@@ -106,8 +126,29 @@ impl PixelFormat {
     pub fn is_yuv(&self) -> bool {
         matches!(
             self,
-            PixelFormat::I420 | PixelFormat::Nv12 | PixelFormat::Yuyv | PixelFormat::Uyvy
+            PixelFormat::I420
+                | PixelFormat::Nv12
+                | PixelFormat::Yuyv
+                | PixelFormat::Uyvy
+                | PixelFormat::I420_10Le
+                | PixelFormat::P010
         )
+    }
+
+    /// Returns true for the formats of more than 8 bits a sample — which the
+    /// engine reads and does not write.
+    pub fn is_high_bit_depth(&self) -> bool {
+        matches!(self, PixelFormat::I420_10Le | PixelFormat::P010)
+    }
+
+    /// The 8-bit format of the same layout — what a high-bit-depth format is
+    /// read into with no colour maths (#324). Every other format is its own.
+    pub fn eight_bit(&self) -> PixelFormat {
+        match self {
+            PixelFormat::I420_10Le => PixelFormat::I420,
+            PixelFormat::P010 => PixelFormat::Nv12,
+            other => *other,
+        }
     }
 
     /// Returns true if this is an RGB format.
@@ -118,12 +159,14 @@ impl PixelFormat {
         )
     }
 
-    /// Every format the conversion and scaling engines can actually touch.
+    /// Every format the conversion and scaling engines can both read and
+    /// write.
     ///
     /// The caps vocabulary ([`format::PixelFormat`](crate::format::PixelFormat))
-    /// is deliberately wider than this — it can *name* 10-bit, 4:2:2 and 4:4:4
+    /// is deliberately wider than this — it can *name* 4:2:2 and 4:4:4
     /// planar formats that no engine here handles. This is the subset an
-    /// element should advertise if it delegates to `converters`.
+    /// element should advertise if it delegates to `converters`; the
+    /// [`HIGH_BIT_DEPTH`](Self::HIGH_BIT_DEPTH) formats are not in it.
     pub const ALL: [PixelFormat; 9] = [
         PixelFormat::I420,
         PixelFormat::Nv12,
@@ -136,6 +179,12 @@ impl PixelFormat {
         PixelFormat::Gray8,
     ];
 
+    /// Formats of more than 8 bits a sample, which the converter **reads**
+    /// (#324): to 8-bit planes of the same layout (I420, NV12) and to RGB.
+    /// Nothing writes them and the scaler does not take them, so an element
+    /// advertising [`ALL`](Self::ALL) is right to leave them out.
+    pub const HIGH_BIT_DEPTH: [PixelFormat; 2] = [PixelFormat::I420_10Le, PixelFormat::P010];
+
     /// Try to parse a V4L2 fourcc code into a PixelFormat.
     pub fn from_fourcc(fourcc: &[u8; 4]) -> Option<Self> {
         match fourcc {
@@ -147,6 +196,7 @@ impl PixelFormat {
             b"BGR3" => Some(PixelFormat::Bgr24),
             b"RGBP" | b"RGB4" => Some(PixelFormat::Rgba),
             b"GREY" | b"Y800" => Some(PixelFormat::Gray8),
+            b"P010" => Some(PixelFormat::P010),
             _ => None,
         }
     }
@@ -155,7 +205,7 @@ impl PixelFormat {
 /// A caps pixel format that no conversion engine can handle.
 ///
 /// [`format::PixelFormat`](crate::format::PixelFormat) has 15 variants because
-/// caps must be able to *describe* what a device produces; `converters` has 9
+/// caps must be able to *describe* what a device produces; `converters` has 11
 /// because those are the ones there is code for. Converting between them is
 /// therefore total in one direction and fallible in the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,11 +244,13 @@ impl From<PixelFormat> for crate::format::PixelFormat {
             PixelFormat::Bgr24 => Caps::Bgr24,
             PixelFormat::Bgra => Caps::Bgra,
             PixelFormat::Gray8 => Caps::Gray8,
+            PixelFormat::I420_10Le => Caps::I420_10Le,
+            PixelFormat::P010 => Caps::P010,
         }
     }
 }
 
-/// Partial: only 9 of the 15 caps formats have an engine behind them.
+/// Partial: only 11 of the 15 caps formats have an engine behind them.
 impl TryFrom<crate::format::PixelFormat> for PixelFormat {
     type Error = UnsupportedPixelFormat;
 
@@ -214,6 +266,8 @@ impl TryFrom<crate::format::PixelFormat> for PixelFormat {
             Caps::Bgr24 => PixelFormat::Bgr24,
             Caps::Bgra => PixelFormat::Bgra,
             Caps::Gray8 => PixelFormat::Gray8,
+            Caps::I420_10Le => PixelFormat::I420_10Le,
+            Caps::P010 => PixelFormat::P010,
             other => return Err(UnsupportedPixelFormat(other)),
         })
     }
@@ -316,6 +370,23 @@ struct PlaneIn<'a> {
     stride: usize,
 }
 
+/// `rows` rows of `samples` little-endian 16-bit samples from `plane` into
+/// `out`, packed, one byte a sample by `to8`.
+fn downshift_plane(
+    plane: PlaneIn<'_>,
+    samples: usize,
+    rows: usize,
+    out: &mut [u8],
+    to8: impl Fn(u16) -> u8,
+) {
+    for (row, dst) in out.chunks_exact_mut(samples).take(rows).enumerate() {
+        let line = &plane.data[row * plane.stride..][..samples * 2];
+        for (d, s) in dst.iter_mut().zip(line.as_chunks::<2>().0) {
+            *d = to8(u16::from_le_bytes(*s));
+        }
+    }
+}
+
 impl VideoConvert {
     /// Create a new video converter.
     pub fn new(
@@ -326,6 +397,26 @@ impl VideoConvert {
     ) -> Result<Self> {
         if width == 0 || height == 0 {
             return Err(Error::Config("Width and height must be non-zero".into()));
+        }
+
+        // 10-bit is read, not written (#324): there is no arm that writes it
+        // and no consumer in the tree that would take it.
+        if output_format.is_high_bit_depth() && output_format != input_format {
+            return Err(Error::Config(format!(
+                "{output_format:?} is an input format only: the converter reads more than 8 \
+                 bits a sample and writes 8"
+            )));
+        }
+        // And it is read into 4:2:0 or RGB — said here, not by the first
+        // frame `convert` has no arm for.
+        if input_format.is_high_bit_depth()
+            && output_format != input_format
+            && !matches!(output_format, PixelFormat::I420 | PixelFormat::Nv12)
+            && !output_format.is_rgb()
+        {
+            return Err(Error::Config(format!(
+                "{input_format:?} converts to I420, NV12 or RGB, not {output_format:?}"
+            )));
         }
 
         // Validate YUV formats require even dimensions
@@ -615,6 +706,22 @@ impl VideoConvert {
             }
             (PixelFormat::Nv12, PixelFormat::I420) => {
                 self.nv12_to_i420(input, input_layout, output);
+            }
+
+            // 10-bit 4:2:0 in (#324): to 8-bit planes of the same layout, and
+            // to RGB. Read, never written.
+            (PixelFormat::I420_10Le, PixelFormat::I420) => {
+                self.i010_to_i420(input, input_layout, output);
+            }
+            (PixelFormat::I420_10Le, PixelFormat::Nv12)
+            | (PixelFormat::P010, PixelFormat::I420) => {
+                self.yuv10_to_other_420(input, input_layout, output);
+            }
+            (PixelFormat::P010, PixelFormat::Nv12) => {
+                self.p010_to_nv12(input, input_layout, output);
+            }
+            (PixelFormat::I420_10Le | PixelFormat::P010, out) if out.is_rgb() => {
+                self.yuv10_to_rgb(input, input_layout, output);
             }
 
             // Gray conversions
@@ -2228,6 +2335,237 @@ impl VideoConvert {
         (r, g, b)
     }
 
+    // -------------------------------------------------------------------------
+    // 10-bit 4:2:0 in (#324)
+    // -------------------------------------------------------------------------
+
+    /// I420 at 10 bits to I420 at 8: each sample divided by four, rounded.
+    ///
+    /// No colour maths, so one implementation serves both builds: limited
+    /// range scales by exactly 4 (64..=940 is 16..=235), and full range's
+    /// top, 1023, rounds to 256 and is held at 255.
+    fn i010_to_i420(&self, input: &[u8], layout: PlaneLayout, output: &mut [u8]) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let [yp, up, vp] = self.i420_planes(input, layout);
+        let (y_out, chroma) = output.split_at_mut(w * h);
+        let (u_out, v_out) = chroma.split_at_mut(cw * ch);
+        let to8 = |s: u16| ((u32::from(s) + 2) >> 2).min(255) as u8;
+        downshift_plane(yp, w, h, y_out, to8);
+        downshift_plane(up, cw, ch, u_out, to8);
+        downshift_plane(vp, cw, ch, &mut v_out[..cw * ch], to8);
+    }
+
+    /// P010 to NV12: the top 8 of each sample's 16 bits, rounded. P010 keeps
+    /// its 10 bits at the top of the word, so this is the same division by
+    /// four as [`i010_to_i420`](Self::i010_to_i420).
+    fn p010_to_nv12(&self, input: &[u8], layout: PlaneLayout, output: &mut [u8]) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let [yp, uvp] = self.nv12_planes(input, layout);
+        let (y_out, uv_out) = output.split_at_mut(w * h);
+        let to8 = |s: u16| ((u32::from(s) + 128) >> 8).min(255) as u8;
+        downshift_plane(yp, w, h, y_out, to8);
+        // The chroma plane interleaves U and V: `w` samples a row, half the rows.
+        downshift_plane(uvp, w, h / 2, &mut uv_out[..w * (h / 2)], to8);
+    }
+
+    /// 10-bit 4:2:0 to 8-bit 4:2:0 in the other chroma layout: I420 at 10
+    /// bits to NV12, P010 to I420. The same rounded division as the arms
+    /// above, the chroma interleaved or split on the way.
+    fn yuv10_to_other_420(&self, input: &[u8], layout: PlaneLayout, output: &mut [u8]) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let (y_out, chroma_out) = output.split_at_mut(w * h);
+        let word = |plane: PlaneIn<'_>, row: usize, x: usize| {
+            let at = row * plane.stride + x * 2;
+            u16::from_le_bytes([plane.data[at], plane.data[at + 1]])
+        };
+        match self.input_format {
+            PixelFormat::I420_10Le => {
+                let to8 = |s: u16| ((u32::from(s) + 2) >> 2).min(255) as u8;
+                let [yp, up, vp] = self.i420_planes(input, layout);
+                downshift_plane(yp, w, h, y_out, to8);
+                for (row, dst) in chroma_out.chunks_exact_mut(w).take(ch).enumerate() {
+                    for (x, pair) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        *pair = [to8(word(up, row, x)), to8(word(vp, row, x))];
+                    }
+                }
+            }
+            PixelFormat::P010 => {
+                let to8 = |s: u16| ((u32::from(s) + 128) >> 8).min(255) as u8;
+                let [yp, uvp] = self.nv12_planes(input, layout);
+                downshift_plane(yp, w, h, y_out, to8);
+                let (u_out, v_out) = chroma_out.split_at_mut(cw * ch);
+                for row in 0..ch {
+                    for x in 0..cw {
+                        u_out[row * cw + x] = to8(word(uvp, row, 2 * x));
+                        v_out[row * cw + x] = to8(word(uvp, row, 2 * x + 1));
+                    }
+                }
+            }
+            _ => unreachable!("dispatched for 10-bit inputs only"),
+        }
+    }
+
+    /// 10-bit 4:2:0 to 8-bit RGB: the SIMD backend where the planes can be
+    /// read as 16-bit words, the reference otherwise.
+    fn yuv10_to_rgb(&self, input: &[u8], layout: PlaneLayout, output: &mut [u8]) {
+        #[cfg(feature = "simd-colorspace")]
+        if self.yuv10_to_rgb_simd(input, layout, output) {
+            return;
+        }
+        self.yuv10_to_rgb_scalar(input, layout, output);
+    }
+
+    /// The SIMD arm. `false` when a plane does not start on a 16-bit
+    /// boundary or has an odd stride — no real producer does that, but a
+    /// slice of bytes may — or when the kernel refuses the frame.
+    #[cfg(feature = "simd-colorspace")]
+    fn yuv10_to_rgb_simd(&self, input: &[u8], layout: PlaneLayout, output: &mut [u8]) -> bool {
+        fn words(plane: PlaneIn<'_>) -> Option<(&[u16], u32)> {
+            // SAFETY: every bit pattern is a valid `u16`; `align_to` only
+            // reinterprets the aligned middle of the slice.
+            let (head, words, _) = unsafe { plane.data.align_to::<u16>() };
+            (head.is_empty() && plane.stride.is_multiple_of(2))
+                .then_some((words, (plane.stride / 2) as u32))
+        }
+
+        let range = self.color.range.to_yuv_range();
+        let matrix = self.matrix().to_yuv_matrix();
+        let bpp = self
+            .output_format
+            .bytes_per_pixel()
+            .expect("dispatched for RGB outputs only");
+        let out_stride = (self.width as usize * bpp) as u32;
+        let done = match self.input_format {
+            PixelFormat::I420_10Le => {
+                let [yp, up, vp] = self.i420_planes(input, layout);
+                let (Some((y, ys)), Some((u, us)), Some((v, vs))) =
+                    (words(yp), words(up), words(vp))
+                else {
+                    return false;
+                };
+                let image = YuvPlanarImage {
+                    y_plane: y,
+                    y_stride: ys,
+                    u_plane: u,
+                    u_stride: us,
+                    v_plane: v,
+                    v_stride: vs,
+                    width: self.width,
+                    height: self.height,
+                };
+                let convert = match self.output_format {
+                    PixelFormat::Rgb24 => i010_to_rgb,
+                    PixelFormat::Rgba => i010_to_rgba,
+                    PixelFormat::Bgr24 => i010_to_bgr,
+                    PixelFormat::Bgra => i010_to_bgra,
+                    _ => unreachable!("dispatched for RGB outputs only"),
+                };
+                convert(&image, output, out_stride, range, matrix)
+            }
+            PixelFormat::P010 => {
+                let [yp, uvp] = self.nv12_planes(input, layout);
+                let (Some((y, ys)), Some((uv, uvs))) = (words(yp), words(uvp)) else {
+                    return false;
+                };
+                let image = YuvBiPlanarImage {
+                    y_plane: y,
+                    y_stride: ys,
+                    uv_plane: uv,
+                    uv_stride: uvs,
+                    width: self.width,
+                    height: self.height,
+                };
+                let convert = match self.output_format {
+                    PixelFormat::Rgb24 => p010_to_rgb,
+                    PixelFormat::Rgba => p010_to_rgba,
+                    PixelFormat::Bgr24 => p010_to_bgr,
+                    PixelFormat::Bgra => p010_to_bgra,
+                    _ => unreachable!("dispatched for RGB outputs only"),
+                };
+                convert(
+                    &image,
+                    output,
+                    out_stride,
+                    range,
+                    matrix,
+                    YuvConversionMode::Balanced,
+                )
+            }
+            _ => unreachable!("dispatched for 10-bit inputs only"),
+        };
+        match done {
+            Ok(()) => true,
+            // `convert` has already checked the planes against the frame, so
+            // a kernel that still refuses is one to report, not to die of:
+            // the reference reads the same planes.
+            Err(e) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        "videoconvert: the SIMD 10-bit kernel refused a {:?} frame ({e}); \
+                         converting with the reference",
+                        self.input_format
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// The scalar arm: [`video::color::yuv_to_rgb_at`] per pixel.
+    ///
+    /// [`video::color::yuv_to_rgb_at`]: crate::video::color::yuv_to_rgb_at
+    fn yuv10_to_rgb_scalar(&self, input: &[u8], layout: PlaneLayout, output: &mut [u8]) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (bpp, bgr) = match self.output_format {
+            PixelFormat::Rgb24 => (3, false),
+            PixelFormat::Bgr24 => (3, true),
+            PixelFormat::Rgba => (4, false),
+            PixelFormat::Bgra => (4, true),
+            _ => unreachable!("dispatched for RGB outputs only"),
+        };
+        let word = |plane: &PlaneIn<'_>, at: usize| {
+            u16::from_le_bytes([plane.data[at], plane.data[at + 1]])
+        };
+        let (matrix, range) = (self.matrix(), self.color.range);
+        let mut write = |row: usize, col: usize, (y, u, v): (u16, u16, u16)| {
+            let [r, g, b] = crate::video::color::yuv_to_rgb_at(y, u, v, 10, matrix, range);
+            let px = &mut output[(row * w + col) * bpp..][..bpp];
+            px[..3].copy_from_slice(&if bgr { [b, g, r] } else { [r, g, b] });
+            if bpp == 4 {
+                px[3] = 255;
+            }
+        };
+        match self.input_format {
+            PixelFormat::I420_10Le => {
+                let [yp, up, vp] = self.i420_planes(input, layout);
+                for row in 0..h {
+                    for col in 0..w {
+                        let c = (row / 2) * up.stride + (col / 2) * 2;
+                        let cv = (row / 2) * vp.stride + (col / 2) * 2;
+                        let y = word(&yp, row * yp.stride + col * 2);
+                        write(row, col, (y, word(&up, c), word(&vp, cv)));
+                    }
+                }
+            }
+            PixelFormat::P010 => {
+                let [yp, uvp] = self.nv12_planes(input, layout);
+                for row in 0..h {
+                    for col in 0..w {
+                        let c = (row / 2) * uvp.stride + (col / 2) * 4;
+                        let y = word(&yp, row * yp.stride + col * 2) >> 6;
+                        let (u, v) = (word(&uvp, c) >> 6, word(&uvp, c + 2) >> 6);
+                        write(row, col, (y, u, v));
+                    }
+                }
+            }
+            _ => unreachable!("dispatched for 10-bit inputs only"),
+        }
+    }
+
     /// Convert RGB to YUV. The inverse of the above, from the same reference.
     #[cfg_attr(feature = "simd-colorspace", allow(dead_code))]
     #[inline]
@@ -2243,7 +2581,10 @@ mod tests {
 
     #[test]
     fn every_engine_format_round_trips_through_the_caps_vocabulary() {
-        for engine in PixelFormat::ALL {
+        for engine in PixelFormat::ALL
+            .into_iter()
+            .chain(PixelFormat::HIGH_BIT_DEPTH)
+        {
             let caps: crate::format::PixelFormat = engine.into();
             assert_eq!(
                 PixelFormat::try_from(caps),
@@ -2257,14 +2598,7 @@ mod tests {
     fn caps_only_formats_have_no_engine() {
         use crate::format::PixelFormat as Caps;
         // Caps can *name* these; there is no code that converts them.
-        for caps in [
-            Caps::I420_10Le,
-            Caps::P010,
-            Caps::I422,
-            Caps::I444,
-            Caps::Argb,
-            Caps::Gray16Le,
-        ] {
+        for caps in [Caps::I422, Caps::I444, Caps::Argb, Caps::Gray16Le] {
             let err = PixelFormat::try_from(caps).unwrap_err();
             assert_eq!(err, UnsupportedPixelFormat(caps));
             assert!(err.to_string().contains("no conversion engine"));
@@ -2551,6 +2885,213 @@ mod tests {
         }
     }
 
+    /// The 10-bit arms agree with the reference too (#324) — at sample
+    /// values no 8-bit frame can hold, so a converter that dropped the low
+    /// two bits before the colour maths would show.
+    ///
+    /// Each frame is converted twice: from an aligned buffer, and one byte
+    /// along, where the planes cannot be read as 16-bit words and the SIMD
+    /// build answers from the reference — both must be right.
+    #[test]
+    fn the_ten_bit_arms_agree_with_the_reference() {
+        const W: u32 = 8;
+        const H: u32 = 8;
+        let (luma, chroma) = ((W * H) as usize, (W / 2 * (H / 2)) as usize);
+
+        let samples: &[(u16, u16, u16)] = &[
+            (64, 512, 512),
+            (940, 512, 512),
+            (502, 513, 511),
+            (325, 361, 961),
+            (583, 217, 135),
+            (165, 959, 441),
+        ];
+        let words = |plane: &mut Vec<u8>, value: u16, count: usize| {
+            for _ in 0..count {
+                plane.extend_from_slice(&value.to_le_bytes());
+            }
+        };
+        for input in PixelFormat::HIGH_BIT_DEPTH {
+            for matrix in [
+                ColorMatrix::Bt601,
+                ColorMatrix::Bt709,
+                ColorMatrix::Bt2020Ncl,
+            ] {
+                for range in [ColorRange::Limited, ColorRange::Full] {
+                    for &(y, u, v) in samples {
+                        let mut src = Vec::new();
+                        if input == PixelFormat::I420_10Le {
+                            words(&mut src, y, luma);
+                            words(&mut src, u, chroma);
+                            words(&mut src, v, chroma);
+                        } else {
+                            // P010: the ten bits at the top of each word.
+                            words(&mut src, y << 6, luma);
+                            for _ in 0..chroma {
+                                words(&mut src, u << 6, 1);
+                                words(&mut src, v << 6, 1);
+                            }
+                        }
+                        let mut shifted = vec![0u8];
+                        shifted.extend_from_slice(&src);
+
+                        for output in [PixelFormat::Rgb24, PixelFormat::Bgra] {
+                            let conv = VideoConvert::new(input, output, W, H)
+                                .unwrap()
+                                .with_color_info(ColorInfo {
+                                    matrix,
+                                    range,
+                                    ..ColorInfo::default()
+                                });
+                            let expect =
+                                crate::video::color::yuv_to_rgb_at(y, u, v, 10, matrix, range);
+                            for (what, frame) in
+                                [("aligned", &src[..]), ("unaligned", &shifted[1..])]
+                            {
+                                let mut out = vec![0u8; conv.output_size()];
+                                conv.convert(frame, conv.packed_input_layout(), &mut out)
+                                    .unwrap();
+                                let bpp = output.bytes_per_pixel().unwrap();
+                                for (i, px) in out.chunks_exact(bpp).enumerate() {
+                                    let rgb = if output == PixelFormat::Bgra {
+                                        assert_eq!(px[3], 255, "opaque");
+                                        [px[2], px[1], px[0]]
+                                    } else {
+                                        [px[0], px[1], px[2]]
+                                    };
+                                    for c in 0..3 {
+                                        assert!(
+                                            rgb[c].abs_diff(expect[c]) <= 2,
+                                            "{input:?}->{output:?} {what} {matrix:?}/{range:?} \
+                                             yuv({y},{u},{v}) px{i}: got {rgb:?}, \
+                                             reference {expect:?}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 10 bits to 8 in the same layout is a rounded division by four, held
+    /// at 255 — limited range's black and white land on 8-bit's exactly.
+    #[test]
+    fn ten_bit_planes_downshift_to_eight_bit_ones() {
+        const W: u32 = 4;
+        const H: u32 = 2;
+        let luma: [u16; 8] = [64, 940, 1023, 0, 513, 514, 2, 1];
+        let expect_luma: [u8; 8] = [16, 235, 255, 0, 128, 129, 1, 0];
+
+        let i010: Vec<u8> = luma
+            .iter()
+            .chain(&[512, 1023]) // U, one sample a 2x2 block
+            .chain(&[64, 6]) // V
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let conv = VideoConvert::new(PixelFormat::I420_10Le, PixelFormat::I420, W, H).unwrap();
+        let mut out = vec![0u8; conv.output_size()];
+        conv.convert(&i010, conv.packed_input_layout(), &mut out)
+            .unwrap();
+        assert_eq!(&out[..8], &expect_luma);
+        assert_eq!(&out[8..], &[128, 255, 16, 2]);
+
+        // P010: the same values at the top of the word, chroma interleaved.
+        let p010: Vec<u8> = luma
+            .iter()
+            .chain(&[512, 64, 1023, 6])
+            .flat_map(|s| (s << 6).to_le_bytes())
+            .collect();
+        let conv = VideoConvert::new(PixelFormat::P010, PixelFormat::Nv12, W, H).unwrap();
+        let mut out = vec![0u8; conv.output_size()];
+        conv.convert(&p010, conv.packed_input_layout(), &mut out)
+            .unwrap();
+        assert_eq!(&out[..8], &expect_luma);
+        assert_eq!(&out[8..], &[128, 16, 255, 2]);
+    }
+
+    /// 10-bit is read and never written, and the scaler does not take it:
+    /// both refuse at construction, not on the first frame.
+    #[test]
+    fn ten_bit_is_an_input_format_only() {
+        for format in PixelFormat::HIGH_BIT_DEPTH {
+            let Err(err) = VideoConvert::new(PixelFormat::I420, format, 4, 4) else {
+                panic!("{format:?} was accepted as an output");
+            };
+            assert!(err.to_string().contains("input format only"), "{err}");
+            assert!(crate::converters::ScaleEngine::new(4, 4, 2, 2, format).is_err());
+        }
+        // And what it is read into: 4:2:0 in either layout, or RGB.
+        for (input, output) in [
+            (PixelFormat::I420_10Le, PixelFormat::I420),
+            (PixelFormat::I420_10Le, PixelFormat::Nv12),
+            (PixelFormat::P010, PixelFormat::Nv12),
+            (PixelFormat::P010, PixelFormat::I420),
+            (PixelFormat::I420_10Le, PixelFormat::Rgba),
+            (PixelFormat::P010, PixelFormat::Bgr24),
+            (PixelFormat::P010, PixelFormat::P010),
+        ] {
+            assert!(
+                VideoConvert::new(input, output, 4, 4).is_ok(),
+                "{input:?}->{output:?}"
+            );
+        }
+        // Anything else is refused when it is asked for, not at the first
+        // frame.
+        for (input, output) in [
+            (PixelFormat::I420_10Le, PixelFormat::Gray8),
+            (PixelFormat::P010, PixelFormat::Yuyv),
+            (PixelFormat::I420_10Le, PixelFormat::Uyvy),
+        ] {
+            let Err(err) = VideoConvert::new(input, output, 4, 4) else {
+                panic!("{input:?}->{output:?} was accepted");
+            };
+            assert!(err.to_string().contains("I420, NV12 or RGB"), "{err}");
+        }
+    }
+
+    /// Across chroma layouts the downshift is the same one: I420_10Le to
+    /// NV12 is I420_10Le to I420 to NV12, P010 to I420 likewise.
+    #[test]
+    fn ten_bit_crosses_chroma_layouts() {
+        const W: u32 = 6;
+        const H: u32 = 4;
+        let (luma, chroma) = ((W * H) as usize, (W / 2 * (H / 2)) as usize);
+        // Every sample its own value, so a misplaced one shows.
+        let y: Vec<u16> = (0..luma as u16).map(|i| 64 + i * 37).collect();
+        let u: Vec<u16> = (0..chroma as u16).map(|i| 100 + i * 61).collect();
+        let v: Vec<u16> = (0..chroma as u16).map(|i| 900 - i * 53).collect();
+        let bytes = |words: &mut dyn Iterator<Item = u16>| -> Vec<u8> {
+            words.flat_map(u16::to_le_bytes).collect()
+        };
+        let i010: Vec<u8> = bytes(&mut y.iter().chain(&u).chain(&v).copied());
+        let p010: Vec<u8> = bytes(
+            &mut y
+                .iter()
+                .map(|s| s << 6)
+                .chain(u.iter().zip(&v).flat_map(|(u, v)| [u << 6, v << 6])),
+        );
+        let convert = |input: PixelFormat, output: PixelFormat, frame: &[u8]| {
+            let conv = VideoConvert::new(input, output, W, H).unwrap();
+            let mut out = vec![0u8; conv.output_size()];
+            conv.convert(frame, conv.packed_input_layout(), &mut out)
+                .unwrap();
+            out
+        };
+        let i420 = convert(PixelFormat::I420_10Le, PixelFormat::I420, &i010);
+        let nv12 = convert(PixelFormat::P010, PixelFormat::Nv12, &p010);
+        assert_eq!(
+            convert(PixelFormat::I420_10Le, PixelFormat::Nv12, &i010),
+            convert(PixelFormat::I420, PixelFormat::Nv12, &i420)
+        );
+        assert_eq!(
+            convert(PixelFormat::P010, PixelFormat::I420, &p010),
+            convert(PixelFormat::Nv12, PixelFormat::I420, &nv12)
+        );
+    }
+
     /// A signalled matrix outranks the height heuristic.
     #[test]
     fn a_declared_matrix_beats_the_guess() {
@@ -2756,12 +3297,20 @@ mod tests {
         const H: u32 = 24;
 
         let mut pairs = 0usize;
-        for input in PixelFormat::ALL {
+        for input in PixelFormat::ALL
+            .into_iter()
+            .chain(PixelFormat::HIGH_BIT_DEPTH)
+        {
             let caps: crate::format::PixelFormat = input.into();
             let packed: Vec<u8> = (0..input.buffer_size(W, H))
                 .map(|i| (i % 251) as u8)
                 .collect();
-            let (strided, layout) = strided_twin(&packed, caps, W, H, 11);
+            // An odd pad for 8-bit formats; an even one for 16-bit samples,
+            // whose SIMD arm takes word-aligned rows and hands an odd stride
+            // to the reference instead (`yuv10_to_rgb`) — a different arm,
+            // which is the next test's business, not this one's.
+            let pad = if input.is_high_bit_depth() { 12 } else { 11 };
+            let (strided, layout) = strided_twin(&packed, caps, W, H, pad);
 
             for output in PixelFormat::ALL {
                 let Ok(conv) = VideoConvert::new(input, output, W, H) else {

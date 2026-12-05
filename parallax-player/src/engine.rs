@@ -18,9 +18,10 @@ use anyhow::{Context, bail};
 
 use parallax::clock::ClockTime;
 use parallax::control::Controllable;
+use parallax::converters::PixelFormat as ConvertFormat;
 use parallax::elements::streaming::HlsSrcHandle;
 use parallax::elements::streaming::m3u8::Container;
-use parallax::elements::transform::{AudioConform, AudioDownmix};
+use parallax::elements::transform::{AudioConform, AudioDownmix, VideoConvertElement};
 use parallax::elements::{
     AacDecoder, AlsaFormat, AlsaSampleFormat, AlsaSink, AppVideoSink, AudioDecoderElement,
     Dav1dDecoder, Eac3Decoder, FileSrc, Gain, GainControl, H264Decoder, MkvCodec, MkvDemux,
@@ -234,6 +235,9 @@ pub struct VideoStream {
     /// honest source the player has. Frame stepping refuses rather than
     /// guessing 30 (#281).
     pub frame_rate: Option<f64>,
+    /// Bits per sample, when the container said (#324). Past 8 the picture
+    /// is brought to 8 bits before the display, which takes 8-bit planes.
+    pub bit_depth: Option<u8>,
 }
 
 impl VideoStream {
@@ -519,6 +523,7 @@ pub(crate) fn mp4_video_stream(track: &Mp4Track) -> VideoStream {
         width: info.map(|i| i.width).unwrap_or(0),
         height: info.map(|i| i.height).unwrap_or(0),
         frame_rate: info.and_then(|i| i.frame_rate),
+        bit_depth: info.and_then(|i| i.bit_depth),
     }
 }
 
@@ -594,6 +599,7 @@ fn describe_mkv(path: &Path, demux: &MkvDemux<BufReader<File>>) -> SourceDescrip
             width: info.map(|i| i.width).unwrap_or(0),
             height: info.map(|i| i.height).unwrap_or(0),
             frame_rate: info.and_then(|i| i.frame_rate),
+            bit_depth: info.and_then(|i| i.bit_depth),
         }
     });
     let audio = demux.audio_track().and_then(|t| {
@@ -1051,6 +1057,31 @@ impl Engine {
             other => bail!("video track is {other} — no decoder for it yet"),
         };
 
+        // A picture of more than 8 bits a sample is brought to 8 before the
+        // display, which draws 8-bit planes (#324) — until HDR exists, that
+        // is all a 10-bit encode can be. An 8-bit picture goes straight on,
+        // still in the decoder's own memory. Only dav1d hands the depth on:
+        // the others decode 8 bits or refuse the stream, so a container that
+        // says 10 about their track buys a copy and nothing else.
+        let deep = match video.codec {
+            VideoCodecKind::Av1 => video.bit_depth.filter(|&bits| bits > 8),
+            _ => None,
+        };
+        let to_screen = match deep {
+            Some(bits) => {
+                decoder.push_str(&format!(" · {bits}-bit shown at 8"));
+                let convert = pipeline.add_filter(
+                    "eightbit",
+                    VideoConvertElement::new().with_output_format(ConvertFormat::I420),
+                );
+                // One frame between them: the decode-ahead window below is
+                // what bounds how far the decoder runs ahead of the screen.
+                pipeline.link_pads_full(dec, "src", convert, "sink", LinkPolicy::Block, Some(1))?;
+                convert
+            }
+            None => dec,
+        };
+
         let sink = AppVideoSink::new()
             .with_sync(opts.sync)
             .with_host_retention(parallax_iced::HOST_RETENTION);
@@ -1084,7 +1115,7 @@ impl Engine {
         // The decode-ahead window: the decoder blocks in send_output once it
         // is this many finished frames ahead of the screen (#192).
         let ahead = Some(opts.decode_ahead.max(1));
-        pipeline.link_pads_full(dec, "src", snk, "sink", LinkPolicy::Block, ahead)?;
+        pipeline.link_pads_full(to_screen, "src", snk, "sink", LinkPolicy::Block, ahead)?;
 
         let mut volume = None;
         if let Some((audio_decoder, alsa_sink)) = audio {
@@ -1312,6 +1343,62 @@ mod tests {
             assert_eq!(engine.mailbox.stats().presented, 10, "{file}");
             engine.teardown().await;
         }
+    }
+
+    /// A 10-bit AV1 file plays (#324): the container says how deep it is,
+    /// the graph brings it to 8 bits, and the display gets I420 it can draw
+    /// — the fixture's lossless samples, divided by four.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ten_bit_file_reaches_the_display_as_eight_bit_planes() {
+        use parallax::format::PixelFormat;
+        use parallax_iced::DEFAULT_MAX_LATENESS;
+
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_av1_10bit.mkv");
+        let probed = probe(&path).expect("the fixture probes");
+        assert_eq!(
+            probed.description.video.as_ref().unwrap().bit_depth,
+            Some(10)
+        );
+        let options = Options {
+            hwdec: HwDec::Off,
+            audio: false,
+            sync: false,
+            ..Options::default()
+        };
+        let engine = Engine::build(probed, &options).expect("the pipeline builds");
+        assert!(engine.decoder.contains("10-bit"), "{}", engine.decoder);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut frames = 0;
+        loop {
+            while let Some(paced) = engine
+                .mailbox
+                .take_due(ClockTime::NONE, DEFAULT_MAX_LATENESS)
+            {
+                let frame = paced.frame;
+                assert_eq!(frame.format, PixelFormat::I420);
+                assert_eq!((frame.width, frame.height), (64, 64));
+                let luma = &frame.data.as_bytes()[..64 * 64];
+                assert!(luma.iter().all(|&y| y == 81), "Y is (325 + 2) / 4");
+                frames += 1;
+            }
+            if engine.mailbox.end_reason().is_some() && !engine.mailbox.has_frame() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{frames} frames in 30 s"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let end = engine.mailbox.end_reason();
+        assert!(
+            matches!(end, Some(parallax::elements::EndReason::Eos)),
+            "{end:?}"
+        );
+        assert_eq!(frames, 10, "every frame");
+        engine.teardown().await;
     }
 
     /// Why there is no end-to-end frame-step test here.

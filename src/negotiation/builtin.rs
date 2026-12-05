@@ -244,12 +244,14 @@ impl ConverterElement for Identity {
 // Factory helpers: read the target out of the request
 // ============================================================================
 
-/// The pixel format the downstream element wants, if it pins one.
+/// The pixel format the downstream element wants, if it pins one the
+/// converter can write — it reads 10-bit and does not write it (#324).
 fn target_pixel_format(request: &ConversionRequest) -> Option<crate::converters::PixelFormat> {
     let FormatCaps::VideoRaw(caps) = &request.output else {
         return None;
     };
-    caps.pixel_format.fixate()?.try_into().ok()
+    let format: crate::converters::PixelFormat = caps.pixel_format.fixate()?.try_into().ok()?;
+    (!format.is_high_bit_depth()).then_some(format)
 }
 
 /// The geometry the downstream element wants, if it pins one.

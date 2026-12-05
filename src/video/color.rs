@@ -72,11 +72,48 @@ pub const fn expansion(range: ColorRange) -> (f32, f32, f32) {
 /// This scalar path is the truth the shader constants and the converter arms
 /// are pinned to; it is not a hot path anywhere.
 pub fn yuv_to_rgb(y: u8, cb: u8, cr: u8, matrix: ColorMatrix, range: ColorRange) -> [u8; 3] {
+    yuv_to_rgb_at(y.into(), cb.into(), cr.into(), 8, matrix, range)
+}
+
+/// [`yuv_to_rgb`] for a sample of `bits` bits (8 to 16 — anything else
+/// panics), to 8-bit RGB (#324).
+///
+/// Limited range scales with the depth — black at `16 << (bits - 8)`, the
+/// chroma zero at `128 << (bits - 8)` — so a sample is brought to 8-bit
+/// units first and the 8-bit expansion applies. Full range spans the whole
+/// code space, `0..=2^bits - 1`, which is *not* a shift of 8-bit's: 1023 is
+/// white at 10 bits, 1023 / 4 is not 255. At 8 bits both forms are the
+/// 8-bit reference exactly.
+pub fn yuv_to_rgb_at(
+    y: u16,
+    cb: u16,
+    cr: u16,
+    bits: u32,
+    matrix: ColorMatrix,
+    range: ColorRange,
+) -> [u8; 3] {
+    assert!(
+        (8..=16).contains(&bits),
+        "yuv_to_rgb_at: {bits} bits — a sample is 8 to 16"
+    );
     let [cr_r, cb_g, cr_g, cb_b] = coefficients(matrix);
-    let (y_offset, y_scale, c_scale) = expansion(range);
-    let y = (y as f32 - y_offset) * y_scale;
-    let cb = (cb as f32 - 128.0) * c_scale;
-    let cr = (cr as f32 - 128.0) * c_scale;
+    let (y, cb, cr) = if range.is_limited() {
+        let (y_offset, y_scale, c_scale) = expansion(range);
+        let units = (1u32 << (bits - 8)) as f32;
+        (
+            (y as f32 / units - y_offset) * y_scale,
+            (cb as f32 / units - 128.0) * c_scale,
+            (cr as f32 / units - 128.0) * c_scale,
+        )
+    } else {
+        let max = ((1u32 << bits) - 1) as f32;
+        let center = (1u32 << (bits - 1)) as f32;
+        (
+            y as f32 * 255.0 / max,
+            (cb as f32 - center) * 255.0 / max,
+            (cr as f32 - center) * 255.0 / max,
+        )
+    };
 
     let r = y + cr_r * cr;
     let g = y - cb_g * cb - cr_g * cr;
@@ -154,6 +191,44 @@ pub fn linear_to_srgb(linear: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Black, white and grey of a deeper code space land where 8-bit's do
+    /// (#324): limited range is 8-bit's scaled by 4, full range is not.
+    #[test]
+    fn ten_bit_samples_meet_eight_bit_ones_at_the_same_colours() {
+        for matrix in [
+            ColorMatrix::Bt601,
+            ColorMatrix::Bt709,
+            ColorMatrix::Bt2020Ncl,
+        ] {
+            let lim = ColorRange::Limited;
+            assert_eq!(yuv_to_rgb_at(64, 512, 512, 10, matrix, lim), [0; 3]);
+            assert_eq!(yuv_to_rgb_at(940, 512, 512, 10, matrix, lim), [255; 3]);
+            let full = ColorRange::Full;
+            assert_eq!(yuv_to_rgb_at(0, 512, 512, 10, matrix, full), [0; 3]);
+            assert_eq!(yuv_to_rgb_at(1023, 512, 512, 10, matrix, full), [255; 3]);
+            // Every limited-range 8-bit colour, as its 10-bit twin.
+            for (y, u, v) in [
+                (16u8, 128u8, 128u8),
+                (81, 90, 240),
+                (145, 54, 34),
+                (41, 240, 110),
+            ] {
+                assert_eq!(
+                    yuv_to_rgb_at(
+                        u16::from(y) * 4,
+                        u16::from(u) * 4,
+                        u16::from(v) * 4,
+                        10,
+                        matrix,
+                        lim
+                    ),
+                    yuv_to_rgb(y, u, v, matrix, lim),
+                    "({y}, {u}, {v}) under {matrix:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_transfer_function_pins_its_rails_and_its_knee() {
