@@ -508,6 +508,7 @@ required-features = ["h264", "mpeg-ts"]
 
 [[example]]
 name = "26_dash_output"
+required-features = ["h264", "mp4-demux"]
 
 # Pipeline-facility examples (47-56): no special features required
 [[example]]

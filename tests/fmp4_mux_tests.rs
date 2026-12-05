@@ -1,0 +1,607 @@
+//! `FMp4Mux`: fragmented MP4 written, then read back (#353).
+//!
+//! Every check reads the muxer's output with `FMp4Demux` — the reader the
+//! tree already trusts against ffmpeg's own fragments (#348) — so a write →
+//! read round trip says the boxes mean what they were meant to.
+#![cfg(feature = "mp4-demux")]
+
+use std::time::Duration;
+
+use parallax::buffer::{Buffer, MemoryHandle};
+use parallax::clock::ClockTime;
+use parallax::codec::adts::AdtsConfig;
+use parallax::element::{Demuxer, Muxer, MuxerInput, PadId};
+use parallax::elements::{FMp4Demux, FMp4Mux};
+use parallax::memory::SharedArena;
+use parallax::metadata::Metadata;
+
+const VIDEO: PadId = PadId(0);
+const AUDIO: PadId = PadId(1);
+
+fn fixture(name: &str) -> Vec<u8> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fmp4/h264");
+    std::fs::read(dir.join(name)).expect("fixture")
+}
+
+/// Everything a fragmented stream holds, as `FMp4Demux` reads it.
+fn read_back(bytes: &[u8]) -> (FMp4Demux, Vec<(PadId, Buffer)>) {
+    let mut demux = FMp4Demux::new();
+    let mut out: Vec<_> = demux.push(bytes).expect("demux").0.into_iter().collect();
+    out.extend(Demuxer::flush(&mut demux).expect("flush").0);
+    (demux, out)
+}
+
+/// ffmpeg's H.264 (with B-frames) + AAC fragments, as samples.
+fn source() -> (Vec<(PadId, Buffer)>, AdtsConfig) {
+    let mut bytes = fixture("init.mp4");
+    bytes.extend(fixture("seg0.m4s"));
+    bytes.extend(fixture("seg1.m4s"));
+    let (demux, samples) = read_back(&bytes);
+    let audio = demux
+        .audio_track()
+        .and_then(|t| t.audio_info.clone())
+        .expect("an audio track");
+    let config = AdtsConfig {
+        object_type: audio.object_type.expect("esds"),
+        frequency_index: audio.freq_index.expect("esds"),
+        channel_configuration: audio.channel_config.expect("esds"),
+    };
+    (samples, config)
+}
+
+/// Run `samples` through `mux`: its buffers, in order, EOS drained.
+fn mux_all(mut mux: FMp4Mux, samples: &[(PadId, Buffer)]) -> Vec<Buffer> {
+    let mut out = Vec::new();
+    for (pad, buffer) in samples {
+        out.extend(mux.mux(MuxerInput::new(*pad, buffer.clone())).expect("mux"));
+    }
+    while let Some(buffer) = mux.flush().expect("flush") {
+        out.push(buffer);
+    }
+    out
+}
+
+fn concat(buffers: &[Buffer]) -> Vec<u8> {
+    buffers.iter().flat_map(|b| b.as_bytes().to_vec()).collect()
+}
+
+fn on(samples: &[(PadId, Buffer)], pad: PadId) -> Vec<&Buffer> {
+    samples
+        .iter()
+        .filter(|(p, _)| *p == pad)
+        .map(|(_, b)| b)
+        .collect()
+}
+
+/// The whole stream comes back as it went in: every sample's bytes, its
+/// presentation and decode times, and which are keyframes — B-frames and
+/// all, so the composition offsets are exercised.
+#[test]
+fn a_stream_comes_back_sample_for_sample() {
+    let (samples, config) = source();
+    let out = mux_all(
+        FMp4Mux::new().with_video().with_audio(Some(config)),
+        &samples,
+    );
+
+    assert!(
+        out[0].metadata().flags.is_header(),
+        "the init segment first"
+    );
+    assert!(out[1..].iter().all(|b| !b.metadata().flags.is_header()));
+    assert!(
+        out[1..].iter().all(|b| b.metadata().is_keyframe()),
+        "with video, every fragment opens with a keyframe"
+    );
+
+    let (_, back) = read_back(&concat(&out));
+    // What ffprobe counts in the fixture (`packets.csv`).
+    assert_eq!(on(&samples, VIDEO).len(), 50);
+    assert_eq!(on(&samples, AUDIO).len(), 95);
+    for pad in [VIDEO, AUDIO] {
+        let (before, after) = (on(&samples, pad), on(&back, pad));
+        assert_eq!(before.len(), after.len(), "{pad:?}: every sample");
+        for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(a.as_bytes(), b.as_bytes(), "{pad:?} sample {i}: bytes");
+            let (a, b) = (a.metadata(), b.metadata());
+            assert_eq!(a.pts, b.pts, "{pad:?} sample {i}: pts");
+            assert_eq!(
+                a.effective_dts(),
+                b.effective_dts(),
+                "{pad:?} sample {i}: dts"
+            );
+            assert_eq!(a.is_keyframe(), b.is_keyframe(), "{pad:?} sample {i}: sync");
+        }
+    }
+}
+
+/// A buffer the muxer refuses leaves nothing behind (#411's review): a
+/// video access unit and a raw AAC unit, each stamped behind its track, are
+/// refused mid-stream, and the stream around them still comes back sample
+/// for sample — the refused bytes, left staged, would shift every later
+/// sample's.
+#[test]
+fn a_refused_buffer_leaves_nothing_behind() {
+    let (samples, config) = source();
+    let mut mux = FMp4Mux::new().with_video().with_audio(Some(config));
+    let mut out = Vec::new();
+    let (mut video, mut audio, mut refused) = (0, 0, 0);
+    for (pad, buffer) in &samples {
+        out.extend(mux.mux(MuxerInput::new(*pad, buffer.clone())).expect("mux"));
+        let count = if *pad == VIDEO {
+            &mut video
+        } else {
+            &mut audio
+        };
+        *count += 1;
+        if *count == 10 {
+            let mut behind = buffer.clone();
+            let meta = behind.metadata_mut();
+            meta.pts = ClockTime::ZERO;
+            meta.dts = ClockTime::ZERO;
+            let err = mux
+                .mux(MuxerInput::new(*pad, behind))
+                .expect_err("a decode time going back is refused");
+            assert!(err.to_string().contains("went back"), "{err}");
+            refused += 1;
+        }
+    }
+    while let Some(buffer) = mux.flush().expect("flush") {
+        out.push(buffer);
+    }
+    assert_eq!(refused, 2, "one of each");
+
+    let (_, back) = read_back(&concat(&out));
+    for pad in [VIDEO, AUDIO] {
+        let (before, after) = (on(&samples, pad), on(&back, pad));
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "{pad:?}: every sample, and no more"
+        );
+        for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(a.as_bytes(), b.as_bytes(), "{pad:?} sample {i}: bytes");
+            assert_eq!(
+                a.metadata().pts,
+                b.metadata().pts,
+                "{pad:?} sample {i}: pts"
+            );
+        }
+    }
+}
+
+/// A fragment ends at a keyframe once it holds the duration asked for: at
+/// every keyframe by default (the fixture's GOP is a second), at every
+/// other one when two seconds are asked for.
+#[test]
+fn fragments_end_at_keyframes_once_long_enough() {
+    let (samples, config) = source();
+    let keyframes = on(&samples, VIDEO)
+        .iter()
+        .filter(|b| b.metadata().is_keyframe())
+        .count();
+    assert!(keyframes >= 2, "the fixture has {keyframes} keyframes");
+
+    let every = mux_all(
+        FMp4Mux::new().with_video().with_audio(Some(config)),
+        &samples,
+    );
+    assert_eq!(every.len() - 1, keyframes, "a fragment per keyframe");
+
+    let fewer = mux_all(
+        FMp4Mux::new()
+            .with_video()
+            .with_audio(Some(config))
+            .with_fragment_duration(Duration::from_secs(5)),
+        &samples,
+    );
+    assert_eq!(fewer.len() - 1, 1, "five seconds: the whole fixture in one");
+
+    // A fragment's buffer says where it starts and how long it lasts.
+    let first = every[1].metadata();
+    let second = every[2].metadata();
+    assert_eq!(first.pts + first.duration, second.pts);
+}
+
+fn arena() -> SharedArena {
+    SharedArena::new(4096, 64).unwrap()
+}
+
+fn buffer(arena: &SharedArena, data: &[u8], pts: ClockTime) -> Buffer {
+    arena.reclaim();
+    let mut slot = arena.acquire().expect("a slot");
+    slot.data_mut()[..data.len()].copy_from_slice(data);
+    let mut meta = Metadata::default();
+    meta.pts = pts;
+    Buffer::new(MemoryHandle::with_len(slot, data.len()), meta)
+}
+
+/// ADTS says what it is: an audio-only muxer needs no configuration, takes
+/// a buffer holding several frames apart, and cuts by duration.
+#[test]
+fn adts_audio_describes_itself() {
+    let config = AdtsConfig {
+        object_type: 2,
+        frequency_index: 3, // 48 kHz
+        channel_configuration: 2,
+    };
+    let frame = |fill: u8| {
+        let payload = [fill; 20];
+        let mut f = config.header(payload.len()).unwrap().to_vec();
+        f.extend_from_slice(&payload);
+        f
+    };
+    let arena = arena();
+    let frame_ns = 1024 * 1_000_000_000 / 48_000;
+    let mut mux = FMp4Mux::new()
+        .with_audio(None)
+        .with_fragment_duration(Duration::from_millis(500));
+    let mut out = Vec::new();
+    // Two frames a buffer, for two seconds.
+    for i in 0..47u64 {
+        let mut two = frame(2 * i as u8);
+        two.extend(frame(2 * i as u8 + 1));
+        let pts = ClockTime::from_nanos(2 * i * frame_ns);
+        out.extend(
+            mux.mux(MuxerInput::new(PadId(0), buffer(&arena, &two, pts)))
+                .unwrap(),
+        );
+    }
+    while let Some(b) = mux.flush().unwrap() {
+        out.push(b);
+    }
+    assert!(out[0].metadata().flags.is_header());
+    assert!(
+        out.len() >= 4,
+        "half-second fragments of two seconds: {}",
+        out.len()
+    );
+
+    let mut demux = FMp4Demux::new();
+    let back: Vec<_> = demux.push(&concat(&out)).unwrap().0.into_iter().collect();
+    let info = demux
+        .audio_track()
+        .and_then(|t| t.audio_info.clone())
+        .unwrap();
+    assert_eq!(info.sample_rate, 48_000);
+    assert_eq!(info.channels, 2);
+    let back: Vec<_> = back
+        .iter()
+        .chain(Demuxer::flush(&mut demux).unwrap().0.iter())
+        .map(|(_, b)| b.clone())
+        .collect();
+    assert_eq!(back.len(), 94, "every frame, one sample each");
+    for (i, b) in back.iter().enumerate() {
+        assert_eq!(
+            b.as_bytes(),
+            [i as u8; 20],
+            "frame {i}: the payload, no header"
+        );
+    }
+}
+
+/// Raw AAC states nothing about itself: without a configuration it is an
+/// error that names both ways out.
+#[test]
+fn raw_aac_without_a_configuration_says_what_to_do() {
+    let arena = arena();
+    let mut mux = FMp4Mux::new().with_audio(None);
+    let err = mux
+        .mux(MuxerInput::new(
+            PadId(0),
+            buffer(&arena, &[0x21, 0x10, 0x05], ClockTime::ZERO),
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("with_audio") && err.contains("adts"), "{err}");
+}
+
+/// A stream cannot start mid-GOP: what comes before the first keyframe is
+/// dropped and counted, and the init segment waits for that keyframe.
+#[test]
+fn video_before_the_first_keyframe_is_dropped() {
+    let (samples, _) = source();
+    let video = on(&samples, VIDEO);
+    let second_gop = video
+        .iter()
+        .skip(1)
+        .position(|b| b.metadata().is_keyframe())
+        .expect("a second keyframe")
+        + 1;
+
+    let mut mux = FMp4Mux::new().with_video();
+    let mut out = Vec::new();
+    // Joined after the first keyframe.
+    for b in &video[1..] {
+        out.extend(mux.mux(MuxerInput::new(PadId(0), (*b).clone())).unwrap());
+    }
+    while let Some(b) = mux.flush().unwrap() {
+        out.push(b);
+    }
+    assert_eq!(mux.stats().before_keyframe, second_gop as u64 - 1);
+    let (_, back) = read_back(&concat(&out));
+    assert_eq!(back.len(), video.len() - second_gop);
+    assert!(back[0].1.metadata().is_keyframe());
+}
+
+/// A declared track that never says what it is does not hold the stream
+/// back past its end: the init segment goes out without it.
+#[test]
+fn a_silent_track_is_left_out_at_the_end() {
+    let (samples, _) = source();
+    let video: Vec<_> = samples
+        .iter()
+        .filter(|(p, _)| *p == VIDEO)
+        .cloned()
+        .collect();
+    let out = mux_all(FMp4Mux::new().with_video().with_audio(None), &video);
+    assert!(out[0].metadata().flags.is_header());
+    let (demux, back) = read_back(&concat(&out));
+    assert!(
+        demux.audio_track().is_none(),
+        "no audio track in the init segment"
+    );
+    assert_eq!(back.len(), video.len());
+}
+
+/// The pipeline #353 was filed for: test video, encoded, muxed and written
+/// as DASH. Every segment on disk is then read **on its own** after the
+/// init segment — the way a player that joins there reads it — and decoded.
+#[cfg(feature = "h264")]
+mod dash {
+    use super::*;
+    use parallax::converters::PixelFormat;
+    use parallax::element::{Element, Snk};
+    use parallax::elements::VideoTestSrc;
+    use parallax::elements::codec::{H264Decoder, H264Encoder, H264EncoderConfig};
+    use parallax::elements::streaming::{
+        DashAdaptationSet, DashConfig, DashRepresentation, DashSink,
+    };
+    use parallax::elements::transform::VideoConvertElement;
+    use parallax::pipeline::Pipeline;
+
+    const FPS: u32 = 25;
+    const SECONDS: u64 = 4;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_encoder_through_the_muxer_into_dash_plays_from_every_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DashConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 2.0,
+            segment_window: 0,
+            adaptation_sets: vec![
+                DashAdaptationSet::video(0, "avc1.42c01e")
+                    .with_representation(DashRepresentation::video("v", 500_000, 160, 120)),
+            ],
+            ..DashConfig::default()
+        };
+
+        let src = VideoTestSrc::new()
+            .with_resolution(160, 120)
+            .with_framerate(FPS, 1)
+            .with_num_frames(SECONDS * u64::from(FPS));
+        let convert = VideoConvertElement::new().with_output_format(PixelFormat::I420);
+        let mut encoder_config = H264EncoderConfig::new()
+            .bitrate(300_000)
+            .keyframe_interval(FPS);
+        encoder_config.scene_change_detect = false;
+        let encoder = H264Encoder::new(encoder_config).unwrap();
+
+        let mut pipeline = Pipeline::new();
+        let s = pipeline.add_source("src", src);
+        let c = pipeline.add_filter("convert", convert);
+        let e = pipeline.add_filter("enc", encoder);
+        let m = pipeline.add_muxer("mux", FMp4Mux::new().with_video());
+        let k = pipeline.add_element("dash", Snk(DashSink::new(config).unwrap()));
+        pipeline.link(s, c).unwrap();
+        pipeline.link(c, e).unwrap();
+        pipeline.link_pads(e, "src", m, "video_0").unwrap();
+        pipeline.link(m, k).unwrap();
+        pipeline.run().await.unwrap();
+
+        let init = std::fs::read(dir.path().join("init.mp4")).expect("an init segment");
+        let mut segments: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "m4s"))
+            .collect();
+        segments.sort();
+        assert_eq!(segments.len(), 2, "four seconds in two-second segments");
+
+        // The manifest names the files that are there: its initialization
+        // segment, and its media template at each segment's number.
+        let manifest = std::fs::read_to_string(dir.path().join("manifest.mpd")).unwrap();
+        assert!(
+            manifest.contains(r#"initialization="init.mp4""#),
+            "{manifest}"
+        );
+        let template = manifest
+            .split(r#"media=""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("a media template");
+        for (n, segment) in segments.iter().enumerate() {
+            let named = template.replace("$Number%06d$", &format!("{:06}", n + 1));
+            assert_eq!(
+                segment.file_name().unwrap().to_str(),
+                Some(named.as_str()),
+                "the manifest's segment {} is the file on disk",
+                n + 1
+            );
+        }
+
+        let mut frames = 0;
+        for segment in &segments {
+            let mut bytes = init.clone();
+            bytes.extend(std::fs::read(segment).unwrap());
+            let (_, samples) = read_back(&bytes);
+            assert!(
+                samples[0].1.metadata().is_keyframe(),
+                "{}: opens with a keyframe",
+                segment.display()
+            );
+            // A decoder that has seen nothing else decodes all of it.
+            let mut decoder = H264Decoder::new().unwrap();
+            let mut pictures = 0;
+            for (_, sample) in &samples {
+                if let Some(picture) = decoder.process(sample.clone()).unwrap() {
+                    assert_eq!(picture.metadata().video_dims(), Some((160, 120)));
+                    pictures += 1;
+                }
+            }
+            while let Some(picture) = decoder.flush().unwrap() {
+                assert_eq!(picture.metadata().video_dims(), Some((160, 120)));
+                pictures += 1;
+            }
+            assert_eq!(
+                pictures,
+                samples.len(),
+                "{}: every frame decodes",
+                segment.display()
+            );
+            frames += samples.len();
+            if let Some(keep) = std::env::var_os("FMP4_DASH_KEEP") {
+                let keep = std::path::PathBuf::from(keep);
+                std::fs::create_dir_all(&keep).unwrap();
+                std::fs::copy(dir.path().join("init.mp4"), keep.join("init.mp4")).unwrap();
+                std::fs::copy(segment, keep.join(segment.file_name().unwrap())).unwrap();
+            }
+        }
+        assert_eq!(
+            frames,
+            (SECONDS * u64::from(FPS)) as usize,
+            "every frame, once"
+        );
+    }
+}
+
+/// Synthetic H.264 access units, 25 a second, a keyframe (with SPS and PPS)
+/// every second: enough for the muxer, which reads NAL headers, not slices.
+fn synthetic_video(arena: &SharedArena, n: u64) -> Buffer {
+    let key = n.is_multiple_of(25);
+    let mut au: Vec<u8> = Vec::new();
+    if key {
+        au.extend([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0xab]);
+        au.extend([0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
+        au.extend([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
+    } else {
+        au.extend([0, 0, 0, 1, 0x41, 0x9a, 0x02, n as u8]);
+    }
+    let mut buffer = buffer(arena, &au, ClockTime::from_millis(n * 40));
+    let meta = buffer.metadata_mut();
+    meta.set_coded_video_dims(parallax::format::VideoCodec::H264, 64, 64);
+    if key {
+        *meta = meta.clone().keyframe();
+    }
+    buffer
+}
+
+/// A declared track that stays silent while the other plays does not hold
+/// the stream back for the whole run: ten seconds in, the init segment goes
+/// out without it, and fragments follow.
+#[test]
+fn a_silent_track_holds_the_stream_back_ten_seconds_at_most() {
+    let arena = arena();
+    let mut mux = FMp4Mux::new().with_video().with_audio(None);
+    let mut first = None;
+    let mut out = Vec::new();
+    for n in 0..15 * 25 {
+        if let Some(b) = mux
+            .mux(MuxerInput::new(VIDEO, synthetic_video(&arena, n)))
+            .unwrap()
+        {
+            first.get_or_insert(n);
+            out.push(b.as_bytes().to_vec());
+        }
+    }
+    let first = first.expect("the init segment before the end of the stream");
+    assert!(
+        (250..=260).contains(&first),
+        "the init segment went out at access unit {first}: ten seconds in"
+    );
+    assert!(out.len() > 2, "and fragments after it: {}", out.len());
+    let mut demux = FMp4Demux::new();
+    demux.push(&out.concat()).unwrap();
+    assert!(demux.audio_track().is_none());
+}
+
+/// An audio buffer with no timestamp starts where the one before ended.
+#[test]
+fn unstamped_audio_continues_the_count() {
+    let config = AdtsConfig {
+        object_type: 2,
+        frequency_index: 4, // 44.1 kHz
+        channel_configuration: 1,
+    };
+    let arena = arena();
+    let mut mux = FMp4Mux::new()
+        .with_audio(Some(config))
+        .with_fragment_duration(Duration::from_secs(10));
+    let mut out = Vec::new();
+    for n in 0..10u8 {
+        let mut b = buffer(&arena, &[n; 12], ClockTime::NONE);
+        b.metadata_mut().pts = ClockTime::NONE;
+        out.extend(mux.mux(MuxerInput::new(PadId(0), b)).unwrap());
+    }
+    while let Some(b) = mux.flush().unwrap() {
+        out.push(b);
+    }
+    let (_, back) = read_back(&concat(&out));
+    let pts: Vec<_> = back.iter().map(|(_, b)| b.metadata().pts.nanos()).collect();
+    assert_eq!(pts.len(), 10);
+    for (i, at) in pts.iter().enumerate() {
+        let expected = i as u64 * 1024 * 1_000_000_000 / 44_100;
+        assert!(
+            at.abs_diff(expected) <= 1,
+            "frame {i} at {at}, not {expected}"
+        );
+    }
+}
+
+/// The same with ADTS, several frames to a buffer: each frame a frame
+/// after the one before, and the last one as long as its header says.
+#[test]
+fn unstamped_adts_continues_the_count() {
+    let config = AdtsConfig {
+        object_type: 2,
+        frequency_index: 4, // 44.1 kHz
+        channel_configuration: 1,
+    };
+    let frame = |fill: u8| {
+        let mut f = config.header(12).unwrap().to_vec();
+        f.extend_from_slice(&[fill; 12]);
+        f
+    };
+    let arena = arena();
+    let mut mux = FMp4Mux::new()
+        .with_audio(None)
+        .with_fragment_duration(Duration::from_secs(10));
+    let mut out = Vec::new();
+    for n in 0..5u8 {
+        let mut three = frame(3 * n);
+        three.extend(frame(3 * n + 1));
+        three.extend(frame(3 * n + 2));
+        let mut b = buffer(&arena, &three, ClockTime::NONE);
+        b.metadata_mut().pts = ClockTime::NONE;
+        out.extend(mux.mux(MuxerInput::new(PadId(0), b)).unwrap());
+    }
+    while let Some(b) = mux.flush().unwrap() {
+        out.push(b);
+    }
+    let (_, back) = read_back(&concat(&out));
+    assert_eq!(back.len(), 15);
+    for (i, (_, b)) in back.iter().enumerate() {
+        let expected = i as u64 * 1024 * 1_000_000_000 / 44_100;
+        let at = b.metadata().pts.nanos();
+        assert!(
+            at.abs_diff(expected) <= 1,
+            "frame {i} at {at}, not {expected}"
+        );
+        let length = b.metadata().duration.nanos();
+        assert!(
+            length.abs_diff(1024 * 1_000_000_000 / 44_100) <= 1,
+            "frame {i} lasts {length}"
+        );
+    }
+}

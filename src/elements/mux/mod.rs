@@ -3,6 +3,8 @@
 //! - `Mp4Mux`: MP4/MOV container muxer (requires `mp4-demux` feature)
 //! - `TsMux`: MPEG Transport Stream muxer (requires `mpeg-ts` feature)
 //! - `TsMuxElement`: Pipeline-ready TS muxer element (requires `mpeg-ts` feature)
+//! - `FMp4Mux`: fragmented-MP4 muxer element — an init segment, then `moof` +
+//!   `mdat` fragments (requires `mp4-demux` feature)
 //!
 //! # Muxer Elements
 //!
@@ -24,6 +26,9 @@
 //! ```
 
 #[cfg(feature = "mp4-demux")]
+mod fmp4;
+
+#[cfg(feature = "mp4-demux")]
 mod mp4;
 
 #[cfg(feature = "mpeg-ts")]
@@ -31,6 +36,9 @@ mod mpegts;
 
 #[cfg(feature = "mpeg-ts")]
 mod ts_element;
+
+#[cfg(feature = "mp4-demux")]
+pub use fmp4::{FMp4Mux, FMp4MuxStats};
 
 #[cfg(feature = "mp4-demux")]
 pub use mp4::{

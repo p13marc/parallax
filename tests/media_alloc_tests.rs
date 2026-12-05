@@ -815,6 +815,31 @@ mod heap_share {
         measured.within(super::PAYLOAD_FREE, "");
     }
 
+    /// A fragment is copied into its slot from staging buffers that keep
+    /// their capacity, and a moof built in a kept `Vec`: in steady state the
+    /// muxer asks the heap for nothing per fragment (#353).
+    #[cfg(feature = "mp4-demux")]
+    #[test]
+    fn fmp4_mux_heap_share() {
+        use parallax::element::{Muxer, MuxerInput, PadId};
+        use parallax::elements::FMp4Mux;
+        use parallax::format::VideoCodec;
+
+        let mut units = access_units(200);
+        for unit in &mut units {
+            unit.metadata_mut()
+                .set_coded_video_dims(VideoCodec::H264, 640, 360);
+        }
+        let mut mux = FMp4Mux::new().with_video();
+        // Two fragments to warm: the init segment, and the staging buffers
+        // grown to a fragment's size.
+        let measured = steady("FMp4Mux", units, 60, |unit| {
+            one(mux.mux(MuxerInput::new(PadId(0), unit)).unwrap())
+        });
+        assert!(measured.buffers >= 5, "{} fragments", measured.buffers);
+        measured.within(super::PAYLOAD_FREE, "");
+    }
+
     #[cfg(feature = "mpeg-ts")]
     #[test]
     fn ts_demux_heap_share() {

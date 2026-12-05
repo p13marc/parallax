@@ -227,8 +227,8 @@ pub use demux::{MkvAudioInfo, MkvCodec, MkvDemux, MkvTrack, MkvTrackType, MkvVid
 // Mux
 #[cfg(feature = "mp4-demux")]
 pub use mux::{
-    AudioCodecConfig, Mp4AudioTrackConfig, Mp4Mux, Mp4MuxConfig, Mp4MuxStats, Mp4VideoTrackConfig,
-    VideoCodecConfig,
+    AudioCodecConfig, FMp4Mux, FMp4MuxStats, Mp4AudioTrackConfig, Mp4Mux, Mp4MuxConfig,
+    Mp4MuxStats, Mp4VideoTrackConfig, VideoCodecConfig,
 };
 
 #[cfg(feature = "mpeg-ts")]

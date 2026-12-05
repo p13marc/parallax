@@ -1025,7 +1025,7 @@ enum Framing {
 /// nothing left over. A raw unit takes its header from the track's
 /// configuration, or is refused: see [`TsMux::write_unit_into`].
 fn adts_header(track: &TsMuxTrack, data: &[u8]) -> Result<Option<[u8; adts::HEADER_LEN]>> {
-    if track.stream_type != TsMuxStreamType::AacAdts || is_adts(data) {
+    if track.stream_type != TsMuxStreamType::AacAdts || adts::is_whole_frames(data) {
         return Ok(None);
     }
     let Some(config) = track.aac_config else {
@@ -1045,17 +1045,6 @@ fn adts_header(track: &TsMuxTrack, data: &[u8]) -> Result<Option<[u8; adts::HEAD
             data.len()
         ))
     })
-}
-
-/// Whether `data` is one or more whole ADTS frames and nothing else.
-///
-/// A raw access unit cannot pass for one by accident: it would have to open
-/// with twelve set bits, a valid header after them, and its length would
-/// have to come out at exactly the header's frame length.
-fn is_adts(data: &[u8]) -> bool {
-    let mut frames = adts::frames(data);
-    let whole = frames.by_ref().count();
-    whole > 0 && frames.remainder().is_empty()
 }
 
 /// Per-access-unit signalling for [`TsMux::write_pes_with`].

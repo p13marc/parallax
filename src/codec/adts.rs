@@ -277,6 +277,18 @@ impl<'a> Iterator for AdtsFrames<'a> {
     }
 }
 
+/// Whether `data` is one or more whole ADTS frames and nothing else — how a
+/// muxer tells ADTS from a raw access unit.
+///
+/// A raw access unit cannot pass for one by accident: it would have to open
+/// with twelve set bits, a valid header after them, and its length would
+/// have to come out at exactly the header's frame length.
+pub fn is_whole_frames(data: &[u8]) -> bool {
+    let mut frames = frames(data);
+    let whole = frames.by_ref().count();
+    whole > 0 && frames.remainder().is_empty()
+}
+
 /// Offset of the first plausible ADTS header in `data`.
 ///
 /// A syncword alone is twelve set bits, which compressed audio produces by

@@ -531,7 +531,8 @@ impl DashSink {
         st.push_attribute(("initialization", self.config.init_segment_name.as_str()));
         st.push_attribute((
             "media",
-            format!("{}$Number%06d$.m4s", self.config.segment_prefix).as_str(),
+            // The name `SegmentWriter` gives each file: `{prefix}_{:06}.m4s`.
+            format!("{}_$Number%06d$.m4s", self.config.segment_prefix).as_str(),
         ));
         st.push_attribute(("startNumber", "1"));
 
