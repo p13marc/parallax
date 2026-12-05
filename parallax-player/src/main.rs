@@ -15,6 +15,7 @@ mod headless;
 mod inhibit;
 mod instance;
 mod location;
+mod mpris;
 mod playlist;
 mod recent;
 mod settings;
@@ -638,6 +639,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     inhibit::start(&bus_runtime);
+    mpris::start(&bus_runtime);
     let saved = settings::load();
     let window_size = saved
         .window
@@ -831,6 +833,8 @@ enum Message {
     /// Answer the resume prompt: from where it was left (`true`), or from the
     /// start.
     Resume(bool),
+    /// The desktop's media controls asked for this (#318).
+    Remote(mpris::Command),
     /// Quit.
     Quit,
 }
@@ -1003,6 +1007,13 @@ struct Player {
 
     /// When to quit, for `--exit-after`.
     deadline: Option<Instant>,
+
+    /// Which file is open, as a serial that changes with each one built —
+    /// the media controls' track id (#318).
+    track_serial: u64,
+    /// How many seeks have landed, and the last one's target in
+    /// microseconds: each landing is a `Seeked` for the media controls.
+    seeks_landed: (u64, i64),
 }
 
 impl Player {
@@ -1073,6 +1084,8 @@ impl Player {
             deadline: args
                 .exit_after
                 .map(|s| Instant::now() + Duration::from_secs(s)),
+            track_serial: 0,
+            seeks_landed: (0, 0),
         };
         // `--sub` goes through the same routing as a dropped `.srt`: it
         // attaches to the first film on the command line.
@@ -1464,7 +1477,172 @@ impl Player {
         let task = self.handle(message);
         self.refresh_chrome();
         inhibit::want(self.keeps_screen_awake());
+        let position_us = self
+            .position
+            .to_option()
+            .map_or(0, |p| (p.nanos() / 1000) as i64);
+        mpris::publish(self.remote_state(), position_us);
         task
+    }
+
+    /// What the desktop's media controls are shown (#318).
+    fn remote_state(&self) -> mpris::State {
+        use mpris::Status;
+        let length_us = self
+            .duration()
+            .to_option()
+            .map(|d| (d.nanos() / 1000) as i64);
+        let track = self.engine.as_ref().map(|engine| mpris::Track {
+            id: self.track_serial,
+            title: self.media_title(),
+            url: remote_url(&engine.source.location),
+            length_us,
+        });
+        let status = match &self.engine {
+            None => Status::Stopped,
+            Some(_) if self.ended => Status::Stopped,
+            Some(_) if self.paused || self.resume_offer.is_some() => Status::Paused,
+            Some(_) => Status::Playing,
+        };
+        let slowest = SPEEDS.iter().copied().fold(f64::INFINITY, f64::min);
+        let fastest = SPEEDS.iter().copied().fold(0.0, f64::max);
+        mpris::State {
+            status,
+            track,
+            volume: f64::from(volume_factor(self.muted, self.volume_db)),
+            rate: self.speed,
+            rates: (slowest, fastest),
+            repeat: self.playlist.repeat,
+            can_next: self.playlist.next().is_some(),
+            can_previous: self.playlist.previous().is_some(),
+            can_seek: self.engine.is_some() && !self.live(),
+            fullscreen: self.fullscreen,
+            seeked: self.seeks_landed,
+        }
+    }
+
+    /// What the desktop's media controls asked (#318): the player's own
+    /// gesture where it has one, so a remote press and a key press cannot
+    /// mean different things.
+    fn remote(&mut self, command: mpris::Command) -> Task<Message> {
+        use mpris::Command;
+        let open = self.engine.is_some();
+        let playing = open && !self.paused && !self.ended && self.resume_offer.is_none();
+        match command {
+            Command::Raise => self.handle(Message::Raise),
+            Command::Quit => self.handle(Message::Quit),
+            Command::PlayPause => self.handle(Message::TogglePause),
+            Command::Play if open && !playing => self.handle(Message::TogglePause),
+            // Nothing open, but something chosen and between files: open it.
+            Command::Play if !open && matches!(self.stage, Stage::Idle) => {
+                match self.playlist.current() {
+                    Some(index) => self.open(index),
+                    None => Task::none(),
+                }
+            }
+            Command::Pause if playing => self.handle(Message::TogglePause),
+            Command::Play | Command::Pause => Task::none(),
+            // Paused at the start: the player has no state between that and
+            // closing the file, and closing it would lose the playlist's
+            // place.
+            Command::Stop => {
+                let paused = if playing {
+                    self.handle(Message::TogglePause)
+                } else {
+                    Task::none()
+                };
+                if open && !self.ended && !self.live() {
+                    self.resume_offer = None;
+                    self.aim(0);
+                }
+                paused
+            }
+            Command::Next => self.handle(Message::Next),
+            Command::Previous => self.handle(Message::Previous),
+            Command::Seek(offset_us) => self.remote_seek(offset_us.saturating_mul(1000)),
+            Command::SetPosition { track, at_us } => {
+                let current = open.then(|| mpris::track_path(self.track_serial));
+                let length_us = self
+                    .duration()
+                    .to_option()
+                    .map(|d| (d.nanos() / 1000) as i64);
+                // An answer about a track that is no longer playing, or a
+                // position it does not have, is ignored, as the
+                // specification asks.
+                let Some(at_ns) = remote_position_ns(at_us) else {
+                    return Task::none();
+                };
+                if current.as_deref() != Some(track.as_str())
+                    || self.live()
+                    || length_us.is_some_and(|length| at_us > length)
+                {
+                    return Task::none();
+                }
+                self.resume_offer = None;
+                self.aim(at_ns);
+                self.restart_if_ended(true)
+            }
+            Command::OpenUri(uri) => match Location::of_uri(&uri) {
+                Some(location) => self.handle(Message::Open(vec![location])),
+                None => {
+                    self.note(Level::Warning, format!("cannot open {uri}"));
+                    Task::none()
+                }
+            },
+            // Nothing on the bus is checked before it arrives, and a NaN
+            // passes every comparison and every clamp.
+            Command::Volume(volume) if !volume.is_finite() => Task::none(),
+            Command::Rate(rate) if !rate.is_finite() => Task::none(),
+            Command::Volume(volume) => {
+                if volume <= 0.0 {
+                    self.muted = true;
+                } else {
+                    self.volume_db = (20.0 * volume.log10()).clamp(-40.0, 6.0) as f32;
+                    self.muted = false;
+                }
+                self.apply_volume();
+                Task::none()
+            }
+            // Zero is a pause, by the specification.
+            Command::Rate(rate) if rate <= 0.0 => {
+                if playing {
+                    self.handle(Message::TogglePause)
+                } else {
+                    Task::none()
+                }
+            }
+            Command::Rate(rate) => {
+                let (slowest, fastest) = self.remote_state().rates;
+                self.handle(Message::SpeedTo(rate.clamp(slowest, fastest)))
+            }
+            Command::Loop(repeat) => {
+                self.playlist.repeat = repeat;
+                self.sync_loop();
+                Task::none()
+            }
+            Command::Fullscreen(on) if on != self.fullscreen => {
+                self.handle(Message::ToggleFullscreen)
+            }
+            Command::Fullscreen(_) => Task::none(),
+        }
+    }
+
+    /// A media control's relative seek (#318): what an arrow key does, at
+    /// any offset — and past the end it is the next file, as the
+    /// specification has it.
+    fn remote_seek(&mut self, offset_ns: i64) -> Task<Message> {
+        if self.engine.is_none() {
+            return Task::none();
+        }
+        if !self.live()
+            && let Some(total) = self.duration().to_option()
+            && self.seek_origin_ns().saturating_add(offset_ns) >= total.nanos() as i64
+        {
+            return self.handle(Message::Next);
+        }
+        self.resume_offer = None;
+        self.seek_relative_ns(offset_ns);
+        self.restart_if_ended(true)
     }
 
     /// Whether a film is actually playing: not paused, not waiting on the
@@ -1983,6 +2161,7 @@ impl Player {
             // Best effort: Wayland compositors refuse focus to a window that
             // asks for it unprompted, and show it as wanting attention.
             Message::Raise => iced::window::latest().and_then(iced::window::gain_focus),
+            Message::Remote(command) => self.remote(command),
             Message::ToggleShortcuts => {
                 self.activity();
                 self.show_shortcuts = !self.show_shortcuts;
@@ -2186,6 +2365,7 @@ impl Player {
                 }
                 self.apply_volume_to(&engine);
                 self.engine = Some(engine);
+                self.track_serial += 1;
                 self.stage = Stage::Playing;
                 // Previews are for *this* file now. Nothing is opened here —
                 // the second demuxer costs another index parse, and a file
@@ -2442,9 +2622,12 @@ impl Player {
         for message in &messages {
             match &message.kind {
                 MessageKind::SeekDone { seqnum, .. } => {
-                    if self.seek.in_flight.map(|(s, _)| s) == Some(*seqnum) {
+                    if let Some((sent, target)) = self.seek.in_flight
+                        && sent == *seqnum
+                    {
                         self.seek.in_flight = None;
                         self.seek.sent = None;
+                        self.seeks_landed = (self.seeks_landed.0 + 1, (target / 1000) as i64);
                     }
                     if self.resume_after.map(|(s, _)| s) == Some(*seqnum) {
                         resumed = true;
@@ -2627,27 +2810,35 @@ impl Player {
     }
 
     fn seek_relative(&mut self, secs: i64) {
+        self.seek_relative_ns(secs.saturating_mul(1_000_000_000));
+    }
+
+    /// Where a relative seek counts from: where the last press aimed, not
+    /// `position()` — until the seek's Segment lands that still reports the
+    /// old position, so a second press would walk from there and undo the
+    /// first.
+    fn seek_origin_ns(&self) -> i64 {
+        self.seek.target().map(|t| t as i64).unwrap_or_else(|| {
+            self.position
+                .to_option()
+                .map(|p| p.nanos() as i64)
+                .unwrap_or(0)
+        })
+    }
+
+    fn seek_relative_ns(&mut self, offset_ns: i64) {
         if self.live() {
             // Forwards on a live stream there is one place to go: where
             // the broadcast is now. Backwards there is none — the window
             // behind is the origin's, and it is seconds long.
-            if secs > 0 {
+            if offset_ns > 0 {
                 self.go_live();
             } else {
                 self.refuse_live("it cannot be wound back");
             }
             return;
         }
-        // From where the last press aimed, not from `position()`: until the
-        // seek's Segment lands that still reports the old position, so a
-        // second press would walk from there and undo the first.
-        let from = self.seek.target().map(|t| t as i64).unwrap_or_else(|| {
-            self.position
-                .to_option()
-                .map(|p| p.nanos() as i64)
-                .unwrap_or(0)
-        });
-        let mut target = (from + secs * 1_000_000_000).max(0);
+        let mut target = self.seek_origin_ns().saturating_add(offset_ns).max(0);
         // A duration of NONE means *unknown* (MKV with no Segment Duration),
         // not an empty file — clamping against zero sends every seek to the
         // start.
@@ -2968,6 +3159,8 @@ impl Player {
                 instance::Request::Activate => Message::Raise,
             }),
         );
+        // The desktop's media controls (#318). Ends at once without a bus.
+        subs.push(Subscription::run(mpris::commands).map(Message::Remote));
         Subscription::batch(subs)
     }
 }
@@ -3027,8 +3220,43 @@ fn shortcut(key: &Key) -> Option<Message> {
             _ => None,
         },
         Key::Named(Named::F1) => Some(Message::ToggleShortcuts),
+        // Media keys reach the focused window on some desktops; on others
+        // the desktop takes them and they arrive over MPRIS (#318), as the
+        // same commands.
+        Key::Named(Named::MediaPlayPause) => Some(Message::TogglePause),
+        Key::Named(Named::MediaPlay) => Some(Message::Remote(mpris::Command::Play)),
+        Key::Named(Named::MediaPause) => Some(Message::Remote(mpris::Command::Pause)),
+        Key::Named(Named::MediaStop) => Some(Message::Remote(mpris::Command::Stop)),
+        Key::Named(Named::MediaTrackNext) => Some(Message::Next),
+        Key::Named(Named::MediaTrackPrevious) => Some(Message::Previous),
+        Key::Named(Named::MediaFastForward) => Some(Message::SeekBy(10)),
+        Key::Named(Named::MediaRewind) => Some(Message::SeekBy(-10)),
         _ => None,
     }
+}
+
+/// `xesam:url` for what is playing: a file's URI, or the address as it was
+/// opened — unless it carries a user and password or a query. The bus is
+/// readable by anything in the session, and a signed address keeps its
+/// token in the query; a query cannot be told apart from one that holds
+/// only an id, so no address with one is published. (A YouTube address is
+/// opened as `youtube.com/…`; the googlevideo one, credentials in its path,
+/// is never the one opened.)
+fn remote_url(location: &Location) -> Option<String> {
+    match location {
+        Location::File(path) => Some(instance::file_uri(path)),
+        Location::Url(url) => {
+            let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            (!authority.contains('@') && !url.contains('?')).then(|| url.clone())
+        }
+    }
+}
+
+/// An MPRIS position (µs, signed, off the bus) as nanoseconds, or `None`
+/// for one before the start or past what the player's clock can name.
+fn remote_position_ns(at_us: i64) -> Option<u64> {
+    u64::try_from(at_us).ok()?.checked_mul(1000)
 }
 
 /// The key map, with the one binding that needs a modifier: Shift+F10, the
@@ -3571,6 +3799,225 @@ mod tests {
         player.engine = Some(Engine::build(probed, &options).expect("the pipeline builds"));
         player.stage = Stage::Playing;
         player
+    }
+
+    /// A player playing the H.264/AAC fixture file, as a freshly opened file
+    /// is: its track serial taken, nothing seeked yet.
+    fn playing_file() -> Player {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_h264_aac.mkv");
+        let probed = engine::probe(&path).expect("the fixture probes");
+        let options = Options {
+            hwdec: engine::HwDec::Off,
+            audio: false,
+            sync: false,
+            ..Options::default()
+        };
+        let mut player = idle_player();
+        player.playlist.extend([Location::File(path)]);
+        player.playlist.select(0);
+        player.engine = Some(Engine::build(probed, &options).expect("the pipeline builds"));
+        player.stage = Stage::Playing;
+        player.track_serial = 1;
+        player
+    }
+
+    /// What the desktop's media controls are shown (#318): nothing, then the
+    /// file — its name, where it is, how long, and that it can be moved in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_media_controls_are_shown_what_is_open() {
+        let idle = idle_player().remote_state();
+        assert_eq!(idle.status, mpris::Status::Stopped);
+        assert_eq!(idle.track, None);
+        assert!(!idle.can_seek && !idle.can_next && !idle.can_previous);
+        assert_eq!(idle.rates, (0.5, 2.0), "the slowest and fastest of SPEEDS");
+
+        let mut player = playing_file();
+        let state = player.remote_state();
+        assert_eq!(state.status, mpris::Status::Playing);
+        let track = state.track.expect("a track");
+        assert_eq!(track.id, 1);
+        assert_eq!(track.title, "tiny_h264_aac");
+        assert!(
+            track
+                .url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("file:///")
+                    && u.ends_with("/tests/fixtures/tiny_h264_aac.mkv")),
+            "{:?}",
+            track.url
+        );
+        // What the container states: a little over its two seconds.
+        assert_eq!(
+            track.length_us,
+            Some((player.duration().nanos() / 1000) as i64)
+        );
+        assert!(
+            track
+                .length_us
+                .is_some_and(|l| (2_000_000..2_100_000).contains(&l))
+        );
+        assert!(state.can_seek);
+
+        player.paused = true;
+        assert_eq!(player.remote_state().status, mpris::Status::Paused);
+        player.ended = true;
+        assert_eq!(player.remote_state().status, mpris::Status::Stopped);
+    }
+
+    /// A position is for the track it names: an answer about another one is
+    /// ignored, as is a position past the end (#318).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_position_moves_only_the_track_it_names() {
+        let mut player = playing_file();
+        let at = |track: u64, at_us: i64| {
+            Message::Remote(mpris::Command::SetPosition {
+                track: mpris::track_path(track),
+                at_us,
+            })
+        };
+        let _ = player.update(at(2, 500_000));
+        assert_eq!(player.seek.target(), None, "another track's position");
+        let _ = player.update(at(1, 3_000_000));
+        assert_eq!(player.seek.target(), None, "past the end");
+        let _ = player.update(at(1, -1));
+        assert_eq!(player.seek.target(), None, "before the start");
+        let _ = player.update(at(1, 500_000));
+        assert_eq!(player.seek.target(), Some(500_000_000));
+
+        // A relative seek is the arrow keys' at any offset.
+        let _ = player.update(Message::Remote(mpris::Command::Seek(250_000)));
+        assert_eq!(player.seek.target(), Some(750_000_000));
+    }
+
+    /// Volume over the bus is linear, the player's is in dB: the two must
+    /// name the same level, and zero is a mute (#318).
+    #[test]
+    fn a_remote_volume_is_the_players_volume() {
+        let mut player = idle_player();
+        let _ = player.update(Message::Remote(mpris::Command::Volume(0.5)));
+        assert!(
+            (player.volume_db - -6.0206).abs() < 1e-3,
+            "{}",
+            player.volume_db
+        );
+        assert!(!player.muted);
+        assert!((player.remote_state().volume - 0.5).abs() < 1e-6);
+
+        let _ = player.update(Message::Remote(mpris::Command::Volume(0.0)));
+        assert!(player.muted);
+        assert_eq!(player.remote_state().volume, 0.0);
+        assert!(
+            (player.volume_db - -6.0206).abs() < 1e-3,
+            "a mute keeps the level"
+        );
+
+        // Past the player's range is held at its top.
+        let _ = player.update(Message::Remote(mpris::Command::Volume(10.0)));
+        assert_eq!(player.volume_db, 6.0);
+        assert!(!player.muted);
+
+        // A value that is not a number is not a volume.
+        for volume in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let _ = player.update(Message::Remote(mpris::Command::Volume(volume)));
+            assert_eq!(player.volume_db, 6.0, "{volume}");
+            assert!(!player.muted, "{volume}");
+        }
+    }
+
+    /// Nor is it a rate, a position or anything else the bus can send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_bus_sends_is_checked_before_it_is_used() {
+        let mut player = playing_file();
+        let before = player.notices.len();
+        for rate in [f64::NAN, f64::INFINITY] {
+            let _ = player.update(Message::Remote(mpris::Command::Rate(rate)));
+            assert_eq!(player.speed, 1.0, "{rate}");
+        }
+        assert_eq!(player.notices.len(), before, "nothing was tried");
+
+        assert_eq!(remote_position_ns(500_000), Some(500_000_000));
+        assert_eq!(remote_position_ns(-1), None);
+        assert_eq!(remote_position_ns(i64::MAX), None, "past the clock");
+        let _ = player.update(Message::Remote(mpris::Command::SetPosition {
+            track: mpris::track_path(1),
+            at_us: i64::MAX,
+        }));
+        assert_eq!(player.seek.target(), None);
+    }
+
+    #[test]
+    fn the_remote_loop_status_is_the_repeat_mode() {
+        let mut player = idle_player();
+        use playlist::Repeat;
+        for repeat in [Repeat::One, Repeat::All, Repeat::Off] {
+            let _ = player.update(Message::Remote(mpris::Command::Loop(repeat)));
+            assert_eq!(player.playlist.repeat, repeat);
+            assert_eq!(player.remote_state().repeat, repeat);
+        }
+    }
+
+    /// An address goes on the bus as opened — unless it carries a user and
+    /// password.
+    #[test]
+    fn credentials_stay_off_the_bus() {
+        assert_eq!(
+            remote_url(&Location::Url("https://twitch.tv/somebody".into())).as_deref(),
+            Some("https://twitch.tv/somebody")
+        );
+        assert_eq!(
+            remote_url(&Location::Url(
+                "https://me:secret@cdn.example/live.m3u8".into()
+            )),
+            None
+        );
+        // An `@` further along is not a user.
+        assert!(remote_url(&Location::Url("https://example.com/@channel/live".into())).is_some());
+        // A query may be a token: none goes out.
+        assert_eq!(
+            remote_url(&Location::Url(
+                "https://cdn.example/live.m3u8?token=x".into()
+            )),
+            None
+        );
+        assert_eq!(
+            remote_url(&Location::File(PathBuf::from("/films/a b.mkv"))).as_deref(),
+            Some("file:///films/a%20b.mkv")
+        );
+    }
+
+    #[test]
+    fn the_media_keys_are_the_transport() {
+        let key = |named| shortcut(&Key::Named(named));
+        assert!(matches!(
+            key(Named::MediaPlayPause),
+            Some(Message::TogglePause)
+        ));
+        assert!(matches!(
+            key(Named::MediaPlay),
+            Some(Message::Remote(mpris::Command::Play))
+        ));
+        assert!(matches!(
+            key(Named::MediaPause),
+            Some(Message::Remote(mpris::Command::Pause))
+        ));
+        assert!(matches!(
+            key(Named::MediaStop),
+            Some(Message::Remote(mpris::Command::Stop))
+        ));
+        assert!(matches!(key(Named::MediaTrackNext), Some(Message::Next)));
+        assert!(matches!(
+            key(Named::MediaTrackPrevious),
+            Some(Message::Previous)
+        ));
+        assert!(matches!(
+            key(Named::MediaFastForward),
+            Some(Message::SeekBy(10))
+        ));
+        assert!(matches!(
+            key(Named::MediaRewind),
+            Some(Message::SeekBy(-10))
+        ));
     }
 
     fn last_notice(player: &Player) -> &str {

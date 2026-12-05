@@ -229,7 +229,7 @@ impl Playlist {
     ///
     /// An explicit press outranks `Repeat::One` — someone reaching for Next
     /// wants a different file, not the same one again.
-    pub fn next(&mut self) -> Option<usize> {
+    pub fn next(&self) -> Option<usize> {
         let current = self.current?;
         let next = current + 1;
         match (next < self.entries.len(), self.repeat) {
@@ -240,7 +240,7 @@ impl Playlist {
     }
 
     /// Where to go when the user asks for the previous file.
-    pub fn previous(&mut self) -> Option<usize> {
+    pub fn previous(&self) -> Option<usize> {
         let current = self.current?;
         match (current, self.repeat) {
             (0, Repeat::All) => self.entries.len().checked_sub(1),

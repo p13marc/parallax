@@ -36,6 +36,10 @@ finish-args:
   # A startup failure is a desktop notification, not only a line on a stderr
   # nobody reads when the player is launched from the dock (#317).
   - --talk-name=org.freedesktop.Notifications
+  # The desktop's media controls (MPRIS, #318): the well-known name, and the
+  # per-process names beneath it a second window takes.
+  - --own-name=org.mpris.MediaPlayer2.ParallaxPlayer
+  - --own-name=org.mpris.MediaPlayer2.ParallaxPlayer.*
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin

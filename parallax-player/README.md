@@ -172,6 +172,15 @@ session bus (`org.freedesktop.Application` at
 an idle inhibition through the XDG portal, so the screen does not blank; it
 is released on pause, at the end and on close.
 
+The desktop's media controls drive it (MPRIS, `org.mpris.MediaPlayer2.ParallaxPlayer`
+— a second player under `--new-window` takes a name of its own beneath that):
+GNOME's top bar, KDE's applet, a headset's buttons, the keyboard's media
+keys, `playerctl`. They see the title, the length, where it is, play/pause,
+volume, speed and repeat, and can move all of them, go to the next or
+previous file and seek; a seek past the end goes to the next file. A live
+stream says it cannot seek. What they ask is the same gesture as the key that
+does it, so the two cannot disagree.
+
 The icons are Material Symbols (Apache 2.0), embedded from `assets/icons/`.
 
 ## Seek previews
@@ -210,6 +219,7 @@ this far — the player will not open it at all.
 | `p` | playlist |
 | `n` `b` | next / previous file |
 | `r` | repeat off / all / one |
+| media keys | play / pause, stop, next / previous, seek 10 s |
 | `c` | save the frame on screen as a PNG |
 | `d` | write the running graph as GraphViz |
 | `q` | quit |

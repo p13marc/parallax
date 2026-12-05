@@ -436,7 +436,7 @@ jobs:
       # weston + mesa-vulkan-drivers (lavapipe): the real widget under a real
       # compositor, and render tests that run instead of skipping. The
       # validators check the desktop file and metainfo the Flatpak ships (#320).
-      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev fonts-dejavu-core libasound2-dev libva-dev libdav1d-dev libopus-dev libvpx-dev libudev-dev g++ libclang-dev pkg-config weston mesa-vulkan-drivers desktop-file-utils appstream
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev fonts-dejavu-core libasound2-dev libva-dev libdav1d-dev libopus-dev libvpx-dev libudev-dev g++ libclang-dev pkg-config weston mesa-vulkan-drivers desktop-file-utils appstream dbus
       - uses: https://github.com/dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
