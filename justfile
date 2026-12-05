@@ -54,7 +54,7 @@ check-zenoh-degraded:
     cargo clippy --all-targets --features zenoh -- -D warnings
 
 # Pure-Rust media/container feature combo (mirrors CI's media checks)
-media_features := "mp4-demux,mkv-demux,mpeg-ts,audio-aac,audio-vorbis,http,eac3,hls"
+media_features := "mp4-demux,mkv-demux,mpeg-ts,audio-aac,audio-vorbis,audio-mp3,audio-flac,http,eac3,hls"
 
 # Check + test + lint the media/container combo (mirrors CI)
 check-media:

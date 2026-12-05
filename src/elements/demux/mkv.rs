@@ -72,8 +72,11 @@ pub enum MkvCodec {
     Eac3,
     /// AC-3 / Dolby Digital (`A_AC3`).
     Ac3,
-    /// MPEG audio layer 3 (`A_MPEG/L3`).
+    /// MPEG audio (`A_MPEG/L3`, and Layers II and I: `A_MPEG/L2`,
+    /// `A_MPEG/L1`).
     Mp3,
+    /// FLAC (`A_FLAC`): CodecPrivate is `fLaC` and the metadata blocks.
+    Flac,
     /// Any `S_*` subtitle codec.
     Subtitle,
     /// Unrecognized codec ID (kept verbatim in [`MkvTrack::codec_id`]).
@@ -92,7 +95,8 @@ impl MkvCodec {
             "A_VORBIS" => MkvCodec::Vorbis,
             "A_EAC3" => MkvCodec::Eac3,
             "A_AC3" => MkvCodec::Ac3,
-            "A_MPEG/L3" => MkvCodec::Mp3,
+            "A_MPEG/L3" | "A_MPEG/L2" | "A_MPEG/L1" => MkvCodec::Mp3,
+            "A_FLAC" => MkvCodec::Flac,
             _ if id.starts_with("A_AAC") => MkvCodec::Aac,
             _ if id.starts_with("S_") => MkvCodec::Subtitle,
             _ => MkvCodec::Unknown,
@@ -117,6 +121,7 @@ impl MkvCodec {
                 | MkvCodec::Eac3
                 | MkvCodec::Ac3
                 | MkvCodec::Mp3
+                | MkvCodec::Flac
         )
     }
 
@@ -140,6 +145,7 @@ impl std::fmt::Display for MkvCodec {
             MkvCodec::Eac3 => write!(f, "E-AC-3"),
             MkvCodec::Ac3 => write!(f, "AC-3"),
             MkvCodec::Mp3 => write!(f, "MP3"),
+            MkvCodec::Flac => write!(f, "FLAC"),
             MkvCodec::Subtitle => write!(f, "Subtitle"),
             MkvCodec::Unknown => write!(f, "Unknown"),
         }
@@ -327,6 +333,7 @@ impl MkvCodec {
             // silently (#311).
             Self::Eac3 | Self::Ac3 => AudioCodec::Eac3,
             Self::Mp3 => AudioCodec::Mp3,
+            Self::Flac => AudioCodec::Flac,
             _ => return None,
         })
     }

@@ -17,6 +17,9 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// bump is not a compatibility inconvenience — it is undefined behaviour.
 ///
 /// History:
+/// - **17**: `AudioCodec` grew `Flac` (#323) — caps and `Metadata::format`
+///   cross the boundary by value, so an old plugin could be handed a
+///   discriminant it has no arm for (the #279 reason).
 /// - **16**: `AsyncElementDyn::{mux_pads, process_mux, process_mux_inline,
 ///   mux_pad_ended}` (#351) — four new vtable slots. A muxer is told which
 ///   pad a buffer arrived on and when a pad ends; before this the adapter
@@ -63,7 +66,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// - **3**: `AsyncElementDyn::process_demux` (demuxer routing).
 /// - **2**: `AsyncElementDyn::set_output_budget` (executor-sized output arenas).
 /// - **1**: initial hand-rolled `#[repr(C)]` descriptor ABI.
-pub const PARALLAX_ABI_VERSION: u32 = 16;
+pub const PARALLAX_ABI_VERSION: u32 = 17;
 
 /// Function pointer type for creating element instances.
 ///
@@ -438,8 +441,9 @@ mod tests {
         // 2: set_output_budget. 10: retained_buffers (#189). 12: finish
         // (#221). 13: set_clock takes a shared SyncBase (#265). 14: a Text
         // arm on MediaFormat/FormatCaps (#279). 15: ExecutionHints lost its
-        // isolation fields (#322). 16: the muxer pad slots (#351).
-        assert_eq!(PARALLAX_ABI_VERSION, 16);
+        // isolation fields (#322). 16: the muxer pad slots (#351). 17:
+        // AudioCodec::Flac (#323).
+        assert_eq!(PARALLAX_ABI_VERSION, 17);
     }
 
     #[test]

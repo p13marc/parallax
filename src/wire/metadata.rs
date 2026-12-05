@@ -741,6 +741,7 @@ mod tests {
             AudioCodec::Pcma,
             AudioCodec::Vorbis,
             AudioCodec::Eac3,
+            AudioCodec::Flac,
         ] {
             assert_eq!(
                 audio_codec_from_code(audio_codec_to_code(codec)),

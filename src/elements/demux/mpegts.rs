@@ -724,8 +724,9 @@ struct CollectorState {
     current_data: Vec<u8>,
     current_pts: Option<u64>,
     current_dts: Option<u64>,
-    /// ADTS framing state; only used for [`TsStreamType::AacAdts`].
-    adts: AdtsSplitter,
+    /// Audio framing state; only used for [`TsStreamType::AacAdts`] and
+    /// [`TsStreamType::MpegAudio`].
+    frames: FrameSplitter,
     /// Access-unit assembly; only used for H.264 and H.265.
     au: AuAssembler,
     /// The [`Staging::timeline`] this collector last emitted on.
@@ -805,13 +806,14 @@ impl AuAssembler {
     }
 }
 
-/// What it takes to turn ADTS PES packets into one buffer per frame (#342).
+/// What it takes to turn framed-audio PES packets into one buffer per frame:
+/// ADTS (#342) and MPEG audio (#323).
 ///
-/// An ADTS PES is not an access unit: it routinely carries several frames,
+/// Such a PES is not an access unit: it routinely carries several frames,
 /// each behind its own header, under one PES timestamp — and a frame may
 /// start in one PES and end in the next.
 #[derive(Default)]
-struct AdtsSplitter {
+struct FrameSplitter {
     /// The head of a frame that did not finish in the previous PES.
     carry: Vec<u8>,
     /// Frame timestamps, counted from the last PES that brought one.
@@ -820,16 +822,85 @@ struct AdtsSplitter {
     resyncs: u64,
 }
 
-impl AdtsSplitter {
-    /// The longest frame the 13-bit length field can describe. A carry past
-    /// this is not the head of a frame.
-    const MAX_FRAME: usize = 0x1FFF;
-
+impl FrameSplitter {
     /// Forget the stream position: the next frames are unstamped until a PES
     /// timestamp re-anchors them.
     fn reset(&mut self) {
         self.carry.clear();
         self.clock.lose_time();
+    }
+}
+
+/// The two audio framings a transport stream carries with a header on every
+/// frame, and what [`FrameSplitter`] needs to know of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// AAC in ADTS (stream type 0x0F).
+    Adts,
+    /// MPEG-1/2 audio, Layers I–III (0x03/0x04).
+    Mpa,
+}
+
+/// What a frame header says, as far as splitting goes.
+struct FrameHead {
+    len: usize,
+    rate: u32,
+    samples: u32,
+}
+
+impl Framing {
+    fn of(stream_type: TsStreamType) -> Option<Self> {
+        match stream_type {
+            TsStreamType::AacAdts => Some(Self::Adts),
+            TsStreamType::MpegAudio => Some(Self::Mpa),
+            _ => None,
+        }
+    }
+
+    fn header_len(self) -> usize {
+        match self {
+            Self::Adts => crate::codec::adts::HEADER_LEN,
+            Self::Mpa => crate::codec::mpa::HEADER_LEN,
+        }
+    }
+
+    /// The longest frame a header can describe: ADTS's 13-bit length field;
+    /// for MPEG audio, [`crate::codec::mpa::MAX_FRAME_LEN`]. A carry longer
+    /// than this is not the head of a frame.
+    fn max_frame(self) -> usize {
+        match self {
+            Self::Adts => 0x1FFF,
+            Self::Mpa => crate::codec::mpa::MAX_FRAME_LEN,
+        }
+    }
+
+    fn parse(self, data: &[u8]) -> Option<FrameHead> {
+        match self {
+            Self::Adts => crate::codec::adts::AdtsHeader::parse(data).map(|h| FrameHead {
+                len: h.frame_len,
+                rate: h.config.sample_rate(),
+                samples: h.samples(),
+            }),
+            Self::Mpa => crate::codec::mpa::MpaHeader::parse(data).map(|h| FrameHead {
+                len: h.frame_len,
+                rate: h.sample_rate,
+                samples: h.samples(),
+            }),
+        }
+    }
+
+    fn find_sync(self, data: &[u8]) -> Option<usize> {
+        match self {
+            Self::Adts => crate::codec::adts::find_sync(data),
+            Self::Mpa => crate::codec::mpa::find_sync(data),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Adts => "AAC/ADTS",
+            Self::Mpa => "MPEG audio",
+        }
     }
 }
 
@@ -853,7 +924,7 @@ impl FrameCollector {
                 current_data: Vec::new(),
                 current_pts: None,
                 current_dts: None,
-                adts: AdtsSplitter::default(),
+                frames: FrameSplitter::default(),
                 au: AuAssembler::default(),
                 timeline,
             })),
@@ -892,7 +963,7 @@ impl CollectorState {
         }
         // Either way a frame that was waiting for its other half is not
         // getting it from the far side of a counter jump.
-        self.adts.reset();
+        self.frames.reset();
         self.au.lose();
     }
 
@@ -969,8 +1040,8 @@ impl CollectorState {
         }
         self.stats.lock().unwrap().pes_packets += 1;
 
-        if self.stream_type == TsStreamType::AacAdts {
-            self.flush_adts();
+        if let Some(framing) = Framing::of(self.stream_type) {
+            self.flush_framed(framing);
         } else if matches!(self.stream_type, TsStreamType::H264 | TsStreamType::H265) {
             self.flush_video();
         } else {
@@ -984,23 +1055,22 @@ impl CollectorState {
         self.discard();
     }
 
-    /// Split a finished ADTS PES into its frames, one buffer each.
+    /// Split a finished ADTS or MPEG audio PES into its frames, one buffer
+    /// each.
     ///
     /// The PES timestamp belongs to the first frame that *starts* in the PES
     /// (ISO/IEC 13818-1 §2.4.3.7). So a frame completed here out of the
     /// previous PES's tail is stamped from the old anchor, and the count
     /// restarts at the PES timestamp for the frame after it.
     ///
-    /// The ADTS header **stays on the buffer**. It is how a transport stream
-    /// carries AAC — `TsMuxElement` takes the same bytes back, so
+    /// The frame header **stays on the buffer**. It is how a transport stream
+    /// carries the codec — `TsMuxElement` takes the same bytes back, so
     /// `tsdemux → tsmux` remuxes without re-wrapping — and it is the only
     /// place the stream's configuration is written down, which is what lets
     /// that configuration change mid-stream.
-    fn flush_adts(&mut self) {
-        use crate::codec::adts::{self, AdtsHeader};
-
+    fn flush_framed(&mut self, framing: Framing) {
         let pes_pts = self.current_pts.map(ticks_to_ns);
-        let mut data = std::mem::take(&mut self.adts.carry);
+        let mut data = std::mem::take(&mut self.frames.carry);
         // Where this PES's own bytes begin. The PES timestamp belongs to the
         // first frame that *starts* at or after here (§2.4.3.7) — decided by
         // where a frame starts, not by how the loop got to it: a frame found
@@ -1013,44 +1083,43 @@ impl CollectorState {
         let mut at = 0;
         loop {
             let rest = &data[at..];
-            match AdtsHeader::parse(rest) {
-                Some(header) if rest.len() >= header.frame_len => {
+            match framing.parse(rest) {
+                Some(head) if rest.len() >= head.len => {
                     if !anchored && at >= boundary {
-                        self.adts.clock.reanchor(pes_pts);
+                        self.frames.clock.reanchor(pes_pts);
                         anchored = true;
                     }
-                    let pts = self.adts.clock.stamp(&header);
-                    self.emit(
-                        &rest[..header.frame_len],
-                        pts,
-                        pts,
-                        Some(header.duration_ns()),
-                    );
-                    at += header.frame_len;
+                    let pts = self.frames.clock.stamp_frame(head.rate, head.samples);
+                    let duration = u64::from(head.samples) * 1_000_000_000 / u64::from(head.rate);
+                    self.emit(&rest[..head.len], pts, pts, Some(duration));
+                    at += head.len;
                 }
                 // A whole header whose frame runs past this PES, or too few
                 // bytes to hold a header at all: the head of the next frame.
                 Some(_) => break,
-                None if rest.len() < adts::HEADER_LEN
+                None if rest.len() < framing.header_len()
                     && rest.first().is_none_or(|b| *b == 0xFF) =>
                 {
                     break;
                 }
                 // Not a frame boundary: the stream lost bytes, or this is not
-                // ADTS. Skip to the next header that leads somewhere.
+                // what the stream type says. Skip to the next header that
+                // leads somewhere.
                 None => {
-                    self.adts.resyncs += 1;
-                    let resyncs = self.adts.resyncs;
+                    self.frames.resyncs += 1;
+                    let resyncs = self.frames.resyncs;
                     if resyncs == 1 || resyncs.is_power_of_two() {
-                        let what = if adts::is_loas(rest) {
+                        let what = if framing == Framing::Adts && crate::codec::adts::is_loas(rest)
+                        {
                             "this looks like LATM/LOAS framing, which is not supported"
                         } else {
                             "resynchronising"
                         };
                         tracing::warn!(
-                            "tsdemux: PID {} is declared AAC/ADTS but lost ADTS sync \
+                            "tsdemux: PID {} is declared {} but lost frame sync \
                              ({resyncs} time(s)); {what}",
-                            self.pid
+                            self.pid,
+                            framing.name()
                         );
                     }
                     // Bytes are missing, so the count no longer says where in
@@ -1060,11 +1129,11 @@ impl CollectorState {
                     // not: what was skipped may have been that frame, and
                     // nothing after the gap can be placed until the next PES
                     // brings a timestamp.
-                    self.adts.clock.lose_time();
+                    self.frames.clock.lose_time();
                     if at >= boundary {
                         anchored = true;
                     }
-                    match adts::find_sync(&rest[1..]) {
+                    match framing.find_sync(&rest[1..]) {
                         Some(skip) => at += 1 + skip,
                         None => {
                             at = data.len();
@@ -1076,8 +1145,8 @@ impl CollectorState {
         }
 
         let tail = &data[at..];
-        if tail.len() <= AdtsSplitter::MAX_FRAME {
-            self.adts.carry.extend_from_slice(tail);
+        if tail.len() <= framing.max_frame() {
+            self.frames.carry.extend_from_slice(tail);
         }
     }
 
@@ -1167,7 +1236,7 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
         // Stream started, clear any partial data
         let mut state = self.state.lock().unwrap();
         state.discard();
-        state.adts.reset();
+        state.frames.reset();
         state.au.lose();
     }
 
@@ -1237,7 +1306,7 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
         // the sample count no longer says where in time the stream is.
         let mut state = self.state.lock().unwrap();
         state.discard();
-        state.adts.reset();
+        state.frames.reset();
         // And an access unit with a hole in it is not one.
         state.au.lose();
     }
@@ -1633,7 +1702,7 @@ impl TsDemux {
                 collector.finish();
             }
             // A carried half-frame is the old timeline's either way.
-            collector.adts.reset();
+            collector.frames.reset();
         }
         {
             let mut staging = self.output.lock().unwrap();

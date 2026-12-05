@@ -296,6 +296,12 @@ pub use codec::AacDecoder;
 #[cfg(feature = "audio-vorbis")]
 pub use codec::VorbisDecoder;
 
+// Audio codecs - streaming MPEG audio and FLAC decoders (symphonia, #323)
+#[cfg(feature = "audio-flac")]
+pub use codec::FlacDecoder;
+#[cfg(feature = "audio-mp3")]
+pub use codec::Mp3Decoder;
+
 // Audio codecs - AC-3 / E-AC-3 decoder (oxideav-ac3)
 #[cfg(feature = "eac3")]
 pub use codec::Eac3Decoder;

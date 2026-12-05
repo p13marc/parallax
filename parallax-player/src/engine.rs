@@ -27,7 +27,7 @@ use parallax::elements::{
     MkvTrackType, Mp4Codec, Mp4Demux, Mp4DemuxSource, Mp4TrackType, OpusDecoder, TsDemux,
     TsDemuxElement, VorbisDecoder, VpxDecoder,
 };
-use parallax::elements::{FMp4Demux, Mp4Track};
+use parallax::elements::{FMp4Demux, FlacDecoder, Mp3Decoder, Mp4Track};
 use parallax::format::{AudioFormat, SampleFormat};
 use parallax::pipeline::typefind::{MediaType, TypeFindRegistry};
 use parallax::pipeline::{Bus, Executor, ExecutorConfig, LinkPolicy, Pipeline, PipelineHandle};
@@ -151,6 +151,11 @@ pub enum AudioCodecKind {
     /// AC-3 (Dolby Digital) — the same decoder as E-AC-3, named apart so
     /// the track list says what the file holds.
     Ac3,
+    /// MPEG audio: MP3, or MP2 as broadcast carries it. Configured by the
+    /// stream, like ADTS.
+    Mp3,
+    /// FLAC.
+    Flac,
     /// Something with no decoder in this tree.
     Other(String),
 }
@@ -163,6 +168,8 @@ impl std::fmt::Display for AudioCodecKind {
             AudioCodecKind::Vorbis => write!(f, "Vorbis"),
             AudioCodecKind::Eac3 => write!(f, "E-AC-3"),
             AudioCodecKind::Ac3 => write!(f, "AC-3"),
+            AudioCodecKind::Mp3 => write!(f, "MPEG audio"),
+            AudioCodecKind::Flac => write!(f, "FLAC"),
             AudioCodecKind::Other(s) => write!(f, "{s}"),
         }
     }
@@ -201,6 +208,8 @@ impl From<&MkvCodec> for AudioCodecKind {
             MkvCodec::Vorbis => AudioCodecKind::Vorbis,
             MkvCodec::Eac3 => AudioCodecKind::Eac3,
             MkvCodec::Ac3 => AudioCodecKind::Ac3,
+            MkvCodec::Mp3 => AudioCodecKind::Mp3,
+            MkvCodec::Flac => AudioCodecKind::Flac,
             other => AudioCodecKind::Other(other.to_string()),
         }
     }
@@ -639,6 +648,8 @@ enum AudioDec {
     Opus(AudioDecoderElement<OpusDecoder>),
     Vorbis(AudioDecoderElement<VorbisDecoder>),
     Eac3(AudioDecoderElement<Eac3Decoder>),
+    Mp3(AudioDecoderElement<Mp3Decoder>),
+    Flac(AudioDecoderElement<FlacDecoder>),
 }
 
 /// The hardware decoder for `codec`, if this machine offers one.
@@ -772,11 +783,37 @@ fn audio_branch(
                 }
             }
         }
+        // Every frame says what it is; the rate and channels here are the
+        // container's word for them, held to by `AudioConform`.
+        AudioCodecKind::Mp3 => (
+            AudioDec::Mp3(AudioDecoderElement::new(Mp3Decoder::new())),
+            AlsaSampleFormat::F32LE,
+        ),
+        AudioCodecKind::Flac => {
+            let private = stream
+                .extradata
+                .as_ref()
+                .ok_or("the FLAC track has no stream information")?;
+            match FlacDecoder::from_codec_private(private) {
+                Ok(d) => (
+                    AudioDec::Flac(AudioDecoderElement::new(d)),
+                    AlsaSampleFormat::F32LE,
+                ),
+                Err(e) => {
+                    return Err(format!(
+                        "the {} decoder could not start ({e})",
+                        stream.codec
+                    ));
+                }
+            }
+        }
         other => return Err(format!("{other} audio is not supported")),
     };
 
     let (sample_rate, channels) = match decoder {
-        AudioDec::Aac(_) | AudioDec::Vorbis(_) => (stream.sample_rate, stream.channels),
+        AudioDec::Aac(_) | AudioDec::Vorbis(_) | AudioDec::Mp3(_) | AudioDec::Flac(_) => {
+            (stream.sample_rate, stream.channels)
+        }
         AudioDec::Opus(_) => (48_000, stream.channels),
         AudioDec::Eac3(_) => (stream.sample_rate, 2),
     };
@@ -1056,6 +1093,8 @@ impl Engine {
                 AudioDec::Opus(d) => pipeline.add_transform("audiodec", d),
                 AudioDec::Vorbis(d) => pipeline.add_transform("audiodec", d),
                 AudioDec::Eac3(d) => pipeline.add_transform("audiodec", d),
+                AudioDec::Mp3(d) => pipeline.add_transform("audiodec", d),
+                AudioDec::Flac(d) => pipeline.add_transform("audiodec", d),
             };
             let adownmix = pipeline.add_filter("adownmix", AudioDownmix::new());
             // A stream is several encodings spliced together and they need
@@ -1229,6 +1268,50 @@ mod tests {
             "frame rate {:?} did not survive the probe",
             video.frame_rate
         );
+    }
+
+    /// A file whose sound is MP3, FLAC or MP2 is described as such and
+    /// plays through the audio branch (#323): ten pictures, each presented,
+    /// with ALSA's null device taking the sound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mp3_flac_and_mp2_play_through_the_audio_branch() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        for (file, codec, rate, channels) in [
+            ("tiny_mp3.mkv", AudioCodecKind::Mp3, 44_100, 2),
+            ("tiny_flac.mkv", AudioCodecKind::Flac, 48_000, 1),
+            ("tiny_mp2.ts", AudioCodecKind::Mp3, 48_000, 2),
+        ] {
+            let probed = probe(&fixtures.join(file)).expect("the fixture probes");
+            let audio = probed.description.audio.clone().expect("it has sound");
+            assert_eq!(
+                (&audio.codec, audio.sample_rate, audio.channels),
+                (&codec, rate, channels),
+                "{file}"
+            );
+
+            let options = Options {
+                hwdec: HwDec::Off,
+                audio: true,
+                audio_device: "null".into(),
+                sync: false,
+                ..Options::default()
+            };
+            let engine = Engine::build(probed, &options).expect("the pipeline builds");
+            if let Some(why) = &engine.audio_problem {
+                // No ALSA configuration at all on this machine.
+                eprintln!("skipped: ALSA's null device is unavailable ({why})");
+                engine.teardown().await;
+                return;
+            }
+            assert!(engine.has_audio(), "{file}");
+            let end = crate::stream::tests::watch(&engine, |_| false).await;
+            assert!(
+                matches!(end, Some(parallax::elements::EndReason::Eos)),
+                "{file}: {end:?}"
+            );
+            assert_eq!(engine.mailbox.stats().presented, 10, "{file}");
+            engine.teardown().await;
+        }
     }
 
     /// Why there is no end-to-end frame-step test here.

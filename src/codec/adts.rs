@@ -336,7 +336,13 @@ impl AdtsClock {
 
     /// Stamp the frame `header` describes and advance the count past it.
     pub fn stamp(&mut self, header: &AdtsHeader) -> Option<u64> {
-        let rate = header.config.sample_rate();
+        self.stamp_frame(header.config.sample_rate(), header.samples())
+    }
+
+    /// Stamp a frame of `samples` samples at `rate` and advance the count
+    /// past it: [`stamp`](Self::stamp) for any framing whose header states
+    /// both — MPEG audio's does (#323).
+    pub fn stamp_frame(&mut self, rate: u32, samples: u32) -> Option<u64> {
         if rate != self.rate {
             // Samples at two rates do not add: fold what was counted at the
             // old one into the anchor and count from here at the new one.
@@ -351,7 +357,7 @@ impl AdtsClock {
         let stamp = self
             .anchor
             .map(|anchor| anchor + self.samples * 1_000_000_000 / u64::from(rate));
-        self.samples += u64::from(header.samples());
+        self.samples += u64::from(samples);
         stamp
     }
 }

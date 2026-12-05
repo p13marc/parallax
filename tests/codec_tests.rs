@@ -768,3 +768,328 @@ mod vorbis_streaming_tests {
         );
     }
 }
+
+// ============================================================================
+// Streaming MPEG audio and FLAC decoders (#323)
+// ============================================================================
+
+/// How much of `samples` (one channel) is the tone at `hz`, by Goertzel
+/// against the total energy: near 1 for a clean tone.
+#[cfg(any(
+    all(feature = "audio-mp3", feature = "mkv-demux"),
+    all(feature = "audio-mp3", feature = "mpeg-ts"),
+    all(feature = "audio-flac", feature = "mkv-demux")
+))]
+fn tone_share(samples: &[f32], rate: u32, hz: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * hz / f64::from(rate);
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in samples {
+        let s0 = f64::from(x) + 2.0 * w.cos() * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let power = s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2;
+    let energy: f64 = samples.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    2.0 * power / (samples.len() as f64 * energy)
+}
+
+/// One channel of interleaved little-endian f32 bytes.
+#[cfg(any(
+    all(feature = "audio-mp3", feature = "mkv-demux"),
+    all(feature = "audio-mp3", feature = "mpeg-ts"),
+    all(feature = "audio-flac", feature = "mkv-demux")
+))]
+fn channel(bytes: &[u8], channels: usize, which: usize) -> Vec<f32> {
+    bytes
+        .chunks_exact(4 * channels)
+        .map(|frame| f32::from_le_bytes(frame[4 * which..4 * which + 4].try_into().unwrap()))
+        .collect()
+}
+
+#[cfg(all(feature = "audio-mp3", feature = "mkv-demux"))]
+mod mp3_streaming_tests {
+    use super::{channel, tone_share};
+    use parallax::element::{Demuxer, DemuxerProduce};
+    use parallax::elements::Mp3Decoder;
+    use parallax::elements::codec::AudioDecoder;
+    use parallax::elements::demux::{MkvCodec, MkvDemux};
+    use std::io::Cursor;
+
+    /// 1 s of a 1 kHz tone, 44.1 kHz stereo, LAME at 96 kbit/s, beside ten
+    /// 64×64 H.264 pictures (the player needs one to play the file).
+    const MP3_MKV: &[u8] = include_bytes!("fixtures/tiny_mp3.mkv");
+
+    /// The track's blocks, as the demuxer hands them over.
+    fn blocks() -> Vec<Vec<u8>> {
+        let mut demux = MkvDemux::new(Cursor::new(MP3_MKV.to_vec())).unwrap();
+        assert_eq!(demux.audio_track().unwrap().codec, MkvCodec::Mp3);
+        let mut blocks = Vec::new();
+        loop {
+            match demux.produce().unwrap() {
+                DemuxerProduce::Routed(routed) => blocks.extend(
+                    routed
+                        .into_iter()
+                        .filter(|(pad, _)| pad.0 == 1)
+                        .map(|(_, buffer)| buffer.as_bytes().to_vec()),
+                ),
+                DemuxerProduce::Eos => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        blocks
+    }
+
+    fn decode_all(decoder: &mut Mp3Decoder, input: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+        let mut pcm = Vec::new();
+        for chunk in input {
+            let out = decoder.decode(&chunk).unwrap();
+            if out.samples_per_channel > 0 {
+                assert_eq!((out.sample_rate, out.channels), (44_100, 2));
+            }
+            pcm.extend_from_slice(&out.data);
+        }
+        while let Some(out) = decoder.flush().unwrap() {
+            pcm.extend_from_slice(&out.data);
+        }
+        pcm
+    }
+
+    /// A demuxed MP3 track decodes with nothing handed over: every frame's
+    /// header says what it is.
+    #[test]
+    fn a_demuxed_mp3_track_decodes_to_its_tone() {
+        let mut decoder = Mp3Decoder::new();
+        let pcm = decode_all(&mut decoder, blocks());
+        assert_eq!(decoder.output_sample_rate(), 44_100);
+        assert_eq!(decoder.frames_dropped(), 0);
+        let left = channel(&pcm, 2, 0);
+        // A second, plus the encoder's delay and padding.
+        assert!(
+            (44_100..44_100 + 3 * 1152).contains(&left.len()),
+            "{} samples",
+            left.len()
+        );
+        // Past the encoder's priming.
+        let share = tone_share(&left[4096..40_000], 44_100, 1000.0);
+        assert!(share > 0.95, "1 kHz is {share:.3} of the signal");
+    }
+
+    /// The same bytes cut anywhere — a PES boundary falls where it falls —
+    /// decode to the same samples: a cut frame waits for the rest.
+    #[test]
+    fn frames_cut_across_buffers_decode_the_same() {
+        let whole = decode_all(&mut Mp3Decoder::new(), blocks());
+        let stream = blocks().concat();
+        for size in [1, 7, 333, 4096] {
+            let chunks = stream.chunks(size).map(<[u8]>::to_vec);
+            let cut = decode_all(&mut Mp3Decoder::new(), chunks);
+            assert!(cut == whole, "cut every {size} bytes, the samples differ");
+        }
+    }
+
+    /// `mp3dec` is a pipeline-string name: an elementary MP3 file, read in
+    /// whatever chunks `filesrc` reads, decodes through it.
+    #[tokio::test]
+    async fn mp3dec_decodes_an_elementary_stream_named_in_a_pipeline_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("tone.mp3");
+        let output = dir.path().join("tone.f32");
+        std::fs::write(&input, blocks().concat()).unwrap();
+
+        let mut pipeline = parallax::pipeline::Pipeline::parse(&format!(
+            "filesrc location={} ! mp3dec ! filesink location={}",
+            input.display(),
+            output.display()
+        ))
+        .unwrap();
+        pipeline.run().await.unwrap();
+
+        let pcm = std::fs::read(&output).unwrap();
+        assert_eq!(pcm, decode_all(&mut Mp3Decoder::new(), blocks()));
+        let share = tone_share(&channel(&pcm, 2, 1)[4096..40_000], 44_100, 1000.0);
+        assert!(share > 0.95, "1 kHz is {share:.3} of the signal");
+    }
+
+    /// Bytes ahead of the first frame — an ID3 tag, the end of a frame the
+    /// stream was joined after — are skipped, not decoded.
+    #[test]
+    fn what_precedes_the_first_frame_is_skipped() {
+        let mut decoder = Mp3Decoder::new();
+        let mut input = b"ID3\x04\x00\x00\x00\x00\x00\x0a0123456789".to_vec();
+        input.extend(blocks().concat());
+        let pcm = decode_all(&mut decoder, [input]);
+        assert_eq!(decoder.bytes_skipped(), 20);
+        assert_eq!(pcm, decode_all(&mut Mp3Decoder::new(), blocks()));
+    }
+}
+
+#[cfg(all(feature = "audio-mp3", feature = "mpeg-ts"))]
+mod mp2_in_ts_tests {
+    use super::{channel, tone_share};
+    use parallax::elements::codec::AudioDecoder;
+    use parallax::elements::{Mp3Decoder, TsDemux, TsStreamType};
+
+    /// 1 s of a 1 kHz tone, MPEG-1 Layer II, 48 kHz stereo, in a transport
+    /// stream beside ten H.264 pictures — the broadcast case.
+    const MP2_TS: &[u8] = include_bytes!("fixtures/tiny_mp2.ts");
+
+    /// Every audio frame of the fixture, demuxed: one buffer each.
+    fn frames() -> Vec<parallax::elements::TsFrame> {
+        let mut demux = TsDemux::new();
+        let mut units = demux.push(MP2_TS).unwrap();
+        units.extend(demux.flush());
+        units.retain(|unit| unit.stream_type == TsStreamType::MpegAudio);
+        units
+    }
+
+    /// A PES carries several frames and may end inside one; out comes one
+    /// buffer per frame, header on, stamped by counting samples from the PES
+    /// timestamp — which belongs to the first frame that *starts* in the
+    /// packet, so a frame finished out of the carried bytes keeps the time
+    /// it started at.
+    #[test]
+    fn frames_cut_across_pes_packets_leave_one_buffer_each_at_their_own_time() {
+        use parallax::clock::ClockTime;
+        use parallax::codec::mpa::MpaHeader;
+        use parallax::elements::mux::{TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack};
+        use parallax::format::{AudioCodec, MediaFormat};
+
+        let sent: Vec<Vec<u8>> = frames()
+            .iter()
+            .map(|f| f.buffer.as_bytes().to_vec())
+            .take(20)
+            .collect();
+        for frame in &sent {
+            let header = MpaHeader::parse(frame).expect("one buffer, one frame");
+            assert_eq!(header.frame_len, frame.len());
+        }
+        let frame_ns = 1152 * 1_000_000_000 / 48_000u64;
+        let stream = sent.concat();
+        let starts: Vec<usize> = sent
+            .iter()
+            .scan(0, |at, f| {
+                let here = *at;
+                *at += f.len();
+                Some(here)
+            })
+            .collect();
+
+        const PID: u16 = 258;
+        let mut mux = TsMux::new(
+            TsMuxConfig::new().add_track(TsMuxTrack::new(PID, TsMuxStreamType::MpegAudio).audio()),
+        );
+        let t0 = 900_000_000u64;
+        let mut ts = Vec::new();
+        // Packets of 1000 bytes: never on a frame boundary (576-byte frames).
+        for (n, pes) in stream.chunks(1000).enumerate() {
+            let begin = n * 1000;
+            let first = starts.iter().position(|&s| s >= begin);
+            let pts = first.map(|i| ClockTime::from_nanos(t0 + i as u64 * frame_ns));
+            ts.extend(mux.write_pes(PID, pes, pts, None).unwrap());
+        }
+
+        let mut demux = TsDemux::new();
+        let mut got = Vec::new();
+        for chunk in ts.chunks(777) {
+            got.extend(demux.push(chunk).unwrap());
+        }
+        got.extend(demux.flush());
+        got.retain(|unit| unit.stream_type == TsStreamType::MpegAudio);
+
+        assert_eq!(got.len(), sent.len(), "each frame whole, once");
+        for (i, frame) in got.iter().enumerate() {
+            assert_eq!(frame.buffer.as_bytes(), sent[i], "frame {i}");
+            let meta = frame.buffer.metadata();
+            assert_eq!(meta.format, Some(MediaFormat::Audio(AudioCodec::Mp3)));
+            assert_eq!(meta.duration.nanos(), frame_ns);
+            let want = t0 + i as u64 * frame_ns;
+            assert!(
+                meta.pts.nanos().abs_diff(want) <= 1_000_000_000 / 90_000 + 1,
+                "frame {i} at {} ns, want {want}",
+                meta.pts.nanos()
+            );
+        }
+    }
+
+    #[test]
+    fn layer_two_from_a_transport_stream_decodes_to_its_tone() {
+        let units = frames();
+        assert!(!units.is_empty());
+
+        let mut decoder = Mp3Decoder::new();
+        let mut pcm = Vec::new();
+        for unit in &units {
+            pcm.extend(decoder.decode(unit.buffer.as_bytes()).unwrap().data);
+        }
+        while let Some(out) = decoder.flush().unwrap() {
+            pcm.extend(out.data);
+        }
+        assert_eq!(
+            (decoder.output_sample_rate(), decoder.output_channels()),
+            (48_000, 2)
+        );
+        let right = channel(&pcm, 2, 1);
+        assert!(
+            (47_000..50_000).contains(&right.len()),
+            "{} samples",
+            right.len()
+        );
+        let share = tone_share(&right[2048..46_000], 48_000, 1000.0);
+        assert!(share > 0.95, "1 kHz is {share:.3} of the signal");
+    }
+}
+
+#[cfg(all(feature = "audio-flac", feature = "mkv-demux"))]
+mod flac_streaming_tests {
+    use super::{channel, tone_share};
+    use parallax::element::{Demuxer, DemuxerProduce};
+    use parallax::elements::FlacDecoder;
+    use parallax::elements::codec::AudioDecoder;
+    use parallax::elements::demux::{MkvCodec, MkvDemux};
+    use std::io::Cursor;
+
+    /// 1 s of a 1 kHz tone, 48 kHz mono, 16-bit FLAC, beside ten pictures.
+    const FLAC_MKV: &[u8] = include_bytes!("fixtures/tiny_flac.mkv");
+
+    #[test]
+    fn a_demuxed_flac_track_decodes_to_every_sample_of_its_tone() {
+        let mut demux = MkvDemux::new(Cursor::new(FLAC_MKV.to_vec())).unwrap();
+        let track = demux.audio_track().unwrap();
+        assert_eq!(track.codec, MkvCodec::Flac);
+        let private = track
+            .audio_info
+            .as_ref()
+            .unwrap()
+            .codec_private
+            .clone()
+            .expect("A_FLAC carries its metadata in CodecPrivate");
+        let mut decoder = FlacDecoder::from_codec_private(&private).unwrap();
+        assert_eq!(
+            (decoder.output_sample_rate(), decoder.output_channels()),
+            (48_000, 1)
+        );
+
+        let mut pcm = Vec::new();
+        loop {
+            match demux.produce().unwrap() {
+                DemuxerProduce::Routed(routed) => {
+                    for (pad, buffer) in routed {
+                        if pad.0 == 1 {
+                            pcm.extend(decoder.decode(buffer.as_bytes()).unwrap().data);
+                        }
+                    }
+                }
+                DemuxerProduce::Eos => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let samples = channel(&pcm, 1, 0);
+        // Lossless, and no priming: exactly the second that was encoded.
+        assert_eq!(samples.len(), 48_000);
+        let share = tone_share(&samples, 48_000, 1000.0);
+        assert!(share > 0.999, "1 kHz is {share:.4} of the signal");
+        // ffmpeg's sine source is at 1/8 of full scale.
+        let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!((peak - 0.125).abs() < 0.002, "peak {peak}");
+    }
+}

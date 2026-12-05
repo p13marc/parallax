@@ -1266,7 +1266,8 @@ pub enum AudioCodec {
     Opus,
     /// AAC.
     Aac,
-    /// MP3.
+    /// MPEG-1/2 audio: Layer III (MP3), and Layers I and II, which carry
+    /// the same headers and one decoder reads (#323).
     Mp3,
     /// G.711 μ-law.
     Pcmu,
@@ -1276,6 +1277,8 @@ pub enum AudioCodec {
     Vorbis,
     /// E-AC-3 (Dolby Digital Plus); covers plain AC-3 as well.
     Eac3,
+    /// FLAC (#323).
+    Flac,
 }
 
 // ============================================================================

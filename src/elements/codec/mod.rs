@@ -242,6 +242,18 @@ mod vorbis_decoder;
 #[cfg(feature = "audio-vorbis")]
 pub use vorbis_decoder::VorbisDecoder;
 
+// Streaming MPEG audio decoder (symphonia): MP3, MP2, MP1 (#323).
+#[cfg(feature = "audio-mp3")]
+mod mp3_decoder;
+#[cfg(feature = "audio-mp3")]
+pub use mp3_decoder::Mp3Decoder;
+
+// Streaming FLAC decoder (symphonia, #323).
+#[cfg(feature = "audio-flac")]
+mod flac_decoder;
+#[cfg(feature = "audio-flac")]
+pub use flac_decoder::FlacDecoder;
+
 // AC-3 / E-AC-3 decoder (oxideav-ac3, pure Rust).
 #[cfg(feature = "eac3")]
 mod eac3_decoder;

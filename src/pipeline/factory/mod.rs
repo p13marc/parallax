@@ -17,6 +17,7 @@ mod basics;
     feature = "av1-decode",
     feature = "vpx",
     feature = "opus",
+    feature = "audio-mp3",
     feature = "image-jpeg",
     feature = "image-png",
     feature = "vaapi"
@@ -116,6 +117,7 @@ pub const GATED_ELEMENTS: &[(&str, &str)] = &[
     ("vp9dec", "vpx"),
     ("opusenc", "opus"),
     ("opusdec", "opus"),
+    ("mp3dec", "audio-mp3"),
     ("jpegenc", "image-jpeg"),
     ("jpegdec", "image-jpeg"),
     ("pngenc", "image-png"),
@@ -165,6 +167,7 @@ impl ElementFactory {
             feature = "av1-decode",
             feature = "vpx",
             feature = "opus",
+            feature = "audio-mp3",
             feature = "image-jpeg",
             feature = "image-png",
             feature = "vaapi"

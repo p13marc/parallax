@@ -24,6 +24,10 @@ parallax = { package = "parallax-pipeline", path = "..", features = [
     "h264",
     "audio-aac",
     "audio-vorbis",
+    # MP3/MP2 and FLAC (#323): Matroska's `A_MPEG/L*` and `A_FLAC`, and the
+    # MPEG audio of a broadcast transport stream.
+    "audio-mp3",
+    "audio-flac",
     "eac3",
     "alsa",
     "vaapi",

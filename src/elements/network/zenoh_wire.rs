@@ -58,6 +58,7 @@ pub fn encoding_for_format(format: Option<&MediaFormat>) -> zenoh::bytes::Encodi
         Some(MediaFormat::Audio(AudioCodec::Pcma)) => Encoding::from("audio/PCMA"),
         Some(MediaFormat::Audio(AudioCodec::Vorbis)) => Encoding::from("audio/vorbis"),
         Some(MediaFormat::Audio(AudioCodec::Eac3)) => Encoding::from("audio/eac3"),
+        Some(MediaFormat::Audio(AudioCodec::Flac)) => Encoding::from("audio/flac"),
         Some(MediaFormat::AudioRaw(af)) => Encoding::from("audio/raw").with_schema(format!(
             "{:?};{}ch;{}Hz",
             af.sample_format, af.channels, af.sample_rate

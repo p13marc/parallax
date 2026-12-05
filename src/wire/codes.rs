@@ -95,6 +95,7 @@ pub fn audio_codec_to_code(codec: AudioCodec) -> u8 {
         AudioCodec::Pcma => 4,
         AudioCodec::Vorbis => 5,
         AudioCodec::Eac3 => 6,
+        AudioCodec::Flac => 7,
     }
 }
 
@@ -108,6 +109,7 @@ pub fn audio_codec_from_code(code: u8) -> Option<AudioCodec> {
         4 => AudioCodec::Pcma,
         5 => AudioCodec::Vorbis,
         6 => AudioCodec::Eac3,
+        7 => AudioCodec::Flac,
         _ => return None,
     })
 }
@@ -387,6 +389,7 @@ mod tests {
             (A::Pcma, 4),
             (A::Vorbis, 5),
             (A::Eac3, 6),
+            (A::Flac, 7),
         ] {
             assert_eq!(audio_codec_to_code(codec), code, "{codec:?}");
             assert_eq!(audio_codec_from_code(code), Some(codec));

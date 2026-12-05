@@ -1237,6 +1237,86 @@ mod heap_share {
         measured.within(super::PAYLOAD_FREE, "");
     }
 
+    /// One audio track's blocks out of an MKV fixture, three times over.
+    #[cfg(all(
+        feature = "mkv-demux",
+        any(feature = "audio-mp3", feature = "audio-flac")
+    ))]
+    fn mkv_audio_blocks(file: &[u8]) -> (Option<Vec<u8>>, Vec<Vec<u8>>) {
+        use parallax::element::{Demuxer, DemuxerProduce};
+        use parallax::elements::demux::MkvDemux;
+
+        let mut demux = MkvDemux::new(std::io::Cursor::new(file.to_vec())).unwrap();
+        let private = demux
+            .audio_track()
+            .and_then(|track| track.audio_info.as_ref())
+            .and_then(|info| info.codec_private.clone());
+        let audio = (0u32..).find(|pad| demux.pad_name(parallax::element::PadId(*pad)) == "audio");
+        let audio = parallax::element::PadId(audio.unwrap());
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        while let DemuxerProduce::Routed(out) = demux.produce().unwrap() {
+            for (pad, buffer) in &out.0 {
+                if *pad == audio {
+                    blocks.push(buffer.as_bytes().to_vec());
+                }
+            }
+        }
+        assert!(blocks.len() > 20, "{} blocks", blocks.len());
+        let n = blocks.len() * 3;
+        (private, blocks.iter().cycle().take(n).cloned().collect())
+    }
+
+    /// MPEG audio decoded from whole frames, and from the same stream cut
+    /// anywhere: the frame a cut leaves behind waits in a carry whose
+    /// capacity is kept (#323).
+    #[cfg(all(feature = "mkv-demux", feature = "audio-mp3"))]
+    #[test]
+    fn mp3_decoder_heap_share() {
+        use parallax::element::Transform;
+        use parallax::elements::Mp3Decoder;
+        use parallax::elements::codec::AudioDecoderElement;
+
+        let (_, frames) = mkv_audio_blocks(include_bytes!("fixtures/tiny_mp3.mkv"));
+        let mut decode = AudioDecoderElement::new(Mp3Decoder::new());
+        let measured = steady(
+            "AudioDecoderElement<Mp3>",
+            replay(&frames, |_, m| m),
+            20,
+            |unit| many(decode.transform(unit).unwrap()),
+        );
+        measured.within(super::PAYLOAD_FREE, "");
+
+        let stream = frames.concat();
+        let cut: Vec<Vec<u8>> = stream.chunks(333).map(<[u8]>::to_vec).collect();
+        let mut decode = AudioDecoderElement::new(Mp3Decoder::new());
+        let measured = steady(
+            "AudioDecoderElement<Mp3>, cut",
+            replay(&cut, |_, m| m),
+            40,
+            |unit| many(decode.transform(unit).unwrap()),
+        );
+        measured.within(super::PAYLOAD_FREE, "");
+    }
+
+    #[cfg(all(feature = "mkv-demux", feature = "audio-flac"))]
+    #[test]
+    fn flac_decoder_heap_share() {
+        use parallax::element::Transform;
+        use parallax::elements::FlacDecoder;
+        use parallax::elements::codec::AudioDecoderElement;
+
+        let (private, frames) = mkv_audio_blocks(include_bytes!("fixtures/tiny_flac.mkv"));
+        let decoder = FlacDecoder::from_codec_private(&private.expect("STREAMINFO")).unwrap();
+        let mut decode = AudioDecoderElement::new(decoder);
+        let measured = steady(
+            "AudioDecoderElement<Flac>",
+            replay(&frames, |_, m| m),
+            20,
+            |unit| many(decode.transform(unit).unwrap()),
+        );
+        measured.within(super::PAYLOAD_FREE, "");
+    }
+
     // ---- sinks that write files ------------------------------------------
     //
     // A sink emits nothing, so its share is of what it was given: heap

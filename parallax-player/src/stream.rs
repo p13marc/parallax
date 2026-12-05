@@ -30,6 +30,7 @@ use anyhow::{Context, bail};
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
 use parallax::codec::adts::AdtsHeader;
+use parallax::codec::mpa::{self, MpaHeader};
 use parallax::control::Controllable;
 use parallax::element::{AsyncSource, ProduceContext, ProduceResult};
 use parallax::elements::streaming::m3u8::{AUDIO_RENDITION_STREAM, Container};
@@ -63,8 +64,9 @@ pub struct Head {
     pub video: Option<TsStreamType>,
     /// The first audio stream seen.
     pub audio: Option<TsStreamType>,
-    /// Its sampling frequency and channel count, when it is AAC in ADTS.
-    pub aac: Option<(u32, u32)>,
+    /// Its sampling frequency and channel count, when its frames say: AAC
+    /// in ADTS, MPEG audio.
+    pub sound: Option<(u32, u32)>,
     /// What the programme table says the stream holds, once it has been
     /// read: `(a picture, sound)`.
     declared: Option<(bool, bool)>,
@@ -116,11 +118,17 @@ impl Head {
             // were that ever to change, `AudioConform` converts what
             // actually arrives, buffer by buffer; this is the device's
             // format, not a promise about the stream's.
-            if kind == TsStreamType::AacAdts && self.aac.is_none() {
-                self.aac = AdtsHeader::parse(frame.buffer.as_bytes()).map(|header| {
+            if kind == TsStreamType::AacAdts && self.sound.is_none() {
+                self.sound = AdtsHeader::parse(frame.buffer.as_bytes()).map(|header| {
                     let channels = header.config.channels().unwrap_or(2);
                     (header.config.sample_rate(), u32::from(channels))
                 });
+            }
+            if kind == TsStreamType::MpegAudio && self.sound.is_none() {
+                let bytes = frame.buffer.as_bytes();
+                self.sound = mpa::find_sync(bytes)
+                    .and_then(|at| MpaHeader::parse(&bytes[at..]))
+                    .map(|header| (header.sample_rate, header.channels));
             }
         }
     }
@@ -164,9 +172,15 @@ impl Head {
             height: picture.map_or(0, |(_, height)| height),
             frame_rate,
         });
-        let audio = self.audio.map(|kind| match (kind, self.aac) {
+        let audio = self.audio.map(|kind| match (kind, self.sound) {
             (TsStreamType::AacAdts, Some((sample_rate, channels))) => AudioStream {
                 codec: AudioCodecKind::AacAdts,
+                sample_rate,
+                channels,
+                extradata: None,
+            },
+            (TsStreamType::MpegAudio, Some((sample_rate, channels))) => AudioStream {
+                codec: AudioCodecKind::Mp3,
                 sample_rate,
                 channels,
                 extradata: None,
@@ -971,7 +985,7 @@ pub(crate) mod fixture {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::fixture::{self, FPS};
     use super::*;
     use crate::engine::{self, Engine, HwDec, Options};
@@ -1000,7 +1014,7 @@ mod tests {
 
     /// Take frames, as a host does, until `done` or the stream ends.
     /// Returns how the stream ended, if it did.
-    async fn watch(engine: &Engine, done: impl Fn(u64) -> bool) -> Option<EndReason> {
+    pub(crate) async fn watch(engine: &Engine, done: impl Fn(u64) -> bool) -> Option<EndReason> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             while engine

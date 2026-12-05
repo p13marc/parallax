@@ -10,7 +10,27 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
-The plugin ABI is now **16**.
+The plugin ABI is now **17**.
+
+- **MP3 and FLAC play from containers and transport streams** (#323).
+  `SymphoniaDecoder` decodes a whole file in memory and nothing else; there
+  was no decoder a demuxer could feed either codec to.
+  - New: `Mp3Decoder` (feature `audio-mp3`, which now also enables
+    symphonia's Layer I and II decoders): MPEG audio Layers I–III, built
+    from the first frame's header and rebuilt when the stream changes
+    shape. Input may be cut anywhere; a damaged frame is skipped, not fatal.
+  - New: `FlacDecoder` (feature `audio-flac`), from Matroska's CodecPrivate,
+    an MP4 `dfLa` body or a bare STREAMINFO.
+  - New: `codec::mpa` — MPEG audio frame headers, `frames()`, `find_sync()`;
+    `AdtsClock::stamp_frame(rate, samples)` stamps any framed audio.
+  - `TsDemux` splits an MPEG audio PES into one buffer per frame, stamped by
+    sample count, as it does ADTS — a frame straddling two packets keeps
+    the time it started at.
+  - `MkvDemux` maps `A_FLAC` (new `MkvCodec::Flac`) and `A_MPEG/L1`/`L2`
+    (to `MkvCodec::Mp3`, which already named `L3`).
+  - **Breaking — plugin ABI 17**: `AudioCodec` grew `Flac` (wire code 7,
+    zenoh encoding `audio/flac`). It crosses the plugin boundary by value.
+  - `parallax-player` plays both, in Matroska and in MPEG-TS.
 
 - **`HttpSink` and `WebSocketSink` send a buffer from where it lies** (#381).
   Each copied the payload to have something a client library could own —

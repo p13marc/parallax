@@ -16,7 +16,7 @@ use crate::element::DynAsyncElement;
     feature = "vaapi"
 ))]
 use crate::element::ElementAdapter;
-#[cfg(feature = "opus")]
+#[cfg(any(feature = "opus", feature = "audio-mp3"))]
 use crate::element::TransformAdapter;
 use crate::error::Result;
 
@@ -50,6 +50,11 @@ pub(super) fn register(f: &mut ElementFactory) {
         f.register("opusenc", create_opusenc);
         f.register("opusdec", create_opusdec);
     }
+    // MPEG audio needs no configuration — every frame's header carries it —
+    // so it can be named in a pipeline string. FLAC cannot: its decoder is
+    // built from the container's CodecPrivate.
+    #[cfg(feature = "audio-mp3")]
+    f.register("mp3dec", create_mp3dec);
     #[cfg(feature = "image-jpeg")]
     {
         f.register("jpegenc", create_jpegenc);
@@ -246,6 +251,14 @@ fn create_opusdec(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let dec = OpusDecoder::new(rate, channels)?;
     Ok(DynAsyncElement::new_box(TransformAdapter::new(
         AudioDecoderElement::new(dec),
+    )))
+}
+
+#[cfg(feature = "audio-mp3")]
+fn create_mp3dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
+    use crate::elements::codec::{AudioDecoderElement, Mp3Decoder};
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
+        AudioDecoderElement::new(Mp3Decoder::new()),
     )))
 }
 
