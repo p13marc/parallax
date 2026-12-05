@@ -369,6 +369,11 @@ struct Shutdown {
     /// `Arc` so the existing task plumbing that carries a bare
     /// `Arc<AtomicBool>` keeps working unchanged.
     stop: Arc<AtomicBool>,
+    /// Raised by `abort()` before it cancels a task (#400). Cancellation
+    /// lands only when a task next waits, and a sink with buffers queued
+    /// in front of it never waits until they are gone — so a sink checks
+    /// this before each one and parks, to be cancelled where it stands.
+    cut: AtomicBool,
     unpause: std::sync::OnceLock<UnpauseHooks>,
 }
 
@@ -382,8 +387,22 @@ impl Shutdown {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             stop: Arc::new(AtomicBool::new(false)),
+            cut: AtomicBool::new(false),
             unpause: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Whether `abort()` has cut this run.
+    fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::Acquire)
+    }
+
+    /// Under a cut, wait to be cancelled where this stands: no buffer more,
+    /// no goodbye. Every sink receive path calls it before a buffer.
+    async fn hold_if_cut(&self) {
+        if self.is_cut() {
+            std::future::pending::<()>().await;
+        }
     }
 
     fn install_unpause(
@@ -961,25 +980,68 @@ impl PipelineHandle {
     ///
     /// Reported as [`EndReason::Aborted`], distinct from the EOS that
     /// [`stop`](Self::stop) produces: the stream did not run out, it was cut.
-    pub fn abort(mut self) {
+    ///
+    /// Returns at once: the elements are dropped when the runtime next
+    /// polls their cancelled tasks. [`abort_and_wait`](Self::abort_and_wait)
+    /// returns only once they have been.
+    pub fn abort(self) {
+        drop(self.cut());
+    }
+
+    /// [`abort`](Self::abort), and return once every element has been
+    /// dropped (#400).
+    ///
+    /// The way to end a run *now* and know it is over: nothing still queued
+    /// is delivered, and when this returns every device an element held —
+    /// a sound card, a camera, a socket — has been released, so the next
+    /// run may open it. [`stop`](Self::stop) is the other way, and the
+    /// right one when the tail matters: it ends the run as a natural end
+    /// would, so a muxer finishes its file — and a sound sink plays out
+    /// whatever was queued in front of it, which for a player switching
+    /// streams can be seconds of the old one.
+    ///
+    /// A task inside a synchronous `produce`/`consume` is cancelled when
+    /// that call returns. Elements scheduled on RT threads are dropped when
+    /// their thread is joined, which this does before it waits on the
+    /// tasks; an RT-scheduled sink finishes the cycle it is in.
+    pub async fn abort_and_wait(self) {
+        for task in self.cut() {
+            // Cancelled, or finished before it could be: either way its
+            // future, and the element in it, has been dropped.
+            let _ = task.await;
+        }
+    }
+
+    /// Everything `abort` does, handing back the cancelled tasks to wait on.
+    fn cut(mut self) -> Vec<JoinHandle<Result<()>>> {
         // First of all, before anything that could let a task finish on its
         // own. The outcome is first-writer-wins, and both the cooperative
         // stop below and the aborts are asynchronous: a source that noticed
         // the stop flag and returned EOS in between would report a clean end
         // for a torn-down run.
         self.outcome.abort();
+        // Before any task is cancelled, so none that runs on in between
+        // delivers another buffer (#400).
+        self.shutdown.cut.store(true, Ordering::Release);
         // Best effort for live sources: tasks blocked in a synchronous
         // produce() are never re-polled by abort(), so also raise the
         // cooperative stop flag (and un-pause, #191) — they exit at the next
         // loop iteration.
         self.shutdown.begin();
-        if let Some(task) = self.rt_driver_task.take() {
-            task.abort();
-        }
-        for task in self.tasks {
+        let mut tasks = std::mem::take(&mut self.tasks);
+        // The RT driver holds no element — only the trigger the data
+        // thread waits on — but `abort_and_wait` promises that every task
+        // of the run is over, and it is one.
+        tasks.extend(self.rt_driver_task.take());
+        for task in &tasks {
             task.abort();
         }
 
+        // The RT threads own their elements, and drop them as they exit.
+        // A data thread checks the stop flag at the head of its loop, which
+        // it also returns to while it waits for the driver's next tick — so
+        // with the driver cancelled above, the join waits for the cycle in
+        // progress and no longer.
         for handle in self.rt_handles.drain(..) {
             handle.signal_stop();
             let _ = handle.join();
@@ -987,6 +1049,7 @@ impl PipelineHandle {
         drop(self.seed.take());
 
         self.events.send(PipelineEvent::Stopped);
+        tasks
     }
 
     /// Send an upstream event to every running source task, **ungated**.
@@ -4652,6 +4715,7 @@ fn spawn_sink_task(
             let mut replay: Option<Message> = None;
             // Standard path: read from the link channel
             loop {
+                wind_down.hold_if_cut().await;
                 // Runtime pause (#156). Gating only the producers leaves the
                 // queued stream ahead of this sink playing out (~2.6 s of
                 // audio on a real pipeline), so the sink holds too: tell the
@@ -4984,8 +5048,11 @@ fn spawn_sink_task(
             // Bridge path: read from RT→Async bridge. Observability mirrors the
             // channel path above; it used to be missing here entirely.
             loop {
+                wind_down.hold_if_cut().await;
                 // Drain all available buffers
                 while let Some(buffer) = bridge.try_pop() {
+                    // The drain never waits, so a cut lands only here.
+                    wind_down.hold_if_cut().await;
                     count += 1;
                     match probe_registry.invoke_buffer(&sink_pad, &buffer) {
                         ProbeReturn::Drop | ProbeReturn::Handled => continue,

@@ -2462,9 +2462,9 @@ impl Player {
                 // still to play. This is posted after every task finished.
                 //
                 // It is also scoped to this engine: the bus dies with it, so
-                // the `Eos` that `stop()` posts while tearing a file down
-                // cannot reach the player and advance the playlist a second
-                // time. A `PipelineHandle::ended()` future would.
+                // nothing a teardown leaves behind can reach the player and
+                // advance the playlist a second time. A
+                // `PipelineHandle::ended()` future would.
                 MessageKind::Eos => ended = true,
                 _ => {}
             }

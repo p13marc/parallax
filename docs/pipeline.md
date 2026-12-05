@@ -225,7 +225,8 @@ both.
 | | Ends as | What happens |
 |---|---|---|
 | `stop()` / `Stopper::stop()` | `EndReason::Eos` | Sources end their produce loop at the next iteration and broadcast EOS, so transforms flush and sinks commit exactly as at a natural end. |
-| `abort()` | `EndReason::Aborted` | Raises the same flag **first**, then aborts the tasks. Sinks' `finish()` hooks do not run — an aborted `Mp4FileSink` falls back to its `Drop`. |
+| `abort()` | `EndReason::Aborted` | Raises the same flag **first**, then aborts the tasks. Sinks' `finish()` hooks do not run — an aborted `Mp4FileSink` falls back to its `Drop`. Nothing still queued is delivered: a sink checks for the cut before every buffer, on a link or across an RT bridge (an RT-scheduled sink finishes the cycle it is in). |
+| `abort_and_wait().await` | `EndReason::Aborted` | `abort()`, returning once every element has been dropped — so every device one held is released, and the next run may open it. What a player wants when it leaves a stream: `stop()` would have its sound sink play out whatever was queued first (#400). |
 
 **The one caveat**, stated plainly: a source blocked *inside* a synchronous
 `produce()` observes the flag only when that call returns. The bound is one

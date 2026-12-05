@@ -1185,19 +1185,25 @@ impl Engine {
         self.handle.position()
     }
 
-    /// Stop the pipeline and wait for it, bounded.
+    /// End the pipeline now and wait until it is gone, bounded.
+    ///
+    /// `abort_and_wait`, not `stop()` (#400): a stop ends the run as the
+    /// end of the file would, and the sound sink plays out everything
+    /// queued in front of it first — a segment of audio behind a live
+    /// stream's rendition, seconds of the old stream heard over the
+    /// player opening the next. This drops it, and returns once the sound
+    /// device is released, which the next stream may want.
     ///
     /// Consuming, because a torn-down engine has nothing left to offer: the
     /// mailbox is ended, the handle is spent.
     pub async fn teardown(self) {
         let Self { handle, .. } = self;
-        handle.stop();
-        // A stop that does not land is a bug somewhere, but it must not
+        // A teardown that does not land is a bug somewhere, but it must not
         // become a frozen interface.
-        match tokio::time::timeout(std::time::Duration::from_secs(5), handle.wait()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("pipeline ended with an error: {e}"),
-            Err(_) => tracing::warn!("pipeline did not stop within 5s"),
+        let gone = handle.abort_and_wait();
+        match tokio::time::timeout(std::time::Duration::from_secs(5), gone).await {
+            Ok(()) => {}
+            Err(_) => tracing::warn!("pipeline was not torn down within 5s"),
         }
     }
 }
