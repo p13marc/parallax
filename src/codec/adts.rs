@@ -278,6 +278,63 @@ pub fn find_sync(data: &[u8]) -> Option<usize> {
     })
 }
 
+/// Timestamps for a run of ADTS frames that carries one timestamp now and
+/// then: a transport stream's PES header, a packed audio segment's ID3 tag.
+///
+/// Each frame is stamped `anchor + samples since the anchor / rate`, a
+/// **count**: never a sum of rounded durations. At 44.1 kHz a frame lasts
+/// 23.2199546… ms, and adding up the truncated value drifts a millisecond
+/// every ~20 seconds of audio.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AdtsClock {
+    /// Timestamp (ns) of the frame `samples` counts from. `None` until one
+    /// is known, and again after the count stopped meaning anything.
+    anchor: Option<u64>,
+    /// Samples stamped since the anchor, at `rate`.
+    samples: u64,
+    /// The sampling frequency `samples` is counted in; 0 before any frame.
+    rate: u32,
+}
+
+impl AdtsClock {
+    /// Forget where in time the stream is: frames are unstamped until the
+    /// next [`reanchor`](Self::reanchor) with a time.
+    pub fn lose_time(&mut self) {
+        self.anchor = None;
+        self.samples = 0;
+    }
+
+    /// Restart the count at `pts` (ns), when there is one. `None` continues
+    /// the running count.
+    pub fn reanchor(&mut self, pts: Option<u64>) {
+        if let Some(pts) = pts {
+            self.anchor = Some(pts);
+            self.samples = 0;
+        }
+    }
+
+    /// Stamp the frame `header` describes and advance the count past it.
+    pub fn stamp(&mut self, header: &AdtsHeader) -> Option<u64> {
+        let rate = header.config.sample_rate();
+        if rate != self.rate {
+            // Samples at two rates do not add: fold what was counted at the
+            // old one into the anchor and count from here at the new one.
+            if let Some(anchor) = self.anchor
+                && self.rate != 0
+            {
+                self.anchor = Some(anchor + self.samples * 1_000_000_000 / u64::from(self.rate));
+            }
+            self.rate = rate;
+            self.samples = 0;
+        }
+        let stamp = self
+            .anchor
+            .map(|anchor| anchor + self.samples * 1_000_000_000 / u64::from(rate));
+        self.samples += u64::from(header.samples());
+        stamp
+    }
+}
+
 /// Whether `data` begins with a LOAS `AudioSyncStream` header — AAC in LATM
 /// framing (MPEG-TS stream type `0x11`, DVB).
 ///

@@ -14,6 +14,11 @@
 //! then thrown away. For HLS those bytes have been taken out of a live
 //! stream that cannot be rewound, so [`Replayed`] hands them back before
 //! anything new.
+//!
+//! An HLS presentation may keep its sound in a rendition of its own (#360 —
+//! YouTube does): then the source's buffers are two streams, told apart by
+//! `stream_id`, and the sound is read from the second one — with
+//! [`PackedAudio`], usually, the way `TsDemuxElement` will read it.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -27,11 +32,11 @@ use parallax::clock::ClockTime;
 use parallax::codec::adts::AdtsHeader;
 use parallax::control::Controllable;
 use parallax::element::{AsyncSource, ProduceContext, ProduceResult};
-use parallax::elements::streaming::m3u8::Container;
+use parallax::elements::streaming::m3u8::{AUDIO_RENDITION_STREAM, Container};
 use parallax::elements::streaming::{
     HlsMaster, HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, VariantSelect,
 };
-use parallax::elements::{FMp4Demux, HttpClient, TsDemux, TsFrame, TsStreamType};
+use parallax::elements::{FMp4Demux, HttpClient, PackedAudio, TsDemux, TsFrame, TsStreamType};
 use parallax::memory::{OutputArena, OutputBudget, defaults};
 use parallax::metadata::Metadata;
 use parallax::pipeline::bus::{Bus, MessageKind};
@@ -63,6 +68,9 @@ pub struct Head {
     /// What the programme table says the stream holds, once it has been
     /// read: `(a picture, sound)`.
     declared: Option<(bool, bool)>,
+    /// The sound is an HLS audio rendition's (#360): the transport stream's
+    /// own, if it has any, is not what plays.
+    rendition: bool,
 }
 
 impl Head {
@@ -80,25 +88,39 @@ impl Head {
     /// Note what `frames` — fresh out of a demuxer — say.
     fn take(&mut self, frames: &[TsFrame]) {
         for frame in frames {
-            let kind = frame.stream_type;
-            if kind.is_video() {
-                self.video.get_or_insert(kind);
-            } else if kind.is_audio() {
-                self.audio.get_or_insert(kind);
-                // The rate in the ADTS header is the rate the decoder puts
-                // out. For HE-AAC the header carries the *core* rate and
-                // SBR would double it — but the decoder here is AAC-LC
-                // only: it skips the SBR payload and decodes the core, at
-                // the header's rate (band-limited, not mis-pitched). And
-                // were that ever to change, `AudioConform` converts what
-                // actually arrives, buffer by buffer; this is the device's
-                // format, not a promise about the stream's.
-                if kind == TsStreamType::AacAdts && self.aac.is_none() {
-                    self.aac = AdtsHeader::parse(frame.buffer.as_bytes()).map(|header| {
-                        let channels = header.config.channels().unwrap_or(2);
-                        (header.config.sample_rate(), u32::from(channels))
-                    });
-                }
+            if frame.stream_type.is_video() {
+                self.video.get_or_insert(frame.stream_type);
+            } else if !self.rendition {
+                self.hear(frame);
+            }
+        }
+    }
+
+    /// Note what `frames` of the audio rendition say.
+    fn take_rendition(&mut self, frames: &[TsFrame]) {
+        for frame in frames {
+            self.hear(frame);
+        }
+    }
+
+    /// Note what an access unit of the sound that plays says.
+    fn hear(&mut self, frame: &TsFrame) {
+        let kind = frame.stream_type;
+        if kind.is_audio() {
+            self.audio.get_or_insert(kind);
+            // The rate in the ADTS header is the rate the decoder puts
+            // out. For HE-AAC the header carries the *core* rate and
+            // SBR would double it — but the decoder here is AAC-LC
+            // only: it skips the SBR payload and decodes the core, at
+            // the header's rate (band-limited, not mis-pitched). And
+            // were that ever to change, `AudioConform` converts what
+            // actually arrives, buffer by buffer; this is the device's
+            // format, not a promise about the stream's.
+            if kind == TsStreamType::AacAdts && self.aac.is_none() {
+                self.aac = AdtsHeader::parse(frame.buffer.as_bytes()).map(|header| {
+                    let channels = header.config.channels().unwrap_or(2);
+                    (header.config.sample_rate(), u32::from(channels))
+                });
             }
         }
     }
@@ -108,9 +130,13 @@ impl Head {
     /// there is none, which is an answer too. Without the table that last
     /// case is indistinguishable from "not yet", and a stream with no sound
     /// would be waited on until the reading ran out.
+    ///
+    /// With an audio rendition the table speaks only for the picture: the
+    /// sound is the rendition's, and it is there until it has been heard.
     fn settled(&self) -> bool {
         match self.declared {
             Some((picture, sound)) => {
+                let sound = sound || self.rendition;
                 (!picture || self.video.is_some()) && (!sound || self.audio.is_some())
             }
             None => false,
@@ -470,10 +496,40 @@ async fn read_init(src: &mut HlsSrc) -> anyhow::Result<(Taken, FMp4Demux)> {
     Ok((taken, demux))
 }
 
+/// What the probe reads an audio rendition with (#360): its first byte
+/// says which, as it does for `TsDemuxElement`.
+enum RenditionReader {
+    Packed(Box<PackedAudio>),
+    Ts(Box<TsDemux>),
+}
+
+impl RenditionReader {
+    fn for_bytes(bytes: &[u8]) -> Self {
+        if bytes.first() == Some(&0x47) {
+            Self::Ts(Box::new(TsDemux::audio_only()))
+        } else {
+            Self::Packed(Box::default())
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> anyhow::Result<Vec<TsFrame>> {
+        let mut frames = Vec::new();
+        match self {
+            Self::Packed(packed) => packed.push_into(bytes, &mut frames)?,
+            Self::Ts(ts) => ts.push_into(bytes, &mut frames)?,
+        }
+        Ok(frames)
+    }
+}
+
 /// Drive `src` by hand until the head of the stream has said what it holds.
 async fn read_head(src: &mut HlsSrc) -> anyhow::Result<(Taken, Head)> {
     let mut demux = TsDemux::new();
-    let mut head = Head::default();
+    let mut head = Head {
+        rendition: src.control().audio().is_some(),
+        ..Head::default()
+    };
+    let mut rendition: Option<RenditionReader> = None;
     let mut taken = Taken::default();
     let (mut bus, post) = Bus::new();
     let mut read = 0;
@@ -493,12 +549,21 @@ async fn read_head(src: &mut HlsSrc) -> anyhow::Result<(Taken, Head)> {
                 // leave it none to produce into.
                 let metadata = buffer.metadata().clone();
                 drop(buffer);
-                if metadata.is_discont() {
-                    // What came before is another stream's.
-                    demux = TsDemux::new();
+                if metadata.stream_id == AUDIO_RENDITION_STREAM {
+                    // After a break, what came before is another stream's.
+                    if rendition.is_none() || metadata.is_discont() {
+                        rendition = Some(RenditionReader::for_bytes(&data));
+                    }
+                    if let Some(reader) = &mut rendition {
+                        head.take_rendition(&reader.push(&data)?);
+                    }
+                } else {
+                    if metadata.is_discont() {
+                        demux = TsDemux::new();
+                    }
+                    head.take(&demux.push(&data)?);
+                    head.declare(&demux);
                 }
-                head.take(&demux.push(&data)?);
-                head.declare(&demux);
                 read += data.len();
                 taken.chunks.push_back(Chunk { data, metadata });
             }
@@ -743,6 +808,28 @@ pub(crate) mod fixture {
             .iter()
             .map(|name| std::fs::read(name).unwrap())
             .collect()
+    }
+
+    /// A segment of an audio rendition as YouTube serves one (#360): packed
+    /// audio — an ID3 tag saying when it starts, on the video's 90 kHz
+    /// clock, then silent AAC-LC at 48 kHz mono in ADTS, a little under
+    /// `seconds` of it, so that one segment's sound never overlaps the
+    /// next's.
+    pub fn packed_audio(start: ClockTime, seconds: f64) -> Vec<u8> {
+        let config = AdtsConfig {
+            object_type: 2,
+            frequency_index: 3,
+            channel_configuration: 1,
+        };
+        let payload = [0x00, 0x00, 0x00, 0x07];
+        let ticks = start.nanos() * 9 / 100_000;
+        let mut out = parallax::codec::id3::timestamp_tag(ticks);
+        let frames = (seconds * AUDIO_RATE as f64 / 1024.0).floor() as usize;
+        for _ in 0..frames {
+            out.extend_from_slice(&config.header(payload.len()).unwrap());
+            out.extend_from_slice(&payload);
+        }
+        out
     }
 
     /// What the server hands out, by path. The test changes it as it goes.
@@ -1381,6 +1468,76 @@ mod tests {
             engine.mailbox.stats().presented,
             seconds * u64::from(FPS),
             "every picture, with the audio branch running beside it"
+        );
+        engine.teardown().await;
+    }
+
+    /// A presentation whose sound is a rendition of its own, as YouTube
+    /// serves every stream (#360): the probe hears the rendition, so the
+    /// audio branch is built, and every picture plays beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_whose_sound_is_a_rendition_plays_through_the_audio_branch() {
+        let seconds = 3;
+        let segments = fixture::segments(seconds).await;
+        let site = fixture::site(&segments);
+        {
+            let mut files = site.lock().unwrap();
+            files.insert(
+                "/live/master.m3u8".into(),
+                b"#EXTM3U\n\
+                  #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"233\",NAME=\"Default\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+                  #EXT-X-STREAM-INF:BANDWIDTH=300000,CODECS=\"avc1.42c00d,mp4a.40.2\",RESOLUTION=160x120,AUDIO=\"233\"\n\
+                  video.m3u8\n"
+                    .to_vec(),
+            );
+            let video = fixture::playlist(0, seconds as usize, &[], true);
+            let audio = String::from_utf8(video.clone())
+                .unwrap()
+                .replace("seg/", "a/");
+            files.insert("/live/video.m3u8".into(), video);
+            files.insert("/live/audio.m3u8".into(), audio.into_bytes());
+            // Each segment's sound starts where its picture does.
+            for (n, segment) in segments.iter().enumerate() {
+                let mut demux = TsDemux::new();
+                let mut frames = demux.push(segment).unwrap();
+                frames.extend(demux.flush());
+                let start = frames.iter().filter_map(|f| f.pts).min().unwrap();
+                files.insert(format!("/live/a/{n}.ts"), fixture::packed_audio(start, 1.0));
+            }
+        }
+        let addr = fixture::serve(site).await;
+        let url = format!("http://{addr}/live/master.m3u8");
+        let probed = engine::probe_url(&url, &StreamOptions::default())
+            .await
+            .unwrap();
+
+        let audio = probed
+            .description
+            .audio
+            .clone()
+            .expect("the rendition's sound is heard");
+        assert_eq!(audio.codec, AudioCodecKind::AacAdts);
+        assert_eq!((audio.sample_rate, audio.channels), (48_000, 1));
+
+        let options = Options {
+            audio: true,
+            audio_device: "null".into(),
+            ..options()
+        };
+        let engine = Engine::build(probed, &options).unwrap();
+        if let Some(why) = &engine.audio_problem {
+            eprintln!("skipped: ALSA's null device is unavailable ({why})");
+            engine.teardown().await;
+            return;
+        }
+        assert!(engine.has_audio());
+
+        let end = watch(&engine, |_| false).await;
+        assert!(matches!(end, Some(EndReason::Eos)), "{end:?}");
+        assert_eq!(
+            engine.mailbox.stats().presented,
+            seconds * u64::from(FPS),
+            "every picture, with the rendition's sound playing beside it"
         );
         engine.teardown().await;
     }

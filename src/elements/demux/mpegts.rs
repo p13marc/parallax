@@ -40,6 +40,9 @@ use mpeg2ts_reader::pes::{self, ElementaryStreamConsumer, PesContents, PesHeader
 use mpeg2ts_reader::psi::pat::PAT_PID;
 
 use std::collections::VecDeque;
+
+use super::packed_audio::PackedAudio;
+use crate::elements::streaming::m3u8::DISCONTINUITY_SEQUENCE;
 use std::sync::{Arc, Mutex};
 
 /// Size of a single MPEG-TS packet.
@@ -125,7 +128,7 @@ enum Observed {
 /// under 13 hours in either direction, so it survives reordering (a PTS
 /// below the one before it) and seeks as well as the rollover.
 #[derive(Debug, Default, Clone, Copy)]
-struct Unwrap33 {
+pub(super) struct Unwrap33 {
     last: Option<u64>,
 }
 
@@ -149,7 +152,7 @@ impl Unwrap33 {
     }
 
     /// Unwrap `raw` against the last value seen, and remember it.
-    fn unwrap(&mut self, raw: u64) -> u64 {
+    pub(super) fn unwrap(&mut self, raw: u64) -> u64 {
         let value = match self.last {
             Some(last) => Self::near(last, raw),
             None => raw & (Self::WRAP - 1),
@@ -160,13 +163,13 @@ impl Unwrap33 {
 
     /// Start over: the next value is taken as it is. For a timeline that has
     /// nothing to do with the one before.
-    fn restart(&mut self) {
+    pub(super) fn restart(&mut self) {
         self.last = None;
     }
 }
 
 /// 90 kHz ticks → ns, exactly: 1e9 / 90_000 = 100_000 / 9.
-fn ticks_to_ns(ticks: u64) -> u64 {
+pub(super) fn ticks_to_ns(ticks: u64) -> u64 {
     (ticks as u128 * 100_000 / 9) as u64
 }
 
@@ -811,16 +814,8 @@ impl AuAssembler {
 struct AdtsSplitter {
     /// The head of a frame that did not finish in the previous PES.
     carry: Vec<u8>,
-    /// PTS (ns) of the frame `samples` counts from. `None` until a PES
-    /// brings a timestamp, and again after lost sync.
-    anchor: Option<u64>,
-    /// Samples emitted since the anchor, at `rate`. Frame timestamps are
-    /// derived from this count, never by adding up rounded durations: at
-    /// 44.1 kHz a frame is 23.2199546… ms, and accumulating the truncated
-    /// value drifts a millisecond every ~20 seconds of audio.
-    samples: u64,
-    /// The sampling frequency `samples` is counted in; 0 before any frame.
-    rate: u32,
+    /// Frame timestamps, counted from the last PES that brought one.
+    clock: crate::codec::adts::AdtsClock,
     /// Rate-limits the lost-sync warning.
     resyncs: u64,
 }
@@ -834,42 +829,7 @@ impl AdtsSplitter {
     /// timestamp re-anchors them.
     fn reset(&mut self) {
         self.carry.clear();
-        self.lose_time();
-    }
-
-    fn lose_time(&mut self) {
-        self.anchor = None;
-        self.samples = 0;
-    }
-
-    /// Restart the count at a PES timestamp, when the PES has one. A PES
-    /// without a timestamp continues the running count.
-    fn reanchor(&mut self, pes_pts: Option<u64>) {
-        if let Some(pts) = pes_pts {
-            self.anchor = Some(pts);
-            self.samples = 0;
-        }
-    }
-
-    /// Stamp the next frame and advance the count by it.
-    fn stamp(&mut self, header: &crate::codec::adts::AdtsHeader) -> Option<u64> {
-        let rate = header.config.sample_rate();
-        if rate != self.rate {
-            // Samples at two rates do not add: fold what was counted at the
-            // old one into the anchor and count from here at the new one.
-            if let Some(anchor) = self.anchor
-                && self.rate != 0
-            {
-                self.anchor = Some(anchor + self.samples * 1_000_000_000 / u64::from(self.rate));
-            }
-            self.rate = rate;
-            self.samples = 0;
-        }
-        let stamp = self
-            .anchor
-            .map(|anchor| anchor + self.samples * 1_000_000_000 / u64::from(rate));
-        self.samples += u64::from(header.samples());
-        stamp
+        self.clock.lose_time();
     }
 }
 
@@ -1056,10 +1016,10 @@ impl CollectorState {
             match AdtsHeader::parse(rest) {
                 Some(header) if rest.len() >= header.frame_len => {
                     if !anchored && at >= boundary {
-                        self.adts.reanchor(pes_pts);
+                        self.adts.clock.reanchor(pes_pts);
                         anchored = true;
                     }
-                    let pts = self.adts.stamp(&header);
+                    let pts = self.adts.clock.stamp(&header);
                     self.emit(
                         &rest[..header.frame_len],
                         pts,
@@ -1100,7 +1060,7 @@ impl CollectorState {
                     // not: what was skipped may have been that frame, and
                     // nothing after the gap can be placed until the next PES
                     // brings a timestamp.
-                    self.adts.lose_time();
+                    self.adts.clock.lose_time();
                     if at >= boundary {
                         anchored = true;
                     }
@@ -2090,6 +2050,28 @@ impl Default for TsDemux {
 /// Video PES streams route to the `"video"` pad, audio to `"audio"`, anything
 /// else to `"data"`; a pad with no links drops its frames (the executor warns).
 /// Frame metadata carries the PID as `stream_id` plus PTS/DTS.
+///
+/// # A second input: an HLS audio rendition
+///
+/// Input buffers whose `stream_id` is not zero are another stream, read
+/// beside the transport stream — what `HlsSrc` sends when a presentation
+/// keeps its audio in a rendition of its own (#360,
+/// [`m3u8::AUDIO_RENDITION_STREAM`]). Its first bytes say what it is:
+/// **packed audio** ([`PackedAudio`]) or an audio-only transport stream. Its
+/// access units leave by the `"audio"` pad, and the transport stream's own
+/// audio, if it has any, is dropped: the rendition replaces it.
+///
+/// The two are **merged by time**. The rendition's access units wait until
+/// the transport stream's have passed them — compared by discontinuity
+/// sequence first ([`m3u8::DISCONTINUITY_SEQUENCE`], carried on the first
+/// buffer of each segment) and decode time second — and then leave
+/// interleaved with them, so routing order is time order, as it is out of a
+/// muxed stream. Timestamps of two timelines are never compared: across a
+/// discontinuity they are unrelated. Being one node is the point: the two
+/// streams share one segment, so whatever re-anchors one re-anchors both.
+///
+/// [`m3u8::AUDIO_RENDITION_STREAM`]: crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM
+/// [`m3u8::DISCONTINUITY_SEQUENCE`]: crate::elements::streaming::m3u8::DISCONTINUITY_SEQUENCE
 pub struct TsDemuxElement {
     demux: TsDemux,
     outputs: Vec<(crate::element::PadId, crate::format::Caps)>,
@@ -2126,6 +2108,139 @@ pub struct TsDemuxElement {
     /// to estimate from either, and then the seek is passed on: a time
     /// source takes it, a byte source would have been refused anyway.
     source_axis: Option<SegmentFormat>,
+    /// The second input, once one has arrived (#360).
+    rendition: Option<Rendition>,
+    /// The discontinuity sequence the transport stream's bytes are on, as
+    /// its source last said.
+    timeline: u64,
+    /// How far the transport stream has got: the (timeline, decode time) of
+    /// the furthest access unit out of it. The rendition's wait for it.
+    frontier: Option<(u64, ClockTime)>,
+    /// The rendition's access units, in order, waiting for the transport
+    /// stream to pass them.
+    waiting: VecDeque<Waiting>,
+    /// What the executor budgeted the output arenas at, for a reader made
+    /// after it said.
+    budget: Option<OutputBudget>,
+    /// A second kept list, for the merge: the transport stream's units are
+    /// gathered in `scratch` and merged into this one (#381).
+    spare: Vec<TsFrame>,
+}
+
+/// The second input of [`TsDemuxElement`]: an HLS audio rendition (#360).
+struct Rendition {
+    reader: RenditionReader,
+    /// The discontinuity sequence its bytes are on.
+    timeline: u64,
+    /// The time of its last stamped access unit, which an unstamped one is
+    /// placed at.
+    last: ClockTime,
+    /// Times it got further ahead than [`TsDemuxElement::MAX_WAITING`], for
+    /// the warning's rate limit.
+    overruns: u64,
+    /// The list one call's units are read into, kept between calls.
+    scratch: Vec<TsFrame>,
+}
+
+/// What reads the rendition's bytes.
+enum RenditionReader {
+    /// Nothing read yet: the first bytes decide.
+    Unknown,
+    /// ID3 + ADTS, RFC 8216 §3.4.
+    Packed(Box<PackedAudio>),
+    /// An audio-only transport stream.
+    Ts(Box<TsDemux>),
+}
+
+impl RenditionReader {
+    /// Slots the reader's arena has on top of the executor's budget.
+    ///
+    /// The budget counts what the graph downstream can hold; the rendition's
+    /// units are also held *here*, waiting for the transport stream, up to a
+    /// segment of them, and each input buffer's units share one slot. Short
+    /// of slots the reader keeps its bytes until the next input, which for a
+    /// rendition is the next segment: audio a segment late is a gap at the
+    /// clock master. A packed audio slot is a few kilobytes written into a
+    /// mapping the size of a frame, so the headroom costs address space,
+    /// not memory.
+    const HOLD_SLOTS: usize = 64;
+
+    fn held(budget: OutputBudget) -> OutputBudget {
+        OutputBudget::new(
+            budget.downstream_capacity.saturating_add(Self::HOLD_SLOTS),
+            budget.in_flight_margin,
+        )
+    }
+
+    fn for_bytes(bytes: &[u8], budget: Option<OutputBudget>) -> Self {
+        // A transport stream begins on a sync byte; packed audio on an ID3
+        // tag or an ADTS header. Anything else is read as packed audio,
+        // which resynchronises on the first frame it finds.
+        let mut reader = if bytes.first() == Some(&0x47) {
+            Self::Ts(Box::new(TsDemux::audio_only()))
+        } else {
+            Self::Packed(Box::default())
+        };
+        if let Some(budget) = budget {
+            reader.set_output_budget(budget);
+        }
+        reader
+    }
+
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        let budget = Self::held(budget);
+        match self {
+            Self::Unknown => {}
+            Self::Packed(packed) => packed.set_output_budget(budget),
+            Self::Ts(ts) => ts.set_output_budget(budget),
+        }
+    }
+
+    fn push_into(&mut self, bytes: &[u8], out: &mut Vec<TsFrame>) -> Result<()> {
+        match self {
+            Self::Unknown => Ok(()),
+            Self::Packed(packed) => packed.push_into(bytes, out),
+            Self::Ts(ts) => ts.push_into(bytes, out),
+        }
+    }
+
+    /// What follows does not continue what came before.
+    fn discontinuity(&mut self, out: &mut Vec<TsFrame>) {
+        match self {
+            Self::Unknown => {}
+            Self::Packed(packed) => packed.discontinuity(),
+            Self::Ts(ts) => out.append(&mut ts.discontinuity()),
+        }
+    }
+
+    /// The stream ends: what is complete comes out.
+    fn flush_into(&mut self, out: &mut Vec<TsFrame>) {
+        match self {
+            Self::Unknown => {}
+            Self::Packed(packed) => packed.flush_into(out),
+            Self::Ts(ts) => out.append(&mut ts.flush()),
+        }
+    }
+
+    /// A flushing seek: forget the position, keep what is known.
+    fn reset(&mut self) {
+        match self {
+            Self::Unknown => {}
+            Self::Packed(packed) => packed.reset(),
+            Self::Ts(ts) => {
+                ts.flush();
+                ts.reset_parser();
+            }
+        }
+    }
+}
+
+/// One of the rendition's access units, and where it falls.
+struct Waiting {
+    /// (discontinuity sequence, time): compared with the transport stream's
+    /// frontier.
+    key: (u64, ClockTime),
+    frame: TsFrame,
 }
 
 /// State of an [`SeekFlags::ACCURATE`] seek across refinement rounds (#173).
@@ -2181,6 +2296,12 @@ impl TsDemuxElement {
             scratch: Vec::new(),
             reanchoring: false,
             staged_down: None,
+            rendition: None,
+            timeline: 0,
+            frontier: None,
+            waiting: VecDeque::new(),
+            budget: None,
+            spare: Vec::new(),
         }
     }
 
@@ -2206,7 +2327,11 @@ impl TsDemuxElement {
 
     /// [`route`](Self::route), leaving the emptied list to be used again.
     fn route_from(frames: &mut Vec<TsFrame>) -> crate::element::RoutedOutput {
-        let mut routed = crate::element::RoutedOutput::new();
+        // Exactly as long as it will be: two fit inline, and a longer list —
+        // a picture and the rendition's sound it let through (#360) — is one
+        // allocation, not a doubling series.
+        let mut routed =
+            crate::element::RoutedOutput(smallvec::SmallVec::with_capacity(frames.len()));
         for frame in frames.drain(..) {
             routed.push(Self::pad_for(frame.stream_type), frame.buffer);
         }
@@ -2231,9 +2356,20 @@ impl TsDemuxElement {
     /// of the head, across pads, rather than whichever PID happened to emit
     /// first: audio a few milliseconds ahead of the keyframe would otherwise
     /// start below its own segment.
-    fn sequence(&mut self, mut frames: Vec<TsFrame>, end_of_stream: bool) -> Vec<TsFrame> {
+    ///
+    /// `split` is where the new timeline starts in `frames`, if it does:
+    /// [`merge`](Self::merge) says, because with a rendition beside the
+    /// transport stream that is not simply the first `DISCONT` flag (a
+    /// rendition's segment skipped on its own is flagged, and is no new
+    /// timeline).
+    fn sequence(
+        &mut self,
+        mut frames: Vec<TsFrame>,
+        split: Option<usize>,
+        end_of_stream: bool,
+    ) -> Vec<TsFrame> {
         if !self.reanchoring {
-            let Some(split) = frames.iter().position(|f| f.buffer.metadata().is_discont()) else {
+            let Some(split) = split else {
                 self.started |= !frames.is_empty();
                 return frames;
             };
@@ -2289,6 +2425,231 @@ impl TsDemuxElement {
 impl Default for TsDemuxElement {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl TsDemuxElement {
+    /// More of the rendition than this waiting, and the transport stream is
+    /// presumed not to be coming: the oldest are let go, out of order, with
+    /// a warning. Some forty seconds of AAC; a source that keeps the two in
+    /// step holds a segment's worth.
+    const MAX_WAITING: usize = 2048;
+
+    /// The discontinuity sequence a buffer's segment is on, when the buffer
+    /// is the first of one.
+    fn timeline_of(buffer: &Buffer) -> Option<u64> {
+        buffer
+            .metadata()
+            .get::<u64>(DISCONTINUITY_SEQUENCE)
+            .copied()
+    }
+
+    /// One buffer of the transport stream.
+    fn demux_main(&mut self, buffer: Buffer) -> Result<crate::element::RoutedOutput> {
+        // A source that knows its timeline breaks here says so on the first
+        // buffer after the break — `HlsSrc` after `#EXT-X-DISCONTINUITY`
+        // (the precedent is `RtspSrc`'s resume, #206). The break is *before*
+        // this buffer's bytes.
+        let mut frames = std::mem::take(&mut self.scratch);
+        if buffer.metadata().is_discont() {
+            frames.append(&mut self.demux.discontinuity());
+        }
+        // What the break closed is on the timeline being left.
+        let closed = frames.len();
+        let left = self.timeline;
+        if let Some(timeline) = Self::timeline_of(&buffer) {
+            self.timeline = timeline;
+        }
+        if let Err(e) = self.demux.push_into(buffer.as_bytes(), &mut frames) {
+            // The list goes back with whatever is in it: the access units
+            // of a discontinuity crossed above are not this error's to lose.
+            self.scratch = frames;
+            return Err(e);
+        }
+        self.maybe_refine(&frames);
+        let (out, split) = if self.rendition.is_none() {
+            let split = frames.iter().position(|f| f.buffer.metadata().is_discont());
+            (frames, split)
+        } else {
+            let mut merged = std::mem::take(&mut self.spare);
+            let split = self.merge(&mut frames, left, closed, &mut merged);
+            self.spare = frames;
+            (merged, split)
+        };
+        let mut out = self.sequence(out, split, false);
+        let routed = Self::route_from(&mut out);
+        // Whichever list came back — this call's, emptied, when no timeline
+        // is being crossed — is the next call's.
+        self.scratch = out;
+        Ok(routed)
+    }
+
+    /// One buffer of the rendition (#360).
+    fn demux_rendition(&mut self, buffer: Buffer) -> Result<crate::element::RoutedOutput> {
+        let bytes = buffer.as_bytes();
+        let budget = self.budget;
+        let rendition = self.rendition.get_or_insert_with(|| Rendition {
+            reader: RenditionReader::Unknown,
+            timeline: 0,
+            last: ClockTime::ZERO,
+            overruns: 0,
+            scratch: Vec::new(),
+        });
+        if matches!(rendition.reader, RenditionReader::Unknown) {
+            if bytes.is_empty() {
+                return Ok(crate::element::RoutedOutput::new());
+            }
+            rendition.reader = RenditionReader::for_bytes(bytes, budget);
+        }
+        let mut frames = std::mem::take(&mut rendition.scratch);
+        if buffer.metadata().is_discont() {
+            rendition.reader.discontinuity(&mut frames);
+        }
+        let closed = frames.len();
+        let left = rendition.timeline;
+        if let Some(timeline) = Self::timeline_of(&buffer) {
+            rendition.timeline = timeline;
+        }
+        let read = rendition.reader.push_into(bytes, &mut frames);
+        // What was read before an error is kept, as the transport stream's
+        // is: it is this stream's, not the error's.
+        for (i, frame) in frames.drain(..).enumerate() {
+            if !frame.stream_type.is_audio() {
+                continue;
+            }
+            let timeline = if i < closed { left } else { rendition.timeline };
+            // An unstamped unit goes with the one before it.
+            let time = frame.pts.unwrap_or(rendition.last);
+            rendition.last = time;
+            self.waiting.push_back(Waiting {
+                key: (timeline, time),
+                frame,
+            });
+        }
+        rendition.scratch = frames;
+        read?;
+        let mut out = std::mem::take(&mut self.spare);
+        let split = self.release(&mut out, false);
+        let mut out = self.sequence(out, split, false);
+        let routed = Self::route_from(&mut out);
+        self.spare = out;
+        Ok(routed)
+    }
+
+    /// Put one call's access units of the transport stream — `frames`, the
+    /// first `closed` of them on timeline `left` and the rest on the current
+    /// one — into `out`, each preceded by the rendition's units it passes.
+    /// Returns where in `out` a new timeline starts, if one does.
+    fn merge(
+        &mut self,
+        frames: &mut Vec<TsFrame>,
+        left: u64,
+        closed: usize,
+        out: &mut Vec<TsFrame>,
+    ) -> Option<usize> {
+        if self.rendition.is_none() {
+            let split = frames.iter().position(|f| f.buffer.metadata().is_discont());
+            out.append(frames);
+            return split;
+        }
+        let mut split = None;
+        for (i, frame) in frames.drain(..).enumerate() {
+            let timeline = if i < closed { left } else { self.timeline };
+            if let Some(time) = frame.dts.or(frame.pts) {
+                let key = (timeline, time);
+                if self.frontier.is_none() {
+                    self.trim_lead(key);
+                }
+                while self.waiting.front().is_some_and(|w| w.key <= key) {
+                    let waiting = self.waiting.pop_front().expect("just looked");
+                    if split.is_none() && waiting.key.0 > left {
+                        split = Some(out.len());
+                    }
+                    out.push(waiting.frame);
+                }
+                if self.frontier.is_none_or(|frontier| key > frontier) {
+                    self.frontier = Some(key);
+                }
+            }
+            // The rendition is this presentation's audio; whatever the
+            // variant carries of its own is not played beside it. Its
+            // timestamps still count above: they say how far the stream has
+            // got, which is all a variant with no picture has to say.
+            if frame.stream_type.is_audio() {
+                continue;
+            }
+            if split.is_none() && frame.buffer.metadata().is_discont() {
+                split = Some(out.len());
+            }
+            out.push(frame);
+        }
+        let released = self.release(out, false);
+        split.or(released)
+    }
+
+    /// The transport stream's first unit since the start or a flush is at
+    /// `first`: the rendition's sound that ends before it is let go.
+    ///
+    /// The source starts both streams at the same place in the playlist,
+    /// but their segments need not be cut at the same places, and a live
+    /// rendition may be joined a segment earlier than the picture. What
+    /// precedes the first picture has nothing to be shown with, and
+    /// leaving first it would open the stream's segment seconds early.
+    fn trim_lead(&mut self, first: (u64, ClockTime)) {
+        let before = self.waiting.len();
+        self.waiting.retain(|w| {
+            let end = w.key.1 + w.frame.buffer.metadata().duration;
+            w.key.0 != first.0 || end > first.1
+        });
+        let dropped = before - self.waiting.len();
+        if dropped > 0 {
+            tracing::debug!(
+                "tsdemux: {dropped} access unit(s) of the audio rendition precede the stream \
+                 they go with, and are dropped"
+            );
+        }
+    }
+
+    /// Move the rendition's units the transport stream has passed — or, with
+    /// `all`, every one — onto the end of `out`. Returns where in `out` the
+    /// first of them on a timeline the transport stream had not reached
+    /// before this call went, if any did.
+    fn release(&mut self, out: &mut Vec<TsFrame>, all: bool) -> Option<usize> {
+        let reached = self.timeline;
+        let mut split = None;
+        let mut take = |me: &mut Self, out: &mut Vec<TsFrame>| {
+            let waiting = me.waiting.pop_front().expect("just looked");
+            if split.is_none() && waiting.key.0 > reached {
+                split = Some(out.len());
+            }
+            out.push(waiting.frame);
+        };
+        while let Some(front) = self.waiting.front() {
+            let passed = self.frontier.is_some_and(|frontier| front.key <= frontier);
+            if !(all || passed) {
+                break;
+            }
+            take(self, out);
+        }
+        let over = self.waiting.len().saturating_sub(Self::MAX_WAITING);
+        if over > 0 {
+            if let Some(rendition) = &mut self.rendition {
+                rendition.overruns += 1;
+                let overruns = rendition.overruns;
+                if overruns == 1 || overruns.is_power_of_two() {
+                    tracing::warn!(
+                        "tsdemux: the audio rendition is {} access units ahead of the \
+                         stream it goes with, which has stopped or is on another \
+                         timeline; letting it through out of step ({overruns} time(s))",
+                        self.waiting.len()
+                    );
+                }
+            }
+            for _ in 0..over {
+                take(self, out);
+            }
+        }
+        split
     }
 }
 
@@ -2398,27 +2759,10 @@ impl TsDemuxElement {
 
 impl crate::element::Demuxer for TsDemuxElement {
     fn demux(&mut self, buffer: Buffer) -> Result<crate::element::RoutedOutput> {
-        // A source that knows its timeline breaks here says so on the first
-        // buffer after the break — `HlsSrc` after `#EXT-X-DISCONTINUITY`
-        // (the precedent is `RtspSrc`'s resume, #206). The break is *before*
-        // this buffer's bytes.
-        let mut frames = std::mem::take(&mut self.scratch);
-        if buffer.metadata().is_discont() {
-            frames.append(&mut self.demux.discontinuity());
+        if buffer.metadata().stream_id != 0 {
+            return self.demux_rendition(buffer);
         }
-        if let Err(e) = self.demux.push_into(buffer.as_bytes(), &mut frames) {
-            // The list goes back with whatever is in it: the access units
-            // of a discontinuity crossed above are not this error's to lose.
-            self.scratch = frames;
-            return Err(e);
-        }
-        self.maybe_refine(&frames);
-        let mut frames = self.sequence(frames, false);
-        let routed = Self::route_from(&mut frames);
-        // Whichever list came back — this call's, emptied, when no
-        // timeline is being crossed — is the next call's.
-        self.scratch = frames;
-        Ok(routed)
+        self.demux_main(buffer)
     }
 
     fn produce(&mut self) -> Result<crate::element::DemuxerProduce> {
@@ -2428,9 +2772,29 @@ impl crate::element::Demuxer for TsDemuxElement {
             return Ok(crate::element::DemuxerProduce::Eos);
         }
         self.drained = true;
-        let tail = self.demux.flush();
+        let mut tail = self.demux.flush();
+        if let Some(rendition) = &mut self.rendition {
+            let mut frames = Vec::new();
+            rendition.reader.flush_into(&mut frames);
+            let timeline = rendition.timeline;
+            self.waiting
+                .extend(
+                    frames
+                        .into_iter()
+                        .filter(|f| f.stream_type.is_audio())
+                        .map(|frame| Waiting {
+                            key: (timeline, frame.pts.unwrap_or(ClockTime::MAX)),
+                            frame,
+                        }),
+                );
+        }
+        let mut out = Vec::new();
+        let timeline = self.timeline;
+        let split = self.merge(&mut tail, timeline, 0, &mut out);
+        // Nothing more is coming to pass what waits: all of it goes.
+        let released = self.release(&mut out, true);
         Ok(crate::element::DemuxerProduce::Routed(Self::route(
-            self.sequence(tail, true),
+            self.sequence(out, split.or(released), true),
         )))
     }
 
@@ -2454,6 +2818,10 @@ impl crate::element::Demuxer for TsDemuxElement {
 
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.demux.set_output_budget(budget);
+        if let Some(rendition) = &mut self.rendition {
+            rendition.reader.set_output_budget(budget);
+        }
+        self.budget = Some(budget);
     }
 
     /// TIME in, BYTES out — the whole reason this element participates in
@@ -2546,6 +2914,13 @@ impl crate::element::Demuxer for TsDemuxElement {
     fn flush(&mut self) -> Result<crate::element::RoutedOutput> {
         let routed = Self::route(self.demux.flush());
         self.demux.reset_parser();
+        // The rendition forgets its position with the stream it goes with,
+        // and what waited is on the far side of the seek.
+        if let Some(rendition) = &mut self.rendition {
+            rendition.reader.reset();
+        }
+        self.waiting.clear();
+        self.frontier = None;
         // A post-seek EOS must drain again.
         self.drained = false;
         // Each flush starts a fresh landing: the next PTS judges it (#173).
@@ -3087,6 +3462,110 @@ mod tests {
             });
             Call { units, segment }
         }
+
+        /// One access unit out of the element, as the rendition tests see it.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub struct Unit {
+            pub video: bool,
+            /// Decode time where there is one, else presentation time: the
+            /// order the merge keeps.
+            pub at: ClockTime,
+            pub stream_id: u32,
+            pub discont: bool,
+        }
+
+        fn units(routed: &crate::element::RoutedOutput) -> Vec<Unit> {
+            routed
+                .0
+                .iter()
+                .map(|(pad, buffer)| {
+                    let meta = buffer.metadata();
+                    Unit {
+                        video: pad.0 == 0,
+                        at: meta.effective_dts(),
+                        stream_id: meta.stream_id,
+                        discont: meta.is_discont(),
+                    }
+                })
+                .collect()
+        }
+
+        /// Feed `bytes` as one input buffer of stream `stream` — 0 for the
+        /// transport stream, [`AUDIO_RENDITION_STREAM`] for the rendition —
+        /// the first of a segment on timeline `dsn` when one is given.
+        ///
+        /// [`AUDIO_RENDITION_STREAM`]: crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM
+        pub fn feed_from(
+            el: &mut TsDemuxElement,
+            bytes: &[u8],
+            stream: u32,
+            discont: bool,
+            dsn: Option<u64>,
+        ) -> (Vec<Unit>, Option<ClockTime>) {
+            let arena = SharedArena::new(bytes.len().max(188), 1).unwrap();
+            let mut slot = arena.acquire().unwrap();
+            slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
+            let mut metadata = Metadata::from_sequence(0);
+            metadata.stream_id = stream;
+            if discont {
+                metadata = metadata.discont();
+            }
+            if let Some(dsn) = dsn {
+                metadata.set(DISCONTINUITY_SEQUENCE, dsn);
+            }
+            let routed = el
+                .demux(Buffer::new(
+                    MemoryHandle::with_len(slot, bytes.len()),
+                    metadata,
+                ))
+                .unwrap();
+            let segment = el.take_downstream_event().map(|event| match event {
+                Event::Segment(segment) => ClockTime::from_nanos(segment.start as u64),
+                other => panic!("staged {other:?}"),
+            });
+            (units(&routed), segment)
+        }
+
+        /// What the element lets out at end of stream.
+        pub fn drain(el: &mut TsDemuxElement) -> (Vec<Unit>, Option<ClockTime>) {
+            let mut out = Vec::new();
+            loop {
+                match el.produce().unwrap() {
+                    crate::element::DemuxerProduce::Routed(routed) => out.extend(units(&routed)),
+                    crate::element::DemuxerProduce::Eos => break,
+                    other => panic!("at end of stream: {other:?}"),
+                }
+            }
+            let segment = el.take_downstream_event().map(|event| match event {
+                Event::Segment(segment) => ClockTime::from_nanos(segment.start as u64),
+                other => panic!("staged {other:?}"),
+            });
+            (out, segment)
+        }
+
+        /// A packed audio segment: a timestamp tag for `ms`, then `count`
+        /// ADTS frames.
+        pub fn packed(ms: u64, count: usize) -> Vec<u8> {
+            let config = AdtsConfig {
+                object_type: 2,
+                frequency_index: 3,
+                channel_configuration: 2,
+            };
+            let mut bytes = crate::codec::id3::timestamp_tag(ms * 90);
+            for _ in 0..count {
+                bytes.extend_from_slice(&config.header(60).unwrap());
+                bytes.extend(std::iter::repeat_n(0x33, 60));
+            }
+            bytes
+        }
+
+        /// Whether `units` leave in the order of their times, a rendition's
+        /// sound ahead of a picture it ties with.
+        pub fn in_time_order(units: &[Unit]) -> bool {
+            units
+                .windows(2)
+                .all(|w| w[0].at < w[1].at || (w[0].at == w[1].at && (!w[0].video || w[1].video)))
+        }
     }
 
     /// One break, one segment — however many calls its streams take to
@@ -3143,6 +3622,237 @@ mod tests {
             staged[0].0
         );
         assert_eq!(el.demux().discontinuities(), 1);
+    }
+
+    /// A rendition's sound leaves interleaved with the pictures, by time,
+    /// and the transport stream's own sound does not leave at all (#360).
+    ///
+    /// The source sends a segment of sound ahead of the pictures it goes
+    /// with; out of the element it must not be a segment ahead, or a
+    /// pipeline whose branches pace against each other stalls.
+    #[test]
+    fn a_rendition_leaves_interleaved_with_the_stream_by_time() {
+        use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+        let mut out = Vec::new();
+
+        // Six frames of sound, 1000 ms to 1106.7 ms, all at once.
+        let (units, _) = feed_from(&mut el, &packed(1_000, 6), RENDITION, false, Some(0));
+        assert!(units.is_empty(), "sound waits for the pictures: {units:?}");
+
+        let mut ts = mux();
+        let mut first = true;
+        for ms in [1_000, 1_040, 1_080, 1_120] {
+            let (units, _) = feed_from(&mut el, &video(&mut ts, ms), 0, false, first.then_some(0));
+            first = false;
+            out.extend(units);
+            // The variant's own sound, which the rendition replaces — and
+            // which says how far the stream has got.
+            let (units, _) = feed_from(&mut el, &audio(&mut ts, ms), 0, false, None);
+            out.extend(units);
+        }
+        out.extend(drain(&mut el).0);
+
+        assert!(in_time_order(&out), "{out:#?}");
+        let sound: Vec<_> = out.iter().filter(|u| !u.video).collect();
+        assert_eq!(
+            sound.len(),
+            6,
+            "every frame of the rendition, and only those"
+        );
+        assert!(
+            sound
+                .iter()
+                .all(|u| u.stream_id == u32::from(PackedAudio::PID))
+        );
+        assert_eq!(out.iter().filter(|u| u.video).count(), 4);
+        // A count of samples, not a sum of rounded frame lengths.
+        let fifth = 5 * 1024 * 1_000_000_000 / 48_000;
+        assert_eq!(sound[5].at, ClockTime::from_nanos(1_000_000_000 + fifth));
+    }
+
+    /// Across a discontinuity, timestamps are not compared: the rendition's
+    /// sound on the far side waits for the pictures to get there, however
+    /// small its timestamps — and the break is anchored once, for both.
+    #[test]
+    fn a_rendition_waits_for_the_stream_to_cross_a_break() {
+        use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+        let mut out = Vec::new();
+        let mut segments = Vec::new();
+        let mut take = |(units, segment): (Vec<Unit>, Option<ClockTime>)| {
+            out.extend(units);
+            segments.extend(segment);
+            out.clone()
+        };
+
+        let mut old = mux();
+        take(feed_from(
+            &mut el,
+            &packed(1_000, 3),
+            RENDITION,
+            false,
+            Some(0),
+        ));
+        take(feed_from(
+            &mut el,
+            &video(&mut old, 1_000),
+            0,
+            false,
+            Some(0),
+        ));
+        take(feed_from(&mut el, &video(&mut old, 1_040), 0, false, None));
+
+        // The advertisement: its sound comes first, on timeline 1, with a
+        // clock that starts far below the programme's.
+        let so_far = take(feed_from(
+            &mut el,
+            &packed(200, 3),
+            RENDITION,
+            true,
+            Some(1),
+        ));
+        let before = so_far.len();
+        assert!(
+            so_far.iter().all(|u| u.at >= ClockTime::from_millis(1_000)),
+            "the advertisement's sound waits for its pictures: {so_far:#?}"
+        );
+
+        let mut new = mux();
+        for (i, ms) in [200, 240, 280].into_iter().enumerate() {
+            let first = i == 0;
+            take(feed_from(
+                &mut el,
+                &video(&mut new, ms),
+                0,
+                first,
+                first.then_some(1),
+            ));
+        }
+        take(drain(&mut el));
+        drop(take);
+
+        // Everything of the programme, then everything of the advertisement.
+        let programme = |u: &Unit| u.at >= ClockTime::from_millis(1_000);
+        let first_ad = out.iter().position(|u| !programme(u)).unwrap();
+        assert!(first_ad >= before);
+        assert!(out[..first_ad].iter().all(programme), "{out:#?}");
+        assert!(out[first_ad..].iter().all(|u| !programme(u)), "{out:#?}");
+        assert!(in_time_order(&out[first_ad..]), "{out:#?}");
+        assert_eq!(out.iter().filter(|u| !u.video).count(), 6);
+
+        // One break, one segment, at the earliest of either stream's first
+        // unit beyond it — and each stream's first unit says it is one.
+        assert_eq!(segments, [ClockTime::from_millis(200)]);
+        let flagged: Vec<_> = out.iter().filter(|u| u.discont).collect();
+        assert_eq!(flagged.len(), 2, "{flagged:#?}");
+        assert!(flagged.iter().all(|u| u.at == ClockTime::from_millis(200)));
+    }
+
+    /// Sound from before the first picture has nothing to be shown with: a
+    /// rendition joined a segment early does not open the stream early.
+    #[test]
+    fn sound_ahead_of_the_first_picture_is_let_go() {
+        use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+        // Two seconds of sound before the picture starts, and some after.
+        feed_from(&mut el, &packed(8_000, 100), RENDITION, false, Some(0));
+        let mut ts = mux();
+        let mut out = Vec::new();
+        for ms in [10_000, 10_040] {
+            out.extend(feed_from(&mut el, &video(&mut ts, ms), 0, false, None).0);
+        }
+        out.extend(drain(&mut el).0);
+        let sound: Vec<_> = out.iter().filter(|u| !u.video).collect();
+        // The frame that straddles the first picture stays.
+        let first = sound[0].at;
+        assert!(first <= ClockTime::from_millis(10_000), "{first:?}");
+        assert!(first > ClockTime::from_millis(9_970), "{first:?}");
+        assert!(in_time_order(&out), "{out:#?}");
+    }
+
+    /// A flushing seek leaves nothing of the rendition waiting: what waited
+    /// was on the far side of the seek.
+    #[test]
+    fn a_flush_lets_go_of_the_waiting_sound() {
+        use crate::element::Demuxer;
+        use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+        feed_from(&mut el, &packed(1_000, 4), RENDITION, false, Some(0));
+        Demuxer::flush(&mut el).unwrap();
+        let mut ts = mux();
+        let mut out = feed_from(&mut el, &video(&mut ts, 5_000), 0, false, Some(0)).0;
+        out.extend(feed_from(&mut el, &video(&mut ts, 5_040), 0, false, None).0);
+        out.extend(drain(&mut el).0);
+        assert!(out.iter().all(|u| u.video), "{out:#?}");
+    }
+
+    /// At end of stream whatever waits leaves, and sound the pictures never
+    /// reached is not lost.
+    #[test]
+    fn at_the_end_the_waiting_sound_leaves() {
+        use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+        let mut ts = mux();
+        let mut out = feed_from(&mut el, &video(&mut ts, 1_000), 0, false, Some(0)).0;
+        out.extend(feed_from(&mut el, &packed(1_000, 10), RENDITION, false, Some(0)).0);
+        let (tail, segment) = drain(&mut el);
+        out.extend(tail);
+        assert_eq!(segment, None);
+        assert_eq!(out.iter().filter(|u| !u.video).count(), 10);
+        assert!(in_time_order(&out), "{out:#?}");
+    }
+
+    /// A stream that stops while its rendition goes on does not hold the
+    /// sound for ever: past a bound the oldest leave, out of step.
+    #[test]
+    fn a_rendition_far_ahead_is_let_through() {
+        use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+        let over = 40;
+        let (out, _) = feed_from(
+            &mut el,
+            &packed(1_000, TsDemuxElement::MAX_WAITING + over),
+            RENDITION,
+            false,
+            Some(0),
+        );
+        assert_eq!(out.len(), over);
+        assert_eq!(out[0].at, ClockTime::from_millis(1_000));
+        assert_eq!(el.waiting.len(), TsDemuxElement::MAX_WAITING);
+    }
+
+    /// A rendition may be a transport stream of its own: its first byte
+    /// says so, and its sound is read and merged the same way.
+    #[test]
+    fn a_rendition_in_a_transport_stream_is_read_as_one() {
+        use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
+        use breaks::*;
+        let mut el = TsDemuxElement::new();
+        let mut rendition = mux();
+        let mut bytes = Vec::new();
+        for ms in [1_000, 1_021, 1_042] {
+            bytes.extend(audio(&mut rendition, ms));
+        }
+        assert_eq!(bytes[0], 0x47);
+        let mut out = feed_from(&mut el, &bytes, RENDITION, false, Some(0)).0;
+        let mut ts = mux();
+        for ms in [1_000, 1_040, 1_080] {
+            out.extend(feed_from(&mut el, &video(&mut ts, ms), 0, false, None).0);
+        }
+        out.extend(drain(&mut el).0);
+        assert!(in_time_order(&out), "{out:#?}");
+        assert_eq!(out.iter().filter(|u| !u.video).count(), 3);
+        assert!(matches!(
+            el.rendition.as_ref().unwrap().reader,
+            RenditionReader::Ts(_)
+        ));
     }
 
     /// A seek is not a discontinuity, even on a stream that has had one.

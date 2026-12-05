@@ -208,6 +208,8 @@ pub use timing::{
 pub use demux::{StreamIdDemux, StreamIdDemuxStats, StreamOutput, TrackLabel};
 
 #[cfg(feature = "mpeg-ts")]
+pub use demux::PackedAudio;
+#[cfg(feature = "mpeg-ts")]
 pub use demux::{
     TS_PACKET_SIZE, TsByteIndex, TsDemux, TsDemuxElement, TsDemuxStats, TsElementaryStream,
     TsFrame, TsProgram, TsStreamType,
@@ -356,12 +358,12 @@ pub use device::{V4l2DeviceInfo, V4l2Src};
 pub use device::{AlsaDeviceInfo, AlsaFormat, AlsaSampleFormat, AlsaSink, AlsaSrc};
 
 // Streaming protocols
+#[cfg(feature = "hls")]
+pub use streaming::{
+    AudioSelect, HlsMaster, HlsRejoin, HlsRenditionInfo, HlsSrc, HlsSrcConfig, HlsSrcHandle,
+    HlsStart, HlsVariantInfo, UrlRefresher, VariantSelect,
+};
 pub use streaming::{
     DashAdaptationSet, DashConfig, DashRepresentation, DashSink, DashStats, HlsConfig, HlsSink,
     HlsStats, HlsVariant, SegmentBoundaryDetector, SegmentInfo, SegmentWriter,
-};
-#[cfg(feature = "hls")]
-pub use streaming::{
-    HlsMaster, HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, HlsVariantInfo,
-    UrlRefresher, VariantSelect,
 };

@@ -46,6 +46,33 @@
 //! - **Failures**: a segment is retried, then skipped (live) or fatal (on
 //!   demand, where a hole is a wrong file); a playlist reload is retried
 //!   with backoff for as long as [`with_stream_timeout`] allows.
+//! - **A separate audio rendition** (#360): see below.
+//!
+//! # Audio in a rendition of its own
+//!
+//! A master playlist may keep a variant's sound out of its segments, in an
+//! `EXT-X-MEDIA` audio rendition with a playlist of its own — YouTube does
+//! it for every stream, so the picture alone is all a client that ignores
+//! renditions gets. The source plays the rendition
+//! [`with_audio`](HlsSrcConfig::with_audio) picks beside the variant: a
+//! second follower and forwarder in the same task, and its bytes in the
+//! same stream of buffers, told apart by `Metadata::stream_id`
+//! ([`m3u8::AUDIO_RENDITION_STREAM`], 1; the variant's are 0). Only
+//! `TsDemuxElement` reads that: it merges the two by time. `stream_id`
+//! aside, every buffer that begins a segment carries the segment's
+//! discontinuity sequence ([`m3u8::DISCONTINUITY_SEQUENCE`]), because a
+//! timestamp of one stream can be compared with one of the other only on
+//! the same timeline.
+//!
+//! The two are interleaved **a segment at a time**, in the order the
+//! segments start — by `PROGRAM-DATE-TIME` where both playlists have one,
+//! by playlist time on a finished presentation, by media sequence
+//! otherwise — the sound first when the two start together. A demuxer
+//! holds the sound until the picture passes it, so it must not get a
+//! segment of picture ahead of the sound that goes with it: a pipeline
+//! whose branches pace against each other would wait for a clock that the
+//! sound drives. A stream whose next segment is late is waited for, up to
+//! a target duration, and then the other goes on without it.
 //!
 //! # Seeking
 //!
@@ -84,7 +111,10 @@
 //! # What it does not do, yet
 //!
 //! LL-HLS parts and blocking reloads (#347), seeking inside a live window.
-//! Encrypted playlists are refused by name.
+//! Encrypted playlists are refused by name. An audio rendition beside a
+//! fragmented-MP4 presentation, or in fragmented MP4 itself, is not played
+//! (the stream says so, and has no sound); neither are subtitle and video
+//! renditions.
 //!
 //! [`TsDemuxElement`]: crate::elements::TsDemuxElement
 //! [`with_stream_timeout`]: HlsSrcConfig::with_stream_timeout
@@ -99,7 +129,9 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 
-use super::m3u8::{self, Container, MasterPlaylist, MediaPlaylist, Playlist, Segment, Variant};
+use super::m3u8::{
+    self, Container, MasterPlaylist, MediaPlaylist, Playlist, Rendition, Segment, Variant,
+};
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
 use crate::control::{Controllable, RateMeter};
@@ -214,6 +246,53 @@ pub enum HlsRejoin {
     LiveEdge,
 }
 
+/// Which audio rendition to play beside a variant whose sound is in one of
+/// its own (#360).
+///
+/// The choice is among the renditions of the variant's `AUDIO` group; one
+/// with no `URI` means the sound is in the variant's own segments, and then
+/// there is nothing to fetch whatever is chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AudioSelect {
+    /// The group's `DEFAULT=YES` rendition, or else its first.
+    #[default]
+    Auto,
+    /// The first rendition in this language (`LANGUAGE`, compared on its
+    /// primary subtag and case-blind: `en` is `en-US`), or else as `Auto`.
+    Language(String),
+    /// The rendition with this `NAME`, or else as `Auto`. Unlike a
+    /// variant's, a substitute is offered: the sound in another language
+    /// is a better answer than none.
+    Named(String),
+    /// None: the variant plays with whatever sound its own segments carry.
+    Off,
+}
+
+/// A selection as text — the `hlssrc` factory's `audio=`, a command line:
+/// `auto`, `off` (or `none`), a language tag (`en`, `pt-BR`: two or three
+/// letters, then subtags), or anything else, which is a `NAME`.
+impl std::str::FromStr for AudioSelect {
+    type Err = std::convert::Infallible;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        let text = text.trim();
+        let lower = text.to_ascii_lowercase();
+        let mut subtags = text.split('-');
+        let primary = subtags.next().unwrap_or_default();
+        let language = (2..=3).contains(&primary.len())
+            && primary.chars().all(|c| c.is_ascii_alphabetic())
+            && subtags.all(|t| {
+                (1..=8).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphanumeric())
+            });
+        Ok(match lower.as_str() {
+            "auto" => Self::Auto,
+            "off" | "none" => Self::Off,
+            _ if language => Self::Language(text.to_string()),
+            _ => Self::Named(text.to_string()),
+        })
+    }
+}
+
 /// Asked for a new playlist URL when the old one stops being accepted.
 ///
 /// A signed URL embeds an expiry, and a long session outlives it: the
@@ -240,12 +319,14 @@ pub struct HlsSrcConfig {
     chunk_size: usize,
     url_refresher: Option<UrlRefresher>,
     name: Option<String>,
+    audio: AudioSelect,
 }
 
 impl std::fmt::Debug for HlsSrcConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HlsSrcConfig")
             .field("variant", &self.variant)
+            .field("audio", &self.audio)
             .field("codecs", &self.codecs)
             .field("start", &self.start)
             .field("rejoin", &self.rejoin)
@@ -278,6 +359,7 @@ impl Default for HlsSrcConfig {
             chunk_size: 64 * 1024,
             url_refresher: None,
             name: None,
+            audio: AudioSelect::Auto,
         }
     }
 }
@@ -286,6 +368,18 @@ impl HlsSrcConfig {
     /// Which variant of a master playlist to play. Default: [`VariantSelect::Best`].
     pub fn with_variant(mut self, variant: VariantSelect) -> Self {
         self.variant = variant;
+        self
+    }
+
+    /// Which audio rendition to play, when the variant's sound is in one
+    /// of its own (#360). Default: [`AudioSelect::Auto`].
+    ///
+    /// Its bytes come out of the source beside the variant's, as
+    /// `stream_id` 1: what reads them is `TsDemuxElement`. Anything else
+    /// behind the source — a file sink writing the stream down — wants
+    /// [`AudioSelect::Off`].
+    pub fn with_audio(mut self, audio: AudioSelect) -> Self {
+        self.audio = audio;
         self
     }
 
@@ -476,6 +570,17 @@ pub struct HlsVariantInfo {
     pub selected: bool,
 }
 
+/// The audio rendition a source plays beside its variant (#360).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsRenditionInfo {
+    /// `NAME`.
+    pub name: String,
+    /// `LANGUAGE`.
+    pub language: Option<String>,
+    /// `GROUP-ID`: the variant's `AUDIO` group.
+    pub group: String,
+}
+
 /// Counters and gauges of a running [`HlsSrc`].
 struct HlsCounters {
     bytes: RateMeter,
@@ -491,6 +596,22 @@ struct HlsCounters {
     program_date_time: AtomicU64,
 }
 
+impl HlsCounters {
+    fn new() -> Self {
+        Self {
+            bytes: RateMeter::new(),
+            segments_fetched: AtomicU64::new(0),
+            segments_skipped: AtomicU64::new(0),
+            segments_retried: AtomicU64::new(0),
+            segments_prefetched: AtomicU64::new(0),
+            reloads: AtomicU64::new(0),
+            discontinuities: AtomicU64::new(0),
+            media_sequence: AtomicU64::new(u64::MAX),
+            program_date_time: AtomicU64::new(0),
+        }
+    }
+}
+
 /// A view of a running [`HlsSrc`], cloned before the pipeline takes it.
 #[derive(Clone)]
 pub struct HlsSrcHandle {
@@ -499,6 +620,7 @@ pub struct HlsSrcHandle {
     master: Option<HlsMaster>,
     live: bool,
     container: Container,
+    audio: Option<HlsRenditionInfo>,
 }
 
 impl std::fmt::Debug for HlsSrcHandle {
@@ -532,6 +654,13 @@ impl HlsSrcHandle {
     /// Whether the presentation is live (no `#EXT-X-ENDLIST` when opened).
     pub fn is_live(&self) -> bool {
         self.live
+    }
+
+    /// The audio rendition played beside the variant, if there is one
+    /// (#360). When there is, the source's buffers are two streams, and
+    /// only `TsDemuxElement` reads them.
+    pub fn audio(&self) -> Option<&HlsRenditionInfo> {
+        self.audio.as_ref()
     }
 
     /// What the bytes this source emits are: see [`HlsSrc::container`].
@@ -608,16 +737,16 @@ impl HlsSrcHandle {
     }
 }
 
-/// What the fetch task hands the source.
+/// What the fetch task hands the source, one stream of these per lane.
 enum Item {
-    /// A segment begins: what its first buffer must carry.
-    Segment {
-        sequence: u64,
-        discont: bool,
-        program_date_time: Option<u64>,
-    },
+    /// A segment begins: where it sits, and whether it continues the one
+    /// before.
+    Segment { place: Place, discont: bool },
     /// Bytes of the segment that last began.
     Data(Bytes),
+    /// The segment that last began is over, whole or not. Sent only when
+    /// there are two lanes ([`Forwarder::ends`]).
+    Done,
     /// Something for the bus.
     Message(MessageKind),
     /// The presentation is over.
@@ -626,19 +755,125 @@ enum Item {
     Failed(String),
 }
 
+/// Where a segment sits in the presentation, as far as two playlists can
+/// say it to each other (#360).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Place {
+    /// The discontinuity sequence number: which timeline.
+    timeline: u64,
+    sequence: u64,
+    /// `PROGRAM-DATE-TIME`, Unix ns.
+    date: Option<u64>,
+    /// Playlist time, seconds: a finished playlist's only, where it is the
+    /// same for every rendition.
+    at: Option<f64>,
+    /// `EXTINF`, seconds.
+    duration: f64,
+}
+
+impl Place {
+    /// Where the next segment starts, at the earliest: right after this
+    /// one, on this timeline. Its length is not known, so it counts as
+    /// none.
+    fn next(&self) -> Place {
+        let length = (self.duration.max(0.0) * 1e9) as u64;
+        Place {
+            timeline: self.timeline,
+            sequence: self.sequence.saturating_add(1),
+            date: self.date.map(|date| date.saturating_add(length)),
+            at: self.at.map(|at| at + self.duration.max(0.0)),
+            duration: 0.0,
+        }
+    }
+}
+
+/// Whether the rendition's segment at `audio` goes ahead of the variant's
+/// at `video`: on an earlier timeline, or starting before the middle of
+/// it. Sound first on a tie — the demuxer holds it until the picture
+/// passes, and holding it is cheap; picture held for want of sound is a
+/// stall.
+fn audio_first(audio: &Place, video: &Place) -> bool {
+    if audio.timeline != video.timeline {
+        return audio.timeline < video.timeline;
+    }
+    let half = video.duration.max(0.0) / 2.0;
+    // A predicted place has no length ([`Place::next`]); the segment that
+    // turns up there will have one, so a tie at its start is the sound's.
+    let ahead = |a: f64, v: f64| if half > 0.0 { a < v + half } else { a <= v };
+    match (audio.date, video.date) {
+        (Some(a), Some(v)) => ahead(a as f64 / 1e9, v as f64 / 1e9),
+        _ => match (audio.at, video.at) {
+            (Some(a), Some(v)) => ahead(a, v),
+            _ => audio.sequence <= video.sequence,
+        },
+    }
+}
+
+/// One stream of segments the source reads: the variant's, or the audio
+/// rendition's (#360).
+struct Lane {
+    items: mpsc::Receiver<Item>,
+    /// What its buffers carry as `Metadata::stream_id`.
+    stream_id: u32,
+    /// The segment it will forward next, once it has said: where, and
+    /// whether it is discontinuous.
+    head: Option<(Place, bool)>,
+    /// Where the next segment starts at the earliest, once one has been
+    /// forwarded.
+    next: Option<Place>,
+    ended: bool,
+    /// The next buffer begins a segment on this timeline.
+    first_of: Option<u64>,
+    /// The next buffer is not continuous with the last.
+    discont_next: bool,
+}
+
+impl Lane {
+    fn new(items: mpsc::Receiver<Item>, stream_id: u32, discont: bool) -> Self {
+        Self {
+            items,
+            stream_id,
+            head: None,
+            next: None,
+            ended: false,
+            first_of: None,
+            discont_next: discont,
+        }
+    }
+}
+
+/// What to do when no segment is being forwarded.
+enum Pick {
+    /// Forward this lane's next segment.
+    Lane(usize),
+    /// Wait to hear what this lane has next.
+    Wait(usize),
+    /// Wait to hear from either.
+    Either,
+    /// Every lane has ended.
+    End,
+}
+
 /// An HLS client source. See the module docs.
 pub struct HlsSrc {
     name: String,
     chunk_size: usize,
-    items: mpsc::Receiver<Item>,
+    /// The variant's segments, and the audio rendition's when there is one.
+    lanes: Vec<Lane>,
+    /// The lane whose segment is being forwarded, and where that segment
+    /// sits.
+    current: Option<(usize, Place)>,
+    /// Since when a lane has been waited for, to keep the two in order.
+    waiting_since: Option<Instant>,
+    /// How long that wait may last.
+    align_wait: Duration,
+    /// Times the wait ran out, for the warning's rate limit.
+    misaligned: u64,
     /// The fetch task. Aborted on drop, which cancels whatever request it
     /// has in flight — that is what stopping a pipeline does to this source.
     task: tokio::task::JoinHandle<()>,
     /// The rest of a body chunk larger than one buffer.
     leftover: Bytes,
-    /// The next buffer starts a segment that is not continuous with the
-    /// bytes before it.
-    discont_next: bool,
     sequence: u64,
     output: OutputArena,
     handle: HlsSrcHandle,
@@ -684,15 +919,107 @@ struct Launch {
     playlist: MediaPlaylist,
     counters: Arc<HlsCounters>,
     live: bool,
+    /// The audio rendition, when one is played (#360).
+    audio: Option<AudioLaunch>,
+}
+
+/// What it takes to fetch the audio rendition beside the variant.
+struct AudioLaunch {
+    media_url: String,
+    playlist: MediaPlaylist,
+    /// Its own: the handle's counters are the variant's.
+    counters: Arc<HlsCounters>,
+}
+
+/// Which of a presentation's playlists a follower follows: what it looks
+/// for again in a refreshed master playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Variant,
+    Audio,
+}
+
+/// Where the audio rendition starts when the variant starts at `start`:
+/// the segment playing at the same moment — by date where both playlists
+/// have them, by playlist time on a finished presentation, as far from the
+/// end otherwise. The live edge is each playlist's own.
+fn rendition_start(variant: &MediaPlaylist, audio: &MediaPlaylist, start: Start) -> Start {
+    let Start::At(sequence) = start else {
+        return start;
+    };
+    let first = Start::At(audio.media_sequence);
+    if let Some(date) = variant.segment(sequence).and_then(|s| s.program_date_time)
+        && audio.segments.iter().any(|s| s.program_date_time.is_some())
+    {
+        // The last to start by then; a millisecond's grace for rounding.
+        let by = date.saturating_add(1_000_000);
+        return audio
+            .segments
+            .iter()
+            .rev()
+            .find(|s| s.program_date_time.is_some_and(|d| d <= by))
+            .map_or(first, |s| Start::At(s.sequence));
+    }
+    if variant.end_list
+        && let Some(at) = variant.start_of(sequence)
+    {
+        return audio.locate(at + 1e-3).map_or(first, |(index, _)| {
+            Start::At(audio.media_sequence + index as u64)
+        });
+    }
+    let back = variant.end_sequence().saturating_sub(sequence);
+    Start::At(
+        audio
+            .end_sequence()
+            .saturating_sub(back)
+            .max(audio.media_sequence),
+    )
 }
 
 impl Launch {
-    /// Start fetching at `start`.
+    /// Start fetching at `start`: one receiver per lane, the variant's
+    /// first.
     fn spawn(
         &self,
         start: Start,
         notice: Option<String>,
-    ) -> (mpsc::Receiver<Item>, tokio::task::JoinHandle<()>) {
+    ) -> (Vec<mpsc::Receiver<Item>>, tokio::task::JoinHandle<()>) {
+        let (items, variant) = self.lane(
+            &self.media_url,
+            &self.playlist,
+            start,
+            notice,
+            &self.counters,
+            Role::Variant,
+        );
+        let mut receivers = vec![items];
+        let mut lanes = vec![variant];
+        if let Some(audio) = &self.audio {
+            let start = rendition_start(&self.playlist, &audio.playlist, start);
+            let (items, lane) = self.lane(
+                &audio.media_url,
+                &audio.playlist,
+                start,
+                None,
+                &audio.counters,
+                Role::Audio,
+            );
+            receivers.push(items);
+            lanes.push(lane);
+        }
+        (receivers, tokio::spawn(fetch(lanes)))
+    }
+
+    /// A follower and a forwarder for one playlist.
+    fn lane(
+        &self,
+        media_url: &str,
+        playlist: &MediaPlaylist,
+        start: Start,
+        notice: Option<String>,
+        counters: &Arc<HlsCounters>,
+        role: Role,
+    ) -> (mpsc::Receiver<Item>, (Follower, Forwarder)) {
         // A few chunks of slack between the fetch task and the pipeline.
         // Past it the forwarder waits on `send`, which is the backpressure
         // that stops a source faster than its pipeline from buffering the
@@ -704,33 +1031,35 @@ impl Launch {
         let follower = Follower {
             loader: self.loader.clone(),
             config: self.config.clone(),
-            media_url: self.media_url.clone(),
-            playlist: self.playlist.clone(),
+            media_url: media_url.to_string(),
+            playlist: playlist.clone(),
             next_sequence: match start {
                 Start::At(sequence) => sequence,
                 // Decided by the playlist the task loads first.
-                Start::LiveEdge => self.playlist.media_sequence,
+                Start::LiveEdge => playlist.media_sequence,
             },
             to_edge: start == Start::LiveEdge,
             pending_discont: false,
-            counters: self.counters.clone(),
+            counters: counters.clone(),
             tx: tx.clone(),
             downloads: downloads_tx,
             loaded_at: Instant::now(),
             date_ranges: Default::default(),
             notice,
-            listed: self.playlist.listed_end_sequence(),
+            listed: playlist.listed_end_sequence(),
             init: None,
+            role,
         };
         let forwarder = Forwarder {
             downloads,
             tx,
-            counters: self.counters.clone(),
+            counters: counters.clone(),
             live: self.live,
             pending_discont: false,
             sent_init: None,
+            ends: self.audio.is_some(),
         };
-        (items, tokio::spawn(fetch(follower, forwarder)))
+        (items, (follower, forwarder))
     }
 }
 
@@ -780,18 +1109,25 @@ impl HlsSrc {
             .clone()
             .unwrap_or_else(|| name_from_url("hlssrc", url));
 
-        let (media_url, playlist, variants, notice, master) = match first {
-            Opened::Media(url, playlist) => (url, playlist, Vec::new(), None, None),
+        let (media_url, playlist, variants, notice, master, rendition) = match first {
+            Opened::Media(url, playlist) => (url, playlist, Vec::new(), None, None, None),
             Opened::Master(master) => {
                 let listed = &master.playlist;
                 let (chosen, variants) = choose(listed, &config)?;
-                let notice = separate_audio(listed, &listed.variants[chosen]);
+                let (rendition, notice) =
+                    audio_rendition(listed, &listed.variants[chosen], &config.audio);
+                let rendition = rendition.cloned();
                 let media_url = join(&master.url, &listed.variants[chosen].uri)?;
                 let (media_url, media) = loader.playlist(&media_url).await?;
                 match media {
-                    Playlist::Media(playlist) => {
-                        (media_url, playlist, variants, notice, Some(master))
-                    }
+                    Playlist::Media(playlist) => (
+                        media_url,
+                        playlist,
+                        variants,
+                        notice,
+                        Some(master),
+                        rendition,
+                    ),
                     Playlist::Master(_) => {
                         return Err(Error::Element(format!(
                             "HLS: {} is a master playlist inside a master playlist",
@@ -820,26 +1156,46 @@ impl HlsSrc {
             playlist.media_sequence
         };
 
-        let counters = Arc::new(HlsCounters {
-            bytes: RateMeter::new(),
-            segments_fetched: AtomicU64::new(0),
-            segments_skipped: AtomicU64::new(0),
-            segments_retried: AtomicU64::new(0),
-            segments_prefetched: AtomicU64::new(0),
-            reloads: AtomicU64::new(0),
-            discontinuities: AtomicU64::new(0),
-            media_sequence: AtomicU64::new(u64::MAX),
-            program_date_time: AtomicU64::new(0),
-        });
+        let mut notices: Vec<String> = notice.into_iter().collect();
+        let mut audio = None;
+        let mut audio_info = None;
+        if let (Some(rendition), Some(master)) = (rendition, &master) {
+            match open_rendition(&loader, master, &rendition, &playlist).await {
+                Ok((media_url, audio_playlist)) => {
+                    audio_info = Some(HlsRenditionInfo {
+                        name: rendition.name.clone(),
+                        language: rendition.language.clone(),
+                        group: rendition.group_id.clone(),
+                    });
+                    audio = Some(AudioLaunch {
+                        media_url,
+                        playlist: audio_playlist,
+                        counters: Arc::new(HlsCounters::new()),
+                    });
+                }
+                Err(why) => notices.push(format!(
+                    "the audio rendition {:?} (group {:?}) is not played: {why} — the \
+                     stream will have no sound",
+                    rendition.name, rendition.group_id
+                )),
+            }
+        }
+        let notice = (!notices.is_empty()).then(|| notices.join("; "));
+
+        let counters = Arc::new(HlsCounters::new());
         let handle = HlsSrcHandle {
             counters: counters.clone(),
             variants: Arc::new(variants),
             master,
             live,
             container: playlist.container(),
+            audio: audio_info,
         };
         let collection = stream_collection(&handle.variants);
 
+        // How long one lane waits for the other to say what comes next.
+        let align_wait =
+            span(playlist.target_duration).clamp(Duration::from_secs(1), Duration::from_secs(10));
         let launch = Launch {
             loader,
             config: config.clone(),
@@ -847,17 +1203,21 @@ impl HlsSrc {
             playlist,
             counters,
             live,
+            audio,
         };
-        let (items, task) = launch.spawn(Start::At(start), notice);
+        let (receivers, task) = launch.spawn(Start::At(start), notice);
 
         Ok(Self {
             name,
             chunk_size: config.chunk_size,
-            items,
+            lanes: lanes(receivers, false),
+            current: None,
+            waiting_since: None,
+            align_wait,
+            misaligned: 0,
             task,
             launch,
             leftover: Bytes::new(),
-            discont_next: false,
             sequence: 0,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
             handle,
@@ -901,6 +1261,155 @@ impl HlsSrc {
     }
 }
 
+/// The receivers of a freshly spawned fetch task, as lanes.
+fn lanes(receivers: Vec<mpsc::Receiver<Item>>, discont: bool) -> Vec<Lane> {
+    receivers
+        .into_iter()
+        .enumerate()
+        .map(|(index, items)| {
+            let stream_id = if index == 0 {
+                0
+            } else {
+                m3u8::AUDIO_RENDITION_STREAM
+            };
+            Lane::new(items, stream_id, discont)
+        })
+        .collect()
+}
+
+impl HlsSrc {
+    /// Take in what lane `index` has said, without waiting for it to say
+    /// more.
+    fn listen(&mut self, index: usize, ctx: &mut ProduceContext<'_>) -> Result<()> {
+        while self.lanes[index].head.is_none() && !self.lanes[index].ended {
+            match self.lanes[index].items.try_recv() {
+                Ok(item) => self.heard(index, item, ctx)?,
+                // Disconnected is the task gone, which the wait that
+                // follows finds out and reports.
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Lane `index` said `item` between segments.
+    fn heard(&mut self, index: usize, item: Item, ctx: &mut ProduceContext<'_>) -> Result<()> {
+        let lane = &mut self.lanes[index];
+        match item {
+            Item::Segment { place, discont } => lane.head = Some((place, discont)),
+            Item::Message(message) => ctx.post_message(message),
+            Item::End => lane.ended = true,
+            Item::Failed(reason) => {
+                self.ended = true;
+                return Err(Error::Element(reason));
+            }
+            // Bytes belong to a segment that has begun; there is none.
+            Item::Data(_) | Item::Done => {
+                tracing::debug!("hlssrc: a lane spoke out of turn; ignored");
+            }
+        }
+        Ok(())
+    }
+
+    /// Which lane forwards next.
+    fn pick(&mut self) -> Pick {
+        let open: Vec<usize> = (0..self.lanes.len())
+            .filter(|i| !self.lanes[*i].ended)
+            .collect();
+        let ready = |i: &usize| self.lanes[*i].head.is_some();
+        match open.as_slice() {
+            [] => return Pick::End,
+            [only] => {
+                return if ready(only) {
+                    Pick::Lane(*only)
+                } else {
+                    Pick::Wait(*only)
+                };
+            }
+            _ => {}
+        }
+        let (video, audio) = (&self.lanes[0], &self.lanes[1]);
+        // The other lane's next segment starts no earlier than where its
+        // last one ended; a ready lane that goes before even that does
+        // not need to hear from it.
+        let (late, waiting_for) = match (video.head, audio.head) {
+            (Some((v, _)), Some((a, _))) => {
+                return Pick::Lane(if audio_first(&a, &v) { 1 } else { 0 });
+            }
+            (Some((v, _)), None) => {
+                if audio.next.is_some_and(|a| !audio_first(&a, &v)) {
+                    return Pick::Lane(0);
+                }
+                (0, 1)
+            }
+            (None, Some((a, _))) => {
+                if video.next.is_some_and(|v| audio_first(&a, &v)) {
+                    return Pick::Lane(1);
+                }
+                (1, 0)
+            }
+            (None, None) => return Pick::Either,
+        };
+        // The lane that may go first has not said what it has: wait for it,
+        // but not for ever. A rendition whose playlist stopped growing must
+        // not freeze the picture, nor the reverse.
+        let since = *self.waiting_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < self.align_wait {
+            return Pick::Wait(waiting_for);
+        }
+        self.misaligned += 1;
+        let misaligned = self.misaligned;
+        if misaligned == 1 || misaligned.is_power_of_two() {
+            let (ahead, behind) = if late == 0 {
+                ("picture", "sound")
+            } else {
+                ("sound", "picture")
+            };
+            tracing::warn!(
+                "hlssrc: the {behind} has had nothing new for {:?}; the {ahead} goes on \
+                 without it ({misaligned} time(s))",
+                since.elapsed()
+            );
+        }
+        Pick::Lane(late)
+    }
+
+    /// Start forwarding lane `index`'s next segment.
+    fn begin(&mut self, index: usize) {
+        let lane = &mut self.lanes[index];
+        let (place, discont) = lane.head.take().expect("a lane is picked once it is ready");
+        lane.discont_next |= discont;
+        lane.first_of = Some(place.timeline);
+        if index == 0 {
+            let counters = &self.handle.counters;
+            counters
+                .media_sequence
+                .store(place.sequence, Ordering::Relaxed);
+            counters
+                .program_date_time
+                .store(place.date.unwrap_or(0), Ordering::Relaxed);
+        }
+        self.current = Some((index, place));
+        self.waiting_since = None;
+    }
+
+    /// A lane's channel closed without the stream ending. The task always
+    /// says how it ends, and only `Drop` aborts it — after which nobody is
+    /// here to ask — so this is the task having panicked. That is not an
+    /// end of stream, and must not look like one: a pipeline that reached
+    /// EOS finalises its files.
+    async fn task_stopped(&mut self) -> Result<ProduceResult> {
+        self.ended = true;
+        let why = match (&mut self.task).await {
+            Err(e) => e.to_string(),
+            Ok(()) => "it returned without ending the stream".into(),
+        };
+        Err(Error::Element(format!(
+            "hlssrc: the download task stopped: {why}"
+        )))
+    }
+}
+
 /// The first playlist of a presentation, however it was come by.
 enum Opened {
     /// A media playlist, and where it was served from.
@@ -933,19 +1442,26 @@ impl AsyncSource for HlsSrc {
                 let n = self.chunk_size.min(self.leftover.len());
                 let bytes = self.leftover.split_to(n);
                 slot.data_mut()[..n].copy_from_slice(&bytes);
+                let index = self.current.map_or(0, |(lane, _)| lane);
+                let lane = &mut self.lanes[index];
 
                 // Bytes of a transport stream have no timestamp of their own
                 // (`NONE`, not the default zero, which is a time) and no
                 // meaningful offset: an offset across segments addresses
                 // nothing.
                 let mut metadata = Metadata::from_sequence(self.sequence).with_pts(ClockTime::NONE);
-                // Fragmented MP4 has no word in `MediaFormat`; saying
-                // nothing beats saying the wrong container.
-                if self.handle.container == Container::MpegTs {
+                metadata.stream_id = lane.stream_id;
+                // Fragmented MP4 has no word in `MediaFormat`, and an audio
+                // rendition may be packed audio; saying nothing beats saying
+                // the wrong container.
+                if lane.stream_id == 0 && self.handle.container == Container::MpegTs {
                     metadata = metadata.with_format(crate::format::MediaFormat::MpegTs);
                 }
-                if std::mem::take(&mut self.discont_next) {
+                if std::mem::take(&mut lane.discont_next) {
                     metadata = metadata.discont();
+                }
+                if let Some(timeline) = lane.first_of.take() {
+                    metadata.set(m3u8::DISCONTINUITY_SEQUENCE, timeline);
                 }
                 self.sequence += 1;
                 return Ok(ProduceResult::OwnBuffer(Buffer::new(
@@ -957,43 +1473,73 @@ impl AsyncSource for HlsSrc {
                 return Ok(ProduceResult::Eos);
             }
 
-            // Bounded, like every wait in an async source: the executor sees
-            // `stop()` and seeks between `produce` calls, not during one.
-            let item = match tokio::time::timeout(POLL_SLICE, self.items.recv()).await {
-                Err(_) => return Ok(ProduceResult::WouldBlock),
-                // The task is gone without ending the stream. It always
-                // says how it ends, and only `Drop` aborts it — after which
-                // nobody is here to ask — so this is the task having
-                // panicked. That is not an end of stream, and must not look
-                // like one: a pipeline that reached EOS finalises its files.
-                Ok(None) => {
-                    self.ended = true;
-                    let why = match (&mut self.task).await {
-                        Err(e) => e.to_string(),
-                        Ok(()) => "it returned without ending the stream".into(),
-                    };
-                    return Err(Error::Element(format!(
-                        "hlssrc: the download task stopped: {why}"
-                    )));
+            let Some((index, place)) = self.current else {
+                // Between segments: which lane goes next.
+                for index in 0..self.lanes.len() {
+                    self.listen(index, ctx)?;
                 }
+                let waited = match self.pick() {
+                    Pick::Lane(index) => {
+                        self.begin(index);
+                        continue;
+                    }
+                    Pick::End => {
+                        self.ended = true;
+                        continue;
+                    }
+                    Pick::Wait(index) => {
+                        tokio::time::timeout(POLL_SLICE, self.lanes[index].items.recv())
+                            .await
+                            .map(|item| (index, item))
+                    }
+                    Pick::Either => {
+                        let [variant, audio] = &mut self.lanes[..] else {
+                            unreachable!("two lanes to wait on")
+                        };
+                        tokio::time::timeout(POLL_SLICE, async {
+                            tokio::select! {
+                                item = variant.items.recv() => (0, item),
+                                item = audio.items.recv() => (1, item),
+                            }
+                        })
+                        .await
+                    }
+                };
+                match waited {
+                    // Bounded, like every wait in an async source: the
+                    // executor sees `stop()` and seeks between `produce`
+                    // calls, not during one.
+                    Err(_) => return Ok(ProduceResult::WouldBlock),
+                    Ok((_, None)) => return self.task_stopped().await,
+                    Ok((index, Some(item))) => self.heard(index, item, ctx)?,
+                }
+                continue;
+            };
+
+            let item = match tokio::time::timeout(POLL_SLICE, self.lanes[index].items.recv()).await
+            {
+                Err(_) => return Ok(ProduceResult::WouldBlock),
+                Ok(None) => return self.task_stopped().await,
                 Ok(Some(item)) => item,
             };
             match item {
                 Item::Data(bytes) => self.leftover = bytes,
-                Item::Segment {
-                    sequence,
-                    discont,
-                    program_date_time,
-                } => {
-                    self.discont_next |= discont;
-                    let counters = &self.handle.counters;
-                    counters.media_sequence.store(sequence, Ordering::Relaxed);
-                    counters
-                        .program_date_time
-                        .store(program_date_time.unwrap_or(0), Ordering::Relaxed);
+                Item::Done => {
+                    self.lanes[index].next = Some(place.next());
+                    self.current = None;
+                }
+                // A forwarder ends a segment before it begins another; this
+                // is that, said once.
+                Item::Segment { .. } => {
+                    self.lanes[index].next = Some(place.next());
+                    self.current = None;
+                    self.heard(index, item, ctx)?;
                 }
                 Item::Message(message) => ctx.post_message(message),
-                Item::End => self.ended = true,
+                Item::End => {
+                    self.lanes[index].ended = true;
+                    self.current = None;
+                }
                 Item::Failed(reason) => {
                     self.ended = true;
                     return Err(Error::Element(reason));
@@ -1106,13 +1652,14 @@ impl AsyncSource for HlsSrc {
         // The old task goes, and with it every download it had under way;
         // what it already handed over goes too.
         self.task.abort();
-        let (items, task) = launch.spawn(start, None);
-        self.items = items;
-        self.task = task;
-        self.leftover = Bytes::new();
+        let (receivers, task) = launch.spawn(start, None);
         // Whatever follows is not continuous with what came before, and
         // nothing else will tell the demuxer so.
-        self.discont_next = true;
+        self.lanes = lanes(receivers, true);
+        self.current = None;
+        self.waiting_since = None;
+        self.task = task;
+        self.leftover = Bytes::new();
         self.ended = false;
         EventResult::handled_at(landing.as_nanos() as i64)
     }
@@ -1360,21 +1907,93 @@ fn choose(master: &MasterPlaylist, config: &HlsSrcConfig) -> Result<(usize, Vec<
     Ok((playable[pick].0, menu))
 }
 
-/// A variant whose audio is not in its own segments: the playlist points at
-/// a separate audio rendition, which this source does not fetch. Said out
-/// loud, because the alternative is a picture with no sound and no reason.
-fn separate_audio(master: &MasterPlaylist, variant: &Variant) -> Option<String> {
-    let group = variant.audio.as_deref()?;
-    master
+/// The audio rendition to play beside `variant`, if its sound is in one of
+/// its own; and something to say when the one asked for is not there.
+///
+/// `None` when the variant names no `AUDIO` group, when the group has no
+/// rendition, when audio is [`AudioSelect::Off`], and when the rendition
+/// chosen has no `URI` — which means its sound is in the variant's own
+/// segments.
+fn audio_rendition<'a>(
+    master: &'a MasterPlaylist,
+    variant: &Variant,
+    select: &AudioSelect,
+) -> (Option<&'a Rendition>, Option<String>) {
+    let Some(group) = variant.audio.as_deref() else {
+        return (None, None);
+    };
+    if *select == AudioSelect::Off {
+        return (None, None);
+    }
+    let offered: Vec<&Rendition> = master
         .renditions
         .iter()
-        .any(|r| r.media_type == "AUDIO" && r.group_id == group && r.uri.is_some())
-        .then(|| {
-            format!(
-                "this variant's audio is a separate rendition (group {group:?}), which is \
-                 not played yet: the stream will have no sound"
-            )
-        })
+        .filter(|r| r.media_type == "AUDIO" && r.group_id == group)
+        .collect();
+    let primary = |tag: &str| {
+        tag.split('-')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let asked = match select {
+        AudioSelect::Language(wanted) => offered
+            .iter()
+            .find(|r| r.language.as_deref().map(primary) == Some(primary(wanted)))
+            .map(|r| (*r, ())),
+        AudioSelect::Named(wanted) => offered.iter().find(|r| r.name == *wanted).map(|r| (*r, ())),
+        AudioSelect::Auto | AudioSelect::Off => None,
+    };
+    let notice = match (select, &asked) {
+        (AudioSelect::Language(what) | AudioSelect::Named(what), None) if !offered.is_empty() => {
+            let names: Vec<String> = offered
+                .iter()
+                .map(|r| match &r.language {
+                    Some(language) => format!("{:?} ({language})", r.name),
+                    None => format!("{:?}", r.name),
+                })
+                .collect();
+            Some(format!(
+                "no audio rendition matches {what:?} (offered: {}); playing the default",
+                names.join(", ")
+            ))
+        }
+        _ => None,
+    };
+    let chosen = asked
+        .map(|(r, ())| r)
+        .or_else(|| offered.iter().find(|r| r.default).copied())
+        .or_else(|| offered.first().copied());
+    (chosen.filter(|r| r.uri.is_some()), notice)
+}
+
+/// Load the media playlist of the audio rendition `rendition`, to be played
+/// beside a variant whose playlist is `variant` — or say why it will not be.
+async fn open_rendition(
+    loader: &Loader,
+    master: &HlsMaster,
+    rendition: &Rendition,
+    variant: &MediaPlaylist,
+) -> std::result::Result<(String, MediaPlaylist), String> {
+    // `TsDemuxElement` reads a rendition beside a transport stream;
+    // `FMp4Demux` reads one stream of bytes.
+    if variant.container() == Container::FragmentedMp4 {
+        return Err("it is not played beside fragmented MP4 yet".into());
+    }
+    let uri = rendition.uri.as_deref().ok_or("it has no playlist")?;
+    let url = join(&master.url, uri).map_err(|e| e.to_string())?;
+    let (url, playlist) = match loader.playlist(&url).await {
+        Ok((url, Playlist::Media(playlist))) => (url, playlist),
+        Ok((_, Playlist::Master(_))) => return Err("its playlist is a master playlist".into()),
+        Err(e) => return Err(format!("its playlist did not load: {}", e.error)),
+    };
+    if let Some(obstacle) = playlist.unsupported() {
+        return Err(obstacle.to_string());
+    }
+    if playlist.container() == Container::FragmentedMp4 {
+        return Err("it is fragmented MP4, which is not played as a rendition yet".into());
+    }
+    Ok((url, playlist))
 }
 
 /// What to call a variant in a menu.
@@ -1441,9 +2060,14 @@ fn stream_collection(variants: &[HlsVariantInfo]) -> Option<MessageKind> {
 /// memory.
 ///
 /// Joined, not spawned apart: aborting the one task that runs both, which is
-/// what dropping the source does, drops every download with it.
-async fn fetch(follower: Follower, forwarder: Forwarder) {
-    tokio::join!(follower.run(), forwarder.run());
+/// what dropping the source does, drops every download with it. With an
+/// audio rendition (#360) there are two such pairs, one per lane, and the
+/// one task runs all four.
+async fn fetch(lanes: Vec<(Follower, Forwarder)>) {
+    futures::future::join_all(lanes.into_iter().map(|(follower, forwarder)| async move {
+        tokio::join!(follower.run(), forwarder.run());
+    }))
+    .await;
 }
 
 /// The consumer went away: stop quietly.
@@ -1459,11 +2083,10 @@ enum Step {
 
 /// A segment being downloaded by a task of its own.
 struct Download {
-    sequence: u64,
+    place: Place,
     /// Not continuous with the segment before it: the playlist said so, or
     /// the follower skipped to get here.
     discont: bool,
-    program_date_time: Option<u64>,
     /// The initialization segment this one is read with, for a
     /// fragmented-MP4 presentation. Carried by every download and sent by
     /// the forwarder only where it is needed — the forwarder is the one
@@ -1645,6 +2268,10 @@ struct Forwarder {
     pending_discont: bool,
     /// The initialization segment the consumer was last sent.
     sent_init: Option<MapKey>,
+    /// Say where each segment ends ([`Item::Done`]). Only a source with two
+    /// lanes needs to hear it — with one, the next segment's beginning says
+    /// the same — and it costs a place in a channel counted in chunks.
+    ends: bool,
 }
 
 impl Forwarder {
@@ -1711,9 +2338,8 @@ impl Forwarder {
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 let item = Item::Segment {
-                    sequence: download.sequence,
+                    place: download.place,
                     discont,
-                    program_date_time: download.program_date_time,
                 };
                 self.tx.send(item).await.map_err(|_| Gone)?;
                 // The initialization segment goes ahead of the first media
@@ -1730,8 +2356,20 @@ impl Forwarder {
             }
             match part {
                 Part::Data(bytes) => self.tx.send(Item::Data(bytes)).await.map_err(|_| Gone)?,
-                Part::Done => return Ok(Ok(())),
-                Part::Failed(reason) => return Ok(Err(reason)),
+                Part::Done => {
+                    if self.ends {
+                        self.tx.send(Item::Done).await.map_err(|_| Gone)?;
+                    }
+                    return Ok(Ok(()));
+                }
+                Part::Failed(reason) => {
+                    // A segment that never began was never announced, and
+                    // has nothing to end.
+                    if begun && self.ends {
+                        self.tx.send(Item::Done).await.map_err(|_| Gone)?;
+                    }
+                    return Ok(Err(reason));
+                }
             }
         }
     }
@@ -1768,9 +2406,30 @@ struct Follower {
     /// The initialization segment last fetched: one request per map, not
     /// one per segment.
     init: Option<(MapKey, Bytes)>,
+    /// Which playlist of the presentation this is.
+    role: Role,
 }
 
 impl Follower {
+    /// Where `segment`, listed in the playlist in hand, sits.
+    fn place(&self, segment: &Segment) -> Place {
+        let playlist = &self.playlist;
+        Place {
+            timeline: playlist
+                .discontinuity_sequence_of(segment.sequence)
+                .unwrap_or(playlist.discontinuity_sequence),
+            sequence: segment.sequence,
+            date: segment.program_date_time,
+            // A live playlist's time is counted from a top that moves.
+            at: if playlist.end_list {
+                playlist.start_of(segment.sequence)
+            } else {
+                None
+            },
+            duration: segment.duration,
+        }
+    }
+
     async fn run(mut self) {
         if let Ok(end) = self.follow().await {
             let _ = self.downloads.send(Step::End(end)).await;
@@ -1959,9 +2618,8 @@ impl Follower {
         let (tx, parts) = mpsc::unbounded_channel();
         let _ = tx.send(Part::Failed(reason));
         Download {
-            sequence: segment.sequence,
+            place: self.place(segment),
             discont: segment.discontinuity || std::mem::take(&mut self.pending_discont),
-            program_date_time: segment.program_date_time,
             init: None,
             parts,
             _task: None,
@@ -1994,9 +2652,8 @@ impl Follower {
             }
         };
         Download {
-            sequence: segment.sequence,
+            place: self.place(segment),
             discont: segment.discontinuity || std::mem::take(&mut self.pending_discont),
-            program_date_time: segment.program_date_time,
             init,
             parts,
             _task: task,
@@ -2184,10 +2841,33 @@ impl Follower {
         };
         // The fresh URL stands in for the one the application gave. If that
         // was a master playlist, the variant has to be found in it again.
+        let role = self.role;
         let resolved = match self.loader.playlist(&fresh).await {
-            Ok((url, Playlist::Media(_))) => Ok(url),
-            Ok((url, Playlist::Master(master))) => choose(&master, &self.config)
-                .and_then(|(chosen, _)| join(&url, &master.variants[chosen].uri)),
+            // A media playlist is the variant's; the rendition has no
+            // other address to go to.
+            Ok((url, Playlist::Media(_))) if role == Role::Variant => Ok(url),
+            Ok((_, Playlist::Media(_))) => Err(Error::Element(
+                "the refreshed URL is a media playlist, with no audio rendition in it".into(),
+            )),
+            Ok((url, Playlist::Master(master))) => {
+                choose(&master, &self.config).and_then(|(chosen, _)| {
+                    let variant = &master.variants[chosen];
+                    let uri = match role {
+                        Role::Variant => Some(variant.uri.as_str()),
+                        Role::Audio => audio_rendition(&master, variant, &self.config.audio)
+                            .0
+                            .and_then(|r| r.uri.as_deref()),
+                    };
+                    let uri = uri.ok_or_else(|| {
+                        Error::Element(
+                            "the refreshed master playlist has no audio rendition for the \
+                             variant"
+                                .into(),
+                        )
+                    })?;
+                    join(&url, uri)
+                })
+            }
             Err(e) => Err(e.error),
         };
         match resolved {
@@ -2963,26 +3643,68 @@ mod tests {
         assert!(last.get_string("hls-daterange/END-DATE").is_some());
     }
 
-    /// Audio in a separate rendition is not fetched; the stream says so.
+    /// Which rendition plays beside a variant, and what is said when the one
+    /// asked for is not there.
     #[test]
-    fn separate_audio_is_announced() {
+    fn an_audio_rendition_is_chosen_from_the_variants_group() {
         let text = "#EXTM3U\n\
-            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",URI=\"audio/en.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",LANGUAGE=\"en-US\",URI=\"audio/en.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Deutsch\",LANGUAGE=\"de\",DEFAULT=YES,URI=\"audio/de.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"other\",NAME=\"Elsewhere\",URI=\"audio/x.m3u8\"\n\
             #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.4D401F,mp4a.40.2\",AUDIO=\"aac\"\n\
             video.m3u8\n";
         let Playlist::Master(apart) = m3u8::parse(text).unwrap() else {
             unreachable!()
         };
-        let notice = separate_audio(&apart, &apart.variants[0]).expect("said");
+        let variant = &apart.variants[0];
+        let pick = |select: AudioSelect| {
+            let (rendition, notice) = audio_rendition(&apart, variant, &select);
+            (rendition.map(|r| r.name.clone()), notice)
+        };
+        assert_eq!(pick(AudioSelect::Auto), (Some("Deutsch".into()), None));
+        assert_eq!(
+            pick(AudioSelect::Language("en".into())).0.as_deref(),
+            Some("English")
+        );
+        assert_eq!(
+            pick(AudioSelect::Named("English".into())).0.as_deref(),
+            Some("English")
+        );
+        assert_eq!(pick(AudioSelect::Off), (None, None));
+        // Another group's rendition is not this variant's.
+        let (fallback, notice) = pick(AudioSelect::Named("Elsewhere".into()));
+        assert_eq!(fallback.as_deref(), Some("Deutsch"));
+        let notice = notice.expect("said");
         assert!(
-            notice.contains("aac") && notice.contains("no sound"),
+            notice.contains("Elsewhere") && notice.contains("English"),
             "{notice}"
         );
 
         // Muxed audio — a group with no URI, or no group at all — is the
-        // ordinary case and says nothing.
+        // ordinary case: nothing to fetch, nothing to say.
         let together = master();
-        assert_eq!(separate_audio(&together, &together.variants[0]), None);
+        assert_eq!(pick_for(&together), (None, None));
+    }
+
+    fn pick_for(master: &MasterPlaylist) -> (Option<String>, Option<String>) {
+        let (rendition, notice) = audio_rendition(master, &master.variants[0], &AudioSelect::Auto);
+        (rendition.map(|r| r.name.clone()), notice)
+    }
+
+    #[test]
+    fn an_audio_selection_is_read_from_text() {
+        let read = |text: &str| text.parse::<AudioSelect>().unwrap();
+        assert_eq!(read("auto"), AudioSelect::Auto);
+        assert_eq!(read("OFF"), AudioSelect::Off);
+        assert_eq!(read("none"), AudioSelect::Off);
+        assert_eq!(read("en"), AudioSelect::Language("en".into()));
+        assert_eq!(read("pt-BR"), AudioSelect::Language("pt-BR".into()));
+        assert_eq!(read("deu"), AudioSelect::Language("deu".into()));
+        assert_eq!(read("Default"), AudioSelect::Named("Default".into()));
+        assert_eq!(
+            read("English (AD)"),
+            AudioSelect::Named("English (AD)".into())
+        );
     }
 
     /// `#EXT-X-DISCONTINUITY` reaches the pipeline as `DISCONT` on the first
@@ -5596,5 +6318,381 @@ mod tests {
             [Some(1_000_000_000)],
             "the segment's start, in content time"
         );
+    }
+
+    /// #360: a presentation whose sound is a rendition of its own — packed
+    /// audio beside a transport stream with no sound in it, as YouTube
+    /// serves every stream.
+    mod rendition {
+        use super::*;
+        use crate::codec::adts::AdtsConfig;
+
+        /// ADTS frames in a rendition segment: 18 × 1024 samples at 48 kHz
+        /// is 384 ms, a little under the 400 ms a segment lasts, so the
+        /// timestamps never step back at a join.
+        const FRAMES: u64 = 18;
+
+        /// Segment `index` of the rendition: the timestamp tag, then the
+        /// frames, on the clock `ts_segment` uses.
+        fn packed_segment(index: u64, base_ms: u64) -> Vec<u8> {
+            let config = AdtsConfig {
+                object_type: 2,
+                frequency_index: 3,
+                channel_configuration: 2,
+            };
+            let ms = base_ms + index * FRAMES_PER_SEGMENT * 1000 / FPS;
+            let mut out = crate::codec::id3::timestamp_tag(ms * 90);
+            for frame in 0..FRAMES {
+                out.extend_from_slice(&config.header(40).unwrap());
+                out.extend(std::iter::repeat_n((index * FRAMES + frame) as u8, 40));
+            }
+            out
+        }
+
+        const MASTER: &str = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"233\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=1280x720,AUDIO=\"233\"\n\
+            video.m3u8\n";
+
+        /// A presentation as an origin serves it, moved by hand.
+        struct Show {
+            video: Vec<Vec<u8>>,
+            audio: Vec<Vec<u8>>,
+            /// Segments behind `#EXT-X-DISCONTINUITY`, in both playlists.
+            breaks: Vec<usize>,
+            /// How many segments are listed, and whether that is all.
+            listed: usize,
+            ended: bool,
+            /// The rendition's playlist answers 404.
+            no_audio: bool,
+            log: Vec<String>,
+        }
+
+        impl Show {
+            fn finished(count: u64) -> Arc<Mutex<Self>> {
+                Arc::new(Mutex::new(Self {
+                    video: segments(count),
+                    audio: (0..count).map(|i| packed_segment(i, 1_000)).collect(),
+                    breaks: Vec::new(),
+                    listed: count as usize,
+                    ended: true,
+                    no_audio: false,
+                    log: Vec::new(),
+                }))
+            }
+
+            fn playlist(&self, dir: &str) -> String {
+                let mut text = String::from(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n",
+                );
+                for index in 0..self.listed {
+                    if self.breaks.contains(&index) {
+                        text.push_str("#EXT-X-DISCONTINUITY\n");
+                    }
+                    text.push_str(&format!("#EXTINF:0.400,\n{dir}/{index}.ts\n"));
+                }
+                if self.ended {
+                    text.push_str("#EXT-X-ENDLIST\n");
+                }
+                text
+            }
+        }
+
+        fn serve_show(show: Arc<Mutex<Show>>) -> TestServer {
+            serve_with(move |request: &Request| {
+                let mut show = show.lock().unwrap();
+                show.log.push(request.path.clone());
+                let path = request.path.as_str();
+                let segment = |prefix: &str| {
+                    path.strip_prefix(prefix)
+                        .and_then(|n| n.strip_suffix(".ts"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                };
+                match path {
+                    "/show/master.m3u8" => Response::ok(MASTER),
+                    "/show/video.m3u8" => Response::ok(show.playlist("v")),
+                    "/show/audio.m3u8" if show.no_audio => Response::not_found(),
+                    "/show/audio.m3u8" => Response::ok(show.playlist("a")),
+                    _ => match (segment("/show/v/"), segment("/show/a/")) {
+                        (Some(i), _) if i < show.video.len() => Response::ok(show.video[i].clone()),
+                        (_, Some(i)) if i < show.audio.len() => Response::ok(show.audio[i].clone()),
+                        _ => Response::not_found(),
+                    },
+                }
+            })
+        }
+
+        async fn open_show(server: &TestServer, config: HlsSrcConfig) -> HlsSrc {
+            HlsSrc::open(format!("http://{}/show/master.m3u8", server.addr), config)
+                .await
+                .expect("the source opens")
+        }
+
+        /// One buffer out of the source.
+        #[derive(Debug)]
+        struct Got {
+            stream: u32,
+            /// The discontinuity sequence, on a buffer that begins a segment.
+            timeline: Option<u64>,
+            discont: bool,
+            bytes: Vec<u8>,
+        }
+
+        /// Everything the source produces, to the end.
+        async fn gather(src: &mut HlsSrc) -> (Vec<Got>, Vec<String>) {
+            let (mut bus, post) = crate::pipeline::bus::Bus::new();
+            let mut got = Vec::new();
+            let mut warnings = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "the stream stopped making progress"
+                );
+                let mut ctx = ProduceContext::without_buffer();
+                ctx.set_bus(post.clone());
+                let produced = src.produce(&mut ctx).await;
+                while let Some(message) = bus.poll() {
+                    if let MessageKind::Warning { warning, .. } = message.kind {
+                        warnings.push(warning);
+                    }
+                }
+                match produced.expect("the stream plays") {
+                    ProduceResult::OwnBuffer(buffer) => {
+                        let meta = buffer.metadata();
+                        assert_eq!(meta.pts, ClockTime::NONE);
+                        got.push(Got {
+                            stream: meta.stream_id,
+                            timeline: meta.get::<u64>(m3u8::DISCONTINUITY_SEQUENCE).copied(),
+                            discont: meta.is_discont(),
+                            bytes: buffer.as_bytes().to_vec(),
+                        });
+                    }
+                    ProduceResult::WouldBlock => {}
+                    ProduceResult::Eos => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            (got, warnings)
+        }
+
+        /// One stream's bytes, put back together.
+        fn stream(got: &[Got], id: u32) -> Vec<u8> {
+            got.iter()
+                .filter(|g| g.stream == id)
+                .flat_map(|g| g.bytes.iter().copied())
+                .collect()
+        }
+
+        /// Where segments begin, in the order they were sent: (stream,
+        /// timeline).
+        fn starts(got: &[Got]) -> Vec<(u32, u64)> {
+            got.iter()
+                .filter_map(|g| Some((g.stream, g.timeline?)))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn the_sound_goes_ahead_of_the_picture_a_segment_at_a_time() {
+            let show = Show::finished(3);
+            let server = serve_show(show.clone());
+            let mut src = open_show(&server, config()).await;
+            let audio = src
+                .control()
+                .audio()
+                .cloned()
+                .expect("a rendition is played");
+            assert_eq!(audio.name, "Default");
+            assert_eq!(audio.group, "233");
+
+            let (got, warnings) = gather(&mut src).await;
+            let show = show.lock().unwrap();
+            assert_eq!(stream(&got, 0), show.video.concat());
+            assert_eq!(stream(&got, 1), show.audio.concat());
+            assert_eq!(
+                starts(&got),
+                [(1, 0), (0, 0), (1, 0), (0, 0), (1, 0), (0, 0)]
+            );
+            assert!(got.iter().all(|g| !g.discont));
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+
+        #[tokio::test]
+        async fn both_streams_cross_a_discontinuity_and_say_onto_which_timeline() {
+            let show = Show::finished(4);
+            show.lock().unwrap().breaks = vec![2];
+            let server = serve_show(show.clone());
+            let mut src = open_show(&server, config()).await;
+
+            let (got, _) = gather(&mut src).await;
+            assert_eq!(
+                starts(&got),
+                [
+                    (1, 0),
+                    (0, 0),
+                    (1, 0),
+                    (0, 0),
+                    (1, 1),
+                    (0, 1),
+                    (1, 1),
+                    (0, 1)
+                ]
+            );
+            let flagged: Vec<_> = got
+                .iter()
+                .filter(|g| g.discont)
+                .map(|g| (g.stream, g.timeline))
+                .collect();
+            assert_eq!(flagged, [(1, Some(1)), (0, Some(1))]);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_seek_lands_both_streams_on_the_same_segment() {
+            use crate::event::SeekFlags;
+            let show = Show::finished(6);
+            let server = serve_show(show.clone());
+            let mut src = open_show(&server, config()).await;
+
+            // 1.0 s is in segment 2, which starts at 0.8 s.
+            let answer = src.handle_upstream_event(&seek_to(1.0, SeekFlags::FLUSH));
+            let EventResult::Handled { position } = answer else {
+                panic!("the seek was not handled");
+            };
+            assert_eq!(position, Some(800_000_000));
+
+            let (got, _) = gather(&mut src).await;
+            let show = show.lock().unwrap();
+            assert_eq!(stream(&got, 0), show.video[2..].concat());
+            assert_eq!(stream(&got, 1), show.audio[2..].concat());
+            assert_eq!(starts(&got)[..2], [(1, 0), (0, 0)]);
+            // Each stream's first buffer says it does not follow on.
+            for id in [0, 1] {
+                let first = got.iter().find(|g| g.stream == id).unwrap();
+                assert!(first.discont, "stream {id}");
+            }
+            assert_eq!(got.iter().filter(|g| g.discont).count(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_rendition_that_will_not_load_leaves_the_picture_and_says_so() {
+            let show = Show::finished(2);
+            show.lock().unwrap().no_audio = true;
+            let server = serve_show(show.clone());
+            let mut src = open_show(&server, config()).await;
+            assert!(src.control().audio().is_none());
+
+            let (got, warnings) = gather(&mut src).await;
+            assert!(got.iter().all(|g| g.stream == 0));
+            assert_eq!(stream(&got, 0), show.lock().unwrap().video.concat());
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("\"Default\"") && w.contains("no sound")),
+                "{warnings:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn with_the_audio_off_only_the_variant_is_fetched() {
+            let show = Show::finished(2);
+            let server = serve_show(show.clone());
+            let mut src = open_show(&server, config().with_audio(AudioSelect::Off)).await;
+            assert!(src.control().audio().is_none());
+
+            let (got, warnings) = gather(&mut src).await;
+            assert!(got.iter().all(|g| g.stream == 0));
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let show = show.lock().unwrap();
+            assert!(!show.log.iter().any(|path| path.contains("audio")));
+        }
+
+        /// Live, each playlist is followed by its own follower, reloaded on
+        /// its own schedule — and the two still come out a segment at a
+        /// time, sound first.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_live_presentation_keeps_its_two_streams_in_step() {
+            let show = Show::finished(8);
+            {
+                let mut show = show.lock().unwrap();
+                show.listed = 3;
+                show.ended = false;
+            }
+            let server = serve_show(show.clone());
+            let mut src = open_show(&server, config().with_start(HlsStart::Beginning)).await;
+            assert!(src.is_live());
+
+            let publisher = {
+                let show = show.clone();
+                tokio::spawn(async move {
+                    for listed in 4..=8 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        show.lock().unwrap().listed = listed;
+                    }
+                    show.lock().unwrap().ended = true;
+                })
+            };
+            let (got, warnings) = gather(&mut src).await;
+            publisher.await.unwrap();
+
+            let show = show.lock().unwrap();
+            assert_eq!(stream(&got, 0), show.video.concat());
+            assert_eq!(stream(&got, 1), show.audio.concat());
+            assert_eq!(starts(&got), [(1, 0), (0, 0)].repeat(8));
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+
+        /// The whole way: through `TsDemuxElement`, the rendition's frames
+        /// reach the audio pad stamped from their tags, and the picture's
+        /// reach the video pad.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_rendition_reaches_the_audio_pad() {
+            use crate::elements::{AppSink, Pulled, TsDemuxElement};
+            use crate::pipeline::{Executor, Pipeline};
+
+            const SEGMENTS: u64 = 5;
+            let show = Show::finished(SEGMENTS);
+            let server = serve_show(show.clone());
+            let src = open_show(&server, config()).await;
+
+            let mut pipeline = Pipeline::new();
+            let src = pipeline.add_async_source("hls", src);
+            let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+            let video = AppSink::with_max_buffers(8);
+            let audio = AppSink::with_max_buffers(8);
+            let (pictures, sounds) = (video.handle(), audio.handle());
+            let video = pipeline.add_async_sink("video", video);
+            let audio = pipeline.add_async_sink("audio", audio);
+            pipeline.link(src, demux).unwrap();
+            pipeline.link_pads(demux, "video", video, "sink").unwrap();
+            pipeline.link_pads(demux, "audio", audio, "sink").unwrap();
+            let _handle = Executor::new().start(&mut pipeline).unwrap();
+
+            async fn stamps(sink: crate::elements::AppSinkHandle) -> Vec<ClockTime> {
+                let mut out = Vec::new();
+                loop {
+                    let pulled = tokio::time::timeout(Duration::from_secs(10), sink.pull_buffer())
+                        .await
+                        .expect("a buffer within ten seconds");
+                    match pulled {
+                        Pulled::Buffer(buffer) => out.push(buffer.metadata().pts),
+                        Pulled::Ended(_) => return out,
+                        Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+                    }
+                }
+            }
+            let (pictures, sounds) = tokio::join!(stamps(pictures), stamps(sounds));
+
+            assert_eq!(pictures.len() as u64, SEGMENTS * FRAMES_PER_SEGMENT);
+            assert_eq!(sounds.len() as u64, SEGMENTS * FRAMES);
+            assert_eq!(pictures[0], ClockTime::from_millis(1_000));
+            assert_eq!(sounds[0], ClockTime::from_millis(1_000));
+            assert!(sounds.windows(2).all(|w| w[0] < w[1]), "{sounds:?}");
+            // The last segment's sound starts where its picture does.
+            let last = (SEGMENTS - 1) * FRAMES_PER_SEGMENT * 1000 / FPS;
+            assert_eq!(
+                sounds[((SEGMENTS - 1) * FRAMES) as usize],
+                ClockTime::from_millis(1_000 + last)
+            );
+        }
     }
 }

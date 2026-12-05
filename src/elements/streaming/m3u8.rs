@@ -23,6 +23,21 @@
 
 use crate::error::{Error, Result};
 
+/// The custom `Metadata` entry, a `u64`, in which `HlsSrc` gives the first
+/// buffer of each segment that segment's **discontinuity sequence number**
+/// ([`MediaPlaylist::discontinuity_sequence_of`]).
+///
+/// It is how a demuxer reading two renditions at once (#360) knows which
+/// of their timestamps can be compared: two segments with the same number
+/// share a timeline, whichever playlist lists them, and across a change of
+/// number timestamps are unrelated — an advertisement stitched in starts
+/// its clock wherever it likes.
+pub const DISCONTINUITY_SEQUENCE: &str = "hls/discontinuity-sequence";
+
+/// The `Metadata::stream_id` of the bytes `HlsSrc` reads from a separate
+/// **audio rendition** (#360). The variant's own segments are stream 0.
+pub const AUDIO_RENDITION_STREAM: u32 = 1;
+
 /// A parsed playlist: one or the other, decided by what it contains.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Playlist {
@@ -215,6 +230,32 @@ impl MediaPlaylist {
             start += segment.duration;
         }
         None
+    }
+
+    /// When the segment with this sequence number starts, in seconds after
+    /// the first one listed: the running sum of `EXTINF`, as
+    /// [`locate`](Self::locate) counts. `None` if it is not listed.
+    pub fn start_of(&self, sequence: u64) -> Option<f64> {
+        let index = usize::try_from(sequence.checked_sub(self.media_sequence)?).ok()?;
+        (index < self.segments.len())
+            .then(|| self.segments[..index].iter().map(|s| s.duration).sum())
+    }
+
+    /// The **discontinuity sequence number** of the segment with this
+    /// sequence number: `EXT-X-DISCONTINUITY-SEQUENCE` plus the
+    /// `EXT-X-DISCONTINUITY` tags up to and including its own (RFC 8216
+    /// §6.2.2). `None` if it is not listed.
+    ///
+    /// The number renditions agree on. Their playlists need not number
+    /// their segments alike, or cut them at the same places, but the
+    /// discontinuities are the presentation's, so a segment of the video
+    /// and a segment of the audio with the same number are on the same
+    /// timeline — which is what the tag was made for.
+    pub fn discontinuity_sequence_of(&self, sequence: u64) -> Option<u64> {
+        let index = usize::try_from(sequence.checked_sub(self.media_sequence)?).ok()?;
+        let upto = self.segments.get(..=index)?;
+        let breaks = upto.iter().filter(|s| s.discontinuity).count() as u64;
+        Some(self.discontinuity_sequence.saturating_add(breaks))
     }
 
     /// Segments the origin has announced ahead of finishing them, as their
@@ -1258,5 +1299,30 @@ mod tests {
         let mut ended = media(&format!("{text}#EXT-X-ENDLIST\n"));
         assert_eq!(ended.promote_hints(), 0);
         assert_eq!(ended.segments.len(), 2);
+    }
+
+    #[test]
+    fn segments_know_where_they_start_and_which_timeline_they_are_on() {
+        let p = media(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:40\n\
+             #EXT-X-DISCONTINUITY-SEQUENCE:7\n\
+             #EXTINF:4.0,\na.ts\n#EXTINF:5.5,\nb.ts\n\
+             #EXT-X-DISCONTINUITY\n#EXTINF:6.0,\nad.ts\n\
+             #EXT-X-DISCONTINUITY\n#EXTINF:2.0,\nc.ts\n",
+        );
+        assert_eq!(p.start_of(40), Some(0.0));
+        assert_eq!(p.start_of(42), Some(9.5));
+        assert_eq!(p.start_of(43), Some(15.5));
+        assert_eq!(p.start_of(44), None);
+        assert_eq!(p.start_of(39), None);
+        let numbers: Vec<_> = (40..44).map(|n| p.discontinuity_sequence_of(n)).collect();
+        assert_eq!(numbers, [Some(7), Some(7), Some(8), Some(9)]);
+        assert_eq!(p.discontinuity_sequence_of(44), None);
+
+        // A discontinuity ahead of the first segment counts: RFC 8216 counts
+        // the tags "preceding the URI line of the segment".
+        let first =
+            media("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\na.ts\n");
+        assert_eq!(first.discontinuity_sequence_of(0), Some(1));
     }
 }

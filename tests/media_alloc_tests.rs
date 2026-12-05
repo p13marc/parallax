@@ -849,20 +849,68 @@ mod heap_share {
             (pieces[n].len(), Metadata::new())
         });
 
+        // And beside it an audio rendition (#360), as `HlsSrc` sends one:
+        // packed audio — a timestamp tag, then ADTS frames — covering the
+        // same six seconds, in pieces that go ahead of the picture's, each
+        // waiting in the demuxer until the picture has passed it.
+        let config = parallax::codec::adts::AdtsConfig {
+            object_type: 2,
+            frequency_index: 3,
+            channel_configuration: 2,
+        };
+        let mut packed = parallax::codec::id3::timestamp_tag(1_000 * 90);
+        for _ in 0..(6 * 48_000 / 1024) {
+            packed.extend_from_slice(&config.header(200).unwrap());
+            packed.extend(std::iter::repeat_n(0x11, 200));
+        }
+        let piece = packed.len().div_ceil(chunks.len());
+        let sound: Vec<&[u8]> = packed.chunks(piece).collect();
+        let mut both: Vec<(u32, &[u8])> = Vec::new();
+        for (n, chunk) in chunks.iter().enumerate() {
+            if let Some(sound) = sound.get(n) {
+                both.push((1, sound));
+            }
+            both.push((0, chunk));
+        }
+        let largest = both.iter().map(|(_, bytes)| bytes.len()).max().unwrap();
+        let mut first = [true, true];
+        let rendition = buffers(both.len(), largest, |n, data| {
+            let (stream, bytes) = both[n];
+            data[..bytes.len()].copy_from_slice(bytes);
+            let mut metadata = Metadata::new();
+            metadata.stream_id = stream;
+            if std::mem::take(&mut first[stream as usize]) {
+                metadata.set(
+                    parallax::elements::streaming::m3u8::DISCONTINUITY_SEQUENCE,
+                    0u64,
+                );
+            }
+            (bytes.len(), metadata)
+        });
+
         for (name, stream) in [
             ("TsDemuxElement", stream),
             ("TsDemuxElement (network chunks)", network),
         ] {
             let mut demux = TsDemuxElement::new();
             let measured = steady(name, stream, 20, |chunk| {
-                let routed = Demuxer::demux(&mut demux, chunk).unwrap();
-                (
-                    routed.0.len() as u64,
-                    routed.0.iter().map(|(_, buffer)| buffer.len() as u64).sum(),
-                )
+                routed(&Demuxer::demux(&mut demux, chunk).unwrap())
             });
             measured.within(super::PAYLOAD_FREE, "");
         }
+
+        // A picture leaves with the sound it let through, so one call
+        // routes a dozen frames of two hundred bytes: the list they leave
+        // in is a dozen handles long, and against frames that small that is
+        // no small share. Held to exactly that.
+        let mut demux = TsDemuxElement::new();
+        let measured = steady(
+            "TsDemuxElement (with an audio rendition)",
+            rendition,
+            20,
+            |chunk| routed(&Demuxer::demux(&mut demux, chunk).unwrap()),
+        );
+        measured.handles_only();
     }
 
     /// Raw video in, raw video out, both in arenas: nothing of a frame has

@@ -22,13 +22,24 @@ pub(super) fn register(f: &mut ElementFactory) {
 /// MPEG-TS byte stream; the demuxer behind it has pads, which a pipeline
 /// string cannot express, so this is mostly for `hlssrc ! filesink` and for
 /// applications that build the rest of the graph themselves.
+///
+/// `audio` picks a separate audio rendition (#360), read by `AudioSelect`'s
+/// `FromStr`: `off` (**the default here**), `auto`, a language (`en`) or a
+/// rendition's name. Off by default, unlike the programmatic default: a
+/// rendition's bytes come out beside the variant's as a second stream that
+/// only `TsDemuxElement` reads, and written down by `filesink` they would
+/// be interleaved into the transport stream.
 #[cfg(feature = "hls")]
 async fn create_hlssrc(props: Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::element::AsyncSourceAdapter;
-    use crate::elements::streaming::{HlsSrc, HlsSrcConfig, HlsStart, VariantSelect};
+    use crate::elements::streaming::{AudioSelect, HlsSrc, HlsSrcConfig, HlsStart, VariantSelect};
 
     let location = props.req_str("location")?;
-    let mut config = HlsSrcConfig::default();
+    let mut config = HlsSrcConfig::default().with_audio(AudioSelect::Off);
+    if let Some(audio) = props.get_str("audio") {
+        let Ok(select) = audio.parse::<AudioSelect>();
+        config = config.with_audio(select);
+    }
     if let Some(variant) = props.get_str("variant") {
         let Ok(select) = variant.parse::<VariantSelect>();
         config = config.with_variant(select);
