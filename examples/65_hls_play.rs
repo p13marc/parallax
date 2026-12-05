@@ -37,7 +37,7 @@ use parallax::control::Controllable;
 use parallax::element::{ConsumeContext, Sink};
 use parallax::elements::TsDemuxElement;
 use parallax::elements::streaming::m3u8::Container;
-use parallax::elements::streaming::{HlsSrc, HlsSrcConfig, VariantSelect};
+use parallax::elements::streaming::{AudioSelect, HlsSrc, HlsSrcConfig, VariantSelect};
 use parallax::error::Result;
 use parallax::pipeline::bus::MessageKind;
 use parallax::pipeline::{Executor, Pipeline};
@@ -94,7 +94,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     // Opening fetches the playlists and picks the variant: anything that
     // cannot be played fails here, before there is a pipeline.
-    let src = HlsSrc::open(url, HlsSrcConfig::default().with_variant(variant)).await?;
+    // A variant whose sound is in a separate rendition gets it: the TS
+    // demuxer below reads the second stream the source then emits.
+    let config = HlsSrcConfig::default()
+        .with_variant(variant)
+        .with_audio(AudioSelect::Auto);
+    let src = HlsSrc::open(url, config).await?;
     let stats = src.control();
 
     println!("=== HLS ===\n");

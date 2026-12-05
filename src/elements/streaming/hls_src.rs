@@ -359,7 +359,9 @@ impl Default for HlsSrcConfig {
             chunk_size: 64 * 1024,
             url_refresher: None,
             name: None,
-            audio: AudioSelect::Auto,
+            // One byte stream unless asked: a second lane is a second
+            // stream (`stream_id` 1), which only `TsDemuxElement` reads.
+            audio: AudioSelect::Off,
         }
     }
 }
@@ -372,7 +374,10 @@ impl HlsSrcConfig {
     }
 
     /// Which audio rendition to play, when the variant's sound is in one
-    /// of its own (#360). Default: [`AudioSelect::Auto`].
+    /// of its own (#360). Default: [`AudioSelect::Off`] — a second lane is
+    /// a second stream in the source's output (`stream_id` 1), which only
+    /// `TsDemuxElement` reads; anything else would take it for corruption.
+    /// A variant left silent by that is said so on the bus.
     ///
     /// Its bytes come out of the source beside the variant's, as
     /// `stream_id` 1: what reads them is `TsDemuxElement`. Anything else
@@ -762,6 +767,11 @@ struct Place {
     /// The discontinuity sequence number: which timeline.
     timeline: u64,
     sequence: u64,
+    /// Segments since the first its lane read. Two playlists need not
+    /// number their segments alike — a rendition's start is mapped onto
+    /// the variant's by position ([`rendition_start`]) for that reason —
+    /// so this, not `sequence`, is what compares across lanes.
+    count: u64,
     /// `PROGRAM-DATE-TIME`, Unix ns.
     date: Option<u64>,
     /// Playlist time, seconds: a finished playlist's only, where it is the
@@ -780,10 +790,39 @@ impl Place {
         Place {
             timeline: self.timeline,
             sequence: self.sequence.saturating_add(1),
+            count: self.count.saturating_add(1),
             date: self.date.map(|date| date.saturating_add(length)),
             at: self.at.map(|at| at + self.duration.max(0.0)),
             duration: 0.0,
         }
+    }
+}
+
+/// A lane's segments counted by position: [`Place::count`].
+///
+/// Forward, a count moves as the sequence number does, skipped segments
+/// included — a lane that fell out of the window and rejoined further on
+/// is further on. Backwards it carries on by one instead: a numbering that
+/// went back (an origin that restarted, a refreshed address that opened a
+/// new session) says nothing about position, and counted from the
+/// sequence number the lane would sit at zero from then on, winning or
+/// losing every tie with the other.
+#[derive(Debug, Default, Clone, Copy)]
+struct Positions {
+    /// The last segment counted: its sequence number and its count.
+    last: Option<(u64, u64)>,
+}
+
+impl Positions {
+    /// The count of the segment numbered `sequence`, started now.
+    fn of(&mut self, sequence: u64) -> u64 {
+        let count = match self.last {
+            None => 0,
+            Some((last, count)) if sequence >= last => count.saturating_add(sequence - last),
+            Some((_, count)) => count.saturating_add(1),
+        };
+        self.last = Some((sequence, count));
+        count
     }
 }
 
@@ -804,8 +843,66 @@ fn audio_first(audio: &Place, video: &Place) -> bool {
         (Some(a), Some(v)) => ahead(a as f64 / 1e9, v as f64 / 1e9),
         _ => match (audio.at, video.at) {
             (Some(a), Some(v)) => ahead(a, v),
-            _ => audio.sequence <= video.sequence,
+            _ => audio.count <= video.count,
         },
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn place(sequence: u64, count: u64) -> Place {
+        Place {
+            timeline: 0,
+            sequence,
+            count,
+            date: None,
+            at: None,
+            duration: 2.0,
+        }
+    }
+
+    /// A live presentation without dates: the two playlists' own numbers
+    /// say nothing about each other — here the rendition's run thousands
+    /// ahead. Segments since each lane's first do (#397's review).
+    #[test]
+    fn lanes_numbered_differently_are_ordered_by_position() {
+        let video = place(120, 0);
+        assert!(
+            audio_first(&place(7_480, 0), &video),
+            "a tie is the sound's"
+        );
+        assert!(!audio_first(&place(7_481, 1), &video));
+        assert!(audio_first(&place(7_481, 1), &place(121, 1)));
+        // The other way round, numbers far below.
+        assert!(!audio_first(&place(3, 2), &place(122, 1)));
+    }
+
+    #[test]
+    fn positions_count_skips_forward() {
+        let mut lane = Positions::default();
+        let counts: Vec<u64> = [40, 41, 42, 45, 46].iter().map(|&s| lane.of(s)).collect();
+        assert_eq!(
+            counts,
+            [0, 1, 2, 5, 6],
+            "three segments skipped are three on"
+        );
+        assert_eq!(lane.of(46), 6, "the same segment, the same place");
+    }
+
+    /// A numbering that goes back — the origin restarted, or a refreshed
+    /// address opened a new session — must not pin the lane at zero
+    /// (#360): it carries on from where it was.
+    #[test]
+    fn positions_carry_on_when_the_numbering_goes_back() {
+        let mut lane = Positions::default();
+        for sequence in 500..510 {
+            lane.of(sequence);
+        }
+        assert_eq!(lane.of(0), 10, "the restart is the next segment");
+        assert_eq!(lane.of(1), 11);
+        assert_eq!(lane.of(3), 13, "and counts forward from there");
     }
 }
 
@@ -1049,6 +1146,7 @@ impl Launch {
             listed: playlist.listed_end_sequence(),
             init: None,
             role,
+            positions: Positions::default(),
         };
         let forwarder = Forwarder {
             downloads,
@@ -1914,6 +2012,11 @@ fn choose(master: &MasterPlaylist, config: &HlsSrcConfig) -> Result<(usize, Vec<
 /// rendition, when audio is [`AudioSelect::Off`], and when the rendition
 /// chosen has no `URI` — which means its sound is in the variant's own
 /// segments.
+///
+/// [`AudioSelect::Auto`] takes the group's `DEFAULT=YES` rendition, else its
+/// first `AUTOSELECT=YES` one, else the first that has a playlist of its own.
+/// With audio off, a variant whose sound would have come from a rendition is
+/// said to be silent.
 fn audio_rendition<'a>(
     master: &'a MasterPlaylist,
     variant: &Variant,
@@ -1922,9 +2025,6 @@ fn audio_rendition<'a>(
     let Some(group) = variant.audio.as_deref() else {
         return (None, None);
     };
-    if *select == AudioSelect::Off {
-        return (None, None);
-    }
     let offered: Vec<&Rendition> = master
         .renditions
         .iter()
@@ -1963,8 +2063,21 @@ fn audio_rendition<'a>(
     let chosen = asked
         .map(|(r, ())| r)
         .or_else(|| offered.iter().find(|r| r.default).copied())
-        .or_else(|| offered.first().copied());
-    (chosen.filter(|r| r.uri.is_some()), notice)
+        .or_else(|| offered.iter().find(|r| r.autoselect).copied())
+        .or_else(|| offered.iter().find(|r| r.uri.is_some()).copied())
+        .filter(|r| r.uri.is_some());
+    if *select == AudioSelect::Off {
+        let notice = chosen.map(|r| {
+            format!(
+                "this variant's sound is in the audio rendition {:?} (group {:?}), and \
+                 audio is off — the stream will have no sound \
+                 (HlsSrcConfig::with_audio(AudioSelect::Auto), or audio=auto, plays it)",
+                r.name, r.group_id
+            )
+        });
+        return (None, notice);
+    }
+    (chosen, notice)
 }
 
 /// Load the media playlist of the audio rendition `rendition`, to be played
@@ -2408,17 +2521,23 @@ struct Follower {
     init: Option<(MapKey, Bytes)>,
     /// Which playlist of the presentation this is.
     role: Role,
+    /// Where its segments sit, counted from the first it started.
+    positions: Positions,
 }
 
 impl Follower {
     /// Where `segment`, listed in the playlist in hand, sits.
-    fn place(&self, segment: &Segment) -> Place {
+    ///
+    /// Counts it ([`Positions`]): call it once per segment started, in the
+    /// order they are started — never to look ahead.
+    fn place(&mut self, segment: &Segment) -> Place {
         let playlist = &self.playlist;
         Place {
             timeline: playlist
                 .discontinuity_sequence_of(segment.sequence)
                 .unwrap_or(playlist.discontinuity_sequence),
             sequence: segment.sequence,
+            count: self.positions.of(segment.sequence),
             date: segment.program_date_time,
             // A live playlist's time is counted from a top that moves.
             at: if playlist.end_list {
@@ -3643,6 +3762,48 @@ mod tests {
         assert!(last.get_string("hls-daterange/END-DATE").is_some());
     }
 
+    /// `Auto` without a `DEFAULT=YES`: the first `AUTOSELECT=YES`, else the
+    /// first with a playlist of its own — never a playlist-less entry ahead
+    /// of one that has a playlist (#397's review: that played silent).
+    #[test]
+    fn auto_takes_autoselect_then_the_first_with_a_playlist() {
+        let choose = |media: &str| {
+            let text = format!(
+                "#EXTM3U\n{media}\
+                 #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.4D401F,mp4a.40.2\",AUDIO=\"aac\"\n\
+                 video.m3u8\n"
+            );
+            let Playlist::Master(master) = m3u8::parse(&text).unwrap() else {
+                unreachable!()
+            };
+            let (rendition, _) = audio_rendition(&master, &master.variants[0], &AudioSelect::Auto);
+            rendition.map(|r| r.name.clone())
+        };
+        let entry = |name: &str, extra: &str| {
+            format!("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"{name}\"{extra}\n")
+        };
+        let uri = |name: &str| format!(",URI=\"{name}.m3u8\"");
+
+        let listed = [
+            entry("Muxed", ""),
+            entry("Commentary", &uri("c")),
+            entry("Main", &format!(",AUTOSELECT=YES{}", uri("m"))),
+        ]
+        .concat();
+        assert_eq!(choose(&listed).as_deref(), Some("Main"));
+
+        let listed = [entry("Muxed", ""), entry("Commentary", &uri("c"))].concat();
+        assert_eq!(choose(&listed).as_deref(), Some("Commentary"));
+
+        // A default with no playlist means the sound is the variant's own.
+        let listed = [
+            entry("Muxed", ",DEFAULT=YES"),
+            entry("Commentary", &uri("c")),
+        ]
+        .concat();
+        assert_eq!(choose(&listed), None);
+    }
+
     /// Which rendition plays beside a variant, and what is said when the one
     /// asked for is not there.
     #[test]
@@ -3670,7 +3831,13 @@ mod tests {
             pick(AudioSelect::Named("English".into())).0.as_deref(),
             Some("English")
         );
-        assert_eq!(pick(AudioSelect::Off), (None, None));
+        let (off, notice) = pick(AudioSelect::Off);
+        assert_eq!(off, None);
+        let notice = notice.expect("a silent variant is said to be");
+        assert!(
+            notice.contains("\"Deutsch\"") && notice.contains("no sound"),
+            "{notice}"
+        );
         // Another group's rendition is not this variant's.
         let (fallback, notice) = pick(AudioSelect::Named("Elsewhere".into()));
         assert_eq!(fallback.as_deref(), Some("Deutsch"));
@@ -6327,6 +6494,12 @@ mod tests {
         use super::*;
         use crate::codec::adts::AdtsConfig;
 
+        /// The module's configuration, sound on: a rendition is played only
+        /// when asked for.
+        fn config() -> HlsSrcConfig {
+            super::config().with_audio(AudioSelect::Auto)
+        }
+
         /// ADTS frames in a rendition segment: 18 × 1024 samples at 48 kHz
         /// is 384 ms, a little under the 400 ms a segment lasts, so the
         /// timestamps never step back at a join.
@@ -6365,6 +6538,9 @@ mod tests {
             ended: bool,
             /// The rendition's playlist answers 404.
             no_audio: bool,
+            /// The rendition's first media sequence number: two playlists
+            /// need not number their segments alike.
+            audio_sequence: u64,
             log: Vec<String>,
         }
 
@@ -6377,13 +6553,15 @@ mod tests {
                     listed: count as usize,
                     ended: true,
                     no_audio: false,
+                    audio_sequence: 0,
                     log: Vec::new(),
                 }))
             }
 
             fn playlist(&self, dir: &str) -> String {
-                let mut text = String::from(
-                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n",
+                let first = if dir == "a" { self.audio_sequence } else { 0 };
+                let mut text = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{first}\n"
                 );
                 for index in 0..self.listed {
                     if self.breaks.contains(&index) {
@@ -6592,16 +6770,21 @@ mod tests {
             );
         }
 
+        /// Off — the default — fetches the variant alone, and says the
+        /// stream is silent: its sound is in the rendition left unread.
         #[tokio::test]
         async fn with_the_audio_off_only_the_variant_is_fetched() {
             let show = Show::finished(2);
             let server = serve_show(show.clone());
-            let mut src = open_show(&server, config().with_audio(AudioSelect::Off)).await;
+            let mut src = open_show(&server, HlsSrcConfig::default()).await;
             assert!(src.control().audio().is_none());
 
             let (got, warnings) = gather(&mut src).await;
             assert!(got.iter().all(|g| g.stream == 0));
-            assert!(warnings.is_empty(), "{warnings:?}");
+            assert!(
+                matches!(&warnings[..], [w] if w.contains("audio is off") && w.contains("no sound")),
+                "{warnings:?}"
+            );
             let show = show.lock().unwrap();
             assert!(!show.log.iter().any(|path| path.contains("audio")));
         }
@@ -6638,6 +6821,75 @@ mod tests {
             assert_eq!(stream(&got, 0), show.video.concat());
             assert_eq!(stream(&got, 1), show.audio.concat());
             assert_eq!(starts(&got), [(1, 0), (0, 0)].repeat(8));
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+
+        /// Live, with no dates, the lanes are ordered by position — and
+        /// they stay in step across a seek to the live edge, which starts
+        /// both lanes again, when their playlists number the same moment
+        /// thousands apart (#360). Out of step, one lane would lose every
+        /// tie and be waited for, a target duration each time.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lanes_numbered_apart_stay_in_step_across_a_seek_to_the_edge() {
+            use crate::event::{SeekEvent, SeekFlags, SeekPosition, SegmentFormat};
+            let show = Show::finished(10);
+            {
+                let mut show = show.lock().unwrap();
+                show.listed = 4;
+                show.ended = false;
+                show.audio_sequence = 5_000;
+            }
+            let server = serve_show(show.clone());
+            let mut src = open_show(&server, config().with_start(HlsStart::Beginning)).await;
+            assert!(src.is_live());
+
+            // Two segments of each, from the top.
+            let mut before = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while starts(&before).len() < 4 {
+                assert!(Instant::now() < deadline, "the stream did not start");
+                let mut ctx = ProduceContext::without_buffer();
+                if let ProduceResult::OwnBuffer(buffer) =
+                    src.produce(&mut ctx).await.expect("the stream plays")
+                {
+                    let meta = buffer.metadata();
+                    before.push(Got {
+                        stream: meta.stream_id,
+                        timeline: meta.get::<u64>(m3u8::DISCONTINUITY_SEQUENCE).copied(),
+                        discont: meta.is_discont(),
+                        bytes: buffer.as_bytes().to_vec(),
+                    });
+                }
+            }
+            assert_eq!(starts(&before), [(1, 0), (0, 0), (1, 0), (0, 0)]);
+
+            // The broadcast moves on; the viewer goes to the edge, three
+            // back from 7: segment 4 of the picture, 5004 of the sound.
+            show.lock().unwrap().listed = 7;
+            let edge = SeekEvent::new(SegmentFormat::Time, SeekPosition::end(0))
+                .with_flags(SeekFlags::FLUSH);
+            assert!(matches!(
+                src.handle_upstream_event(&Event::Seek(edge)),
+                EventResult::Handled { .. }
+            ));
+            let publisher = {
+                let show = show.clone();
+                tokio::spawn(async move {
+                    for listed in 8..=10 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        show.lock().unwrap().listed = listed;
+                    }
+                    show.lock().unwrap().ended = true;
+                })
+            };
+            let (got, warnings) = gather(&mut src).await;
+            publisher.await.unwrap();
+
+            let show = show.lock().unwrap();
+            assert_eq!(stream(&got, 0), show.video[4..].concat());
+            assert_eq!(stream(&got, 1), show.audio[4..].concat());
+            assert_eq!(starts(&got), [(1, 0), (0, 0)].repeat(6));
+            assert_eq!(src.misaligned, 0, "a lane was waited out");
             assert!(warnings.is_empty(), "{warnings:?}");
         }
 

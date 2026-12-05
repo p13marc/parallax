@@ -34,7 +34,7 @@ use parallax::control::Controllable;
 use parallax::element::{AsyncSource, ProduceContext, ProduceResult};
 use parallax::elements::streaming::m3u8::{AUDIO_RENDITION_STREAM, Container};
 use parallax::elements::streaming::{
-    HlsMaster, HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, VariantSelect,
+    AudioSelect, HlsMaster, HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, VariantSelect,
 };
 use parallax::elements::{FMp4Demux, HttpClient, PackedAudio, TsDemux, TsFrame, TsStreamType};
 use parallax::memory::{OutputArena, OutputBudget, defaults};
@@ -292,7 +292,10 @@ pub(crate) async fn probe_url(
         // often — wants the broadcast as it is now, not as it was at the
         // back of the window.
         .with_rejoin(HlsRejoin::LiveEdge)
-        .with_low_latency(options.low_latency);
+        .with_low_latency(options.low_latency)
+        // A separate audio rendition is played: the graph behind the source
+        // is `TsDemuxElement`, which reads the second stream (#360).
+        .with_audio(AudioSelect::Auto);
 
     let twitch = twitch::Target::parse(url);
     let resolver =
