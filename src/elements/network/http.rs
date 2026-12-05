@@ -817,6 +817,10 @@ pub(crate) mod testserver {
     /// What a handler is told about a request.
     pub(crate) struct Request {
         /// The request target: path and query, as sent.
+        #[cfg_attr(
+            not(feature = "hls"),
+            expect(dead_code, reason = "read by HlsSrc's routes only")
+        )]
         pub(crate) path: String,
         /// `Range: bytes=N-`, when present.
         pub(crate) range_start: Option<u64>,
@@ -850,6 +854,10 @@ pub(crate) mod testserver {
             }
         }
 
+        #[cfg_attr(
+            not(feature = "hls"),
+            expect(dead_code, reason = "answered by HlsSrc's routes only")
+        )]
         pub(crate) fn not_found() -> Self {
             Self::status(404, "not found")
         }
@@ -859,6 +867,10 @@ pub(crate) mod testserver {
             self
         }
 
+        #[cfg_attr(
+            not(feature = "hls"),
+            expect(dead_code, reason = "used by HlsSrc's routes only")
+        )]
         pub(crate) fn stalling_after(mut self, sent: usize) -> Self {
             self.stall_after = Some(sent);
             self

@@ -57,6 +57,121 @@ The plugin ABI is now **17**.
   - `parallax-player` converts a 10-bit picture to I420 before the display
     (the decoder label says `10-bit shown at 8`), and previews it.
 
+- **Fragmented MP4 is written: `FMp4Mux`, and `DashSink` has a producer**
+  (#353, feature `mp4-demux`). A `Muxer` with pads `video_0` (H.264) and
+  `audio_0` (AAC) — `TsMuxElement`'s names, so a graph changes container by
+  changing that one element. Its first buffer is the init segment (`ftyp` +
+  `moov` with an `mvex`), flagged `HEADER`; then a `moof` + `mdat` fragment
+  at each keyframe past `with_fragment_duration` (1 s), flagged
+  `SYNC_POINT`. Sample durations come from the next sample's decode time,
+  so only the stream's last is taken on trust; in steady state it asks the
+  heap for nothing. A declared track that stays silent for ten seconds of
+  the others, or ends without a word, is left out rather than holding the
+  stream back; raw AAC needs `with_audio(Some(AdtsConfig))`, ADTS describes
+  itself (`codec::adts::is_whole_frames`, now shared with the TS muxer).
+  `examples/26_dash_output.rs` is the whole pipeline, and its manifest
+  plays in ffmpeg.
+  - **Fixed — `DashSink`'s manifest never named its own segments.** Its
+    media template was `{prefix}$Number%06d$.m4s` while the files are
+    written `{prefix}_{number}.m4s`. Nothing produced DASH before, so
+    nothing noticed.
+- **`TsMuxElement` carries `DISCONT` through** (#379). A break announced on
+  the inputs opens one output buffer flagged `DISCONT` — so `HlsSink`
+  writes `#EXT-X-DISCONTINUITY` for a *forward* jump too, which its
+  timestamp rule cannot see — with the discontinuity indicator on each
+  PID's first packet after it, the PCR restarted on the new clock and
+  PAT/PMT ahead of the next PES. `MuxerSyncState` merges by
+  `(timeline, decode time)` (new: `CollectedInput::timeline`), so a pad that
+  has crossed never goes ahead of what another still holds from before.
+  A flag is a break only if the clock moved: a `DISCONT` on one pad that
+  leaves it within `TIMELINE_JUMP` (2 s) of the others — packet loss, an
+  audio encoder re-anchoring, a reconnect — is a gap on that pad. A pad
+  still on the old timeline more than 2 s after the others crossed never
+  flagged the break, and is named once in a warning.
+- **Breaking — an `AacAdts` TS track writes ADTS, whatever framing its AAC
+  arrives in** (#361). `AacEncoder::new` emits raw access units, so
+  `AacEncoder → TsMuxElement` wrote a stream whose audio nothing decoded.
+  `TsMux::write_unit_into` (what `TsMuxElement` and `write_buffer` use)
+  passes ADTS frames through, gives a raw unit the header of
+  `TsMuxTrack::with_aac_config(AdtsConfig)`, and refuses a raw unit on a
+  track without one, before anything is written. `write_pes*` stays the
+  raw path.
+  - New: `AacEncoder::adts()` (FDK's ADTS transport), `adts_config()`,
+    `AdtsConfig::lc(rate, channels)`.
+  - Breaking: `TsMuxTrack` has an `aac_config` field, and
+    `create_av_klv_muxer(h265, aac)` takes the `AdtsConfig` of raw AAC
+    input (`None` for ADTS frames).
+- **HLS: a variant's separate audio rendition plays** (#360 — every YouTube
+  stream). `HlsSrcConfig::with_audio(AudioSelect::{Auto, Language, Named,
+  Off})` fetches the rendition beside the variant (packed audio — ID3 +
+  ADTS — or an audio-only transport stream), interleaved a segment at a
+  time; its buffers carry `Metadata::stream_id` 1, and `TsDemuxElement`
+  merges them into its `audio` pad by time. Two lanes without dates are
+  ordered by position, not by their playlists' own sequence numbers,
+  which need not agree (#404). New: `codec::id3`,
+  `demux/packed_audio.rs`, `codec::adts::AdtsClock`,
+  `m3u8::{AUDIO_RENDITION_STREAM, DISCONTINUITY_SEQUENCE}`.
+  - **Breaking: renditions are opt-in.** `HlsSrcConfig::default()` plays
+    none (`AudioSelect::Off`), as the `hlssrc` factory already did: the
+    second stream is one only `TsDemuxElement` reads. With `Off` and a
+    rendition that would have played, a warning says the stream has no
+    sound. `Auto` takes `DEFAULT=YES`, else the first `AUTOSELECT=YES`,
+    else the first rendition with a URI.
+- **Fixed — a forwarder's hand was not in the budget of the arena feeding
+  it** (#396). Down a chain of `passthrough()` elements each hop holds a
+  buffer while it waits to send; the budget counted one. The player's
+  audio tail is four such hops, so with sound ahead of the clock the AAC
+  decoder shed frames and the picture froze: 58 sheds a minute on YouTube
+  480p, none now.
+- **Fixed — a seek that passed the end of the stream was lost** (#391).
+  The seek travels up while the end travels down; when they crossed, the
+  source's task had finished and the seek was dropped at `debug!` while
+  `seek()` returned `true`. Tasks now pass the end on and keep listening,
+  and the run winds down from the sinks up: a sink holds its end while a
+  flushing seek it sent can still come back as a flush
+  (`pipeline/seek_ledger.rs`) — its own, or one a node above it began: a
+  fed demuxer's ACCURATE refinement round is recorded before it leaves
+  (#403). A seek that cannot reach a finished parent, and one a seekable
+  source declines, are named on the bus. Muxers and anything behind an RT
+  bridge still finish at their end.
+- **`PipelineHandle::abort_and_wait()`** (#400): abort, then return once
+  every task has been cancelled and its element dropped — so a device is
+  released before the next run opens it. **`abort()` no longer plays out a
+  sink's queue**: tokio cancels a task only when it next waits, and a sink
+  with buffers in front of it never did until they were gone. A `cut` flag
+  raised before any task is cancelled makes the sink stop where it stands.
+- **Dependencies refreshed** (#399): 51 semver-compatible updates. Held
+  back: `pretty-hex` at 0.4.2 (0.4.3 added a public field `retina` builds
+  as a literal). The `ring` rustls provider is kept, deprecation allowed.
+  `serde_json` is now a dependency of the `zenoh` feature only — nothing
+  else reads JSON.
+- **`parallax-player` opens YouTube addresses** (#395): watch, youtu.be,
+  `/live/`, `/shorts/`, `/embed/` and `@channel/live` go through `yt-dlp`
+  (`PARALLAX_YTDLP` names the program) to `HlsSrc`, with a refresher for
+  the six-hour address. A googlevideo address carries its credentials and
+  the viewer's IP address in the path, so a URL is shown as its host and
+  its file name — a last segment whose extension has a letter in it, so a
+  dotted IP or a version number is not one. That is the library's rule
+  too, public as `elements::redact_url`.
+- **`parallax-player` is driven over MPRIS and by media keys** (#318):
+  `org.mpris.MediaPlayer2(.Player)` — play/pause, stop, next/previous,
+  seek and position, metadata, volume, rate, loop, fullscreen — so the
+  desktop's media controls, a headset and `playerctl` drive it. What
+  arrives off the bus is checked before it is used: a NaN volume or rate
+  is ignored, a position that does not fit is refused, and `xesam:url` is
+  withheld for an address with credentials or a query in it.
+- **`parallax-player` polish** (#325): F11, Ctrl+Q, Home/End, Shift+←/→
+  (one second, frame-accurate) — each chord exactly, so Ctrl+Shift+← is
+  not Shift+←; **Escape no longer closes the window** (q and Ctrl+Q quit);
+  a double-click goes fullscreen without pausing on the way; ↑/↓ over the
+  seek bar change the volume; previous/next buttons; tooltips naming each
+  button's key; an About sheet; a folder opens as its videos in natural
+  order, listed off the window's thread; a snapshot that cannot be written
+  beside its file goes to the pictures directory.
+- **`parallax-player` leaves a stream at once** (#400): a quality change,
+  Next or Stop cuts the old pipeline rather than playing out its queue —
+  it used to wait five seconds with the old stream still audible.
+
 - **`HttpSink` and `WebSocketSink` send a buffer from where it lies** (#381).
   Each copied the payload to have something a client library could own —
   `Bytes::copy_from_slice` for the request body, `to_vec()` for the

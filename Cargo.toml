@@ -90,7 +90,7 @@ winnow = "1"
 # Serialization (zero-copy)
 rkyv = { version = "0.8", features = ["bytecheck"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", optional = true } # zenoh's config overrides
 
 # Buffer utilities
 bytes = "1.9" # `Bytes::from_owner`
@@ -332,7 +332,7 @@ simd-colorspace = ["dep:yuv"]
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]  # HTTP client, source/sink elements
 hls = ["http", "mpeg-ts", "dep:url"]  # HLS client source (HlsSrc); the HLS/DASH sinks need no feature
 websocket = ["tungstenite"]  # WebSocket source/sink elements
-zenoh = ["dep:zenoh", "dep:ciborium"] # Zenoh pub/sub elements
+zenoh = ["dep:zenoh", "dep:ciborium", "dep:serde_json"] # Zenoh pub/sub elements
 zenoh-unstable = ["zenoh", "zenoh/unstable"] # reliability control + matching listeners
 rtp = ["dep:rtp", "dep:rtcp", "dep:webrtc-util"]  # RTP/RTCP elements
 rtsp = ["rtp", "dep:retina", "dep:url", "dep:pretty-hex"]  # RTSP client (includes RTP support)

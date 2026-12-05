@@ -275,8 +275,8 @@ jobs:
       # `mpeg-ts,audio-aac` for `aac-encode`'s sake (#361): the round trip
       # that proves an encoder's AAC decodes out of a transport stream —
       # `tests/ts_aac_tests.rs`'s `encoded` module — needs all three.
-      - run: cargo nextest run --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac
-      - run: cargo clippy --all-targets --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac -- -D warnings
+      - run: cargo nextest run --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac,http
+      - run: cargo clippy --all-targets --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac,http -- -D warnings
 
   # The *degraded* zenoh build (#230): `zenoh` without `zenoh-unstable`.
   #
