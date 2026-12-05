@@ -47,10 +47,9 @@ fn fixture() -> NamedTempFile {
     for frame in 0..FRAMES {
         let pts = ClockTime::from_nanos(frame * 1_000_000_000 / FPS);
         // 4 KB per frame, so the whole fixture (~2 MB) cannot fit in the
-        // pipeline's channel buffers. With a smaller one the source reads the
-        // file to EOS and exits before the seek ever reaches it — the seek
-        // then has nothing to act on, and the test passes or fails on I/O
-        // timing rather than on seeking.
+        // pipeline's channel buffers: the seek is meant to land mid-play.
+        // (A file that fits is read to the end before the seek arrives —
+        // `a_seek_after_the_whole_file_was_read_is_translated_and_lands`.)
         let payload = vec![(frame % 251) as u8; 4096];
         out.extend(
             mux.write_pes(VIDEO_PID, &payload, Some(pts), Some(pts))
@@ -780,4 +779,114 @@ async fn a_stamped_source_does_not_move_the_position() {
         "position {position} is an arrival time"
     );
     handle.stop();
+}
+
+/// #391: a file small enough to sit whole in the pipeline's links is read to
+/// the end, and both the source and the demuxer have passed their end on,
+/// before the seek reaches them. It is still translated and still lands:
+/// neither task has finished while the sink is still playing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_after_the_whole_file_was_read_is_translated_and_lands() {
+    const SHORT: u64 = 50; // two seconds
+    let config = TsMuxConfig::new()
+        .add_track(TsMuxTrack::new(VIDEO_PID, TsMuxStreamType::H264).video())
+        .psi_interval(10)
+        .pcr_interval_ms(40);
+    let mut mux = TsMux::new(config);
+    let mut bytes = Vec::new();
+    for frame in 0..SHORT {
+        let pts = ClockTime::from_nanos(frame * 1_000_000_000 / FPS);
+        let payload = vec![(frame % 251) as u8; 300];
+        bytes.extend(
+            mux.write_pes(VIDEO_PID, &payload, Some(pts), Some(pts))
+                .unwrap(),
+        );
+    }
+    let mut file = NamedTempFile::new().unwrap();
+    std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", FileSrc::new(file.path()).with_chunk_size(20 * 188));
+    let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+    // One buffer and the sink waits inside `consume` until it is pulled.
+    let sink = AppSink::with_max_buffers(1);
+    let pull = sink.handle();
+    let snk = pipeline.add_async_sink("sink", sink);
+    pipeline.link(src, demux).unwrap();
+    pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+    let demuxed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = demuxed.clone();
+    let _ = pipeline.add_probe(
+        parallax::pipeline::probe::PadRef::src(demux),
+        parallax::pipeline::probe::ProbeType::BUFFER,
+        move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            parallax::pipeline::probe::ProbeReturn::Ok
+        },
+    );
+
+    let executor = Executor::with_config(
+        parallax::pipeline::ExecutorConfig::default().with_channel_capacity(128),
+    );
+    let mut handle = executor.start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+
+    // Every access unit but the last demuxed: the file has been read to its
+    // end. (The last leaves with the end itself, in the drain: a video PES
+    // has no length, and only the end of the file says it is complete.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while demuxed.load(std::sync::atomic::Ordering::SeqCst) < SHORT - 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the file was not read: {} demuxed",
+            demuxed.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(handle.seek_time(ClockTime::from_millis(1_200)).await);
+    let mut pts = Vec::new();
+    let reason = loop {
+        match pull.pull_buffer().await {
+            Pulled::Buffer(buffer) => pts.push(buffer.metadata().pts.millis()),
+            Pulled::Flushing | Pulled::Empty => tokio::task::yield_now().await,
+            Pulled::Ended(reason) => break reason,
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), handle.wait())
+        .await
+        .expect("the run winds down")
+        .unwrap();
+
+    let mut time_done = Vec::new();
+    while let Some(msg) = bus.poll() {
+        if let MessageKind::SeekDone { format, .. } = msg.kind
+            && format == SegmentFormat::Time
+        {
+            time_done.push(());
+        }
+    }
+    assert_eq!(time_done.len(), 1, "answered once, in the format asked in");
+    assert!(
+        matches!(reason, parallax::pipeline::EndReason::Eos),
+        "{reason:?}"
+    );
+    assert_eq!(pts.last(), Some(&1_960), "it ends at the end: {pts:?}");
+    // Frames 40 ms apart until the flush caught up with what was queued,
+    // then near the target, then on to the end. Played through, the
+    // cadence never breaks.
+    let jump = pts
+        .windows(2)
+        .position(|w| w[1] != w[0] + 40)
+        .unwrap_or_else(|| panic!("the stream played through: {pts:?}"));
+    let landing = pts[jump + 1];
+    assert!(
+        (1_000..=1_600).contains(&landing),
+        "landed at {landing} ms, not near 1.2 s: {pts:?}"
+    );
+    assert!(
+        pts[jump + 1..].windows(2).all(|w| w[1] == w[0] + 40),
+        "and from there, every frame to the end: {pts:?}"
+    );
 }

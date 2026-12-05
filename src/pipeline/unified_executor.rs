@@ -47,6 +47,7 @@ use crate::pipeline::rt_bridge::AsyncRtBridge;
 use crate::pipeline::rt_scheduler::{
     BoundaryDirection, GraphPartition, RtConfig, RtScheduler, SchedulingMode,
 };
+use crate::pipeline::seek_ledger::{Did, SeekLedger, SeekMarker};
 use crate::pipeline::tracer::TracerRegistry;
 use crate::pipeline::{
     DriverConfig, EndReason, EventReceiver, EventSender, LinkPolicy, NodeId, Pipeline,
@@ -2082,6 +2083,25 @@ impl Executor {
             inbox_tx.insert(node_id, tx);
             inbox_rx.insert(node_id, rx);
         }
+        // #391: one line per node in the seek ledger, with its parents by
+        // line — the same parents its inbox forwards to.
+        let line: HashMap<NodeId, usize> = node_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        let ledger = SeekLedger::new(
+            node_ids
+                .iter()
+                .map(|id| {
+                    pipeline
+                        .parents(*id)
+                        .into_iter()
+                        .filter_map(|(pid, _)| line.get(&pid).copied())
+                        .collect()
+                })
+                .collect(),
+        );
 
         for node_id in node_ids {
             let parents: Vec<(String, tokio::sync::mpsc::UnboundedSender<Event>)> = pipeline
@@ -2098,6 +2118,7 @@ impl Executor {
                 UpstreamHop {
                     rx: inbox_rx.remove(&node_id).expect("inbox created above"),
                     parents,
+                    marker: Some(ledger.marker(line[&node_id])),
                 },
             ));
             let task = self.spawn_node_task(
@@ -2290,6 +2311,7 @@ impl Executor {
                             UpstreamHop {
                                 rx,
                                 parents: Vec::new(),
+                                marker: None,
                             },
                         )
                     }
@@ -2391,6 +2413,7 @@ impl Executor {
                                 UpstreamHop {
                                     rx,
                                     parents: Vec::new(),
+                                    marker: None,
                                 },
                             )
                         }
@@ -3029,6 +3052,83 @@ async fn broadcast_event(branches: &[OutputBranch], event: &Event) {
     broadcast_control(branches, || Message::Event(event.clone())).await;
 }
 
+impl OutputBranch {
+    /// Complete once the consumer on this link has finished — dropped its
+    /// receiver (#391).
+    async fn closed(&self) {
+        match &self.tx {
+            BranchTx::Mpsc(tx) => tx.closed().await,
+            BranchTx::Leaky(tx) => tx.closed().await,
+        }
+    }
+}
+
+/// Complete once every consumer on `branches` has finished.
+///
+/// What a task that has passed the end of the stream on waits for (#391):
+/// until then a seek can still come up through it and a flush back down.
+/// The sinks finish first, and each task that sees its consumers gone
+/// finishes in turn, so the run winds down from the sinks up.
+async fn downstream_gone(branches: &[OutputBranch]) {
+    futures::future::join_all(branches.iter().map(OutputBranch::closed)).await;
+}
+
+/// The next upstream event, or never when there is no inbox. `None` when
+/// the inbox closed: the caller stops listening to it.
+async fn next_upstream(
+    rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Event>>,
+) -> Option<Event> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Whether `event` can restart a producer that has reached its end (#391):
+/// a flushing seek. Without a flush the end already sent downstream would
+/// stand in front of whatever came next.
+fn reopens(event: &Event) -> bool {
+    matches!(event, Event::Seek(seek)
+        if seek.flags.contains(crate::event::SeekFlags::FLUSH)
+            && !seek.flags.contains(crate::event::SeekFlags::INSTANT_RATE_CHANGE))
+}
+
+/// A seek that reaches a producer after its end and cannot restart it: not
+/// flushing, or the pipeline is stopping (#391). Answered in the ledger, so
+/// no sink waits for it, and said on the bus, so nobody else does either.
+fn refuse_after_end(
+    name: &str,
+    event: &Event,
+    marker: Option<&SeekMarker>,
+    last_seek_epoch: &mut u64,
+    bus: &BusHandle,
+    stopping: bool,
+) {
+    let Event::Seek(seek) = event else {
+        return;
+    };
+    // A diamond delivers the same seek once per path; it is refused once.
+    if seek.epoch() <= *last_seek_epoch {
+        return;
+    }
+    *last_seek_epoch = seek.epoch();
+    if let Some(marker) = marker {
+        marker.record(seek.epoch(), Did::Ended);
+    }
+    let why = if stopping {
+        "the pipeline is stopping"
+    } else {
+        "only a flushing seek restarts it"
+    };
+    bus.post_warning(
+        format!(
+            "'{name}' has reached the end of the stream; seek {} ignored: {why}",
+            seek.seqnum()
+        ),
+        None,
+    );
+}
+
 /// The shared fan-out behind [`broadcast_eos`] and [`broadcast_event`].
 ///
 /// `message` is a factory rather than a value because `Message` is not
@@ -3575,6 +3675,11 @@ struct UpstreamHop {
     rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
     /// `(parent name, parent inbox)` — the async-spawned upstream peers.
     parents: Vec<(String, tokio::sync::mpsc::UnboundedSender<Event>)>,
+    /// This node's line in the pipeline's [`SeekLedger`] (#391): what it
+    /// did with each seek, for a sink deciding whether the end of the
+    /// stream it holds is the end. Dropped with the task, which tells the
+    /// ledger the node has finished. `None` off the hop-by-hop route.
+    marker: Option<SeekMarker>,
 }
 
 /// A seek this task converted into another format and forwarded upstream
@@ -3643,17 +3748,37 @@ enum Incoming {
     Data(Option<Message>),
 }
 
+/// How long a sink holds the end of the stream for a seek that has not
+/// been answered (#391). The ledger says when to stop holding; this is only
+/// the guard against a seek nobody will ever answer for a reason the ledger
+/// cannot see — a run should end late rather than never.
+const HOLD_BACKSTOP: Duration = Duration::from_secs(10);
+
 /// Forward an event to every parent inbox (unbounded: never blocks).
+///
+/// A parent that has finished has dropped its inbox. For a seek that is
+/// news the application must get (#391): it was accepted, and part of the
+/// pipeline it was meant for is no longer there to perform it.
 fn forward_to_parents(
     parents: &[(String, tokio::sync::mpsc::UnboundedSender<Event>)],
     event: &Event,
+    bus: &BusHandle,
 ) {
     for (parent, tx) in parents {
         if tx.send(event.clone()).is_err() {
-            tracing::debug!(
-                "parent '{parent}' is gone; upstream {} dropped",
-                event.name()
-            );
+            match event {
+                Event::Seek(seek) => bus.post_warning(
+                    format!(
+                        "seek {} did not reach '{parent}': it has finished",
+                        seek.seqnum()
+                    ),
+                    None,
+                ),
+                _ => tracing::debug!(
+                    "parent '{parent}' is gone; upstream {} dropped",
+                    event.name()
+                ),
+            }
         }
     }
 }
@@ -3697,11 +3822,20 @@ async fn handle_upstream_hop(
     own_epoch: &AtomicU64,
     bus: &BusHandle,
     parents: &[(String, tokio::sync::mpsc::UnboundedSender<Event>)],
+    marker: Option<&SeekMarker>,
     last_seek_epoch: &mut u64,
     warn_unhandled_seek: bool,
     pending_translation: &mut Option<PendingTranslation>,
     tracker: Option<&mut SegmentTracker>,
 ) -> HopOutcome {
+    // What this node did with a seek, for the ledger (#391) — said before
+    // the seek goes on, so no parent has seen what this node has not said
+    // it sent.
+    let record = |did: Did| {
+        if let (Event::Seek(seek), Some(marker)) = (event, marker) {
+            marker.record(seek.epoch(), did);
+        }
+    };
     if let Event::Seek(seek) = event {
         // Ordered by epoch, not seqnum (#173): a refinement round shares its
         // seek's seqnum but must pass this guard, while a diamond's duplicate
@@ -3717,19 +3851,23 @@ async fn handle_upstream_hop(
     }
 
     match probe_registry.invoke_event(src_pad, event, false) {
-        ProbeReturn::Drop | ProbeReturn::Handled => return HopOutcome::NONE,
+        ProbeReturn::Drop | ProbeReturn::Handled => {
+            record(Did::Ended);
+            return HopOutcome::NONE;
+        }
         _ => {}
     }
 
     let result = element.handle_upstream_event(event);
     let Event::Seek(seek) = event else {
         match &result {
-            EventResult::NotHandled => forward_to_parents(parents, event),
-            EventResult::Forward(translated) => forward_to_parents(parents, translated),
+            EventResult::NotHandled => forward_to_parents(parents, event, bus),
+            EventResult::Forward(translated) => forward_to_parents(parents, translated, bus),
             _ => {}
         }
         return HopOutcome::NONE;
     };
+    let flushing = |seek: &SeekEvent| seek.flags.contains(crate::event::SeekFlags::FLUSH);
 
     // Instant rate change (#165): sink-terminated. The element either
     // applied the new rate to its own mapping (Handled) or has no pacing to
@@ -3741,6 +3879,7 @@ async fn handle_upstream_hop(
         .flags
         .contains(crate::event::SeekFlags::INSTANT_RATE_CHANGE)
     {
+        record(Did::Ended);
         match result {
             EventResult::Handled { .. } => {
                 bus.post(crate::pipeline::bus::MessageKind::SeekDone {
@@ -3761,6 +3900,11 @@ async fn handle_upstream_hop(
 
     match result {
         EventResult::Handled { position: landing } => {
+            record(if flushing(seek) {
+                Did::Flushed
+            } else {
+                Did::Ended
+            });
             // Src-pad probes see each emitted event, mirroring how buffers are
             // probed on the pad that emits them; Drop/Handled suppresses it.
             let emit = |event: Event| match probe_registry.invoke_event(src_pad, &event, true) {
@@ -3926,6 +4070,7 @@ async fn handle_upstream_hop(
         }
         EventResult::Forward(translated) => {
             if parents.is_empty() {
+                record(Did::Ended);
                 bus.post_warning(
                     format!("'{name}' translated a seek but has no upstream peer"),
                     None,
@@ -3937,8 +4082,15 @@ async fn handle_upstream_hop(
             // idempotence and SeekDone correlation, so it is a bug in the
             // element rather than a policy to honour.
             match &*translated {
-                Event::Seek(t) if t.seqnum() == seek.seqnum() => {}
+                Event::Seek(t) if t.seqnum() == seek.seqnum() => {
+                    record(if flushing(t) {
+                        Did::Forwarded(t.epoch())
+                    } else {
+                        Did::Ended
+                    });
+                }
                 other => {
+                    record(Did::Ended);
                     bus.post_warning(
                         format!(
                             "'{name}' replaced seek {} with an unrelated {} — dropped",
@@ -3980,7 +4132,7 @@ async fn handle_upstream_hop(
             // source runs all of that when it handles the derived seek, and
             // because `derive` kept the seqnum, `fetch_max` reaches exactly
             // the same value it otherwise would.
-            forward_to_parents(parents, &translated);
+            forward_to_parents(parents, &translated, bus);
             HopOutcome::NONE
         }
         EventResult::NotHandled if !parents.is_empty() => {
@@ -3998,23 +4150,39 @@ async fn handle_upstream_hop(
             {
                 *pending_translation = None;
             }
+            record(if flushing(seek) {
+                Did::Forwarded(seek.epoch())
+            } else {
+                Did::Ended
+            });
             // Not ours — keep it travelling toward the sources.
-            forward_to_parents(parents, event);
+            forward_to_parents(parents, event, bus);
             HopOutcome::NONE
         }
         EventResult::NotHandled => {
+            record(Did::Ended);
             // End of the route. Only warn when this element claimed
             // seekability at start — an unseekable source in a mixed graph
             // legitimately declines.
             if warn_unhandled_seek {
-                bus.post_warning(format!("source '{name}' cannot seek; seek ignored"), None);
+                bus.post_warning(
+                    format!(
+                        "source '{name}' cannot seek; seek {} ignored",
+                        seek.seqnum()
+                    ),
+                    None,
+                );
             } else {
                 tracing::debug!("'{name}': seek {} reached an unseekable end", seek.seqnum());
             }
             HopOutcome::NONE
         }
         EventResult::Error => {
-            bus.post_warning(format!("source '{name}': seek failed"), None);
+            record(Did::Ended);
+            bus.post_warning(
+                format!("source '{name}': seek {} failed", seek.seqnum()),
+                None,
+            );
             HopOutcome::NONE
         }
     }
@@ -4120,6 +4288,7 @@ fn spawn_source_task(
                     &own_epoch,
                     &bus,
                     &upstream.parents,
+                    upstream.marker.as_ref(),
                     &mut last_seek_epoch,
                     warn_unhandled_seek,
                     &mut pending_translation,
@@ -4145,6 +4314,7 @@ fn spawn_source_task(
                         &own_epoch,
                         &bus,
                         &upstream.parents,
+                        upstream.marker.as_ref(),
                         &mut last_seek_epoch,
                         warn_unhandled_seek,
                         &mut pending_translation,
@@ -4255,6 +4425,64 @@ fn spawn_source_task(
                     for bridge in &output_bridges {
                         bridge.signal_eos();
                     }
+                    // #391: the end of the stream is not the end of the run.
+                    // A seek asked for while the stream was still playing
+                    // can reach this task after its end has left — the two
+                    // pass each other on the way — and it has to land: so
+                    // wait for one until everything downstream has finished.
+                    // (Not across an RT bridge, which carries no events.)
+                    if upstream.marker.is_none() || !output_bridges.is_empty() {
+                        break;
+                    }
+                    let reopened = loop {
+                        let event = tokio::select! {
+                            biased;
+                            event = upstream.rx.recv() => event,
+                            () = downstream_gone(&outputs) => break false,
+                        };
+                        let Some(event) = event else {
+                            downstream_gone(&outputs).await;
+                            break false;
+                        };
+                        let stopping = stop.load(Ordering::Acquire);
+                        if stopping || !reopens(&event) {
+                            refuse_after_end(
+                                &name,
+                                &event,
+                                upstream.marker.as_ref(),
+                                &mut last_seek_epoch,
+                                &bus,
+                                stopping,
+                            );
+                            continue;
+                        }
+                        let outcome = handle_upstream_hop(
+                            &name,
+                            &mut element,
+                            &event,
+                            &outputs,
+                            &src_pad,
+                            &probe_registry,
+                            &own_epoch,
+                            &bus,
+                            &upstream.parents,
+                            upstream.marker.as_ref(),
+                            &mut last_seek_epoch,
+                            warn_unhandled_seek,
+                            &mut pending_translation,
+                            Some(&mut segment_tracker),
+                        )
+                        .await;
+                        segment_sent |= outcome.segment_emitted;
+                        track_segment_seek(&outcome, &mut segment_seek);
+                        if outcome.handled_seek.is_some() {
+                            break true;
+                        }
+                    };
+                    if reopened {
+                        tracing::info!("source '{name}': a seek after the end restarts it");
+                        continue;
+                    }
                     break;
                 }
                 // #191: cooperative shutdown ends the stream cleanly.
@@ -4353,7 +4581,14 @@ fn spawn_sink_task(
         sink_pad: &crate::pipeline::probe::PadRef,
         position: &AtomicU64,
         map: &mut PositionMap,
+        answered: &mut u64,
     ) {
+        // The newest seek whose flush has reached this sink (#391), before
+        // any probe can swallow the event: the ledger asks about the flush
+        // having *arrived*, not about the element having seen it.
+        if let Event::FlushStop(stop) = &event {
+            *answered = (*answered).max(stop.epoch);
+        }
         match probe_registry.invoke_event(sink_pad, &event, true) {
             ProbeReturn::Drop | ProbeReturn::Handled => return,
             _ => {}
@@ -4399,9 +4634,9 @@ fn spawn_sink_task(
         if let Some(mut rx) = inputs.into_iter().next() {
             // Split the hop: tokio recv needs `&mut rx` while the parents
             // list stays shared with the handler calls.
-            let (mut up_rx, up_parents) = match upstream {
-                Some(hop) => (Some(hop.rx), hop.parents),
-                None => (None, Vec::new()),
+            let (mut up_rx, up_parents, up_marker) = match upstream {
+                Some(hop) => (Some(hop.rx), hop.parents, hop.marker),
+                None => (None, Vec::new(), None),
             };
             let mut last_seek_epoch: u64 = 0;
             // Reverse playback (#165) and the stream-time shift (#346), from
@@ -4411,6 +4646,10 @@ fn spawn_sink_task(
             // format and forwards it upstream; cleared when the completion is
             // reported in the format the application asked in.
             let mut pending_translation: Option<PendingTranslation> = None;
+            // #391: the newest seek epoch whose flush has arrived, and a
+            // message taken while holding the end, to go round again.
+            let mut answered: u64 = 0;
+            let mut replay: Option<Message> = None;
             // Standard path: read from the link channel
             loop {
                 // Runtime pause (#156). Gating only the producers leaves the
@@ -4427,7 +4666,9 @@ fn spawn_sink_task(
                 // A sink parked in `recv()` on an idle channel sees the gate
                 // only with the next message; during playback the channel is
                 // never idle, and an idle sink has nothing to silence.
-                let msg = if *pause_rx.borrow() {
+                let msg = if let Some(msg) = replay.take() {
+                    Some(msg)
+                } else if *pause_rx.borrow() {
                     let _ = element.handle_downstream_event(Event::Pause);
                     let mut stashed: Option<Message> = None;
                     while *pause_rx.borrow() {
@@ -4446,6 +4687,7 @@ fn spawn_sink_task(
                                     &own_epoch,
                                     &bus,
                                     &up_parents,
+                                    up_marker.as_ref(),
                                     &mut last_seek_epoch,
                                     false,
                                     &mut pending_translation,
@@ -4482,6 +4724,7 @@ fn spawn_sink_task(
                                     &sink_pad,
                                     &position,
                                     &mut position_map,
+                                    &mut answered,
                                 );
                             }
                             Ok(terminal) => stashed = Some(terminal),
@@ -4527,6 +4770,7 @@ fn spawn_sink_task(
                                 &own_epoch,
                                 &bus,
                                 &up_parents,
+                                up_marker.as_ref(),
                                 &mut last_seek_epoch,
                                 false,
                                 &mut pending_translation,
@@ -4622,7 +4866,7 @@ fn spawn_sink_task(
                                     event.name()
                                 );
                             } else {
-                                forward_to_parents(&up_parents, &event);
+                                forward_to_parents(&up_parents, &event, &bus);
                             }
                         }
                     }
@@ -4634,9 +4878,77 @@ fn spawn_sink_task(
                             &sink_pad,
                             &position,
                             &mut position_map,
+                            &mut answered,
                         );
                     }
                     Some(Message::Eos) => {
+                        // #391: a flushing seek this sink sent upstream may
+                        // still come back as a flush — the seek and the end
+                        // passed each other on the way, and the source
+                        // that took the seek is restarting. Until the
+                        // ledger says it will not, this end is not the end.
+                        if let Some(marker) = up_marker.as_ref()
+                            && marker.awaits_flush(answered)
+                        {
+                            tracing::debug!(
+                                "sink '{name}': holding the end of the stream for a seek"
+                            );
+                            let backstop = tokio::time::sleep(HOLD_BACKSTOP);
+                            tokio::pin!(backstop);
+                            let resumed = loop {
+                                let changed = marker.changed();
+                                if !marker.awaits_flush(answered) {
+                                    break None;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    event = next_upstream(&mut up_rx) => match event {
+                                        Some(event) => {
+                                            let _ = handle_upstream_hop(
+                                                &name,
+                                                &mut element,
+                                                &event,
+                                                &[],
+                                                &sink_pad,
+                                                &probe_registry,
+                                                &own_epoch,
+                                                &bus,
+                                                &up_parents,
+                                                up_marker.as_ref(),
+                                                &mut last_seek_epoch,
+                                                false,
+                                                &mut pending_translation,
+                                                None,
+                                            )
+                                            .await;
+                                        }
+                                        None => up_rx = None,
+                                    },
+                                    msg = rx.recv() => match msg {
+                                        Some(Message::Eos) => {}
+                                        // The flush, as a rule: whatever it
+                                        // is, the run goes on with it.
+                                        other => break other,
+                                    },
+                                    () = changed => {}
+                                    () = &mut backstop => {
+                                        bus.post_warning(
+                                            format!(
+                                                "sink '{name}': a seek sent before the end \
+                                                 of the stream was not answered in {}s; ending",
+                                                HOLD_BACKSTOP.as_secs()
+                                            ),
+                                            None,
+                                        );
+                                        break None;
+                                    }
+                                }
+                            };
+                            if let Some(msg) = resumed {
+                                replay = Some(msg);
+                                continue;
+                            }
+                        }
                         tracing::debug!("sink '{}': EOS after {}", name, count);
                         // Deliver EOS to the element so sinks with external
                         // consumers (AppSink) can unblock them.
@@ -4851,15 +5163,17 @@ fn spawn_transform_task(
             let mut in_epoch: u64 = 0;
             // Split the hop: tokio recv needs `&mut rx` while the parents
             // list stays shared with the handler calls.
-            let (mut up_rx, up_parents) = match upstream {
-                Some(hop) => (Some(hop.rx), hop.parents),
-                None => (None, Vec::new()),
+            let (mut up_rx, up_parents, up_marker) = match upstream {
+                Some(hop) => (Some(hop.rx), hop.parents, hop.marker),
+                None => (None, Vec::new(), None),
             };
             let mut last_seek_epoch: u64 = 0;
             // #163 phase B: set when this element converts a seek into another
             // format and forwards it upstream; cleared when the completion is
             // reported in the format the application asked in.
             let mut pending_translation: Option<PendingTranslation> = None;
+            // #391: what reopened a stream that had ended, to go round again.
+            let mut replay: Option<Message> = None;
             // Standard path: read from the link channel
             loop {
                 tracing::trace!("transform '{}': waiting for input", name);
@@ -4867,7 +5181,9 @@ fn spawn_transform_task(
                 // this element may handle them (running the flush trio from
                 // its own loop, preserving the epoch discipline) or forward
                 // them toward the sources.
-                let data = if up_rx.is_some() {
+                let data = if let Some(msg) = replay.take() {
+                    Some(msg)
+                } else if up_rx.is_some() {
                     // `biased` polls the inbox first so control outruns queued
                     // data; both receives are cancel-safe, so the losing
                     // branch simply resumes next iteration.
@@ -4891,6 +5207,7 @@ fn spawn_transform_task(
                                 &own_epoch,
                                 &bus,
                                 &up_parents,
+                                up_marker.as_ref(),
                                 &mut last_seek_epoch,
                                 false,
                                 &mut pending_translation,
@@ -5077,7 +5394,50 @@ fn spawn_transform_task(
                             }
                         }
                         send_eos(&outputs, &output_bridges).await;
-                        break;
+                        // #391: see spawn_source_task's end. A seek can
+                        // still come up through here and a flush back down.
+                        if up_marker.is_none() || !output_bridges.is_empty() {
+                            break;
+                        }
+                        let resumed = loop {
+                            tokio::select! {
+                                biased;
+                                event = next_upstream(&mut up_rx) => match event {
+                                    Some(event) => {
+                                        let _ = handle_upstream_hop(
+                                            &name,
+                                            &mut element,
+                                            &event,
+                                            &outputs,
+                                            &src_pad,
+                                            &probe_registry,
+                                            &own_epoch,
+                                            &bus,
+                                            &up_parents,
+                                            up_marker.as_ref(),
+                                            &mut last_seek_epoch,
+                                            false,
+                                            &mut pending_translation,
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    None => up_rx = None,
+                                },
+                                msg = rx.recv() => match msg {
+                                    Some(Message::Eos) => {}
+                                    other => break other,
+                                },
+                                () = downstream_gone(&outputs) => break None,
+                            }
+                        };
+                        match resumed {
+                            Some(msg) => {
+                                replay = Some(msg);
+                                continue;
+                            }
+                            None => break,
+                        }
                     }
                     None => {
                         send_eos(&outputs, &output_bridges).await;
@@ -5458,14 +5818,18 @@ fn spawn_demuxer_task(
             // Same input-epoch rule as spawn_transform_task: outputs carry the
             // epoch of the input they came from.
             let mut in_epoch: u64 = 0;
-            let (mut up_rx, up_parents) = match upstream {
-                Some(hop) => (Some(hop.rx), hop.parents),
-                None => (None, Vec::new()),
+            let (mut up_rx, up_parents, up_marker) = match upstream {
+                Some(hop) => (Some(hop.rx), hop.parents, hop.marker),
+                None => (None, Vec::new(), None),
             };
+            // #391: what reopened a stream that had ended, to go round again.
+            let mut replay: Option<Message> = None;
             loop {
                 // Upstream events from downstream take priority (#163):
                 // handle or forward them between data messages.
-                let data = if up_rx.is_some() {
+                let data = if let Some(msg) = replay.take() {
+                    Some(msg)
+                } else if up_rx.is_some() {
                     // `biased` polls the inbox first so control outruns queued
                     // data; both receives are cancel-safe, so the losing
                     // branch simply resumes next iteration.
@@ -5489,6 +5853,7 @@ fn spawn_demuxer_task(
                                 &own_epoch,
                                 &bus,
                                 &up_parents,
+                                up_marker.as_ref(),
                                 &mut last_seek_epoch,
                                 warn_unhandled_seek,
                                 &mut pending_translation,
@@ -5564,7 +5929,7 @@ fn spawn_demuxer_task(
                                     name,
                                     event.name()
                                 );
-                                forward_to_parents(&up_parents, &event);
+                                forward_to_parents(&up_parents, &event, &bus);
                                 true
                             }
                             Some(event) => {
@@ -5811,7 +6176,7 @@ fn spawn_demuxer_task(
                         }
                         break;
                     }
-                    Some(Message::Eos) | None => {
+                    ended @ (Some(Message::Eos) | None) => {
                         // Drain the demuxer through the routed path
                         // (process_demux(None) → Demuxer::produce), so a
                         // trailing partial frame keeps its pad — the old
@@ -5893,7 +6258,50 @@ fn spawn_demuxer_task(
                         for branches in outputs_by_pad.values() {
                             broadcast_eos(branches).await;
                         }
-                        break;
+                        // #391: see spawn_source_task's end. (A closed input
+                        // is not an end anyone can seek back from.)
+                        if ended.is_none() || up_marker.is_none() {
+                            break;
+                        }
+                        let resumed = loop {
+                            tokio::select! {
+                                biased;
+                                event = next_upstream(&mut up_rx) => match event {
+                                    Some(event) => {
+                                        let _ = handle_upstream_hop(
+                                            &name,
+                                            &mut element,
+                                            &event,
+                                            &all_branches,
+                                            &src_pad,
+                                            &probe_registry,
+                                            &own_epoch,
+                                            &bus,
+                                            &up_parents,
+                                            up_marker.as_ref(),
+                                            &mut last_seek_epoch,
+                                            warn_unhandled_seek,
+                                            &mut pending_translation,
+                                            Some(&mut segment_tracker),
+                                        )
+                                        .await;
+                                    }
+                                    None => up_rx = None,
+                                },
+                                msg = rx.recv() => match msg {
+                                    Some(Message::Eos) => {}
+                                    other => break other,
+                                },
+                                () = downstream_gone(&all_branches) => break None,
+                            }
+                        };
+                        match resumed {
+                            Some(msg) => {
+                                replay = Some(msg);
+                                continue;
+                            }
+                            None => break,
+                        }
                     }
                 }
             }
@@ -5925,6 +6333,7 @@ fn spawn_demuxer_task(
                             &own_epoch,
                             &bus,
                             &hop.parents,
+                            hop.marker.as_ref(),
                             &mut last_seek_epoch,
                             warn_unhandled_seek,
                             &mut pending_translation,
@@ -5961,6 +6370,7 @@ fn spawn_demuxer_task(
                                 &own_epoch,
                                 &bus,
                                 &hop.parents,
+                                hop.marker.as_ref(),
                                 &mut last_seek_epoch,
                                 warn_unhandled_seek,
                                 &mut pending_translation,
@@ -6087,6 +6497,62 @@ fn spawn_demuxer_task(
                         for branches in outputs_by_pad.values() {
                             broadcast_eos(branches).await;
                         }
+                        // #391: see spawn_source_task's end.
+                        let Some(hop) = upstream.as_mut().filter(|hop| hop.marker.is_some()) else {
+                            break;
+                        };
+                        let reopened = loop {
+                            let event = tokio::select! {
+                                biased;
+                                event = hop.rx.recv() => event,
+                                () = downstream_gone(&all_branches) => break false,
+                            };
+                            let Some(event) = event else {
+                                downstream_gone(&all_branches).await;
+                                break false;
+                            };
+                            let stopping = stop.load(Ordering::Acquire);
+                            if stopping || !reopens(&event) {
+                                refuse_after_end(
+                                    &name,
+                                    &event,
+                                    hop.marker.as_ref(),
+                                    &mut last_seek_epoch,
+                                    &bus,
+                                    stopping,
+                                );
+                                continue;
+                            }
+                            let outcome = handle_upstream_hop(
+                                &name,
+                                &mut element,
+                                &event,
+                                &all_branches,
+                                &src_pad,
+                                &probe_registry,
+                                &own_epoch,
+                                &bus,
+                                &hop.parents,
+                                hop.marker.as_ref(),
+                                &mut last_seek_epoch,
+                                warn_unhandled_seek,
+                                &mut pending_translation,
+                                Some(&mut segment_tracker),
+                            )
+                            .await;
+                            if outcome.segment_emitted {
+                                segment_pads.extend(outputs_by_pad.keys().cloned());
+                                node_origin = None;
+                            }
+                            track_segment_seek(&outcome, &mut segment_seek);
+                            if outcome.handled_seek.is_some() {
+                                break true;
+                            }
+                        };
+                        if reopened {
+                            tracing::info!("demuxer '{name}': a seek after the end restarts it");
+                            continue;
+                        }
                         break;
                     }
                     // #191: cooperative shutdown ends the stream cleanly.
@@ -6168,9 +6634,9 @@ fn spawn_muxer_task(
         // interleaves all of them.
         let mut in_epoch: u64 = 0;
 
-        let (mut up_rx, up_parents) = match upstream {
-            Some(hop) => (Some(hop.rx), hop.parents),
-            None => (None, Vec::new()),
+        let (mut up_rx, up_parents, up_marker) = match upstream {
+            Some(hop) => (Some(hop.rx), hop.parents, hop.marker),
+            None => (None, Vec::new(), None),
         };
         let mut last_seek_epoch: u64 = 0;
         // #163 phase B: set when this element converts a seek into another
@@ -6206,6 +6672,7 @@ fn spawn_muxer_task(
                         &own_epoch,
                         &bus,
                         &up_parents,
+                        up_marker.as_ref(),
                         &mut last_seek_epoch,
                         false,
                         &mut pending_translation,
