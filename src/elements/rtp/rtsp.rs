@@ -69,6 +69,9 @@
 //! }
 //! ```
 
+// Held for retina, not used: see the `pretty-hex` pin in Cargo.toml.
+use pretty_hex as _;
+
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
 use crate::element::ProduceResult;

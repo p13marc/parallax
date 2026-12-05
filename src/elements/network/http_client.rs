@@ -129,6 +129,13 @@ impl HttpClientBuilder {
 
 /// The rustls configuration: `ring`, Mozilla's roots, HTTP/2 then HTTP/1.1.
 fn tls_config() -> Result<rustls::ClientConfig> {
+    // rustls 0.23.48 deprecates its `ring` provider: ring has no
+    // post-quantum key exchange, and aws-lc-rs, the provider that has one,
+    // is what rustls now recommends. It is not used here: it needs cmake
+    // to build and carries a licence `deny.toml` does not accept. Moving
+    // to it, or to a ring that grows ML-KEM, is a decision of its own;
+    // until then this is a choice, stated, rather than a warning.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),

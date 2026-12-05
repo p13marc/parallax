@@ -151,6 +151,12 @@ webrtc-util = { version = "0.17", optional = true }
 
 # RTSP client (optional)
 retina = { version = "0.4", optional = true }
+# Not used here: held for retina. 0.4.22 builds `pretty_hex::HexConfig` as a
+# struct literal, and pretty-hex 0.4.3 added a public field to it — a semver
+# break in a patch release. Pinned in the manifest, not only in Cargo.lock,
+# because a library's lockfile is not published: every user enabling `rtsp`
+# would resolve 0.4.3 and fail to build retina. Drop it when retina follows.
+pretty-hex = { version = "=0.4.2", optional = true }
 url = { version = "2", optional = true }
 
 # MPEG-TS demuxer (optional)
@@ -327,7 +333,7 @@ websocket = ["tungstenite"]  # WebSocket source/sink elements
 zenoh = ["dep:zenoh", "dep:ciborium"] # Zenoh pub/sub elements
 zenoh-unstable = ["zenoh", "zenoh/unstable"] # reliability control + matching listeners
 rtp = ["dep:rtp", "dep:rtcp", "dep:webrtc-util"]  # RTP/RTCP elements
-rtsp = ["rtp", "dep:retina", "dep:url"]  # RTSP client (includes RTP support)
+rtsp = ["rtp", "dep:retina", "dep:url", "dep:pretty-hex"]  # RTSP client (includes RTP support)
 mpeg-ts = ["dep:mpeg2ts-reader"]  # MPEG-TS demuxer
 mkv-demux = ["dep:matroska-demuxer"]  # Matroska/WebM container demuxer
 mp4-demux = ["dep:mp4"]  # MP4/MOV container demuxer

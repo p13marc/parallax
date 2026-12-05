@@ -96,7 +96,7 @@ jobs:
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - run: cargo nextest run
@@ -158,7 +158,7 @@ jobs:
         with:
           key: libcamera
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       # `libcamera,hotplug` rather than `libcamera` alone: the device monitor
@@ -192,7 +192,7 @@ jobs:
         with:
           key: vulkan
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       # Most of what `vulkan-video` gates is CPU-only and testable without a
@@ -224,7 +224,7 @@ jobs:
       # only to run. And the combined build is not a superset in practice — a
       # module that loses its cfg gate compiles here and breaks the
       # `display`-alone build below, which has happened.
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       # The tests run headless — the display elements' unit tests are pure
@@ -258,7 +258,7 @@ jobs:
         with:
           key: feature-gates
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       # `eac3,audio-flac,audio-mp3,cli,macros` are pure Rust and were compiled
@@ -297,7 +297,7 @@ jobs:
         with:
           key: zenoh-degraded
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - run: cargo nextest run --features zenoh
@@ -318,7 +318,7 @@ jobs:
         with:
           key: vaapi
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - run: cargo nextest run --features vaapi,mkv-demux,mp4-demux,vpx,h264
@@ -341,7 +341,7 @@ jobs:
         with:
           key: simd
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - run: cargo nextest run --features simd-colorspace
@@ -368,7 +368,7 @@ jobs:
         with:
           key: codec-libs
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - run: cargo nextest run --features "$MEDIA_FEATURES,vpx,av1-decode,av1-encode,opus,h264"
@@ -502,7 +502,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       # the docker cargo-deny action cannot see deny.toml -> install directly
-      - uses: https://github.com/taiki-e/install-action@v2.90.8
+      - uses: https://github.com/taiki-e/install-action@v2.90.11
         with:
           tool: cargo-deny
       - run: cargo deny check
