@@ -184,6 +184,39 @@ pub fn shortcuts<'a>() -> Element<'a, Message> {
     .into()
 }
 
+/// About the player (#325): what it is, which version, under what licence,
+/// and whose icons.
+pub fn about<'a>() -> Element<'a, Message> {
+    let line = |s: &'a str| text(s).size(13).color(style::white(0.85));
+    container(
+        column![
+            row![
+                style::icon(&icons::INFO, 20.0, iced::Color::WHITE),
+                text("Parallax Player")
+                    .size(16)
+                    .font(BOLD)
+                    .width(Length::Fill),
+                button(style::icon(&icons::CLOSE, 16.0, iced::Color::WHITE))
+                    .on_press(Message::ToggleAbout)
+                    .padding(4)
+                    .style(style::osd_button(1.0, false)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(13),
+            line(env!("CARGO_PKG_DESCRIPTION")),
+            line(concat!("Licence: ", env!("CARGO_PKG_LICENSE"))),
+            line("Icons: Material Symbols by Google, under the Apache License 2.0",),
+            line(env!("CARGO_PKG_REPOSITORY")),
+        ]
+        .spacing(6),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(style::panel)
+    .into()
+}
+
 /// What the pipeline is actually doing. Toggled with `i`, or the main menu.
 ///
 /// Everything here is read from something that already existed — the mailbox

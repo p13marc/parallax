@@ -11,6 +11,7 @@
 mod dialog;
 mod dnd;
 mod engine;
+mod folder;
 mod headless;
 mod inhibit;
 mod instance;
@@ -47,6 +48,11 @@ use parallax::video::FrameMailbox;
 
 use engine::{Engine, HwDec, Options, Probed, SourceDescription};
 use playlist::Playlist;
+
+/// How long a press on the picture waits to be sure it is not the first
+/// half of a double-click — Iced's own interval, which decides what a
+/// double-click is.
+const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 
 /// Long enough to swallow a held arrow key's repeats, short enough that a
 /// single press still feels immediate.
@@ -254,6 +260,13 @@ fn give_up(failures: usize, entries: usize) -> bool {
     entries > 1 && failures >= entries
 }
 
+/// `Home` or `End`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Start,
+    End,
+}
+
 /// Subtitle files apart from everything else. Only a file can be one.
 fn split_subtitles(items: Vec<Location>) -> (Vec<PathBuf>, Vec<Location>) {
     let mut subtitles = Vec::new();
@@ -284,6 +297,20 @@ impl ProbeCell {
     fn take(&self) -> Option<Result<Probed, String>> {
         self.0.lock().ok()?.take()
     }
+}
+
+/// List the folders among what was opened on a blocking thread, then go on
+/// with `then` (#325). `seq` orders the answers, which come back in the
+/// order they finish.
+fn list(items: Vec<Location>, then: Then, seq: u64) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || folder::expand(items))
+                .await
+                .map_err(|e| format!("listing what was opened failed: {e}"))
+        },
+        move |listed| Message::Listed(then, seq, listed),
+    )
 }
 
 /// Read a file — or open an address — for what it contains, off the
@@ -692,6 +719,15 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What to do with what was opened once its folders are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    /// Play the first of it now (`Open`).
+    Play,
+    /// Queue it, playing the first only if nothing is (`Enqueue`).
+    Queue,
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     /// The periodic re-read of position, drops and the bus.
@@ -707,6 +743,9 @@ enum Message {
     /// Add files to the playlist and play the first of them now — what
     /// "Open…" and a drop mean, whatever is already playing.
     Open(Vec<Location>),
+    /// What `Open` or `Enqueue` was given, its folders listed on a blocking
+    /// thread (#325), with the number `list` was given.
+    Listed(Then, u64, Result<folder::Listed, String>),
     /// Play the playlist entry at this index.
     PlayIndex(usize),
     /// Drop the playlist entry at this index.
@@ -736,6 +775,12 @@ enum Message {
     TogglePause,
     /// Seek by a number of seconds, relative to where the transport is headed.
     SeekBy(i64),
+    /// Seek by a number of seconds and land on the very frame (Shift+←/→):
+    /// a small step would otherwise snap back to the keyframe it started
+    /// from (#325).
+    SeekFine(i64),
+    /// To the start of the file (`Home`) or its end (`End`).
+    JumpTo(Edge),
     /// Step by a number of frames, pausing first.
     StepBy(i32),
     /// Seek to a fraction of the duration — the scrubber.
@@ -750,8 +795,18 @@ enum Message {
     ToggleMute,
     /// Enter or leave fullscreen.
     ToggleFullscreen,
-    /// Leave fullscreen, or quit.
+    /// Close the nearest thing: a menu, a sheet, fullscreen.
     Escape,
+    /// A press on the picture. It is a pause only once it is known not to be
+    /// the first half of a double-click (#325).
+    VideoPressed,
+    /// The double-click interval passed since press `n` with no second
+    /// press: it was a click.
+    ClickSettled(u64),
+    /// A double-click on the picture.
+    VideoDoubleClicked,
+    /// Show or hide the About sheet.
+    ToggleAbout,
     /// Ask the desktop for files to play.
     OpenDialog,
     /// The desktop could not be asked, and why.
@@ -959,6 +1014,16 @@ struct Player {
     show_stats: bool,
     /// Whether the keyboard shortcuts are on screen.
     show_shortcuts: bool,
+    /// Whether the About sheet is up.
+    show_about: bool,
+    /// How many listings of what was opened have been asked for, and the
+    /// newest of them that has played (#325).
+    listings: u64,
+    played_listing: u64,
+    /// The newest press on the picture, while it may still become a
+    /// double-click; and how many there have been, to tell them apart.
+    pending_click: Option<u64>,
+    clicks: u64,
     /// When the user last did anything, for the auto-hiding controls.
     last_activity: Instant,
     /// The chrome's fade. Its target is `chrome_shown`.
@@ -1063,6 +1128,11 @@ impl Player {
             fullscreen: false,
             show_stats: false,
             show_shortcuts: false,
+            show_about: false,
+            listings: 0,
+            played_listing: 0,
+            pending_click: None,
+            clicks: 0,
             last_activity: Instant::now(),
             chrome: Animation::new(true).duration(CHROME_FADE),
             chrome_shown: true,
@@ -1657,49 +1727,50 @@ impl Player {
         if self.resume_offer.is_some()
             && matches!(
                 message,
-                Message::SeekBy(_) | Message::SeekTo(_) | Message::StepBy(_)
+                Message::SeekBy(_)
+                    | Message::SeekFine(_)
+                    | Message::JumpTo(_)
+                    | Message::SeekTo(_)
+                    | Message::StepBy(_)
             )
         {
             self.resume_offer = None;
         }
         match message {
-            Message::Enqueue(paths) => {
+            Message::Enqueue(items) => {
                 self.activity();
                 // A drop ends the drag: no separate "left" event follows it.
                 self.drop_hover = false;
-                let (subtitles, films) = split_subtitles(paths);
-                let first = self.playlist.extend(films);
-                let attached = self.attach_subtitles(subtitles, first);
-                // A second file turns "repeat all" from a loop into a cycle.
-                self.sync_loop();
-                // Adding to an idle player starts it; adding to a playing one
-                // queues, which is what a drop onto a running film should do.
-                let opened = match (first, self.playlist.current()) {
-                    (Some(index), None) => self.open(index),
-                    _ => Task::none(),
-                };
-                Task::batch([attached, opened])
+                self.listings += 1;
+                list(items, Then::Queue, self.listings)
             }
-            Message::Open(paths) => {
+            Message::Open(items) => {
                 self.activity();
                 self.drop_hover = false;
-                // Subtitles first, before anything is torn down: a dropped
-                // `.srt` used to stop the film and then fail to probe (#315).
-                let (subtitles, films) = split_subtitles(paths);
-                // Played now rather than queued: opening a file while another
-                // plays and seeing nothing change looks like the open failed.
-                // Anything already queued stays queued, before it.
-                let first = self.playlist.extend(films);
-                let attached = self.attach_subtitles(subtitles, first);
-                let opened = match first {
-                    Some(index) => {
-                        self.failures = 0;
-                        self.sync_loop();
-                        self.open(index)
+                self.listings += 1;
+                list(items, Then::Play, self.listings)
+            }
+            Message::Listed(then, seq, listed) => {
+                let listed = match listed {
+                    Ok(listed) => listed,
+                    Err(why) => {
+                        self.note(Level::Warning, why);
+                        return Task::none();
                     }
-                    None => Task::none(),
                 };
-                Task::batch([attached, opened])
+                for dir in &listed.empty {
+                    self.note(Level::Warning, format!("no videos in {}", dir.display()));
+                }
+                // A slow folder opened first can be listed after a file
+                // opened next. What was opened last is what plays; the one
+                // it overtook is queued, not lost.
+                match then {
+                    Then::Play if seq > self.played_listing => {
+                        self.played_listing = seq;
+                        self.play_now(listed.items)
+                    }
+                    Then::Play | Then::Queue => self.enqueue(listed.items),
+                }
             }
             Message::SidecarLoaded(path, parsed) => {
                 match parsed {
@@ -1909,6 +1980,47 @@ impl Player {
                 }
                 Task::none()
             }
+            Message::SeekFine(secs) => {
+                self.activity();
+                self.seek_relative(secs);
+                // Only a seek that was aimed: on a live stream there is none.
+                if self.seek.pending.is_some() {
+                    self.seek.accurate = true;
+                }
+                self.restart_if_ended(true)
+            }
+            Message::JumpTo(edge) => {
+                self.activity();
+                self.jump_to(edge)
+            }
+            Message::VideoPressed => {
+                self.activity();
+                self.clicks += 1;
+                self.pending_click = Some(self.clicks);
+                let press = self.clicks;
+                Task::perform(tokio::time::sleep(DOUBLE_CLICK), move |()| {
+                    Message::ClickSettled(press)
+                })
+            }
+            Message::ClickSettled(press) => {
+                if self.pending_click != Some(press) {
+                    return Task::none();
+                }
+                self.pending_click = None;
+                self.handle(Message::TogglePause)
+            }
+            Message::VideoDoubleClicked => {
+                // Both presses were half of this: neither is a pause.
+                self.pending_click = None;
+                self.handle(Message::ToggleFullscreen)
+            }
+            Message::ToggleAbout => {
+                self.activity();
+                self.show_about = !self.show_about;
+                // One sheet at a time: Escape closes what is on screen.
+                self.show_shortcuts &= !self.show_about;
+                Task::none()
+            }
             Message::SeekBy(secs) => {
                 self.activity();
                 self.seek_relative(secs);
@@ -2019,6 +2131,10 @@ impl Player {
                     self.show_shortcuts = false;
                     return Task::none();
                 }
+                if self.show_about {
+                    self.show_about = false;
+                    return Task::none();
+                }
                 if self.fullscreen {
                     return self.handle(Message::ToggleFullscreen);
                 }
@@ -2027,7 +2143,10 @@ impl Player {
                 if self.ended {
                     return self.stop_playback();
                 }
-                self.handle(Message::Quit)
+                // And never the window itself (#325): Escape is how one backs
+                // out of something, and with nothing left to back out of a
+                // stray press must not close the film. `q` and Ctrl+Q quit.
+                Task::none()
             }
             Message::ToggleStats => {
                 self.activity();
@@ -2165,6 +2284,7 @@ impl Player {
             Message::ToggleShortcuts => {
                 self.activity();
                 self.show_shortcuts = !self.show_shortcuts;
+                self.show_about &= !self.show_shortcuts;
                 Task::none()
             }
             Message::DropHover(over) => {
@@ -2491,6 +2611,43 @@ impl Player {
         }
     }
 
+    /// Queue what was opened, playing the first only if nothing is.
+    fn enqueue(&mut self, items: Vec<Location>) -> Task<Message> {
+        let (subtitles, films) = split_subtitles(items);
+        let first = self.playlist.extend(films);
+        let attached = self.attach_subtitles(subtitles, first);
+        // A second file turns "repeat all" from a loop into a cycle.
+        self.sync_loop();
+        // Adding to an idle player starts it; adding to a playing one
+        // queues, which is what a drop onto a running film should do.
+        let opened = match (first, self.playlist.current()) {
+            (Some(index), None) => self.open(index),
+            _ => Task::none(),
+        };
+        Task::batch([attached, opened])
+    }
+
+    /// Play the first of what was opened now. Subtitles first, before
+    /// anything is torn down: a dropped `.srt` used to stop the film and
+    /// then fail to probe (#315).
+    fn play_now(&mut self, items: Vec<Location>) -> Task<Message> {
+        let (subtitles, films) = split_subtitles(items);
+        // Played now rather than queued: opening a file while another
+        // plays and seeing nothing change looks like the open failed.
+        // Anything already queued stays queued, before it.
+        let first = self.playlist.extend(films);
+        let attached = self.attach_subtitles(subtitles, first);
+        let opened = match first {
+            Some(index) => {
+                self.failures = 0;
+                self.sync_loop();
+                self.open(index)
+            }
+            None => Task::none(),
+        };
+        Task::batch([attached, opened])
+    }
+
     /// Save the frame on screen (#283).
     ///
     /// The frame comes from the mailbox, not from a branch in the pipeline:
@@ -2813,6 +2970,35 @@ impl Player {
         self.seek_relative_ns(secs.saturating_mul(1_000_000_000));
     }
 
+    /// `Home` and `End` (#325). The end is the end: the file finishes there
+    /// and the playlist goes on, as it would have.
+    fn jump_to(&mut self, edge: Edge) -> Task<Message> {
+        if self.engine.is_none() {
+            return Task::none();
+        }
+        if self.live() {
+            match edge {
+                Edge::Start => {
+                    self.refuse_live("it cannot be wound back");
+                }
+                Edge::End => self.go_live(),
+            }
+            return Task::none();
+        }
+        let target = match edge {
+            Edge::Start => 0,
+            Edge::End => match self.duration().to_option() {
+                Some(total) => total.nanos().saturating_sub(1),
+                None => {
+                    self.note(Level::Warning, "this file does not state its length");
+                    return Task::none();
+                }
+            },
+        };
+        self.aim(target);
+        self.restart_if_ended(true)
+    }
+
     /// Where a relative seek counts from: where the last press aimed, not
     /// `position()` — until the seek's Segment lands that still reports the
     /// old position, so a second press would walk from there and undo the
@@ -3060,8 +3246,8 @@ impl Player {
 
         let video = iced::widget::mouse_area(video)
             .on_move(|_| Message::Activity)
-            .on_press(Message::TogglePause)
-            .on_double_click(Message::ToggleFullscreen)
+            .on_press(Message::VideoPressed)
+            .on_double_click(Message::VideoDoubleClicked)
             .on_scroll(|delta| Message::VolumeBy(volume_step(delta)))
             // The pointer goes away with the chrome, under the same rule:
             // both are things that are not the film. `MouseArea` only
@@ -3220,6 +3406,9 @@ fn shortcut(key: &Key) -> Option<Message> {
             _ => None,
         },
         Key::Named(Named::F1) => Some(Message::ToggleShortcuts),
+        Key::Named(Named::F11) => Some(Message::ToggleFullscreen),
+        Key::Named(Named::Home) => Some(Message::JumpTo(Edge::Start)),
+        Key::Named(Named::End) => Some(Message::JumpTo(Edge::End)),
         // Media keys reach the focused window on some desktops; on others
         // the desktop takes them and they arrive over MPRIS (#318), as the
         // same commands.
@@ -3259,13 +3448,26 @@ fn remote_position_ns(at_us: i64) -> Option<u64> {
     u64::try_from(at_us).ok()?.checked_mul(1000)
 }
 
-/// The key map, with the one binding that needs a modifier: Shift+F10, the
-/// desktop's "open the context menu", opens ⚙.
+/// The key map, with the bindings that need a modifier: Shift+F10 (the
+/// desktop's "open the context menu") opens ⚙, Shift+←/→ seek finely,
+/// Ctrl+L opens an address and Ctrl+Q quits.
 fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> {
     match key {
-        Key::Named(Named::F10) if modifiers.shift() => Some(Message::OpenMenu(Menu::Options)),
-        Key::Character(c) if modifiers.control() && c.as_str() == "l" => {
+        // Each chord exactly: Ctrl+Shift+← is not Shift+←.
+        Key::Named(Named::F10) if modifiers == Modifiers::SHIFT => {
+            Some(Message::OpenMenu(Menu::Options))
+        }
+        Key::Named(Named::ArrowLeft) if modifiers == Modifiers::SHIFT => {
+            Some(Message::SeekFine(-1))
+        }
+        Key::Named(Named::ArrowRight) if modifiers == Modifiers::SHIFT => {
+            Some(Message::SeekFine(1))
+        }
+        Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "l" => {
             Some(Message::OpenLocation)
+        }
+        Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "q" => {
+            Some(Message::Quit)
         }
         // A chord that is not ours is somebody else's — the compositor's,
         // usually — and must not fall through to the letter it contains:
@@ -3309,6 +3511,8 @@ impl Hotkey {
                 Named::ArrowUp => "↑".into(),
                 Named::ArrowDown => "↓".into(),
                 Named::Escape => "Esc".into(),
+                Named::Home => "Home".into(),
+                Named::End => "End".into(),
                 other => format!("{other:?}"),
             }
         }
@@ -3352,6 +3556,17 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
                 "Back / forward 10 seconds — live: → to the live edge",
             ),
             (
+                &[
+                    Hotkey::Shift(Named::ArrowLeft),
+                    Hotkey::Shift(Named::ArrowRight),
+                ],
+                "Back / forward 1 second, to the frame",
+            ),
+            (
+                &[Hotkey::Named(Named::Home), Hotkey::Named(Named::End)],
+                "Start / end",
+            ),
+            (
                 &[Hotkey::Char(","), Hotkey::Char(".")],
                 "Previous / next frame",
             ),
@@ -3379,7 +3594,10 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
     (
         "View",
         &[
-            (&[Hotkey::Char("f")], "Fullscreen"),
+            (
+                &[Hotkey::Char("f"), Hotkey::Named(Named::F11)],
+                "Fullscreen",
+            ),
             (&[Hotkey::Named(Named::Escape)], "Close, leave fullscreen"),
             (
                 &[Hotkey::Char("+"), Hotkey::Char("-")],
@@ -3401,7 +3619,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
             (&[Hotkey::Ctrl("l")], "Open Location…"),
             (&[Hotkey::Char("c")], "Take snapshot"),
             (&[Hotkey::Char("d")], "Write the pipeline graph"),
-            (&[Hotkey::Char("q")], "Quit"),
+            (&[Hotkey::Char("q"), Hotkey::Ctrl("q")], "Quit"),
         ],
     ),
 ];
@@ -4399,7 +4617,7 @@ mod tests {
         };
 
         let mut player = idle_player();
-        let _ = player.update(Message::Open(streams().into()));
+        open_now(&mut player, Then::Play, streams().into());
         assert_eq!(asked(&player), None, "nothing chosen: the best");
         assert!(player.quality_is_auto());
 
@@ -4424,7 +4642,7 @@ mod tests {
         // point — and Auto undoes that too, for the stream it is chosen on.
         let args = Args::try_parse_from(["parallax-player", "--quality", "480"]).unwrap();
         let mut player = Player::boot(args, None).0;
-        let _ = player.update(Message::Open(streams().into()));
+        open_now(&mut player, Then::Play, streams().into());
         assert_eq!(asked(&player).as_deref(), Some("480"));
         assert!(!player.quality_is_auto());
         let _ = player.update(Message::SelectQuality(None));
@@ -4455,8 +4673,8 @@ mod tests {
             Some(Message::Escape)
         ));
         // And a chord that is not the player's does not fall through to its
-        // letter: Ctrl+Q is the compositor's business, not `q`.
-        assert!(shortcut_with(&Key::Character("q".into()), Modifiers::CTRL).is_none());
+        // letter: Ctrl+F is somebody else's business, not `f`.
+        assert!(shortcut_with(&Key::Character("f".into()), Modifiers::CTRL).is_none());
 
         let _ = player.update(Message::LocationEdited("twitch.tv/somebody".into()));
         assert_eq!(player.location_input.as_deref(), Some("twitch.tv/somebody"));
@@ -4469,6 +4687,11 @@ mod tests {
         let _ = player.update(Message::LocationEdited(" twitch.tv/somebody ".into()));
         let _ = player.update(Message::LocationSubmitted);
         assert_eq!(player.location_input, None);
+        // It is opened as anything is: listed on a blocking thread first,
+        // since a typed path may be a folder — that answer, given here.
+        let typed = vec![Location::parse(" twitch.tv/somebody ")];
+        let seq = player.listings;
+        let _ = player.update(Message::Listed(Then::Play, seq, Ok(folder::expand(typed))));
         let entry = player.playlist.current_entry().expect("it was opened");
         assert_eq!(
             entry.location,
@@ -4559,15 +4782,224 @@ mod tests {
         assert!(!player.show_shortcuts, "then the sheet");
     }
 
+    /// With nothing left to close, Escape does nothing (#325): it backs out
+    /// of things, and a stray press must not close the film.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escape_never_closes_the_window() {
+        let mut player = playing_file();
+        let _ = player.update(Message::ToggleAbout);
+        let _ = player.update(Message::Escape);
+        assert!(!player.show_about, "the About sheet is a thing to close");
+        let task = player.update(Message::Escape);
+        assert_eq!(task.units(), 0, "and then nothing: no exit");
+        assert!(player.engine.is_some());
+
+        let task = idle_player().update(Message::Escape);
+        assert_eq!(task.units(), 0, "nor from the start page");
+    }
+
+    /// One sheet on screen at a time: opening one closes the other.
+    #[test]
+    fn the_sheets_take_turns() {
+        let mut player = idle_player();
+        let _ = player.update(Message::ToggleShortcuts);
+        let _ = player.update(Message::ToggleAbout);
+        assert!(player.show_about && !player.show_shortcuts);
+        let _ = player.update(Message::ToggleShortcuts);
+        assert!(player.show_shortcuts && !player.show_about);
+    }
+
+    /// The keys #325 added: F11, Ctrl+Q, Home/End, Shift+←/→.
+    #[test]
+    fn the_keys_other_players_have_are_here_too() {
+        let key = |key: Key, modifiers| shortcut_with(&key, modifiers);
+        assert!(matches!(
+            key(Key::Named(Named::F11), Modifiers::empty()),
+            Some(Message::ToggleFullscreen)
+        ));
+        assert!(matches!(
+            key(Key::Character("q".into()), Modifiers::CTRL),
+            Some(Message::Quit)
+        ));
+        assert!(matches!(
+            key(Key::Named(Named::Home), Modifiers::empty()),
+            Some(Message::JumpTo(Edge::Start))
+        ));
+        assert!(matches!(
+            key(Key::Named(Named::End), Modifiers::empty()),
+            Some(Message::JumpTo(Edge::End))
+        ));
+        assert!(matches!(
+            key(Key::Named(Named::ArrowLeft), Modifiers::SHIFT),
+            Some(Message::SeekFine(-1))
+        ));
+        assert!(matches!(
+            key(Key::Named(Named::ArrowRight), Modifiers::SHIFT),
+            Some(Message::SeekFine(1))
+        ));
+        // A chord with more in it is somebody else's.
+        assert!(
+            key(
+                Key::Named(Named::ArrowLeft),
+                Modifiers::SHIFT | Modifiers::CTRL
+            )
+            .is_none()
+        );
+        assert!(
+            key(
+                Key::Named(Named::ArrowRight),
+                Modifiers::SHIFT | Modifiers::ALT
+            )
+            .is_none()
+        );
+        assert!(
+            key(
+                Key::Character("q".into()),
+                Modifiers::CTRL | Modifiers::SHIFT
+            )
+            .is_none()
+        );
+        // Without Shift the arrows are still the ten-second ones.
+        assert!(matches!(
+            key(Key::Named(Named::ArrowRight), Modifiers::empty()),
+            Some(Message::SeekBy(10))
+        ));
+    }
+
+    /// A fine seek lands on the frame; Home and End go to the ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_fine_seek_is_accurate_and_the_ends_are_the_ends() {
+        let mut player = playing_file();
+        let _ = player.update(Message::SeekFine(1));
+        assert_eq!(player.seek.target(), Some(1_000_000_000));
+        assert!(
+            player.seek.accurate,
+            "a second would snap back to its keyframe"
+        );
+        let _ = player.update(Message::SeekFine(-1));
+        assert_eq!(player.seek.target(), Some(0));
+
+        let _ = player.update(Message::JumpTo(Edge::End));
+        let total = player.duration().nanos();
+        assert_eq!(player.seek.target(), Some(total - 1));
+        assert!(!player.seek.accurate, "the coarse seeks stay coarse");
+        let _ = player.update(Message::JumpTo(Edge::Start));
+        assert_eq!(player.seek.target(), Some(0));
+    }
+
+    /// A double-click is fullscreen and nothing else: the two presses in it
+    /// do not pause and resume the film (#325). A single click still pauses,
+    /// once it is known to be one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_double_click_does_not_pause_on_the_way_to_fullscreen() {
+        let mut player = playing_file();
+        let _ = player.update(Message::VideoPressed);
+        let _ = player.update(Message::VideoPressed);
+        let _ = player.update(Message::VideoDoubleClicked);
+        assert!(player.fullscreen);
+        // The interval passes for both presses.
+        let _ = player.update(Message::ClickSettled(1));
+        let _ = player.update(Message::ClickSettled(2));
+        assert!(!player.paused, "neither press was a click");
+
+        let task = player.update(Message::VideoPressed);
+        assert_eq!(task.units(), 1, "the press waits out the interval");
+        assert!(!player.paused, "not yet");
+        let _ = player.update(Message::ClickSettled(3));
+        assert!(player.paused, "then it was a click");
+        // A stale settle — an older press — does nothing.
+        let _ = player.update(Message::ClickSettled(2));
+        assert!(player.paused);
+    }
+
+    /// `Open` or `Enqueue` as the window sends it, then the listing its
+    /// blocking task would have answered with.
+    fn open_now(player: &mut Player, then: Then, items: Vec<Location>) {
+        let message = match then {
+            Then::Play => Message::Open(items.clone()),
+            Then::Queue => Message::Enqueue(items.clone()),
+        };
+        let _ = player.update(message);
+        let seq = player.listings;
+        let _ = player.update(Message::Listed(then, seq, Ok(folder::expand(items))));
+    }
+
+    /// Listings answer in the order they finish (#325): an open overtaken by
+    /// a newer one is queued behind it, and a listing that failed says so.
+    #[test]
+    fn the_last_thing_opened_is_what_plays() {
+        let mut player = idle_player();
+        let _ = player.update(Message::Open(vec!["slow-folder.mkv".into()]));
+        let _ = player.update(Message::Open(vec!["quick.mkv".into()]));
+        let listed = |name: &str| {
+            Ok(folder::Listed {
+                items: vec![name.into()],
+                empty: Vec::new(),
+            })
+        };
+        let _ = player.update(Message::Listed(Then::Play, 2, listed("quick.mkv")));
+        let _ = player.update(Message::Listed(Then::Play, 1, listed("slow-folder.mkv")));
+        let names: Vec<_> = player
+            .playlist
+            .entries()
+            .iter()
+            .map(|e| e.label())
+            .collect();
+        assert_eq!(names, ["quick.mkv", "slow-folder.mkv"]);
+        assert_eq!(player.playlist.current(), Some(0), "the newer one plays");
+
+        let _ = player.update(Message::Listed(Then::Play, 3, Err("it panicked".into())));
+        assert_eq!(last_notice(&player), "it panicked");
+    }
+
+    /// A folder opens as the videos in it (#325).
+    #[test]
+    fn a_folder_opens_as_its_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["2.mkv", "10.mkv", "1.mkv", "cover.jpg"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let mut player = idle_player();
+        open_now(
+            &mut player,
+            Then::Queue,
+            vec![Location::File(dir.path().into())],
+        );
+        let names: Vec<_> = player
+            .playlist
+            .entries()
+            .iter()
+            .map(|e| e.label())
+            .collect();
+        assert_eq!(names, ["1.mkv", "2.mkv", "10.mkv"]);
+
+        let empty = tempfile::tempdir().unwrap();
+        open_now(
+            &mut player,
+            Then::Queue,
+            vec![Location::File(empty.path().into())],
+        );
+        assert_eq!(player.playlist.entries().len(), 3);
+        assert!(
+            last_notice(&player).starts_with("no videos in"),
+            "{}",
+            last_notice(&player)
+        );
+    }
+
     /// "Open…" and a drop play what they were given; they do not queue it
     /// behind what is playing — which looked exactly like the dialog failing.
     #[test]
     fn opening_plays_the_file_rather_than_queueing_it() {
         let mut player = idle_player();
-        let _ = player.update(Message::Enqueue(vec!["a.mp4".into()]));
+        open_now(&mut player, Then::Queue, vec!["a.mp4".into()]);
         assert_eq!(player.playlist.current(), Some(0));
 
-        let _ = player.update(Message::Open(vec!["b.mp4".into(), "c.mp4".into()]));
+        open_now(
+            &mut player,
+            Then::Play,
+            vec!["b.mp4".into(), "c.mp4".into()],
+        );
         assert_eq!(player.playlist.current(), Some(1), "b plays now");
         assert_eq!(player.playlist.entries().len(), 3, "c is queued after it");
         assert!(!player.drop_hover, "a drop ends the drag highlight");
@@ -4711,9 +5143,9 @@ mod tests {
     #[test]
     fn a_subtitle_file_attaches_to_the_film_instead_of_replacing_it() {
         let mut player = idle_player();
-        let _ = player.update(Message::Open(vec!["film.mkv".into()]));
+        open_now(&mut player, Then::Play, vec!["film.mkv".into()]);
         let seq = player.seq;
-        let _ = player.update(Message::Open(vec!["film.en.srt".into()]));
+        open_now(&mut player, Then::Play, vec!["film.en.srt".into()]);
         assert_eq!(
             player.playlist.entries().len(),
             1,
@@ -4737,7 +5169,7 @@ mod tests {
         let (mut player, _) = Player::boot(args.clone(), None);
         let mut files = args.files;
         files.extend(args.sidecar.map(Location::File));
-        let _ = player.update(Message::Enqueue(files));
+        open_now(&mut player, Then::Queue, files);
         let entries = player.playlist.entries();
         assert_eq!(entries.len(), 2);
         assert_eq!(
@@ -4750,7 +5182,7 @@ mod tests {
     #[test]
     fn a_subtitle_with_no_film_is_refused_and_said_so() {
         let mut player = idle_player();
-        let _ = player.update(Message::Open(vec!["lonely.srt".into()]));
+        open_now(&mut player, Then::Play, vec!["lonely.srt".into()]);
         assert!(player.playlist.entries().is_empty());
         assert!(
             player

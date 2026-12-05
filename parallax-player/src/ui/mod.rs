@@ -13,6 +13,7 @@
 
 mod chrome;
 pub mod icons;
+mod keys;
 mod menus;
 mod panels;
 pub mod style;
@@ -119,6 +120,9 @@ fn notices_and_panels(player: &Player) -> Element<'_, Message> {
     }
     if player.show_shortcuts {
         stack = stack.push(panels::shortcuts());
+    }
+    if player.show_about {
+        stack = stack.push(panels::about());
     }
     if player.show_stats {
         stack = stack.push(panels::stats(player));

@@ -15,7 +15,9 @@ Several files are a playlist: it plays through them and stops, or repeats one
 or all (the repeat button, or `r`). A file that will not open is marked and
 skipped rather than stopping the list. Files can also be opened with `o` — the
 XDG portal's dialog, so it works from a sandbox — or by dropping them on the
-window; either way the first of them plays at once. winit only delivers drops
+window; either way the first of them plays at once. A folder is the videos
+directly in it, in name order with numbers read as numbers (episode 2 before
+episode 10). winit only delivers drops
 on X11, so on Wayland the player listens for them itself (`src/dnd.rs`: a data
 device of its own on the window's connection).
 
@@ -113,7 +115,10 @@ where the share is mounted (`gio info`) and plays the file from there; a
 share that is not mounted is refused by name.
 
 A snapshot (`c`) of a stream goes to the pictures directory, named after
-the stream — a file's goes beside the file, and a stream has no beside.
+the stream — a file's goes beside the file, and a stream has no beside. Where
+beside the file cannot be written (a disc, a read-only share, the document
+portal's path in the Flatpak) it goes to the pictures directory too, under the
+same name.
 
 Recently played remembers the address that was opened — `twitch.tv/somebody`,
 `youtube.com/watch?v=…` — never the playlist it resolved to, whose token is
@@ -136,12 +141,18 @@ open):
   double-click to maximise, right-click for the window menu. Thin grips along
   the edges resize.
 - **centre** — back 10 s, play / pause, forward 10 s.
-- **bottom** — the title, then repeat (off / all / one), volume (a popover
+- **bottom** — the title, then previous / next file (once the queue holds
+  more than one), repeat (off / all / one), volume (a popover
   with mute and level) and ⚙ (playback speed, audio language, subtitles and
   their size, audio output); a full-width seek bar; elapsed time on the left
   and the length on the right — click it for the time remaining.
 - **☰** — open, queue, snapshot, show in files, statistics, keyboard
-  shortcuts, quit.
+  shortcuts, about, quit.
+
+Every button names itself, and its key, on hover. A click on the picture
+pauses once it is clear it was not half of a double-click — so the pause
+waits Iced's 300 ms double-click interval, and a double-click is fullscreen
+without a pause and resume on the way.
 
 At the end of the last file the picture stays up with Play showing: Space
 plays it again, a seek or a click on the bar starts it from there, Esc goes
@@ -205,10 +216,12 @@ this far — the player will not open it at all.
 |---|---|
 | `Space`, click | play / pause |
 | `←` `→` | seek 10 s; on a live stream `→` goes to the live edge |
-| `↑` `↓`, wheel | volume |
+| `Shift+←` `Shift+→` | seek 1 s, to the frame |
+| `Home` `End` | the start / the end (live: `End` is the live edge) |
+| `↑` `↓`, wheel | volume — over the seek bar too |
 | `m` | mute |
-| `f`, double-click | fullscreen |
-| `Esc` | close a menu or the shortcuts, else leave fullscreen, else quit |
+| `f`, `F11`, double-click | fullscreen |
+| `Esc` | close a menu or a sheet, else leave fullscreen; never the window |
 | `o` | open files |
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
@@ -222,7 +235,7 @@ this far — the player will not open it at all.
 | media keys | play / pause, stop, next / previous, seek 10 s |
 | `c` | save the frame on screen as a PNG |
 | `d` | write the running graph as GraphViz |
-| `q` | quit |
+| `q`, `Ctrl+Q` | quit |
 
 Audio is muted at any speed other than 1×: `AlsaSink` plays at the hardware
 rate and there is no pitch-preserving time-stretch in this tree, so the

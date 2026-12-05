@@ -312,6 +312,7 @@ pub fn main(player: &Player) -> Element<'_, Message> {
             separator(),
             item("Statistics", "I", Some(Message::ToggleStats)),
             item("Keyboard Shortcuts", "?", Some(Message::ToggleShortcuts)),
+            item("About Parallax Player", "", Some(Message::ToggleAbout)),
             separator(),
             item("Quit", "Q", Some(Message::Quit)),
         ]

@@ -20,12 +20,11 @@ use ashpd::desktop::file_chooser::{FileFilter, OpenFileRequest};
 /// and on this project's headless dev box. The caller says so; there is
 /// nothing here worth failing over.
 pub async fn open_files() -> Result<Vec<PathBuf>, String> {
-    let filter = FileFilter::new("Video")
-        .glob("*.mp4")
-        .glob("*.mov")
-        .glob("*.m4v")
-        .glob("*.mkv")
-        .glob("*.webm");
+    let filter = crate::folder::VIDEO_EXTENSIONS
+        .iter()
+        .fold(FileFilter::new("Video"), |filter, ext| {
+            filter.glob(&format!("*.{ext}"))
+        });
 
     let request = OpenFileRequest::default()
         .title("Open video")

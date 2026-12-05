@@ -57,4 +57,10 @@ icons! {
     DOWNLOAD => "download.svg",
     /// Start a file over instead of resuming it.
     RESTART => "restart_alt.svg",
+    /// The next file in the queue.
+    SKIP_NEXT => "skip_next.svg",
+    /// The previous file in the queue.
+    SKIP_PREVIOUS => "skip_previous.svg",
+    /// About the player.
+    INFO => "info.svg",
 }

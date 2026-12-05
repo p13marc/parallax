@@ -14,4 +14,5 @@ draw time, so the files keep Google's default (black) fill.
 | `pause.svg` | `pause_fill1` |
 | `volume_up.svg`, `volume_down.svg`, `volume_off.svg` | `*_fill1` |
 | `settings.svg`, `videocam.svg` | `*_fill1` |
+| `skip_next.svg`, `skip_previous.svg`, `info.svg` | `*_fill1` |
 | everything else | same name, outlined |

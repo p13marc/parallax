@@ -35,11 +35,8 @@ pub fn write_png(frame: &PacedFrame, source: &Path, at: u64) -> Result<PathBuf> 
         bail!("the frame on screen has no dimensions");
     }
 
-    let path = destination(source, at);
     let rgb = to_rgb24(&frame.frame, width, height)?;
-
-    let file =
-        std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+    let (file, path) = create_or_fall_back(&destination(source, at), &pictures_dir())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
@@ -49,6 +46,30 @@ pub fn write_png(frame: &PacedFrame, source: &Path, at: u64) -> Result<PathBuf> 
         .with_context(|| format!("writing {}", path.display()))?;
 
     Ok(path)
+}
+
+/// Create `path` — or, where that cannot be written, the same name in
+/// `fallback` (#325). Beside the video is the place for a snapshot, and it
+/// is often not writable: a disc, a read-only share, the document portal's
+/// path for a file a sandboxed player was handed.
+fn create_or_fall_back(path: &Path, fallback: &Path) -> Result<(std::fs::File, PathBuf)> {
+    let beside = match std::fs::File::create(path) {
+        Ok(file) => return Ok((file, path.to_path_buf())),
+        Err(e) => e,
+    };
+    let other = path.file_name().map(|name| fallback.join(name));
+    match other {
+        Some(other) if other != path => std::fs::File::create(&other)
+            .map(|file| (file, other.clone()))
+            .with_context(|| {
+                format!(
+                    "creating {} (and {} before it: {beside})",
+                    other.display(),
+                    path.display()
+                )
+            }),
+        _ => Err(beside).with_context(|| format!("creating {}", path.display())),
+    }
 }
 
 /// The frame's pixels as packed 8-bit RGB.
@@ -352,6 +373,30 @@ mod tests {
         assert_ne!(
             destination(Path::new("a.mkv"), 1_000_000_000),
             destination(Path::new("a.mkv"), 2_000_000_000)
+        );
+    }
+
+    /// Beside the video if it can be; else the fallback, under the same
+    /// name (#325).
+    #[test]
+    fn a_snapshot_goes_where_it_can_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let beside = dir.path().join("film-00h00m01.000s.png");
+        let (_, written) = create_or_fall_back(&beside, Path::new("/nonexistent")).unwrap();
+        assert_eq!(written, beside);
+
+        let pictures = tempfile::tempdir().unwrap();
+        let unwritable = dir.path().join("gone/film-00h00m02.000s.png");
+        let (_, written) = create_or_fall_back(&unwritable, pictures.path()).unwrap();
+        assert_eq!(written, pictures.path().join("film-00h00m02.000s.png"));
+        assert!(written.exists());
+
+        // Neither: the error names both.
+        let err = create_or_fall_back(&unwritable, &dir.path().join("also-gone")).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("also-gone") && text.contains("gone/film"),
+            "{text}"
         );
     }
 }

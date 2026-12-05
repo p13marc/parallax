@@ -16,7 +16,7 @@ use iced::{Alignment, Element, Font, Length, font, mouse};
 
 use parallax::clock::ClockTime;
 
-use super::{icons, menus, style, timecode};
+use super::{icons, keys, menus, style, timecode};
 use crate::playlist::Repeat;
 use crate::{Menu, Message, Player, thumbnail};
 
@@ -49,6 +49,25 @@ fn icon_button<'a>(
         .on_press(message)
 }
 
+/// `content` with a label that shows on hover (#325): every icon button
+/// has one, because an icon is a guess and its key is otherwise only on the
+/// shortcuts sheet. Above the bottom bar, below the top one.
+fn tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl text::IntoFragment<'a>,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(label).size(13))
+            .padding([4, 8])
+            .style(style::popover),
+        position,
+    )
+    .gap(6)
+    .into()
+}
+
 /// The darkening behind the corners and the bottom bar, which is what keeps
 /// white chrome legible over a bright frame.
 pub fn shade<'a>(alpha: f32) -> Element<'a, Message> {
@@ -68,25 +87,41 @@ pub fn shade<'a>(alpha: f32) -> Element<'a, Message> {
 
 /// −10 s, play/pause, +10 s, in the middle of the picture.
 pub fn centre(player: &Player, alpha: f32) -> Element<'_, Message> {
-    let play = if player.paused {
-        &icons::PLAY
+    let (play, play_label) = if player.paused {
+        (&icons::PLAY, "Play (Space)")
     } else {
-        &icons::PAUSE
+        (&icons::PAUSE, "Pause (Space)")
     };
-    let skip = |handle: &svg::Handle, message| {
-        button(style::icon(handle, 30.0, style::white(alpha)))
-            .padding(12)
-            .style(style::centre_button(alpha))
-            .on_press(message)
+    let skip = |handle: &svg::Handle, message, label| {
+        tip(
+            button(style::icon(handle, 30.0, style::white(alpha)))
+                .padding(12)
+                .style(style::centre_button(alpha))
+                .on_press(message),
+            label,
+            tooltip::Position::Bottom,
+        )
     };
     center(
         row![
-            skip(&icons::REPLAY_10, Message::SeekBy(-10)),
-            button(style::icon(play, 44.0, style::white(alpha)))
-                .padding(16)
-                .style(style::centre_button(alpha))
-                .on_press(Message::TogglePause),
-            skip(&icons::FORWARD_10, Message::SeekBy(10)),
+            skip(
+                &icons::REPLAY_10,
+                Message::SeekBy(-10),
+                "Back 10 seconds (←)"
+            ),
+            tip(
+                button(style::icon(play, 44.0, style::white(alpha)))
+                    .padding(16)
+                    .style(style::centre_button(alpha))
+                    .on_press(Message::TogglePause),
+                play_label,
+                tooltip::Position::Bottom,
+            ),
+            skip(
+                &icons::FORWARD_10,
+                Message::SeekBy(10),
+                "Forward 10 seconds (→)"
+            ),
         ]
         .spacing(28)
         .align_y(Alignment::Center),
@@ -104,25 +139,38 @@ pub fn top(player: &Player, alpha: f32) -> Element<'_, Message> {
     let playing = player.engine.is_some();
     let windowed = !player.fullscreen;
 
+    let below = tooltip::Position::Bottom;
     let mut left = row![].spacing(GAP);
     if playing {
-        let handle = if player.fullscreen {
-            &icons::FULLSCREEN_EXIT
+        let (handle, label) = if player.fullscreen {
+            (&icons::FULLSCREEN_EXIT, "Leave fullscreen (Esc)")
         } else {
-            &icons::FULLSCREEN
+            (&icons::FULLSCREEN, "Fullscreen (F)")
         };
-        left = left.push(icon_button(handle, alpha, false, Message::ToggleFullscreen));
+        left = left.push(tip(
+            icon_button(handle, alpha, false, Message::ToggleFullscreen),
+            label,
+            below,
+        ));
     }
 
-    let mut right = row![icon_button(
-        &icons::MENU,
-        alpha,
-        player.menu == Some(Menu::Main),
-        Message::OpenMenu(Menu::Main),
+    let mut right = row![tip(
+        icon_button(
+            &icons::MENU,
+            alpha,
+            player.menu == Some(Menu::Main),
+            Message::OpenMenu(Menu::Main),
+        ),
+        "Menu",
+        below,
     )]
     .spacing(GAP);
     if windowed {
-        right = right.push(icon_button(&icons::CLOSE, alpha, false, Message::Quit));
+        right = right.push(tip(
+            icon_button(&icons::CLOSE, alpha, false, Message::Quit),
+            "Quit (Q)",
+            below,
+        ));
     }
 
     let bar = container(
@@ -260,21 +308,44 @@ fn title_row(player: &Player, alpha: f32) -> Element<'_, Message> {
     } else {
         style::white(0.55 * alpha)
     };
-    let repeat_button = tooltip(
+    let above = tooltip::Position::Top;
+    let repeat_button = tip(
         button(style::icon(handle, ICON, tint))
             .padding(PAD)
             .style(style::osd_button(alpha, on))
             .on_press(Message::CycleRepeat),
-        container(text(label).size(13))
-            .padding([4, 8])
-            .style(style::popover),
-        tooltip::Position::Top,
-    )
-    .gap(6);
+        format!("{label} (R)"),
+        above,
+    );
 
-    let mut row = row![title, repeat_button]
-        .spacing(GAP)
-        .align_y(Alignment::Center);
+    let mut row = row![title].spacing(GAP).align_y(Alignment::Center);
+
+    // Previous and next, once there is a queue to move through (#325) —
+    // dimmed, and inert, at whichever end the playlist is at.
+    if player.playlist.entries().len() > 1 {
+        let skip = |handle: &svg::Handle, message: Option<Message>, label| {
+            let tint = style::white(if message.is_some() { 1.0 } else { 0.35 } * alpha);
+            tip(
+                button(style::icon(handle, ICON, tint))
+                    .padding(PAD)
+                    .style(style::osd_button(alpha, false))
+                    .on_press_maybe(message),
+                label,
+                above,
+            )
+        };
+        row = row.push(skip(
+            &icons::SKIP_PREVIOUS,
+            player.playlist.previous().map(|_| Message::Previous),
+            "Previous file (B)",
+        ));
+        row = row.push(skip(
+            &icons::SKIP_NEXT,
+            player.playlist.next().map(|_| Message::Next),
+            "Next file (N)",
+        ));
+    }
+    row = row.push(repeat_button);
 
     if player.has_audio() {
         let handle = if player.muted {
@@ -284,18 +355,26 @@ fn title_row(player: &Player, alpha: f32) -> Element<'_, Message> {
         } else {
             &icons::VOLUME_UP
         };
-        row = row.push(icon_button(
-            handle,
-            alpha,
-            player.menu == Some(Menu::Volume),
-            Message::OpenMenu(Menu::Volume),
+        row = row.push(tip(
+            icon_button(
+                handle,
+                alpha,
+                player.menu == Some(Menu::Volume),
+                Message::OpenMenu(Menu::Volume),
+            ),
+            "Volume (↑ ↓, M mutes)",
+            above,
         ));
     }
-    row.push(icon_button(
-        &icons::SETTINGS,
-        alpha,
-        player.menu == Some(Menu::Options),
-        Message::OpenMenu(Menu::Options),
+    row.push(tip(
+        icon_button(
+            &icons::SETTINGS,
+            alpha,
+            player.menu == Some(Menu::Options),
+            Message::OpenMenu(Menu::Options),
+        ),
+        "Playback options (Shift+F10)",
+        above,
     ))
     .into()
 }
@@ -330,8 +409,9 @@ fn scrubber<'a>(
             // fraction of the file without measuring the widget. The `Sensor`
             // is that measurement, and it costs nothing while the width is
             // not changing.
+            // ↑/↓ over the bar are still the volume (#325): see `keys`.
             sensor(
-                mouse_area(bar)
+                mouse_area(keys::without_arrows(bar))
                     .on_move(|p| Message::ScrubHover(p.x))
                     .on_exit(Message::ScrubLeave),
             )
