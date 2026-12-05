@@ -1897,10 +1897,18 @@ impl Executor {
 
     /// The per-link hold below `node_id`: channel capacity, plus what the
     /// consumer retains (#189), plus — through every consumer that may
-    /// *forward* the buffer (`passthrough()`) — that consumer's own
-    /// downstream capacity, because a forwarded buffer keeps pinning this
-    /// node's slot across the passthrough element's links too. Memoized;
-    /// the pre-seeded 0 also terminates on a (never valid) cyclic graph.
+    /// *forward* the buffer (`passthrough()`) — the one it holds while it
+    /// waits to send, and that consumer's own downstream capacity, because a
+    /// forwarded buffer keeps pinning this node's slot across the
+    /// passthrough element's links too. Memoized; the pre-seeded 0 also
+    /// terminates on a (never valid) cyclic graph.
+    ///
+    /// The hand is counted per forwarding hop because
+    /// [`IN_FLIGHT_MARGIN`](defaults::IN_FLIGHT_MARGIN) counts one
+    /// consumer's: down a chain of forwarders, a full chain holds a buffer
+    /// in the hand of every element in it. Four hops was where the margin
+    /// ran out — the player's audio tail — and a producer that finds no
+    /// slot does not wait on its full link, it sheds (#360).
     fn downstream_capacity(
         &self,
         pipeline: &Pipeline,
@@ -1920,8 +1928,9 @@ impl Executor {
                 .unwrap_or(self.config.channel_capacity)
                 .saturating_add(holds.retained.get(&child_id).copied().unwrap_or(0));
             if holds.passthrough.contains(&child_id) {
-                hold =
-                    hold.saturating_add(self.downstream_capacity(pipeline, child_id, holds, memo));
+                hold = hold
+                    .saturating_add(1)
+                    .saturating_add(self.downstream_capacity(pipeline, child_id, holds, memo));
             }
             let deepest = per_pad.entry(link.src_pad.clone()).or_insert(0);
             *deepest = (*deepest).max(hold);
@@ -6849,9 +6858,10 @@ mod tests {
 
         let executor = Executor::new();
         // src's budget accumulates through the passthrough: its own link
-        // (4) plus fwd's downstream link (3) plus the sink's retention (7).
+        // (4), the one in fwd's hand, fwd's downstream link (3), and the
+        // sink's retention (7).
         let budget = executor.output_slot_budget(&pipeline, src, 0, &holds);
-        assert_eq!(budget.downstream_capacity, 4 + 3 + 7);
+        assert_eq!(budget.downstream_capacity, 4 + 1 + 3 + 7);
         // fwd itself (were it to allocate) only sees its own downstream.
         let budget = executor.output_slot_budget(&pipeline, fwd, 0, &holds);
         assert_eq!(budget.downstream_capacity, 3 + 7);
@@ -6861,7 +6871,8 @@ mod tests {
     fn a_passthrough_chain_accumulates_every_hop() {
         // The audio-tail shape that shed in the field (#189): decoder →
         // downmix → gain → sink, all passthrough, all default-capacity
-        // links. The decoder's arena must cover every channel in the chain.
+        // links. The decoder's arena must cover every channel in the chain,
+        // and the buffer each forwarder holds while it waits to send (#360).
         struct Forwarder;
         impl crate::element::Element for Forwarder {
             fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
@@ -6895,7 +6906,7 @@ mod tests {
         let holds = HoldSnapshot::capture(&pipeline);
         let executor = Executor::new();
         let budget = executor.output_slot_budget(&pipeline, src, 0, &holds);
-        assert_eq!(budget.downstream_capacity, 4 + 4 + 4);
+        assert_eq!(budget.downstream_capacity, 4 + 1 + 4 + 1 + 4);
     }
 
     #[test]

@@ -215,6 +215,97 @@ async fn a_full_channel_no_longer_exhausts_the_arena() {
     );
 }
 
+/// Forwards every buffer as it came, and says so (`passthrough`): the
+/// producer's slot travels on through this element's links too.
+struct Forwarder;
+
+impl Element for Forwarder {
+    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+        Ok(Some(buffer))
+    }
+
+    fn passthrough(&self) -> bool {
+        true
+    }
+}
+
+/// Takes its time over the first buffer, then keeps up.
+struct PausingSink {
+    received: Arc<AtomicUsize>,
+}
+
+impl parallax::element::AsyncSink for PausingSink {
+    async fn consume(&mut self, _ctx: &ConsumeContext<'_>) -> Result<()> {
+        if self.received.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(())
+    }
+}
+
+/// The player's audio tail (#360): a decoder, then downmix → conform →
+/// volume, each forwarding the decoder's buffers, then the device.
+///
+/// While the device is busy the chain fills, and full it holds every slot
+/// in its links *plus one in the hand of each element waiting to send* —
+/// a hand per hop, where the in-flight margin counts one consumer's. Four
+/// hops is where the two came out equal: the decoder found no slot for its
+/// next frame, and instead of waiting on its full output link it threw the
+/// frame away, over and over, while two seconds of input queued behind it.
+/// Every one of those was a gap in the sound, at the clock master.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_passthrough_chain_does_not_exhaust_the_arena_feeding_it() {
+    let frames = 200;
+    let received = Arc::new(AtomicUsize::new(0));
+    let transform = ArenaTransform::new();
+    let slots = transform.built_slots();
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", CountingSource::new(frames));
+    let xfm = pipeline.add_filter("xfm", transform);
+    let downmix = pipeline.add_filter("downmix", Forwarder);
+    let conform = pipeline.add_filter("conform", Forwarder);
+    let volume = pipeline.add_filter("volume", Forwarder);
+    let snk = pipeline.add_async_sink(
+        "sink",
+        PausingSink {
+            received: Arc::clone(&received),
+        },
+    );
+    pipeline.link(src, xfm).unwrap();
+    for (from, to) in [
+        (xfm, downmix),
+        (downmix, conform),
+        (conform, volume),
+        (volume, snk),
+    ] {
+        pipeline
+            .link_pads_full(from, "src", to, "sink", LinkPolicy::Block, Some(4))
+            .unwrap();
+    }
+
+    let executor = Executor::with_config(ExecutorConfig::default());
+    let handle = executor.start(&mut pipeline).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("pipeline hung");
+    assert!(result.is_ok(), "{:?}", result.err());
+
+    assert_eq!(
+        received.load(Ordering::SeqCst) as u64,
+        frames,
+        "frames were shed while the chain was full, where the transform should have waited"
+    );
+    // Four links of four, and a buffer in the hand of each of the four
+    // elements behind the transform: twenty, and the transform needs one
+    // more to have something to wait with.
+    assert!(
+        slots.load(Ordering::Relaxed) > 4 * 4 + 4,
+        "an arena of {} slots cannot outlast a full chain",
+        slots.load(Ordering::Relaxed)
+    );
+}
+
 /// Retention beyond the in-flight margin *does* shed — and then the pipeline
 /// recovers, which is the property that matters.
 ///
