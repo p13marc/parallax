@@ -69,8 +69,8 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Characters, not bytes — slicing a URL at byte 30 panics when that byte is
 /// in the middle of a multi-byte character, which the three constructors
-/// this replaces all did. And no query string: that is where a signed URL
-/// keeps its credential, and an element's name ends up in logs.
+/// this replaces all did. And [`redact`]ed: an element's name ends up in
+/// logs, and a signed URL keeps its credential in the query or the path.
 pub(crate) fn name_from_url(prefix: &str, url: &str) -> String {
     let head: String = redact(url).chars().take(30).collect();
     format!("{prefix}-{head}")
@@ -1435,9 +1435,9 @@ mod tests {
     fn an_element_name_is_safe_to_build_and_to_log() {
         let name = name_from_url(
             "httpsrc",
-            "http://example.com/ünïcödé/ünïcödé/ünïcödé?token=secret",
+            "http://example.com/ünïcödé/ünïcödé/ünïcödéünïcödé.ts?token=secret",
         );
-        assert!(name.starts_with("httpsrc-http://example.com/ünïcödé"));
+        assert!(name.starts_with("httpsrc-http://example.com/.../ünïcödé"));
         assert!(!name.contains("secret"));
         assert_eq!(name.chars().count(), "httpsrc-".len() + 30);
     }
@@ -1677,7 +1677,7 @@ mod tests {
         let sink = HttpSink::new("https://example.com/upload", HttpMethod::Post).unwrap();
         assert_eq!(sink.url(), "https://example.com/upload");
         assert_eq!(sink.method(), HttpMethod::Post);
-        assert_eq!(sink.name(), "httpsink-https://example.com/upload");
+        assert_eq!(sink.name(), "httpsink-https://example.com/...");
         let sink = sink.with_name("uploader");
         assert_eq!(sink.name(), "uploader");
     }

@@ -8,6 +8,7 @@ cargo run -p parallax-player --release -- movie.mp4
 cargo run -p parallax-player --release -- one.mp4 two.mkv three.webm
 cargo run -p parallax-player --release -- https://example.com/live/master.m3u8
 cargo run -p parallax-player --release -- twitch.tv/somechannel
+cargo run -p parallax-player --release -- youtu.be/aqz-KE-bpKQ
 ```
 
 Several files are a playlist: it plays through them and stops, or repeats one
@@ -51,6 +52,8 @@ An address plays like a file: on the command line, dropped onto the window
 
 - a **twitch.tv** channel or video — resolved to its playlist first, see
   [Twitch addresses](#twitch-addresses);
+- a **YouTube** video or live broadcast — resolved through yt-dlp, see
+  [YouTube addresses](#youtube-addresses);
 - an **HLS playlist** (`….m3u8`), live or on demand, with MPEG-TS segments.
 
 Anything else over HTTP — a plain `.mp4` on a server — is refused with a
@@ -112,11 +115,14 @@ share that is not mounted is refused by name.
 A snapshot (`c`) of a stream goes to the pictures directory, named after
 the stream — a file's goes beside the file, and a stream has no beside.
 
-Recently played remembers the address that was opened — `twitch.tv/somebody`
-— never the playlist it resolved to, whose token is good for minutes.
+Recently played remembers the address that was opened — `twitch.tv/somebody`,
+`youtube.com/watch?v=…` — never the playlist it resolved to, whose token is
+good for minutes (Twitch) or hours and one machine (YouTube). What is shown
+and logged of any other address is its host and file name: a query, a
+password or a path can each carry a credential.
 
 `--headless` takes an address too, which is how `just play-twitch <channel>`
-checks the whole path without a display.
+and `just play-youtube <address>` check the whole path without a display.
 
 ## The interface
 
@@ -236,7 +242,7 @@ therefore the video, at wall rate.
 | `--new-window` | a separate player, rather than handing the files to the running one |
 | `--quality NAME` | for a network stream: `best` (default), `lowest`, a height (`720`), or a variant's name (`720p60`) |
 | `--low-latency` | for a live stream: play segments as they are made — on twitch.tv about three seconds behind the broadcast instead of seven. Nothing is held in reserve, so a hesitant network shows |
-| `--resolve URL` | print the HLS playlist a twitch.tv address resolves to, and exit |
+| `--resolve URL` | print the HLS playlist a twitch.tv or YouTube address resolves to, and exit |
 
 ## Twitch addresses
 
@@ -266,6 +272,36 @@ Not done: signing in (so nothing for subscribers only), filtering the
 advertisement Twitch stitches in front of a stream, chat. A channel on
 Twitch's multi-codec ladder is served as fragmented MP4 rather than MPEG-TS;
 both play, the player picking the demuxer from what the playlist says.
+
+## YouTube addresses
+
+`src/youtube.rs` hands `youtube.com/watch?v=…`, `youtu.be/…`, `/live/…`,
+`/shorts/…` and `youtube.com/@channel/live` to
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) (`yt-dlp -J --no-playlist`) and
+plays the HLS playlist it reports, picture and sound — every YouTube video
+and broadcast has one. yt-dlp has to be installed (`dnf install yt-dlp`,
+`apt install yt-dlp`, `pipx install yt-dlp`); `PARALLAX_YTDLP` points at it
+when it is not on `PATH`. Getting that playlist means running YouTube's
+player JavaScript and keeping up with changes YouTube makes every few weeks,
+which yt-dlp's maintainers do full time; this player asks them, as mpv does.
+
+When it will not play, the reason is yt-dlp's, in its words: unavailable,
+private, members-only, age-restricted, not in your region, a premiere not
+started yet. yt-dlp's own configuration file applies, which is where
+`--cookies-from-browser` goes for a video that needs an account. Running
+yt-dlp with no JavaScript runtime (deno) installed still works today, with
+fewer formats; `RUST_LOG=parallax_player=debug` shows its warning.
+
+```bash
+parallax-player --resolve youtu.be/aqz-KE-bpKQ   # the playlist URL, or why not
+just play-youtube youtu.be/aqz-KE-bpKQ           # play it headless for 20 s
+```
+
+The URL `--resolve` prints is good for about six hours, from this machine
+only, and has its IP address in its path — keep it to yourself. A session
+that outlives it asks yt-dlp again. H.264 tops out at 1080p60 on YouTube:
+the VP9 variants above it are not offered. Not done: playlists and channel
+pages, DASH, signing in, chat.
 
 ## The machine-readable summary
 

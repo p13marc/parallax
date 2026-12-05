@@ -428,14 +428,79 @@ fn describe(error: reqwest::Error) -> String {
     message
 }
 
-/// A URL fit for a log line or an error: without its query string, and
-/// without the user and password in front of its host.
+/// A URL fit for a log line or an error: which server, and which file —
+/// without its query string, without the user and password in front of
+/// its host, and without the directories between the two.
 ///
-/// Signed URLs carry their credential in the query — a playback token, a
-/// CDN signature — and `https://user:secret@host/…` carries one in plain
-/// sight, which the client sends as Basic auth. An error message travels:
-/// to a bus, a log file, a bug report.
-pub(crate) fn redact(url: &str) -> std::borrow::Cow<'_, str> {
+/// Each of those is where some service keeps a credential. Signed URLs
+/// carry one in the query — a playback token, a CDN signature;
+/// `https://user:secret@host/…` carries one in plain sight, which the
+/// client sends as Basic auth; and YouTube's googlevideo addresses carry
+/// theirs as path segments — the signature, the expiry and the **viewer's
+/// IP address**, `…/expire/…/ip/…/sig/…/file/index.m3u8` (#395). So the
+/// path is shown as its last segment when that is a file name (`name.ext`),
+/// after `/.../` when anything stood before it, and as `/...` when it is
+/// not. An error message travels: to a bus, a log file, a bug report.
+///
+/// `https://cdn.example/v1/live/a.m3u8?sig=x` → `https://cdn.example/.../a.m3u8`
+pub fn redact_url(url: &str) -> std::borrow::Cow<'_, str> {
+    match without_credentials(url) {
+        std::borrow::Cow::Borrowed(kept) => path_to_file_name(kept),
+        std::borrow::Cow::Owned(kept) => path_to_file_name(&kept).into_owned().into(),
+    }
+}
+
+pub(crate) use redact_url as redact;
+
+/// `url` with only its file name left of its path, the fragment dropped.
+/// The query is already gone.
+fn path_to_file_name(url: &str) -> std::borrow::Cow<'_, str> {
+    let Some(scheme) = url.find("://") else {
+        return url.into();
+    };
+    let after = scheme + 3;
+    let Some(start) = url[after..].find(['/', '#']).map(|at| after + at) else {
+        return url.into();
+    };
+    let (origin, rest) = url.split_at(start);
+    let path = rest.split('#').next().unwrap_or_default();
+    let Some(path) = path.strip_prefix('/') else {
+        // No path, only a fragment: the fragment never leaves the client.
+        return origin.into();
+    };
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let named = is_file_name(name);
+    if path == name && (named || name.is_empty()) {
+        // Nothing to cut: `/a.ts`, or `/`.
+        return if rest.len() == path.len() + 1 {
+            url.into()
+        } else {
+            format!("{origin}/{path}").into()
+        };
+    }
+    if named {
+        format!("{origin}/.../{name}").into()
+    } else {
+        format!("{origin}/...").into()
+    }
+}
+
+/// `seg.ts`, `index.m3u8`, `init.mp4`: a stem and an extension of up to
+/// five letters or digits, at least one of them a letter. A token is not
+/// one — a JWT's last "extension" is its signature — and neither is a
+/// number with dots in it: an IPv4 address (`.../ip/192.0.2.1`, the
+/// viewer's, on a googlevideo address) or a version.
+fn is_file_name(segment: &str) -> bool {
+    segment.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && (1..=5).contains(&extension.len())
+            && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            && extension.bytes().any(|b| b.is_ascii_alphabetic())
+    })
+}
+
+/// `url` without its query and its userinfo.
+fn without_credentials(url: &str) -> std::borrow::Cow<'_, str> {
     fn without_query(url: &str) -> &str {
         url.split_once('?').map_or(url, |(base, _)| base)
     }
@@ -495,7 +560,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("127.0.0.1:9/v1/playlist.m3u8"), "{error}");
+        assert!(error.contains("127.0.0.1:9/.../playlist.m3u8"), "{error}");
         for leaked in ["SECRET", "SIGNED", "token=", "sig="] {
             assert!(!error.contains(leaked), "{leaked:?} is in: {error}");
         }
@@ -506,10 +571,57 @@ mod tests {
     #[test]
     fn a_url_is_logged_without_its_query() {
         assert_eq!(
-            redact("https://cdn.example/v1/playlist.m3u8?sig=abc&token=secret"),
-            "https://cdn.example/v1/playlist.m3u8"
+            redact("https://cdn.example/playlist.m3u8?sig=abc&token=secret"),
+            "https://cdn.example/playlist.m3u8"
         );
-        assert_eq!(redact("http://host/path"), "http://host/path");
+        assert_eq!(redact("http://host/a.ts"), "http://host/a.ts");
+        assert_eq!(redact("http://host/"), "http://host/");
+        assert_eq!(redact("http://host"), "http://host");
+    }
+
+    /// googlevideo keeps the signature, the expiry and the viewer's IP
+    /// address in the path, as `key/value` segments (#395). The shape is
+    /// YouTube's, recorded 2026-12; the values are placeholders.
+    #[test]
+    fn a_url_is_logged_without_the_credentials_in_its_path() {
+        let manifest = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/\
+                        1764979200/ei/EI/ip/192.0.2.1/id/aqz-KE-bpKQ.1/source/youtube/sig/\
+                        SIGNATURE/lsig/LSIG/file/index.m3u8";
+        let segment = "https://rr1---sn-x.googlevideo.com/videoplayback/id/aqz-KE-bpKQ.1/itag/\
+                       311/expire/1764979200/ip/192.0.2.1/sq/42/sig/SIGNATURE/file/seg.ts";
+        assert_eq!(
+            redact(manifest),
+            "https://manifest.googlevideo.com/.../index.m3u8"
+        );
+        assert_eq!(
+            redact(segment),
+            "https://rr1---sn-x.googlevideo.com/.../seg.ts"
+        );
+        // The rule has no service in it: a path is a file name or nothing.
+        for (url, shown) in [
+            (
+                "https://cdn.example/v1/live/a.m3u8",
+                "https://cdn.example/.../a.m3u8",
+            ),
+            ("http://host/path", "http://host/..."),
+            ("http://host/download/0123abcdef", "http://host/..."),
+            (
+                "http://host/s/eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl",
+                "http://host/...",
+            ),
+            ("http://host/live/", "http://host/..."),
+            // A number with dots in it is not a file name: an address last
+            // in the path is the viewer's, and stays out.
+            ("http://host/ip/192.0.2.1", "http://host/..."),
+            ("http://host/v/1.2", "http://host/..."),
+            ("http://host/a.ts#t=10", "http://host/a.ts"),
+            (
+                "http://[::1]:8080/x/chunk-0001.m4s",
+                "http://[::1]:8080/.../chunk-0001.m4s",
+            ),
+        ] {
+            assert_eq!(redact(url), shown, "{url}");
+        }
     }
 
     /// `https://user:secret@host/…` is a legal URL and the client sends it
@@ -520,25 +632,31 @@ mod tests {
         for (url, shown) in [
             (
                 "https://user:secret@host/live/a.m3u8",
-                "https://host/live/a.m3u8",
+                "https://host/.../a.m3u8",
             ),
-            ("https://user@host:8443/a?t=1", "https://host:8443/a"),
+            ("https://user@host:8443/a.ts?t=1", "https://host:8443/a.ts"),
             // A password may hold an `@` of its own: the host follows the
             // last one.
-            ("http://u:p@ss@host/a", "http://host/a"),
+            ("http://u:p@ss@host/a.ts", "http://host/a.ts"),
             ("http://u:p@host", "http://host"),
-            ("http://u:p@host#top", "http://host#top"),
-            // An `@` past the authority is a path, and stays.
-            ("https://host/@handle/video", "https://host/@handle/video"),
-            ("https://host/a?next=x@y", "https://host/a"),
-            ("https://host:8443/@handle", "https://host:8443/@handle"),
-            ("http://[::1]:8080/@handle?t=1", "http://[::1]:8080/@handle"),
+            ("http://u:p@host#top", "http://host"),
+            // An `@` past the authority is a path, and is not a password.
+            ("https://host/@handle/a.ts", "https://host/.../a.ts"),
+            ("https://host/a.ts?next=x@y", "https://host/a.ts"),
+            (
+                "https://host:8443/@handle.ts",
+                "https://host:8443/@handle.ts",
+            ),
+            (
+                "http://[::1]:8080/@handle.ts?t=1",
+                "http://[::1]:8080/@handle.ts",
+            ),
             // A password pasted raw, with a character that ends an
             // authority in it. The URL will not parse, and the error that
             // says so is where it would be read.
-            ("http://u:pa/ss@host/a", "http://host/a"),
+            ("http://u:pa/ss@host/a.ts", "http://host/a.ts"),
             ("http://u:p#w@host", "http://host"),
-            ("http://u:p?w@host/a?t=1", "http://host/a"),
+            ("http://u:p?w@host/a.ts?t=1", "http://host/a.ts"),
             // Not a URL with an authority: nothing to take out.
             ("user@host/path", "user@host/path"),
         ] {
@@ -562,7 +680,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("127.0.0.1:9/v1/playlist.m3u8"), "{error}");
+        assert!(error.contains("127.0.0.1:9/.../playlist.m3u8"), "{error}");
         for leaked in ["viewer", "hunter2", "@"] {
             assert!(!error.contains(leaked), "{leaked:?} is in: {error}");
         }

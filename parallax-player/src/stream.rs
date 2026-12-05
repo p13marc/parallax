@@ -44,7 +44,7 @@ use parallax::pipeline::seek::DurationQuery;
 
 use crate::engine::{AudioCodecKind, AudioStream, SourceDescription, VideoCodecKind, VideoStream};
 use crate::location::Location;
-use crate::twitch;
+use crate::{twitch, youtube};
 
 /// How much of a stream is read to find out what is in it.
 ///
@@ -271,8 +271,9 @@ impl StreamOptions {
 
 /// Open an address and read the head of what it serves.
 ///
-/// A `twitch.tv` page is resolved first; anything else must be an HLS
-/// playlist. A progressive file over HTTP is not played yet, and says so.
+/// A `twitch.tv` or YouTube page is resolved first; anything else must be
+/// an HLS playlist. A progressive file over HTTP is not played yet, and
+/// says so.
 pub(crate) async fn probe_url(
     url: &str,
     options: &StreamOptions,
@@ -297,16 +298,9 @@ pub(crate) async fn probe_url(
         // is `TsDemuxElement`, which reads the second stream (#360).
         .with_audio(AudioSelect::Auto);
 
-    let twitch = twitch::Target::parse(url);
-    let resolver =
-        (twitch.is_some()).then(|| twitch::Resolver::new(client).low_latency(options.low_latency));
-    if let (Some(target), Some(resolver)) = (&twitch, &resolver) {
-        config = config.with_url_refresher(resolver.refresher(target.clone()));
-        if !matches!(target, twitch::Target::Channel(_)) {
-            // A recording plays from its start, including one of a
-            // broadcast still going — which looks live to the playlist.
-            config = config.with_start(HlsStart::Beginning);
-        }
+    let service = Service::of(url, client, options);
+    if let Some(service) = &service {
+        config = service.configure(config);
     }
 
     // The stream that is already playing, opened again: from the playlist
@@ -325,53 +319,113 @@ pub(crate) async fn probe_url(
     };
     let src = match again {
         Some(src) => src,
-        None => {
-            open_anew(
-                url,
-                &location,
-                config,
-                twitch.as_ref().zip(resolver.as_ref()),
-            )
-            .await?
-        }
+        None => open_anew(url, &location, config, service.as_ref()).await?,
     };
     head_of(src, location).await
 }
 
-/// Open `url` from the top: a `twitch.tv` page through its resolver, which
+/// A page that names a stream without being its playlist: the service is
+/// asked for the playlist first.
+enum Service {
+    Twitch(twitch::Target, twitch::Resolver),
+    /// Through yt-dlp (#395).
+    YouTube(youtube::Target, youtube::Resolver),
+}
+
+impl Service {
+    fn of(url: &str, client: HttpClient, options: &StreamOptions) -> Option<Self> {
+        if let Some(target) = twitch::Target::parse(url) {
+            let resolver = twitch::Resolver::new(client).low_latency(options.low_latency);
+            return Some(Self::Twitch(target, resolver));
+        }
+        youtube::Target::parse(url).map(|target| Self::YouTube(target, youtube::Resolver::new()))
+    }
+
+    /// What the source needs to know about the service: how to get a
+    /// fresh address when this one expires, and where to start.
+    fn configure(&self, config: HlsSrcConfig) -> HlsSrcConfig {
+        match self {
+            Self::Twitch(target, resolver) => {
+                let config = config.with_url_refresher(resolver.refresher(target.clone()));
+                if matches!(target, twitch::Target::Channel(_)) {
+                    config
+                } else {
+                    // A recording plays from its start, including one of a
+                    // broadcast still going — which looks live to the
+                    // playlist.
+                    config.with_start(HlsStart::Beginning)
+                }
+            }
+            // Nothing to say about where to start: a video's playlist ends
+            // and a broadcast's does not, and `HlsSrc` reads live from that
+            // (`ENDLIST`), playing a finished one from its start and joining
+            // a window at its edge — `HlsStart`'s default. yt-dlp's
+            // `is_live` says the same and goes only to the log.
+            Self::YouTube(target, resolver) => {
+                config.with_url_refresher(resolver.refresher(target.clone()))
+            }
+        }
+    }
+
+    /// The playlist to open: a new viewing session.
+    async fn resolve(&self) -> anyhow::Result<String> {
+        match self {
+            Self::Twitch(target, resolver) => {
+                let resolved = resolver.resolve(target).await?;
+                for quality in &resolved.restricted_qualities {
+                    tracing::info!("{quality} needs a subscription and will not be offered");
+                }
+                Ok(resolved.playlist_url)
+            }
+            Self::YouTube(target, resolver) => {
+                let resolved = resolver.resolve(target).await?;
+                tracing::info!(
+                    "{}: {} ({})",
+                    target.address(),
+                    resolved.title,
+                    if resolved.live { "live" } else { "a video" }
+                );
+                Ok(resolved.playlist_url)
+            }
+        }
+    }
+
+    /// Why the playlist at `url`, from [`resolve`](Self::resolve), will
+    /// not open — in the service's own terms, where it has any.
+    async fn explain(&self, url: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Twitch(target, resolver) => Ok(resolver.check(target, url).await?),
+            Self::YouTube(..) => Ok(()),
+        }
+    }
+}
+
+/// Open `url` from the top: a service's page through its resolver, which
 /// is a new viewing session; anything else as the playlist it must be.
 async fn open_anew(
     url: &str,
     location: &Location,
     config: HlsSrcConfig,
-    twitch: Option<(&twitch::Target, &twitch::Resolver)>,
+    service: Option<&Service>,
 ) -> anyhow::Result<HlsSrc> {
-    let resolved = match twitch {
-        Some((target, resolver)) => {
-            let resolved = resolver.resolve(target).await?;
-            for quality in &resolved.restricted_qualities {
-                tracing::info!("{quality} needs a subscription and will not be offered");
-            }
-            Some(resolved)
-        }
+    let resolved = match service {
+        Some(service) => Some(service.resolve().await?),
         None => None,
     };
-    let address = resolved
-        .as_ref()
-        .map_or(url, |resolved| resolved.playlist_url.as_str());
+    let address = resolved.as_deref().unwrap_or(url);
 
     match HlsSrc::open(address, config).await {
         Ok(src) => Ok(src),
         Err(e) => {
-            // The API said this would play and the playlist server says
-            // otherwise: ask it why, in its own terms.
-            if let (Some((target, resolver)), Some(resolved)) = (twitch, &resolved) {
-                resolver.check(target, &resolved.playlist_url).await?;
+            // The service said this would play and the playlist server
+            // says otherwise: ask it why, in its own terms.
+            if let (Some(service), Some(resolved)) = (service, &resolved) {
+                service.explain(resolved).await?;
             }
-            if twitch.is_none() && !looks_like_a_playlist(url) {
+            if service.is_none() && !looks_like_a_playlist(url) {
                 bail!(
-                    "{}: only HLS playlists (.m3u8) and twitch.tv addresses play from the \
-                     network for now ({e})",
+                    "{}: only HLS playlists (.m3u8), twitch.tv and YouTube addresses play \
+                     from the network for now ({e})",
                     location.label()
                 );
             }
@@ -989,7 +1043,7 @@ mod tests {
         assert!(engine.source.audio.is_none(), "the fixture has no sound");
         assert_eq!(
             engine.source.location.label(),
-            format!("{addr}/live/playlist.m3u8")
+            format!("{addr}/.../playlist.m3u8")
         );
 
         let end = watch(&engine, |_| false).await;

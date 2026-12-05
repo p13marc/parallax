@@ -53,7 +53,9 @@ pub use http::{HttpMethod, HttpSink, HttpSinkStats, HttpSrc, HttpSrcBuilder};
 #[cfg(feature = "http")]
 pub use http_cache::{HttpCacheSrc, HttpCacheSrcBuilder};
 #[cfg(feature = "http")]
-pub use http_client::{BodyChunk, HttpClient, HttpClientBuilder, HttpRequest, HttpResponse};
+pub use http_client::{
+    BodyChunk, HttpClient, HttpClientBuilder, HttpRequest, HttpResponse, redact_url,
+};
 
 // WebSocket (feature-gated)
 #[cfg(feature = "websocket")]

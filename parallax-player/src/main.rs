@@ -24,6 +24,7 @@ mod stream;
 mod thumbnail;
 mod twitch;
 mod ui;
+mod youtube;
 
 use location::Location;
 
@@ -375,7 +376,9 @@ fn stream_line(hls: &parallax::elements::HlsSrcHandle) -> String {
 )]
 struct Args {
     /// What to play, in order: MP4/MOV, MKV/WebM or MPEG-TS files, HLS
-    /// playlist addresses, or twitch.tv channels and videos.
+    /// playlist addresses, twitch.tv channels and videos, or YouTube videos
+    /// and broadcasts (through yt-dlp; `PARALLAX_YTDLP` says where it is if
+    /// it is not on `PATH`).
     #[arg(value_parser = |text: &str| Ok::<_, std::convert::Infallible>(Location::parse(text)))]
     files: Vec<Location>,
 
@@ -479,15 +482,18 @@ struct Args {
     #[arg(long)]
     low_latency: bool,
 
-    /// Print the HLS playlist a twitch.tv address resolves to, and exit.
+    /// Print the HLS playlist a twitch.tv or YouTube address resolves to,
+    /// and exit.
     ///
     /// For finding out which half failed when a stream will not play: the
     /// address that comes out can be given to anything that plays HLS, and
-    /// what is wrong with one that will not resolve is said in words. It
-    /// carries a playback token good for a few minutes — it is a
-    /// credential, if a short-lived and anonymous one. Unlike opening a
-    /// stream, this asks the playlist server as well as the API, so that an
-    /// address about to be refused is reported as that.
+    /// what is wrong with one that will not resolve is said in words. It is
+    /// a credential: Twitch's carries a playback token good for a few
+    /// minutes; YouTube's is good for hours, from this machine only, and
+    /// has this machine's IP address in it — do not paste it anywhere
+    /// public. Unlike opening a Twitch stream, this asks the playlist
+    /// server as well as the API, so that an address about to be refused is
+    /// reported as that.
     #[arg(long, value_name = "URL")]
     resolve: Option<String>,
 }
@@ -519,14 +525,41 @@ impl Args {
     }
 }
 
-/// `--resolve`: a twitch.tv address in, its playlist URL out.
+/// What to log: `RUST_LOG`, quieter about one crate unless it is named.
+///
+/// YouTube's transport streams carry packets whose header says a payload
+/// follows while their adaptation field fills all 188 bytes, and
+/// `mpeg2ts_reader` warns about every one — dozens a minute, in which a
+/// warning that means something drowns (#395). Naming the crate in
+/// `RUST_LOG` gets them back.
+fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let filter = tracing_subscriber::EnvFilter::new(rust_log.unwrap_or_default());
+    if rust_log.is_some_and(|directives| directives.contains("mpeg2ts_reader")) {
+        filter
+    } else {
+        filter.add_directive("mpeg2ts_reader::packet=error".parse().expect("a directive"))
+    }
+}
+
+/// `--resolve`: a twitch.tv or YouTube address in, its playlist URL out.
 fn resolve(address: &str, low_latency: bool) -> anyhow::Result<()> {
-    let Some(target) = twitch::Target::parse(address) else {
-        anyhow::bail!("{address:?} is not a Twitch channel or video address");
-    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    if let Some(target) = youtube::Target::parse(address) {
+        let resolved = runtime.block_on(youtube::Resolver::new().resolve(&target))?;
+        tracing::info!(
+            "{}: {} ({})",
+            target.address(),
+            resolved.title,
+            if resolved.live { "live" } else { "a video" }
+        );
+        println!("{}", resolved.playlist_url);
+        return Ok(());
+    }
+    let Some(target) = twitch::Target::parse(address) else {
+        anyhow::bail!("{address:?} is not a Twitch or YouTube address");
+    };
     let resolved = runtime.block_on(async {
         let client = parallax::elements::HttpClient::shared()?;
         let resolver = twitch::Resolver::new(client).low_latency(low_latency);
@@ -555,7 +588,7 @@ fn main() -> anyhow::Result<()> {
     // `tracing_subscriber::fmt()` writes to stdout by default.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
         .init();
 
     let args = Args::parse();
@@ -3166,6 +3199,24 @@ fn controls_visible(playing: bool, paused: bool, idle: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The TS reader's per-packet warning stays out of a log unless the
+    /// crate is asked for by name.
+    #[test]
+    fn the_ts_reader_is_quiet_unless_asked_for() {
+        assert!(
+            log_filter(None)
+                .to_string()
+                .contains("mpeg2ts_reader::packet=error")
+        );
+        assert!(
+            log_filter(Some("info"))
+                .to_string()
+                .contains("mpeg2ts_reader::packet=error")
+        );
+        let asked = log_filter(Some("info,mpeg2ts_reader=warn")).to_string();
+        assert!(!asked.contains("=error"), "{asked}");
+    }
 
     #[test]
     fn the_controls_only_get_out_of_the_way_of_playback() {

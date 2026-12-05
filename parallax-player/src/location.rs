@@ -10,7 +10,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::twitch;
+use crate::{twitch, youtube};
 
 /// Whether `text` is a network address: it starts with `http://` or
 /// `https://`, in any case. One test, used wherever text is sorted into
@@ -84,9 +84,9 @@ pub enum Location {
 impl Location {
     /// Read what a person typed, pasted or dropped.
     ///
-    /// `http(s)://…` is an address. So is a bare `twitch.tv/somebody`, the
-    /// way people write it — unless a file by that name is really there,
-    /// because a path the shell completed is a path.
+    /// `http(s)://…` is an address. So is a bare `twitch.tv/somebody` or
+    /// `youtu.be/…`, the way people write them — unless a file by that
+    /// name is really there, because a path the shell completed is a path.
     pub fn parse(text: &str) -> Self {
         let text = text.trim();
         let lower = text.to_ascii_lowercase();
@@ -106,7 +106,9 @@ impl Location {
         {
             return location;
         }
-        if twitch::Target::parse(text).is_some() && !Path::new(text).exists() {
+        if (twitch::Target::parse(text).is_some() || youtube::Target::parse(text).is_some())
+            && !Path::new(text).exists()
+        {
             return Self::Url(format!("https://{text}"));
         }
         Self::File(PathBuf::from(text))
@@ -139,8 +141,10 @@ impl Location {
     }
 
     /// A short name for a title bar or a list: the file's name, or the
-    /// address without its scheme, its query — and any `user:password@`,
-    /// because this is what goes in the title, the notices and the log.
+    /// address as `redact_url` shows it, without its scheme — host and file
+    /// name, because this is what goes in the title, the notices and the
+    /// log, and a query, a `user:password@` or a path can each carry a
+    /// credential. A Twitch or YouTube page is its own address, shortened.
     pub fn label(&self) -> String {
         match self {
             Self::File(path) => path
@@ -151,19 +155,12 @@ impl Location {
                 if let Some(target) = twitch::Target::parse(url) {
                     return target.address();
                 }
-                let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-                let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-                let (authority, path) = match rest.split_once('/') {
-                    Some((authority, path)) => (authority, Some(path)),
-                    None => (rest, None),
-                };
-                let host = authority
-                    .rsplit_once('@')
-                    .map_or(authority, |(_, host)| host);
-                match path {
-                    Some(path) => format!("{host}/{path}").trim_end_matches('/').to_string(),
-                    None => host.to_string(),
+                if let Some(target) = youtube::Target::parse(url) {
+                    return target.address();
                 }
+                let shown = parallax::elements::redact_url(url);
+                let rest = shown.split_once("://").map_or(&*shown, |(_, rest)| rest);
+                rest.trim_end_matches('/').to_string()
             }
         }
     }
@@ -208,16 +205,16 @@ mod tests {
         let label = |text: &str| Location::Url(text.to_string()).label();
         assert_eq!(
             label("https://user:secret@example.com/live/a.m3u8?token=t#x"),
-            "example.com/live/a.m3u8"
+            "example.com/.../a.m3u8"
         );
         assert_eq!(label("https://user@example.com/"), "example.com");
         assert_eq!(label("https://user:p@ss@example.com"), "example.com");
         // An `@` further along is part of the path, not a credential.
         assert_eq!(
-            label("https://example.com/@somebody/live.m3u8"),
-            "example.com/@somebody/live.m3u8"
+            label("https://example.com/@somebody.m3u8"),
+            "example.com/@somebody.m3u8"
         );
-        assert_eq!(label("https://example.com/a/"), "example.com/a");
+        assert_eq!(label("https://example.com/a/"), "example.com/...");
     }
 
     /// A launcher that passes addresses passes network shares as addresses
@@ -281,6 +278,14 @@ mod tests {
             Location::parse("www.twitch.tv/videos/123"),
             url("https://www.twitch.tv/videos/123")
         );
+        assert_eq!(
+            Location::parse("youtu.be/aqz-KE-bpKQ"),
+            url("https://youtu.be/aqz-KE-bpKQ")
+        );
+        assert_eq!(
+            Location::parse("youtube.com/watch?v=aqz-KE-bpKQ"),
+            url("https://youtube.com/watch?v=aqz-KE-bpKQ")
+        );
 
         let file = |text: &str| Location::File(PathBuf::from(text));
         assert_eq!(Location::parse("film.mkv"), file("film.mkv"));
@@ -326,8 +331,26 @@ mod tests {
             "twitch.tv/somebody"
         );
         assert_eq!(
+            Location::parse("https://cdn.example.com/master.m3u8?token=SECRET").label(),
+            "cdn.example.com/master.m3u8"
+        );
+        assert_eq!(
             Location::parse("https://cdn.example.com/live/master.m3u8?token=SECRET").label(),
-            "cdn.example.com/live/master.m3u8"
+            "cdn.example.com/.../master.m3u8"
+        );
+        // A googlevideo address, pasted: its path holds the signature, the
+        // expiry and the viewer's IP address (#395).
+        assert_eq!(
+            Location::parse(
+                "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1764979200/\
+                 ip/192.0.2.1/sig/SIGNATURE/file/index.m3u8"
+            )
+            .label(),
+            "manifest.googlevideo.com/.../index.m3u8"
+        );
+        assert_eq!(
+            Location::parse("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30").label(),
+            "youtube.com/watch?v=aqz-KE-bpKQ"
         );
         assert_eq!(
             Location::parse("film.mkv").path(),

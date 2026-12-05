@@ -156,6 +156,14 @@ play-twitch CHANNEL SECS="20" *ARGS:
         | tee /dev/stderr | grep -qE 'presented=[1-9]' \
         || { echo 'no frames were presented'; exit 1; }
 
+# The same for a YouTube video or broadcast, resolved through yt-dlp (#395;
+# PARALLAX_YTDLP if it is not on PATH): `just play-youtube youtu.be/<id>`.
+play-youtube ADDRESS SECS="20" *ARGS:
+    cargo build -p parallax-player
+    ./target/debug/parallax-player --headless --exit-after={{SECS}} {{ARGS}} "{{ADDRESS}}" \
+        | tee /dev/stderr | grep -qE 'presented=[1-9]' \
+        || { echo 'no frames were presented'; exit 1; }
+
 # Vulkan Video (#3). Mirrors CI's vulkan-check, and exists because of root
 # CLAUDE.md gotcha 11b: `elements::codec::hw_encoder`/`hw_decoder` need
 # `vulkan-video` AND a codec feature, so this combination is the only one
