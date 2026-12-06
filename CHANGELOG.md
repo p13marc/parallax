@@ -10,7 +10,15 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
-The plugin ABI is now **17**.
+## [0.12.0] — 2026-12-06
+
+Live streaming playback: `HlsSrc` plays HLS from a URL — live and on
+demand, MPEG-TS and fragmented MP4, low-latency prefetch, separate audio
+renditions, seeking — and `parallax-player` uses it to open Twitch and
+YouTube addresses. The plugin ABI is now **17**; `parallax-pipeline-macros`
+is unchanged at **0.2.0**. See the **Breaking** entries: HTTP is async on
+`reqwest`, encoders write into the arena they are handed,
+`Metadata::default().dts` is `NONE`, and HLS audio renditions are opt-in.
 
 - **MP3 and FLAC play from containers and transport streams** (#323).
   `SymphoniaDecoder` decodes a whole file in memory and nothing else; there
@@ -2100,7 +2108,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.11.0...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.12.0...HEAD
+[0.12.0]: https://github.com/p13marc/parallax/releases/tag/0.12.0
 [0.11.0]: https://github.com/p13marc/parallax/releases/tag/0.11.0
 [0.10.1]: https://github.com/p13marc/parallax/releases/tag/0.10.1
 [0.10.0]: https://github.com/p13marc/parallax/releases/tag/0.10.0

@@ -64,6 +64,21 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.12.0" date="2026-12-06">
+      <description>
+        <p>Live streams, and the desktop's media controls.</p>
+        <ul>
+          <li>Open a web address: HLS streams, and Twitch channels and videos</li>
+          <li>Live streams play at the live edge, with a key to catch up after a pause</li>
+          <li>Media keys and the desktop's media controls work</li>
+          <li>F11, Ctrl+Q, Home and End; Escape no longer closes the window</li>
+          <li>Double-click for full screen without pausing the film</li>
+          <li>Previous and next buttons, tooltips, and an About page</li>
+          <li>Opening a folder plays the videos in it</li>
+          <li>MP3 and FLAC audio play, and so does 10-bit video</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.11.0" date="2026-11-29">
       <description>
         <p>A new interface, and a player that behaves like one.</p>
