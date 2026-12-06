@@ -164,6 +164,13 @@ play-youtube ADDRESS SECS="20" *ARGS:
         | tee /dev/stderr | grep -qE 'presented=[1-9]' \
         || { echo 'no frames were presented'; exit 1; }
 
+# Pin the Flatpak's bundled yt-dlp to its latest release (#415), or to the
+# release named. YouTube breaks old yt-dlp releases within weeks, and the
+# Flatpak's copy is only as fresh as the last release, so run this before
+# tagging one. `just update-yt-dlp --check` only reports (exit 1 = behind).
+update-yt-dlp *ARGS:
+    scripts/update_yt_dlp.py {{ARGS}}
+
 # Vulkan Video (#3). Mirrors CI's vulkan-check, and exists because of root
 # CLAUDE.md gotcha 11b: `elements::codec::hw_encoder`/`hw_decoder` need
 # `vulkan-video` AND a codec feature, so this combination is the only one

@@ -1,0 +1,58 @@
+name: Flatpak
+# Builds the player's Flatpak on every pull request that changes its
+# packaging (#415). release.yml builds it too, but only from a tag, so a
+# manifest change that does not build (a yt-dlp bump with the wrong sha256,
+# a module that no longer installs) used to fail for the first time after
+# the release was cut, and a tag cannot be rebuilt from a fixed manifest.
+on:
+  pull_request:
+    paths:
+      - 'flatpak/**'
+      - '.forgejo/workflows/flatpak.yml'
+
+jobs:
+  build:
+    runs-on: flatpak
+    env:
+      # SDK/runtime installs persist on the runner cache disk (as release.yml)
+      FLATPAK_USER_DIR: /srv/cache/flatpak/inst
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7.0.1
+      - name: Build the flatpak
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          # Staged on the cache disk like release.yml's build (flatpak-builder
+          # wants the state dir and the build tree on one filesystem), but in
+          # a directory of this run's own: a pull request never touches the
+          # release's incremental state, and the last step removes it all.
+          # A run that died before its clean-up left its directory behind;
+          # one older than six hours is nobody's.
+          mkdir -p /srv/cache/flatpak/parallax-pr
+          find /srv/cache/flatpak/parallax-pr -mindepth 1 -maxdepth 1 -mmin +360 -exec rm -rf {} +
+          work="/srv/cache/flatpak/parallax-pr/$GITHUB_RUN_ID"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+          mkdir -p "$work" && cp -a . "$work/src"
+          cd "$work/src"
+          flatpak-builder --user --force-clean --disable-rofiles-fuse \
+            --state-dir="$work/state" --install-deps-from=flathub \
+            builddir flatpak/com.github.p13marc.ParallaxPlayer.yml
+      - name: What it bundles runs in the sandbox
+        # The player starts, and the yt-dlp it runs is the one pinned and
+        # runs (`flatpak build` mounts the Sdk, whose python3 stands in for
+        # the Platform's). No network: no test talks to YouTube.
+        run: |
+          cd "$WORK/src"
+          manifest=flatpak/com.github.p13marc.ParallaxPlayer.yml
+          # `flatpak build` runs a command in the finished build dir, with
+          # /app/bin first on PATH. Not `flatpak-builder --run`: it mounts the
+          # build dir through rofiles-fuse, which this runner cannot spawn,
+          # and its run mode takes no --disable-rofiles-fuse.
+          run() { flatpak build --die-with-parent builddir "$@"; }
+          run parallax-player --version
+          pinned=$(sed -n 's|.*/yt-dlp/releases/download/\([^/]*\)/yt-dlp$|\1|p' "$manifest")
+          bundled=$(run yt-dlp --version)
+          echo "yt-dlp $bundled (pinned: $pinned)"
+          [ -n "$pinned" ] && [ "$bundled" = "$pinned" ]
+      - name: Clean up
+        if: always()
+        run: rm -rf "/srv/cache/flatpak/parallax-pr/$GITHUB_RUN_ID"

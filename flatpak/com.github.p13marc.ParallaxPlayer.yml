@@ -25,8 +25,8 @@ finish-args:
   # Audio playback (the runtime's alsa-lib routes to PulseAudio/PipeWire
   # through the bundled pulse plugin, matching the player's `alsa` feature)
   - --socket=pulseaudio
-  # Network streams: HLS, and twitch.tv addresses (#350). Without it the
-  # player opens files and nothing else.
+  # Network streams: HLS, and Twitch and YouTube addresses (#350, #395).
+  # Without it the player opens files and nothing else.
   - --share=network
   # Media access. The file dialog goes through the XDG portal (ashpd), but
   # the player also takes plain paths on the command line and writes
@@ -82,3 +82,23 @@ modules:
           - builddir
           - .flatpak-builder
           - export-repo
+
+  # yt-dlp resolves YouTube addresses (#395); the sandbox cannot see the
+  # host's, so it ships here (#415). This is the release zipapp: pure Python,
+  # run by the Platform's own python3 (3.13 in 25.08) on any architecture.
+  # No JavaScript runtime is bundled. yt-dlp warns that YouTube extraction
+  # without one is deprecated, but the HLS manifest the player plays comes
+  # back without it, for videos and broadcasts alike (checked 2026-12-06).
+  #
+  # YouTube breaks old yt-dlp releases within weeks, and this copy is only as
+  # fresh as the last player release: `just update-yt-dlp` before tagging
+  # (renovate.json's custom manager does the same once repo configs apply).
+  # It comes last so that a bump rebuilds this module alone.
+  - name: yt-dlp
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 yt-dlp ${FLATPAK_DEST}/bin/yt-dlp
+    sources:
+      - type: file
+        url: https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp
+        sha256: 72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d

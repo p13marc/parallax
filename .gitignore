@@ -19,3 +19,6 @@ log.txt
 
 # Local Claude Code settings (permissions), per-checkout
 .claude/settings.local.json
+
+# Python bytecode from running scripts/*.py
+__pycache__/

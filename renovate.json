@@ -24,6 +24,27 @@
         "opus"
       ],
       "allowedVersions": "<0.4"
+    },
+    {
+      "description": "yt-dlp goes stale against YouTube within weeks: it gets its own PR, never held behind a failing cargo group (#415)",
+      "matchPackageNames": [
+        "yt-dlp/yt-dlp"
+      ],
+      "groupName": "yt-dlp"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The Flatpak's bundled yt-dlp (#415): the version in the release URL and the sha256 under it. The datasource reads the new sha256 from the release's SHA2-256SUMS; `just update-yt-dlp` makes the same change by hand.",
+      "managerFilePatterns": [
+        "/^flatpak/com\\.github\\.p13marc\\.ParallaxPlayer\\.yml$/"
+      ],
+      "matchStrings": [
+        "url: https://github\\.com/(?<depName>yt-dlp/yt-dlp)/releases/download/(?<currentValue>[^/\\s]+)/yt-dlp\\s+sha256: (?<currentDigest>[0-9a-f]{64})"
+      ],
+      "datasourceTemplate": "github-release-attachments",
+      "versioningTemplate": "loose"
     }
   ]
 }

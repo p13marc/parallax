@@ -10,6 +10,16 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **`parallax-player`'s Flatpak plays YouTube** (#415). The sandbox cannot
+  see the host's `yt-dlp`, so the Flatpak bundles the release zipapp,
+  pinned by version and sha256 and run by the Platform's `python3`.
+  YouTube breaks old yt-dlp releases within weeks, so `just update-yt-dlp`
+  (`scripts/update_yt_dlp.py`) re-pins it from the release's
+  `SHA2-256SUMS` before each release; `renovate.json` carries a custom
+  manager for the same bump. A new `Flatpak` workflow builds the Flatpak on
+  pull requests that change `flatpak/`, so a manifest that does not build
+  is caught before a tag is cut from it.
+
 ## [0.12.0] — 2026-12-06
 
 Live streaming playback: `HlsSrc` plays HLS from a URL — live and on
