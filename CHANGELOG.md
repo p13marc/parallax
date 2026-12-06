@@ -10,6 +10,12 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-12-06
+
+A Flatpak release: YouTube addresses play in `parallax-player`'s Flatpak,
+which now bundles `yt-dlp`. The library is unchanged from 0.12.0, so
+`parallax-pipeline` 0.12.1 is not published to crates.io.
+
 - **`parallax-player`'s Flatpak plays YouTube** (#415). The sandbox cannot
   see the host's `yt-dlp`, so the Flatpak bundles the release zipapp,
   pinned by version and sha256 and run by the Platform's `python3`.
@@ -2118,7 +2124,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.12.0...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.12.1...HEAD
+[0.12.1]: https://github.com/p13marc/parallax/releases/tag/0.12.1
 [0.12.0]: https://github.com/p13marc/parallax/releases/tag/0.12.0
 [0.11.0]: https://github.com/p13marc/parallax/releases/tag/0.11.0
 [0.10.1]: https://github.com/p13marc/parallax/releases/tag/0.10.1
