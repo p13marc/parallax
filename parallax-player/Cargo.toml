@@ -77,7 +77,7 @@ zbus = { version = "6", default-features = false, features = ["tokio", "proxy", 
 # data device of our own on the window's connection. Both are already in the
 # tree at these versions — sctk 0.20 through Iced's clipboard, wayland-backend
 # with `client_system` through winit — so this adds no crate, only a use.
-sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false }
+sctk = { package = "smithay-client-toolkit", version = "0.21", default-features = false }
 wayland-backend = { version = "0.3", default-features = false, features = ["client_system"] }
 # The window's display handle, to find that connection.
 raw-window-handle = "0.6"
@@ -90,7 +90,7 @@ png = "0.18"
 # Seek-bar previews (#282). Already in the lock as a transitive dependency of
 # `cryoglyph`, iced's text renderer, so this compiles nothing new and cannot
 # duplicate a major.
-lru = "0.16"
+lru = "0.19"
 clap = { version = "4", features = ["derive"] }
 # Twitch's API answers in JSON (`src/twitch.rs`). Already in the lock — the
 # root crate depends on it.

@@ -101,7 +101,7 @@ smallvec = "1"
 thiserror = "2"
 
 # Metrics & logging
-metrics = "0.24"
+metrics = "0.25"
 tracing = "0.1"
 # Only the `parallax-launch` binary installs a subscriber; a library must not.
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
@@ -157,7 +157,7 @@ retina = { version = "0.4", optional = true }
 # break in a patch release. Pinned in the manifest, not only in Cargo.lock,
 # because a library's lockfile is not published: every user enabling `rtsp`
 # would resolve 0.4.3 and fail to build retina. Drop it when retina follows.
-pretty-hex = { version = "=0.4.2", optional = true }
+pretty-hex = { version = "=0.5.2", optional = true }
 url = { version = "2", optional = true }
 
 # MPEG-TS demuxer (optional)
@@ -177,7 +177,7 @@ pollster = { version = "1", optional = true }
 ash = { version = "0.38", optional = true }
 
 # H.264 bitstream parsing (optional)
-h264-reader = { version = "0.9", optional = true }
+h264-reader = { version = "0.10", optional = true }
 
 # VA-API hardware decode (optional).
 #
@@ -244,7 +244,7 @@ matroska-demuxer = { version = "0.8", optional = true }
 env-libvpx-sys = { version = "5", optional = true, features = ["generate"] }
 
 # Opus audio codec (bindings to libopus)
-opus = { version = "0.3", optional = true }
+opus = { version = "0.4", optional = true }
 
 # AC-3 / E-AC-3 audio decoder (pure Rust; young crate — pin exact).
 # oxideav-core supplies the Packet/Decoder types its API speaks.
