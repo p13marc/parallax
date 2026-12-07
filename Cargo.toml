@@ -168,7 +168,7 @@ winit = { version = "0.30", optional = true }
 softbuffer = { version = "0.4", optional = true }
 # GPU presentation backend for autovideosink (#190): YUV upload + shader
 # convert/scale. Heavy dep tree — behind `display-gpu`, never default.
-wgpu = { version = "30", optional = true }
+wgpu = { version = "31", optional = true }
 pollster = { version = "1", optional = true }
 
 # Vulkan Video (optional)
