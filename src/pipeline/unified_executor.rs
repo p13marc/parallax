@@ -4251,11 +4251,11 @@ async fn handle_upstream_hop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// A `produce` that took this long was waiting for something — a device, a
 /// clock — rather than computing. See the `yield_now` in the source loop.
 const PACED_PRODUCE: std::time::Duration = std::time::Duration::from_millis(1);
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_source_task(
     name: String,
     node_id: NodeId,
