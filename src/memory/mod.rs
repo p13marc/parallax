@@ -53,7 +53,6 @@ mod eventfd;
 mod external;
 pub mod ipc;
 mod ipc_ring;
-mod segment;
 mod shared_refcount;
 
 pub use budget::{OutputArena, OutputBudget};
@@ -66,7 +65,7 @@ pub use external::{ExternalReleaseHook, ExternalSlot};
 pub use ipc_ring::{
     DEFAULT_IPC_RING_CAPACITY, IPC_RING_VERSION, IpcChannel, IpcChannelState, IpcDescriptor,
 };
-pub use segment::MemoryType;
+pub use parallax_core::memory::MemoryType;
 pub use shared_refcount::{
     ArenaMetrics, SharedArena, SharedArenaCache, SharedIpcSlotRef, SharedSlotRef,
 };

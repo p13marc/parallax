@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>parallax viewer</title>
+    <style>
+      html, body { height: 100%; margin: 0; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
+      body { display: flex; flex-direction: column; }
+      form { display: flex; gap: 8px; padding: 8px; flex-wrap: wrap; }
+      input { flex: 1 1 16em; padding: 4px 6px; background: #222; color: inherit; border: 1px solid #444; }
+      button { padding: 4px 14px; }
+      canvas { flex: 1; min-height: 0; width: 100%; background: black; }
+      footer { display: flex; justify-content: space-between; gap: 16px; padding: 6px 8px; color: #999; }
+    </style>
+  </head>
+  <body>
+    <form id="form">
+      <input id="router" value="ws://localhost:10000" aria-label="zenoh remote-api endpoint" />
+      <input id="key" placeholder="…/@media/<producer>/<stream>/video/h264/<tier>" aria-label="@media key expression" required />
+      <button id="go">Watch</button>
+    </form>
+    <canvas id="screen"></canvas>
+    <footer><span id="status">loading…</span><span id="stats"></span></footer>
+    <script type="module" src="./dist/viewer.js"></script>
+  </body>
+</html>

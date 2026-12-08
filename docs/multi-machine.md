@@ -198,6 +198,13 @@ A browser consumes the same key expression through
   `codec::annexb::h264_profile_level_id` does that, and
   `h264_browser_compatible` reports the cases a browser will refuse.
 
+Both of those, and the rest of what a browser needs to know about the plane,
+are callable from JavaScript: `parallax-web` compiles `parallax-core` — the
+engine's OS-free half — to WebAssembly and exposes `parseMediaKey`,
+`decodeFrameMeta`, `codecString`, `isKeyframe` and `letterbox`.
+`parallax-web/viewer` is a working viewer on top of them; its README has the
+router and publisher commands.
+
 The keyframe gate matters here for the same reason it matters in parallax: a
 decoder fed a mid-GOP access unit produces nothing and complains for a whole
 GOP. `ZenohSrc` gates on the publisher's byte-level keyframe flag; a browser

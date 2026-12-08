@@ -15,7 +15,7 @@
 //! # Example
 //!
 //! ```rust
-//! use parallax::codec::annexb;
+//! use parallax_core::codec::annexb;
 //!
 //! // start code, SPS (nal type 7), start code, IDR (nal type 5)
 //! let stream = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0xAA];
@@ -269,7 +269,7 @@ pub fn param_set_blob(data: &[u8], codec: NalCodec) -> Option<Vec<u8>> {
 /// has seen and repairs a bare keyframe on its way out.
 ///
 /// ```
-/// use parallax::codec::annexb::{NalCodec, ParamSetCache};
+/// use parallax_core::codec::annexb::{NalCodec, ParamSetCache};
 ///
 /// let mut cache = ParamSetCache::new(NalCodec::H264);
 ///
@@ -281,7 +281,7 @@ pub fn param_set_blob(data: &[u8], codec: NalCodec) -> Option<Vec<u8>> {
 /// let bare = [0, 0, 0, 1, 0x65, 0xBB];
 /// let repaired = cache.prepare(&bare);
 /// assert!(matches!(repaired, std::borrow::Cow::Owned(_)));
-/// assert!(parallax::codec::annexb::has_param_sets(&repaired, NalCodec::H264));
+/// assert!(parallax_core::codec::annexb::has_param_sets(&repaired, NalCodec::H264));
 /// ```
 #[derive(Clone, Debug)]
 pub struct ParamSetCache {
@@ -358,7 +358,7 @@ impl ParamSetCache {
 /// [`ParamSetCache`] keeps.
 ///
 /// ```
-/// use parallax::codec::annexb;
+/// use parallax_core::codec::annexb;
 ///
 /// // SPS: profile_idc 0x64 (High), constraints 0x0c, level_idc 0x14 (2.0)
 /// let au = [0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x14, 0xAC];
@@ -750,7 +750,7 @@ mod tests {
         // `67 64 0c 14 ...` => High profile, constraints 0x0c, level 2.0.
         let stream = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/tiny_64x64.h264"
+            "/../tests/fixtures/tiny_64x64.h264"
         ))
         .expect("fixture");
 

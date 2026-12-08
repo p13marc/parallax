@@ -15,7 +15,7 @@ const CAPACITY: usize = 64;
 
 /// The cues a host should be drawing, and the ones about to be due.
 ///
-/// Modelled on [`FrameMailbox`](crate::video::FrameMailbox) — same flush
+/// Modelled on `FrameMailbox` — same flush
 /// generations, same `Arc` sharing, same "the host asks, nothing is pushed at
 /// it" shape — with one deliberate difference: a cue is an **interval**, so
 /// this *retains* until the out-time rather than handing each item over once.

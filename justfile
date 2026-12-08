@@ -88,6 +88,46 @@ check-display:
     cargo clippy --all-targets --features display,display-gpu -- -D warnings
     cargo clippy --all-targets --features display -- -D warnings
 
+# The OS-free core (`parallax-core`) and its browser bindings (`parallax-web`).
+#
+# The wasm32 build is the load-bearing line: `parallax-core` promises to name
+# no operating system, and nothing but compiling it for a target without one
+# holds it to that — a `tokio` or `rustix` import added to a moved module
+# builds fine everywhere else. Needs `rustup target add wasm32-unknown-unknown`
+# (once per toolchain); `check-web` also needs node and the wasm-bindgen CLI
+# at the version `parallax-web/Cargo.toml` pins (`just install-wasm-bindgen`).
+check-wasm:
+    cargo clippy -p parallax-pipeline-core --all-targets --features cbor -- -D warnings
+    cargo test -p parallax-pipeline-core --features cbor
+    cargo check -p parallax-pipeline-core --features cbor --target wasm32-unknown-unknown
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p parallax-pipeline-core --features cbor
+
+wasm_bindgen_version := `sed -n 's/^wasm-bindgen = "=\(.*\)"$/\1/p' parallax-web/Cargo.toml`
+
+install-wasm-bindgen:
+    cargo install wasm-bindgen-cli --version {{wasm_bindgen_version}} --locked
+
+# Host tests, then the module as JavaScript sees it: built for wasm32, glued
+# for Node, and driven by `parallax-web/smoke.mjs` against the same fixtures.
+check-web: check-wasm
+    cargo clippy -p parallax-web --all-targets -- -D warnings
+    cargo test -p parallax-web
+    cargo build -p parallax-web --target wasm32-unknown-unknown --release
+    wasm-bindgen --target nodejs --out-dir target/parallax-web/node target/wasm32-unknown-unknown/release/parallax_web.wasm
+    node parallax-web/smoke.mjs target/parallax-web/node
+
+# Build the viewer: the browser module into `parallax-web/viewer/pkg`, then
+# the page's bundle (zenoh-ts included) into `parallax-web/viewer/dist`.
+build-web:
+    cargo build -p parallax-web --target wasm32-unknown-unknown --release
+    wasm-bindgen --target web --out-dir parallax-web/viewer/pkg target/wasm32-unknown-unknown/release/parallax_web.wasm
+    cd parallax-web/viewer && npm ci --no-audit --no-fund && npm run build
+
+# Serve the viewer on http://localhost:8080 (see parallax-web/README.md for
+# the router and publisher it needs on the other end).
+serve-web: build-web
+    python3 -m http.server 8080 --bind 127.0.0.1 --directory parallax-web/viewer
+
 # The Iced integration crate and the player built on it (#267). Neither is in
 # `default-members`, so a bare `cargo` invocation never sees them — same
 # reason the `workspace-members` CI job exists.

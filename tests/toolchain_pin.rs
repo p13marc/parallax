@@ -83,6 +83,19 @@ fn the_pin_is_not_older_than_the_msrv() {
     );
 }
 
+/// Whether a `uses:` line takes the toolchain action at one commit.
+///
+/// The action's branches are named for toolchains — `@stable` installs
+/// whatever stable is today — and `@master`, which installs what `toolchain:`
+/// says, is still a branch: the code that runs in every job changes when it
+/// does. A full commit id is neither.
+fn pinned_action(line: &str) -> bool {
+    line.split("rust-toolchain@")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .is_some_and(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// The pin only binds CI if every job that installs a toolchain names it.
 /// A single `@stable` left behind is a job that silently goes on drifting —
 /// and one such job is all it takes, since they all lint the same tree.
@@ -91,7 +104,7 @@ fn no_ci_job_installs_a_floating_toolchain() {
     let floating: Vec<&str> = CI_YML
         .lines()
         .filter(|l| l.contains("rust-toolchain@") && !l.trim_start().starts_with('#'))
-        .filter(|l| !l.contains("rust-toolchain@master"))
+        .filter(|l| !pinned_action(l))
         .collect();
 
     assert!(
@@ -100,7 +113,19 @@ fn no_ci_job_installs_a_floating_toolchain() {
     );
 }
 
-/// The action ref is only half the line. `rust-toolchain@master` pins the
+/// The publish lane installs a toolchain too, and builds what is released.
+#[test]
+fn the_publish_lane_takes_the_action_at_one_commit() {
+    let floating: Vec<&str> = PUBLISH_YML
+        .lines()
+        .filter(|l| l.contains("rust-toolchain@") && !l.trim_start().starts_with('#'))
+        .filter(|l| !pinned_action(l))
+        .collect();
+
+    assert!(floating.is_empty(), "{floating:#?}");
+}
+
+/// The action ref is only half the line. A commit id pins the
 /// *action*; `toolchain:` picks the *compiler*, and a job that says
 /// `toolchain: stable` floats exactly as badly as `rust-toolchain@stable`
 /// would — while sailing through the check above.

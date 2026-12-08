@@ -5,11 +5,9 @@ use crate::clock::ClockTime;
 /// A line of timed text and the interval it belongs to.
 ///
 /// The interval is the whole difference between a cue and a frame, and it is
-/// why subtitles need their own store rather than a [`FrameMailbox`]: a frame
+/// why subtitles need their own store rather than a `FrameMailbox`: a frame
 /// is shown and forgotten, a cue is *active* from `start` until
 /// `start + duration` and has to be redrawn on every repaint in between.
-///
-/// [`FrameMailbox`]: crate::video::FrameMailbox
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cue {
     /// The text, already stripped of container and styling syntax. Newlines

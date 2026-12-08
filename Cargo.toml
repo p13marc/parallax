@@ -1,6 +1,8 @@
 [workspace]
 members = [
     ".",
+    "parallax-core",
+    "parallax-web",
     "parallax-macros",
     "parallax-iced",
     "parallax-player",
@@ -78,6 +80,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 name = "parallax"
 
 [dependencies]
+parallax-core = { package = "parallax-pipeline-core", version = "0.12.1", path = "parallax-core" }
 # Async runtime
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "fs", "io-util", "macros", "sync", "time", "signal"] }
 
@@ -333,7 +336,7 @@ simd-colorspace = ["dep:yuv"]
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]  # HTTP client, source/sink elements
 hls = ["http", "mpeg-ts", "dep:url"]  # HLS client source (HlsSrc); the HLS/DASH sinks need no feature
 websocket = ["tungstenite"]  # WebSocket source/sink elements
-zenoh = ["dep:zenoh", "dep:ciborium", "dep:serde_json"] # Zenoh pub/sub elements
+zenoh = ["dep:zenoh", "dep:ciborium", "dep:serde_json", "parallax-core/cbor"] # Zenoh pub/sub elements
 zenoh-unstable = ["zenoh", "zenoh/unstable"] # reliability control + matching listeners
 rtp = ["dep:rtp", "dep:rtcp", "dep:webrtc-util"]  # RTP/RTCP elements
 rtsp = ["rtp", "dep:retina", "dep:url", "dep:pretty-hex"]  # RTSP client (includes RTP support)

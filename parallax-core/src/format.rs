@@ -20,7 +20,7 @@
 //! - [`MediaCaps`]: Combined format + memory caps
 //!
 //! ```rust,ignore
-//! use parallax::format::{CapsValue, VideoFormatCaps, PixelFormat, Framerate};
+//! use parallax_core::format::{CapsValue, VideoFormatCaps, PixelFormat, Framerate};
 //!
 //! // Element accepts 1080p or 720p, any framerate
 //! let caps = VideoFormatCaps {
@@ -50,7 +50,7 @@ use smallvec::SmallVec;
 /// # Examples
 ///
 /// ```rust
-/// use parallax::format::CapsValue;
+/// use parallax_core::format::CapsValue;
 ///
 /// // Fixed value
 /// let fixed: CapsValue<u32> = CapsValue::Fixed(1920);
@@ -1416,7 +1416,7 @@ impl From<&[u8]> for CodecData {
 /// # Example
 ///
 /// ```rust
-/// use parallax::format::MemoryLayout;
+/// use parallax_core::format::MemoryLayout;
 ///
 /// // Request AVX-optimized alignment
 /// let layout = MemoryLayout::AVX;
@@ -1694,7 +1694,7 @@ impl VideoFormatCaps {
     /// # Example
     ///
     /// ```rust,ignore
-    /// use parallax::format::{VideoFormatCaps, MemoryLayout};
+    /// use parallax_core::format::{VideoFormatCaps, MemoryLayout};
     ///
     /// // Request AVX-aligned buffers for SIMD conversion
     /// let caps = VideoFormatCaps::any().with_layout(MemoryLayout::AVX);
@@ -2287,8 +2287,8 @@ impl From<Caps> for MediaCaps {
 /// # Example
 ///
 /// ```rust
-/// use parallax::format::{FormatMemoryCap, VideoFormatCaps, MemoryCaps, PixelFormat, CapsValue};
-/// use parallax::memory::MemoryType;
+/// use parallax_core::format::{FormatMemoryCap, VideoFormatCaps, MemoryCaps, PixelFormat, CapsValue};
+/// use parallax_core::memory::MemoryType;
 ///
 /// // RGB format supported on GPU only
 /// let gpu_rgb = FormatMemoryCap {
@@ -2397,8 +2397,8 @@ impl From<FormatMemoryCap> for MediaCaps {
 /// # Examples
 ///
 /// ```rust
-/// use parallax::format::{ElementMediaCaps, FormatMemoryCap, VideoFormatCaps, MemoryCaps, PixelFormat, CapsValue};
-/// use parallax::memory::MemoryType;
+/// use parallax_core::format::{ElementMediaCaps, FormatMemoryCap, VideoFormatCaps, MemoryCaps, PixelFormat, CapsValue};
+/// use parallax_core::memory::MemoryType;
 ///
 /// // Camera that supports multiple formats
 /// let camera_caps = ElementMediaCaps::new(vec![
@@ -2633,7 +2633,7 @@ impl From<FormatMemoryCap> for ElementMediaCaps {
 /// # Examples
 ///
 /// ```rust
-/// use parallax::format::{Caps, MediaFormat, VideoCodec};
+/// use parallax_core::format::{Caps, MediaFormat, VideoCodec};
 ///
 /// // Element that accepts any format
 /// let any_caps = Caps::any();
@@ -2735,7 +2735,7 @@ impl Caps {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::format::{Caps, PixelFormat};
+    /// use parallax_core::format::{Caps, PixelFormat};
     ///
     /// let caps = Caps::video_raw(1920, 1080, PixelFormat::Rgba);
     /// assert!(!caps.is_any());
@@ -2757,7 +2757,7 @@ impl Caps {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::format::{Caps, PixelFormat};
+    /// use parallax_core::format::{Caps, PixelFormat};
     ///
     /// let caps = Caps::video_raw_any_resolution(PixelFormat::Rgba);
     /// assert!(!caps.is_any());
@@ -2789,7 +2789,7 @@ impl Caps {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::format::{Caps, SampleFormat};
+    /// use parallax_core::format::{Caps, SampleFormat};
     ///
     /// let caps = Caps::audio_raw(48000, 2, SampleFormat::F32);
     /// assert!(!caps.is_any());

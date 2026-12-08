@@ -65,7 +65,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt
@@ -76,7 +76,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev g++ libclang-dev
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -92,7 +92,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev g++ libclang-dev
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -131,7 +131,7 @@ jobs:
       # `RUSTUP_TOOLCHAIN` outranks the file, so this is what keeps the job
       # honest. The number here is the MSRV; `Cargo.toml`'s `rust-version` is
       # the contract it enforces.
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: "1.97"
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -152,7 +152,7 @@ jobs:
       # no node in fedora:44 → install it first so JS actions work
       - run: dnf install -y nodejs git gcc gcc-c++ clang-devel libcamera-devel systemd-devel pipewire-devel pkgconf-pkg-config tar xz zstd
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -187,7 +187,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -213,7 +213,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev g++ libclang-dev
       # Without `components`, the toolchain has no clippy and the job fails
       # with "'cargo-clippy' is not installed", not with a lint.
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -252,7 +252,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y g++ libclang-dev libasound2-dev
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -294,7 +294,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y g++
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -315,7 +315,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libva-dev libclang-dev libvpx-dev pkg-config g++
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -338,7 +338,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev g++ libclang-dev
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -365,7 +365,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libopus-dev libdav1d-dev libvpx-dev nasm g++ libclang-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -389,7 +389,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev g++ libclang-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -399,6 +399,80 @@ jobs:
           cache-targets: false
       - run: cargo clippy -p parallax-pipeline-macros --all-targets -- -D warnings
       - run: cargo clippy -p example-plugin --all-targets -- -D warnings
+
+  # `parallax-core` promises to name no operating system; compiling it for a
+  # target that has none is the only thing that holds it to that. Neither it
+  # nor `parallax-web` is in `default-members`, so no other job tests them
+  # directly either (the core's code is *compiled* by all of them, through the
+  # engine, but its own unit tests and doctests run only here).
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@v7.0.1
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: https://github.com/Swatinem/rust-cache@v2.9.3
+        with:
+          key: web
+          cache-targets: false
+      # Every run: these are what hold the core to "names no operating
+      # system", and they cost one small crate.
+      - run: cargo clippy -p parallax-pipeline-core --all-targets --features cbor -- -D warnings
+      - run: cargo test -p parallax-pipeline-core --features cbor
+      - run: cargo check -p parallax-pipeline-core --features cbor --target wasm32-unknown-unknown
+      - run: cargo doc --no-deps -p parallax-pipeline-core --features cbor
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - run: cargo clippy -p parallax-web --all-targets -- -D warnings
+      - run: cargo test -p parallax-web
+      # The rest — a release wasm build, the glue generator, node, npm — only
+      # says something new when the browser side or its inputs changed, and
+      # the runner is small and shared. A manual run does all of it. The
+      # comparison is with master's tip, not the merge base: a branch must be
+      # up to date to merge, so the two are the same by the time it matters,
+      # and before that the worst case is a run that was not needed.
+      - id: touched
+        name: did this change touch the browser side?
+        run: |
+          git fetch --depth=1 origin master
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] ||
+             git diff --name-only FETCH_HEAD HEAD |
+               grep -qE '^(parallax-core/|parallax-web/|Cargo\.lock$|\.forgejo/workflows/ci\.yml$)'; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.touched.outputs.web == 'true'
+        run: sudo apt-get update && sudo apt-get install -y nodejs npm
+      # A prebuilt binary, not `cargo install`: building the CLI from source is
+      # minutes of a shared runner. The version is the one the crate pins —
+      # the next step fails, naming both, if they ever differ.
+      - if: steps.touched.outputs.web == 'true'
+        uses: https://github.com/taiki-e/install-action@v2.90.11
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      - if: steps.touched.outputs.web == 'true'
+        name: the CLI is the version parallax-web pins
+        run: |
+          want="$(sed -n 's/^wasm-bindgen = "=\(.*\)"$/\1/p' parallax-web/Cargo.toml)"
+          have="$(wasm-bindgen --version | awk '{print $2}')"
+          [ "$want" = "$have" ] || { echo "parallax-web pins wasm-bindgen $want, CI installed $have"; exit 1; }
+      - if: steps.touched.outputs.web == 'true'
+        run: cargo build -p parallax-web --target wasm32-unknown-unknown --release
+      - if: steps.touched.outputs.web == 'true'
+        run: wasm-bindgen --target nodejs --out-dir target/parallax-web/node target/wasm32-unknown-unknown/release/parallax_web.wasm
+      - if: steps.touched.outputs.web == 'true'
+        run: node parallax-web/smoke.mjs target/parallax-web/node
+      # The viewer's bundle: zenoh-ts imports a WebAssembly module of its own
+      # in a way no bundler handles unaided, so "it still bundles" is worth a
+      # line. Whether it then *plays* needs a router and a browser; see
+      # parallax-web/README.md.
+      - if: steps.touched.outputs.web == 'true'
+        run: wasm-bindgen --target web --out-dir parallax-web/viewer/pkg target/wasm32-unknown-unknown/release/parallax_web.wasm
+      - if: steps.touched.outputs.web == 'true'
+        run: npm ci --no-audit --no-fund && npm run build
+        working-directory: parallax-web/viewer
 
   # The feature union the crossterm player used to carry (#277). Every feature
   # here is built by some other job — display-check, vaapi-check, simd-check —
@@ -415,7 +489,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev g++ libclang-dev libdav1d-dev libopus-dev libvpx-dev libasound2-dev libva-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -437,7 +511,7 @@ jobs:
       # compositor, and render tests that run instead of skipping. The
       # validators check the desktop file and metainfo the Flatpak ships (#320).
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev fonts-dejavu-core libasound2-dev libva-dev libdav1d-dev libopus-dev libvpx-dev libudev-dev g++ libclang-dev pkg-config weston mesa-vulkan-drivers desktop-file-utils appstream dbus
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
@@ -491,7 +565,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev g++ libclang-dev
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -503,7 +577,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: ${{ env.RUST_VERSION }}
       # the docker cargo-deny action cannot see deny.toml -> install directly

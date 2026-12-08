@@ -26,9 +26,9 @@ use serde::{Deserialize, Serialize};
 /// conformance corpus of canonical CBOR vectors, checked into both.
 ///
 /// ```
-/// use parallax::wire::FrameMeta;
-/// use parallax::metadata::{BufferFlags, Metadata};
-/// use parallax::clock::ClockTime;
+/// use parallax_core::wire::FrameMeta;
+/// use parallax_core::metadata::{BufferFlags, Metadata};
+/// use parallax_core::clock::ClockTime;
 ///
 /// let mut meta = Metadata::new();
 /// meta.pts = ClockTime::from_nanos(1_000_000);
@@ -125,7 +125,7 @@ impl FrameMeta {
     }
 
     /// Encode as CBOR for the sample attachment.
-    #[cfg(feature = "zenoh")]
+    #[cfg(feature = "cbor")]
     pub fn to_cbor(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         ciborium::into_writer(self, &mut out).expect("FrameMeta serialization cannot fail");
@@ -137,7 +137,7 @@ impl FrameMeta {
     /// `None` for anything that is not a `FrameMeta` — a foreign publisher's
     /// attachment, a truncated one, a parallax-plane rkyv blob. Callers fall
     /// back; they never error.
-    #[cfg(feature = "zenoh")]
+    #[cfg(feature = "cbor")]
     pub fn from_cbor(bytes: &[u8]) -> Option<Self> {
         ciborium::from_reader(bytes).ok()
     }
@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(FrameMeta::from_metadata(&reordered, 0, 0).dts_ns, Some(0));
     }
 
-    #[cfg(feature = "zenoh")]
+    #[cfg(feature = "cbor")]
     #[test]
     fn absent_timing_is_missing_from_the_map_not_null() {
         // The load-bearing wire detail: a consumer reading the CBOR map must
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(FrameMeta::from_cbor(&cbor), Some(frame));
     }
 
-    #[cfg(feature = "zenoh")]
+    #[cfg(feature = "cbor")]
     #[test]
     fn a_foreign_attachment_decodes_to_none_rather_than_erroring() {
         // A parallax-plane rkyv attachment, a truncated blob, and noise.
@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(FrameMeta::from_cbor(b"not cbor at all"), None);
     }
 
-    #[cfg(feature = "zenoh")]
+    #[cfg(feature = "cbor")]
     #[test]
     fn a_full_frame_round_trips_through_cbor() {
         let frame = FrameMeta {

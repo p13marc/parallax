@@ -1,6 +1,6 @@
 //! M3U8 playlists, read (#345).
 //!
-//! [`HlsSink`](super::HlsSink) writes these; this is the other direction, and
+//! `HlsSink` writes these; this is the other direction, and
 //! what an HLS client is built on. Hand-rolled on purpose: the format is
 //! line-oriented and small, the writer next door already owns its
 //! vocabulary, and a playlist written by `HlsSink` and read back here is

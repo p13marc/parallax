@@ -10,6 +10,26 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **The OS-free half of the engine is its own crate, `parallax-pipeline-core`**
+  (lib `parallax_core`), and it builds for `wasm32-unknown-unknown`.
+  `format`, `metadata`, `error`, `codec` (the Annex-B/ADTS/VPx/AV1/ID3
+  readers), `subtitle`, `ClockTime`, `MemoryType`, the wire schema
+  (`wire::codes`, `WireMetadata`, `FrameMeta`), the presentation maths
+  (`video::{color, fit, layout}`, `PRESENT_WGSL`), the `m3u8` parser and the
+  `@media` key reader moved there. **Nothing moves for a user of `parallax`**:
+  every module is re-exported under the path it had. Three things are
+  visible: `Error::Device` and `DeviceError` now exist whichever device
+  features are on (the type moved beside `Error`); `FrameMeta::{to_cbor,
+  from_cbor}` are gated on the core's `cbor` feature, which `zenoh` turns on;
+  and a release now publishes the core crate first.
+- **`parallax-web`** (new, not published as a crate): the core's readers
+  behind `wasm-bindgen` — `parseMediaKey`, `decodeFrameMeta`, `codecString`,
+  `isKeyframe`, `letterbox` — and `parallax-web/viewer`, a live browser
+  viewer for one `@media` stream (zenoh-ts → WebCodecs → canvas). `just
+  check-web` drives the generated module from Node against the engine's own
+  fixtures; CI's new `web` job does the same and holds the core to its
+  wasm32 build. The viewer decoding a real stream is checked by hand.
+
 ## [0.12.1] — 2026-12-06
 
 A Flatpak release: YouTube addresses play in `parallax-player`'s Flatpak,

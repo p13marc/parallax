@@ -1,0 +1,27 @@
+[package]
+# The browser half of a parallax stream: `parallax-core`'s parsers and wire
+# schema behind a wasm-bindgen surface. Not published — it ships as the
+# generated `.wasm` + JS glue (`just build-web`), not as a crate.
+name = "parallax-web"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "WebAssembly bindings to Parallax's OS-free core, for browser consumers of a parallax stream"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/p13marc/parallax"
+publish = false
+
+[lib]
+# `cdylib` is what wasm-bindgen consumes; `rlib` lets `cargo test` run the
+# same logic on the host, where the tests can read fixtures off disk.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+parallax-core = { package = "parallax-pipeline-core", version = "0.12.1", path = "../parallax-core", features = ["cbor"] }
+# Pinned exactly: the `wasm-bindgen` CLI that generates the JS glue refuses a
+# module built against any other version, and `just build-web` installs the
+# CLI at this one.
+wasm-bindgen = "=0.2.130"
+
+[dev-dependencies]
+ciborium = "0.2"

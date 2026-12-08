@@ -34,7 +34,6 @@
 //! ```
 
 use crate::error::Result;
-use thiserror::Error;
 
 // Module declarations
 #[cfg(feature = "pipewire")]
@@ -76,61 +75,7 @@ pub use self::v4l2::{V4l2Config, V4l2DeviceInfo, V4l2Src};
 #[cfg(feature = "alsa")]
 pub use self::alsa::{AlsaClock, AlsaDeviceInfo, AlsaFormat, AlsaSampleFormat, AlsaSink, AlsaSrc};
 
-/// Device capture/playback errors.
-#[derive(Debug, Error)]
-pub enum DeviceError {
-    /// Device not found.
-    #[error("Device not found: {0}")]
-    NotFound(String),
-
-    /// Device is busy (in use by another application).
-    #[error("Device busy: {0}")]
-    Busy(String),
-
-    /// Permission denied to access device.
-    #[error("Permission denied: {0}")]
-    PermissionDenied(String),
-
-    /// Requested format is not supported by the device.
-    #[error("Format not supported: {0}")]
-    FormatNotSupported(String),
-
-    /// Device was disconnected.
-    #[error("Device disconnected")]
-    Disconnected,
-
-    /// PipeWire is not available on this system.
-    #[error("PipeWire not available")]
-    PipeWireNotAvailable,
-
-    /// libcamera is not available on this system.
-    #[error("libcamera not available")]
-    LibCameraNotAvailable,
-
-    /// Portal request was denied by the user.
-    #[error("Portal request denied")]
-    PortalDenied,
-
-    /// PipeWire-specific error.
-    #[error("PipeWire error: {0}")]
-    PipeWire(String),
-
-    /// libcamera-specific error.
-    #[error("libcamera error: {0}")]
-    LibCamera(String),
-
-    /// V4L2-specific error.
-    #[error("V4L2 error: {0}")]
-    V4l2(#[from] std::io::Error),
-
-    /// ALSA-specific error.
-    #[error("ALSA error: {0}")]
-    Alsa(String),
-
-    /// No suitable backend available.
-    #[error("No capture backend available")]
-    NoBackendAvailable,
-}
+pub use crate::error::DeviceError;
 
 /// Available capture backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

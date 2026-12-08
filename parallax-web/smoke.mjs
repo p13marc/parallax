@@ -1,0 +1,122 @@
+// The module as JavaScript sees it: `cargo test -p parallax-web` proves the
+// logic on the host, this proves the *bindings* — names, optional values,
+// thrown errors — against the same fixtures. Run by `just check-web`:
+//
+//   node parallax-web/smoke.mjs <dir with the nodejs-target glue>
+
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const fixtures = join(here, "..", "tests", "fixtures");
+const pkg = resolve(process.argv[2] ?? join(here, "pkg-node"));
+const px = createRequire(import.meta.url)(join(pkg, "parallax_web.js"));
+
+// --- keys -----------------------------------------------------------------
+const key = px.parseMediaKey("site/v1/cam-a/@media/gw/front/video/h264/720p");
+assert.equal(key.codec, "h264");
+assert.equal(key.tier, "720p");
+assert.equal(key.preview, false);
+assert.equal(px.parseMediaKey("not/a/media/key").codec, undefined);
+
+// --- FrameMeta: the corpus both parallax and zensight are held to ----------
+const corpus = join(fixtures, "framemeta");
+const vectors = readdirSync(corpus).filter((f) => f.endsWith(".cbor"));
+assert.ok(vectors.length >= 2, "expected a corpus");
+for (const name of vectors) {
+  const info = px.decodeFrameMeta(readFileSync(join(corpus, name)));
+  assert.ok(info, `${name} did not decode`);
+  assert.equal(typeof info.keyframe, "boolean");
+  assert.equal(typeof info.sequence, "number");
+  if (name.startsWith("minimal")) {
+    assert.equal(info.timestampUs, undefined, "absent on the wire is undefined here");
+    assert.equal(info.durationUs, undefined);
+  } else {
+    assert.equal(typeof info.timestampUs, "number");
+    assert.equal(typeof info.decodeTimestampUs, "number");
+  }
+}
+assert.equal(px.decodeFrameMeta(new Uint8Array([1, 2, 3])), undefined);
+
+// --- the bitstream ----------------------------------------------------------
+const h264 = readFileSync(join(fixtures, "tiny_64x64.h264"));
+const codec = px.codecString("h264", h264);
+assert.match(codec, /^avc1\.[0-9a-f]{6}$/);
+assert.equal(px.isKeyframe("h264", h264), true);
+
+const delta = new Uint8Array([0, 0, 0, 1, 0x41, 0x9a, 0x00]);
+assert.equal(px.codecString("h264", delta), undefined, "no SPS: not yet");
+assert.equal(px.isKeyframe("h264", delta), false);
+assert.equal(px.isKeyframe("av1", delta), undefined);
+
+// A profile no browser decodes is thrown, in words.
+const high444 = new Uint8Array([0, 0, 0, 1, 0x67, 244, 0x00, 0x1f]);
+assert.throws(() => px.codecString("h264", high444), /profile_idc 244/);
+assert.throws(() => px.codecString("h265", delta), /hev1|h265/);
+
+// --- geometry ---------------------------------------------------------------
+assert.deepEqual([...px.letterbox(1920, 1080, 1000, 1000)], [0, 219, 1000, 562]);
+assert.deepEqual([...px.letterbox(0, 0, 640, 480)], [0, 0, 640, 480]);
+
+// --- the viewer's gate, driven the way a lossy live stream drives it ----------
+const { AccessUnitGate } = await import("./viewer/gate.js");
+const KEY = "site/v1/cam-a/@media/gw/front/video/h264/720p";
+// FrameMeta as the wire has it: a CBOR map, hand-assembled so this file needs
+// no encoder. {keyframe: bool, sequence: n, width: 64, height: 64}, n < 24.
+const text = (s) => [0x60 + s.length, ...Buffer.from(s)];
+const frameMeta = (keyframe, sequence) =>
+  new Uint8Array([
+    0xa4,
+    ...text("keyframe"), keyframe ? 0xf5 : 0xf4,
+    ...text("sequence"), sequence,
+    ...text("width"), 0x18, 64,
+    ...text("height"), 0x18, 64,
+  ]);
+assert.equal(px.decodeFrameMeta(frameMeta(true, 3)).sequence, 3, "the hand-built vector is a FrameMeta");
+
+const gate = new AccessUnitGate(px, KEY);
+// Joining mid-GOP: nothing passes until a keyframe does.
+assert.equal(gate.push(delta, frameMeta(false, 0)).pass, false);
+const first = gate.push(h264, frameMeta(true, 1));
+assert.equal(first.pass, true);
+assert.equal(first.configure, codec, "the first keyframe configures the decoder");
+assert.deepEqual([first.width, first.height], [64, 64]);
+const second = gate.push(delta, frameMeta(false, 2));
+assert.equal(second.pass, true);
+assert.equal(second.configure, undefined, "a delta frame never reconfigures");
+// A gap: sequence 3 never arrived. Hold until the next keyframe.
+assert.equal(gate.push(delta, frameMeta(false, 4)).pass, false);
+assert.equal(gate.push(delta, frameMeta(false, 5)).pass, false);
+const rejoin = gate.push(h264, frameMeta(true, 6));
+assert.equal(rejoin.pass, true);
+assert.equal(rejoin.configure, undefined, "same stream, same codec string: no reconfigure");
+assert.equal(gate.stats.gaps, 1);
+assert.equal(gate.stats.heldForKeyframe, 3);
+
+// Shedding a backlog holds for a keyframe without forgetting the stream.
+gate.hold();
+assert.equal(gate.push(delta, frameMeta(false, 7)).pass, false);
+const resumed = gate.push(h264, frameMeta(true, 8));
+assert.equal(resumed.pass, true);
+assert.equal(resumed.configure, undefined, "held, not reset: the decoder is still configured");
+// After a reset (a decoder error) the next keyframe configures again.
+gate.reset();
+assert.equal(gate.push(delta, frameMeta(false, 9)).pass, false);
+assert.equal(gate.push(h264, frameMeta(true, 10)).configure, codec);
+
+// No FrameMeta at all (a foreign publisher): the bytes are asked instead.
+const bare = new AccessUnitGate(px, KEY);
+assert.equal(bare.push(delta, undefined).pass, false);
+assert.equal(bare.push(h264, undefined).keyframe, true);
+// A flagged keyframe that carries no parameter sets cannot start a decoder.
+const promised = new AccessUnitGate(px, KEY);
+assert.equal(promised.push(delta, frameMeta(true, 0)).pass, false);
+// A preview key is whole pictures: no gate, no codec string.
+const preview = new AccessUnitGate(px, "site/v1/cam-a/@media/gw/front/preview/jpeg");
+assert.equal(preview.push(new Uint8Array([0xff, 0xd8]), undefined).pass, true);
+assert.throws(() => new AccessUnitGate(px, "not/a/media/key"), /not an @media key/);
+
+console.log(`parallax-web: ok (${vectors.length} FrameMeta vectors, codec ${codec})`);

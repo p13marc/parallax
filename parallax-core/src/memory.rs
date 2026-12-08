@@ -92,7 +92,7 @@ impl MemoryType {
     /// emitted only onto a link that negotiated `DmaBuf` deliberately (the
     /// `set_negotiated_memory` discipline), and `memorycopy` refuses to
     /// copy one to CPU rather than copying nonsense.
-    /// [`DmaBufSlot::is_linear`](crate::memory::DmaBufSlot::is_linear) is
+    /// `DmaBufSlot::is_linear` is
     /// the question to ask.
     #[inline]
     pub fn requires_explicit_optin(&self) -> bool {

@@ -94,7 +94,7 @@ mod dash;
 mod hls;
 #[cfg(feature = "hls")]
 mod hls_src;
-pub mod m3u8;
+pub use parallax_core::m3u8;
 mod segment;
 
 pub use dash::{DashAdaptationSet, DashConfig, DashRepresentation, DashSink, DashStats};

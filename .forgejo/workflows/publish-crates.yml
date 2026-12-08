@@ -6,11 +6,15 @@ on:
         # The macros crate is a separate package, and the engine's manifest
         # pins its version: a release that bumps it has to publish it first,
         # and this lane could only ever publish the engine (#309).
-        description: which package to publish (the macros crate goes first when both changed)
+        # The core crate is a third: the engine's manifest pins its version
+        # too, so it goes first whenever it changed — which, since most of the
+        # engine's public data types live in it, is most releases.
+        description: which package to publish (core and macros go first when they changed)
         type: choice
         options:
           - parallax-pipeline
           - parallax-pipeline-macros
+          - parallax-pipeline-core
         default: parallax-pipeline
 
 jobs:
@@ -19,7 +23,7 @@ jobs:
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev g++ libclang-dev
-      - uses: https://github.com/dtolnay/rust-toolchain@master
+      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
         with:
           toolchain: "1.100"
       - run: cargo test --locked

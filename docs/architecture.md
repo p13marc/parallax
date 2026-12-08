@@ -36,7 +36,7 @@ This document describes how the pieces of Parallax fit together. Detailed guides
 
 ## Layers
 
-### 1. Memory (`src/memory/`, `src/buffer.rs`, `src/metadata.rs`)
+### 1. Memory (`src/memory/`, `src/buffer.rs`, `parallax-core/src/metadata.rs`)
 
 Everything above sits on the shared-memory foundation:
 
@@ -74,7 +74,7 @@ The pipeline also owns:
 
 Details: [pipeline.md](pipeline.md).
 
-### 4. Caps negotiation (`src/format.rs`, `src/negotiation/`)
+### 4. Caps negotiation (`parallax-core/src/format.rs`, `src/negotiation/`)
 
 Elements declare preference-ordered lists of `FormatMemoryCap` (a format constraint coupled with acceptable memory types). During `prepare()`, the solver walks each link and picks the first intersection of source and sink capabilities, fixating ranges/lists into concrete formats and choosing a memory type (e.g. DMA-BUF when both ends support it, CPU otherwise).
 

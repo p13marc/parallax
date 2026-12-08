@@ -55,17 +55,17 @@
 
 pub mod buffer;
 pub mod clock;
-pub mod codec;
+pub use parallax_core::codec;
 pub mod control;
 pub mod converters;
 pub mod element;
 pub mod elements;
-pub mod error;
+pub use parallax_core::error;
 pub mod event;
-pub mod format;
+pub use parallax_core::format;
 pub mod gpu;
 pub mod memory;
-pub mod metadata;
+pub use parallax_core::metadata;
 pub mod negotiation;
 pub mod observability;
 pub mod pipeline;
@@ -86,7 +86,7 @@ pub use zenoh;
 pub mod macros {
     pub use parallax_macros::{pipeline_element, plugin};
 }
-pub mod subtitle;
+pub use parallax_core::subtitle;
 pub mod temporal;
 pub mod typed;
 pub mod video;

@@ -210,8 +210,8 @@ impl RtpMeta {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::metadata::RtpMeta;
-    /// use parallax::clock::ClockTime;
+    /// use parallax_core::metadata::RtpMeta;
+    /// use parallax_core::clock::ClockTime;
     ///
     /// let rtp = RtpMeta { ts: 90000, ..Default::default() };
     /// let time = rtp.timestamp_to_clock(90000); // 90kHz clock for video
@@ -265,7 +265,7 @@ type DebugFn = fn(&(dyn Any + Send + Sync), &mut std::fmt::Formatter<'_>) -> std
 /// # Example
 ///
 /// ```rust
-/// use parallax::metadata::Metadata;
+/// use parallax_core::metadata::Metadata;
 ///
 /// #[derive(Clone, Debug)]
 /// struct GpsPosition {
@@ -457,8 +457,8 @@ impl std::fmt::Debug for MetaValue {
 /// # Example
 ///
 /// ```rust
-/// use parallax::metadata::Metadata;
-/// use parallax::clock::ClockTime;
+/// use parallax_core::metadata::Metadata;
+/// use parallax_core::clock::ClockTime;
 ///
 /// let mut meta = Metadata::new()
 ///     .with_pts(ClockTime::from_millis(100))
@@ -749,7 +749,7 @@ impl Metadata {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::metadata::Metadata;
+    /// use parallax_core::metadata::Metadata;
     ///
     /// let mut meta = Metadata::new();
     ///
@@ -787,8 +787,8 @@ impl Metadata {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::metadata::Metadata;
-    /// use parallax::format::PixelFormat;
+    /// use parallax_core::metadata::Metadata;
+    /// use parallax_core::format::PixelFormat;
     ///
     /// let mut meta = Metadata::new();
     /// meta.set_video_dims(320, 240, PixelFormat::I420);
@@ -902,8 +902,8 @@ impl Metadata {
     /// [`set_video_dims`](Self::set_video_dims) does.
     ///
     /// ```
-    /// use parallax::metadata::Metadata;
-    /// use parallax::format::VideoCodec;
+    /// use parallax_core::metadata::Metadata;
+    /// use parallax_core::format::VideoCodec;
     ///
     /// let mut meta = Metadata::new();
     /// meta.set_coded_video_dims(VideoCodec::H264, 1920, 1080);
@@ -985,7 +985,7 @@ impl Metadata {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::metadata::Metadata;
+    /// use parallax_core::metadata::Metadata;
     ///
     /// let mut meta = Metadata::new();
     /// meta.set("app/count", 42u32);
@@ -1146,7 +1146,7 @@ impl Metadata {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::metadata::Metadata;
+    /// use parallax_core::metadata::Metadata;
     ///
     /// let mut meta = Metadata::new();
     /// meta.set_bytes("h264/sei", vec![0x06, 0x05, 0x04]);
@@ -1171,7 +1171,7 @@ impl Metadata {
     /// # Example
     ///
     /// ```rust
-    /// use parallax::metadata::Metadata;
+    /// use parallax_core::metadata::Metadata;
     ///
     /// let mut meta = Metadata::new();
     /// meta.set_klv(vec![0x06, 0x0E, 0x2B, 0x34]);

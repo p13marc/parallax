@@ -1,0 +1,37 @@
+[package]
+# Published as `parallax-pipeline-core` (the bare `parallax` names are
+# squatted); the lib target keeps the import name `parallax_core`.
+name = "parallax-pipeline-core"
+version = "0.12.1"
+edition = "2024"
+rust-version = "1.97"
+description = "The OS-free half of Parallax: formats, metadata, bitstream parsers, wire schemas and presentation maths. Builds for wasm32."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/p13marc/parallax"
+documentation = "https://docs.rs/parallax-pipeline-core"
+keywords = ["streaming", "video", "wasm", "codec"]
+categories = ["multimedia", "wasm"]
+
+[lib]
+name = "parallax_core"
+
+# Nothing here may name an operating system. This crate is what a browser
+# build links, and `just check-wasm` builds it for `wasm32-unknown-unknown`
+# to hold the line: no tokio, no file descriptors, no memory mapping.
+[dependencies]
+thiserror = "2"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+serde = { version = "1", features = ["derive"] }
+smallvec = "1"
+tracing = "0.1"
+ciborium = { version = "0.2", optional = true }
+
+[features]
+# `FrameMeta::{to_cbor, from_cbor}` — the `@media` plane's attachment. The
+# engine turns it on with `zenoh`; a browser consumer turns it on by itself.
+cbor = ["dep:ciborium"]
+
+# The one OS type in the crate: `Error::System` wraps an errno, and the engine
+# converts into it with `?` all over. It does not exist on wasm32.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.0", default-features = false, features = ["std"] }

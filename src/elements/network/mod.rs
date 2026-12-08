@@ -27,7 +27,7 @@ pub(crate) mod http_client;
 mod websocket;
 
 #[cfg(feature = "zenoh")]
-pub mod media_key;
+pub use parallax_core::media_key;
 
 #[cfg(feature = "zenoh")]
 mod zenoh;

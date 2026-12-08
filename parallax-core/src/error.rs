@@ -86,20 +86,72 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     /// System call error (via rustix).
+    #[cfg(unix)]
     #[error("system error: {0}")]
     System(#[from] rustix::io::Errno),
 
     /// Device capture/playback error.
-    #[cfg(any(
-        feature = "pipewire",
-        feature = "libcamera",
-        feature = "screen-capture",
-        feature = "v4l2",
-        feature = "alsa",
-        feature = "v4l2-m2m"
-    ))]
     #[error("device error: {0}")]
-    Device(#[from] crate::elements::device::DeviceError),
+    Device(#[from] DeviceError),
+}
+
+/// Device capture/playback errors.
+///
+/// Defined here, beside [`enum@Error`], so the engine's one error type can carry
+/// it whichever device features are compiled.
+#[derive(Debug, Error)]
+pub enum DeviceError {
+    /// Device not found.
+    #[error("Device not found: {0}")]
+    NotFound(String),
+
+    /// Device is busy (in use by another application).
+    #[error("Device busy: {0}")]
+    Busy(String),
+
+    /// Permission denied to access device.
+    #[error("Permission denied: {0}")]
+    PermissionDenied(String),
+
+    /// Requested format is not supported by the device.
+    #[error("Format not supported: {0}")]
+    FormatNotSupported(String),
+
+    /// Device was disconnected.
+    #[error("Device disconnected")]
+    Disconnected,
+
+    /// PipeWire is not available on this system.
+    #[error("PipeWire not available")]
+    PipeWireNotAvailable,
+
+    /// libcamera is not available on this system.
+    #[error("libcamera not available")]
+    LibCameraNotAvailable,
+
+    /// Portal request was denied by the user.
+    #[error("Portal request denied")]
+    PortalDenied,
+
+    /// PipeWire-specific error.
+    #[error("PipeWire error: {0}")]
+    PipeWire(String),
+
+    /// libcamera-specific error.
+    #[error("libcamera error: {0}")]
+    LibCamera(String),
+
+    /// V4L2-specific error.
+    #[error("V4L2 error: {0}")]
+    V4l2(#[from] std::io::Error),
+
+    /// ALSA-specific error.
+    #[error("ALSA error: {0}")]
+    Alsa(String),
+
+    /// No suitable backend available.
+    #[error("No capture backend available")]
+    NoBackendAvailable,
 }
 
 /// Recover the message from a caught panic payload.
