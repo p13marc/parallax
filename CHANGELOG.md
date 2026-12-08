@@ -41,6 +41,20 @@ commit messages and the Forgejo releases.
   `codecString` and `isKeyframe` now cover every codec the `@media` plane
   names. Raw-bitstream fixtures for them are in `tests/fixtures/codec/`
   (`make.sh` regenerates them from the container fixtures with ffmpeg).
+- **A camera gateway**, `examples/66_camera_gateway.rs`: several RTSP
+  cameras in, each decoded, thinned, scaled, re-encoded and published on its
+  own `@media` key — and encoded only while somebody watches it.
+  `tests/camera_gateway.rs` runs the graph without cameras (a pattern, and
+  the RTSP fixture server) against a bare zenoh subscriber. Two additions
+  made it possible:
+  - **`ZenohSinkHandle::open_valve_while_watched(ValveControl)`** keeps a
+    valve open exactly while the stream has a subscriber. Call
+    `ZenohSink::ensure_publisher` first: behind a closed valve the sink never
+    sees the buffer that would have declared its publisher.
+  - **`Pipeline::add_async_source_with_arena`**, the async twin of
+    `add_source_with_arena`. `AsyncVideoTestSrc` writes through
+    `ctx.output()` and had no way to be given memory: added with
+    `add_async_source`, its first `produce` panicked.
 
 - `videotestsrc` takes **`is-live`** in a pipeline string: paced at its
   framerate, a stand-in camera. Without it the source runs as fast as

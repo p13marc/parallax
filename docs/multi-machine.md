@@ -160,6 +160,12 @@ let handle = Executor::with_config(ExecutorConfig::live_video()).start(&mut pipe
 `channel_capacity = 4` so the link queue is a latency floor rather than a
 buffer, and shedding rather than failing when an arena runs dry.
 
+`examples/66_camera_gateway.rs` is the larger version: several cameras, each
+decoded, thinned, scaled down and re-encoded before it is published, with a
+valve in front of each encoder that
+`ZenohSinkHandle::open_valve_while_watched` opens only while that camera has
+a viewer.
+
 ### Both on one box first
 
 `examples/62_zenoh.rs` re-execs itself into two processes — publisher and

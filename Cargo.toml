@@ -562,3 +562,7 @@ required-features = ["hls"]
 [[example]]
 name = "63_media_consume"
 required-features = ["zenoh", "h264"]
+
+[[example]]
+name = "66_camera_gateway"
+required-features = ["rtsp", "h264", "zenoh"]

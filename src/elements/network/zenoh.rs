@@ -1428,6 +1428,51 @@ impl ZenohSinkHandle {
         .flatten()
     }
 
+    /// Keep `valve` open exactly while someone is subscribed.
+    ///
+    /// The point of a valve in front of an encoder: a stream nobody watches
+    /// costs no encode. The returned task opens the valve when the first
+    /// viewer arrives and closes it when the last one leaves, and ends when
+    /// the sink does. Demand events only wake it — they are lossy by design —
+    /// and [`has_viewers`](Self::has_viewers) is what it acts on, re-read at
+    /// least every half second.
+    ///
+    /// Two things to get right around it. The publisher is declared on the
+    /// sink's first buffer, and behind a closed valve there is none: call
+    /// [`ZenohSink::ensure_publisher`] before the pipeline starts, or no
+    /// viewer is ever seen. And without the `zenoh-unstable` feature there is
+    /// no matching status, `has_viewers` answers `true`, and the valve simply
+    /// stays open.
+    ///
+    /// **The task takes the handle's demand events for itself** — every clone
+    /// of a handle reads one queue — so an application that also wants them
+    /// should poll `has_viewers` and the edge counters instead, and one valve
+    /// task per sink is the limit. The sink reads none of them: its own
+    /// keyframe request on a rising edge does not pass through this queue.
+    ///
+    /// Must be called from within a tokio runtime.
+    pub fn open_valve_while_watched(
+        &self,
+        valve: crate::elements::flow::ValveControl,
+    ) -> tokio::task::JoinHandle<()> {
+        let handle = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if handle.has_viewers() {
+                    valve.open();
+                } else {
+                    valve.close();
+                }
+                let mut events = handle.events.lock().await;
+                let woken = tokio::time::timeout(Duration::from_millis(500), events.recv()).await;
+                // A closed channel: the sink is gone, and the stream with it.
+                if let Ok(None) = woken {
+                    break;
+                }
+            }
+        })
+    }
+
     /// Ask upstream for a decoder entry point.
     ///
     /// Queues an [`Event::ForceKeyUnit`](crate::event::Event::ForceKeyUnit) for

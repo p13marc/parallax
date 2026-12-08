@@ -1289,6 +1289,26 @@ impl Pipeline {
         )
     }
 
+    /// Add an async source with an arena to produce into.
+    ///
+    /// The async twin of [`add_source_with_arena`](Self::add_source_with_arena),
+    /// for a source that writes through `ctx.output()` rather than bringing
+    /// its own buffers (`AsyncVideoTestSrc` is one, and without an arena its
+    /// first `produce` panics).
+    pub fn add_async_source_with_arena<S: crate::element::AsyncSource + 'static>(
+        &mut self,
+        name: impl Into<String>,
+        source: S,
+        arena: crate::memory::SharedArena,
+    ) -> NodeId {
+        self.add_node(
+            name,
+            DynAsyncElement::new_box(crate::element::AsyncSourceAdapter::with_arena(
+                source, arena,
+            )),
+        )
+    }
+
     /// Add an async sink element to the pipeline.
     ///
     /// This automatically wraps the sink in an

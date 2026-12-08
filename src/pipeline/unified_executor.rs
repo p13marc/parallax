@@ -4253,6 +4253,12 @@ async fn handle_upstream_hop(
 
 /// A `produce` that took this long was waiting for something — a device, a
 /// clock — rather than computing. See the `yield_now` in the source loop.
+///
+/// A proxy, with both of a proxy's errors. A `produce` that computes for a
+/// millisecond yields too, which costs it a reschedule and nothing else. And
+/// a source that blocks for *less* each time — a fast device at a high rate —
+/// is still delivered a link-full at a time. What would remove the question
+/// is not running a blocking `produce` on a runtime worker at all.
 const PACED_PRODUCE: std::time::Duration = std::time::Duration::from_millis(1);
 
 #[allow(clippy::too_many_arguments)]

@@ -64,6 +64,13 @@ async fn arrival_gaps(config: ExecutorConfig, hops: usize) -> Vec<Duration> {
 /// Bursts show in the median: delivered as made, it is a frame period;
 /// delivered a link-full at a time, it is zero. A median, not a maximum,
 /// because one stall on a busy runner says nothing about the executor.
+///
+/// The count of arrivals on each other's heels is the second measure. The
+/// source sleeps to absolute deadlines, so a stall on the runner is followed
+/// by catch-up frames that do arrive together; a quarter leaves room for
+/// those and none for a burst, where a link of four delivered at once is
+/// three gaps in four at zero. If this ever flakes, widen it — do not
+/// `#[ignore]` it.
 fn assert_delivered_as_made(gaps: &[Duration], what: &str) {
     let mut sorted = gaps.to_vec();
     sorted.sort();
@@ -76,11 +83,11 @@ fn assert_delivered_as_made(gaps: &[Duration], what: &str) {
     );
     let together = gaps
         .iter()
-        .filter(|g| **g < Duration::from_millis(5))
+        .filter(|gap| **gap < Duration::from_millis(5))
         .count();
     assert!(
         together <= gaps.len() / 4,
-        "{what}: {together} of {} buffers arrived on the heels of another",
+        "{what}: {together} of {} buffers arrived with the one before",
         gaps.len()
     );
 }
