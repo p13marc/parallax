@@ -10,6 +10,13 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **The camera gateway's branch can be measured without cameras.**
+  `examples/67_gateway_load.rs` (feature `h264`) replays an encoded clip
+  into decode → scale → encode at a camera's pace, for any picture size,
+  rate, output height and number of branches, and says whether each branch
+  kept up and what the run cost in cores; it exits 1 when one fell behind.
+  `just bench-gateway` times the same stages one at a time, in frames a
+  second (`benches/media_path.rs`, `gateway/…`).
 - **`VideoScale`'s bilinear plane scaler is fixed point** (I420's three
   planes, NV12's luma, Gray8): column positions are worked out when the
   engine is built, and a pixel costs four loads and integer arithmetic. It

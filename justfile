@@ -75,6 +75,11 @@ check-media-full:
 bench-media:
     cargo bench --features h264,mkv-demux --bench media_path
 
+# The camera gateway's branch (decode, scale, encode) a stage at a time, at
+# 1080p, in frames a second: every row reads against the camera's rate.
+bench-gateway:
+    cargo bench --features h264 --bench media_path -- gateway/
+
 # Check + test + lint the display combo, GPU backend included (#190).
 # Compiles headless (wgpu loads drivers at runtime); the GPU path itself
 # needs a real session to exercise.

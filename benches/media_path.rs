@@ -5,6 +5,7 @@
 //!
 //! Run with:
 //!   just bench-media
+//!   # the camera gateway's stages alone: just bench-gateway
 //!   # or: cargo bench --features h264,mkv-demux --bench media_path
 //!
 //! The codec-dependent groups are feature-gated inside the file (the bench
@@ -200,6 +201,218 @@ fn bench_decode_convert_720p(c: &mut Criterion) {
     group.finish();
 }
 
+/// The camera gateway's branch — decode, scale, encode — a stage at a time
+/// and then together, on one thread.
+///
+/// A gateway watching a 1080p60 camera has 16.7 ms a frame. These say how
+/// much of it each stage takes, which the pipeline cannot: there the stages
+/// run on separate tasks and share cores with everything else. Throughput is
+/// in frames (criterion prints `elem/s`), so every row reads against 60.
+#[cfg(feature = "h264")]
+mod gateway {
+    use parallax::buffer::{Buffer, MemoryHandle};
+    use parallax::element::Element;
+    use parallax::elements::{H264Encoder, H264EncoderConfig};
+    use parallax::memory::SharedArena;
+    use parallax::metadata::Metadata;
+
+    pub const FRAMES: usize = 30;
+    pub const FPS: f32 = 60.0;
+
+    pub fn frame_size(width: u32, height: u32) -> usize {
+        width as usize * height as usize * 3 / 2
+    }
+
+    /// Frame `i` of something an encoder has to work for: a textured
+    /// background that pans, and a block that crosses it.
+    pub fn raw_frame(arena: &SharedArena, width: u32, height: u32, i: usize) -> Buffer {
+        arena.reclaim();
+        let (w, h) = (width as usize, height as usize);
+        let mut slot = arena.acquire().expect("bench arena slot");
+        let data = slot.data_mut();
+        let (luma, chroma) = data[..frame_size(width, height)].split_at_mut(w * h);
+        let block = (i * 12) % w.saturating_sub(160).max(1);
+        for (y, row) in luma.chunks_exact_mut(w).enumerate() {
+            for (x, value) in row.iter_mut().enumerate() {
+                let texture = ((x + i * 3) / 8 + y / 8) * 37 % 64;
+                let inside = (block..block + 160).contains(&x) && (h / 3..h / 3 + 160).contains(&y);
+                *value = if inside { 220 } else { 64 + texture as u8 };
+            }
+        }
+        for (n, value) in chroma.iter_mut().enumerate() {
+            *value = 96 + (n / (w / 2).max(1) % 64) as u8;
+        }
+        let mut metadata = Metadata::new();
+        metadata.set_video_dims(width, height, parallax::format::PixelFormat::I420);
+        metadata.pts =
+            parallax::clock::ClockTime::from_nanos(i as u64 * 1_000_000_000 / FPS as u64);
+        Buffer::new(
+            MemoryHandle::with_len(slot, frame_size(width, height)),
+            metadata,
+        )
+    }
+
+    pub fn raw_frames(width: u32, height: u32) -> (SharedArena, Vec<Buffer>) {
+        let arena = SharedArena::new(frame_size(width, height), FRAMES + 2).expect("bench arena");
+        let frames = (0..FRAMES)
+            .map(|i| raw_frame(&arena, width, height, i))
+            .collect();
+        (arena, frames)
+    }
+
+    /// The encoder as `examples/66_camera_gateway.rs` builds it.
+    pub fn encoder(threads: u32) -> H264Encoder {
+        H264Encoder::new(
+            H264EncoderConfig::low_latency()
+                .frame_rate(FPS)
+                .bitrate(4_000_000)
+                .keyframe_interval(120)
+                .threads(threads),
+        )
+        .expect("encoder")
+    }
+
+    pub fn encoded(width: u32, height: u32) -> Vec<Vec<u8>> {
+        let (_arena, frames) = raw_frames(width, height);
+        let mut enc = encoder(0);
+        let mut aus = Vec::new();
+        for frame in frames {
+            if let Some(out) = enc.process(frame).expect("encode") {
+                aus.push(out.as_bytes().to_vec());
+            }
+        }
+        while let Some(out) = enc.flush().expect("encoder flush") {
+            aus.push(out.as_bytes().to_vec());
+        }
+        aus
+    }
+}
+
+#[cfg(feature = "h264")]
+fn bench_gateway(c: &mut Criterion) {
+    use criterion::{BatchSize, Throughput};
+    use gateway as gw;
+    use parallax::converters::{PixelFormat, ScaleEngine, ScaleMode};
+    use parallax::element::Element;
+    use parallax::elements::H264Decoder;
+    use parallax::elements::transform::VideoScale;
+
+    const SOURCE: (u32, u32) = (1920, 1080);
+    const TARGETS: [(&str, u32, u32); 3] =
+        [("720p", 1280, 720), ("540p", 960, 540), ("360p", 640, 360)];
+    let frames = Throughput::Elements(gw::FRAMES as u64);
+
+    let mut group = c.benchmark_group("gateway/decode_h264");
+    group.throughput(frames.clone());
+    group.sample_size(10);
+    let aus = gw::encoded(SOURCE.0, SOURCE.1);
+    group.bench_function("1080p", |b| {
+        b.iter_batched(
+            || {
+                (
+                    H264Decoder::new().expect("decoder"),
+                    encoded_fixture::au_buffers(&aus),
+                )
+            },
+            |(mut dec, buffers)| {
+                for buf in buffers {
+                    std::hint::black_box(dec.process(buf).expect("decode"));
+                }
+                while let Some(out) = Element::flush(&mut dec).expect("flush") {
+                    std::hint::black_box(out);
+                }
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+
+    let mut group = c.benchmark_group("gateway/scale_1080p");
+    group.throughput(frames.clone());
+    group.sample_size(10);
+    let (_arena, source) = gw::raw_frames(SOURCE.0, SOURCE.1);
+    for (name, width, height) in TARGETS {
+        for (mode_name, mode) in [
+            ("bilinear", ScaleMode::Bilinear),
+            ("nearest", ScaleMode::NearestNeighbor),
+        ] {
+            let engine = ScaleEngine::new(SOURCE.0, SOURCE.1, width, height, PixelFormat::I420)
+                .expect("scaler")
+                .with_mode(mode);
+            let mut output = vec![0u8; engine.output_size()];
+            group.bench_function(format!("to_{name}_{mode_name}"), |b| {
+                b.iter(|| {
+                    for frame in &source {
+                        engine
+                            .scale(frame.as_bytes(), engine.packed_input_layout(), &mut output)
+                            .expect("scale");
+                    }
+                    std::hint::black_box(output[0])
+                });
+            });
+        }
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("gateway/encode_h264");
+    group.throughput(frames.clone());
+    group.sample_size(10);
+    for (name, width, height, threads) in [
+        ("1080p", 1920, 1080, 1),
+        ("1080p_threads_auto", 1920, 1080, 0),
+        ("720p", 1280, 720, 1),
+        ("720p_threads_auto", 1280, 720, 0),
+        ("540p", 960, 540, 1),
+        ("360p", 640, 360, 1),
+    ] {
+        let (_arena, raw) = gw::raw_frames(width, height);
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || (gw::encoder(threads), raw.clone()),
+                |(mut enc, raw)| {
+                    for frame in raw {
+                        std::hint::black_box(enc.process(frame).expect("encode"));
+                    }
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+
+    // The whole branch as the elements run it: what one watched camera costs.
+    let mut group = c.benchmark_group("gateway/branch_1080p");
+    group.throughput(frames);
+    group.sample_size(10);
+    for (name, _, height) in TARGETS {
+        group.bench_function(format!("to_{name}"), |b| {
+            b.iter_batched(
+                || {
+                    let scale = VideoScale::new();
+                    scale.control().set_max_height(height);
+                    (
+                        H264Decoder::new().expect("decoder"),
+                        scale,
+                        gw::encoder(1),
+                        encoded_fixture::au_buffers(&aus),
+                    )
+                },
+                |(mut dec, mut scale, mut enc, buffers)| {
+                    for buf in buffers {
+                        if let Some(decoded) = dec.process(buf).expect("decode")
+                            && let Some(scaled) = scale.process(decoded).expect("scale")
+                        {
+                            std::hint::black_box(enc.process(scaled).expect("encode"));
+                        }
+                    }
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
 fn all(c: &mut Criterion) {
     #[cfg(feature = "mkv-demux")]
     bench_demux_mkv(c);
@@ -207,6 +420,8 @@ fn all(c: &mut Criterion) {
     bench_decode_720p(c);
     #[cfg(feature = "h264")]
     bench_decode_convert_720p(c);
+    #[cfg(feature = "h264")]
+    bench_gateway(c);
     #[cfg(not(any(feature = "mkv-demux", feature = "h264")))]
     {
         let _ = c;

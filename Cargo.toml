@@ -566,3 +566,7 @@ required-features = ["zenoh", "h264"]
 [[example]]
 name = "66_camera_gateway"
 required-features = ["rtsp", "h264", "zenoh"]
+
+[[example]]
+name = "67_gateway_load"
+required-features = ["h264"]
