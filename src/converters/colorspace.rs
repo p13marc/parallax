@@ -358,6 +358,90 @@ pub struct VideoConvert {
     width: u32,
     height: u32,
     color: ColorInfo,
+    /// `color`, as integers. Kept beside it by `set_color`.
+    fixed: FixedColor,
+}
+
+/// The colour maths of [`crate::video::color`] in 16.16 fixed point, for the
+/// scalar arms.
+///
+/// The reference is `f32` and says of itself that it is not a hot path. The
+/// scalar arms made it one — a call per pixel, twice for 4:2:0 — and without
+/// SSE4.1 every `f32::round` in it is a call into libm: 100 ms for a 1080p
+/// RGBA frame. These are the same coefficients, multiplied out once per
+/// converter; `the_fixed_point_scalar_maths_is_the_reference` holds the two
+/// together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FixedColor {
+    /// Rows of the R'G'B' → Y'CbCr matrix, range compression included.
+    to_y: [i32; 3],
+    to_cb: [i32; 3],
+    to_cr: [i32; 3],
+    /// Luma offset of the stored range (16 or 0), in sample units.
+    y_offset: i32,
+    /// Y'CbCr → R'G'B': the expansion of stored luma, then each chroma's
+    /// contribution to each channel, range expansion included.
+    y_scale: i32,
+    cr_r: i32,
+    cb_g: i32,
+    cr_g: i32,
+    cb_b: i32,
+}
+
+impl FixedColor {
+    const SHIFT: u32 = 16;
+    const HALF: i32 = 1 << (Self::SHIFT - 1);
+
+    fn new(matrix: ColorMatrix, range: crate::format::ColorRange) -> Self {
+        use crate::video::color::{coefficients, expansion, luma_weights};
+        let q = |value: f32| (value * (1u32 << Self::SHIFT) as f32).round() as i32;
+
+        let (kr, kg, kb) = luma_weights(matrix);
+        let [cr_r, cb_g, cr_g, cb_b] = coefficients(matrix);
+        let (y_offset, y_scale, c_scale) = expansion(range);
+        // cb = (b − y) / cb_b and cr = (r − y) / cr_r, written out per channel.
+        let cb = 1.0 / (cb_b * c_scale);
+        let cr = 1.0 / (cr_r * c_scale);
+        Self {
+            to_y: [q(kr / y_scale), q(kg / y_scale), q(kb / y_scale)],
+            to_cb: [q(-kr * cb), q(-kg * cb), q((1.0 - kb) * cb)],
+            to_cr: [q((1.0 - kr) * cr), q(-kg * cr), q(-kb * cr)],
+            y_offset: y_offset as i32,
+            y_scale: q(y_scale),
+            cr_r: q(cr_r * c_scale),
+            cb_g: q(cb_g * c_scale),
+            cr_g: q(cr_g * c_scale),
+            cb_b: q(cb_b * c_scale),
+        }
+    }
+
+    /// A 16.16 value to a sample, rounded to nearest.
+    #[inline(always)]
+    fn sample(value: i32) -> u8 {
+        ((value + Self::HALF) >> Self::SHIFT).clamp(0, 255) as u8
+    }
+
+    #[inline(always)]
+    fn rgb_to_yuv(&self, r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+        let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+        let dot = |row: [i32; 3]| row[0] * r + row[1] * g + row[2] * b;
+        (
+            Self::sample(dot(self.to_y) + (self.y_offset << Self::SHIFT)),
+            Self::sample(dot(self.to_cb) + (128 << Self::SHIFT)),
+            Self::sample(dot(self.to_cr) + (128 << Self::SHIFT)),
+        )
+    }
+
+    #[inline(always)]
+    fn yuv_to_rgb(&self, y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+        let y = (i32::from(y) - self.y_offset) * self.y_scale;
+        let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
+        (
+            Self::sample(y + self.cr_r * cr),
+            Self::sample(y - self.cb_g * cb - self.cr_g * cr),
+            Self::sample(y + self.cb_b * cb),
+        )
+    }
 }
 
 /// One input plane resolved against a buffer: its bytes from the first row
@@ -434,13 +518,29 @@ impl VideoConvert {
             width,
             height,
             color: ColorInfo::default(),
-        })
+            // A value to build the struct with; `set_color` below computes
+            // the real one, from this converter's height as well.
+            fixed: FixedColor::new(ColorMatrix::Unspecified, ColorInfo::default().range),
+        }
+        .set_color(ColorInfo::default()))
+    }
+
+    /// The one place `color` changes, so `fixed` cannot fall behind it. The
+    /// other input to the matrix is `height` (the fallback when no matrix was
+    /// declared), which a converter is built with and never changes.
+    fn set_color(mut self, color: ColorInfo) -> Self {
+        self.color = color;
+        self.fixed = FixedColor::new(self.matrix(), color.range);
+        self
     }
 
     /// Set the colour matrix for YUV conversions.
-    pub fn with_color_matrix(mut self, matrix: ColorMatrix) -> Self {
-        self.color.matrix = matrix;
-        self
+    pub fn with_color_matrix(self, matrix: ColorMatrix) -> Self {
+        let color = ColorInfo {
+            matrix,
+            ..self.color
+        };
+        self.set_color(color)
     }
 
     /// Declare what the stream said about its colour (#265).
@@ -449,9 +549,8 @@ impl VideoConvert {
     /// scalar arm — full-range maths, whatever the file said, which is how a
     /// default build and a `simd-colorspace` build came to render the same
     /// frame differently.
-    pub fn with_color_info(mut self, color: ColorInfo) -> Self {
-        self.color = color;
-        self
+    pub fn with_color_info(self, color: ColorInfo) -> Self {
+        self.set_color(color)
     }
 
     /// The colour this converter is configured for.
@@ -530,6 +629,13 @@ impl VideoConvert {
         input_layout: PlaneLayout,
         output: &mut [u8],
     ) -> Result<()> {
+        // `set_color` is the only writer of either field; this is what says
+        // so if a later one forgets.
+        debug_assert_eq!(
+            self.fixed,
+            FixedColor::new(self.matrix(), self.color.range),
+            "`fixed` fell behind `color`: a write that did not go through `set_color`"
+        );
         // `full_span_len`, not `required_len`: the arms address planes by
         // whole rows (see `input_plane`). A caller holding a frame that ends
         // tight against its last row must repack it first — the elements'
@@ -2331,8 +2437,7 @@ impl VideoConvert {
     #[cfg_attr(feature = "simd-colorspace", allow(dead_code))]
     #[inline]
     fn yuv_to_rgb(&self, y: u8, u: u8, v: u8) -> (u8, u8, u8) {
-        let [r, g, b] = crate::video::color::yuv_to_rgb(y, u, v, self.matrix(), self.color.range);
-        (r, g, b)
+        self.fixed.yuv_to_rgb(y, u, v)
     }
 
     // -------------------------------------------------------------------------
@@ -2570,8 +2675,7 @@ impl VideoConvert {
     #[cfg_attr(feature = "simd-colorspace", allow(dead_code))]
     #[inline]
     fn rgb_to_yuv(&self, r: u8, g: u8, b: u8) -> (u8, u8, u8) {
-        let [y, u, v] = crate::video::color::rgb_to_yuv(r, g, b, self.matrix(), self.color.range);
-        (y, u, v)
+        self.fixed.rgb_to_yuv(r, g, b)
     }
 }
 
@@ -2818,6 +2922,52 @@ mod tests {
         assert_eq!(conv.yuv_to_rgb(235, 128, 128), (235, 235, 235));
         assert_eq!(conv.yuv_to_rgb(0, 128, 128), (0, 0, 0));
         assert_eq!(conv.yuv_to_rgb(255, 128, 128), (255, 255, 255));
+    }
+
+    /// A grid over all three channels (every fifth value, some 140 000
+    /// triples) through both, for every matrix and range and in both
+    /// directions: the scalar arms' integers against the `f32` reference
+    /// they stand in for.
+    #[test]
+    fn the_fixed_point_scalar_maths_is_the_reference() {
+        use crate::video::color;
+        for matrix in [
+            ColorMatrix::Bt601,
+            ColorMatrix::Bt709,
+            ColorMatrix::Bt2020Ncl,
+        ] {
+            for range in [ColorRange::Limited, ColorRange::Full] {
+                let fixed = FixedColor::new(matrix, range);
+                let mut differing = 0usize;
+                let mut total = 0usize;
+                for a in (0..=255u8).step_by(5) {
+                    for b in (0..=255u8).step_by(5) {
+                        for c in (0..=255u8).step_by(5) {
+                            let got = fixed.rgb_to_yuv(a, b, c);
+                            let want = color::rgb_to_yuv(a, b, c, matrix, range);
+                            let back = fixed.yuv_to_rgb(a, b, c);
+                            let back_want = color::yuv_to_rgb(a, b, c, matrix, range);
+                            for (got, want) in [got.0, got.1, got.2, back.0, back.1, back.2]
+                                .into_iter()
+                                .zip(want.into_iter().chain(back_want))
+                            {
+                                assert!(
+                                    got.abs_diff(want) <= 1,
+                                    "{matrix:?} {range:?} ({a}, {b}, {c}): {got} vs {want}"
+                                );
+                                differing += usize::from(got != want);
+                                total += 1;
+                            }
+                        }
+                    }
+                }
+                // A rounding step apart where the true value sits on a half.
+                assert!(
+                    differing * 100 <= total,
+                    "{matrix:?} {range:?}: {differing} of {total} samples differ"
+                );
+            }
+        }
     }
 
     /// Whichever arm is compiled, the answer is `video::color`'s.

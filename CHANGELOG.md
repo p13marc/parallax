@@ -32,6 +32,13 @@ commit messages and the Forgejo releases.
   720p frame from a 1080p one took 21 ms, under 48 a second; it now runs at
   over 170 with the source that feeds it. Output is the old formula to
   within one level.
+- **Fixed: the default build converted RGB to YUV at ten 1080p frames a
+  second.** Without `simd-colorspace`, every pixel went through the `f32`
+  reference in `video::color` — twice for 4:2:0 — and without SSE4.1 each
+  `f32::round` in it is a call into libm: 100 ms for a 1080p RGBA frame.
+  The scalar arms now use the same coefficients in fixed point, multiplied
+  out once per converter (85 frames a second for the same frame; both
+  directions). `simd-colorspace` is still about three times faster again.
 - **The OS-free half of the engine is its own crate, `parallax-pipeline-core`**
   (lib `parallax_core`), and it builds for `wasm32-unknown-unknown`.
   `format`, `metadata`, `error`, `codec` (the Annex-B/ADTS/VPx/AV1/ID3
