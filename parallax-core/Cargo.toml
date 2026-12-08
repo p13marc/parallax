@@ -9,6 +9,7 @@ description = "The OS-free half of Parallax: formats, metadata, bitstream parser
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/p13marc/parallax"
 documentation = "https://docs.rs/parallax-pipeline-core"
+readme = "README.md"
 keywords = ["streaming", "video", "wasm", "codec"]
 categories = ["multimedia", "wasm"]
 

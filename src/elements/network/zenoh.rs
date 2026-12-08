@@ -1318,7 +1318,9 @@ const DEMAND_EVENT_QUEUE: usize = 16;
 ///
 /// A step forward lost what it skipped. A step back, or none, lost nothing
 /// that can be counted — the publisher restarted its count, or a sample came
-/// twice — and subtracting there used to add 2^64 - n to the counter.
+/// twice — and subtracting there used to add 2^64 - n to the counter. (A
+/// count that wrapped past `u64::MAX` reads as a step back too; at one
+/// sample a nanosecond that is five centuries away.)
 fn samples_lost(previous: u64, received: u64) -> u64 {
     received.saturating_sub(previous).saturating_sub(1)
 }

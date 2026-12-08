@@ -10,18 +10,27 @@
       form { display: flex; gap: 8px; padding: 8px; flex-wrap: wrap; }
       input { flex: 1 1 16em; padding: 4px 6px; background: #222; color: inherit; border: 1px solid #444; }
       button { padding: 4px 14px; }
+      #wall { flex: 1; min-height: 0; display: grid; gap: 2px; grid-auto-rows: 1fr; background: black; }
+      figure { margin: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
       canvas { flex: 1; min-height: 0; width: 100%; background: black; }
+      figcaption { display: flex; gap: 10px; align-items: baseline; padding: 3px 8px; background: #181818; color: #999; white-space: nowrap; overflow: hidden; }
+      figcaption b { color: #ddd; font-weight: 600; }
+      figcaption small { margin-left: auto; overflow: hidden; text-overflow: ellipsis; }
+      /* A picture that is not current should not look as if it were. */
+      figure[data-state="stalled"] canvas, figure[data-state="gone"] canvas, figure[data-state="failed"] canvas { opacity: 0.35; }
+      figure[data-state="stalled"] figcaption span { color: #e0a030; }
+      figure[data-state="gone"] figcaption span, figure[data-state="failed"] figcaption span { color: #e06060; }
       footer { display: flex; justify-content: space-between; gap: 16px; padding: 6px 8px; color: #999; }
     </style>
   </head>
   <body>
     <form id="form">
       <input id="router" value="ws://localhost:10000" aria-label="zenoh remote-api endpoint" />
-      <input id="key" placeholder="…/@media/<producer>/<stream>/video/h264/<tier>" aria-label="@media key expression" required />
+      <input id="key" placeholder="…/@media/<producer>/<stream>/video/<codec>/<tier> — several, separated by spaces, for a wall" aria-label="@media key expressions" required />
       <button id="go">Watch</button>
     </form>
-    <canvas id="screen"></canvas>
-    <footer><span id="status">loading…</span><span id="stats"></span></footer>
+    <div id="wall"></div>
+    <footer><span id="status">loading…</span></footer>
     <script type="module" src="./dist/viewer.js"></script>
   </body>
 </html>

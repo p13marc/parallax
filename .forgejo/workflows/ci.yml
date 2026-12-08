@@ -458,6 +458,9 @@ jobs:
         name: the CLI is the version parallax-web pins
         run: |
           want="$(sed -n 's/^wasm-bindgen = "=\(.*\)"$/\1/p' parallax-web/Cargo.toml)"
+          # A pin written any other way (a table, say) reads as nothing, and
+          # "pins wasm-bindgen , CI installed x" explains nothing.
+          [ -n "$want" ] || { echo "no \`wasm-bindgen = \"=x.y.z\"\` line in parallax-web/Cargo.toml"; exit 1; }
           have="$(wasm-bindgen --version | awk '{print $2}')"
           [ "$want" = "$have" ] || { echo "parallax-web pins wasm-bindgen $want, CI installed $have"; exit 1; }
       - if: steps.touched.outputs.web == 'true'

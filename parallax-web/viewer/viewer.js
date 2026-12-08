@@ -1,27 +1,29 @@
-// A live viewer for one parallax `@media` stream.
+// A live viewer for parallax `@media` streams: one tile per key.
 //
 //   zenoh-ts ──▶ AccessUnitGate ──▶ WebCodecs VideoDecoder ──▶ canvas
 //
 // Live only: there is no seek, no pause and no sound — the plane carries
-// pictures, and nothing travels upstream across a machine boundary. The
-// newest decoded frame is drawn on the next animation frame and older ones
-// are dropped: a viewer that queues is a viewer that falls behind.
+// pictures, and nothing travels upstream across a machine boundary. Each
+// tile draws its newest decoded frame on the next animation frame and drops
+// older ones: a viewer that queues is a viewer that falls behind.
+//
+// The tiles share one session and nothing else. A stream that cannot be
+// decoded, stalls, or loses its publisher says so under its own tile and
+// leaves the others alone.
 
-import { Config, Session } from "@eclipse-zenoh/zenoh-ts";
+import { Config, SampleKind, Session } from "@eclipse-zenoh/zenoh-ts";
 import init, * as px from "./pkg/parallax_web.js";
 import { AccessUnitGate } from "./gate.js";
+import { StreamHealth, parseKeys, tileLabel } from "./streams.js";
 
 // A decoder this far behind is not going to catch up by decoding.
 const MAX_DECODE_QUEUE = 8;
 const CONNECT_TIMEOUT_MS = 5000;
 
 const $ = (id) => document.getElementById(id);
-const canvas = $("screen");
-const ctx = canvas.getContext("2d");
 
-let session, subscriber, decoder, gate;
-let pending; // the newest VideoFrame or ImageBitmap not yet drawn
-let shown = 0;
+let session;
+let tiles = [];
 
 function status(text) {
   $("status").textContent = text;
@@ -31,115 +33,203 @@ function close(picture) {
   picture?.close?.();
 }
 
-function draw() {
-  if (pending) {
-    const picture = pending;
-    pending = undefined;
+class Tile {
+  constructor(key, label) {
+    this.key = key;
+    this.gate = new AccessUnitGate(px, key); // throws on a key that names no codec
+    if (!this.gate.key.preview && !("VideoDecoder" in window)) {
+      throw new Error("this browser has no WebCodecs VideoDecoder");
+    }
+    this.health = new StreamHealth();
+    this.shown = 0;
+    this.pending = undefined; // the newest VideoFrame or ImageBitmap not yet drawn
+    this.decoder = undefined;
+    this.failed = undefined; // why this tile gave up, if it did
+    this.closed = false;
+    this.subscriptions = [];
+
+    this.figure = document.createElement("figure");
+    this.figure.title = key;
+    this.canvas = document.createElement("canvas");
+    this.ctx = this.canvas.getContext("2d");
+    this.caption = document.createElement("figcaption");
+    this.name = document.createElement("b");
+    this.name.textContent = label;
+    this.state = document.createElement("span");
+    this.counts = document.createElement("small");
+    this.caption.append(this.name, this.state, this.counts);
+    this.figure.append(this.canvas, this.caption);
+  }
+
+  async open(session) {
+    // Exact keys only: a wildcard would interleave every tier on one decoder.
+    // One sample at a time, in arrival order: `onSample` awaits (the support
+    // probe, a JPEG decode), and a delta frame overtaking the keyframe that
+    // configures the decoder would be decoded by a decoder that is not one yet.
+    let inOrder = Promise.resolve();
+    const handler = (sample) => {
+      inOrder = inOrder.then(() => this.onSample(sample)).catch((e) => this.fail(e));
+    };
+    this.keep(await session.declareSubscriber(this.key, { handler }));
+
+    // The publisher's token, on the key it publishes to. `history` so that a
+    // publisher already there is heard of; a router that does not carry
+    // liveliness leaves the tile on samples and silence alone.
+    try {
+      this.keep(
+        await session.liveliness().declareSubscriber(this.key, {
+          history: true,
+          handler: (sample) => {
+            if (this.closed) return;
+            const alive = sample.kind() === SampleKind.PUT;
+            this.health.publisher(alive);
+            // Whoever publishes next starts a new stream: new sequence
+            // numbers, and a decoder state nobody on the far side has.
+            if (!alive) this.gate.reset();
+          },
+        }),
+      );
+    } catch (e) {
+      console.warn(`${this.key}: no liveliness subscription`, e);
+    }
+  }
+
+  /** A subscription to undeclare with the tile — now, if the tile closed
+   * (a first sample can fail it) while the subscription was being declared. */
+  keep(subscription) {
+    if (this.closed) subscription.undeclare().catch(() => {});
+    else this.subscriptions.push(subscription);
+  }
+
+  present(picture) {
+    close(this.pending); // superseded before it was ever drawn
+    this.pending = picture;
+  }
+
+  /** This tile is finished; the others are not. */
+  fail(error) {
+    this.failed = String(error?.message ?? error);
+    this.close();
+  }
+
+  async onSample(sample) {
+    if (this.failed || this.closed) return;
+    this.health.sample(performance.now());
+    const payload = sample.payload().toBytes();
+    const attachment = sample.attachment()?.toBytes();
+
+    // Throws for a stream no browser can decode; retrying will not change
+    // the answer, so the caller ends the tile.
+    const verdict = this.gate.push(payload, attachment);
+    if (!verdict.pass) return;
+
+    if (this.gate.key.preview) {
+      const picture = await createImageBitmap(new Blob([payload], { type: "image/jpeg" }));
+      // The tile may have been closed while that was decoding.
+      if (this.closed) picture.close();
+      else this.present(picture);
+      return;
+    }
+
+    if (verdict.configure) {
+      const config = { codec: verdict.configure, optimizeForLatency: true };
+      const { supported } = await VideoDecoder.isConfigSupported(config);
+      // Closed while the browser was being asked: a decoder built now would
+      // have nobody to close it.
+      if (this.closed) return;
+      if (!supported) throw new Error(`this browser cannot decode ${verdict.configure}`);
+      if (!this.decoder || this.decoder.state === "closed") {
+        this.decoder = new VideoDecoder({
+          output: (frame) => this.present(frame),
+          error: (e) => {
+            // The decoder is closed after an error; start again at a keyframe.
+            console.warn(`${this.key}: decoder: ${e.message}`);
+            this.decoder = undefined;
+            this.gate.reset();
+          },
+        });
+      }
+      // No `description`: the samples are Annex-B with parameter sets in band.
+      this.decoder.configure(config);
+    }
+    if (!this.decoder) return;
+
+    if (this.decoder.decodeQueueSize > MAX_DECODE_QUEUE && !verdict.keyframe) {
+      // Shed to the next keyframe rather than play the backlog out late.
+      this.gate.hold();
+      return;
+    }
+
+    this.decoder.decode(
+      new EncodedVideoChunk({
+        type: verdict.keyframe ? "key" : "delta",
+        // A stream without timestamps still needs increasing ones.
+        timestamp: verdict.timestampUs ?? performance.now() * 1000,
+        duration: verdict.durationUs,
+        data: payload,
+      }),
+    );
+  }
+
+  draw() {
+    if (!this.pending) return;
+    const picture = this.pending;
+    this.pending = undefined;
     const w = picture.displayWidth ?? picture.width;
     const h = picture.displayHeight ?? picture.height;
     const dpr = window.devicePixelRatio || 1;
-    const cw = Math.round(canvas.clientWidth * dpr);
-    const ch = Math.round(canvas.clientHeight * dpr);
-    if (canvas.width !== cw || canvas.height !== ch) {
-      canvas.width = cw;
-      canvas.height = ch;
+    const cw = Math.round(this.canvas.clientWidth * dpr);
+    const ch = Math.round(this.canvas.clientHeight * dpr);
+    if (this.canvas.width !== cw || this.canvas.height !== ch) {
+      this.canvas.width = cw;
+      this.canvas.height = ch;
     }
     const [x, y, dw, dh] = px.letterbox(w, h, cw, ch);
-    ctx.fillStyle = "black";
-    ctx.fillRect(0, 0, cw, ch);
-    ctx.drawImage(picture, x, y, dw, dh);
+    this.ctx.fillStyle = "black";
+    this.ctx.fillRect(0, 0, cw, ch);
+    this.ctx.drawImage(picture, x, y, dw, dh);
     close(picture);
-    shown += 1;
-  }
-  requestAnimationFrame(draw);
-}
-
-function present(picture) {
-  close(pending); // superseded before it was ever drawn
-  pending = picture;
-}
-
-function newDecoder() {
-  return new VideoDecoder({
-    output: present,
-    error: (e) => {
-      // The decoder is closed after an error; start again at a keyframe.
-      status(`decoder: ${e.message}`);
-      decoder = undefined;
-      gate?.reset();
-    },
-  });
-}
-
-async function onSample(sample) {
-  const payload = sample.payload().toBytes();
-  const attachment = sample.attachment()?.toBytes();
-
-  let verdict;
-  try {
-    verdict = gate.push(payload, attachment);
-  } catch (e) {
-    // A stream no browser can decode. Retrying will not change the answer.
-    status(String(e.message ?? e));
-    await stop();
-    return;
-  }
-  if (!verdict.pass) return;
-
-  if (gate.key.preview) {
-    present(await createImageBitmap(new Blob([payload], { type: "image/jpeg" })));
-    return;
+    this.shown += 1;
   }
 
-  if (verdict.configure) {
-    const config = { codec: verdict.configure, optimizeForLatency: true };
-    const { supported } = await VideoDecoder.isConfigSupported(config);
-    if (!supported) {
-      status(`this browser cannot decode ${verdict.configure}`);
-      await stop();
-      return;
-    }
-    if (!decoder || decoder.state === "closed") decoder = newDecoder();
-    // No `description`: the samples are Annex-B with parameter sets in band.
-    decoder.configure(config);
-  }
-  if (!decoder) return;
-
-  if (decoder.decodeQueueSize > MAX_DECODE_QUEUE && !verdict.keyframe) {
-    // Shed to the next keyframe rather than play the backlog out late.
-    gate.hold();
-    return;
+  /** The words under the picture. */
+  report(now) {
+    const state = this.failed ? "failed" : this.health.state(now);
+    this.figure.dataset.state = state;
+    this.state.textContent = this.failed ?? this.health.describe(now);
+    const s = this.gate.stats;
+    this.counts.textContent =
+      `${this.shown} shown · ${s.samples} received · ${s.heldForKeyframe} held · ${s.gaps} gaps`;
   }
 
-  decoder.decode(
-    new EncodedVideoChunk({
-      type: verdict.keyframe ? "key" : "delta",
-      // A stream without timestamps still needs increasing ones.
-      timestamp: verdict.timestampUs ?? performance.now() * 1000,
-      duration: verdict.durationUs,
-      data: payload,
-    }),
-  );
+  close() {
+    // A sample already in the chain must not start a decoder behind us.
+    this.closed = true;
+    for (const s of this.subscriptions) s.undeclare().catch(() => {});
+    this.subscriptions = [];
+    if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
+    this.decoder = undefined;
+    // The frame waiting for the next repaint belongs to a stream that ended.
+    close(this.pending);
+    this.pending = undefined;
+  }
 }
 
 async function stop() {
-  await subscriber?.undeclare().catch(() => {});
+  for (const tile of tiles) tile.close();
+  tiles = [];
+  $("wall").replaceChildren();
   await session?.close().catch(() => {});
-  if (decoder && decoder.state !== "closed") decoder.close();
-  // The frame waiting for the next repaint belongs to the stream that just
-  // ended. The gate stays: a sample already in the chain still asks it, and
-  // `start` replaces it.
-  close(pending);
-  subscriber = session = decoder = pending = undefined;
+  session = undefined;
   $("go").textContent = "Watch";
 }
 
 async function start() {
-  const key = $("key").value.trim();
-  gate = new AccessUnitGate(px, key); // throws on a key that names no codec
-  if (!gate.key.preview && !("VideoDecoder" in window)) {
-    throw new Error("this browser has no WebCodecs VideoDecoder");
-  }
+  const keys = parseKeys($("key").value);
+  if (keys.length === 0) throw new Error("no key given");
+  // Before any connection: a key that names no codec is a typing mistake.
+  const wall = keys.map((key) => new Tile(key, tileLabel(key, keys)));
+
   status("connecting…");
   // `Session.open` waits for a router for as long as it takes; a person
   // looking at a black rectangle should be told after a few seconds.
@@ -155,21 +245,17 @@ async function start() {
     opening.then((s) => s.close()).catch(() => {});
     throw e;
   }
-  // Exact keys only: a wildcard would interleave every tier on one decoder.
-  // One sample at a time, in arrival order: `onSample` awaits (the support
-  // probe, a JPEG decode), and a delta frame overtaking the keyframe that
-  // configures the decoder would be decoded by a decoder that is not one yet.
-  let inOrder = Promise.resolve();
-  const handler = (sample) => {
-    inOrder = inOrder.then(() => onSample(sample)).catch((e) => status(String(e.message ?? e)));
-  };
-  subscriber = await session.declareSubscriber(key, { handler });
+
+  tiles = wall;
+  const columns = Math.ceil(Math.sqrt(tiles.length));
+  $("wall").style.gridTemplateColumns = `repeat(${columns}, 1fr)`;
+  $("wall").replaceChildren(...tiles.map((t) => t.figure));
+  await Promise.all(tiles.map((t) => t.open(session).catch((e) => t.fail(e))));
   $("go").textContent = "Stop";
-  status(`subscribed (${gate.codec})`);
+  status(tiles.length === 1 ? `subscribed (${tiles[0].gate.codec})` : `subscribed to ${tiles.length} streams`);
 }
 
-$("form").addEventListener("submit", async (event) => {
-  event.preventDefault();
+async function toggle() {
   try {
     if (session) await stop();
     else await start();
@@ -177,16 +263,39 @@ $("form").addEventListener("submit", async (event) => {
     status(String(e.message ?? e));
     await stop();
   }
+}
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  toggle();
 });
 
+function frame() {
+  for (const tile of tiles) tile.draw();
+  requestAnimationFrame(frame);
+}
+
 setInterval(() => {
-  if (!session || !gate) return;
-  const s = gate.stats;
-  $("stats").textContent =
-    `${shown} shown · ${s.samples} received · ${s.heldForKeyframe} held for a keyframe · ${s.gaps} gaps`;
+  const now = performance.now();
+  for (const tile of tiles) tile.report(now);
+  // For a harness, and for a person with the console open.
+  window.parallaxViewer = tiles.map((t) => ({
+    key: t.key,
+    state: t.figure.dataset.state,
+    shown: t.shown,
+    ...t.gate.stats,
+  }));
 }, 500);
 
 // The bundle lives in `dist/`, the module `just build-web` generated in `pkg/`.
 await init({ module_or_path: new URL("../pkg/parallax_web_bg.wasm", import.meta.url) });
-requestAnimationFrame(draw);
+requestAnimationFrame(frame);
 status("ready");
+
+// `?router=ws://…&key=…&key=…` fills the form in and starts: a link to a wall.
+const query = new URLSearchParams(location.search);
+if (query.has("router")) $("router").value = query.get("router");
+if (query.has("key")) {
+  $("key").value = query.getAll("key").join(" ");
+  toggle();
+}

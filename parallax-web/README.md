@@ -32,9 +32,26 @@ level that fits the frame size.
 
 ## The viewer
 
-`viewer/` is a small live viewer built on those functions: one `@media` key,
-gated on keyframes and sequence gaps (`viewer/gate.js`), decoded with
-WebCodecs, the newest frame drawn each animation frame.
+`viewer/` is a small live viewer built on those functions: one tile per
+`@media` key, each gated on keyframes and sequence gaps (`viewer/gate.js`),
+decoded with WebCodecs, its newest frame drawn each animation frame.
+
+Give it several keys, separated by spaces, and it lays them out as a wall.
+The tiles share a session and nothing else: each has its own decoder, its own
+counts, and its own word for how the stream is doing (`viewer/streams.js`) —
+
+| | |
+|---|---|
+| *no publisher yet* / *waiting for the first picture* | nothing has arrived |
+| *live* | samples are arriving |
+| *stalled* | nothing for three seconds, from a publisher that is still there or cannot be told |
+| *publisher gone* | the publisher's liveliness token was withdrawn — a parallax `ZenohSink` declares one on its key — and nothing has come since |
+
+A stalled or abandoned tile dims its last picture rather than leave it
+looking current, and comes back by itself when samples do.
+
+`index.html?router=ws://host:10000&key=<key>&key=<key>` fills the form in and
+starts, so a wall is a link.
 
 Live only. No seek and no pause — nothing travels upstream across a machine
 boundary — and no sound: the `@media` plane carries pictures.
@@ -64,6 +81,9 @@ It needs two things on the other end:
    With one, `rtspsrc location=rtsp://… ! zenohsink key=… profile=media` —
    the camera's own H.264, not re-encoded.
 
+`examples/66_camera_gateway.rs` publishes several cameras this way, scaled
+down, and encodes only the ones somebody is watching.
+
 Then give the page the same key. A viewer that joins mid-GOP waits for the
 next keyframe; the publisher asks its encoder for one when its *first* viewer
 arrives, not for later ones.
@@ -75,8 +95,8 @@ just check-web
 ```
 
 runs the crate's tests on the host, builds it for `wasm32-unknown-unknown`,
-generates Node glue, and drives the generated module — and the viewer's gate —
-from `smoke.mjs` against the fixtures the engine itself is tested with,
+generates Node glue, and drives the generated module — and the viewer's gate
+and stream-health logic — from `smoke.mjs` against the fixtures the engine itself is tested with,
 including the `FrameMeta` vectors shared with zensight.
 
 What that does **not** cover is the page decoding a real stream: that needs a

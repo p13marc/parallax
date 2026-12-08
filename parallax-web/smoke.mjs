@@ -134,4 +134,55 @@ const preview = new AccessUnitGate(px, "site/v1/cam-a/@media/gw/front/preview/jp
 assert.equal(preview.push(new Uint8Array([0xff, 0xd8]), undefined).pass, true);
 assert.throws(() => new AccessUnitGate(px, "not/a/media/key"), /not an @media key/);
 
+// --- which streams, what to call them, and whether each is alive --------------
+const { MAX_STREAMS, StreamHealth, parseKeys, tileLabel } = await import("./viewer/streams.js");
+
+assert.deepEqual(parseKeys("  a/b , c/d\n a/b\tc/e "), ["a/b", "c/d", "c/e"]);
+assert.deepEqual(parseKeys(["a/b c/d", "c/d"]), ["a/b", "c/d"]);
+assert.deepEqual(parseKeys(" ,\n"), []);
+assert.throws(
+  () => parseKeys(Array.from({ length: MAX_STREAMS + 1 }, (_, i) => `k/${i}`).join(" ")),
+  /at most/,
+);
+
+const door = "site/v1/hall/@media/gateway/door/video/h264/low";
+const doorHigh = "site/v1/hall/@media/gateway/door/video/h264/high";
+const yard = "site/v1/hall/@media/gateway/yard/preview/jpeg";
+assert.equal(tileLabel(door, [door, yard]), "gateway/door");
+assert.equal(tileLabel(yard, [door, yard]), "gateway/yard");
+// The same stream twice is told apart by its tier.
+assert.equal(tileLabel(door, [door, doorHigh]), "gateway/door (low)");
+assert.equal(tileLabel(doorHigh, [door, doorHigh]), "gateway/door (high)");
+// Not an @media key: the key itself, rather than a guess.
+assert.equal(tileLabel("some/other/key"), "some/other/key");
+
+const health = new StreamHealth({ stallAfterMs: 3000 });
+assert.equal(health.state(0), "waiting");
+assert.equal(health.describe(0), "no publisher yet");
+health.publisher(true);
+assert.equal(health.describe(0), "waiting for the first picture");
+health.sample(1000);
+assert.equal(health.state(1500), "live");
+assert.equal(health.state(4000), "live"); // exactly the limit is not past it
+assert.equal(health.state(4001), "stalled");
+assert.equal(health.describe(7000), "stalled — nothing for 6 s");
+health.sample(7100);
+assert.equal(health.state(7200), "live");
+// The token goes: gone at once, not after the stall time.
+health.publisher(false);
+assert.equal(health.state(7300), "gone");
+assert.equal(health.losses, 1);
+health.publisher(false); // said twice is lost once
+assert.equal(health.losses, 1);
+// A sample is believed over the token: the publisher is back.
+health.sample(9000);
+assert.equal(health.state(9100), "live");
+health.publisher(true);
+assert.equal(health.state(9200), "live");
+// A router that carries no liveliness: samples and silence still tell.
+const untold = new StreamHealth({ stallAfterMs: 1000 });
+untold.sample(0);
+assert.equal(untold.state(500), "live");
+assert.equal(untold.state(1500), "stalled");
+
 console.log(`parallax-web: ok (${vectors.length} FrameMeta vectors, codec ${codec})`);

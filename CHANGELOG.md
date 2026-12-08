@@ -85,6 +85,14 @@ commit messages and the Forgejo releases.
   `TsDemuxElement` → decoder, every picture and its timestamp, the end of
   stream crossing. `docs/multi-machine.md` has the recipe.
 
+- **The browser viewer shows a wall**: several `@media` keys, one tile each,
+  sharing a session and nothing else. Every tile says how its stream is —
+  *live*, *stalled* (nothing for three seconds), *publisher gone* (the
+  publisher's liveliness token was withdrawn) — dims a picture that is no
+  longer current, and recovers by itself. `?router=…&key=…&key=…` opens a
+  wall from a link. The state logic is `viewer/streams.js`, DOM-free and
+  run under Node by `smoke.mjs` beside the gate.
+
 ## [0.12.1] — 2026-12-06
 
 A Flatpak release: YouTube addresses play in `parallax-player`'s Flatpak,

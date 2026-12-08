@@ -64,6 +64,8 @@ async fn session_pair() -> (zenoh::Session, zenoh::Session) {
     let subscriber = zenoh::open(quiet(zenoh::Config::default(), "connect"))
         .await
         .expect("connecting session");
+    // Both ends hold the connection; the name is no longer needed.
+    let _ = std::fs::remove_file(&path);
     (publisher, subscriber)
 }
 
