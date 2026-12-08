@@ -69,6 +69,21 @@ commit messages and the Forgejo releases.
   link's capacity of latency on every frame. The source task now steps aside
   after a `produce` that took a millisecond or more.
   `tests/live_source_latency.rs`.
+- **Fixed: anything behind a muxer arrived broken over `zenohsink`'s default
+  (parallax) plane.** The sink sent each buffer's `Metadata::sequence` as the
+  wire sequence, and `ZenohSrc` reads a gap in that as samples lost. A muxer
+  leaves zero on every buffer, so every sample was flagged `DISCONT` —
+  behind which `TsDemuxElement` restarted its parser each time, and 3
+  pictures in 90 came out. The sink now counts its own samples, as it
+  already did on `@media`. **Breaking, on the receiving side**: the
+  `sequence` a `ZenohSrc` buffer carries is the publisher's count, not the
+  number the buffer had upstream of the sink.
+- **Fixed: `ZenohSrcHandle::lost_wire` wrapped** when a sequence went back —
+  a publisher restarting, a duplicate — adding 2^64 − n. A step back is still
+  a `DISCONT`; it counts as nothing lost.
+- `tests/zenoh_ts_roundtrip.rs`: encoder → `TsMuxElement` → zenoh →
+  `TsDemuxElement` → decoder, every picture and its timestamp, the end of
+  stream crossing. `docs/multi-machine.md` has the recipe.
 
 ## [0.12.1] — 2026-12-06
 

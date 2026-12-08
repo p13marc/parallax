@@ -923,10 +923,9 @@ impl ZenohSrc {
                     && wire.sequence != prev.wrapping_add(1)
                 {
                     metadata.flags |= BufferFlags::DISCONT;
-                    self.counters.lost_wire.fetch_add(
-                        wire.sequence.wrapping_sub(prev).wrapping_sub(1),
-                        Ordering::Relaxed,
-                    );
+                    self.counters
+                        .lost_wire
+                        .fetch_add(samples_lost(prev, wire.sequence), Ordering::Relaxed);
                 }
                 self.last_wire_sequence = Some(wire.sequence);
                 metadata
@@ -992,10 +991,9 @@ impl ZenohSrc {
             Some(prev) => {
                 let gap = frame.sequence != prev.wrapping_add(1);
                 if gap {
-                    self.counters.lost_wire.fetch_add(
-                        frame.sequence.wrapping_sub(prev).wrapping_sub(1),
-                        Ordering::Relaxed,
-                    );
+                    self.counters
+                        .lost_wire
+                        .fetch_add(samples_lost(prev, frame.sequence), Ordering::Relaxed);
                 }
                 gap
             }
@@ -1314,6 +1312,16 @@ const PUBLISH_IN_FLIGHT: usize = 4;
 /// Bounded and lossy: the matching callback runs on a zenoh runtime thread and
 /// must never block on an application that stopped polling.
 const DEMAND_EVENT_QUEUE: usize = 16;
+
+/// How many samples went missing between two received sequence numbers that
+/// are not consecutive.
+///
+/// A step forward lost what it skipped. A step back, or none, lost nothing
+/// that can be counted — the publisher restarted its count, or a sample came
+/// twice — and subtracting there used to add 2^64 - n to the counter.
+fn samples_lost(previous: u64, received: u64) -> u64 {
+    received.saturating_sub(previous).saturating_sub(1)
+}
 
 /// A change in who is listening (#234).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2194,8 +2202,18 @@ impl AsyncSink for ZenohSink {
 
         let (data, attachment) = match self.profile {
             WireProfile::Parallax => {
+                // The sequence on the wire is the publisher's own count, as on
+                // the `@media` plane, and for its reason: a receiver reads a
+                // gap in it as samples lost, and `Metadata::sequence` is
+                // whatever the last element upstream left there — a muxer
+                // leaves zero on every buffer, which read as a loss before
+                // each one.
+                let sequence = self.wire_sequence;
+                self.wire_sequence = self.wire_sequence.wrapping_add(1);
                 let attachment = self.attach_metadata.then(|| {
-                    WireMetadata::from_metadata(metadata, &self.forward_custom_keys).encode()
+                    let mut wire = WireMetadata::from_metadata(metadata, &self.forward_custom_keys);
+                    wire.sequence = sequence;
+                    wire.encode()
                 });
                 (from_arena(ctx.buffer()), attachment)
             }

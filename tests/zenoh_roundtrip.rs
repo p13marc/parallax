@@ -143,11 +143,12 @@ async fn metadata_roundtrip_with_encoding() {
     assert_eq!(&attachment.to_bytes()[..2], &WIRE_MAGIC);
 }
 
-/// A gap in the published sequence numbers flags DISCONT on the receiver.
+/// The sequence a receiver sees is the publisher's own count: whatever the
+/// buffers said, consecutive samples are consecutive.
 #[tokio::test(flavor = "multi_thread")]
-async fn wire_sequence_gap_sets_discont() {
+async fn the_publisher_owns_the_wire_sequence() {
     let session = session().await;
-    let key = unique_key("discont");
+    let key = unique_key("owned-sequence");
 
     let mut src = ZenohSrc::with_session(session.clone(), key.clone())
         .await
@@ -156,30 +157,67 @@ async fn wire_sequence_gap_sets_discont() {
         .await
         .unwrap();
 
-    for seq in [0u64, 1, 5] {
+    // What a muxer leaves (zero, every time) and what an encoder might.
+    for seq in [0u64, 0, 900, 17] {
         let buffer = payload_buffer(b"x", Metadata::from_sequence(seq));
         sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
     }
 
-    assert!(
-        !produce_one(&mut src)
+    for expected in 0..4u64 {
+        let received = produce_one(&mut src).await;
+        assert_eq!(received.metadata().sequence, expected);
+        assert!(
+            !received.metadata().flags.contains(BufferFlags::DISCONT),
+            "sample {expected}: nothing was lost, so nothing is discontinuous"
+        );
+    }
+    assert_eq!(src.control().lost_wire(), 0);
+}
+
+/// A gap in the published sequence numbers flags DISCONT on the receiver and
+/// is counted; a sequence that goes back is a discontinuity that lost nothing
+/// countable.
+#[tokio::test(flavor = "multi_thread")]
+async fn wire_sequence_gap_sets_discont() {
+    use parallax::wire::WireMetadata;
+
+    let session = session().await;
+    let key = unique_key("discont");
+
+    let mut src = ZenohSrc::with_session(session.clone(), key.clone())
+        .await
+        .unwrap();
+    let counters = src.control();
+
+    // Samples as a publisher would have sent them, some never arriving.
+    for seq in [0u64, 1, 5, 2] {
+        let mut wire = WireMetadata::from_metadata(&Metadata::new(), &[]);
+        wire.sequence = seq;
+        session
+            .put(&key, b"x".to_vec())
+            .attachment(wire.encode())
             .await
-            .metadata()
-            .flags
-            .contains(BufferFlags::DISCONT)
-    );
-    assert!(
-        !produce_one(&mut src)
-            .await
-            .metadata()
-            .flags
-            .contains(BufferFlags::DISCONT)
-    );
+            .unwrap();
+    }
+
+    for _ in 0..2 {
+        let received = produce_one(&mut src).await;
+        assert!(!received.metadata().flags.contains(BufferFlags::DISCONT));
+    }
     let third = produce_one(&mut src).await;
     assert_eq!(third.metadata().sequence, 5);
     assert!(
         third.metadata().flags.contains(BufferFlags::DISCONT),
         "sequence 1 -> 5 gap must flag DISCONT"
+    );
+    assert_eq!(counters.lost_wire(), 3, "2, 3 and 4");
+
+    let restarted = produce_one(&mut src).await;
+    assert!(restarted.metadata().flags.contains(BufferFlags::DISCONT));
+    assert_eq!(
+        counters.lost_wire(),
+        3,
+        "a step back loses nothing countable"
     );
 }
 

@@ -137,9 +137,8 @@ struct Branch {
     name: String,
     key: String,
     sink: ZenohSinkHandle,
-    // Not used below — they are what an application steers a live branch with.
-    #[allow(dead_code)]
     valve: ValveControl,
+    // Not used below — they are what an application steers a live branch with.
     #[allow(dead_code)]
     scale: ScaleControl,
     #[allow(dead_code)]

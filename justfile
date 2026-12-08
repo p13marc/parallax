@@ -37,7 +37,7 @@ lint:
     cargo clippy -- -D warnings
 
 # Feature combo the zensight video sensor builds against (mirrors CI)
-sensor_features := "zenoh,h264,v4l2,rtp,rtsp,image-jpeg,hotplug,zenoh-unstable"
+sensor_features := "zenoh,h264,v4l2,rtp,rtsp,image-jpeg,hotplug,zenoh-unstable,mpeg-ts"
 
 # Check + test + lint the sensor feature combo (mirrors CI's test-sensor/clippy jobs)
 check-sensor:

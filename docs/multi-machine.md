@@ -190,6 +190,47 @@ The elements built by the factory share **one process-wide zenoh session**,
 configured from `ZENOH_CONFIG` if it is set. Programmatic construction can pass
 its own session to `*_with_session` instead.
 
+## Recipe: a whole programme on one key (MPEG-TS)
+
+`@media` carries one elementary stream per key, which is what a browser
+wants. Between two parallax processes a container is sometimes the better
+unit — video, sound and data on one key, with the container's own
+timestamps keeping them together. That is the parallax plane with a muxer in
+front of it:
+
+```text
+encoder ─▶ tsmux ─▶ zenohsink  ══ zenoh ══▶  zenohsrc ─▶ tsdemux ─▶ decoder
+```
+
+```rust
+// Publisher
+let mux = pipeline.add_muxer("tsmux", TsMuxElement::new(
+    TsMuxConfig::new().add_track(TsMuxTrack::new(0x100, TsMuxStreamType::H264).video()),
+)?);
+let out = pipeline.add_async_sink("zenoh", ZenohSink::new("site/hall/programme").await?);
+pipeline.link(encoder, mux)?;
+pipeline.link(mux, out)?;
+
+// Consumer
+let src = pipeline.add_async_source("zenoh", ZenohSrc::new("site/hall/programme").await?);
+let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+pipeline.link(src, demux)?;
+pipeline.link_pads(demux, "video", decoder, "sink")?;
+```
+
+`ZenohSink::new` is the parallax plane: reliable, blocking on congestion,
+and its end of stream crosses (the consumer's run ends when the publisher's
+does). `tests/zenoh_ts_roundtrip.rs` runs exactly this and holds it to every
+picture arriving with the time it was given.
+
+Three things to know. A receiver cannot push back on a publisher: a consumer
+that falls behind drops the oldest samples it has not taken
+(`ZenohSrcHandle::dropped_queue`), and the demuxer rides that out the way it
+rides out any loss. A viewer who joins late waits for the tables — the muxer
+repeats PAT/PMT ahead of every video keyframe. And **a browser should not be
+given this**: nothing in it decodes a transport stream without a demuxer in
+JavaScript, which is the work `@media` exists to avoid.
+
 ## The browser leg
 
 A browser consumes the same key expression through

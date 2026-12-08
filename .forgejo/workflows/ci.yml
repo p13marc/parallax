@@ -33,7 +33,9 @@ env:
   # `zenoh-unstable` is in here rather than appended per-job because the
   # matching-listener demand signal (#234) lives behind it: with it only on the
   # clippy and doc jobs, a test covering that code compiled and never ran.
-  SENSOR_FEATURES: zenoh,h264,v4l2,rtp,rtsp,image-jpeg,hotplug,zenoh-unstable
+  # `mpeg-ts` is here for tests/zenoh_ts_roundtrip.rs, which needs it beside
+  # `zenoh` and `h264` and would otherwise compile to nothing in every job.
+  SENSOR_FEATURES: zenoh,h264,v4l2,rtp,rtsp,image-jpeg,hotplug,zenoh-unstable,mpeg-ts
   # Pure-Rust media/container combo (no system libs needed; http = reqwest/rustls+ring)
   # `eac3` rides along because `tests/ac3_tests.rs` needs a demuxer *and* the
   # decoder (#311): no other job that runs tests enables both.
