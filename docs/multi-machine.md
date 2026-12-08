@@ -194,9 +194,10 @@ A browser consumes the same key expression through
 - WebCodecs decodes Annex-B natively when `description` is omitted from the
   configuration — which is exactly what `@media` carries, since the plane's
   samples are whole access units with in-band parameter sets on keyframes.
-- The codec string (`avc1.<profile-level-id>`) can be derived from the SPS;
-  `codec::annexb::h264_profile_level_id` does that, and
-  `h264_browser_compatible` reports the cases a browser will refuse.
+- The codec string is in the stream: `codec::webcodecs::codec_string` reads
+  `avc1.…`/`hev1.…` from the SPS, `vp09.…` from a keyframe header and
+  `av01.…` from the sequence header, and refuses the H.264 profiles no
+  browser decodes (`h264_browser_compatible`).
 
 Both of those, and the rest of what a browser needs to know about the plane,
 are callable from JavaScript: `parallax-web` compiles `parallax-core` — the

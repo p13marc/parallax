@@ -24,7 +24,7 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
-use parallax_core::codec::{annexb, vpx};
+use parallax_core::codec::{annexb, av1, vpx, webcodecs};
 use parallax_core::format::VideoCodec;
 use parallax_core::media_key::MediaKeyShape;
 use parallax_core::video::fit;
@@ -178,80 +178,42 @@ pub fn decode_frame_meta(attachment: &[u8]) -> Option<FrameInfo> {
     FrameMeta::from_cbor(attachment).map(|meta| FrameInfo { meta })
 }
 
-/// Why no codec string could be given for an access unit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodecStringError {
-    /// The key names no codec this crate knows.
-    UnknownCodec(String),
-    /// The stream is one no browser decodes; the message says which profile.
-    Incompatible(String),
-    /// Deriving this codec's string is not implemented.
-    Unsupported(&'static str),
-}
-
-impl std::fmt::Display for CodecStringError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownCodec(name) => write!(f, "unknown codec {name:?}"),
-            Self::Incompatible(why) => f.write_str(why),
-            Self::Unsupported(codec) => write!(
-                f,
-                "no WebCodecs codec string is derived for {codec} yet; \
-                 pass one to VideoDecoder.configure yourself"
-            ),
-        }
-    }
-}
-
 /// The `VideoDecoderConfig.codec` string for a stream, from one access unit.
 ///
-/// `Ok(None)` means *not yet*: for H.264 the string is the SPS's
-/// profile-level-id, and an access unit without an SPS (every delta frame)
-/// cannot say. Ask again on the next keyframe.
+/// `Ok(None)` means *not yet*: the string is read from the stream's sequence
+/// header, and an access unit without one (every delta frame) cannot say. Ask
+/// again on the next keyframe.
 ///
-/// Host-callable form of [`codec_string`].
-pub fn codec_string_for(
-    codec: &str,
-    access_unit: &[u8],
-) -> Result<Option<String>, CodecStringError> {
-    let codec =
-        codec_from_name(codec).ok_or_else(|| CodecStringError::UnknownCodec(codec.to_owned()))?;
-    match codec {
-        VideoCodec::H264 => {
-            let Some(id) = annexb::h264_profile_level_id(access_unit) else {
-                return Ok(None);
-            };
-            annexb::h264_browser_compatible(id)
-                .map_err(|e| CodecStringError::Incompatible(e.to_string()))?;
-            Ok(Some(format!("avc1.{id:06x}")))
-        }
-        // VP8 has one profile as far as WebCodecs is concerned.
-        VideoCodec::Vp8 => Ok(Some("vp8".to_owned())),
-        // These need profile, level and bit depth out of the bitstream
-        // (`hev1.…`, `vp09.…`, `av01.…`), and guessing them configures a
-        // decoder that then rejects the stream. Refuse rather than guess.
-        other => Err(CodecStringError::Unsupported(codec_name(other))),
-    }
+/// Host-callable form of [`codec_string`]; the work is
+/// `parallax_core::codec::webcodecs::codec_string`.
+pub fn codec_string_for(codec: &str, access_unit: &[u8]) -> Result<Option<String>, String> {
+    let codec = codec_from_name(codec).ok_or_else(|| format!("unknown codec {codec:?}"))?;
+    webcodecs::codec_string(codec, access_unit).map_err(|e| e.to_string())
 }
 
 /// The `VideoDecoderConfig.codec` string for a stream, from one access unit.
 ///
 /// `codec` is [`MediaKey::codec`]. Returns `undefined` while the string
-/// cannot be known yet (an H.264 access unit with no SPS — wait for a
-/// keyframe), and throws for a stream no browser can decode.
+/// cannot be known yet (an access unit with no sequence header — wait for a
+/// keyframe), and throws for a stream no browser can decode and for `"jpeg"`,
+/// which is decoded as an image rather than by a `VideoDecoder`.
+///
+/// H.264 gives `avc1.PPCCLL`, H.265 `hev1.…`, VP8 `vp8`, VP9 `vp09.PP.LL.DD`
+/// (the level is the smallest that fits the frame — VP9 does not carry one),
+/// AV1 `av01.P.LLT.DD`.
 ///
 /// Leave `description` out of the decoder configuration: `@media` samples are
 /// Annex-B with parameter sets in band, which is what WebCodecs expects then.
 #[wasm_bindgen(js_name = codecString)]
 pub fn codec_string(codec: &str, access_unit: &[u8]) -> Result<Option<String>, JsError> {
-    codec_string_for(codec, access_unit).map_err(|e| JsError::new(&e.to_string()))
+    codec_string_for(codec, access_unit).map_err(|e| JsError::new(&e))
 }
 
 /// Whether an access unit can start a decoder, read from its own bytes.
 ///
-/// `undefined` when the bytes could not be read as that codec or the codec is
-/// not one this can judge (AV1) — then trust [`FrameInfo::keyframe`], which
-/// is the publisher's byte-level promise anyway. This is the cross-check, and
+/// `undefined` when the bytes could not be read as that codec — then trust
+/// [`FrameInfo::keyframe`], which is the publisher's byte-level promise
+/// anyway. This is the cross-check, and
 /// the only answer on a stream with no `FrameMeta`.
 #[wasm_bindgen(js_name = isKeyframe)]
 pub fn is_keyframe(codec: &str, access_unit: &[u8]) -> Option<bool> {
@@ -262,7 +224,7 @@ pub fn is_keyframe(codec: &str, access_unit: &[u8]) -> Option<bool> {
         VideoCodec::Vp9 => vpx::vp9_is_keyframe(access_unit),
         // Every JPEG is a whole picture.
         VideoCodec::Mjpeg => Some(true),
-        VideoCodec::Av1 => None,
+        VideoCodec::Av1 => av1::av1_is_entry_point(access_unit),
     }
 }
 
@@ -386,30 +348,50 @@ mod tests {
         // An SPS claiming High 4:4:4 Predictive (profile_idc 244).
         let sps = [0, 0, 0, 1, 0x67, 244, 0x00, 0x1f];
         let err = codec_string_for("h264", &sps).unwrap_err();
-        assert!(matches!(err, CodecStringError::Incompatible(_)), "{err:?}");
-        assert!(err.to_string().contains("244"), "{err}");
+        assert!(err.contains("244"), "{err}");
     }
 
     #[test]
-    fn codecs_whose_string_needs_the_bitstream_are_refused_not_guessed() {
+    fn every_codec_on_the_plane_is_named_from_its_own_stream() {
+        let read = |name: &str| {
+            std::fs::read(format!(
+                "{}/../tests/fixtures/codec/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("fixture")
+        };
         assert_eq!(codec_string_for("vp8", &[]), Ok(Some("vp8".to_owned())));
-        for codec in ["h265", "vp9", "av1"] {
-            assert!(matches!(
-                codec_string_for(codec, &[]),
-                Err(CodecStringError::Unsupported(_))
-            ));
+        for (codec, key, delta, want) in [
+            (
+                "h265",
+                "hevc_key.h265",
+                "hevc_delta.h265",
+                "hev1.1.6.L60.B0",
+            ),
+            ("vp9", "vp9_key.bin", "vp9_delta.bin", "vp09.00.10.08"),
+            ("av1", "av1_8_key.bin", "av1_8_delta.bin", "av01.0.00M.08"),
+        ] {
+            assert_eq!(
+                codec_string_for(codec, &read(key)),
+                Ok(Some(want.to_owned()))
+            );
+            assert_eq!(codec_string_for(codec, &read(delta)), Ok(None), "{codec}");
+            assert_eq!(is_keyframe(codec, &read(key)), Some(true), "{codec}");
+            assert_eq!(is_keyframe(codec, &read(delta)), Some(false), "{codec}");
         }
-        assert!(matches!(
-            codec_string_for("theora", &[]),
-            Err(CodecStringError::UnknownCodec(_))
-        ));
+        assert!(codec_string_for("jpeg", &[0xff, 0xd8]).is_err());
+        assert!(
+            codec_string_for("theora", &[])
+                .unwrap_err()
+                .contains("theora")
+        );
     }
 
     #[test]
     fn the_fixture_opens_on_a_keyframe() {
         assert_eq!(is_keyframe("h264", &fixture()), Some(true));
         assert_eq!(is_keyframe("jpeg", &[]), Some(true));
-        assert_eq!(is_keyframe("av1", &[]), None);
+        assert_eq!(is_keyframe("av1", &[]), None, "not OBUs at all");
         assert_eq!(is_keyframe("nonsense", &[]), None);
     }
 

@@ -20,13 +20,15 @@ zenoh-ts ── sample ──▶ decodeFrameMeta(attachment)  ─┐
 |---|---|
 | `parseMediaKey(key)` | codec, tier, and whether it is a `preview/` key |
 | `decodeFrameMeta(attachment)` | keyframe flag, timestamps (µs), sequence, size — or `undefined` for a foreign attachment |
-| `codecString(codec, accessUnit)` | the `VideoDecoderConfig.codec` string; `undefined` until an SPS arrives; throws for a profile no browser decodes |
+| `codecString(codec, accessUnit)` | the `VideoDecoderConfig.codec` string; `undefined` until a keyframe's headers arrive; throws for a profile no browser decodes |
 | `isKeyframe(codec, accessUnit)` | whether a decoder can start here, from the bytes |
 | `letterbox(sw, sh, dw, dh)` | `[x, y, w, h]`, the same arithmetic the native player uses |
 
-Codec strings are derived for H.264 and VP8. H.265, VP9 and AV1 need profile,
-level and bit depth out of the bitstream; `codecString` refuses them rather
-than guessing.
+Codec strings are read from the stream itself for every codec the plane
+names: `avc1.…` and `hev1.…` from the SPS, `vp09.…` from a keyframe's header,
+`av01.…` from the sequence header, and plain `vp8`. VP9 is the one with a
+caveat — its level is not in the bitstream, so the string carries the smallest
+level that fits the frame size.
 
 ## The viewer
 

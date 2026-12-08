@@ -29,6 +29,18 @@ commit messages and the Forgejo releases.
   check-web` drives the generated module from Node against the engine's own
   fixtures; CI's new `web` job does the same and holds the core to its
   wasm32 build. The viewer decoding a real stream is checked by hand.
+- **`codec::webcodecs::codec_string(codec, access_unit)`** (core, so
+  `parallax::codec::webcodecs` too): the RFC 6381 string a browser's decoder
+  is configured with, read from the stream — `avc1.…` and `hev1.…` from the
+  SPS, `vp09.…` from a keyframe's header, `av01.…` from the sequence header,
+  `vp8`. `Ok(None)` for an access unit that cannot say yet. With it come
+  `vpx::Vp9KeyframeHeader` (profile, bit depth, frame size),
+  `av1::SequenceHeader` (the in-band twin of `Av1Config`) and
+  `av1::av1_is_entry_point`. VP9's level is not in its bitstream; the string
+  carries the smallest level that holds the frame. `parallax-web`'s
+  `codecString` and `isKeyframe` now cover every codec the `@media` plane
+  names. Raw-bitstream fixtures for them are in `tests/fixtures/codec/`
+  (`make.sh` regenerates them from the container fixtures with ffmpeg).
 
 - `videotestsrc` takes **`is-live`** in a pipeline string: paced at its
   framerate, a stand-in camera. Without it the source runs as fast as

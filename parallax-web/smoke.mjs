@@ -50,12 +50,27 @@ assert.equal(px.isKeyframe("h264", h264), true);
 const delta = new Uint8Array([0, 0, 0, 1, 0x41, 0x9a, 0x00]);
 assert.equal(px.codecString("h264", delta), undefined, "no SPS: not yet");
 assert.equal(px.isKeyframe("h264", delta), false);
-assert.equal(px.isKeyframe("av1", delta), undefined);
+assert.equal(px.isKeyframe("av1", new Uint8Array([0xff])), undefined, "not OBUs");
 
 // A profile no browser decodes is thrown, in words.
 const high444 = new Uint8Array([0, 0, 0, 1, 0x67, 244, 0x00, 0x1f]);
 assert.throws(() => px.codecString("h264", high444), /profile_idc 244/);
-assert.throws(() => px.codecString("h265", delta), /hev1|h265/);
+assert.throws(() => px.codecString("jpeg", delta), /image/);
+
+// The other codecs on the plane, each from a real stream's first two frames.
+const codecFixture = (name) => readFileSync(join(fixtures, "codec", name));
+for (const [name, key, deltaFile, want] of [
+  ["h265", "hevc_key.h265", "hevc_delta.h265", "hev1.1.6.L60.B0"],
+  ["vp9", "vp9_key.bin", "vp9_delta.bin", "vp09.00.10.08"],
+  ["av1", "av1_8_key.bin", "av1_8_delta.bin", "av01.0.00M.08"],
+  ["av1", "av1_10_key.bin", "av1_10_delta.bin", "av01.0.00M.10"],
+]) {
+  assert.equal(px.codecString(name, codecFixture(key)), want);
+  assert.equal(px.codecString(name, codecFixture(deltaFile)), undefined);
+  assert.equal(px.isKeyframe(name, codecFixture(key)), true);
+  assert.equal(px.isKeyframe(name, codecFixture(deltaFile)), false);
+}
+assert.equal(px.codecString("vp8", delta), "vp8");
 
 // --- geometry ---------------------------------------------------------------
 assert.deepEqual([...px.letterbox(1920, 1080, 1000, 1000)], [0, 219, 1000, 562]);
