@@ -95,3 +95,26 @@ async fn a_sleeping_source_is_delivered_frame_by_frame() {
         assert_delivered_as_made(&gaps, &format!("default links, {hops} hops"));
     }
 }
+
+/// `is-live` is how a pipeline string asks for that pacing: a stand-in camera
+/// for a live sink, instead of every frame at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn is_live_paces_a_parsed_test_source() {
+    async fn run(source: &str) -> Duration {
+        let started = Instant::now();
+        Pipeline::parse(&format!(
+            "{source} num-buffers=11 framerate=50 width=32 height=32 ! nullsink"
+        ))
+        .unwrap()
+        .run()
+        .await
+        .unwrap();
+        started.elapsed()
+    }
+
+    // Eleven frames at 50 fps are ten intervals: a fifth of a second.
+    let live = run("videotestsrc is-live=true").await;
+    assert!(live >= Duration::from_millis(180), "{live:?}");
+    let flat_out = run("videotestsrc").await;
+    assert!(flat_out < live / 2, "{flat_out:?} against {live:?}");
+}

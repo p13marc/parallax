@@ -30,6 +30,10 @@ commit messages and the Forgejo releases.
   fixtures; CI's new `web` job does the same and holds the core to its
   wasm32 build. The viewer decoding a real stream is checked by hand.
 
+- `videotestsrc` takes **`is-live`** in a pipeline string: paced at its
+  framerate, a stand-in camera. Without it the source runs as fast as
+  downstream takes frames, which is what a test wants and what
+  `videotestsrc ! … ! zenohsink` should never have been shown doing.
 - **Fixed: a source that waits inside `produce` was delivered a link-full at
   a time.** A sync source that blocks for its data — a device read, a sleep
   to its frame rate (`VideoTestSrc::live`) — never awaits between buffers,
