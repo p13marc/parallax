@@ -55,7 +55,7 @@ It needs two things on the other end:
 
    ```sh
    cargo run --features cli,zenoh,h264 --bin parallax-launch -- \
-     videotestsrc ! videoconvert out-format=i420 ! h264enc ! \
+     videotestsrc is-live=true pattern=ball ! videoconvert out-format=i420 ! h264enc ! \
      zenohsink key=demo/v1/local/@media/test/pattern/video/h264/main profile=media
    ```
 

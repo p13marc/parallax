@@ -83,6 +83,11 @@ fn create_videotestsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some((num, den)) = props.get_framerate("framerate")? {
         src = src.with_framerate(num, den);
     }
+    // Without this the source runs as fast as downstream takes frames, which
+    // is what a test wants and not what a stand-in camera is.
+    if let Some(live) = props.get_bool("is-live")? {
+        src = src.live(live);
+    }
 
     // RGBA default for display compatibility, overridable via `format`.
     let format = props
