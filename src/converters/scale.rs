@@ -52,6 +52,20 @@ pub struct ScaleEngine {
     /// geometry, and a frame should not have to ask the heap for this.
     luma_columns: Vec<Tap>,
     chroma_columns: Vec<Tap>,
+    /// The same for nearest-neighbour: the one source column each output
+    /// column copies.
+    luma_picks: Vec<u32>,
+    chroma_picks: Vec<u32>,
+}
+
+/// The source column each output column of a nearest-neighbour scale copies.
+fn picks(in_len: usize, out_len: usize) -> Vec<u32> {
+    if in_len == 0 {
+        return Vec::new();
+    }
+    (0..out_len)
+        .map(|out| (out * in_len / out_len).min(in_len - 1) as u32)
+        .collect()
 }
 
 /// One output position on one axis of a bilinear scale: the two source
@@ -134,6 +148,8 @@ impl ScaleEngine {
             mode: ScaleMode::default(),
             luma_columns: Tap::row(input_width as usize, output_width as usize),
             chroma_columns: Tap::row(input_width as usize / 2, output_width as usize / 2),
+            luma_picks: picks(input_width as usize, output_width as usize),
+            chroma_picks: picks(input_width as usize / 2, output_width as usize / 2),
         })
     }
 
@@ -193,18 +209,22 @@ impl ScaleEngine {
         match self.format {
             PixelFormat::Rgb24 | PixelFormat::Bgr24 => {
                 let p = self.plane(input, input_layout, 0);
-                self.scale_packed(p.data, p.stride, output, 3);
+                let (in_w, in_h) = (self.input_width as usize, self.input_height as usize);
+                let (out_w, out_h) = (self.output_width as usize, self.output_height as usize);
+                self.scale_pixels::<3>(p.data, p.stride, in_w, in_h, output, out_w, out_h);
             }
             PixelFormat::Rgba | PixelFormat::Bgra => {
                 let p = self.plane(input, input_layout, 0);
-                self.scale_packed(p.data, p.stride, output, 4);
+                let (in_w, in_h) = (self.input_width as usize, self.input_height as usize);
+                let (out_w, out_h) = (self.output_width as usize, self.output_height as usize);
+                self.scale_pixels::<4>(p.data, p.stride, in_w, in_h, output, out_w, out_h);
             }
             PixelFormat::Gray8 => {
                 // One plane, like I420's luma — and through the same loop.
                 let p = self.plane(input, input_layout, 0);
                 let (in_w, in_h) = (self.input_width as usize, self.input_height as usize);
                 let (out_w, out_h) = (self.output_width as usize, self.output_height as usize);
-                self.scale_plane(p.data, p.stride, in_w, in_h, output, out_w, out_h);
+                self.scale_pixels::<1>(p.data, p.stride, in_w, in_h, output, out_w, out_h);
             }
             PixelFormat::Yuyv | PixelFormat::Uyvy => {
                 // YUYV/UYVY: 2 bytes per pixel average (4 bytes per 2 pixels)
@@ -243,71 +263,6 @@ impl ScaleEngine {
         }
     }
 
-    /// Scale packed pixel formats (RGB, RGBA, Gray, etc.)
-    fn scale_packed(
-        &self,
-        input: &[u8],
-        in_stride: usize,
-        output: &mut [u8],
-        bytes_per_pixel: usize,
-    ) {
-        let in_w = self.input_width as usize;
-        let in_h = self.input_height as usize;
-        let out_w = self.output_width as usize;
-        let out_h = self.output_height as usize;
-
-        match self.mode {
-            ScaleMode::NearestNeighbor => {
-                for out_y in 0..out_h {
-                    let in_y = (out_y * in_h / out_h).min(in_h - 1);
-
-                    for out_x in 0..out_w {
-                        let in_x = (out_x * in_w / out_w).min(in_w - 1);
-
-                        let src_offset = in_y * in_stride + in_x * bytes_per_pixel;
-                        let dst_offset = (out_y * out_w + out_x) * bytes_per_pixel;
-
-                        output[dst_offset..dst_offset + bytes_per_pixel]
-                            .copy_from_slice(&input[src_offset..src_offset + bytes_per_pixel]);
-                    }
-                }
-            }
-            ScaleMode::Bilinear => {
-                let x_ratio = (in_w as f32 - 1.0) / (out_w as f32).max(1.0);
-                let y_ratio = (in_h as f32 - 1.0) / (out_h as f32).max(1.0);
-
-                for out_y in 0..out_h {
-                    let src_y = out_y as f32 * y_ratio;
-                    let y0 = src_y.floor() as usize;
-                    let y1 = (y0 + 1).min(in_h - 1);
-                    let y_frac = src_y - y0 as f32;
-
-                    for out_x in 0..out_w {
-                        let src_x = out_x as f32 * x_ratio;
-                        let x0 = src_x.floor() as usize;
-                        let x1 = (x0 + 1).min(in_w - 1);
-                        let x_frac = src_x - x0 as f32;
-
-                        for c in 0..bytes_per_pixel {
-                            let p00 = input[y0 * in_stride + x0 * bytes_per_pixel + c] as f32;
-                            let p10 = input[y0 * in_stride + x1 * bytes_per_pixel + c] as f32;
-                            let p01 = input[y1 * in_stride + x0 * bytes_per_pixel + c] as f32;
-                            let p11 = input[y1 * in_stride + x1 * bytes_per_pixel + c] as f32;
-
-                            // Bilinear interpolation
-                            let top = p00 + x_frac * (p10 - p00);
-                            let bottom = p01 + x_frac * (p11 - p01);
-                            let value = top + y_frac * (bottom - top);
-
-                            output[(out_y * out_w + out_x) * bytes_per_pixel + c] =
-                                value.round() as u8;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Scale I420 format (planar YUV 4:2:0).
     ///
     /// Input planes come from `layout` — packed or strided; output planes are
@@ -323,13 +278,13 @@ impl ScaleEngine {
         // Y plane
         let src = self.plane(input, layout, 0);
         let out_y = &mut output[0..out_w * out_h];
-        self.scale_plane(src.data, src.stride, in_w, in_h, out_y, out_w, out_h);
+        self.scale_pixels::<1>(src.data, src.stride, in_w, in_h, out_y, out_w, out_h);
 
         // U plane (half resolution)
         let out_u_offset = out_w * out_h;
         let src = self.plane(input, layout, 1);
         let out_u = &mut output[out_u_offset..out_u_offset + (out_w / 2) * (out_h / 2)];
-        self.scale_plane(
+        self.scale_pixels::<1>(
             src.data,
             src.stride,
             in_w / 2,
@@ -343,7 +298,7 @@ impl ScaleEngine {
         let out_v_offset = out_u_offset + (out_w / 2) * (out_h / 2);
         let src = self.plane(input, layout, 2);
         let out_v = &mut output[out_v_offset..out_v_offset + (out_w / 2) * (out_h / 2)];
-        self.scale_plane(
+        self.scale_pixels::<1>(
             src.data,
             src.stride,
             in_w / 2,
@@ -449,15 +404,15 @@ impl ScaleEngine {
         // Y plane
         let src = self.plane(input, layout, 0);
         let out_y = &mut output[0..out_w * out_h];
-        self.scale_plane(src.data, src.stride, in_w, in_h, out_y, out_w, out_h);
+        self.scale_pixels::<1>(src.data, src.stride, in_w, in_h, out_y, out_w, out_h);
 
         // UV plane (interleaved, half resolution in each dimension)
         let out_uv_offset = out_w * out_h;
         let src = self.plane(input, layout, 1);
         let out_uv = &mut output[out_uv_offset..out_uv_offset + out_w * (out_h / 2)];
 
-        // Scale UV as 2-channel interleaved data
-        self.scale_interleaved_uv(
+        // Two samples a pixel, through the loop the planes take.
+        self.scale_pixels::<2>(
             src.data,
             src.stride,
             in_w / 2,
@@ -468,8 +423,17 @@ impl ScaleEngine {
         );
     }
 
-    /// Scale a single plane (grayscale).
-    fn scale_plane(
+    /// Scale one plane of `N` interleaved samples a pixel: a plane (1), NV12's
+    /// chroma (2), RGB (3), RGBA (4). Widths and heights are in pixels.
+    ///
+    /// Fixed point, with every column's source position worked out when the
+    /// engine was built: per sample it is four loads and integer arithmetic,
+    /// and nothing is divided or asked of the heap per frame. In `f32` per
+    /// pixel this was the slowest stage of a 1080p pipeline — 21 ms to make a
+    /// 720p frame — and the nearest-neighbour arm, with two divisions a pixel,
+    /// was slower still than the interpolation it is the cheap alternative to.
+    #[allow(clippy::too_many_arguments)]
+    fn scale_pixels<const N: usize>(
         &self,
         input: &[u8],
         in_stride: usize,
@@ -479,126 +443,66 @@ impl ScaleEngine {
         out_w: usize,
         out_h: usize,
     ) {
+        // A plane with no samples on either side: nothing to make, and
+        // `chunks_exact_mut(0)` would panic rather than say so.
+        if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 {
+            return;
+        }
+        let full = (self.input_width as usize, self.output_width as usize);
+        let half = (full.0 / 2, full.1 / 2);
+        let rows = output[..out_w * out_h * N].chunks_exact_mut(out_w * N);
+
         match self.mode {
             ScaleMode::NearestNeighbor => {
-                for out_y in 0..out_h {
+                let own;
+                let columns: &[u32] = if (in_w, out_w) == full {
+                    &self.luma_picks
+                } else if (in_w, out_w) == half {
+                    &self.chroma_picks
+                } else {
+                    own = picks(in_w, out_w);
+                    &own
+                };
+                for (out_y, out_row) in rows.enumerate() {
                     let in_y = (out_y * in_h / out_h).min(in_h - 1);
-
-                    for out_x in 0..out_w {
-                        let in_x = (out_x * in_w / out_w).min(in_w - 1);
-                        output[out_y * out_w + out_x] = input[in_y * in_stride + in_x];
+                    let row = &input[in_y * in_stride..][..in_w * N];
+                    let (pixels, _) = out_row.as_chunks_mut::<N>();
+                    for (out, &column) in pixels.iter_mut().zip(columns) {
+                        let at = column as usize * N;
+                        out.copy_from_slice(&row[at..at + N]);
                     }
                 }
             }
             ScaleMode::Bilinear => {
-                // Fixed point, with every column's source position worked out
-                // when the engine was built: per pixel it is four loads and
-                // integer arithmetic. In `f32` per pixel this was the slowest
-                // stage of a 1080p pipeline — 21 ms to make a 720p frame.
-                // A plane with no samples on either side: nothing to make,
-                // and `chunks_exact_mut(0)` would panic rather than say so.
-                if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 {
-                    return;
-                }
                 let own;
-                let columns: &[Tap] =
-                    if (in_w, out_w) == (self.input_width as usize, self.output_width as usize) {
-                        &self.luma_columns
-                    } else if (in_w, out_w)
-                        == (self.input_width as usize / 2, self.chroma_columns.len())
-                    {
-                        &self.chroma_columns
-                    } else {
-                        own = Tap::row(in_w, out_w);
-                        &own
-                    };
-
-                for (out_y, out_row) in output[..out_w * out_h].chunks_exact_mut(out_w).enumerate()
-                {
+                let columns: &[Tap] = if (in_w, out_w) == full {
+                    &self.luma_columns
+                } else if (in_w, out_w) == half {
+                    &self.chroma_columns
+                } else {
+                    own = Tap::row(in_w, out_w);
+                    &own
+                };
+                for (out_y, out_row) in rows.enumerate() {
                     let row = Tap::at(out_y, in_h, out_h);
-                    let top = &input[row.near as usize * in_stride..][..in_w];
-                    let bottom = &input[row.far as usize * in_stride..][..in_w];
+                    let top = &input[row.near as usize * in_stride..][..in_w * N];
+                    let bottom = &input[row.far as usize * in_stride..][..in_w * N];
                     let (fy, gy) = (u64::from(row.frac), u64::from(ONE - row.frac));
 
-                    for (out, tap) in out_row.iter_mut().zip(columns) {
-                        let (near, far) = (tap.near as usize, tap.far as usize);
+                    let (pixels, _) = out_row.as_chunks_mut::<N>();
+                    for (out, tap) in pixels.iter_mut().zip(columns) {
+                        let (near, far) = (tap.near as usize * N, tap.far as usize * N);
                         let (fx, gx) = (tap.frac, ONE - tap.frac);
-                        // Each of these is a sample times 2^16.
-                        let above = u32::from(top[near]) * gx + u32::from(top[far]) * fx;
-                        let below = u32::from(bottom[near]) * gx + u32::from(bottom[far]) * fx;
-                        let value = u64::from(above) * gy + u64::from(below) * fy;
-                        *out = ((value + (1 << 31)) >> 32) as u8;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Scale interleaved UV plane (NV12).
-    fn scale_interleaved_uv(
-        &self,
-        input: &[u8],
-        in_stride: usize,
-        in_w: usize,
-        in_h: usize,
-        output: &mut [u8],
-        out_w: usize,
-        out_h: usize,
-    ) {
-        match self.mode {
-            ScaleMode::NearestNeighbor => {
-                for out_y in 0..out_h {
-                    let in_y = (out_y * in_h / out_h).min(in_h - 1);
-
-                    for out_x in 0..out_w {
-                        let in_x = (out_x * in_w / out_w).min(in_w - 1);
-
-                        // U and V are interleaved
-                        let src_idx = in_y * in_stride + in_x * 2;
-                        let dst_idx = (out_y * out_w + out_x) * 2;
-
-                        output[dst_idx] = input[src_idx]; // U
-                        output[dst_idx + 1] = input[src_idx + 1]; // V
-                    }
-                }
-            }
-            ScaleMode::Bilinear => {
-                let x_ratio = (in_w as f32 - 1.0) / (out_w as f32).max(1.0);
-                let y_ratio = (in_h as f32 - 1.0) / (out_h as f32).max(1.0);
-
-                for out_y in 0..out_h {
-                    let src_y = out_y as f32 * y_ratio;
-                    let y0 = src_y.floor() as usize;
-                    let y1 = (y0 + 1).min(in_h - 1);
-                    let y_frac = src_y - y0 as f32;
-
-                    for out_x in 0..out_w {
-                        let src_x = out_x as f32 * x_ratio;
-                        let x0 = src_x.floor() as usize;
-                        let x1 = (x0 + 1).min(in_w - 1);
-                        let x_frac = src_x - x0 as f32;
-
-                        // Interpolate U
-                        let u00 = input[y0 * in_stride + x0 * 2] as f32;
-                        let u10 = input[y0 * in_stride + x1 * 2] as f32;
-                        let u01 = input[y1 * in_stride + x0 * 2] as f32;
-                        let u11 = input[y1 * in_stride + x1 * 2] as f32;
-                        let u_top = u00 + x_frac * (u10 - u00);
-                        let u_bottom = u01 + x_frac * (u11 - u01);
-                        let u = u_top + y_frac * (u_bottom - u_top);
-
-                        // Interpolate V
-                        let v00 = input[y0 * in_stride + x0 * 2 + 1] as f32;
-                        let v10 = input[y0 * in_stride + x1 * 2 + 1] as f32;
-                        let v01 = input[y1 * in_stride + x0 * 2 + 1] as f32;
-                        let v11 = input[y1 * in_stride + x1 * 2 + 1] as f32;
-                        let v_top = v00 + x_frac * (v10 - v00);
-                        let v_bottom = v01 + x_frac * (v11 - v01);
-                        let v = v_top + y_frac * (v_bottom - v_top);
-
-                        let dst_idx = (out_y * out_w + out_x) * 2;
-                        output[dst_idx] = u.round() as u8;
-                        output[dst_idx + 1] = v.round() as u8;
+                        for (c, out) in out.iter_mut().enumerate() {
+                            // 8 bits by 16.16 twice over: 40 bits before the
+                            // shift, so the second product is in `u64`.
+                            let above =
+                                u32::from(top[near + c]) * gx + u32::from(top[far + c]) * fx;
+                            let below =
+                                u32::from(bottom[near + c]) * gx + u32::from(bottom[far + c]) * fx;
+                            let value = u64::from(above) * gy + u64::from(below) * fy;
+                            *out = ((value + (1 << 31)) >> 32) as u8;
+                        }
                     }
                 }
             }
@@ -826,6 +730,89 @@ mod tests {
                 "{in_w}x{in_h} → {out_w}x{out_h}: {differing} of {} samples differ",
                 output.len()
             );
+        }
+    }
+
+    /// Interleaved samples take the same loop a channel at a time, so each
+    /// channel of an RGB, RGBA or NV12-chroma scale is what that channel
+    /// scaled alone as a plane would be — in both modes.
+    #[test]
+    fn interleaved_formats_scale_each_channel_as_a_plane() {
+        let (in_w, in_h, out_w, out_h) = (64usize, 48usize, 42usize, 30usize);
+        let noise = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i + seed).wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect()
+        };
+        let plane = |data: &[u8], w: usize, h: usize, ow: usize, oh: usize, mode| {
+            let gray =
+                ScaleEngine::new(w as u32, h as u32, ow as u32, oh as u32, PixelFormat::Gray8)
+                    .unwrap()
+                    .with_mode(mode);
+            let mut out = vec![0u8; ow * oh];
+            gray.scale(data, gray.packed_input_layout(), &mut out)
+                .unwrap();
+            out
+        };
+        let channel = |data: &[u8], n: usize, c: usize| -> Vec<u8> {
+            data.iter().skip(c).step_by(n).copied().collect()
+        };
+
+        for mode in [ScaleMode::Bilinear, ScaleMode::NearestNeighbor] {
+            for (format, n) in [(PixelFormat::Rgb24, 3), (PixelFormat::Rgba, 4)] {
+                let input = noise(in_w * in_h * n, n);
+                let engine =
+                    ScaleEngine::new(in_w as u32, in_h as u32, out_w as u32, out_h as u32, format)
+                        .unwrap()
+                        .with_mode(mode);
+                let mut output = vec![0u8; engine.output_size()];
+                engine
+                    .scale(&input, engine.packed_input_layout(), &mut output)
+                    .unwrap();
+                for c in 0..n {
+                    assert_eq!(
+                        channel(&output, n, c),
+                        plane(&channel(&input, n, c), in_w, in_h, out_w, out_h, mode),
+                        "{format:?} channel {c}, {mode:?}"
+                    );
+                }
+            }
+
+            let input = noise(in_w * in_h * 3 / 2, 7);
+            let engine = ScaleEngine::new(
+                in_w as u32,
+                in_h as u32,
+                out_w as u32,
+                out_h as u32,
+                PixelFormat::Nv12,
+            )
+            .unwrap()
+            .with_mode(mode);
+            let mut output = vec![0u8; engine.output_size()];
+            engine
+                .scale(&input, engine.packed_input_layout(), &mut output)
+                .unwrap();
+            let (luma, chroma) = input.split_at(in_w * in_h);
+            let (out_luma, out_chroma) = output.split_at(out_w * out_h);
+            assert_eq!(
+                out_luma,
+                plane(luma, in_w, in_h, out_w, out_h, mode),
+                "{mode:?}"
+            );
+            for c in 0..2 {
+                assert_eq!(
+                    channel(out_chroma, 2, c),
+                    plane(
+                        &channel(chroma, 2, c),
+                        in_w / 2,
+                        in_h / 2,
+                        out_w / 2,
+                        out_h / 2,
+                        mode
+                    ),
+                    "NV12 chroma {c}, {mode:?}"
+                );
+            }
         }
     }
 

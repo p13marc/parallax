@@ -352,6 +352,25 @@ fn bench_gateway(c: &mut Criterion) {
             });
         }
     }
+    // The formats a camera or a display hands over instead: NV12 (its chroma
+    // is one interleaved plane) and RGBA.
+    for (name, format) in [("nv12", PixelFormat::Nv12), ("rgba", PixelFormat::Rgba)] {
+        let engine = ScaleEngine::new(SOURCE.0, SOURCE.1, 1280, 720, format).expect("scaler");
+        let input: Vec<u8> = (0..format.buffer_size(SOURCE.0, SOURCE.1))
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let mut output = vec![0u8; engine.output_size()];
+        group.bench_function(format!("{name}_to_720p_bilinear"), |b| {
+            b.iter(|| {
+                for _ in 0..gw::FRAMES {
+                    engine
+                        .scale(&input, engine.packed_input_layout(), &mut output)
+                        .expect("scale");
+                }
+                std::hint::black_box(output[0])
+            });
+        });
+    }
     group.finish();
 
     let mut group = c.benchmark_group("gateway/encode_h264");

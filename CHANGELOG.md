@@ -10,6 +10,14 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **Every format `VideoScale` takes is scaled in fixed point, in both
+  modes.** NV12's chroma, RGB and RGBA were still `f32` per sample, and
+  nearest-neighbour divided twice per pixel — which made the cheap mode
+  slower than the interpolating one. One loop over the samples of a pixel
+  replaces the three. From 1080p to 720p, frames a second on one thread:
+  I420 nearest 75 → 568, NV12 bilinear 59 → 163, RGBA bilinear 13 → 64.
+  Bilinear output is the old formula to within one level; nearest is
+  unchanged. YUYV/UYVY keep their own loop.
 - **The camera gateway's branch can be measured without cameras.**
   `examples/67_gateway_load.rs` (feature `h264`) replays an encoded clip
   into decode → scale → encode at a camera's pace, for any picture size,
@@ -23,7 +31,7 @@ commit messages and the Forgejo releases.
   was `f32` per pixel, and the slowest stage of a 1080p pipeline — making a
   720p frame from a 1080p one took 21 ms, under 48 a second; it now runs at
   over 170 with the source that feeds it. Output is the old formula to
-  within one level. NV12's chroma and the packed formats are still `f32`.
+  within one level.
 - **The OS-free half of the engine is its own crate, `parallax-pipeline-core`**
   (lib `parallax_core`), and it builds for `wasm32-unknown-unknown`.
   `format`, `metadata`, `error`, `codec` (the Annex-B/ADTS/VPx/AV1/ID3
