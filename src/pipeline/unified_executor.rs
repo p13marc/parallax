@@ -4252,6 +4252,10 @@ async fn handle_upstream_hop(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A `produce` that took this long was waiting for something — a device, a
+/// clock — rather than computing. See the `yield_now` in the source loop.
+const PACED_PRODUCE: std::time::Duration = std::time::Duration::from_millis(1);
+
 fn spawn_source_task(
     name: String,
     node_id: NodeId,
@@ -4390,7 +4394,10 @@ fn spawn_source_task(
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             tracing::trace!("source '{}': calling process_source", name);
-            match guard(&name, hybrid_process_source(&mut element, inline_dispatch)).await {
+            let asked = std::time::Instant::now();
+            let produced = guard(&name, hybrid_process_source(&mut element, inline_dispatch)).await;
+            let paced = asked.elapsed() >= PACED_PRODUCE;
+            match produced {
                 Ok(SourceResult::Buffer(buffer)) => {
                     count += 1;
                     would_block_count = 0; // Reset
@@ -4451,6 +4458,18 @@ fn spawn_source_task(
                             count
                         );
                         break;
+                    }
+                    if paced {
+                        // The send above woke the consumer into this worker's
+                        // LIFO slot, which no other worker steals from — and
+                        // a source that waits *inside* `produce` (a device
+                        // read, a sleep to its frame rate) goes straight back
+                        // into that wait without ever awaiting. The consumer
+                        // then runs only when the link fills: frames made
+                        // 33 ms apart arrived four at a time every 133 ms, a
+                        // link's capacity of latency on every one. Stepping
+                        // aside lets it run now.
+                        tokio::task::yield_now().await;
                     }
                 }
                 Ok(SourceResult::WouldBlock) => {

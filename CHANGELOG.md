@@ -30,6 +30,16 @@ commit messages and the Forgejo releases.
   fixtures; CI's new `web` job does the same and holds the core to its
   wasm32 build. The viewer decoding a real stream is checked by hand.
 
+- **Fixed: a source that waits inside `produce` was delivered a link-full at
+  a time.** A sync source that blocks for its data — a device read, a sleep
+  to its frame rate (`VideoTestSrc::live`) — never awaits between buffers,
+  and the consumer its send had just woken sat in that worker's LIFO slot
+  until the link filled. At 30 fps that was four frames every 133 ms through
+  `live_video()`'s links and sixteen every 533 ms through the default: a
+  link's capacity of latency on every frame. The source task now steps aside
+  after a `produce` that took a millisecond or more.
+  `tests/live_source_latency.rs`.
+
 ## [0.12.1] — 2026-12-06
 
 A Flatpak release: YouTube addresses play in `parallax-player`'s Flatpak,
