@@ -47,6 +47,51 @@ pub struct ScaleEngine {
     output_height: u32,
     format: PixelFormat,
     mode: ScaleMode,
+    /// Where each output column of a full-width plane reads from, and of a
+    /// half-width (chroma) one. Worked out once: the engine is built for one
+    /// geometry, and a frame should not have to ask the heap for this.
+    luma_columns: Vec<Tap>,
+    chroma_columns: Vec<Tap>,
+}
+
+/// One output position on one axis of a bilinear scale: the two source
+/// positions it lies between, and how far toward the second, in 1/65536ths.
+#[derive(Debug, Clone, Copy)]
+struct Tap {
+    near: u32,
+    far: u32,
+    frac: u32,
+}
+
+/// One, in the fixed point [`Tap::frac`] counts in.
+const ONE: u32 = 1 << 16;
+
+impl Tap {
+    /// Output position `out` of `out_len`, over a source of `in_len`. The same
+    /// mapping the `f32` scaler used: source position = out × (in − 1) / out.
+    fn at(out: usize, in_len: usize, out_len: usize) -> Self {
+        let ratio = (in_len as f32 - 1.0) / (out_len as f32).max(1.0);
+        let position = out as f32 * ratio;
+        let last = in_len.saturating_sub(1);
+        let near = (position.floor() as usize).min(last);
+        let frac = ((position - near as f32) * ONE as f32).round() as u32;
+        Self {
+            near: near as u32,
+            far: (near + 1).min(last) as u32,
+            frac: frac.min(ONE),
+        }
+    }
+
+    /// Every output position of an axis. Empty when either side is: a
+    /// one-pixel-wide frame has no half-width plane to scale.
+    fn row(in_len: usize, out_len: usize) -> Vec<Self> {
+        if in_len == 0 {
+            return Vec::new();
+        }
+        (0..out_len)
+            .map(|out| Self::at(out, in_len, out_len))
+            .collect()
+    }
 }
 
 impl ScaleEngine {
@@ -87,6 +132,8 @@ impl ScaleEngine {
             output_height,
             format,
             mode: ScaleMode::default(),
+            luma_columns: Tap::row(input_width as usize, output_width as usize),
+            chroma_columns: Tap::row(input_width as usize / 2, output_width as usize / 2),
         })
     }
 
@@ -153,8 +200,11 @@ impl ScaleEngine {
                 self.scale_packed(p.data, p.stride, output, 4);
             }
             PixelFormat::Gray8 => {
+                // One plane, like I420's luma — and through the same loop.
                 let p = self.plane(input, input_layout, 0);
-                self.scale_packed(p.data, p.stride, output, 1);
+                let (in_w, in_h) = (self.input_width as usize, self.input_height as usize);
+                let (out_w, out_h) = (self.output_width as usize, self.output_height as usize);
+                self.scale_plane(p.data, p.stride, in_w, in_h, output, out_w, out_h);
             }
             PixelFormat::Yuyv | PixelFormat::Uyvy => {
                 // YUYV/UYVY: 2 bytes per pixel average (4 bytes per 2 pixels)
@@ -441,31 +491,43 @@ impl ScaleEngine {
                 }
             }
             ScaleMode::Bilinear => {
-                let x_ratio = (in_w as f32 - 1.0) / (out_w as f32).max(1.0);
-                let y_ratio = (in_h as f32 - 1.0) / (out_h as f32).max(1.0);
+                // Fixed point, with every column's source position worked out
+                // when the engine was built: per pixel it is four loads and
+                // integer arithmetic. In `f32` per pixel this was the slowest
+                // stage of a 1080p pipeline — 21 ms to make a 720p frame.
+                // A plane with no samples on either side: nothing to make,
+                // and `chunks_exact_mut(0)` would panic rather than say so.
+                if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 {
+                    return;
+                }
+                let own;
+                let columns: &[Tap] =
+                    if (in_w, out_w) == (self.input_width as usize, self.output_width as usize) {
+                        &self.luma_columns
+                    } else if (in_w, out_w)
+                        == (self.input_width as usize / 2, self.chroma_columns.len())
+                    {
+                        &self.chroma_columns
+                    } else {
+                        own = Tap::row(in_w, out_w);
+                        &own
+                    };
 
-                for out_y in 0..out_h {
-                    let src_y = out_y as f32 * y_ratio;
-                    let y0 = src_y.floor() as usize;
-                    let y1 = (y0 + 1).min(in_h - 1);
-                    let y_frac = src_y - y0 as f32;
+                for (out_y, out_row) in output[..out_w * out_h].chunks_exact_mut(out_w).enumerate()
+                {
+                    let row = Tap::at(out_y, in_h, out_h);
+                    let top = &input[row.near as usize * in_stride..][..in_w];
+                    let bottom = &input[row.far as usize * in_stride..][..in_w];
+                    let (fy, gy) = (u64::from(row.frac), u64::from(ONE - row.frac));
 
-                    for out_x in 0..out_w {
-                        let src_x = out_x as f32 * x_ratio;
-                        let x0 = src_x.floor() as usize;
-                        let x1 = (x0 + 1).min(in_w - 1);
-                        let x_frac = src_x - x0 as f32;
-
-                        let p00 = input[y0 * in_stride + x0] as f32;
-                        let p10 = input[y0 * in_stride + x1] as f32;
-                        let p01 = input[y1 * in_stride + x0] as f32;
-                        let p11 = input[y1 * in_stride + x1] as f32;
-
-                        let top = p00 + x_frac * (p10 - p00);
-                        let bottom = p01 + x_frac * (p11 - p01);
-                        let value = top + y_frac * (bottom - top);
-
-                        output[out_y * out_w + out_x] = value.round() as u8;
+                    for (out, tap) in out_row.iter_mut().zip(columns) {
+                        let (near, far) = (tap.near as usize, tap.far as usize);
+                        let (fx, gx) = (tap.frac, ONE - tap.frac);
+                        // Each of these is a sample times 2^16.
+                        let above = u32::from(top[near]) * gx + u32::from(top[far]) * fx;
+                        let below = u32::from(bottom[near]) * gx + u32::from(bottom[far]) * fx;
+                        let value = u64::from(above) * gy + u64::from(below) * fy;
+                        *out = ((value + (1 << 31)) >> 32) as u8;
                     }
                 }
             }
@@ -681,6 +743,202 @@ mod tests {
 
         // Output Y plane should be scaled
         assert_eq!(output.len(), PixelFormat::I420.buffer_size(8, 8));
+    }
+
+    /// The fixed-point bilinear is the `f32` one it replaced, to within the
+    /// rounding of a sample: never more than one level apart, and almost
+    /// always the same.
+    #[test]
+    fn fixed_point_bilinear_is_the_float_formula() {
+        fn reference(
+            input: &[u8],
+            in_w: usize,
+            in_h: usize,
+            out_w: usize,
+            out_h: usize,
+        ) -> Vec<u8> {
+            let x_ratio = (in_w as f32 - 1.0) / (out_w as f32).max(1.0);
+            let y_ratio = (in_h as f32 - 1.0) / (out_h as f32).max(1.0);
+            let mut out = vec![0u8; out_w * out_h];
+            for y in 0..out_h {
+                let sy = y as f32 * y_ratio;
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(in_h - 1);
+                let fy = sy - y0 as f32;
+                for x in 0..out_w {
+                    let sx = x as f32 * x_ratio;
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min(in_w - 1);
+                    let fx = sx - x0 as f32;
+                    let p = |yy: usize, xx: usize| input[yy * in_w + xx] as f32;
+                    let top = p(y0, x0) + fx * (p(y0, x1) - p(y0, x0));
+                    let bottom = p(y1, x0) + fx * (p(y1, x1) - p(y1, x0));
+                    out[y * out_w + x] = (top + fy * (bottom - top)).round() as u8;
+                }
+            }
+            out
+        }
+
+        // Noise is the hard case: neighbours as far apart as samples get.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut noise = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 32) as u8
+                })
+                .collect()
+        };
+
+        for (in_w, in_h, out_w, out_h) in [
+            (64, 48, 32, 24),
+            (64, 48, 42, 32),
+            (30, 20, 64, 48),
+            (16, 16, 16, 16),
+            (2, 2, 8, 8),
+        ] {
+            let input = noise(in_w * in_h);
+            let engine = ScaleEngine::new(
+                in_w as u32,
+                in_h as u32,
+                out_w as u32,
+                out_h as u32,
+                PixelFormat::Gray8,
+            )
+            .unwrap();
+            let mut output = vec![0u8; out_w * out_h];
+            engine
+                .scale(&input, engine.packed_input_layout(), &mut output)
+                .unwrap();
+
+            let want = reference(&input, in_w, in_h, out_w, out_h);
+            let differing = output.iter().zip(&want).filter(|(a, b)| a != b).count();
+            for (n, (got, want)) in output.iter().zip(&want).enumerate() {
+                assert!(
+                    got.abs_diff(*want) <= 1,
+                    "{in_w}x{in_h} → {out_w}x{out_h}, sample {n}: {got} vs {want}"
+                );
+            }
+            assert!(
+                differing * 50 <= output.len(),
+                "{in_w}x{in_h} → {out_w}x{out_h}: {differing} of {} samples differ",
+                output.len()
+            );
+        }
+    }
+
+    /// I420 takes the other two tap tables: the half-width one, and — for a
+    /// plane it was not built for — one made on the spot.
+    #[test]
+    fn fixed_point_bilinear_is_the_float_formula_for_chroma_too() {
+        let (in_w, in_h, out_w, out_h) = (64usize, 48usize, 42usize, 30usize);
+        let input: Vec<u8> = (0..in_w * in_h * 3 / 2)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let engine = ScaleEngine::new(
+            in_w as u32,
+            in_h as u32,
+            out_w as u32,
+            out_h as u32,
+            PixelFormat::I420,
+        )
+        .unwrap();
+        let mut output = vec![0u8; engine.output_size()];
+        engine
+            .scale(&input, engine.packed_input_layout(), &mut output)
+            .unwrap();
+
+        // Each plane on its own through a Gray8 engine of that plane's size —
+        // the path the test above holds to the formula.
+        let plane = |data: &[u8], w: usize, h: usize, ow: usize, oh: usize| {
+            let gray =
+                ScaleEngine::new(w as u32, h as u32, ow as u32, oh as u32, PixelFormat::Gray8)
+                    .unwrap();
+            let mut out = vec![0u8; ow * oh];
+            gray.scale(data, gray.packed_input_layout(), &mut out)
+                .unwrap();
+            out
+        };
+        let (luma, chroma) = (in_w * in_h, in_w / 2 * (in_h / 2));
+        let mut want = plane(&input[..luma], in_w, in_h, out_w, out_h);
+        want.extend(plane(
+            &input[luma..luma + chroma],
+            in_w / 2,
+            in_h / 2,
+            out_w / 2,
+            out_h / 2,
+        ));
+        want.extend(plane(
+            &input[luma + chroma..],
+            in_w / 2,
+            in_h / 2,
+            out_w / 2,
+            out_h / 2,
+        ));
+        assert_eq!(output, want);
+    }
+
+    /// The narrowest frames there are: no half-width plane, one column. With
+    /// one column there is nothing to interpolate across, so each output row
+    /// is the vertical blend of the two input rows it falls between.
+    #[test]
+    fn one_pixel_wide_frames_scale_without_a_chroma_table() {
+        // Rows 0, 10, 20, 30 to two: this scaler maps output row `y` to
+        // `y * (in - 1) / out`, so to rows 0 and 1.5.
+        let engine = ScaleEngine::new(1, 4, 1, 2, PixelFormat::Gray8).unwrap();
+        let mut output = vec![0u8; engine.output_size()];
+        engine
+            .scale(&[0, 10, 20, 30], engine.packed_input_layout(), &mut output)
+            .unwrap();
+        assert_eq!(output, [0, 15]);
+
+        let engine = ScaleEngine::new(1, 4, 1, 2, PixelFormat::Rgb24).unwrap();
+        let input: Vec<u8> = (0..12).map(|i| i * 10).collect();
+        let mut output = vec![0u8; engine.output_size()];
+        engine
+            .scale(&input, engine.packed_input_layout(), &mut output)
+            .unwrap();
+        assert_eq!(output, [0, 10, 20, 45, 55, 65]);
+    }
+
+    /// Gray8 takes the plane path in every mode, not only the bilinear one:
+    /// nearest picks the same samples the packed loop picked for it.
+    #[test]
+    fn gray8_nearest_picks_the_floor_sample() {
+        let (in_w, in_h, out_w, out_h) = (7usize, 5usize, 3usize, 2usize);
+        let input: Vec<u8> = (0..in_w * in_h).map(|i| i as u8).collect();
+        let engine = ScaleEngine::new(
+            in_w as u32,
+            in_h as u32,
+            out_w as u32,
+            out_h as u32,
+            PixelFormat::Gray8,
+        )
+        .unwrap()
+        .with_mode(ScaleMode::NearestNeighbor);
+        let mut output = vec![0u8; engine.output_size()];
+        engine
+            .scale(&input, engine.packed_input_layout(), &mut output)
+            .unwrap();
+        let want: Vec<u8> = (0..out_h)
+            .flat_map(|y| {
+                (0..out_w).map(move |x| ((y * in_h / out_h) * in_w + x * in_w / out_w) as u8)
+            })
+            .collect();
+        assert_eq!(output, want);
+
+        // And a buffer too short for the frame is still refused, not indexed.
+        assert!(
+            engine
+                .scale(
+                    &input[..in_w * in_h - 1],
+                    engine.packed_input_layout(),
+                    &mut output
+                )
+                .is_err()
+        );
     }
 
     #[test]
