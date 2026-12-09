@@ -704,7 +704,9 @@ fn main() -> anyhow::Result<()> {
         // edges resize (`ui::chrome::resize_edges`).
         decorations: false,
         // Closing goes through `Message::Quit`, which saves where the file
-        // was left first.
+        // was left first — and stops the drag-and-drop thread while the
+        // display it reads is still there (#417). Iced must not exit on
+        // its own: `dnd::shutdown` would not have run.
         exit_on_close_request: false,
         // Without it the Wayland `app_id` and the X11 `WM_CLASS` were empty
         // and the desktop could not match the window to its desktop file:
@@ -1965,6 +1967,7 @@ impl Player {
                 let task = self.poll();
                 if self.deadline.is_some_and(|at| Instant::now() >= at) {
                     self.report();
+                    dnd::shutdown();
                     return iced::exit();
                 }
                 task
@@ -2335,6 +2338,8 @@ impl Player {
             Message::Quit => {
                 self.save_position();
                 self.remember_settings(true);
+                // While the window's display is still there to let go of.
+                dnd::shutdown();
                 iced::exit()
             }
         }
@@ -3310,7 +3315,8 @@ impl Player {
                     _ => None,
                 }),
             // The window manager's close (Alt+F4, the dock) goes through the
-            // same exit as `q`, so the position is saved on the way out.
+            // same exit as `q`, so the position is saved on the way out and
+            // `dnd::shutdown` runs (#417).
             iced::window::close_requests().map(|_| Message::Quit),
         ];
         // Frames only while the chrome is actually fading: the fade is the

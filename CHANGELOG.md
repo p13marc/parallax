@@ -26,6 +26,14 @@ commit messages and the Forgejo releases.
   `HlsStart::Beginning`, which changes nothing when the playlist does end.
   Not seen against the real service: the fixture is the recorded live
   document with its status edited, and says so.
+- **Fixed: the player could crash as it closed** (#417) — about one exit in
+  sixty under a headless weston ended with `Io error` and a segmentation
+  fault. The drag-and-drop thread reads the window's own Wayland display,
+  and nothing stopped it before winit disconnected that display, so it went
+  on dispatching on a connection that had been freed. It now waits on a
+  stop pipe beside the display, `dnd::shutdown()` stops it and waits for it
+  before the event loop is asked to end, and if the display does go away
+  under it, it lets go of nothing and touches nothing more.
 - **Every format `VideoScale` takes but YUYV/UYVY is scaled in fixed point, in both
   modes.** NV12's chroma, RGB and RGBA were still `f32` per sample, and
   nearest-neighbour divided twice per pixel — which made the cheap mode

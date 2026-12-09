@@ -4834,6 +4834,7 @@ dependencies = [
  "ashpd",
  "clap",
  "iced",
+ "libc",
  "lru",
  "parallax-iced",
  "parallax-pipeline",

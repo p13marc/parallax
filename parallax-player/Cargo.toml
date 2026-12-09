@@ -79,6 +79,8 @@ zbus = { version = "6", default-features = false, features = ["tokio", "proxy", 
 # with `client_system` through winit — so this adds no crate, only a use.
 sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false }
 wayland-backend = { version = "0.3", default-features = false, features = ["client_system"] }
+# `poll` over the display and the worker's stop pipe (#417).
+libc = "0.2"
 # The window's display handle, to find that connection.
 raw-window-handle = "0.6"
 # The portal answers in URIs, and a path with a space in it comes back

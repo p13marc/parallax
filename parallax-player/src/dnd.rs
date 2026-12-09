@@ -77,37 +77,102 @@ pub enum DragEvent {
     Dropped(Vec<Location>),
 }
 
+/// How the worker is told to stop, and how it says it has.
+///
+/// The worker reads the **window's** `wl_display`, and winit disconnects
+/// that when its event loop ends — while the process still has an engine to
+/// tear down. A worker still dispatching then polls a closed descriptor and
+/// goes on to touch a display that has been freed (#417: `Io error: Bad file
+/// descriptor`, then a segmentation fault, once in a few hundred exits).
+struct Worker {
+    /// Dropped to stop the worker: the other end of the pipe hangs up.
+    stop: std::io::PipeWriter,
+    /// Closed by the worker once it has let go of the display.
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+static WORKER: std::sync::Mutex<Option<Worker>> = std::sync::Mutex::new(None);
+
+/// How long [`shutdown`] waits for the worker. It answers in microseconds
+/// unless it is still starting up ([`AFTER_CLIPBOARD`]).
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
+
+/// Stop the worker and wait until it no longer touches the display.
+///
+/// Call it before the event loop is asked to end — the display is still
+/// alive then. Without a worker it does nothing.
+pub fn shutdown() {
+    let worker = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(Worker { stop, done }) = worker {
+        drop(stop);
+        // `Err(Disconnected)` is the answer. A timeout means the worker is
+        // somewhere it does not look at the pipe, and the display is about
+        // to go from under it: nothing more can be done here but say so.
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(SHUTDOWN_WAIT) {
+            tracing::warn!(
+                "drag-and-drop: the worker did not stop within {SHUTDOWN_WAIT:?}; \
+                 closing anyway"
+            );
+        }
+    }
+}
+
 /// The drags over the window, for as long as the subscription lives.
 ///
-/// The worker thread is started here and runs until the process ends: the
+/// The worker thread is started here and runs until [`shutdown`]: the
 /// subscription is keyed on the display, which never changes, so it is never
 /// torn down and restarted.
 pub fn events(display: &Display) -> impl Stream<Item = DragEvent> + use<> {
     let (tx, rx) = mpsc::unbounded();
     let address = display.0;
+    let Ok((stopped, stop)) = std::io::pipe() else {
+        tracing::warn!("drag-and-drop is unavailable: no pipe to stop it with");
+        return rx;
+    };
+    let (finished, done) = std::sync::mpsc::channel::<()>();
+    // Registered before the thread exists, so there is no moment at which
+    // it runs and `shutdown` cannot reach it.
+    *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Worker { stop, done });
     let spawned = std::thread::Builder::new()
         .name("parallax-dnd".into())
         .spawn(move || {
+            // Asked to stop before it began: the display may be gone already.
+            if stop_asked(&stopped, Duration::ZERO) {
+                return;
+            }
             // SAFETY: `address` is winit's own `wl_display`, read from the
             // window's display handle. winit keeps that connection open for
-            // as long as its event loop runs, and the event loop is the
-            // process: when it returns, `main` returns.
+            // as long as its event loop runs, and `shutdown` stops this
+            // thread before the loop is asked to end — it was not asked a
+            // line ago, and from here every step that blocks is followed by
+            // a look at the pipe while `shutdown` is still waiting.
             let backend = unsafe { Backend::from_foreign_display(address as *mut _) };
-            run(Connection::from_backend(backend), tx);
+            run(Connection::from_backend(backend), tx, stopped);
+            // Everything `run` owned is dropped: the display is let go of.
+            drop(finished);
         });
     if let Err(e) = spawned {
+        WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
         tracing::warn!("drag-and-drop is unavailable: {e}");
     }
     rx
 }
 
 /// The worker: bind the data-device manager, make a device per seat, and
-/// dispatch until the connection goes away.
-fn run(connection: Connection, tx: mpsc::UnboundedSender<DragEvent>) {
+/// dispatch until told to stop.
+///
+/// It owns everything that holds the display — the connection, the queue,
+/// the devices — so when it returns, all of it has been let go of. That is
+/// the moment the caller tells [`shutdown`], and why the caller, not this
+/// function, holds the means to.
+fn run(connection: Connection, tx: mpsc::UnboundedSender<DragEvent>, stopped: std::io::PipeReader) {
     let Ok((globals, mut queue)) = registry_queue_init::<State>(&connection) else {
         tracing::warn!("drag-and-drop: could not read the Wayland registry");
         return;
     };
+    if stop_asked(&stopped, Duration::ZERO) {
+        return;
+    }
     let qh = queue.handle();
     let Ok(manager) = DataDeviceManagerState::bind(&globals, &qh) else {
         tracing::warn!("drag-and-drop: the compositor offers no data-device manager");
@@ -128,7 +193,11 @@ fn run(connection: Connection, tx: mpsc::UnboundedSender<DragEvent>) {
         tracing::warn!("drag-and-drop: {e}");
         return;
     }
-    std::thread::sleep(AFTER_CLIPBOARD);
+    // The wait for the clipboard is also the longest this thread spends not
+    // looking at the display, so it is spent looking at the pipe.
+    if stop_asked(&stopped, AFTER_CLIPBOARD) {
+        return;
+    }
     let seats: Vec<WlSeat> = state.seats.seats().collect();
     for seat in seats {
         state.add_device(&qh, seat);
@@ -139,7 +208,97 @@ fn run(connection: Connection, tx: mpsc::UnboundedSender<DragEvent>) {
         state.devices.len()
     );
 
-    while queue.blocking_dispatch(&mut state).is_ok() {}
+    match dispatch_until_stopped(&mut queue, &mut state, &stopped) {
+        // Told to stop while the display is alive: the devices are released
+        // on it as everything here drops.
+        Ok(()) => {}
+        Err(e) => {
+            // The display went away under us. Everything here holds objects
+            // of a connection that may already be freed, and dropping them
+            // would send requests on it — so nothing is dropped. Returning
+            // then tells `shutdown`, truthfully, that the display is not
+            // touched again.
+            tracing::debug!("drag-and-drop: the display is gone ({e})");
+            std::mem::forget((queue, state, connection, globals, qh));
+        }
+    }
+}
+
+/// Whether the stop pipe has hung up, waiting up to `wait` for it to.
+fn stop_asked(stopped: &std::io::PipeReader, wait: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: stopped.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        // SAFETY: one initialised `pollfd`, alive for the call.
+        let ready = unsafe { libc::poll(&mut fd, 1, left.as_millis() as libc::c_int) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        // Nothing is ever written to it: anything at all is the hang-up.
+        return ready != 0;
+    }
+}
+
+/// `EventQueue::blocking_dispatch`, with a second descriptor to wake on.
+///
+/// `Ok` when `stopped` hung up; `Err` when the connection failed.
+fn dispatch_until_stopped(
+    queue: &mut sctk::reexports::client::EventQueue<State>,
+    state: &mut State,
+    stopped: &std::io::PipeReader,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsRawFd;
+    loop {
+        queue.dispatch_pending(state)?;
+        queue.flush()?;
+        let Some(guard) = queue.prepare_read() else {
+            // Events were queued in the meantime: dispatch them first.
+            continue;
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stopped.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` is two initialised `pollfd`s, alive for the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if fds[1].revents != 0 {
+            return Ok(());
+        }
+        // This sees a connection the compositor closed. It does not make a
+        // late `shutdown` safe: closing a descriptor does not wake a `poll`
+        // already waiting on it, so a worker that outlived the wait above
+        // learns nothing here until something else wakes it.
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err("the connection closed".into());
+        }
+        match guard.read() {
+            Ok(_) => {}
+            Err(sctk::reexports::client::backend::WaylandError::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 struct State {
