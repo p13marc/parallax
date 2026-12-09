@@ -18,6 +18,14 @@ commit messages and the Forgejo releases.
   play no sound, and a `TsDemuxElement` built over a demuxer that takes no
   audio (`TsDemux::video_only()`) does not read one that arrives anyway: one
   warning, nothing emitted.
+- **A YouTube broadcast that has just ended plays from its start** (#412).
+  For a while after it ends YouTube serves it from the broadcast's own
+  playlist, which may not say it is over — and a playlist that looks live
+  is joined a few segments from its end. yt-dlp calls the state
+  `post_live`; the player now reads it and opens such a stream with
+  `HlsStart::Beginning`, which changes nothing when the playlist does end.
+  Not seen against the real service: the fixture is the recorded live
+  document with its status edited, and says so.
 - **Every format `VideoScale` takes but YUYV/UYVY is scaled in fixed point, in both
   modes.** NV12's chroma, RGB and RGBA were still `f32` per sample, and
   nearest-neighbour divided twice per pixel — which made the cheap mode

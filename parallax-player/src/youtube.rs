@@ -212,6 +212,10 @@ pub struct Resolved {
     pub channel: Option<String>,
     /// A broadcast, or a recording.
     pub live: bool,
+    /// A broadcast that has just ended (yt-dlp's `live_status` of
+    /// `post_live`): YouTube goes on serving it from the broadcast's own
+    /// playlist for a while, and that playlist may not say it is over.
+    pub ended: bool,
     /// When the playlist's address stops being accepted. A session that
     /// outlives it needs [`Resolver::refresher`].
     pub expires: Option<SystemTime>,
@@ -224,8 +228,21 @@ impl fmt::Debug for Resolved {
             .field("title", &self.title)
             .field("channel", &self.channel)
             .field("live", &self.live)
+            .field("ended", &self.ended)
             .field("expires", &self.expires)
             .finish()
+    }
+}
+
+impl Resolved {
+    /// Whether to play from the oldest segment whatever the playlist says.
+    ///
+    /// A broadcast is joined at its edge and a video played from its start,
+    /// and the playlist tells the two apart by whether it has ended. One
+    /// that ended a moment ago is a recording to whoever opens it, and until
+    /// its playlist says so it would be joined seconds from its end (#412).
+    pub fn plays_from_start(&self) -> bool {
+        self.ended
     }
 }
 
@@ -373,6 +390,7 @@ fn read_document(stdout: &str) -> Result<Resolved, YoutubeError> {
             .map(str::to_string),
         live: document.get("is_live").and_then(Value::as_bool) == Some(true)
             || text("live_status") == Some("is_live"),
+        ended: text("live_status") == Some("post_live"),
         playlist_url,
     })
 }
@@ -463,6 +481,11 @@ mod tests {
     // are placeholders — the documentation address 192.0.2.1 for the
     // viewer's. A video: Big Buck Bunny, from the Blender Foundation. A
     // broadcast: Lofi Girl's, opened as `@LofiGirl/live`.
+    //
+    // `post_live.json` is **not** a recording: it is `live.json` with
+    // `is_live`, `was_live` and `live_status` edited to what yt-dlp's
+    // extractor sets for a broadcast that has just ended. What YouTube's
+    // playlist looks like in that state has not been observed (#412).
     const VOD: &str = include_str!("../tests/fixtures/youtube/vod.json");
     const LIVE: &str = include_str!("../tests/fixtures/youtube/live.json");
 
@@ -706,6 +729,7 @@ echo "WARNING: [youtube] No supported JavaScript runtime could be found" >&2
 case "$4" in
     https://www.youtube.com/watch?v=aqz-KE-bpKQ) tr -d '\n' < "{fixtures}/vod.json"; echo ;;
     https://www.youtube.com/@LofiGirl/live) tr -d '\n' < "{fixtures}/live.json"; echo ;;
+    https://www.youtube.com/watch?v=justended00) tr -d '\n' < "{fixtures}/post_live.json"; echo ;;
     *private0000) echo "[youtube] Extracting URL: $4" >&2
         echo "ERROR: [youtube] private0000: Private video. Sign in if you've been granted access to this video" >&2
         exit 1 ;;
@@ -737,6 +761,23 @@ esac
             .await
             .unwrap();
         assert!(resolved.live);
+        assert!(
+            !resolved.plays_from_start(),
+            "a broadcast is joined at its edge"
+        );
+    }
+
+    /// A broadcast that has just ended is neither: not live, and not yet a
+    /// video whose playlist ends. It plays from its start (#412).
+    #[tokio::test]
+    async fn a_broadcast_that_just_ended_plays_from_its_start() {
+        let resolved = Resolver::with_program(stand_in())
+            .resolve(&Target::Video("justended00".into()))
+            .await
+            .unwrap();
+        assert!(!resolved.live);
+        assert!(resolved.ended);
+        assert!(resolved.plays_from_start());
     }
 
     #[tokio::test]

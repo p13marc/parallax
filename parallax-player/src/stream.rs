@@ -381,11 +381,12 @@ impl Service {
                     config.with_start(HlsStart::Beginning)
                 }
             }
-            // Nothing to say about where to start: a video's playlist ends
-            // and a broadcast's does not, and `HlsSrc` reads live from that
-            // (`ENDLIST`), playing a finished one from its start and joining
-            // a window at its edge — `HlsStart`'s default. yt-dlp's
-            // `is_live` says the same and goes only to the log.
+            // Nothing to say here about where to start: a video's playlist
+            // ends and a broadcast's does not, and `HlsSrc` reads live from
+            // that (`ENDLIST`), playing a finished one from its start and
+            // joining a window at its edge — `HlsStart`'s default. The one
+            // case the playlist cannot be trusted on is known only once
+            // yt-dlp has answered: `Opening::from_start`.
             Self::YouTube(target, resolver) => {
                 config.with_url_refresher(resolver.refresher(target.clone()))
             }
@@ -393,14 +394,17 @@ impl Service {
     }
 
     /// The playlist to open: a new viewing session.
-    async fn resolve(&self) -> anyhow::Result<String> {
+    async fn resolve(&self) -> anyhow::Result<Opening> {
         match self {
             Self::Twitch(target, resolver) => {
                 let resolved = resolver.resolve(target).await?;
                 for quality in &resolved.restricted_qualities {
                     tracing::info!("{quality} needs a subscription and will not be offered");
                 }
-                Ok(resolved.playlist_url)
+                Ok(Opening {
+                    url: resolved.playlist_url,
+                    from_start: false,
+                })
             }
             Self::YouTube(target, resolver) => {
                 let resolved = resolver.resolve(target).await?;
@@ -408,9 +412,18 @@ impl Service {
                     "{}: {} ({})",
                     target.address(),
                     resolved.title,
-                    if resolved.live { "live" } else { "a video" }
+                    if resolved.live {
+                        "live"
+                    } else if resolved.ended {
+                        "a broadcast that has just ended"
+                    } else {
+                        "a video"
+                    }
                 );
-                Ok(resolved.playlist_url)
+                Ok(Opening {
+                    from_start: resolved.plays_from_start(),
+                    url: resolved.playlist_url,
+                })
             }
         }
     }
@@ -425,6 +438,14 @@ impl Service {
     }
 }
 
+/// What a service answered: the playlist, and what it knows about it that
+/// the playlist may not say.
+struct Opening {
+    url: String,
+    /// Play from the oldest segment even if the playlist looks live.
+    from_start: bool,
+}
+
 /// Open `url` from the top: a service's page through its resolver, which
 /// is a new viewing session; anything else as the playlist it must be.
 async fn open_anew(
@@ -437,7 +458,13 @@ async fn open_anew(
         Some(service) => Some(service.resolve().await?),
         None => None,
     };
-    let address = resolved.as_deref().unwrap_or(url);
+    let address = resolved
+        .as_ref()
+        .map_or(url, |opening| opening.url.as_str());
+    let config = match &resolved {
+        Some(opening) if opening.from_start => config.with_start(HlsStart::Beginning),
+        _ => config,
+    };
 
     match HlsSrc::open(address, config).await {
         Ok(src) => Ok(src),
@@ -445,7 +472,7 @@ async fn open_anew(
             // The service said this would play and the playlist server
             // says otherwise: ask it why, in its own terms.
             if let (Some(service), Some(resolved)) = (service, &resolved) {
-                service.explain(resolved).await?;
+                service.explain(&resolved.url).await?;
             }
             if service.is_none() && !looks_like_a_playlist(url) {
                 bail!(

@@ -584,7 +584,13 @@ fn resolve(address: &str, low_latency: bool) -> anyhow::Result<()> {
             "{}: {} ({})",
             target.address(),
             resolved.title,
-            if resolved.live { "live" } else { "a video" }
+            if resolved.live {
+                "live"
+            } else if resolved.ended {
+                "a broadcast that has just ended"
+            } else {
+                "a video"
+            }
         );
         println!("{}", resolved.playlist_url);
         return Ok(());
