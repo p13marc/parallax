@@ -277,7 +277,7 @@ fn unplayable(format: &AudioFormat) -> Option<String> {
 }
 
 /// The `EnumFormat` pod that tells PipeWire what this stream carries.
-fn format_pod(format: &AudioFormat) -> std::result::Result<Vec<u8>, String> {
+pub(super) fn format_pod(format: &AudioFormat) -> std::result::Result<Vec<u8>, String> {
     if let Some(why) = unplayable(format) {
         return Err(format!("cannot play {why}"));
     }

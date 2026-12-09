@@ -10,6 +10,20 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **Fixed: `PipeWireSrc` captured nothing, and a pipeline with it could not
+  be stopped** (part of #394). An audio capture stream offered PipeWire no
+  format, so there was nothing to negotiate: the stream was never linked and
+  no buffer arrived — and `produce` waited for one without a bound, which is
+  the one place `stop()` cannot reach. It now asks for a format (48 kHz
+  stereo S16 by default, `PipeWireSrc::audio_with_format` for another),
+  stamps it on every buffer, and waits at most 100 ms at a time. The
+  captured bytes are copied once, on PipeWire's thread, straight into a slot
+  of the element's own arena — they used to go through a `Vec` and then into
+  a slot sized for a 1080p RGB frame, which anything larger indexed past —
+  and a buffer with no slot or no room in the queue is dropped and counted
+  in `frames_dropped()`. Checked against a temporary virtual source; the
+  video and screen-capture targets share the copy but were not run, and
+  `ScreenCaptureSrc`'s own `Vec` is still there.
 - **Fixed: `--no-audio` on a stream with a separate audio rendition still
   downloaded it** (#419) — a second lane of requests, read by the demuxer
   and shed a frame at a time at an `audio` pad nothing was linked to, which
