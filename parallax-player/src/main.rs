@@ -584,13 +584,7 @@ fn resolve(address: &str, low_latency: bool) -> anyhow::Result<()> {
             "{}: {} ({})",
             target.address(),
             resolved.title,
-            if resolved.live {
-                "live"
-            } else if resolved.ended {
-                "a broadcast that has just ended"
-            } else {
-                "a video"
-            }
+            resolved.kind()
         );
         println!("{}", resolved.playlist_url);
         return Ok(());
@@ -774,6 +768,9 @@ enum Message {
     AudioDevice(String),
     /// Play this track of the current file instead.
     SelectTrack(engine::TrackKind, u64),
+    /// The next track of this kind (`a`, `j`): sound goes round its tracks,
+    /// subtitles go through theirs and then off.
+    CycleTrack(engine::TrackKind),
     /// Play a network stream at this quality, by the name its menu gives
     /// it — or, with `None`, at the best there is ("Auto").
     SelectQuality(Option<String>),
@@ -1921,6 +1918,53 @@ impl Player {
                     entry.subtitle = None;
                 }
                 self.reopen_current()
+            }
+            Message::CycleTrack(kind) => {
+                self.activity();
+                let Some(source) = self.source() else {
+                    return Task::none();
+                };
+                let tracks: Vec<(u64, String)> = source
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == kind)
+                    .map(|t| (t.id, t.label.clone()))
+                    .collect();
+                let playing = source
+                    .tracks
+                    .iter()
+                    .find(|t| t.kind == kind && t.selected)
+                    .map(|t| t.id);
+                let ids: Vec<u64> = tracks.iter().map(|(id, _)| *id).collect();
+                let (chosen, ends_off, what) = match kind {
+                    engine::TrackKind::Audio => (self.options.audio_track, false, "Audio"),
+                    engine::TrackKind::Subtitle => (self.options.subtitle_track, true, "Subtitles"),
+                    engine::TrackKind::Video => return Task::none(),
+                };
+                let current = current_track(&ids, chosen, playing);
+                match next_track(&ids, current, ends_off) {
+                    None => {
+                        let why = match (kind, ids.len()) {
+                            (engine::TrackKind::Subtitle, _) => "No subtitle tracks in this file",
+                            (_, 0) => "No audio tracks in this file",
+                            _ => "This file has one audio track",
+                        };
+                        self.note(Level::Info, why.to_string());
+                        Task::none()
+                    }
+                    Some(None) => {
+                        self.note(Level::Info, format!("{what}: off"));
+                        self.handle(Message::TrackOff(kind))
+                    }
+                    Some(Some(id)) => {
+                        let label = tracks
+                            .iter()
+                            .find(|(track, _)| *track == id)
+                            .map_or_else(String::new, |(_, label)| label.clone());
+                        self.note(Level::Info, format!("{what}: {label}"));
+                        self.handle(Message::SelectTrack(kind, id))
+                    }
+                }
             }
             Message::TrackOff(kind) => {
                 self.activity();
@@ -3418,6 +3462,8 @@ fn shortcut(key: &Key) -> Option<Message> {
             "b" => Some(Message::Previous),
             "r" => Some(Message::CycleRepeat),
             "s" => Some(Message::CycleSpeed),
+            "a" => Some(Message::CycleTrack(engine::TrackKind::Audio)),
+            "j" => Some(Message::CycleTrack(engine::TrackKind::Subtitle)),
             "?" => Some(Message::ToggleShortcuts),
             " " => Some(Message::TogglePause),
             _ => None,
@@ -3439,6 +3485,38 @@ fn shortcut(key: &Key) -> Option<Message> {
         Key::Named(Named::MediaRewind) => Some(Message::SeekBy(-10)),
         _ => None,
     }
+}
+
+/// The track a "next track" key starts from: the one asked for if this
+/// file has it, else the one playing.
+///
+/// The choice outlives the file it was made on, and a track id from the
+/// last film names nothing in this one — taken as it is, the first press
+/// would land on the first track, which is usually the one already playing.
+fn current_track(ids: &[u64], chosen: Option<u64>, playing: Option<u64>) -> Option<u64> {
+    chosen.filter(|id| ids.contains(id)).or(playing)
+}
+
+/// The track a "next track" key moves to, from `current` among `ids` in
+/// the container's order.
+///
+/// `Some(Some(id))` is a track, `Some(None)` is off, `None` is nowhere to
+/// go. With `ends_off` (subtitles) off is a stop on the way round — off,
+/// first, …, last, off — and one track is enough to cycle. Without it
+/// (sound) the tracks go round among themselves and it takes two. A
+/// `current` that is not among `ids` starts at the first.
+fn next_track(ids: &[u64], current: Option<u64>, ends_off: bool) -> Option<Option<u64>> {
+    let first = *ids.first()?;
+    if !ends_off && ids.len() < 2 {
+        return None;
+    }
+    let at = current.and_then(|id| ids.iter().position(|other| *other == id));
+    Some(match at {
+        None => Some(first),
+        Some(at) if at + 1 < ids.len() => Some(ids[at + 1]),
+        Some(_) if ends_off => None,
+        Some(_) => Some(first),
+    })
 }
 
 /// `xesam:url` for what is playing: a file's URI, or the address as it was
@@ -3606,6 +3684,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
                 "Volume up / down",
             ),
             (&[Hotkey::Char("m")], "Mute"),
+            (&[Hotkey::Char("a")], "Next audio track"),
         ],
     ),
     (
@@ -3620,6 +3699,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
                 &[Hotkey::Char("+"), Hotkey::Char("-")],
                 "Larger / smaller subtitles",
             ),
+            (&[Hotkey::Char("j")], "Next subtitle track, then off"),
             (&[Hotkey::Shift(Named::F10)], "Playback options"),
             (&[Hotkey::Char("p")], "Queue"),
             (&[Hotkey::Char("i")], "Statistics"),
@@ -3747,6 +3827,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_track_keys_go_round_sound_and_through_subtitles_to_off() {
+        // Sound: round its tracks, never off, and one track is nowhere to go.
+        assert_eq!(next_track(&[1, 2, 5], Some(1), false), Some(Some(2)));
+        assert_eq!(next_track(&[1, 2, 5], Some(5), false), Some(Some(1)));
+        assert_eq!(next_track(&[1, 2, 5], None, false), Some(Some(1)));
+        assert_eq!(next_track(&[1], Some(1), false), None);
+        assert_eq!(next_track(&[], None, false), None);
+        // Subtitles: off, each track, off again — one track is enough.
+        assert_eq!(next_track(&[3, 4], None, true), Some(Some(3)));
+        assert_eq!(next_track(&[3, 4], Some(3), true), Some(Some(4)));
+        assert_eq!(next_track(&[3, 4], Some(4), true), Some(None));
+        assert_eq!(next_track(&[3], Some(3), true), Some(None));
+        assert_eq!(next_track(&[], None, true), None);
+        // A choice left over from another file is not among these tracks.
+        assert_eq!(next_track(&[3, 4], Some(9), true), Some(Some(3)));
+        // …so the key starts from what is playing instead, and the first
+        // press moves on from it.
+        assert_eq!(current_track(&[1, 2], Some(9), Some(1)), Some(1));
+        assert_eq!(current_track(&[1, 2], Some(2), Some(1)), Some(2));
+        assert_eq!(current_track(&[1, 2], None, Some(1)), Some(1));
+        assert_eq!(current_track(&[3, 4], Some(9), None), None);
+        assert_eq!(
+            next_track(&[1, 2], current_track(&[1, 2], Some(9), Some(1)), false),
+            Some(Some(2))
+        );
+
+        assert!(matches!(
+            shortcut(&Key::Character("a".into())),
+            Some(Message::CycleTrack(engine::TrackKind::Audio))
+        ));
+        assert!(matches!(
+            shortcut(&Key::Character("j".into())),
+            Some(Message::CycleTrack(engine::TrackKind::Subtitle))
+        ));
     }
 
     #[test]

@@ -225,6 +225,8 @@ this far — the player will not open it at all.
 | `o` | open files |
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
+| `a` | the next audio track |
+| `j` | the next subtitle track, then off |
 | `s` | playback speed |
 | `Shift+F10` | playback options (⚙) |
 | `?`, `F1` | keyboard shortcuts |

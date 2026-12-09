@@ -34,6 +34,10 @@ commit messages and the Forgejo releases.
   stop pipe beside the display, `dnd::shutdown()` stops it and waits for it
   before the event loop is asked to end, and if the display does go away
   under it, it lets go of nothing and touches nothing more.
+- **`parallax-player`: keys for the tracks** (#325). `a` moves to the next
+  audio track and round again; `j` goes through the subtitle tracks and then
+  off. Both are what the ⚙ menu's choices already did, say which track they
+  landed on, and are on the shortcuts sheet.
 - **Every format `VideoScale` takes but YUYV/UYVY is scaled in fixed point, in both
   modes.** NV12's chroma, RGB and RGBA were still `f32` per sample, and
   nearest-neighbour divided twice per pixel — which made the cheap mode

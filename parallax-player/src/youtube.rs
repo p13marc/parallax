@@ -244,6 +244,17 @@ impl Resolved {
     pub fn plays_from_start(&self) -> bool {
         self.ended
     }
+
+    /// What it is, in the words the log and `--resolve` use.
+    pub fn kind(&self) -> &'static str {
+        if self.live {
+            "live"
+        } else if self.ended {
+            "a broadcast that has just ended"
+        } else {
+            "a video"
+        }
+    }
 }
 
 /// Resolves YouTube addresses by asking yt-dlp. Cheap to clone.
@@ -778,6 +789,7 @@ esac
         assert!(!resolved.live);
         assert!(resolved.ended);
         assert!(resolved.plays_from_start());
+        assert_eq!(resolved.kind(), "a broadcast that has just ended");
     }
 
     #[tokio::test]

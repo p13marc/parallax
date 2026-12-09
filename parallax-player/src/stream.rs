@@ -412,13 +412,7 @@ impl Service {
                     "{}: {} ({})",
                     target.address(),
                     resolved.title,
-                    if resolved.live {
-                        "live"
-                    } else if resolved.ended {
-                        "a broadcast that has just ended"
-                    } else {
-                        "a video"
-                    }
+                    resolved.kind()
                 );
                 Ok(Opening {
                     from_start: resolved.plays_from_start(),
@@ -446,6 +440,13 @@ struct Opening {
     from_start: bool,
 }
 
+impl Opening {
+    /// Where to start, when the service knows better than the playlist.
+    fn start(&self) -> Option<HlsStart> {
+        self.from_start.then_some(HlsStart::Beginning)
+    }
+}
+
 /// Open `url` from the top: a service's page through its resolver, which
 /// is a new viewing session; anything else as the playlist it must be.
 async fn open_anew(
@@ -461,9 +462,9 @@ async fn open_anew(
     let address = resolved
         .as_ref()
         .map_or(url, |opening| opening.url.as_str());
-    let config = match &resolved {
-        Some(opening) if opening.from_start => config.with_start(HlsStart::Beginning),
-        _ => config,
+    let config = match resolved.as_ref().and_then(Opening::start) {
+        Some(start) => config.with_start(start),
+        None => config,
     };
 
     match HlsSrc::open(address, config).await {
@@ -1745,6 +1746,18 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(format!("{gone:#}").contains("404"), "{gone:#}");
+    }
+
+    /// What a service says about where to start outranks the playlist only
+    /// when it says something (#412).
+    #[test]
+    fn an_opening_names_a_start_only_when_the_service_knows_one() {
+        let opening = |from_start| Opening {
+            url: "https://example.org/index.m3u8".into(),
+            from_start,
+        };
+        assert_eq!(opening(true).start(), Some(HlsStart::Beginning));
+        assert_eq!(opening(false).start(), None);
     }
 
     #[test]
