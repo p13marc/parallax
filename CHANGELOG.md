@@ -54,6 +54,11 @@ commit messages and the Forgejo releases.
   The scalar arms now use the same coefficients in fixed point, multiplied
   out once per converter (85 frames a second for the same frame; both
   directions). `simd-colorspace` is still about three times faster again.
+- `just web-e2e` (`scripts/web_e2e.py`): the browser viewer against a real
+  router and a real publisher — `zenohd` with the remote-api plugin,
+  `parallax-launch videotestsrc … ! zenohsink profile=media`, headless
+  Firefox — passing when the page has drawn frames. The first time the
+  camera-to-browser path has been run whole; it needed no fix.
 - **The OS-free half of the engine is its own crate, `parallax-pipeline-core`**
   (lib `parallax_core`), and it builds for `wasm32-unknown-unknown`.
   `format`, `metadata`, `error`, `codec` (the Annex-B/ADTS/VPx/AV1/ID3

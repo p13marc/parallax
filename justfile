@@ -128,6 +128,16 @@ build-web:
     wasm-bindgen --target web --out-dir parallax-web/viewer/pkg target/wasm32-unknown-unknown/release/parallax_web.wasm
     cd parallax-web/viewer && npm ci --no-audit --no-fund && npm run build
 
+# The viewer decoding a real stream: a private router, a test-pattern
+# publisher and headless Firefox, on loopback. Builds the viewer and the
+# publisher first (that part fails like any build). Without zenohd, its
+# remote-api plugin (ZENOH_HOME) or firefox it exits 77 — and so does this
+# recipe: nothing was checked, and that must not read as a pass. Not in CI —
+# the runner has neither.
+web-e2e: build-web
+    cargo build --features cli,zenoh,zenoh-unstable,h264 --bin parallax-launch
+    python3 scripts/web_e2e.py
+
 # Serve the viewer on http://localhost:8080 (see parallax-web/README.md for
 # the router and publisher it needs on the other end).
 serve-web: build-web

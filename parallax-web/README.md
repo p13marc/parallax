@@ -99,8 +99,25 @@ generates Node glue, and drives the generated module — and the viewer's gate
 and stream-health logic — from `smoke.mjs` against the fixtures the engine itself is tested with,
 including the `FrameMeta` vectors shared with zensight.
 
-What that does **not** cover is the page decoding a real stream: that needs a
-router, a publisher and a browser, and is checked by hand.
+What that does **not** cover is the page decoding a real stream. That is
+
+```sh
+just web-e2e
+```
+
+(`scripts/web_e2e.py`): a private `zenohd` with the remote-api plugin, a
+`parallax-launch` test pattern published on `@media`, and the viewer in
+headless Firefox on a throwaway profile, all on loopback. It passes when the
+page has *drawn* frames — the tile's own count, and more than one colour on
+its canvas — and skips (exit 77) when `zenohd`, the plugin or Firefox is
+missing. `ZENOH_HOME` names the directory holding `zenohd` and
+`libzenoh_plugin_remote_api.so`; both come from the eclipse-zenoh release
+archives (`zenoh` and `zenoh-ts`, the `…-standalone.zip` of each), at the
+version of the `zenoh` crate. CI does not run it: the runner has neither.
+
+`python3 scripts/web_e2e.py --streams 4 --stop-one` is the wall: four
+publishers, four tiles that each have to draw, then one publisher stopped —
+its tile has to say so and the others have to go on.
 
 ## Tooling
 
