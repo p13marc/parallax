@@ -49,6 +49,16 @@ pub struct Rav1eConfig {
     /// A key frame is where a decoder can start — a late viewer, a segment
     /// cut — so this is how long either may have to wait.
     pub keyframe_interval: u64,
+    /// Encode each frame as it arrives, for a stream somebody is watching.
+    ///
+    /// Off, rav1e reorders: it holds a few frames, codes them out of order
+    /// around a hidden reference, and looks tens of frames ahead to spend
+    /// its bits well — so packets leave late and several at a time, which is
+    /// the right trade for a file and wrong for a live picture (a viewer
+    /// that draws the newest frame it has draws one in four). On, nothing is
+    /// reordered and the lookahead is one frame: a packet out per frame in,
+    /// for somewhat more bits at the same quality.
+    pub low_latency: bool,
 }
 
 impl Default for Rav1eConfig {
@@ -62,6 +72,7 @@ impl Default for Rav1eConfig {
             pixel_format: PixelFormat::I420,
             bit_depth: 8,
             keyframe_interval: 0,
+            low_latency: false,
         }
     }
 }
@@ -76,6 +87,13 @@ impl Rav1eConfig {
     /// Set quantizer (0-255).
     pub fn quantizer(mut self, quantizer: usize) -> Self {
         self.quantizer = quantizer.min(255);
+        self
+    }
+
+    /// Encode for a live viewer: no reordering, one frame of lookahead. See
+    /// [`low_latency`](Self::low_latency).
+    pub fn low_latency(mut self, on: bool) -> Self {
+        self.low_latency = on;
         self
     }
 
@@ -214,6 +232,10 @@ impl Rav1eEncoder {
             time_base: rav1e::data::Rational::new(config.timebase_num, config.timebase_den),
             ..Default::default()
         };
+        if config.low_latency {
+            enc.low_latency = true;
+            enc.speed_settings.rdo_lookahead_frames = 1;
+        }
         if config.keyframe_interval > 0 {
             enc.max_key_frame_interval = config.keyframe_interval;
             // rav1e refuses a minimum above the maximum.
@@ -655,6 +677,31 @@ mod tests {
             out.push(buffer);
         }
         (out, before_flush)
+    }
+
+    /// Low latency is a packet out for (nearly) every frame in, in order:
+    /// what a live viewer needs, and what the default — tens of frames of
+    /// lookahead, reordered — cannot give.
+    #[test]
+    fn low_latency_does_not_hold_frames_back() {
+        let held_at_the_end = |low_latency: bool| {
+            let mut encoder =
+                Rav1eEncoder::new(Rav1eConfig::default().speed(10).low_latency(low_latency))
+                    .unwrap();
+            let (out, before_flush) = encode_all(&mut encoder, frames(64, 0, 24));
+            assert_eq!(out.len(), 24);
+            let stamps: Vec<_> = out.iter().map(|b| b.metadata().pts).collect();
+            assert!(stamps.is_sorted(), "{stamps:?}");
+            24 - before_flush
+        };
+        // One frame of lookahead, and the few rav1e's scene detection reads
+        // ahead whatever it is told: a handful, not most of a second.
+        let (live, default) = (held_at_the_end(true), held_at_the_end(false));
+        assert!(live <= 5, "low latency held {live} of 24 frames to the end");
+        assert!(
+            default >= 2 * live,
+            "default held {default}, low latency {live}"
+        );
     }
 
     /// #354: a packet is described by the frame it encodes. rav1e looks

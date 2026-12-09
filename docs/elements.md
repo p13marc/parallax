@@ -66,7 +66,7 @@ Feature-gated:
 | `wssrc` / `wssink` | `websocket` | `url` (req); sink: `mode` = binary\|text |
 | `h264enc` | `h264` | `bitrate` (bps), `fps`, `qp`, `keyframe-interval`, `threads` (≥ 2 = that many slices a picture, encoded in parallel; 0/1 = one), `scene-change` (bool), `max-slice-len`, `skip-frames` (bool), `profile` = baseline\|main\|high, `complexity` = low\|medium\|high, `usage` = camera\|screen\|camera-offline\|screen-offline |
 | `h264dec` | `h264` | — |
-| `av1enc` | `av1-encode` | `speed`, `quantizer`, `bitrate`, `keyframe-interval` (frames; default rav1e's 240) |
+| `av1enc` | `av1-encode` | `speed`, `quantizer`, `bitrate`, `keyframe-interval` (frames; default rav1e's 240), `low-latency` (bool: no reordering, one frame of lookahead — a packet out per frame in, for a live viewer) |
 | `av1dec` | `av1-decode` | `threads` (0 = auto), `max-frame-delay` (0 = auto; small values bound dav1d's picture pool and latency but measurably raise decode CPU — constrained frame-threading keeps the workers busier), `apply-grain` (bool, default true) |
 | `vp8dec` / `vp9dec` | `vpx` | — |
 | `vaapih264dec` / `vaapivp8dec` / `vaapivp9dec` | `vaapi` | — (naming one asks for the video engine: construction failing is an error, not a fallback) |

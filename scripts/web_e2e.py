@@ -48,8 +48,8 @@ VIEWER = ROOT / "parallax-web" / "viewer"
 PATTERNS = ["ball", "smpte", "checkerboard", "gradient", "circular", "snow"]
 
 
-def key_of(n):
-    return f"e2e/v1/local/@media/test/pattern{n}/video/h264/main"
+def key_of(n, codec="h264"):
+    return f"e2e/v1/local/@media/test/pattern{n}/video/{codec}/main"
 
 
 SKIP = 77
@@ -219,6 +219,8 @@ def main():
     ap.add_argument("--frames", type=int, default=30, help="frames every tile must draw to pass")
     ap.add_argument("--streams", type=int, default=1, help="publishers, and tiles on the wall")
     ap.add_argument("--size", default="320x240", help="picture size of every stream")
+    ap.add_argument("--codec", choices=["h264", "av1"], default="h264",
+                    help="what the publishers encode (av1 needs a launcher built with av1-encode)")
     ap.add_argument("--fps", type=int, default=30, help="frame rate of every stream")
     ap.add_argument("--bitrate", type=int, default=0, help="encoder bitrate in bits/s (0: its default)")
     ap.add_argument("--measure", type=float, default=0.0, metavar="SECONDS",
@@ -303,8 +305,14 @@ def main():
             return 1
 
         env = dict(os.environ, PARALLAX_ZENOH_CONFIG=str(tmp / "publisher.json5"))
-        keys = [key_of(n) for n in range(args.streams)]
+        keys = [key_of(n, args.codec) for n in range(args.streams)]
         width, height = args.size.split("x")
+        bitrate = [f"bitrate={args.bitrate}"] if args.bitrate else []
+        encoder = {
+            "h264": ["h264enc", f"keyframe-interval={args.fps}", f"fps={args.fps}", *bitrate],
+            # rav1e at its fastest: this is a check of the path, not of the codec.
+            "av1": ["av1enc", "speed=10", "low-latency=true", f"keyframe-interval={args.fps}", *bitrate],
+        }[args.codec]
         publishers = [spawn(f"publisher{n}", [
             args.launch,
             "videotestsrc", "is-live=true", f"pattern={PATTERNS[n % len(PATTERNS)]}",
@@ -312,8 +320,7 @@ def main():
             "videoconvert", "out-format=i420", "!",
             # A short GOP: the viewer joins mid-stream and waits for a keyframe,
             # and a later joiner gets none on demand (only the first viewer does).
-            "h264enc", f"keyframe-interval={args.fps}", f"fps={args.fps}",
-            *([f"bitrate={args.bitrate}"] if args.bitrate else []), "!",
+            *encoder, "!",
             "zenohsink", f"key={key}", "profile=media",
         ], env=env) for n, key in enumerate(keys)]
 

@@ -40,6 +40,15 @@ commit messages and the Forgejo releases.
   does not move is now drawn once and copied (over 1000 a second), and the
   moving ball clears its frame with a fill. `snow` is still drawn per pixel:
   it is noise.
+- **`Rav1eConfig::low_latency(true)` / `av1enc low-latency=true`**: no
+  reordering and one frame of lookahead, so a packet leaves for nearly every
+  frame that goes in. Without it rav1e holds tens of frames and releases
+  packets several at a time — right for a file, and on a live `@media`
+  stream a viewer that draws the newest frame it has drew one in four.
+  Found by `scripts/web_e2e.py --codec av1`, new, which is also the first
+  time an `av01.…` codec string from `codec_string` met a browser's decoder
+  (Firefox took it). AV1 is not yet a live codec here all the same: rav1e is
+  built without its assembly, and encodes 320×240 at under 20 frames a second.
 - **`VideoScale`'s bilinear plane scaler is fixed point** (I420's three
   planes, NV12's luma, Gray8): column positions are worked out when the
   engine is built, and a pixel costs four loads and integer arithmetic. It

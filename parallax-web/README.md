@@ -119,6 +119,10 @@ version of the `zenoh` crate. CI does not run it: the runner has neither.
 publishers, four tiles that each have to draw, then one publisher stopped —
 its tile has to say so and the others have to go on.
 
+`--codec av1` publishes AV1 instead (`av1enc low-latency=true`; the launcher
+then needs `av1-encode`, and a release build — rav1e unoptimised makes a
+frame every few seconds).
+
 ## Tooling
 
 - `rustup target add wasm32-unknown-unknown`

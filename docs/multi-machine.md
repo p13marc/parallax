@@ -180,15 +180,21 @@ cargo run --release --example 67_gateway_load --features h264 -- \
     --branches 4 --fps 30 --height 360                                       # 4 × 1080p30 → 360p
 ```
 
-On a four-core laptop (i7-10510U, on battery — so low, and unsteady):
+On a four-core, eight-thread laptop (i7-10510U, on mains):
 
 | branches | in | out | result |
 |---|---|---|---|
-| 1 | 1080p60 | 720p | kept up, 1.7 cores |
-| 1 | 1080p60 | 360p | kept up, 1.1 cores |
-| 4 | 1080p30 | 360p | kept up, 2.9 cores |
-| 1 | 1080p30 | 1080p | kept up |
-| 1 | 1080p60 | 1080p | fell behind — about 56 a second |
+| 1 | 1080p60 | 360p | kept up, 0.6 cores |
+| 1 | 1080p60 | 720p | kept up, 0.8 cores |
+| 1 | 1080p60 | 1080p | kept up, 0.9 cores |
+| 2 | 1080p60 | 720p | kept up, 1.7 cores |
+| 4 | 1080p60 | 720p | kept up, 5.0 cores |
+| 4 | 1080p30 | 360p | kept up, 2.7 cores |
+
+The same machine on battery, in its power-saving mode, is about half of
+that: one 1080p60 camera to 720p took 1.7 cores, and to 1080p it fell
+behind at about 56 a second. Measure on the machine and in the state it
+will run in.
 
 What moves those numbers:
 
