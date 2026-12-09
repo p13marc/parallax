@@ -38,6 +38,9 @@ commit messages and the Forgejo releases.
   audio track and round again; `j` goes through the subtitle tracks and then
   off. Both are what the ⚙ menu's choices already did, say which track they
   landed on, and are on the shortcuts sheet.
+- `scripts/web_e2e.py` says a bad `--size`, `--streams 0` or `--fps 0` as a
+  usage error, and a publisher that exits during `--measure` is a reported
+  failure rather than a traceback.
 - **Every format `VideoScale` takes but YUYV/UYVY is scaled in fixed point, in both
   modes.** NV12's chroma, RGB and RGBA were still `f32` per sample, and
   nearest-neighbour divided twice per pixel — which made the cheap mode

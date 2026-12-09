@@ -232,6 +232,13 @@ def main():
     ap.add_argument("--launch", default=str(target / "debug" / "parallax-launch"))
     ap.add_argument("--keep-logs", action="store_true", help="print every process's log, pass or fail")
     args = ap.parse_args()
+    # Said as usage, not found out as a traceback half-way through a run.
+    if args.streams < 1:
+        ap.error("--streams must be at least 1")
+    if not re.fullmatch(r"[1-9]\d*x[1-9]\d*", args.size):
+        ap.error(f"--size is WIDTHxHEIGHT, as in 1280x720 (got {args.size!r})")
+    if args.fps < 1:
+        ap.error("--fps must be at least 1")
 
     missing = []
     zenohd, plugin_dir, why = find_zenoh()
@@ -377,9 +384,14 @@ def main():
         if ok and args.measure > 0:
             # Rates over a window, from the page's own counters, and what the
             # publishers cost: user + system time from /proc, in cores.
+            # `None` for a publisher that has exited: its /proc entry went
+            # with it, and that is a result to print, not a reason to stop.
             def cpu(p):
-                fields = Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()
-                return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+                try:
+                    fields = Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()
+                    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+                except (OSError, IndexError, ValueError):
+                    return None
 
             before, cpu0, t0 = reports.tiles(), [cpu(p) for p in publishers], time.time()
             time.sleep(args.measure)
@@ -388,10 +400,16 @@ def main():
             for n, key in enumerate(keys):
                 a, b = before.get(key, {}), after.get(key, {})
                 d = lambda field: (b.get(field) or 0) - (a.get(field) or 0)
+                if cpu0[n] is None or cpu1[n] is None or publishers[n].poll() is not None:
+                    cost = "publisher exited during the measurement"
+                    ok = False
+                else:
+                    cost = f"publisher {(cpu1[n] - cpu0[n]) / span:.2f} cores"
                 print(f"  {key.split('/')[5]}: {d('samples') / span:.1f} received/s, "
                       f"{d('shown') / span:.1f} drawn/s, {d('gaps')} gaps, "
-                      f"{d('heldForKeyframe')} held; "
-                      f"publisher {(cpu1[n] - cpu0[n]) / span:.2f} cores")
+                      f"{d('heldForKeyframe')} held; {cost}")
+            if not ok:
+                print("web-e2e: FAILED — a publisher did not last the measurement")
 
         if ok and args.stop_one:
             # One publisher goes away: its token is withdrawn, and its tile has
