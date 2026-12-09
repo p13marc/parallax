@@ -14,7 +14,7 @@
 import { Config, SampleKind, Session } from "@eclipse-zenoh/zenoh-ts";
 import init, * as px from "./pkg/parallax_web.js";
 import { AccessUnitGate } from "./gate.js";
-import { StreamHealth, parseKeys, tileLabel } from "./streams.js";
+import { Serial, StreamHealth, parseKeys, tileLabel } from "./streams.js";
 
 // A decoder this far behind is not going to catch up by decoding.
 const MAX_DECODE_QUEUE = 8;
@@ -66,10 +66,8 @@ class Tile {
     // One sample at a time, in arrival order: `onSample` awaits (the support
     // probe, a JPEG decode), and a delta frame overtaking the keyframe that
     // configures the decoder would be decoded by a decoder that is not one yet.
-    let inOrder = Promise.resolve();
-    const handler = (sample) => {
-      inOrder = inOrder.then(() => this.onSample(sample)).catch((e) => this.fail(e));
-    };
+    const inOrder = new Serial();
+    const handler = (sample) => inOrder.run(() => this.onSample(sample), (e) => this.fail(e));
     this.keep(await session.declareSubscriber(this.key, { handler }));
 
     // The publisher's token, on the key it publishes to. `history` so that a
@@ -82,10 +80,19 @@ class Tile {
           handler: (sample) => {
             if (this.closed) return;
             const alive = sample.kind() === SampleKind.PUT;
-            this.health.publisher(alive);
             // Whoever publishes next starts a new stream: new sequence
-            // numbers, and a decoder state nobody on the far side has.
-            if (!alive) this.gate.reset();
+            // numbers, and a decoder state nobody on the far side has. In
+            // line behind the samples that arrived before the withdrawal:
+            // done at once, one of those still waiting its turn — a keyframe
+            // of the publisher that left — would open the gate again after
+            // it. (The network may still bring a withdrawal after the next
+            // publisher's first keyframe; that costs the wait for one more.)
+            // The tile's health goes the same way, or one of those samples
+            // would call a stream live again after it was called gone.
+            inOrder.run(() => {
+              this.health.publisher(alive);
+              if (!alive) this.gate.reset();
+            });
           },
         }),
       );

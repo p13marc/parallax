@@ -36,12 +36,39 @@ export function tileLabel(key, others = []) {
   const stream = (k) => {
     const chunks = k.split("/");
     const from = chunks.indexOf("@media") + 1;
+    // Not a media key: there is no stream name in it to pick out.
+    if (from === 0) return k;
     const to = chunks.findIndex((c, i) => i >= from && (c === "video" || c === "preview"));
     return to > from ? chunks.slice(from, to).join("/") : k;
   };
   const name = stream(key);
   const twins = others.filter((k) => k !== key && stream(k) === name);
   return twins.length > 0 && name !== key ? `${name} (${key.split("/").pop()})` : name;
+}
+
+/**
+ * One thing at a time, in the order asked.
+ *
+ * A tile hears of its stream on two subscriptions — samples, and the
+ * publisher's token — and handling a sample awaits (a support probe, a JPEG
+ * decode). Without one queue for both, a withdrawal is acted on ahead of
+ * samples that arrived before it and are still waiting their turn.
+ */
+export class Serial {
+  #tail = Promise.resolve();
+
+  /** Run `task` after everything asked before it; `failed` hears what it throws. */
+  run(task, failed = () => {}) {
+    this.#tail = this.#tail.then(task).catch((error) => {
+      // What `failed` throws stops here too: left in the chain, it would be
+      // the answer to everything asked afterwards.
+      try {
+        failed(error);
+      } catch (e) {
+        console.error(e);
+      }
+    });
+  }
 }
 
 /** A stream with nothing arriving for this long is called stalled. */

@@ -135,7 +135,7 @@ assert.equal(preview.push(new Uint8Array([0xff, 0xd8]), undefined).pass, true);
 assert.throws(() => new AccessUnitGate(px, "not/a/media/key"), /not an @media key/);
 
 // --- which streams, what to call them, and whether each is alive --------------
-const { MAX_STREAMS, StreamHealth, parseKeys, tileLabel } = await import("./viewer/streams.js");
+const { MAX_STREAMS, Serial, StreamHealth, parseKeys, tileLabel } = await import("./viewer/streams.js");
 
 assert.deepEqual(parseKeys("  a/b , c/d\n a/b\tc/e "), ["a/b", "c/d", "c/e"]);
 assert.deepEqual(parseKeys(["a/b c/d", "c/d"]), ["a/b", "c/d"]);
@@ -155,6 +155,44 @@ assert.equal(tileLabel(door, [door, doorHigh]), "gateway/door (low)");
 assert.equal(tileLabel(doorHigh, [door, doorHigh]), "gateway/door (high)");
 // Not an @media key: the key itself, rather than a guess.
 assert.equal(tileLabel("some/other/key"), "some/other/key");
+// Also when it happens to hold a word a media key ends its stream name with.
+assert.equal(tileLabel("cam/video/raw"), "cam/video/raw");
+assert.equal(tileLabel("cam/video/raw", ["cam/video/raw", "cam/preview/jpeg"]), "cam/video/raw");
+
+// One queue for a tile's two subscriptions: what is asked second runs second,
+// however long the first takes, and a task that throws does not stop the rest.
+{
+  const serial = new Serial();
+  const ran = [];
+  const failures = [];
+  serial.run(async () => {
+    await new Promise((done) => setTimeout(done, 20));
+    ran.push("slow sample");
+  });
+  serial.run(() => ran.push("reset"));
+  serial.run(
+    () => {
+      throw new Error("bad sample");
+    },
+    (e) => failures.push(e.message),
+  );
+  // Nor does a handler that itself throws.
+  const quiet = console.error;
+  console.error = () => {};
+  serial.run(
+    () => {
+      throw new Error("bad sample");
+    },
+    () => {
+      throw new Error("bad handler");
+    },
+  );
+  serial.run(() => ran.push("next sample"));
+  await new Promise((done) => serial.run(done));
+  console.error = quiet;
+  assert.deepEqual(ran, ["slow sample", "reset", "next sample"]);
+  assert.deepEqual(failures, ["bad sample"]);
+}
 
 const health = new StreamHealth({ stallAfterMs: 3000 });
 assert.equal(health.state(0), "waiting");
