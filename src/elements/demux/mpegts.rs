@@ -1779,6 +1779,14 @@ impl TsDemux {
         !self.output.lock().unwrap().frames.is_empty()
     }
 
+    /// Whether any audio stream gets through this demuxer's filter.
+    pub(crate) fn takes_audio(&self) -> bool {
+        match &self.ctx.stream_filter {
+            Some(filter) => filter.iter().any(TsStreamType::is_audio),
+            None => true,
+        }
+    }
+
     /// Create a demuxer for video streams only.
     pub fn video_only() -> Self {
         Self::with_stream_filter(vec![
@@ -2143,6 +2151,8 @@ impl Default for TsDemux {
 /// [`m3u8::DISCONTINUITY_SEQUENCE`]: crate::elements::streaming::m3u8::DISCONTINUITY_SEQUENCE
 pub struct TsDemuxElement {
     demux: TsDemux,
+    /// Said once: a rendition arrived and this demuxer takes no audio.
+    rendition_refused: bool,
     outputs: Vec<(crate::element::PadId, crate::format::Caps)>,
     /// EOS drain state: the executor calls `produce()` until Eos.
     drained: bool,
@@ -2356,6 +2366,7 @@ impl TsDemuxElement {
                 (PadId(2), Caps::any()),
             ],
             drained: false,
+            rendition_refused: false,
             refine: None,
             refined_out: None,
             source_axis: None,
@@ -2829,6 +2840,19 @@ impl TsDemuxElement {
 impl crate::element::Demuxer for TsDemuxElement {
     fn demux(&mut self, buffer: Buffer) -> Result<crate::element::RoutedOutput> {
         if buffer.metadata().stream_id != 0 {
+            if !self.demux.takes_audio() {
+                // A demuxer built to give no sound has no `audio` pad linked:
+                // read, the rendition would be shed a frame at a time at the
+                // pad, and counted as dropped by whoever counts (#419).
+                if !std::mem::replace(&mut self.rendition_refused, true) {
+                    tracing::warn!(
+                        "TsDemuxElement: an audio rendition is arriving at a demuxer that \
+                         takes no audio — it is not read. Ask the source for none \
+                         (HlsSrcConfig::with_audio(AudioSelect::Off))"
+                    );
+                }
+                return Ok(crate::element::RoutedOutput::new());
+            }
             return self.demux_rendition(buffer);
         }
         self.demux_main(buffer)
@@ -3739,6 +3763,34 @@ mod tests {
         // A count of samples, not a sum of rounded frame lengths.
         let fifth = 5 * 1024 * 1_000_000_000 / 48_000;
         assert_eq!(sound[5].at, ClockTime::from_nanos(1_000_000_000 + fifth));
+    }
+
+    /// A demuxer built for pictures alone does not read a rendition: its
+    /// `audio` pad is not linked, so every frame of it would be shed there,
+    /// one at a time, and counted as a drop (#419).
+    #[test]
+    fn a_video_only_demuxer_does_not_read_a_rendition() {
+        use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
+        use breaks::*;
+        let mut el = TsDemuxElement::with_demux(TsDemux::video_only());
+        let mut out = Vec::new();
+
+        let (units, _) = feed_from(&mut el, &packed(1_000, 6), RENDITION, false, Some(0));
+        out.extend(units);
+        let mut ts = mux();
+        let mut first = true;
+        for ms in [1_000, 1_040, 1_080, 1_120] {
+            let (units, _) = feed_from(&mut el, &video(&mut ts, ms), 0, false, first.then_some(0));
+            first = false;
+            out.extend(units);
+            let (units, _) = feed_from(&mut el, &packed(ms + 200, 2), RENDITION, false, None);
+            out.extend(units);
+        }
+        out.extend(drain(&mut el).0);
+
+        assert_eq!(out.iter().filter(|u| u.video).count(), 4);
+        assert!(out.iter().all(|u| u.video), "no sound at all: {out:#?}");
+        assert!(el.rendition.is_none(), "and none kept waiting");
     }
 
     /// Across a discontinuity, timestamps are not compared: the rendition's

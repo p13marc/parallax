@@ -10,6 +10,14 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+- **Fixed: `--no-audio` on a stream with a separate audio rendition still
+  downloaded it** (#419) — a second lane of requests, read by the demuxer
+  and shed a frame at a time at an `audio` pad nothing was linked to, which
+  the player's diagnostics counted as hundreds of dropped frames on a
+  perfect run. The player now asks `HlsSrc` for no rendition when it will
+  play no sound, and a `TsDemuxElement` built over a demuxer that takes no
+  audio (`TsDemux::video_only()`) does not read one that arrives anyway: one
+  warning, nothing emitted.
 - **Every format `VideoScale` takes but YUYV/UYVY is scaled in fixed point, in both
   modes.** NV12's chroma, RGB and RGBA were still `f32` per sample, and
   nearest-neighbour divided twice per pixel — which made the cheap mode

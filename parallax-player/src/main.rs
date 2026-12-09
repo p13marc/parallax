@@ -169,6 +169,8 @@ struct Request {
     /// opened from, so that it is opened in the same viewing session
     /// ([`stream::StreamOptions::session`]).
     session: Option<HlsMaster>,
+    /// `--no-audio`: a stream's separate audio rendition is not fetched.
+    no_audio: bool,
     /// Whether to offer to resume where the file was left last time.
     ///
     /// Only when the user chose this file: an auto-advance or a rebuild for
@@ -324,6 +326,7 @@ fn probe(request: Request) -> Task<Message> {
         quality: request.quality.clone(),
         low_latency: request.low_latency,
         session: request.session.clone(),
+        no_audio: request.no_audio,
     };
     Task::perform(
         async move {
@@ -549,6 +552,7 @@ impl Args {
             quality: self.quality.clone(),
             low_latency: self.low_latency,
             session: None,
+            no_audio: self.no_audio,
         }
     }
 }
@@ -2382,6 +2386,7 @@ impl Player {
             quality,
             low_latency: self.stream.low_latency,
             session,
+            no_audio: self.stream.no_audio,
             offer,
         };
         self.status = format!("opening {}…", request.location.label());
@@ -3896,6 +3901,7 @@ mod tests {
             quality: None,
             low_latency: false,
             session: None,
+            no_audio: false,
             offer: false,
         }
     }

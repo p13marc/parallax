@@ -269,6 +269,10 @@ pub struct StreamOptions {
     /// viewing session it was in; asked for again, Twitch starts a new
     /// one, and a new one starts with the advertisement.
     pub session: Option<HlsMaster>,
+    /// The graph will have no audio branch (`--no-audio`), so a separate
+    /// audio rendition is not fetched: downloaded, it is a second lane of
+    /// requests for buffers nothing reads (#419).
+    pub no_audio: bool,
 }
 
 impl StreamOptions {
@@ -311,8 +315,13 @@ pub(crate) async fn probe_url(
         .with_rejoin(HlsRejoin::LiveEdge)
         .with_low_latency(options.low_latency)
         // A separate audio rendition is played: the graph behind the source
-        // is `TsDemuxElement`, which reads the second stream (#360).
-        .with_audio(AudioSelect::Auto);
+        // is `TsDemuxElement`, which reads the second stream (#360). Unless
+        // nothing will play it.
+        .with_audio(if options.no_audio {
+            AudioSelect::Off
+        } else {
+            AudioSelect::Auto
+        });
 
     let service = Service::of(url, client, options);
     if let Some(service) = &service {
@@ -962,7 +971,12 @@ pub(crate) mod fixture {
                     let body = site.lock().unwrap().get(&path).cloned();
                     let (status, body) = match body {
                         Some(body) => ("200 OK", body),
-                        None => ("404 Not Found", Vec::new()),
+                        None => {
+                            // What was asked for and is not there is kept, so
+                            // a test can say that something was never asked for.
+                            site.lock().unwrap().insert(missed(&path), Vec::new());
+                            ("404 Not Found", Vec::new())
+                        }
                     };
                     let head = format!(
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -974,6 +988,11 @@ pub(crate) mod fixture {
             }
         });
         addr
+    }
+
+    /// The entry a site gains when `path` was asked for and it had none.
+    pub fn missed(path: &str) -> String {
+        format!("missed:{path}")
     }
 
     /// A site holding `segments` as `/live/seg/<n>.ts`.
@@ -1613,6 +1632,55 @@ pub(crate) mod tests {
             "every picture, with the rendition's sound playing beside it"
         );
         engine.teardown().await;
+    }
+
+    /// With no audio branch to play it, the rendition is not asked for at
+    /// all (#419): the origin here has none, and remembers being asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_no_audio_a_rendition_is_not_fetched() {
+        let seconds = 2;
+        let segments = fixture::segments(seconds).await;
+        let site = fixture::site(&segments);
+        {
+            let mut files = site.lock().unwrap();
+            files.insert(
+                "/live/master.m3u8".into(),
+                b"#EXTM3U\n\
+                  #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"233\",NAME=\"Default\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+                  #EXT-X-STREAM-INF:BANDWIDTH=300000,CODECS=\"avc1.42c00d,mp4a.40.2\",RESOLUTION=160x120,AUDIO=\"233\"\n\
+                  video.m3u8\n"
+                    .to_vec(),
+            );
+            let video = fixture::playlist(0, seconds as usize, &[], true);
+            files.insert("/live/video.m3u8".into(), video);
+        }
+        let asked = |site: &fixture::Site| {
+            site.lock()
+                .unwrap()
+                .contains_key(&fixture::missed("/live/audio.m3u8"))
+        };
+        let addr = fixture::serve(site.clone()).await;
+        let url = format!("http://{addr}/live/master.m3u8");
+
+        let quiet = StreamOptions {
+            no_audio: true,
+            ..Default::default()
+        };
+        let probed = engine::probe_url(&url, &quiet).await.unwrap();
+        assert!(probed.description.audio.is_none());
+        let engine = Engine::build(probed, &options()).unwrap();
+        let end = watch(&engine, |_| false).await;
+        assert!(matches!(end, Some(EndReason::Eos)), "{end:?}");
+        assert_eq!(engine.mailbox.stats().presented, seconds * u64::from(FPS));
+        engine.teardown().await;
+        assert!(
+            !asked(&site),
+            "the rendition's playlist was never requested"
+        );
+
+        // And the test can tell: asked the usual way, it is requested.
+        let _ = engine::probe_url(&url, &StreamOptions::default()).await;
+        assert!(asked(&site));
     }
 
     /// A network share that nothing has mounted is refused by name, not
