@@ -60,12 +60,14 @@ struct Options {
     max_height: u32,
     fps: f64,
     bitrate: u32,
+    /// Threads (and slices) per encoder; 1 leaves pictures whole.
+    encoder_threads: u32,
     /// `(name, url)`.
     cameras: Vec<(String, String)>,
 }
 
 const USAGE: &str = "usage: 66_camera_gateway [--prefix <key prefix>] [--height <rows>] \
-[--fps <rate>] [--bitrate <bits/s>] <name>=<rtsp url>...";
+[--fps <rate>] [--bitrate <bits/s>] [--encoder-threads <n>] <name>=<rtsp url>...";
 
 fn options() -> std::result::Result<Options, String> {
     let mut options = Options {
@@ -73,6 +75,7 @@ fn options() -> std::result::Result<Options, String> {
         max_height: 360,
         fps: 10.0,
         bitrate: 600_000,
+        encoder_threads: 1,
         cameras: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
@@ -90,6 +93,11 @@ fn options() -> std::result::Result<Options, String> {
                 options.bitrate = value("--bitrate")?
                     .parse()
                     .map_err(|e| format!("--bitrate: {e}"))?
+            }
+            "--encoder-threads" => {
+                options.encoder_threads = value("--encoder-threads")?
+                    .parse()
+                    .map_err(|e| format!("--encoder-threads: {e}"))?
             }
             camera => {
                 let (name, url) = camera
@@ -189,6 +197,9 @@ async fn add_camera(
         H264EncoderConfig::low_latency()
             .frame_rate(options.fps as f32)
             .bitrate(options.bitrate)
+            // One camera at full size wants several; a wall of small ones
+            // already has an encoder per core.
+            .threads(options.encoder_threads)
             .keyframe_interval(gop),
     )?;
     let encoder_control = {

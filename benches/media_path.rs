@@ -378,16 +378,24 @@ fn bench_gateway(c: &mut Criterion) {
     group.sample_size(10);
     for (name, width, height, threads) in [
         ("1080p", 1920, 1080, 1),
-        ("1080p_threads_auto", 1920, 1080, 0),
+        ("1080p_2_threads", 1920, 1080, 2),
+        ("1080p_4_threads", 1920, 1080, 4),
         ("720p", 1280, 720, 1),
-        ("720p_threads_auto", 1280, 720, 0),
+        ("720p_2_threads", 1280, 720, 2),
         ("540p", 960, 540, 1),
         ("360p", 640, 360, 1),
     ] {
         let (_arena, raw) = gw::raw_frames(width, height);
         group.bench_function(name, |b| {
             b.iter_batched(
-                || (gw::encoder(threads), raw.clone()),
+                || {
+                    // Running, not starting: the first frame brings the
+                    // encoder (and its threads) up, and is not what a
+                    // stream spends its time on.
+                    let mut enc = gw::encoder(threads);
+                    enc.process(raw[0].clone()).expect("encode");
+                    (enc, raw.clone())
+                },
                 |(mut enc, raw)| {
                     for frame in raw {
                         std::hint::black_box(enc.process(frame).expect("encode"));

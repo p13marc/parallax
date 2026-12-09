@@ -166,6 +166,57 @@ valve in front of each encoder that
 `ZenohSinkHandle::open_valve_while_watched` opens only while that camera has
 a viewer.
 
+### What a camera costs
+
+Everything in a gateway branch is software, so its budget is cores, and the
+question for a camera is whether decode, scale and encode each fit in one
+frame period. `examples/67_gateway_load.rs` asks it without cameras: it
+replays an encoded clip into the same branch at the camera's rate and says
+whether the branch kept up.
+
+```sh
+cargo run --release --example 67_gateway_load --features h264               # 1 × 1080p60 → 720p
+cargo run --release --example 67_gateway_load --features h264 -- \
+    --branches 4 --fps 30 --height 360                                       # 4 × 1080p30 → 360p
+```
+
+On a four-core laptop (i7-10510U, on battery — so low, and unsteady):
+
+| branches | in | out | result |
+|---|---|---|---|
+| 1 | 1080p60 | 720p | kept up, 1.7 cores |
+| 1 | 1080p60 | 360p | kept up, 1.1 cores |
+| 4 | 1080p30 | 360p | kept up, 2.9 cores |
+| 1 | 1080p30 | 1080p | kept up |
+| 1 | 1080p60 | 1080p | fell behind — about 56 a second |
+
+What moves those numbers:
+
+- **The output size, most of all.** Encoding is the expensive stage and its
+  cost follows the pixels: a 720p encode is a little over twice as fast as a
+  1080p one, 360p eight times. A wall of tiles wants small tiles anyway —
+  `--height`.
+- **The picture.** The encoder is several times faster on a still scene than
+  on one where everything moves. The clip the load test plays pans a textured
+  background, which is on the hard side.
+- **`--fps`.** `Throttle` sits in front of the scaler, so a frame that is not
+  published is not scaled or encoded either. It is still decoded: the decoder
+  needs every frame to keep its references.
+- **Encoder threads** (`--encoder-threads`, `H264EncoderConfig::threads`).
+  One camera at full size is the case for them: about 1.5× at 1080p with four.
+  With several cameras there is already an encoder per core, and slices only
+  cost compression.
+- **Nobody watching costs a decode.** The valve is behind the decoder, so an
+  unwatched camera is decoded and nothing else.
+- **`simd-colorspace`**, if the branch converts (a camera that hands over
+  packed RGB or YUYV, a decoder that emits NV12 into an I420 encoder): about
+  three times the default build's conversion. A branch like the example's,
+  I420 from decoder to encoder, converts nothing.
+
+`just bench-gateway` times the stages one at a time. Not measured here: a
+real camera's stream, and hardware encoding — which this crate does not have
+for H.264 outside V4L2 M2M devices.
+
 ### Both on one box first
 
 `examples/62_zenoh.rs` re-execs itself into two processes — publisher and
@@ -182,12 +233,12 @@ Delete the endpoint configuration and let zenoh scout on the LAN, or point the
 consumer at a router:
 
 ```sh
-export ZENOH_CONFIG=/etc/parallax/zenoh.json5   # read by the shared session
+export PARALLAX_ZENOH_CONFIG=/etc/parallax/zenoh.json5   # read by the shared session
 parallax-launch "zenohsrc key=<tier-key> profile=media ! h264dec ! autovideosink"
 ```
 
 The elements built by the factory share **one process-wide zenoh session**,
-configured from `ZENOH_CONFIG` if it is set. Programmatic construction can pass
+configured from `PARALLAX_ZENOH_CONFIG` if it is set. Programmatic construction can pass
 its own session to `*_with_session` instead.
 
 ## Recipe: a whole programme on one key (MPEG-TS)

@@ -10,7 +10,7 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
-- **Every format `VideoScale` takes is scaled in fixed point, in both
+- **Every format `VideoScale` takes but YUYV/UYVY is scaled in fixed point, in both
   modes.** NV12's chroma, RGB and RGBA were still `f32` per sample, and
   nearest-neighbour divided twice per pixel — which made the cheap mode
   slower than the interpolating one. One loop over the samples of a pixel
@@ -25,6 +25,14 @@ commit messages and the Forgejo releases.
   kept up and what the run cost in cores; it exits 1 when one fell behind.
   `just bench-gateway` times the same stages one at a time, in frames a
   second (`benches/media_path.rs`, `gateway/…`).
+- **`H264EncoderConfig::threads(n)` threads.** OpenH264 runs one thread per
+  slice and the wrapper always asked for one slice, so the setting (and
+  `h264enc threads=`) changed nothing. Two or more now cut each picture into
+  that many slices, each a NAL unit, encoded side by side — about 1.5× at
+  1080p with four on a four-core laptop, for a little compression. 0 and 1
+  are one slice on one thread, which is what every value used to be; a
+  `max_slice_len` still decides the slices when set. The camera gateway
+  example takes `--encoder-threads`.
 - **`VideoScale`'s bilinear plane scaler is fixed point** (I420's three
   planes, NV12's luma, Gray8): column positions are worked out when the
   engine is built, and a pixel costs four loads and integer arithmetic. It

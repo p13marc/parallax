@@ -67,19 +67,19 @@ fn options() -> std::result::Result<Options, String> {
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut number = |what: &str| -> std::result::Result<u64, String> {
+        let mut number = |what: &str| -> std::result::Result<u32, String> {
             args.next()
                 .ok_or(format!("{what} needs a value"))?
                 .parse()
                 .map_err(|e| format!("{what}: {e}"))
         };
         match arg.as_str() {
-            "--fps" => options.fps = number("--fps")? as u32,
-            "--height" => options.max_height = number("--height")? as u32,
-            "--bitrate" => options.bitrate = number("--bitrate")? as u32,
-            "--encoder-threads" => options.encoder_threads = number("--encoder-threads")? as u32,
+            "--fps" => options.fps = number("--fps")?,
+            "--height" => options.max_height = number("--height")?,
+            "--bitrate" => options.bitrate = number("--bitrate")?,
+            "--encoder-threads" => options.encoder_threads = number("--encoder-threads")?,
             "--branches" => options.branches = number("--branches")? as usize,
-            "--seconds" => options.seconds = number("--seconds")?,
+            "--seconds" => options.seconds = u64::from(number("--seconds")?),
             "--size" => {
                 let size = args.next().ok_or("--size needs a value")?;
                 let (w, h) = size.split_once('x').ok_or("--size: expected <W>x<H>")?;
@@ -104,7 +104,9 @@ fn options() -> std::result::Result<Options, String> {
     Ok(options)
 }
 
-/// Frame `i` of a clip an encoder has to work for: a textured background
+/// The same picture `benches/media_path.rs` times the stages on (its
+/// `gateway::raw_frame`): keep the two alike, or they stop answering one
+/// question. Frame `i` of a clip an encoder has to work for: a textured background
 /// that pans, and a block that crosses it.
 fn raw_frame(arena: &SharedArena, width: u32, height: u32, i: usize) -> Buffer {
     arena.reclaim();
@@ -297,7 +299,7 @@ async fn main() -> Result<()> {
     let period = Duration::from_secs(1) / options.fps;
     let mut kept_up = true;
     for (n, (fed, stats)) in fed.iter().zip(&stats).enumerate() {
-        // A frame period of slack on the last frame: scheduling, not falling
+        // Two frame periods of slack on the last frame: scheduling, not falling
         // behind. More than that at the end of the run is a branch that was
         // still losing ground when it stopped.
         let ok = fed.last_late <= period * 2

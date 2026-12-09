@@ -205,7 +205,9 @@ pub struct H264EncoderConfig {
     /// (0 = encoder decides). Late joiners on a stream wait at most one
     /// interval for a decodable frame.
     pub keyframe_interval: u32,
-    /// Number of threads (0 = auto).
+    /// Encoding threads. Two or more cut every picture into that many slices
+    /// and encode them side by side; 0 and 1 are one slice on one thread.
+    /// See [`threads`](Self::threads).
     pub num_threads: u32,
     /// SPS/PPS parameter-set ID strategy (see [`SpsPpsStrategy`]).
     pub sps_pps_strategy: SpsPpsStrategy,
@@ -291,7 +293,22 @@ impl H264EncoderConfig {
         self
     }
 
-    /// Set the number of encoding threads.
+    /// Encode each picture on `threads` threads, as that many slices.
+    ///
+    /// OpenH264 runs one thread per slice, so more threads means more slices:
+    /// a picture in `threads` horizontal bands, each a NAL unit of its own.
+    /// Every decoder takes that; what it costs is a little compression — a
+    /// band cannot predict from its neighbour — in exchange for most of a
+    /// core per band. Worth it when one encode has to keep up with a camera
+    /// (1080p at 60 fps does not fit on one core of a laptop) and not when
+    /// many encoders already share the cores between them.
+    ///
+    /// OpenH264 has four threads at most; more is read as four.
+    ///
+    /// 0 and 1 leave the picture whole, on one thread — which is what every
+    /// value did before this was wired up. With
+    /// [`max_slice_len`](Self::max_slice_len) set, that decides the slices
+    /// and this is ignored.
     pub fn threads(mut self, threads: u32) -> Self {
         self.num_threads = threads;
         self
@@ -383,6 +400,9 @@ pub struct H264Encoder {
     /// Geometry of the last frame encoded. Observability and change detection
     /// only — it is *never* a fallback, because geometry travels in-band.
     dims: Option<(u32, u32)>,
+    /// Whether `encoder` has been told about its slices yet (see
+    /// [`slice_for_threads`]). Cleared wherever the encoder is replaced.
+    sliced: Slicing,
     /// Runtime control: keyframe requests plus bitrate/GOP/QP changes (shared
     /// with [`Self::control`] and [`Self::keyframe_handle`]).
     control: super::EncoderControl,
@@ -477,6 +497,7 @@ impl H264Encoder {
             config,
             stats: EncoderStatsHandle::default(),
             dims: None,
+            sliced: Slicing::Pending,
             control: super::EncoderControl::new(),
             applied_generation: 0,
             output,
@@ -505,6 +526,7 @@ impl H264Encoder {
     /// sensor.
     fn rebuild_encoder(&mut self) -> Result<()> {
         self.encoder = restarted_encoder(&self.config)?;
+        self.sliced.renew();
         Ok(())
     }
 
@@ -656,6 +678,7 @@ impl H264Encoder {
         Self::encode_into(
             &mut self.encoder,
             &mut self.dims,
+            &mut self.sliced,
             &self.stats,
             &self.config,
             frame,
@@ -670,6 +693,7 @@ impl H264Encoder {
     fn encode_into(
         encoder: &mut Encoder,
         dims: &mut Option<(u32, u32)>,
+        sliced: &mut Slicing,
         stats: &crate::control::EncoderStatsHandle,
         config: &H264EncoderConfig,
         frame: VideoFrameRef<'_>,
@@ -709,6 +733,9 @@ impl H264Encoder {
             // The same rebuild a parameter change does (`rebuild_encoder`),
             // by the same function: this path cannot borrow `self`.
             *encoder = restarted_encoder(config)?;
+            // Asked again even after a refusal: what a small picture could
+            // not be cut into, a larger one may.
+            *sliced = Slicing::Pending;
         }
         *dims = Some((width, height));
 
@@ -718,9 +745,39 @@ impl H264Encoder {
             height: height as usize,
         };
 
-        // OpenH264 notices the dimension change itself: it re-initialises via
-        // SetOption(SVC_ENCODE_PARAM_EXT) and forces an IDR. We only have to
-        // stop pinning the size and let the frame through.
+        // A size change never reaches OpenH264's own re-initialisation: the
+        // block above replaced the encoder first, and un-set `sliced` with it.
+        if *sliced == Slicing::Pending {
+            // A slice length limit is a slice layout of its own, and wins.
+            if config.num_threads > 1 && config.max_slice_len.is_none() {
+                // The slice layout can only be set on an encoder that has
+                // been initialised, and the wrapper initialises on its first
+                // frame. So this frame goes in twice: once to bring the
+                // encoder up (that picture is dropped), and once for real
+                // after the layout is in. Once per encoder.
+                encoder
+                    .encode(&yuv)
+                    .map_err(|e| Error::Config(format!("H.264 encode failed: {:?}", e)))?;
+                if !slice_for_threads(encoder, config.num_threads) {
+                    tracing::warn!(
+                        "H264Encoder: the encoder refused {} slices; encoding on one thread",
+                        config.num_threads
+                    );
+                    // A refused SetOption may have torn part of the encoder
+                    // down on its way to refusing. A new one is certainly
+                    // the single-threaded encoder the warning promises.
+                    *encoder = restarted_encoder(config)?;
+                    *sliced = Slicing::Refused;
+                }
+                encoder.force_intra_frame();
+            }
+            // Only now: a warm-up that failed is tried again with the next
+            // frame, rather than leaving the encoder whole for good.
+            if *sliced == Slicing::Pending {
+                *sliced = Slicing::Settled;
+            }
+        }
+
         let started = std::time::Instant::now();
         let bitstream = encoder
             .encode(&yuv)
@@ -846,6 +903,71 @@ fn check_resolution(width: u32, height: u32) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Where an encoder stands with the slice layout `threads` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slicing {
+    /// A new encoder: the layout goes in with its first frame.
+    Pending,
+    /// Decided for this encoder, one way or the other.
+    Settled,
+    /// OpenH264 refused it. Nothing about a later encoder of the same
+    /// configuration and size would change its mind, so it is not asked again — a
+    /// rebuild (a parameter step, a resize, the QoS skip toggle) must not
+    /// cost a wasted encode and a warning each time.
+    Refused,
+}
+
+impl Slicing {
+    /// The encoder was replaced, at the size it had.
+    fn renew(&mut self) {
+        if *self != Slicing::Refused {
+            *self = Slicing::Pending;
+        }
+    }
+}
+
+/// OpenH264's own ceiling (`MAX_THREADS_NUM` in its `wels_const.h`).
+const MAX_ENCODER_THREADS: u32 = 4;
+
+/// Tell a running encoder to cut each picture into `threads` slices and give
+/// each a thread. `false` if it refused; it then goes on as it was.
+///
+/// The wrapper always asks for a single slice, and OpenH264 threads by slice,
+/// so `num_threads` alone changes nothing. The C API takes the whole
+/// parameter set back through `SVC_ENCODE_PARAM_EXT`: read what the encoder
+/// has, change the two fields, hand it back. That restarts the encoder — the
+/// next picture is an IDR — which is why it is done before the first packet
+/// leaves and not after.
+fn slice_for_threads(encoder: &mut Encoder, threads: u32) -> bool {
+    use openh264_sys2::{ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SEncParamExt, SM_FIXEDSLCNUM_SLICE};
+
+    let mut params = SEncParamExt::default();
+    // SAFETY: `params` outlives both calls and is the type the option is
+    // documented to take, in both directions. The encoder is exclusively
+    // borrowed. What is changed — the slice layout and the thread count — is
+    // nothing the wrapper keeps a copy of or reads back.
+    unsafe {
+        let api = encoder.raw_api();
+        if api.get_option(
+            ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+            (&raw mut params).cast(),
+        ) != 0
+        {
+            return false;
+        }
+        // More is not refused so much as not there: asking for 16 must
+        // give the 4 there are, not fall back to 1.
+        let threads = threads.min(MAX_ENCODER_THREADS);
+        params.iMultipleThreadIdc = threads as _;
+        params.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
+        params.sSpatialLayers[0].sSliceArgument.uiSliceNum = threads;
+        api.set_option(
+            ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+            (&raw mut params).cast(),
+        ) == 0
+    }
 }
 
 /// An encoder built from `config` that opens its stream anew.
@@ -1026,6 +1148,7 @@ impl Element for H264Encoder {
         Self::encode_into(
             &mut self.encoder,
             &mut self.dims,
+            &mut self.sliced,
             &self.stats,
             &self.config,
             frame,
@@ -2578,6 +2701,79 @@ mod tests {
         // The first frame might need SPS/PPS, so decoding might return None
         // This is expected behavior
         assert!(decoded.is_ok());
+    }
+
+    /// `threads(n)` is n slices a picture — the only way OpenH264 uses n
+    /// threads — from the first packet on, and a decoder reads them as the
+    /// same pictures.
+    #[test]
+    fn threads_cut_every_picture_into_that_many_slices() {
+        use crate::codec::annexb::nal_units;
+
+        let (width, height) = (320usize, 240usize);
+        let frame = |i: usize| -> Vec<u8> {
+            (0..width * height * 3 / 2)
+                .map(|p| (64 + ((p % width + i * 3) / 8 + p / width / 8) * 37 % 64) as u8)
+                .collect()
+        };
+        let mut encoder = H264Encoder::new(H264EncoderConfig::new().threads(3)).expect("encoder");
+        let mut decoder = H264Decoder::new().expect("decoder");
+        let mut decoded = 0;
+        for i in 0..6 {
+            let packet = encoder
+                .encode_yuv420_at(&frame(i), width as u32, height as u32)
+                .expect("encode");
+            let slices = nal_units(&packet)
+                .filter(|nal| matches!(nal.nal_type(), 1 | 5))
+                .count();
+            assert_eq!(slices, 3, "frame {i}");
+            assert_eq!(
+                nal_units(&packet).any(|nal| nal.is_idr()),
+                i == 0,
+                "frame {i}: one IDR, the first packet out"
+            );
+            if decoder.decode(&packet).expect("decode").is_some() {
+                decoded += 1;
+            }
+        }
+        decoded += decoder.drain_remaining().expect("drain").len();
+        assert_eq!(decoded, 6);
+        // The frame that brought the encoder up is not counted twice.
+        assert_eq!(encoder.frame_count(), 6);
+
+        // A new size is a new encoder, and it is sliced again.
+        let (small_w, small_h) = (160usize, 128usize);
+        for i in 0..2 {
+            let small = vec![(90 + i * 20) as u8; small_w * small_h * 3 / 2];
+            let packet = encoder
+                .encode_yuv420_at(&small, small_w as u32, small_h as u32)
+                .expect("encode after a resize");
+            let slices = nal_units(&packet)
+                .filter(|nal| matches!(nal.nal_type(), 1 | 5))
+                .count();
+            assert_eq!(slices, 3, "resized frame {i}");
+            assert_eq!(nal_units(&packet).any(|nal| nal.is_idr()), i == 0);
+        }
+
+        // More than OpenH264 has is as many as it has, not none.
+        let mut many = H264Encoder::new(H264EncoderConfig::new().threads(64)).expect("encoder");
+        let packet = many
+            .encode_yuv420_at(&frame(0), width as u32, height as u32)
+            .expect("encode");
+        let slices = nal_units(&packet)
+            .filter(|nal| matches!(nal.nal_type(), 1 | 5))
+            .count();
+        assert_eq!(slices, 4);
+
+        // One thread, one slice — as before.
+        let mut whole = H264Encoder::new(H264EncoderConfig::new()).expect("encoder");
+        let packet = whole
+            .encode_yuv420_at(&frame(0), width as u32, height as u32)
+            .expect("encode");
+        let slices = nal_units(&packet)
+            .filter(|nal| matches!(nal.nal_type(), 1 | 5))
+            .count();
+        assert_eq!(slices, 1);
     }
 
     #[test]
