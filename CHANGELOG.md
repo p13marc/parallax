@@ -33,6 +33,13 @@ commit messages and the Forgejo releases.
   are one slice on one thread, which is what every value used to be; a
   `max_slice_len` still decides the slices when set. The camera gateway
   example takes `--encoder-threads`.
+- **`VideoTestSrc` keeps up with the cameras it stands in for.** Every
+  pattern was drawn a pixel at a time through a function call, every frame —
+  at 1080p between 10 frames a second (the gradient, an `f32` hue conversion
+  per pixel) and 70, so a "1080p60 test camera" was neither. A pattern that
+  does not move is now drawn once and copied (over 1000 a second), and the
+  moving ball clears its frame with a fill. `snow` is still drawn per pixel:
+  it is noise.
 - **`VideoScale`'s bilinear plane scaler is fixed point** (I420's three
   planes, NV12's luma, Gray8): column positions are worked out when the
   engine is built, and a pixel costs four loads and integer arithmetic. It

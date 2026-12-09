@@ -10,6 +10,44 @@ use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use std::time::{Duration, Instant};
 
+impl VideoPattern {
+    /// Whether every frame of this pattern is the same picture.
+    ///
+    /// Every pattern is named: one added later has to say which it is,
+    /// rather than be frozen by default.
+    fn is_still(self) -> bool {
+        match self {
+            VideoPattern::MovingBall | VideoPattern::Snow => false,
+            VideoPattern::SmpteColorBars
+            | VideoPattern::Checkerboard
+            | VideoPattern::SolidColor
+            | VideoPattern::Gradient
+            | VideoPattern::Black
+            | VideoPattern::White
+            | VideoPattern::Red
+            | VideoPattern::Green
+            | VideoPattern::Blue
+            | VideoPattern::Circular => true,
+        }
+    }
+}
+
+/// What a still pattern's picture depends on: pattern, pixel format, size,
+/// the solid colour and the checker size.
+type StillKey = (VideoPattern, TestFormat, (u32, u32), (u8, u8, u8), u32);
+
+/// The drawn frame of a pattern that is the same every frame.
+///
+/// Drawing is a function call per pixel — and for the gradient a hue
+/// conversion in `f32` per pixel — which at 1080p came to between 10 and 70
+/// frames a second depending on the pattern: a stand-in camera that could not
+/// reach a camera's rate. Still patterns are drawn once and copied.
+#[derive(Default)]
+struct Still {
+    key: Option<StillKey>,
+    frame: Vec<u8>,
+}
+
 /// Video test pattern types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VideoPattern {
@@ -173,6 +211,8 @@ pub struct VideoTestSrc {
     ball_vy: f32,
     ball_radius: f32,
     rng_state: u64,
+    /// The picture of a pattern that does not move, drawn once.
+    still: Still,
     /// Arena for allocating buffers when no ProduceContext buffer is available.
     output: OutputArena,
 }
@@ -203,6 +243,7 @@ impl VideoTestSrc {
             ball_vy: 2.0,
             ball_radius: 30.0,
             rng_state: 0x853c49e6748fea9b,
+            still: Still::default(),
             output: OutputArena::new(defaults::VIDEO_CAPTURE_SLOT_COUNT),
         }
     }
@@ -400,7 +441,35 @@ impl VideoTestSrc {
         self.last_produce = Some(target_time);
     }
 
+    /// One frame into `data`: drawn if the pattern moves, copied from the
+    /// one drawing of it if it does not.
     fn fill_frame(&mut self, data: &mut [u8]) {
+        if !self.pattern.is_still() {
+            return self.render(data);
+        }
+        let key = (
+            self.pattern,
+            self.pixel_format,
+            (self.width, self.height),
+            self.solid_color,
+            self.checker_size,
+        );
+        if self.still.key != Some(key) {
+            let mut frame = std::mem::take(&mut self.still.frame);
+            frame.clear();
+            frame.resize(self.frame_size(), 0);
+            self.render(&mut frame);
+            self.still = Still {
+                key: Some(key),
+                frame,
+            };
+        }
+        let len = data.len().min(self.still.frame.len());
+        data[..len].copy_from_slice(&self.still.frame[..len]);
+    }
+
+    /// Draw the pattern, a pixel at a time.
+    fn render(&mut self, data: &mut [u8]) {
         match self.pattern {
             VideoPattern::SmpteColorBars => self.fill_smpte_bars(data),
             VideoPattern::Checkerboard => self.fill_checkerboard(data),
@@ -419,12 +488,12 @@ impl VideoTestSrc {
 
     fn fill_solid(&self, data: &mut [u8], r: u8, g: u8, b: u8) {
         let bpp = self.pixel_format.bytes_per_pixel();
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let offset = ((y * self.width + x) as usize) * bpp;
-                self.pixel_format
-                    .write_pixel(&mut data[offset..offset + bpp], r, g, b, 255);
-            }
+        let mut pixel = [0u8; 4];
+        self.pixel_format
+            .write_pixel(&mut pixel[..bpp], r, g, b, 255);
+        // The moving ball clears its frame with this, every frame.
+        for out in data[..self.frame_size()].chunks_exact_mut(bpp) {
+            out.copy_from_slice(&pixel[..bpp]);
         }
     }
 
@@ -772,6 +841,8 @@ pub struct AsyncVideoTestSrc {
     ball_vy: f32,
     ball_radius: f32,
     rng_state: u64,
+    /// The picture of a pattern that does not move, drawn once.
+    still: Still,
 }
 
 impl AsyncVideoTestSrc {
@@ -800,6 +871,7 @@ impl AsyncVideoTestSrc {
             ball_vy: 2.0,
             ball_radius: 30.0,
             rng_state: 0x853c49e6748fea9b,
+            still: Still::default(),
         }
     }
 
@@ -948,7 +1020,35 @@ impl AsyncVideoTestSrc {
         }
     }
 
+    /// One frame into `data`: drawn if the pattern moves, copied from the
+    /// one drawing of it if it does not.
     fn fill_frame(&mut self, data: &mut [u8]) {
+        if !self.pattern.is_still() {
+            return self.render(data);
+        }
+        let key = (
+            self.pattern,
+            self.pixel_format,
+            (self.width, self.height),
+            self.solid_color,
+            self.checker_size,
+        );
+        if self.still.key != Some(key) {
+            let mut frame = std::mem::take(&mut self.still.frame);
+            frame.clear();
+            frame.resize(self.frame_size(), 0);
+            self.render(&mut frame);
+            self.still = Still {
+                key: Some(key),
+                frame,
+            };
+        }
+        let len = data.len().min(self.still.frame.len());
+        data[..len].copy_from_slice(&self.still.frame[..len]);
+    }
+
+    /// Draw the pattern, a pixel at a time.
+    fn render(&mut self, data: &mut [u8]) {
         match self.pattern {
             VideoPattern::SmpteColorBars => self.fill_smpte_bars(data),
             VideoPattern::Checkerboard => self.fill_checkerboard(data),
@@ -967,12 +1067,12 @@ impl AsyncVideoTestSrc {
 
     fn fill_solid(&self, data: &mut [u8], r: u8, g: u8, b: u8) {
         let bpp = self.pixel_format.bytes_per_pixel();
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let offset = ((y * self.width + x) as usize) * bpp;
-                self.pixel_format
-                    .write_pixel(&mut data[offset..offset + bpp], r, g, b, 255);
-            }
+        let mut pixel = [0u8; 4];
+        self.pixel_format
+            .write_pixel(&mut pixel[..bpp], r, g, b, 255);
+        // The moving ball clears its frame with this, every frame.
+        for out in data[..self.frame_size()].chunks_exact_mut(bpp) {
+            out.copy_from_slice(&pixel[..bpp]);
         }
     }
 
@@ -1216,6 +1316,101 @@ impl crate::element::AsyncSource for AsyncVideoTestSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A still pattern is drawn once and copied: every frame is the drawing,
+    /// and a source told something else afterwards draws again.
+    #[test]
+    fn a_still_pattern_is_the_same_picture_however_it_gets_there() {
+        for pattern in [
+            VideoPattern::SmpteColorBars,
+            VideoPattern::Checkerboard,
+            VideoPattern::Gradient,
+            VideoPattern::Circular,
+            VideoPattern::SolidColor,
+            VideoPattern::Red,
+        ] {
+            let mut src = VideoTestSrc::new()
+                .with_pattern(pattern)
+                .with_resolution(64, 48)
+                .with_solid_color(10, 20, 30);
+            let mut drawn = vec![0u8; src.frame_size()];
+            src.render(&mut drawn);
+            for _ in 0..3 {
+                // As `produce` would between frames: a pattern that read any
+                // of this would differ from its first drawing.
+                src.sequence += 1;
+                src.frames_produced += 1;
+                src.next_random();
+                let mut frame = vec![0u8; src.frame_size()];
+                let mut again = vec![0u8; src.frame_size()];
+                src.render(&mut again);
+                assert_eq!(again, drawn, "{pattern:?} drawn again");
+                src.fill_frame(&mut frame);
+                assert_eq!(frame, drawn, "{pattern:?}");
+            }
+
+            // The same source, reconfigured: not the picture it kept.
+            let mut src = src
+                .with_resolution(32, 32)
+                .with_pattern(VideoPattern::White);
+            let mut frame = vec![0u8; src.frame_size()];
+            src.fill_frame(&mut frame);
+            assert!(frame.iter().all(|&b| b == 255), "{pattern:?} then white");
+        }
+
+        // One thing changed at a time, each of them part of the picture.
+        let mut src = VideoTestSrc::new()
+            .with_pattern(VideoPattern::SolidColor)
+            .with_resolution(16, 16)
+            .with_solid_color(1, 2, 3);
+        let picture = |src: &mut VideoTestSrc| {
+            let mut frame = vec![0u8; src.frame_size()];
+            src.fill_frame(&mut frame);
+            frame
+        };
+        let first = picture(&mut src);
+        let mut src = src.with_solid_color(200, 2, 3);
+        let recoloured = picture(&mut src);
+        assert_ne!(recoloured[..4], first[..4], "the colour");
+
+        let mut src = VideoTestSrc::new()
+            .with_pattern(VideoPattern::Checkerboard)
+            .with_resolution(32, 32)
+            .with_checker_size(4);
+        let fine = picture(&mut src);
+        let mut src = src.with_checker_size(16);
+        assert_ne!(picture(&mut src), fine, "the checker size");
+        // A narrower frame of the same squares is other rows, not the first
+        // bytes of the wide one.
+        let coarse = picture(&mut src);
+        let mut src = src.with_resolution(24, 32);
+        let mut drawn = vec![0u8; src.frame_size()];
+        src.render(&mut drawn);
+        assert_ne!(drawn[..], coarse[..drawn.len()]);
+        assert_eq!(picture(&mut src), drawn, "the size");
+
+        // The async source keeps a picture the same way.
+        let mut src = AsyncVideoTestSrc::new()
+            .with_pattern(VideoPattern::Gradient)
+            .with_resolution(64, 48);
+        let mut drawn = vec![0u8; src.frame_size()];
+        src.render(&mut drawn);
+        for _ in 0..2 {
+            let mut frame = vec![0u8; src.frame_size()];
+            src.fill_frame(&mut frame);
+            assert_eq!(frame, drawn);
+        }
+
+        // A pattern that moves is drawn every time.
+        let mut src = VideoTestSrc::new()
+            .with_pattern(VideoPattern::MovingBall)
+            .with_ball_radius(8.0)
+            .with_resolution(64, 48);
+        let (mut first, mut second) = (vec![0u8; src.frame_size()], vec![0u8; src.frame_size()]);
+        src.fill_frame(&mut first);
+        src.fill_frame(&mut second);
+        assert_ne!(first, second);
+    }
     use crate::buffer::Buffer;
     use crate::element::Source;
     use crate::format::PixelFormat as CapsFormat;
