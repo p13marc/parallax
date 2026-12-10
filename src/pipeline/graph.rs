@@ -657,7 +657,7 @@ impl Pipeline {
     /// Take the bus out of the pipeline (used by the executor).
     ///
     /// Returns `None` if the bus was already taken. The bus is moved
-    /// to [`PipelineHandle`](super::UnifiedPipelineHandle) during execution
+    /// to [`PipelineHandle`](super::PipelineHandle) during execution
     /// so the application can poll messages while the pipeline runs.
     pub fn take_bus(&mut self) -> Option<Bus> {
         self.bus.take()
@@ -1328,7 +1328,8 @@ impl Pipeline {
     ) -> NodeId {
         // Register the demuxer's declared pads under their routing names, so
         // link_pads(demux, "video", ..) validates. The default "src" pad the
-        // node constructor adds stays — it is the legacy broadcast target.
+        // node constructor adds stays, and nothing is routed to it: a link
+        // made on it gets no buffers, and the demuxer task says so.
         let pad_names: Vec<String> = demuxer
             .outputs()
             .iter()
@@ -1876,7 +1877,7 @@ impl Pipeline {
     /// Perform a seek operation on a stopped pipeline.
     ///
     /// Sends the seek event upstream to source elements. For seeking on
-    /// a running pipeline, use [`PipelineHandle`](super::UnifiedPipelineHandle).
+    /// a running pipeline, use [`PipelineHandle`](super::PipelineHandle).
     pub fn seek(&mut self, event: &crate::event::SeekEvent) -> Result<bool> {
         let seek_event = crate::event::Event::Seek(event.clone());
         Ok(self.send_event_upstream(&seek_event))
@@ -3114,17 +3115,14 @@ impl Pipeline {
     /// # Example
     ///
     /// ```rust,ignore
-    /// use parallax::pipeline::{Pipeline, UnifiedExecutorConfig, SchedulingMode};
+    /// use parallax::pipeline::{Pipeline, ExecutorConfig, SchedulingMode};
     ///
     /// let mut pipeline = Pipeline::parse("audiosrc ! sink")?;
     ///
     /// // Use low-latency audio configuration
-    /// pipeline.run_with_config(UnifiedExecutorConfig::low_latency_audio()).await?;
+    /// pipeline.run_with_config(ExecutorConfig::low_latency_audio()).await?;
     /// ```
-    pub async fn run_with_config(
-        &mut self,
-        config: crate::pipeline::UnifiedExecutorConfig,
-    ) -> Result<()> {
+    pub async fn run_with_config(&mut self, config: crate::pipeline::ExecutorConfig) -> Result<()> {
         let executor = crate::pipeline::Executor::with_config(config);
         executor.run(self).await
     }
@@ -3153,7 +3151,7 @@ impl Pipeline {
     /// // Wait for completion
     /// handle.wait().await?;
     /// ```
-    pub fn start(&mut self) -> Result<crate::pipeline::UnifiedPipelineHandle> {
+    pub fn start(&mut self) -> Result<crate::pipeline::PipelineHandle> {
         let executor = crate::pipeline::Executor::new();
         executor.start(self)
     }
@@ -3161,8 +3159,8 @@ impl Pipeline {
     /// Start the pipeline with custom executor configuration.
     pub fn start_with_config(
         &mut self,
-        config: crate::pipeline::UnifiedExecutorConfig,
-    ) -> Result<crate::pipeline::UnifiedPipelineHandle> {
+        config: crate::pipeline::ExecutorConfig,
+    ) -> Result<crate::pipeline::PipelineHandle> {
         let executor = crate::pipeline::Executor::with_config(config);
         executor.start(self)
     }

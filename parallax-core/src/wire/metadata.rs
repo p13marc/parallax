@@ -680,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn foreign_and_legacy_attachments_are_rejected_gracefully() {
+    fn foreign_and_truncated_attachments_are_rejected_gracefully() {
         assert!(WireMetadata::decode(b"").is_none());
         assert!(WireMetadata::decode(b"hi").is_none());
         assert!(WireMetadata::decode(b"not an attachment").is_none());

@@ -74,7 +74,7 @@ pub enum ProduceResult {
     /// Use this when:
     /// - The source has its own memory management (e.g., mmap)
     /// - The source receives buffers from external systems
-    /// - Integration with legacy APIs that provide their own buffers
+    /// - A library that hands over buffers of its own
     OwnBuffer(Buffer),
 
     /// No data available yet (for non-blocking sources).

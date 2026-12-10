@@ -344,7 +344,7 @@ impl VideoScale {
 
         // Defensive: video_dims() implies a VideoRaw format, which always
         // names a pixel format — this arm is unreachable since #160 retired
-        // the format-free legacy keys, and stays as a guard.
+        // the format-free custom keys, and stays as a guard.
         let format = metadata.video_pixel_format().ok_or_else(|| {
             Error::Element(format!(
                 "VideoScale: buffer is {width}x{height} but carries no pixel format — the \
@@ -681,12 +681,12 @@ mod tests {
     // Geometry travels in-band: refuse to guess
     // ------------------------------------------------------------------
 
-    /// The retired legacy `"width"`/`"height"` custom keys carry no geometry
+    /// The retired `"width"`/`"height"` custom keys carry no geometry
     /// any more (#160): a buffer wearing only them is a buffer without
     /// dimensions, and the error says how to fix it. (Dims-without-format is
     /// unrepresentable now — `MediaFormat::VideoRaw` always names one.)
     #[test]
-    fn legacy_custom_keys_no_longer_count_as_dimensions() {
+    fn retired_custom_keys_do_not_count_as_dimensions() {
         let arena = SharedArena::new(4096, 4).unwrap();
         let slot = arena.acquire().unwrap();
         let mut metadata = Metadata::new();

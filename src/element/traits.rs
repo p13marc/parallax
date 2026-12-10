@@ -2431,7 +2431,7 @@ impl<S: Source + Send + 'static> SendAsyncElementDyn for SourceAdapter<S> {
                 }
             }
         } else if let Some(arena) = &self.arena {
-            // Arena-only path (legacy)
+            // An arena and no pool (`add_source_with_arena`)
             if let Some(slot) = acquire_reclaiming(arena) {
                 let mut ctx = ProduceContext::new(slot);
                 match self.inner.produce(&mut ctx)? {

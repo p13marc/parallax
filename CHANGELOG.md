@@ -10,6 +10,29 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Removed (breaking): second paths that were being kept (#454)
+
+Each of these was dead or a duplicate, and was labelled as kept for
+compatibility. None has a replacement to move to beyond what is named.
+
+- **The `""` broadcast pad of a demuxer node.** A buffer routed to an empty
+  pad name was sent to every pad. No demuxer names a pad that way (the
+  default is `src_{n}`), so the arm was unreachable; a buffer for a pad with
+  no link is dropped with a warning, as before.
+- **`pipeline::UnifiedExecutorConfig` and `UnifiedPipelineHandle`.** Aliases
+  for `ExecutorConfig` and `PipelineHandle` since there has been one executor.
+  Use those names.
+- **`metadata::ExtraField` and `metadata::MetadataValue`.** Nothing read or
+  wrote them.
+- **`FormatMemoryCap::into_media_caps` and `ElementMediaCaps::to_media_caps`.**
+  Unused conversions back to the single-entry `MediaCaps`.
+
+Comments that described live code by what it used to be are reworded to say
+what it is for — the hybrid pipeline's direct seek dispatch is a property of
+RT segments (they carry no events), and a source with an arena and no pool
+is `add_source_with_arena`. `tests/no_second_paths.rs` fails if a source file
+uses the word again.
+
 ### Changed: KLV is in the media crate, reads as well as writes, and matches the standard (#449)
 
 `KlvEncoder`, `StanagMetadataBuilder`, `KlvTag` and `Uls` moved to
@@ -125,7 +148,6 @@ For code that drives one by hand:
   decoders and encoders that queue (`H264Decoder`, `Dav1dDecoder`,
   `VpxDecoder`, `EncoderElement`, …) hand on one per `transform` and the rest
   at `flush`, as before.
-
 
 ### Added: `Transform` and `AsyncTransform` can say everything `Element` could (#452)
 

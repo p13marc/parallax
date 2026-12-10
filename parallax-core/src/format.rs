@@ -2183,7 +2183,6 @@ impl MemoryCaps {
     }
 
     /// Prefer GPU memory but can work with CPU.
-    #[allow(deprecated)]
     pub fn gpu_preferred() -> Self {
         Self {
             types: CapsValue::List(vec![MemoryType::GpuDevice, MemoryType::Cpu]),
@@ -2481,14 +2480,6 @@ impl FormatMemoryCap {
             memory: self.memory.intersect(&other.memory)?,
         })
     }
-
-    /// Convert to MediaCaps for backward compatibility.
-    pub fn into_media_caps(self) -> MediaCaps {
-        MediaCaps {
-            format: self.format,
-            memory: self.memory,
-        }
-    }
 }
 
 impl From<MediaCaps> for FormatMemoryCap {
@@ -2686,17 +2677,6 @@ impl ElementMediaCaps {
         result
     }
 
-    /// Convert to the best matching MediaCaps for backward compatibility.
-    ///
-    /// Returns the first (preferred) capability as MediaCaps.
-    pub fn to_media_caps(&self) -> MediaCaps {
-        self.caps
-            .first()
-            .cloned()
-            .map(|c| c.into())
-            .unwrap_or_else(MediaCaps::any)
-    }
-
     /// Convert from simple Caps (format list without memory).
     ///
     /// Each format in the Caps becomes a separate capability with CPU memory.
@@ -2751,7 +2731,7 @@ impl From<FormatMemoryCap> for ElementMediaCaps {
 }
 
 // ============================================================================
-// Caps (Capabilities) - legacy API
+// Caps: the format-only view of what a pad takes or gives
 // ============================================================================
 
 /// Capabilities: what formats an element accepts/produces.

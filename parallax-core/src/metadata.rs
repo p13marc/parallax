@@ -777,7 +777,7 @@ impl Metadata {
     /// Record raw video dimensions in [`format`](Self::format)
     /// (`MediaFormat::VideoRaw`) — the single representation (#160).
     ///
-    /// The legacy `"width"` / `"height"` `u64` custom keys are no longer
+    /// The `"width"` / `"height"` `u64` custom keys of before #160 are not
     /// written or read; `MediaFormat` is the one source of truth, and
     /// [`video_dims`](Self::video_dims) the one accessor. Elements that
     /// change or originate raw video dimensions call this rather than
@@ -878,8 +878,8 @@ impl Metadata {
     /// Raw video dimensions, if this buffer carries a `VideoRaw` format.
     ///
     /// The counterpart of [`set_video_dims`](Self::set_video_dims); since
-    /// #160 `MediaFormat` is the only representation — the legacy
-    /// `"width"`/`"height"` custom-key fallback is gone.
+    /// #160 `MediaFormat` is the only representation — there is no
+    /// `"width"`/`"height"` custom-key fallback.
     pub fn video_dims(&self) -> Option<(u32, u32)> {
         match self.format {
             Some(MediaFormat::VideoRaw(vf)) if vf.width > 0 && vf.height > 0 => {
@@ -1212,34 +1212,6 @@ impl Metadata {
     }
 }
 
-// ============================================================================
-// Legacy compatibility types (for rkyv serialization)
-// ============================================================================
-
-/// A key-value pair for extra metadata (legacy support).
-#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
-pub struct ExtraField {
-    /// Field name.
-    pub key: String,
-    /// Field value.
-    pub value: MetadataValue,
-}
-
-/// Possible values for extra metadata fields (legacy support).
-#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
-pub enum MetadataValue {
-    /// String value.
-    String(String),
-    /// Integer value.
-    Int(i64),
-    /// Floating-point value.
-    Float(f64),
-    /// Boolean value.
-    Bool(bool),
-    /// Raw bytes.
-    Bytes(Vec<u8>),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,7 +1229,7 @@ mod tests {
             }
             other => panic!("expected VideoRaw format, got {other:?}"),
         }
-        // The dual convention is gone (#160): no legacy custom keys.
+        // The dual convention is gone (#160): no custom keys.
         assert_eq!(meta.get::<u64>("width"), None);
         assert_eq!(meta.get::<u64>("height"), None);
     }
@@ -1294,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn video_dims_ignores_the_retired_legacy_keys() {
+    fn video_dims_ignores_the_retired_custom_keys() {
         // Custom "width"/"height" keys are ordinary app data now (#160):
         // geometry only counts when it travels as MediaFormat::VideoRaw.
         let mut meta = Metadata::new();

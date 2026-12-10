@@ -22,7 +22,7 @@ use parallax::element::{
 use parallax::error::Result;
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
-use parallax::pipeline::{Executor, Pipeline, UnifiedExecutorConfig as ExecutorConfig};
+use parallax::pipeline::{Executor, ExecutorConfig, Pipeline};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};

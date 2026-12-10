@@ -93,7 +93,7 @@ pub mod timing;
 pub mod transform;
 pub mod util;
 
-// Re-export all public types for convenience (backwards compatibility)
+// Re-export every public type: `parallax::elements::X` is the path
 
 // Network
 pub use network::{AsyncTcpSink, AsyncTcpSrc, TcpMode, TcpSink, TcpSrc};

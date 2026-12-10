@@ -305,9 +305,9 @@ async fn test_pipeline_abort() {
 /// Test configurable channel capacity.
 #[tokio::test]
 async fn test_executor_config() {
-    use parallax::pipeline::UnifiedExecutorConfig;
+    use parallax::pipeline::ExecutorConfig;
 
-    let config = UnifiedExecutorConfig::default().with_channel_capacity(64);
+    let config = ExecutorConfig::default().with_channel_capacity(64);
     assert_eq!(config.channel_capacity, 64);
 
     let mut pipeline = Pipeline::new();

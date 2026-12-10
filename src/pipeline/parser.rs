@@ -23,8 +23,9 @@
 //! times from one src-pad, or
 //! [`PipelineBuilder::fanout`](super::PipelineBuilder::fanout)).
 //!
-//! `tee` is still accepted as a deprecated alias for `inspect`, which is a
-//! 1-in/1-out passthrough counter — it never fanned out.
+//! `tee` is not an element: it was an alias for `inspect` (a 1-in/1-out
+//! passthrough counter that never fanned out) until 0.11, and the factory
+//! now says so.
 
 use crate::error::{Error, Result};
 use winnow::Parser;

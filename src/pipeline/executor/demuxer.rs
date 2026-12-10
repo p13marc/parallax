@@ -7,8 +7,7 @@ use super::*;
 ///
 /// This is the #76 fix: buffers used to be broadcast to *every* pad, so a
 /// two-branch A/V demuxer sent audio down the video branch and vice versa.
-/// A buffer routed to a pad with no links is dropped (rate-limited warn); an
-/// empty pad name is the legacy escape hatch and broadcasts to all pads.
+/// A buffer routed to a pad with no links is dropped (rate-limited warn).
 pub(super) async fn route_demux_buffer(
     name: &str,
     pad: &str,
@@ -43,23 +42,6 @@ pub(super) async fn route_demux_buffer(
                 anchored = Some(seg);
             }
             connected = broadcast(branches, buffer, epoch, tracers).await;
-        }
-        None if pad.is_empty() => {
-            // Legacy broadcast pad: one shared segment for every branch.
-            if segment_pads.insert(String::new()) {
-                let seg = node_origin
-                    .get_or_insert_with(|| anchor_segment_for(&buffer, reanchor, stream_origin))
-                    .clone();
-                for branches in outputs_by_pad.values() {
-                    emit_event(branches, src_pad, probes, Event::Segment(seg.clone())).await;
-                }
-                anchored = Some(seg);
-            }
-            connected = false;
-            for branches in outputs_by_pad.values() {
-                connected |= broadcast(branches, buffer.clone(), epoch, tracers).await;
-            }
-            connected |= outputs_by_pad.is_empty();
         }
         None => {
             tracers.notify_drop(name);

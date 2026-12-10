@@ -790,7 +790,9 @@ pub struct PipelineHandle {
     /// [`send_event_upstream`](Self::send_event_upstream)).
     controls: Vec<SourceControl>,
     /// Sink-node inboxes (#163): the upstream-event entry points in a
-    /// fully-async pipeline. Empty in hybrid mode (legacy source fan-out).
+    /// fully-async pipeline. Empty in hybrid mode, where a seek goes straight
+    /// to the sources: an RT segment carries no events, so there is no
+    /// hop-by-hop route through one.
     upstream_entries: Vec<(String, tokio::sync::mpsc::UnboundedSender<Event>)>,
     /// Seek format conversions declared by mid-graph elements, snapshotted
     /// at start; see [`query_seekable`](Self::query_seekable).
@@ -1092,7 +1094,8 @@ impl PipelineHandle {
         }
         // #163: enter at the sinks and travel hop-by-hop toward the sources
         // (mid-graph elements get their chance to handle or translate);
-        // hybrid pipelines keep the legacy direct source fan-out.
+        // hybrid pipelines go straight to the sources (an RT segment carries
+        // no events).
         if !self.upstream_entries.is_empty() {
             let mut delivered = false;
             for (name, tx) in &self.upstream_entries {
@@ -1171,7 +1174,7 @@ impl PipelineHandle {
         }
         // #163: dispatch via the sinks so the seek travels hop-by-hop and
         // mid-graph elements can handle it; hybrid pipelines (no sink
-        // inboxes) keep the legacy direct fan-out to seekable sources.
+        // inboxes) go straight to the seekable sources.
         if !self.upstream_entries.is_empty() {
             let mut delivered = false;
             for (_, tx) in &self.upstream_entries {
@@ -2232,7 +2235,7 @@ impl Executor {
                 .filter_map(|e| scheduler.get_bridge(e.source, e.sink))
                 .collect();
 
-            // Hybrid mode keeps the legacy direct-to-source dispatch: RT
+            // Hybrid mode dispatches a seek straight to the sources: RT
             // segments carry no events, so hop routing cannot traverse them.
             let task = self.spawn_node_task_with_bridges(
                 pipeline,

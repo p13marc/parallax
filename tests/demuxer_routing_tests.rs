@@ -741,6 +741,77 @@ async fn unlinked_pads_drop_instead_of_broadcasting() {
     );
 }
 
+/// A pad with no name is a pad with no links like any other (#454): its
+/// buffers are dropped with the warning. An empty name used to mean "every
+/// pad", so the odd buffers here would have reached both branches.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_pad_name_is_not_a_broadcast() {
+    /// Evens to "even"; odds to a pad that answers no name. "other" is
+    /// declared and linked, and nothing is routed to it.
+    struct Nameless {
+        outputs: Vec<(PadId, Caps)>,
+    }
+    impl Demuxer for Nameless {
+        fn demux(&mut self, buffer: Buffer) -> Result<RoutedOutput> {
+            let pad = if buffer.metadata().sequence % 2 == 0 {
+                PadId(0)
+            } else {
+                PadId(9)
+            };
+            Ok(RoutedOutput::single(pad, buffer))
+        }
+        fn pad_name(&self, pad: PadId) -> String {
+            match pad.0 {
+                0 => "even".into(),
+                1 => "other".into(),
+                _ => String::new(),
+            }
+        }
+        fn outputs(&self) -> &[(PadId, Caps)] {
+            &self.outputs
+        }
+        fn on_pad_added(&mut self, _callback: PadAddedCallback) {}
+        fn name(&self) -> &str {
+            "nameless"
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let even_sink = AppSink::with_max_buffers(32);
+    let even_handle = even_sink.handle();
+    let other_sink = AppSink::with_max_buffers(32);
+    let other_handle = other_sink.handle();
+
+    let src = pipeline.add_source("src", appsrc);
+    let demux = pipeline.add_demuxer(
+        "demux",
+        Nameless {
+            outputs: vec![(PadId(0), Caps::any()), (PadId(1), Caps::any())],
+        },
+    );
+    let even = pipeline.add_async_sink("even_sink", even_sink);
+    let other = pipeline.add_async_sink("other_sink", other_sink);
+    pipeline.link(src, demux).unwrap();
+    pipeline.link_pads(demux, "even", even, "sink").unwrap();
+    pipeline.link_pads(demux, "other", other, "sink").unwrap();
+
+    let executor = Executor::new();
+    let handle = executor.start(&mut pipeline).unwrap();
+    for seq in 0..6u64 {
+        src_handle.push_buffer(buffer_with_seq(seq)).await.unwrap();
+    }
+    src_handle.end_stream();
+
+    let evens = drain(&even_handle).await;
+    let others = drain(&other_handle).await;
+    handle.wait().await.unwrap();
+
+    assert_eq!(evens, vec![0, 2, 4]);
+    assert!(others.is_empty(), "nothing was sprayed: {others:?}");
+}
+
 /// #165: a demuxer owns its pads' stream identity — each pad gets its own
 /// StreamStart and a lazy Time segment anchored at that pad's first PTS.
 /// Upstream StreamStart/Segment (the fed input's domain) is swallowed.

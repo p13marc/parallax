@@ -590,7 +590,7 @@ pub struct ZenohSrc {
     /// live media, where the freshest frame is the one worth having.
     receiver: crate::pipeline::leaky::LeakyReceiver<zenoh::sample::Sample>,
     counters: Arc<ZenohSrcCounters>,
-    /// Local counter for fabricated (legacy/foreign) metadata.
+    /// Local counter for metadata fabricated for a foreign sample.
     sequence: u64,
     /// Last sequence number seen on the wire (for DISCONT detection).
     last_wire_sequence: Option<u64>,

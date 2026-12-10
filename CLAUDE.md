@@ -115,7 +115,7 @@ Feature-gated code is NOT compiled by default — after touching gated modules (
 - `Buffer<T=()>` = `MemoryHandle` (slot+offset+len) + `Metadata`; clone = two atomic increments (slot + arena refcount) plus a `Metadata` clone — no payload copy and **no syscall** (the arena fd is shared via `Arc`, not dup'd; `benches/memory_pool.rs` guards this). `slice()` = zero-copy sub-buffer.
 - `Metadata`: timestamps plus a typed custom map keyed by `&'static str` on a `"domain/type"` convention (`stanag/*`, `h264/*`, `app/*`, …). Transforms MUST clone/propagate metadata or PTS is lost. **`Metadata::default()` is not all zeros** (#357): `dts` is `ClockTime::NONE` — nothing has said when the buffer decodes — while `pts` and `duration` stay `ZERO`. So `dts.is_some()` means a producer stated a decode time (zero is one), `effective_dts()` answers the PTS otherwise, and nothing may guard on `dts > ZERO` any more; `pts` keeps its zero default on purpose ("`Metadata::default().pts` is ZERO not NONE" under Segment discipline still holds).
 - **What `Metadata` carries beyond timestamps** — custom values cross a boundary only as BYTES; encoded video geometry is `Metadata.coded`; colorimetry is `Metadata.color` (one module, `video::color`, owns the numbers for the shader and both converter arms); pixel aspect ratio and rotation are `Metadata.display`; every demuxer stamps `Metadata.format`. Detail: `parallax-core/CLAUDE.md` and `src/elements/demux/CLAUDE.md`.
-- **Video dimensions in metadata**: ONE representation (#160) — `Metadata.format` (`MediaFormat::VideoRaw`). Write with `Metadata::set_video_dims()`, read with `video_dims()`; the legacy `"width"`/`"height"` `u64` custom keys are retired and carry no geometry (they are ordinary app data now). An element that touches `format` directly instead of `set_video_dims()` loses the framerate a source negotiated.
+- **Video dimensions in metadata**: ONE representation (#160) — `Metadata.format` (`MediaFormat::VideoRaw`). Write with `Metadata::set_video_dims()`, read with `video_dims()`; the `"width"`/`"height"` `u64` custom keys of before #160 are retired and carry no geometry (they are ordinary app data now). An element that touches `format` directly instead of `set_video_dims()` loses the framerate a source negotiated.
 
 ## Caps & Negotiation
 
@@ -177,6 +177,7 @@ Per-codec and per-device specifics — supported types, their feature flags, enc
 
 - thiserror for errors; tracing for logs; keep element `process()` sync (async only for real I/O).
 - Derive rkyv traits for IPC-crossing types.
+- **One way of doing a thing** (#454): what a change replaces is deleted in that change and the break goes in the CHANGELOG — no deprecated aliases, no second path kept "for compatibility". `tests/no_second_paths.rs` fails if a source file uses the word such paths were labelled with.
 - Tests colocated per module + integration tests in `tests/`; run `just check` before committing.
 
 ## Documentation Map

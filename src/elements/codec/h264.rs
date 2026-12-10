@@ -1126,8 +1126,8 @@ impl Transform for H264Encoder {
 
         // Caps say I420 (`input_media_caps`), but nothing enforced it, so RGB
         // bytes were happily encoded as if they were YUV planes. Only reject a
-        // format that is *declared* and wrong, so a hand-built I420 buffer with
-        // only legacy keys still works.
+        // format that is *declared* and wrong, so a hand-built I420 buffer that
+        // declares none still works.
         if let Some(pf) = buffer.metadata().video_pixel_format()
             && pf != crate::format::PixelFormat::I420
         {

@@ -113,8 +113,8 @@ impl ElementCaps {
 
     /// Add caps for a sink (input) pad.
     ///
-    /// For backward compatibility, accepts `MediaCaps` which is converted to
-    /// `ElementMediaCaps` with a single entry.
+    /// The one-entry shorthand: a `MediaCaps` becomes an `ElementMediaCaps`
+    /// with that single entry.
     pub fn add_sink_pad(&mut self, pad_name: impl Into<String>, caps: MediaCaps) {
         self.sink_caps
             .insert(pad_name.into(), ElementMediaCaps::from(caps));
@@ -122,8 +122,8 @@ impl ElementCaps {
 
     /// Add caps for a source (output) pad.
     ///
-    /// For backward compatibility, accepts `MediaCaps` which is converted to
-    /// `ElementMediaCaps` with a single entry.
+    /// The one-entry shorthand: a `MediaCaps` becomes an `ElementMediaCaps`
+    /// with that single entry.
     pub fn add_source_pad(&mut self, pad_name: impl Into<String>, caps: MediaCaps) {
         self.source_caps
             .insert(pad_name.into(), ElementMediaCaps::from(caps));

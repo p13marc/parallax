@@ -28,7 +28,7 @@ use parallax::memory::{EventFd, IpcChannel, IpcDescriptor, SharedIpcSlotRef};
 use parallax::metadata::Metadata;
 use parallax::pipeline::rt_bridge::{AsyncRtBridge, BridgeConfig};
 use parallax::pipeline::rt_scheduler::{RtConfig, SchedulingMode};
-use parallax::pipeline::{Executor, LinkPolicy, Pipeline, UnifiedExecutorConfig as ExecutorConfig};
+use parallax::pipeline::{Executor, ExecutorConfig, LinkPolicy, Pipeline};
 use std::hint::black_box;
 
 /// How many buffers each end-to-end run pushes. Large enough that per-run

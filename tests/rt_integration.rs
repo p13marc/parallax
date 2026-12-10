@@ -12,7 +12,7 @@ use parallax::element::{AsyncElementDyn, ExecutionHints, Output, Transform};
 use parallax::elements::{Gain, NullSink, NullSource, PassThrough};
 use parallax::error::Result;
 use parallax::pipeline::rt_scheduler::{ActivationRecord, RtConfig, RtScheduler, SchedulingMode};
-use parallax::pipeline::{Executor, Pipeline, UnifiedExecutorConfig as ExecutorConfig};
+use parallax::pipeline::{Executor, ExecutorConfig, Pipeline};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 

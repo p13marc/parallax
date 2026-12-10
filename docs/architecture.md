@@ -59,7 +59,7 @@ Two things are deliberately **not** planned:
 - **The executor and `Buffer` on wasm.** Memory is memfd arenas, the executor wants a multi-threaded runtime with timers, and in a browser WebCodecs plus JavaScript already is the pipeline.
 - **One crate per element domain.** It would cut build times and CI's feature matrix, at the price of many crates to publish and a reworked factory. To be looked at again once the media crate shows where the seams are.
 
-The same epic removed what the code itself called legacy: the `Element` trait, in favour of `Transform`, and the second "simple" trait generation ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)). There is one family of author traits: `Source`/`Sink`/`Transform`/`Demuxer`/`Muxer` and their async forms.
+The same epic removed the second paths the code had kept: the `Element` trait, in favour of `Transform`, and the second "simple" trait generation ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)). There is one family of author traits: `Source`/`Sink`/`Transform`/`Demuxer`/`Muxer` and their async forms.
 
 ## Layers
 

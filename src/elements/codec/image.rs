@@ -238,9 +238,8 @@ mod jpeg_codec {
 
             // Propagate input metadata and describe the decoded frame so
             // downstream elements know its dimensions and pixel layout.
-            // `set_video_dims` rather than writing `format` directly: it also
-            // writes the legacy "width"/"height" keys, and readers are split
-            // across both conventions.
+            // `set_video_dims` rather than writing `format` directly: it keeps
+            // the framerate a source negotiated.
             let mut metadata = buffer.metadata().clone();
             metadata.set_video_dims(width, height, pixel_format);
 

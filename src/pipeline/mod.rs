@@ -71,6 +71,7 @@ pub use driver::{
     DriverConfig, DriverStats, ManualDriver, RtTimerDriverHandle, TimerDriver, TimerDriverHandle,
 };
 pub use events::{EndReason, EventReceiver, EventSender, EventStream, PipelineEvent, StreamError};
+pub use executor::{Ended, Executor, ExecutorConfig, PipelineHandle, Stopper};
 pub use factory::ElementFactory;
 pub use graph::{
     ConverterPolicy, DotOptions, Link, LinkId, LinkInfo, LinkPolicy, Node, NodeId, Pipeline,
@@ -95,12 +96,6 @@ pub use tracer::{
     TracerInterests, TracerRegistry,
 };
 pub use typefind::{MediaType, TypeFindProbability, TypeFindRegistry, TypeFindResult};
-// Unified executor (primary API)
-/// Deprecated alias for [`ExecutorConfig`]; there is only one executor now.
-pub use executor::ExecutorConfig as UnifiedExecutorConfig;
-/// Deprecated alias for [`PipelineHandle`]; there is only one executor now.
-pub use executor::PipelineHandle as UnifiedPipelineHandle;
-pub use executor::{Ended, Executor, ExecutorConfig, PipelineHandle, Stopper};
 
 // Builder API
 pub use builder::{

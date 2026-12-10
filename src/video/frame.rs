@@ -36,8 +36,8 @@ impl FrameView {
     /// Read a frame's geometry from its metadata, checking it against the
     /// payload length.
     ///
-    /// An undeclared pixel format is treated as `Rgba` — the legacy contract
-    /// from before geometry rode in metadata. YUV frames **require** declared
+    /// An undeclared pixel format is treated as `Rgba`, as it was before
+    /// geometry rode in metadata. YUV frames **require** declared
     /// dimensions, because plane layout is unrecoverable without them; packed
     /// RGB falls back to guessing from the byte count, which is what keeps
     /// old capture pipelines working.
