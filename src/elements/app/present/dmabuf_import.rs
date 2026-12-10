@@ -43,18 +43,43 @@ use crate::video::layout::PlaneImport;
 
 /// Whether this adapter can import dma-bufs at all.
 ///
-/// Backend *and* feature: `VULKAN_EXTERNAL_MEMORY_DMA_BUF` is Vulkan-only,
-/// and wgpu reports it exactly when `VK_KHR_external_memory_fd`,
-/// `VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier`
-/// are all present — the three this needs — and enables them itself. So
-/// there is no hand-rolled device creation here: the feature bit is the
-/// whole story.
+/// Vulkan backend *and* the three extensions an import needs. wgpu 31
+/// dropped the feature bit that used to say this
+/// (`VULKAN_EXTERNAL_MEMORY_DMA_BUF`): it now enables the extensions on
+/// every device whose adapter has them, so the question is asked of the
+/// adapter directly and there is nothing to request at device creation.
 pub(crate) fn import_supported(adapter: &wgpu::Adapter) -> bool {
-    adapter.get_info().backend == wgpu::Backend::Vulkan
-        && adapter
-            .features()
-            .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+    if adapter.get_info().backend != wgpu::Backend::Vulkan {
+        return false;
+    }
+    // SAFETY: the hal adapter is only read, and the guard is dropped here.
+    let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    let caps = hal.physical_device_capabilities();
+    IMPORT_EXTENSIONS
+        .iter()
+        .all(|name| caps.supports_extension(name))
 }
+
+/// Whether this *device* was created with the three extensions enabled —
+/// the same question as [`import_supported`], asked of what was actually
+/// made rather than of what the adapter offered.
+pub(crate) fn import_enabled(device: &wgpu::Device) -> bool {
+    // SAFETY: the hal device is only read, and the guard is dropped here.
+    let Some(hal) = (unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    let enabled = hal.enabled_device_extensions();
+    IMPORT_EXTENSIONS.iter().all(|name| enabled.contains(name))
+}
+
+/// What `wgpu-hal`'s `texture_from_dmabuf_fd` requires of the device.
+const IMPORT_EXTENSIONS: [&std::ffi::CStr; 3] = [
+    c"VK_KHR_external_memory_fd",
+    c"VK_EXT_external_memory_dma_buf",
+    c"VK_EXT_image_drm_format_modifier",
+];
 
 /// The hal-side usage bits matching a `TextureUsages` set.
 ///
@@ -112,6 +137,8 @@ pub(crate) unsafe fn import_plane(
         usage: hal_uses(usage),
         memory_flags: wgpu::hal::MemoryFlags::empty(),
         view_formats: vec![],
+        // Read only by GLES; this is a Vulkan device.
+        texture_binding_view_dimension: None,
     };
 
     // SAFETY: the caller's contract, plus wgpu-hal's own fd handling.
@@ -139,11 +166,16 @@ pub(crate) unsafe fn import_plane(
                 format: super::wgpu_backend::texel(plane.format),
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             // The only honest value: the image was created with
             // `VK_IMAGE_LAYOUT_UNDEFINED`, so claiming it is already
             // shader-readable would skip the transition that makes it so.
             wgpu::wgt::TextureUses::UNINITIALIZED,
+            // `cleared`: the contents are the producer's picture. `false`
+            // would have wgpu clear the texture before its first read —
+            // that is, draw black over the frame this exists to show.
+            true,
         )
     })
 }
@@ -174,11 +206,13 @@ mod hardware_tests {
             eprintln!("skipping: this adapter cannot import dma-bufs");
             return None;
         }
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
-            ..Default::default()
-        }))
-        .ok()
+        let made =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        if !import_enabled(&made.0) {
+            eprintln!("skipping: the device came without the dma-buf extensions");
+            return None;
+        }
+        Some(made)
     }
 
     /// Write `value(x, y)` into a plane in Y-tile order.

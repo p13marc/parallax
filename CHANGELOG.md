@@ -10,6 +10,20 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed: `display-gpu` is on wgpu 31 (#421)
+
+`AutoVideoSink`'s GPU backend moves from wgpu 30 to 31. wgpu 31 dropped the
+`VULKAN_EXTERNAL_MEMORY_DMA_BUF` feature bit: it enables the three Vulkan
+extensions a dma-buf import needs on every device whose adapter has them. So
+`gpu_dmabuf_import_available()` now asks the adapter for the extensions, the
+device is created once with no feature requested, and what was enabled is read
+back from it. An imported texture is declared *cleared* to wgpu, which
+otherwise clears a wrapped texture before its first read — black over the
+frame. `parallax-iced` and the player are untouched: they use Iced's wgpu (27).
+
+Checked on Intel UHD (Vulkan): the import read-back test is exact, and a test
+pattern presents through the GPU backend under a private weston.
+
 ## [0.13.0] — 2026-12-10
 
 Camera to browser: a gateway example takes RTSP cameras, rescales and

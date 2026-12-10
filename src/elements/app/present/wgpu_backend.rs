@@ -147,7 +147,7 @@ pub(crate) struct WgpuBackend {
     /// with it the pool slot the decoder would refill — before the
     /// submission retires would let the next frame be decoded over the one
     /// being drawn.
-    in_flight: std::collections::VecDeque<(wgpu::SubmissionIndex, crate::buffer::Buffer)>,
+    in_flight: std::collections::VecDeque<(Option<wgpu::SubmissionIndex>, crate::buffer::Buffer)>,
     /// Monotonic tick for the import cache's LRU order.
     clock: u64,
 }
@@ -203,30 +203,16 @@ impl WgpuBackend {
         // adapter is surfaceless and on a multi-GPU box need not be this one.
         let want_import =
             dmabuf_import_available() && super::dmabuf_import::import_supported(&adapter);
-        let descriptor = wgpu::DeviceDescriptor {
-            required_features: if want_import {
-                wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
-            } else {
-                wgpu::Features::empty()
-            },
-            ..Default::default()
-        };
-        let (device, queue, dmabuf_import) =
-            match pollster::block_on(adapter.request_device(&descriptor)) {
-                Ok((d, q)) => (d, q, want_import),
-                // A feature bit must never cost us the whole GPU backend.
-                Err(e) if want_import => {
-                    tracing::warn!(
-                        "autovideosink: device without dma-buf import ({e}); uploading instead"
-                    );
-                    let (d, q) = pollster::block_on(
-                        adapter.request_device(&wgpu::DeviceDescriptor::default()),
-                    )
-                    .map_err(|e| Error::Element(format!("wgpu device: {e}")))?;
-                    (d, q, false)
-                }
-                Err(e) => return Err(Error::Element(format!("wgpu device: {e}"))),
-            };
+        // wgpu 31 enables the dma-buf extensions on any device whose
+        // adapter has them, so there is no feature to request and no second
+        // attempt without it; what was enabled is read back from the device.
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|e| Error::Element(format!("wgpu device: {e}")))?;
+        let dmabuf_import = want_import && super::dmabuf_import::import_enabled(&device);
+        if want_import && !dmabuf_import {
+            tracing::warn!("autovideosink: device without dma-buf import; uploading instead");
+        }
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -450,6 +436,7 @@ impl WgpuBackend {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R8Unorm,
+                texture_binding_view_dimension: None,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
@@ -560,6 +547,7 @@ impl WgpuBackend {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
+                texture_binding_view_dimension: None,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
@@ -832,8 +820,11 @@ impl RenderBackend for WgpuBackend {
             self.in_flight.push_back((submission, frame.data.clone()));
             while self.in_flight.len() > GPU_IN_FLIGHT {
                 let (index, buffer) = self.in_flight.pop_front().expect("checked len");
+                // `None` is a backend that cannot name a submission (the
+                // web); waiting for everything submitted is then the same
+                // promise, kept more bluntly.
                 let _ = self.device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(index),
+                    submission_index: index,
                     timeout: Some(std::time::Duration::from_millis(100)),
                 });
                 drop(buffer);

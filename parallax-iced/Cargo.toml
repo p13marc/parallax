@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 # The whole crate compiles against *Iced's* wgpu, reached only through the
 # `iced::wgpu` re-export — never a direct `wgpu` dependency. That is what
 # makes "exactly one wgpu in the tree" a compile-time fact: parallax's own
-# `display-gpu` backend is on wgpu 30 and this is on whatever Iced pins, and
+# `display-gpu` backend is on wgpu 31 and this is on whatever Iced pins, and
 # the two must never meet.
 #
 # `advanced` is what the `shader` widget needs. `tokio` makes `update()` run
