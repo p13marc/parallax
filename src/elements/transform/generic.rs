@@ -297,7 +297,7 @@ impl Chunk {
     }
 
     /// Flush any remaining pending data as a final chunk.
-    pub fn flush(&mut self) -> Result<Option<Buffer>> {
+    pub fn take_remaining(&mut self) -> Result<Option<Buffer>> {
         if self.pending.is_empty() {
             return Ok(None);
         }
@@ -326,13 +326,12 @@ impl Transform for Chunk {
     }
 
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        // The first chunk only: the others are dropped (#465).
-        let mut chunks = self.process_all(buffer)?;
-        if chunks.is_empty() {
-            Ok(Output::none())
-        } else {
-            Ok(Output::single(chunks.remove(0)))
-        }
+        self.process_all(buffer).map(Output::from)
+    }
+
+    /// The bytes that did not fill a chunk, as a last short one.
+    fn flush(&mut self) -> Result<Output> {
+        self.take_remaining().map(Output::from)
     }
 
     fn name(&self) -> &str {
@@ -366,8 +365,6 @@ where
     transform: F,
     input_count: AtomicU64,
     output_count: AtomicU64,
-    pending: Vec<Vec<u8>>,
-    pending_metadata: Option<Metadata>,
     sequence_offset: u64,
     output: OutputArena,
 }
@@ -383,8 +380,6 @@ where
             transform,
             input_count: AtomicU64::new(0),
             output_count: AtomicU64::new(0),
-            pending: Vec::new(),
-            pending_metadata: None,
             sequence_offset: 0,
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT).grow_to_fit(),
         }
@@ -435,30 +430,6 @@ where
 
         Ok(buffers)
     }
-
-    /// Get the next pending output buffer, if any.
-    pub fn next_pending(&mut self) -> Result<Option<Buffer>> {
-        if self.pending.is_empty() {
-            return Ok(None);
-        }
-
-        let output = self.pending.remove(0);
-        let alloc_size = output.len().max(1);
-
-        let mut slot = self.output.acquire(alloc_size, "flatmap")?;
-
-        if !output.is_empty() {
-            slot.data_mut()[..output.len()].copy_from_slice(&output);
-        }
-
-        let handle = MemoryHandle::with_len(slot, output.len());
-        let mut meta = self.pending_metadata.clone().unwrap_or_default();
-        meta.sequence = self.sequence_offset;
-        self.sequence_offset += 1;
-
-        self.output_count.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(Buffer::new(handle, meta)))
-    }
 }
 
 impl<F> Transform for FlatMap<F>
@@ -470,26 +441,7 @@ where
     }
 
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        // If we have pending outputs, return them first
-        if !self.pending.is_empty() {
-            return self.next_pending().map(Output::from);
-        }
-
-        self.input_count.fetch_add(1, Ordering::Relaxed);
-
-        let input = buffer.as_bytes();
-        self.pending_metadata = Some(buffer.metadata().clone());
-        let outputs = (self.transform)(input);
-
-        if outputs.is_empty() {
-            return Ok(Output::none());
-        }
-
-        // Store remaining outputs for later calls
-        self.pending = outputs;
-
-        // Return the first one
-        self.next_pending().map(Output::from)
+        self.process_all(buffer).map(Output::from)
     }
 
     fn name(&self) -> &str {
@@ -611,7 +563,7 @@ mod tests {
         assert_eq!(chunks[0].as_bytes(), &[1, 2, 3]);
 
         // Flush remainder
-        let remainder = chunk.flush().unwrap().unwrap();
+        let remainder = chunk.take_remaining().unwrap().unwrap();
         assert_eq!(remainder.as_bytes(), &[4, 5]);
     }
 

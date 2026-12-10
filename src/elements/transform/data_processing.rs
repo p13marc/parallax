@@ -497,8 +497,6 @@ pub struct BufferSplit {
     name: String,
     delimiter: Vec<u8>,
     keep_delimiter: bool,
-    pending: Vec<Vec<u8>>,
-    pending_metadata: Option<Metadata>,
     sequence_offset: u64,
     input_count: AtomicU64,
     output_count: AtomicU64,
@@ -512,8 +510,6 @@ impl BufferSplit {
             name: "buffer-split".to_string(),
             delimiter: delimiter.into(),
             keep_delimiter: false,
-            pending: Vec::new(),
-            pending_metadata: None,
             sequence_offset: 0,
             input_count: AtomicU64::new(0),
             output_count: AtomicU64::new(0),
@@ -622,56 +618,7 @@ impl Transform for BufferSplit {
     }
 
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        // If we have pending outputs, return them first
-        if !self.pending.is_empty() {
-            let part = self.pending.remove(0);
-            if part.is_empty() {
-                return Ok(Output::none());
-            }
-
-            let mut slot = self.output.acquire(part.len(), "buffersplit")?;
-
-            slot.data_mut()[..part.len()].copy_from_slice(&part);
-
-            let handle = MemoryHandle::with_len(slot, part.len());
-            let mut meta = self.pending_metadata.clone().unwrap_or_default();
-            meta.sequence = self.sequence_offset;
-            self.sequence_offset += 1;
-
-            self.output_count.fetch_add(1, Ordering::Relaxed);
-            return Ok(Output::single(Buffer::new(handle, meta)));
-        }
-
-        self.input_count.fetch_add(1, Ordering::Relaxed);
-
-        let data = buffer.as_bytes();
-        self.pending_metadata = Some(buffer.metadata().clone());
-        self.pending = self.split_data(data);
-
-        // Return first part
-        if self.pending.is_empty() {
-            return Ok(Output::none());
-        }
-
-        let part = self.pending.remove(0);
-        if part.is_empty() && self.pending.is_empty() {
-            return Ok(Output::none());
-        }
-
-        let alloc_size = part.len().max(1);
-        let mut slot = self.output.acquire(alloc_size, "buffersplit")?;
-
-        if !part.is_empty() {
-            slot.data_mut()[..part.len()].copy_from_slice(&part);
-        }
-
-        let handle = MemoryHandle::with_len(slot, part.len());
-        let mut meta = self.pending_metadata.clone().unwrap_or_default();
-        meta.sequence = self.sequence_offset;
-        self.sequence_offset += 1;
-
-        self.output_count.fetch_add(1, Ordering::Relaxed);
-        Ok(Output::single(Buffer::new(handle, meta)))
+        self.process_all(buffer).map(Output::from)
     }
 
     fn name(&self) -> &str {
@@ -759,7 +706,7 @@ impl BufferJoin {
     }
 
     /// Flush pending buffers and produce joined output.
-    pub fn flush(&mut self) -> Result<Option<Buffer>> {
+    pub fn take_remaining(&mut self) -> Result<Option<Buffer>> {
         if self.pending.is_empty() {
             return Ok(None);
         }
@@ -809,10 +756,15 @@ impl Transform for BufferJoin {
         if let Some(max) = self.max_count
             && self.pending.len() >= max
         {
-            return self.flush().map(Output::from);
+            return self.take_remaining().map(Output::from);
         }
 
         Ok(Output::none())
+    }
+
+    /// What is still waiting to be joined, joined.
+    fn flush(&mut self) -> Result<Output> {
+        self.take_remaining().map(Output::from)
     }
 
     fn name(&self) -> &str {
@@ -903,7 +855,7 @@ impl BufferConcat {
     }
 
     /// Flush pending data and produce output.
-    pub fn flush(&mut self) -> Result<Option<Buffer>> {
+    pub fn take_remaining(&mut self) -> Result<Option<Buffer>> {
         if self.pending.is_empty() {
             return Ok(None);
         }
@@ -946,7 +898,7 @@ impl Transform for BufferConcat {
             && self.pending.len() + data.len() > max
         {
             // Flush current, then start new
-            let result = self.flush();
+            let result = self.take_remaining();
             self.pending.extend_from_slice(data);
             self.pending_count = 1;
             return result.map(Output::from);
@@ -959,16 +911,21 @@ impl Transform for BufferConcat {
         if let Some(max) = self.max_count
             && self.pending_count >= max
         {
-            return self.flush().map(Output::from);
+            return self.take_remaining().map(Output::from);
         }
 
         if let Some(max) = self.max_size
             && self.pending.len() >= max
         {
-            return self.flush().map(Output::from);
+            return self.take_remaining().map(Output::from);
         }
 
         Ok(Output::none())
+    }
+
+    /// What is still waiting to be concatenated, as one buffer.
+    fn flush(&mut self) -> Result<Output> {
+        self.take_remaining().map(Output::from)
     }
 
     fn name(&self) -> &str {
@@ -1149,7 +1106,7 @@ mod tests {
             .unwrap()
             .into_single();
 
-        let result = joiner.flush().unwrap().unwrap();
+        let result = joiner.take_remaining().unwrap().unwrap();
         assert_eq!(result.as_bytes(), b"x-y");
     }
 
@@ -1209,7 +1166,7 @@ mod tests {
             .unwrap()
             .into_single();
 
-        let result = concat.flush().unwrap().unwrap();
+        let result = concat.take_remaining().unwrap().unwrap();
         assert_eq!(result.as_bytes(), b"abcdef");
     }
 }

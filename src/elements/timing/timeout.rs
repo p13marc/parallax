@@ -210,7 +210,7 @@ impl Debounce {
     }
 
     /// Flush any held buffer immediately.
-    pub fn flush(&mut self) -> Option<Buffer> {
+    pub fn take_remaining(&mut self) -> Option<Buffer> {
         self.last_buffer_time = None;
         let buf = self.last_buffer.take();
         if buf.is_some() {
@@ -246,6 +246,12 @@ impl Transform for Debounce {
 
         // Never return immediately - caller should use check_quiet()
         Ok(Output::none())
+    }
+
+    /// The buffer being held for its quiet period: the stream is over, so
+    /// nothing will supersede it.
+    fn flush(&mut self) -> Result<Output> {
+        Ok(Output::from(self.take_remaining()))
     }
 
     fn name(&self) -> &str {
@@ -685,7 +691,7 @@ mod tests {
             .into_single();
 
         // Flush immediately without waiting
-        let result = debounce.flush();
+        let result = debounce.take_remaining();
         assert!(result.is_some());
         assert_eq!(result.unwrap().metadata().sequence, 42);
     }

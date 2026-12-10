@@ -6,7 +6,6 @@ use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -172,7 +171,7 @@ impl Batch {
     }
 
     /// Flush any pending buffers as a batch.
-    pub fn flush(&mut self) -> Result<Option<Buffer>> {
+    pub fn take_remaining(&mut self) -> Result<Option<Buffer>> {
         self.create_batch()
     }
 
@@ -182,7 +181,7 @@ impl Batch {
             && let Some(start) = self.batch_start
             && start.elapsed() >= timeout
         {
-            return self.flush();
+            return self.take_remaining();
         }
         Ok(None)
     }
@@ -230,6 +229,11 @@ impl Transform for Batch {
         }
     }
 
+    /// The buffers still waiting for a full batch, as a last short one.
+    fn flush(&mut self) -> Result<Output> {
+        self.take_remaining().map(Output::from)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -263,7 +267,6 @@ pub struct BatchStats {
 pub struct Unbatch {
     name: String,
     chunk_size: usize,
-    pending_chunks: VecDeque<Buffer>,
     count: AtomicU64,
     chunks_produced: AtomicU64,
     output: OutputArena,
@@ -275,7 +278,6 @@ impl Unbatch {
         Self {
             name: "unbatch".to_string(),
             chunk_size: chunk_size.max(1),
-            pending_chunks: VecDeque::new(),
             count: AtomicU64::new(0),
             chunks_produced: AtomicU64::new(0),
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT).grow_to_fit(),
@@ -344,23 +346,7 @@ impl Transform for Unbatch {
     }
 
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        // If we have pending chunks, return the next one
-        if let Some(chunk) = self.pending_chunks.pop_front() {
-            // Put the new buffer's chunks at the back
-            let new_chunks = self.process_all(buffer)?;
-            self.pending_chunks.extend(new_chunks);
-            return Ok(Output::single(chunk));
-        }
-
-        // Process the buffer and return first chunk
-        let mut chunks = self.process_all(buffer)?;
-        if chunks.is_empty() {
-            return Ok(Output::none());
-        }
-
-        let first = chunks.remove(0);
-        self.pending_chunks.extend(chunks);
-        Ok(Output::single(first))
+        self.process_all(buffer).map(Output::from)
     }
 
     fn name(&self) -> &str {
@@ -471,7 +457,7 @@ mod tests {
 
         assert_eq!(batch.pending_count(), 2);
 
-        let result = batch.flush().unwrap();
+        let result = batch.take_remaining().unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().as_bytes(), &[1, 2, 3, 4]);
         assert_eq!(batch.pending_count(), 0);
@@ -547,19 +533,22 @@ mod tests {
         assert_eq!(chunks[1].as_bytes(), &[3, 4]);
     }
 
+    /// Through the trait, every chunk of an input comes back from the call
+    /// that was given it.
     #[test]
-    fn test_unbatch_element_interface() {
+    fn unbatch_as_a_transform_answers_every_chunk() {
         let mut unbatch = Unbatch::new(2);
 
-        // First call returns first chunk
         let buf = create_test_buffer(&[1, 2, 3, 4], 0);
-        let chunk1 = unbatch.transform(buf).unwrap().into_single().unwrap();
-        assert_eq!(chunk1.as_bytes(), &[1, 2]);
+        let chunks = unbatch.transform(buf).unwrap().into_vec();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].as_bytes(), &[1, 2]);
+        assert_eq!(chunks[1].as_bytes(), &[3, 4]);
 
-        // Subsequent calls return pending chunks before processing new input
         let buf2 = create_test_buffer(&[5, 6], 1);
-        let chunk2 = unbatch.transform(buf2).unwrap().into_single().unwrap();
-        assert_eq!(chunk2.as_bytes(), &[3, 4]); // Still from first buffer
+        let chunks = unbatch.transform(buf2).unwrap().into_vec();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].as_bytes(), &[5, 6]);
     }
 
     #[test]
@@ -589,7 +578,7 @@ mod tests {
                 .into_single();
         }
         // Flush remaining to get the batch
-        let batched = batch.flush().unwrap().unwrap();
+        let batched = batch.take_remaining().unwrap().unwrap();
         assert_eq!(batched.as_bytes(), &original_data);
 
         // Unbatch back

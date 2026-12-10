@@ -46,7 +46,9 @@ fn no_source_file_calls_its_own_code_by_that_word() {
     let banned = [
         ["leg", "acy"].concat(),
         ["backward ", "compat"].concat(),
+        ["backward-", "compat"].concat(),
         ["backwards ", "compat"].concat(),
+        ["backwards-", "compat"].concat(),
         ["#[depre", "cated"].concat(),
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -60,9 +62,9 @@ fn no_source_file_calls_its_own_code_by_that_word() {
 
     let mut hits = Vec::new();
     for file in files {
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
+        // A file that cannot be read is a file that was not checked.
+        let text = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("{} cannot be read: {e}", file.display()));
         for (n, line) in text.lines().enumerate() {
             let lower = line.to_lowercase();
             if banned.iter().any(|b| lower.contains(b.as_str())) {

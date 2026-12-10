@@ -413,7 +413,7 @@ impl RtpJitterBuffer {
     /// Flush any remaining packets from the buffer.
     ///
     /// Returns packets in sequence order, marking gaps as lost.
-    pub fn flush(&mut self) -> Vec<Buffer> {
+    pub fn take_remaining(&mut self) -> Vec<Buffer> {
         let mut output = Vec::new();
 
         while let Some((&seq, _)) = self.buffer.first_key_value() {
@@ -468,7 +468,21 @@ impl Default for RtpJitterBuffer {
 
 impl Transform for RtpJitterBuffer {
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        self.push(buffer).map(Output::from)
+        // Everything this packet released: a late one that fills a gap
+        // frees the run that was waiting behind it, not one packet of it.
+        let Some(first) = self.push(buffer)? else {
+            return Ok(Output::none());
+        };
+        let mut ready = vec![first];
+        while let Some(next) = self.try_output() {
+            ready.push(next);
+        }
+        Ok(Output::from(ready))
+    }
+
+    /// The packets still held back, in order, gaps counted as lost.
+    fn flush(&mut self) -> Result<Output> {
+        Ok(Output::from(self.take_remaining()))
     }
 
     fn name(&self) -> &str {
@@ -582,7 +596,7 @@ impl AsyncJitterBuffer {
     /// Flush remaining packets.
     pub fn flush(&mut self) -> Vec<Buffer> {
         let mut output = std::mem::take(&mut self.output_queue);
-        output.extend(self.inner.flush());
+        output.extend(self.inner.take_remaining());
         output
     }
 }
@@ -624,6 +638,29 @@ mod tests {
 
         let metadata = Metadata::new().with_rtp(rtp);
         Buffer::new(handle, metadata)
+    }
+
+    /// As a `Transform` — which is how a pipeline runs it — nothing it holds
+    /// is lost: every packet that went in comes out of `transform` or of the
+    /// one `flush` at the end of the stream, in sequence order. The trait had
+    /// no `flush`, so what was still held back when the stream ended stayed.
+    #[test]
+    fn as_a_transform_it_gives_back_every_packet() {
+        let mut jb = RtpJitterBuffer::new();
+        let order: [u16; 8] = [0, 1, 3, 2, 5, 4, 6, 7];
+        let mut out = Vec::new();
+        for seq in order {
+            let buffer = create_rtp_buffer(seq, u32::from(seq) * 3000, &[seq as u8]);
+            out.extend(Transform::transform(&mut jb, buffer).unwrap());
+        }
+        out.extend(Transform::flush(&mut jb).unwrap());
+
+        let seqs: Vec<u16> = out.iter().map(|b| b.metadata().rtp.unwrap().seq).collect();
+        assert_eq!(seqs, (0..8).collect::<Vec<u16>>());
+        assert!(
+            Transform::flush(&mut jb).unwrap().is_empty(),
+            "flushed once"
+        );
     }
 
     #[test]
@@ -716,7 +753,7 @@ mod tests {
         assert_eq!(jb.buffer_level(), 5);
 
         // Flush
-        let flushed = jb.flush();
+        let flushed = jb.take_remaining();
         assert_eq!(flushed.len(), 5);
         assert_eq!(jb.buffer_level(), 0);
 
@@ -791,7 +828,7 @@ mod tests {
         let _ = jb.push(create_rtp_buffer(1, 3000, &[1]));
 
         // Flush and verify order
-        let output = jb.flush();
+        let output = jb.take_remaining();
         assert_eq!(output.len(), 3);
 
         for (i, buf) in output.iter().enumerate() {

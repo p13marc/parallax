@@ -4,7 +4,7 @@ The Iced player. Service resolvers (Twitch, YouTube) live here and not in the li
 
 ## Where things are
 
-`src/main.rs` was one 5,450-line file (#453). It keeps the `Player` state, `Message`, `boot`, `handle` (the message switch), `view` and `subscription`; the rest of `impl Player` is in files by what it does — `playback.rs` (open, probe, build, poll, advance, stop), `seeking.rs` (seek, step, live edge, speed), `remote.rs` (MPRIS) — beside `cli.rs` (`Args`, the log filter, `--resolve`), `shortcuts.rs` (the key map and the overlay's table) and `tests.rs`. They are children of the crate root, so they see its private items through `use super::*`; what they define is `pub(super)`.
+`src/main.rs` was one 5,450-line file (#453). It keeps the `Player` state, `Message`, `boot`, `handle` (the message switch), `view` and `subscription`; the rest of `impl Player` is in files by what it does — `playback.rs` (open, probe, build, poll, advance, stop), `seeking.rs` (seek, step, live edge, speed), `remote.rs` (MPRIS) — beside `cli.rs` (`Args`, the log filter, `--resolve`), `shortcuts.rs` (the key map and the overlay's table) and `tests.rs`. They are children of the crate root, so they see its private items through `use super::*`; what one of them defines for another file is `pub(super)` (a few older items are plain `pub`, which means the same in a binary), and a helper only its own file calls is private.
 
 ## Services
 

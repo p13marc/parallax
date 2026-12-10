@@ -33,6 +33,34 @@ RT segments (they carry no events), and a source with an arena and no pool
 is `add_source_with_arena`. `tests/no_second_paths.rs` fails if a source file
 uses the word again.
 
+### Fixed: transforms that handed on one buffer where they had made several, or kept their last (#465)
+
+These were written when a transform could answer one buffer per call, and
+lost data in a pipeline once that limit was the only thing they still obeyed.
+
+- **`Chunk`** handed on the first chunk of each input and dropped the others.
+  It hands on all of them, and the short remainder when the stream ends.
+- **`FlatMap`**, **`Unbatch`** and **`BufferSplit`** paid out one output per
+  call from a queue — and while the queue held anything, the input of that
+  call was dropped unread (`FlatMap`, `BufferSplit`) or its pieces joined a
+  queue that never emptied (`Unbatch`). Each returns everything its input
+  made.
+- **`Batch`**, **`BufferJoin`**, **`BufferConcat`** and **`Debounce`** had a
+  `flush` method of their own that the pipeline never called, so the last
+  short batch, the unjoined remainder and the held buffer stayed inside at the
+  end of the stream. `Transform::flush` gives them up.
+- **`RtpJitterBuffer`** likewise kept what it was still holding back when the
+  stream ended, and released one packet per input even when a late packet
+  freed a run of them.
+
+Removed with it: `FlatMap::next_pending`, which only served the queue.
+
+**Renamed (breaking):** the inherent `flush` of `Chunk`, `Batch`,
+`BufferJoin`, `BufferConcat`, `Debounce` and `RtpJitterBuffer` is
+`take_remaining`. Two methods called `flush` on one type, one inherent and
+one the trait's, is what hid this: a call resolved to whichever was in
+reach.
+
 ### Changed: KLV is in the media crate, reads as well as writes, and matches the standard (#449)
 
 `KlvEncoder`, `StanagMetadataBuilder`, `KlvTag` and `Uls` moved to
