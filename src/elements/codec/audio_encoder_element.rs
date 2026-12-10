@@ -29,12 +29,13 @@
 //! pipeline.add_transform("encoder", element);
 //! ```
 
-use super::audio_traits::{AudioEncoder, AudioPacketSink, AudioSampleFormat, AudioSamplesRef};
+use super::audio_traits::{AudioEncoder, AudioPacketSink, AudioSamplesRef};
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
 use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::{Error, Result};
 use crate::format::MediaFormat;
+use crate::format::SampleFormat;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::{BufferFlags, Metadata};
 
@@ -62,7 +63,7 @@ pub struct AudioEncoderElement<E: AudioEncoder> {
     /// Input channels.
     channels: u32,
     /// Input sample format.
-    format: AudioSampleFormat,
+    format: SampleFormat,
     /// Statistics: frames received.
     frames_in: u64,
     /// Statistics: packets produced.
@@ -226,12 +227,19 @@ impl<E: AudioEncoder> AudioEncoderElement<E> {
     /// * `sample_rate` - Expected input sample rate
     /// * `channels` - Expected input channels
     /// * `format` - Expected input sample format
-    pub fn new(
-        encoder: E,
-        sample_rate: u32,
-        channels: u32,
-        format: AudioSampleFormat,
-    ) -> Result<Self> {
+    ///
+    /// `Err` for a sample format the encoders do not take — anything but
+    /// `S16Le`, `S32Le` and `F32Le`: said here, not at the first buffer.
+    pub fn new(encoder: E, sample_rate: u32, channels: u32, format: SampleFormat) -> Result<Self> {
+        if !matches!(
+            format,
+            SampleFormat::S16Le | SampleFormat::S32Le | SampleFormat::F32Le
+        ) {
+            return Err(crate::error::Error::Config(format!(
+                "audio encoder: {format:?} samples are not taken; convert to S16Le, S32Le or \
+                 F32Le first (audioconvert)"
+            )));
+        }
         // Sized by the executor from link capacity; the slot floor is a
         // generous ceiling for a compressed audio packet (Opus tops out near
         // 4000 bytes).
@@ -262,7 +270,7 @@ impl<E: AudioEncoder> AudioEncoderElement<E> {
 
     /// Create with default S16 format.
     pub fn new_s16(encoder: E, sample_rate: u32, channels: u32) -> Result<Self> {
-        Self::new(encoder, sample_rate, channels, AudioSampleFormat::S16)
+        Self::new(encoder, sample_rate, channels, SampleFormat::S16Le)
     }
 
     /// Get the number of frames received.

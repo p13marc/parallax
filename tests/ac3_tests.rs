@@ -10,7 +10,8 @@
 
 #![cfg(all(feature = "eac3", any(feature = "mkv-demux", feature = "mp4-demux")))]
 
-use parallax::elements::{AudioDecoder, AudioSampleFormat, Eac3Decoder};
+use parallax::elements::{AudioDecoder, Eac3Decoder};
+use parallax::format::SampleFormat;
 use parallax::format::{AudioCodec, MediaFormat};
 
 /// Decode `packets` and check they hold one second of a 440 Hz tone.
@@ -20,7 +21,7 @@ fn assert_tone(packets: &[Vec<u8>], what: &str) {
     let mut left = Vec::new();
     for packet in packets {
         let samples = decoder.decode(packet).unwrap();
-        assert_eq!(samples.format, AudioSampleFormat::S16);
+        assert_eq!(samples.format, SampleFormat::S16Le);
         assert_eq!(samples.sample_rate, 48_000, "{what}");
         assert_eq!(samples.channels, 2, "{what}");
         left.extend(

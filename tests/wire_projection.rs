@@ -244,12 +244,7 @@ fn every_format() -> Vec<(&'static str, Metadata)> {
         out.push(("encoded video, with geometry", m));
     }
 
-    for sample_format in [
-        SampleFormat::S16,
-        SampleFormat::S32,
-        SampleFormat::F32,
-        SampleFormat::U8,
-    ] {
+    for sample_format in SampleFormat::ALL {
         let mut m = base();
         m.format = Some(MediaFormat::AudioRaw(AudioFormat {
             sample_rate: 48000,

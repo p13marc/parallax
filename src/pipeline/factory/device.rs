@@ -116,7 +116,7 @@ fn create_v4l2src(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 
 #[cfg(feature = "alsa")]
 fn alsa_format(props: &Props) -> Result<crate::elements::device::alsa::AlsaFormat> {
-    use crate::elements::device::alsa::{AlsaFormat, AlsaSampleFormat};
+    use crate::elements::device::alsa::AlsaFormat;
 
     let mut format = AlsaFormat::default();
     if let Some(rate) = props.get_u32("rate")? {
@@ -125,15 +125,7 @@ fn alsa_format(props: &Props) -> Result<crate::elements::device::alsa::AlsaForma
     if let Some(ch) = props.get_u32("channels")? {
         format.channels = ch;
     }
-    if let Some(fmt) = props.get_enum(
-        "format",
-        &[
-            ("s16", AlsaSampleFormat::S16LE),
-            ("s32", AlsaSampleFormat::S32LE),
-            ("f32", AlsaSampleFormat::F32LE),
-            ("u8", AlsaSampleFormat::U8),
-        ],
-    )? {
+    if let Some(fmt) = props.get_enum("format", super::SAMPLE_FORMATS)? {
         format.format = fmt;
     }
     if let Some(n) = props.get_u32("buffer-frames")? {
@@ -221,15 +213,7 @@ fn create_pipewiresink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     // which fixes the caps and covers undeclared payloads.
     let rate = props.get_u32("rate")?;
     let channels = props.get_u32("channels")?;
-    let format = props.get_enum(
-        "format",
-        &[
-            ("s16", SampleFormat::S16),
-            ("s32", SampleFormat::S32),
-            ("f32", SampleFormat::F32),
-            ("u8", SampleFormat::U8),
-        ],
-    )?;
+    let format = props.get_enum("format", super::SAMPLE_FORMATS)?;
     if rate.is_some() || channels.is_some() || format.is_some() {
         let channels = match channels {
             Some(ch) => u16::try_from(ch).map_err(|_| {
@@ -240,7 +224,7 @@ fn create_pipewiresink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
         sink = sink.with_format(AudioFormat::new(
             rate.unwrap_or(48_000),
             channels,
-            format.unwrap_or(SampleFormat::S16),
+            format.unwrap_or(SampleFormat::S16Le),
         ));
     }
     Ok(DynAsyncElement::new_box(AsyncSinkAdapter::new(sink)))

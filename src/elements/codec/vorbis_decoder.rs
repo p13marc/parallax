@@ -8,8 +8,9 @@
 //! [`MkvDemux`]: crate::elements::demux::MkvDemux
 //! [`SymphoniaDecoder`]: crate::elements::codec::SymphoniaDecoder
 
-use super::audio_traits::{AudioDecoder, AudioSampleFormat, AudioSamples};
+use super::audio_traits::{AudioDecoder, AudioSamples};
 use crate::error::{Error, Result};
+use crate::format::SampleFormat;
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_VORBIS;
 use symphonia::core::codecs::audio::{
@@ -128,7 +129,7 @@ impl AudioDecoder for VorbisDecoder {
 
         Ok(AudioSamples {
             data,
-            format: AudioSampleFormat::F32,
+            format: SampleFormat::F32Le,
             channels: self.channels,
             sample_rate: self.sample_rate,
             samples_per_channel: frames,
@@ -155,8 +156,8 @@ impl AudioDecoder for VorbisDecoder {
         self.channels
     }
 
-    fn output_format(&self) -> AudioSampleFormat {
-        AudioSampleFormat::F32
+    fn output_format(&self) -> SampleFormat {
+        SampleFormat::F32Le
     }
 
     fn recycle(&mut self, mut data: Vec<u8>) {

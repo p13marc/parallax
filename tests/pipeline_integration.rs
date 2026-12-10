@@ -936,7 +936,8 @@ fn test_plugin_abi_version() {
     // 18: AsyncElementDyn::take_pending (#463) — a transform's further
     //     outputs for one input
     // 19: AsyncElementDyn::as_sync_element removed (#452) — a slot gone
-    assert_eq!(PARALLAX_ABI_VERSION, 19);
+    // 20: SampleFormat grew byte-order and 64-bit variants (#462) — by value
+    assert_eq!(PARALLAX_ABI_VERSION, 20);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.

@@ -25,28 +25,7 @@
 //! ```
 
 use crate::error::Result;
-
-/// Sample format for audio data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum AudioSampleFormat {
-    /// 16-bit signed integer (little-endian).
-    #[default]
-    S16,
-    /// 32-bit signed integer (little-endian).
-    S32,
-    /// 32-bit float.
-    F32,
-}
-
-impl AudioSampleFormat {
-    /// Bytes per sample.
-    pub fn bytes_per_sample(&self) -> usize {
-        match self {
-            Self::S16 => 2,
-            Self::S32 | Self::F32 => 4,
-        }
-    }
-}
+use crate::format::SampleFormat;
 
 /// Audio samples container for codec input/output.
 ///
@@ -56,7 +35,7 @@ pub struct AudioSamples {
     /// Raw sample data (interleaved).
     pub data: Vec<u8>,
     /// Sample format.
-    pub format: AudioSampleFormat,
+    pub format: SampleFormat,
     /// Number of channels (1 = mono, 2 = stereo).
     pub channels: u32,
     /// Sample rate in Hz.
@@ -71,7 +50,7 @@ impl AudioSamples {
     /// Create new audio samples container.
     pub fn new(
         data: Vec<u8>,
-        format: AudioSampleFormat,
+        format: SampleFormat,
         channels: u32,
         sample_rate: u32,
         samples_per_channel: usize,
@@ -92,7 +71,7 @@ impl AudioSamples {
         let bytes: Vec<u8> = data.iter().flat_map(|s| s.to_le_bytes()).collect();
         Self::new(
             bytes,
-            AudioSampleFormat::S16,
+            SampleFormat::S16Le,
             channels,
             sample_rate,
             samples_per_channel,
@@ -105,7 +84,7 @@ impl AudioSamples {
         let bytes: Vec<u8> = data.iter().flat_map(|s| s.to_le_bytes()).collect();
         Self::new(
             bytes,
-            AudioSampleFormat::F32,
+            SampleFormat::F32Le,
             channels,
             sample_rate,
             samples_per_channel,
@@ -154,7 +133,7 @@ pub struct AudioSamplesRef<'a> {
     /// Raw sample data (interleaved), borrowed from the producer.
     pub data: &'a [u8],
     /// Sample format.
-    pub format: AudioSampleFormat,
+    pub format: SampleFormat,
     /// Number of channels (1 = mono, 2 = stereo).
     pub channels: u32,
     /// Sample rate in Hz.
@@ -168,7 +147,7 @@ pub struct AudioSamplesRef<'a> {
 impl<'a> AudioSamplesRef<'a> {
     /// Get samples as S16 slice (only valid if format is S16).
     pub fn as_s16(&self) -> Option<&'a [i16]> {
-        if self.format != AudioSampleFormat::S16 {
+        if self.format != SampleFormat::S16Le {
             return None;
         }
         // SAFETY: data is aligned and was created from i16 values
@@ -179,7 +158,7 @@ impl<'a> AudioSamplesRef<'a> {
 
     /// Get samples as F32 slice (only valid if format is F32).
     pub fn as_f32(&self) -> Option<&'a [f32]> {
-        if self.format != AudioSampleFormat::F32 {
+        if self.format != SampleFormat::F32Le {
             return None;
         }
         // SAFETY: data is aligned and was created from f32 values
@@ -419,26 +398,31 @@ impl S16Frames {
     /// Take in `samples`, as S16.
     pub(crate) fn push(&mut self, samples: AudioSamplesRef<'_>) -> Result<()> {
         match samples.format {
-            AudioSampleFormat::S16 => {
+            SampleFormat::S16Le => {
                 let s16 = samples.as_s16().ok_or_else(|| {
                     crate::error::Error::Element("Failed to get S16 samples".to_string())
                 })?;
                 self.pending.extend_from_slice(s16);
             }
-            AudioSampleFormat::F32 => {
+            SampleFormat::F32Le => {
                 let f32s = samples.as_f32().ok_or_else(|| {
                     crate::error::Error::Element("Failed to get F32 samples".to_string())
                 })?;
                 self.pending
                     .extend(f32s.iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
             }
-            AudioSampleFormat::S32 => {
+            SampleFormat::S32Le => {
                 let (words, _) = samples.data.as_chunks::<4>();
                 self.pending.extend(
                     words
                         .iter()
                         .map(|bytes| (i32::from_le_bytes(*bytes) >> 16) as i16),
                 );
+            }
+            other => {
+                return Err(crate::error::Error::Element(format!(
+                    "audio encoder: {other:?} samples are not taken; convert to S16Le, S32Le or F32Le first"
+                )));
             }
         }
         Ok(())
@@ -518,7 +502,7 @@ pub trait AudioDecoder: Send {
     fn output_channels(&self) -> u32;
 
     /// Get the output sample format.
-    fn output_format(&self) -> AudioSampleFormat;
+    fn output_format(&self) -> SampleFormat;
 
     /// Hand a spent output buffer back for reuse.
     ///
@@ -552,9 +536,9 @@ mod tests {
 
     #[test]
     fn test_sample_format_bytes() {
-        assert_eq!(AudioSampleFormat::S16.bytes_per_sample(), 2);
-        assert_eq!(AudioSampleFormat::S32.bytes_per_sample(), 4);
-        assert_eq!(AudioSampleFormat::F32.bytes_per_sample(), 4);
+        assert_eq!(SampleFormat::S16Le.bytes_per_sample(), 2);
+        assert_eq!(SampleFormat::S32Le.bytes_per_sample(), 4);
+        assert_eq!(SampleFormat::F32Le.bytes_per_sample(), 4);
     }
 
     #[test]
@@ -565,7 +549,7 @@ mod tests {
         assert_eq!(samples.channels, 2);
         assert_eq!(samples.sample_rate, 48000);
         assert_eq!(samples.samples_per_channel, 3);
-        assert_eq!(samples.format, AudioSampleFormat::S16);
+        assert_eq!(samples.format, SampleFormat::S16Le);
         assert_eq!(samples.data.len(), 12); // 6 samples * 2 bytes
     }
 
@@ -577,7 +561,7 @@ mod tests {
         assert_eq!(samples.channels, 2);
         assert_eq!(samples.sample_rate, 44100);
         assert_eq!(samples.samples_per_channel, 2);
-        assert_eq!(samples.format, AudioSampleFormat::F32);
+        assert_eq!(samples.format, SampleFormat::F32Le);
         assert_eq!(samples.data.len(), 16); // 4 samples * 4 bytes
     }
 
@@ -595,7 +579,7 @@ mod tests {
         // 48000 samples at 48000 Hz = 1 second = 1_000_000_000 ns
         let samples = AudioSamples::new(
             vec![0; 48000 * 2 * 2], // 48000 samples * 2 channels * 2 bytes
-            AudioSampleFormat::S16,
+            SampleFormat::S16Le,
             2,
             48000,
             48000,
@@ -607,7 +591,7 @@ mod tests {
     fn test_audio_samples_frame_size() {
         let samples = AudioSamples::new(
             vec![0; 1920 * 2 * 2], // 1920 samples * 2 channels * 2 bytes
-            AudioSampleFormat::S16,
+            SampleFormat::S16Le,
             2,
             48000,
             1920, // 40ms at 48kHz

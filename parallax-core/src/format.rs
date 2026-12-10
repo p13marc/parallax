@@ -1336,19 +1336,19 @@ impl AudioFormat {
     }
 
     /// CD quality: 44100 Hz, stereo, 16-bit signed.
-    pub const CD_QUALITY: Self = Self::new(44100, 2, SampleFormat::S16);
+    pub const CD_QUALITY: Self = Self::new(44100, 2, SampleFormat::S16Le);
 
     /// DVD quality: 48000 Hz, stereo, 16-bit signed.
-    pub const DVD_QUALITY: Self = Self::new(48000, 2, SampleFormat::S16);
+    pub const DVD_QUALITY: Self = Self::new(48000, 2, SampleFormat::S16Le);
 
     /// Get bytes per sample (for one channel).
     pub const fn bytes_per_sample(&self) -> usize {
-        self.sample_format.bytes()
+        self.sample_format.bytes_per_sample()
     }
 
     /// Get bytes per frame (all channels for one sample time).
     pub const fn bytes_per_frame(&self) -> usize {
-        self.sample_format.bytes() * self.channels as usize
+        self.sample_format.bytes_per_sample() * self.channels as usize
     }
 
     /// Get a typical buffer size for this audio format.
@@ -1362,29 +1362,83 @@ impl AudioFormat {
     }
 }
 
-/// Audio sample formats.
+/// Audio sample formats: the sample type and its byte order.
+///
+/// One vocabulary for caps, `Metadata.format`, the wire, the converters and
+/// the codecs (#462). Byte order is part of the name because it is part of
+/// the bytes: a format that travels between machines cannot mean "whatever
+/// this one uses". Every producer in the tree makes little-endian samples;
+/// the big-endian variants exist for what arrives from outside (network
+/// PCM, some containers) and are what `AudioConvert` reads and writes.
+///
+/// The first four keep the discriminants — and so the wire codes — they had
+/// when the enum carried no byte order and meant little-endian in practice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum SampleFormat {
-    /// Signed 16-bit integer (most common).
+    /// Signed 16-bit integer, little-endian (most common).
     #[default]
-    S16 = 0,
-    /// Signed 32-bit integer.
-    S32,
-    /// 32-bit floating point.
-    F32,
-    /// Unsigned 8-bit integer.
+    S16Le = 0,
+    /// Signed 32-bit integer, little-endian.
+    S32Le,
+    /// 32-bit floating point (-1.0 to 1.0), little-endian.
+    F32Le,
+    /// Unsigned 8-bit integer (0-255, centre at 128).
     U8,
+    /// Signed 16-bit integer, big-endian.
+    S16Be,
+    /// Signed 32-bit integer, big-endian.
+    S32Be,
+    /// 32-bit floating point, big-endian.
+    F32Be,
+    /// 64-bit floating point (-1.0 to 1.0), little-endian.
+    F64Le,
+    /// 64-bit floating point, big-endian.
+    F64Be,
 }
 
 impl SampleFormat {
-    /// Get bytes per sample.
-    pub const fn bytes(&self) -> usize {
+    /// Every variant, in wire-code order.
+    pub const ALL: [SampleFormat; 9] = [
+        Self::S16Le,
+        Self::S32Le,
+        Self::F32Le,
+        Self::U8,
+        Self::S16Be,
+        Self::S32Be,
+        Self::F32Be,
+        Self::F64Le,
+        Self::F64Be,
+    ];
+
+    /// Bytes per sample.
+    pub const fn bytes_per_sample(&self) -> usize {
         match self {
-            Self::S16 => 2,
-            Self::S32 | Self::F32 => 4,
             Self::U8 => 1,
+            Self::S16Le | Self::S16Be => 2,
+            Self::S32Le | Self::S32Be | Self::F32Le | Self::F32Be => 4,
+            Self::F64Le | Self::F64Be => 8,
         }
+    }
+
+    /// Whether the samples are little-endian (`U8` has no byte order and
+    /// answers yes).
+    pub const fn is_little_endian(&self) -> bool {
+        !matches!(self, Self::S16Be | Self::S32Be | Self::F32Be | Self::F64Be)
+    }
+
+    /// The byte that, repeated, is digital silence: zero for the signed and
+    /// float formats; `U8` is offset-binary, so its zero point is mid-scale.
+    pub const fn silence_byte(&self) -> u8 {
+        match self {
+            Self::U8 => 0x80,
+            _ => 0,
+        }
+    }
+
+    /// Whether the samples are floating point.
+    pub const fn is_float(&self) -> bool {
+        matches!(self, Self::F32Le | Self::F32Be | Self::F64Le | Self::F64Be)
     }
 }
 
@@ -1928,7 +1982,7 @@ impl AudioFormatCaps {
     /// Create caps for S16 audio (most common format).
     pub fn s16() -> Self {
         Self {
-            sample_format: CapsValue::Fixed(SampleFormat::S16),
+            sample_format: CapsValue::Fixed(SampleFormat::S16Le),
             ..Self::any()
         }
     }
@@ -1936,7 +1990,7 @@ impl AudioFormatCaps {
     /// Create caps for F32 audio (common for processing).
     pub fn f32() -> Self {
         Self {
-            sample_format: CapsValue::Fixed(SampleFormat::F32),
+            sample_format: CapsValue::Fixed(SampleFormat::F32Le),
             ..Self::any()
         }
     }
@@ -2009,7 +2063,7 @@ impl AudioFormatCaps {
         AudioFormat {
             sample_rate: self.sample_rate.fixate_with_default(48000),
             channels: self.channels.fixate_with_default(2),
-            sample_format: self.sample_format.fixate_with_default(SampleFormat::S16),
+            sample_format: self.sample_format.fixate_with_default(SampleFormat::S16Le),
         }
     }
 
@@ -2901,7 +2955,7 @@ impl Caps {
     /// ```rust
     /// use parallax_core::format::{Caps, SampleFormat};
     ///
-    /// let caps = Caps::audio_raw(48000, 2, SampleFormat::F32);
+    /// let caps = Caps::audio_raw(48000, 2, SampleFormat::F32Le);
     /// assert!(!caps.is_any());
     /// ```
     pub fn audio_raw(sample_rate: u32, channels: u16, format: SampleFormat) -> Self {
@@ -3003,6 +3057,31 @@ impl From<MediaFormat> for Caps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SampleFormat::ALL` is every variant, in wire-code order, and the
+    /// properties agree with the names.
+    #[test]
+    fn sample_formats_say_what_their_names_say() {
+        for (code, format) in SampleFormat::ALL.into_iter().enumerate() {
+            assert_eq!(format as usize, code, "{format:?}");
+            assert_eq!(
+                crate::wire::codes::sample_format_to_code(format) as usize,
+                code
+            );
+            let name = format!("{format:?}");
+            assert_eq!(format.is_little_endian(), !name.ends_with("Be"), "{name}");
+            assert_eq!(format.is_float(), name.starts_with('F'), "{name}");
+            let bits: usize = name
+                .trim_start_matches(['U', 'S', 'F'])
+                .trim_end_matches(['L', 'B', 'e'])
+                .parse()
+                .unwrap();
+            assert_eq!(format.bytes_per_sample() * 8, bits, "{name}");
+        }
+        assert_eq!(SampleFormat::U8.silence_byte(), 0x80);
+        assert_eq!(SampleFormat::S16Be.silence_byte(), 0);
+        assert_eq!(SampleFormat::default(), SampleFormat::S16Le);
+    }
 
     #[test]
     fn test_video_format() {
@@ -3431,13 +3510,13 @@ mod tests {
         let b = AudioFormatCaps {
             sample_rate: CapsValue::Fixed(48000),
             channels: CapsValue::Fixed(2),
-            sample_format: CapsValue::Fixed(SampleFormat::S16),
+            sample_format: CapsValue::Fixed(SampleFormat::S16Le),
         };
 
         let result = a.intersect(&b).unwrap();
         assert_eq!(result.sample_rate, CapsValue::Fixed(48000));
         assert_eq!(result.channels, CapsValue::Fixed(2));
-        assert_eq!(result.sample_format, CapsValue::Fixed(SampleFormat::S16));
+        assert_eq!(result.sample_format, CapsValue::Fixed(SampleFormat::S16Le));
     }
 
     // ========================================================================

@@ -168,20 +168,30 @@ pub fn pixel_format_from_code(code: u8) -> Option<PixelFormat> {
 /// Stable wire code for a [`SampleFormat`].
 pub fn sample_format_to_code(format: SampleFormat) -> u8 {
     match format {
-        SampleFormat::S16 => 0,
-        SampleFormat::S32 => 1,
-        SampleFormat::F32 => 2,
+        SampleFormat::S16Le => 0,
+        SampleFormat::S32Le => 1,
+        SampleFormat::F32Le => 2,
         SampleFormat::U8 => 3,
+        SampleFormat::S16Be => 4,
+        SampleFormat::S32Be => 5,
+        SampleFormat::F32Be => 6,
+        SampleFormat::F64Le => 7,
+        SampleFormat::F64Be => 8,
     }
 }
 
 /// [`SampleFormat`] for a stable wire code.
 pub fn sample_format_from_code(code: u8) -> Option<SampleFormat> {
     Some(match code {
-        0 => SampleFormat::S16,
-        1 => SampleFormat::S32,
-        2 => SampleFormat::F32,
+        0 => SampleFormat::S16Le,
+        1 => SampleFormat::S32Le,
+        2 => SampleFormat::F32Le,
         3 => SampleFormat::U8,
+        4 => SampleFormat::S16Be,
+        5 => SampleFormat::S32Be,
+        6 => SampleFormat::F32Be,
+        7 => SampleFormat::F64Le,
+        8 => SampleFormat::F64Be,
         _ => return None,
     })
 }
@@ -416,7 +426,17 @@ mod tests {
             assert_eq!(pixel_format_from_code(code), Some(format));
         }
 
-        for (format, code) in [(S::S16, 0), (S::S32, 1), (S::F32, 2), (S::U8, 3)] {
+        for (format, code) in [
+            (S::S16Le, 0),
+            (S::S32Le, 1),
+            (S::F32Le, 2),
+            (S::U8, 3),
+            (S::S16Be, 4),
+            (S::S32Be, 5),
+            (S::F32Be, 6),
+            (S::F64Le, 7),
+            (S::F64Be, 8),
+        ] {
             assert_eq!(sample_format_to_code(format), code, "{format:?}");
             assert_eq!(sample_format_from_code(code), Some(format));
         }

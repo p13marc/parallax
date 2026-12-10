@@ -40,6 +40,28 @@ use crate::plugin::PluginRegistry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The names a `format=` property takes for a sample format, for every
+/// element that has one. The short names mean little-endian.
+#[allow(dead_code)] // each user is behind its own feature
+pub(crate) const SAMPLE_FORMATS: &[(&str, crate::format::SampleFormat)] = {
+    use crate::format::SampleFormat as F;
+    &[
+        ("u8", F::U8),
+        ("s16", F::S16Le),
+        ("s16le", F::S16Le),
+        ("s16be", F::S16Be),
+        ("s32", F::S32Le),
+        ("s32le", F::S32Le),
+        ("s32be", F::S32Be),
+        ("f32", F::F32Le),
+        ("f32le", F::F32Le),
+        ("f32be", F::F32Be),
+        ("f64", F::F64Le),
+        ("f64le", F::F64Le),
+        ("f64be", F::F64Be),
+    ]
+};
+
 /// A synchronous element constructor.
 pub type SyncConstructor = fn(&Props) -> Result<Box<DynAsyncElement<'static>>>;
 

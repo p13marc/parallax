@@ -17,6 +17,8 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// bump is not a compatibility inconvenience — it is undefined behaviour.
 ///
 /// History:
+/// - **20**: `SampleFormat` grew the byte-order and 64-bit variants (#462)
+///   — by value inside `MediaFormat` and caps, the #279 reason.
 /// - **19**: `AsyncElementDyn::as_sync_element` is gone (#452) — a vtable
 ///   slot removed, with `SyncElement` and the `Element` trait it served. The
 ///   RT thread calls `process_inline`.
@@ -73,7 +75,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// - **3**: `AsyncElementDyn::process_demux` (demuxer routing).
 /// - **2**: `AsyncElementDyn::set_output_budget` (executor-sized output arenas).
 /// - **1**: initial hand-rolled `#[repr(C)]` descriptor ABI.
-pub const PARALLAX_ABI_VERSION: u32 = 19;
+pub const PARALLAX_ABI_VERSION: u32 = 20;
 
 /// Function pointer type for creating element instances.
 ///
@@ -450,8 +452,8 @@ mod tests {
         // arm on MediaFormat/FormatCaps (#279). 15: ExecutionHints lost its
         // isolation fields (#322). 16: the muxer pad slots (#351). 17:
         // AudioCodec::Flac (#323). 18: take_pending (#463). 19: as_sync_element
-        // is gone (#452).
-        assert_eq!(PARALLAX_ABI_VERSION, 19);
+        // is gone (#452). 20: SampleFormat's byte-order variants (#462).
+        assert_eq!(PARALLAX_ABI_VERSION, 20);
     }
 
     #[test]

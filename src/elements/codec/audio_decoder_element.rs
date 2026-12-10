@@ -111,15 +111,10 @@ impl<D: AudioDecoder> AudioDecoderElement<D> {
 /// The in-band description of decoded PCM, from the decoder's own account of
 /// what it produced.
 fn pcm_media_format(samples: &AudioSamples) -> crate::format::MediaFormat {
-    use super::audio_traits::AudioSampleFormat;
     crate::format::MediaFormat::AudioRaw(crate::format::AudioFormat::new(
         samples.sample_rate,
         samples.channels as u16,
-        match samples.format {
-            AudioSampleFormat::S16 => crate::format::SampleFormat::S16,
-            AudioSampleFormat::S32 => crate::format::SampleFormat::S32,
-            AudioSampleFormat::F32 => crate::format::SampleFormat::F32,
-        },
+        samples.format,
     ))
 }
 
@@ -280,9 +275,9 @@ impl<D: AudioDecoder> std::fmt::Debug for AudioDecoderElement<D> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::audio_traits::AudioSampleFormat;
     use super::*;
     use crate::event::Event;
+    use crate::format::SampleFormat;
     use crate::metadata::Metadata;
 
     /// A decoder whose whole job is to report what the wrapper did to it:
@@ -300,7 +295,7 @@ mod tests {
     fn frame() -> AudioSamples {
         AudioSamples {
             data: vec![0u8; FRAMES * 2 * 2],
-            format: AudioSampleFormat::S16,
+            format: SampleFormat::S16Le,
             channels: 2,
             sample_rate: RATE,
             samples_per_channel: FRAMES,
@@ -329,8 +324,8 @@ mod tests {
         fn output_channels(&self) -> u32 {
             2
         }
-        fn output_format(&self) -> AudioSampleFormat {
-            AudioSampleFormat::S16
+        fn output_format(&self) -> SampleFormat {
+            SampleFormat::S16Le
         }
     }
 

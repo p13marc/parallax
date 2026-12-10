@@ -23,10 +23,9 @@ use parallax::elements::streaming::HlsSrcHandle;
 use parallax::elements::streaming::m3u8::Container;
 use parallax::elements::transform::{AudioConform, AudioDownmix, VideoConvertElement};
 use parallax::elements::{
-    AacDecoder, AlsaFormat, AlsaSampleFormat, AlsaSink, AppVideoSink, AudioDecoderElement,
-    Dav1dDecoder, Eac3Decoder, FileSrc, Gain, GainControl, H264Decoder, MkvCodec, MkvDemux,
-    MkvTrackType, Mp4Codec, Mp4Demux, Mp4DemuxSource, Mp4TrackType, OpusDecoder, TsDemux,
-    TsDemuxElement, VorbisDecoder, VpxDecoder,
+    AacDecoder, AlsaFormat, AlsaSink, AppVideoSink, AudioDecoderElement, Dav1dDecoder, Eac3Decoder,
+    FileSrc, Gain, GainControl, H264Decoder, MkvCodec, MkvDemux, MkvTrackType, Mp4Codec, Mp4Demux,
+    Mp4DemuxSource, Mp4TrackType, OpusDecoder, TsDemux, TsDemuxElement, VorbisDecoder, VpxDecoder,
 };
 use parallax::elements::{FMp4Demux, FlacDecoder, Mp3Decoder, Mp4Track};
 use parallax::format::{AudioFormat, SampleFormat};
@@ -717,7 +716,7 @@ fn audio_branch(
             match AacDecoder::from_asc(asc) {
                 Ok(d) => (
                     AudioDec::Aac(AudioDecoderElement::new(d)),
-                    AlsaSampleFormat::F32LE,
+                    SampleFormat::F32Le,
                 ),
                 Err(e) => {
                     return Err(format!(
@@ -733,7 +732,7 @@ fn audio_branch(
         // says otherwise.
         AudioCodecKind::AacAdts => (
             AudioDec::Aac(AudioDecoderElement::new(AacDecoder::adts())),
-            AlsaSampleFormat::F32LE,
+            SampleFormat::F32Le,
         ),
         AudioCodecKind::Opus => {
             // Opus always decodes at 48 kHz; the track's declared rate is the
@@ -741,7 +740,7 @@ fn audio_branch(
             match OpusDecoder::new(48_000, stream.channels) {
                 Ok(d) => (
                     AudioDec::Opus(AudioDecoderElement::new(d)),
-                    AlsaSampleFormat::S16LE,
+                    SampleFormat::S16Le,
                 ),
                 Err(e) => {
                     return Err(format!(
@@ -759,7 +758,7 @@ fn audio_branch(
             match VorbisDecoder::from_codec_private(private) {
                 Ok(d) => (
                     AudioDec::Vorbis(AudioDecoderElement::new(d)),
-                    AlsaSampleFormat::F32LE,
+                    SampleFormat::F32Le,
                 ),
                 Err(e) => {
                     return Err(format!(
@@ -775,7 +774,7 @@ fn audio_branch(
             match Eac3Decoder::stereo(stream.sample_rate) {
                 Ok(d) => (
                     AudioDec::Eac3(AudioDecoderElement::new(d)),
-                    AlsaSampleFormat::S16LE,
+                    SampleFormat::S16Le,
                 ),
                 Err(e) => {
                     return Err(format!(
@@ -789,7 +788,7 @@ fn audio_branch(
         // container's word for them, held to by `AudioConform`.
         AudioCodecKind::Mp3 => (
             AudioDec::Mp3(AudioDecoderElement::new(Mp3Decoder::new())),
-            AlsaSampleFormat::F32LE,
+            SampleFormat::F32Le,
         ),
         AudioCodecKind::Flac => {
             let private = stream
@@ -799,7 +798,7 @@ fn audio_branch(
             match FlacDecoder::from_codec_private(private) {
                 Ok(d) => (
                     AudioDec::Flac(AudioDecoderElement::new(d)),
-                    AlsaSampleFormat::F32LE,
+                    SampleFormat::F32Le,
                 ),
                 Err(e) => {
                     return Err(format!(
@@ -1134,7 +1133,7 @@ impl Engine {
                 .as_ref()
                 .filter(|a| a.codec == AudioCodecKind::AacAdts)
                 .map(|a| {
-                    AudioFormat::new(a.sample_rate, a.channels.min(2) as u16, SampleFormat::F32)
+                    AudioFormat::new(a.sample_rate, a.channels.min(2) as u16, SampleFormat::F32Le)
                 })
                 .map(|target| pipeline.add_transform("aconform", AudioConform::new(target)));
             // Format-aware software volume: it reads each buffer's AudioRaw

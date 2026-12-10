@@ -865,7 +865,7 @@ mod tests {
             MediaFormat::AudioRaw(AudioFormat {
                 sample_rate: 48_000,
                 channels: 2,
-                sample_format: SampleFormat::F32,
+                sample_format: SampleFormat::F32Le,
             }),
             MediaFormat::Audio(AudioCodec::Eac3),
             MediaFormat::Rtp(RtpFormat {

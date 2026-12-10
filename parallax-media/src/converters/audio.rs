@@ -4,61 +4,7 @@
 
 use crate::error::{Error, Result};
 
-/// Audio sample format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SampleFormat {
-    /// Unsigned 8-bit (0-255, center at 128)
-    U8,
-    /// Signed 16-bit little-endian
-    S16Le,
-    /// Signed 16-bit big-endian
-    S16Be,
-    /// Signed 32-bit little-endian
-    S32Le,
-    /// Signed 32-bit big-endian
-    S32Be,
-    /// 32-bit float (-1.0 to 1.0)
-    F32Le,
-    /// 32-bit float big-endian
-    F32Be,
-    /// 64-bit float (-1.0 to 1.0)
-    F64Le,
-    /// 64-bit float big-endian
-    F64Be,
-}
-
-impl SampleFormat {
-    /// Get the number of bytes per sample.
-    pub fn bytes_per_sample(&self) -> usize {
-        match self {
-            SampleFormat::U8 => 1,
-            SampleFormat::S16Le | SampleFormat::S16Be => 2,
-            SampleFormat::S32Le | SampleFormat::S32Be => 4,
-            SampleFormat::F32Le | SampleFormat::F32Be => 4,
-            SampleFormat::F64Le | SampleFormat::F64Be => 8,
-        }
-    }
-
-    /// Returns true if this format is little-endian.
-    pub fn is_little_endian(&self) -> bool {
-        matches!(
-            self,
-            SampleFormat::U8
-                | SampleFormat::S16Le
-                | SampleFormat::S32Le
-                | SampleFormat::F32Le
-                | SampleFormat::F64Le
-        )
-    }
-
-    /// Returns true if this format uses floating point.
-    pub fn is_float(&self) -> bool {
-        matches!(
-            self,
-            SampleFormat::F32Le | SampleFormat::F32Be | SampleFormat::F64Le | SampleFormat::F64Be
-        )
-    }
-}
+pub use parallax_core::format::SampleFormat;
 
 /// Audio channel layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

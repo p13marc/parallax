@@ -27,7 +27,7 @@ use super::converters::{
 use crate::buffer::Buffer;
 use crate::element::{Output, Transform};
 use crate::error::Result;
-use crate::format::{FormatCaps, SampleFormat};
+use crate::format::FormatCaps;
 use crate::memory::MemoryType;
 use std::sync::Arc;
 
@@ -265,17 +265,6 @@ fn target_geometry(request: &ConversionRequest) -> Option<(u32, u32)> {
     Some((caps.width.fixate()?, caps.height.fixate()?))
 }
 
-/// Map the caps-level sample format onto the converter engine's.
-fn engine_sample_format(format: SampleFormat) -> crate::converters::SampleFormat {
-    use crate::converters::SampleFormat as Engine;
-    match format {
-        SampleFormat::U8 => Engine::U8,
-        SampleFormat::S16 => Engine::S16Le,
-        SampleFormat::S32 => Engine::S32Le,
-        SampleFormat::F32 => Engine::F32Le,
-    }
-}
-
 // ============================================================================
 // Registry builder
 // ============================================================================
@@ -337,11 +326,11 @@ pub fn builtin_registry() -> ConverterRegistry {
             if let FormatCaps::AudioRaw(caps) = &request.input
                 && let Some(format) = caps.sample_format.fixate()
             {
-                element = element.with_input_format(engine_sample_format(format));
+                element = element.with_input_format(format);
             }
             if let FormatCaps::AudioRaw(caps) = &request.output {
                 if let Some(format) = caps.sample_format.fixate() {
-                    element = element.with_output_format(engine_sample_format(format));
+                    element = element.with_output_format(format);
                 }
                 if let Some(channels) = caps.channels.fixate() {
                     element = element.with_channels(u32::from(channels));

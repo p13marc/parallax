@@ -726,7 +726,8 @@ mod mp4_roundtrip_tests {
     #[test]
     fn test_asc_from_demuxer_initializes_streaming_aac_decoder() {
         use parallax::elements::AacDecoder;
-        use parallax::elements::codec::{AudioDecoder, AudioSampleFormat};
+        use parallax::elements::codec::AudioDecoder;
+        use parallax::format::SampleFormat;
 
         let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default())
             .expect("Should create muxer");
@@ -764,7 +765,7 @@ mod mp4_roundtrip_tests {
             let pcm = decoder.decode(sample.buffer.as_bytes()).unwrap();
             assert_eq!(pcm.sample_rate, 48000);
             assert_eq!(pcm.channels, 1);
-            assert_eq!(pcm.format, AudioSampleFormat::F32);
+            assert_eq!(pcm.format, SampleFormat::F32Le);
             assert_eq!(pcm.samples_per_channel, 1024);
             frames += 1;
         }
@@ -819,7 +820,7 @@ mod mp4_roundtrip_tests {
             };
             assert_eq!(format.sample_rate, 48000);
             assert_eq!(format.channels, 1);
-            assert_eq!(format.sample_format, SampleFormat::F32);
+            assert_eq!(format.sample_format, SampleFormat::F32Le);
             assert_eq!(out.len(), 1024 * 4, "one silent mono f32 frame");
             seen += 1;
         }

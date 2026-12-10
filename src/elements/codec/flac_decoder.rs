@@ -8,8 +8,9 @@
 //!
 //! [`SymphoniaDecoder`]: crate::elements::codec::SymphoniaDecoder
 
-use super::audio_traits::{AudioDecoder, AudioSampleFormat, AudioSamples};
+use super::audio_traits::{AudioDecoder, AudioSamples};
 use crate::error::{Error, Result};
+use crate::format::SampleFormat;
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_FLAC;
 use symphonia::core::codecs::audio::{
@@ -133,7 +134,7 @@ impl AudioDecoder for FlacDecoder {
 
         Ok(AudioSamples {
             data,
-            format: AudioSampleFormat::F32,
+            format: SampleFormat::F32Le,
             channels: self.channels,
             sample_rate: self.sample_rate,
             samples_per_channel: frames,
@@ -158,8 +159,8 @@ impl AudioDecoder for FlacDecoder {
         self.channels
     }
 
-    fn output_format(&self) -> AudioSampleFormat {
-        AudioSampleFormat::F32
+    fn output_format(&self) -> SampleFormat {
+        SampleFormat::F32Le
     }
 
     fn recycle(&mut self, mut data: Vec<u8>) {

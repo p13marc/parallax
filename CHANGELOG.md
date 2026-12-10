@@ -10,6 +10,36 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed (breaking): one `SampleFormat`, with the byte order in its name (#462)
+
+There were four enums for an audio sample format: `format::SampleFormat`
+(four variants, byte order unstated), `converters::audio::SampleFormat`
+(nine, stated), the codec traits' `AudioSampleFormat` (three) and
+`AlsaSampleFormat` (four), with private functions mapping between them —
+one of which answered `S16` for big-endian input.
+
+`format::SampleFormat` is now the nine-variant one and the only one:
+`U8`, `S16Le`, `S16Be`, `S32Le`, `S32Be`, `F32Le`, `F32Be`, `F64Le`, `F64Be`.
+
+- **Rename:** `SampleFormat::S16` → `S16Le`, `S32` → `S32Le`, `F32` → `F32Le`.
+  `AudioSampleFormat` and `AlsaSampleFormat` are gone; use `SampleFormat`
+  (`AlsaSampleFormat::S16LE` → `SampleFormat::S16Le`, and so on).
+  `converters::SampleFormat` is a re-export of the same type.
+- `SampleFormat::bytes()` is `bytes_per_sample()`; `is_little_endian()`,
+  `is_float()`, `silence_byte()` and `SampleFormat::ALL` are on the one type.
+  `AlsaSampleFormat::to_caps_format` has nothing left to convert.
+- **Wire:** codes 0–3 keep their meaning, now stated as little-endian; the
+  five new variants take codes 4–8. Nothing already on a wire changes.
+- **Plugin ABI 20:** the enum crosses by value inside `MediaFormat` and caps.
+- `Gain` scales every format; `AudioConform` conforms every format (it
+  refused all but `F32` and `S16`, a limit of the mapping, not of the
+  resampler); `AlsaSink`/`AlsaSrc` and the PipeWire elements can be
+  configured for any of the nine, and a `format=` property takes the same
+  names wherever it appears (`s16be`, `f64le`, …; a name without a byte
+  order is little-endian). An audio encoder still takes `S16Le`, `S32Le` or
+  `F32Le`: `AudioEncoderElement::new` refuses another format when it is
+  built.
+
 ### Added: `video::layout::plane_textures`, the texture plan both presenters create from (#451)
 
 The engine's presenter (wgpu 31) and `parallax-iced`'s (Iced's wgpu, 27)

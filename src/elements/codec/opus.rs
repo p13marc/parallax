@@ -51,10 +51,10 @@
 //! - **macOS**: `brew install opus`
 
 use super::audio_traits::{
-    AudioDecoder, AudioEncoder, AudioPacketSink, AudioSampleFormat, AudioSamples, AudioSamplesRef,
-    S16Frames,
+    AudioDecoder, AudioEncoder, AudioPacketSink, AudioSamples, AudioSamplesRef, S16Frames,
 };
 use crate::error::{Error, Result};
+use crate::format::SampleFormat;
 
 use opus::{Application, Channels, Decoder as OpusDecoderInner, Encoder as OpusEncoderInner};
 
@@ -363,7 +363,7 @@ impl AudioDecoder for OpusDecoder {
 
         Ok(AudioSamples {
             data: bytes,
-            format: AudioSampleFormat::S16,
+            format: SampleFormat::S16Le,
             channels: self.channels,
             sample_rate: self.sample_rate,
             samples_per_channel: decoded_samples,
@@ -393,8 +393,8 @@ impl AudioDecoder for OpusDecoder {
         self.channels
     }
 
-    fn output_format(&self) -> AudioSampleFormat {
-        AudioSampleFormat::S16
+    fn output_format(&self) -> SampleFormat {
+        SampleFormat::S16Le
     }
 
     fn recycle(&mut self, mut data: Vec<u8>) {

@@ -1,12 +1,10 @@
 //! Bring whatever audio arrives to one fixed format.
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::converters::{
-    AudioChannelMix, AudioResample, ChannelLayout, SampleFormat as RawSampleFormat,
-};
+use crate::converters::{AudioChannelMix, AudioResample, ChannelLayout};
 use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
-use crate::format::{AudioFormat, MediaFormat, SampleFormat};
+use crate::format::{AudioFormat, MediaFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
 /// Bring whatever audio arrives to one fixed format: the rate and channel
@@ -14,7 +12,7 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 ///
 /// ```rust,ignore
 /// // Whatever the decoder turns out to produce, the device gets 48 kHz stereo.
-/// let target = AudioFormat::new(48_000, 2, SampleFormat::F32);
+/// let target = AudioFormat::new(48_000, 2, SampleFormat::F32Le);
 /// let conform = pipeline.add_transform("conform", AudioConform::new(target));
 /// pipeline.link(decoder, conform)?;
 /// pipeline.link(conform, alsa_sink)?;
@@ -96,16 +94,7 @@ impl AudioConform {
                 self.name, from.sample_format, target.sample_format
             )));
         }
-        let raw = match target.sample_format {
-            SampleFormat::F32 => RawSampleFormat::F32Le,
-            SampleFormat::S16 => RawSampleFormat::S16Le,
-            other => {
-                return Err(Error::Config(format!(
-                    "{}: {other:?} samples are not supported (F32 and S16 are)",
-                    self.name
-                )));
-            }
-        };
+        let raw = target.sample_format;
         let layout = |channels: u16| match channels {
             1 => Ok(ChannelLayout::Mono),
             2 => Ok(ChannelLayout::Stereo),
@@ -248,10 +237,11 @@ impl AudioConform {
 mod tests {
     use super::*;
     use crate::clock::ClockTime;
+    use crate::format::SampleFormat;
     use crate::memory::SharedArena;
     use crate::metadata::Metadata;
 
-    const TARGET: AudioFormat = AudioFormat::new(48_000, 2, SampleFormat::F32);
+    const TARGET: AudioFormat = AudioFormat::new(48_000, 2, SampleFormat::F32Le);
 
     /// A buffer of `frames` frames of a 440 Hz tone in `format`, starting at
     /// frame `at` of the tone.
@@ -325,6 +315,65 @@ mod tests {
         assert!(conform.passthrough());
     }
 
+    /// Any sample format conforms, not only `F32Le` and `S16Le` (#462):
+    /// big-endian 16-bit at 44.1 kHz comes out big-endian 16-bit at 48 kHz,
+    /// says so, and is still the tone that went in.
+    #[test]
+    fn a_big_endian_target_is_resampled_in_its_own_format() {
+        let arena = SharedArena::new(64 * 1024, 8).unwrap();
+        let target = AudioFormat::new(48_000, 1, SampleFormat::S16Be);
+        let from = AudioFormat::new(44_100, 1, SampleFormat::S16Be);
+        let mut conform = AudioConform::new(target);
+
+        let (mut out, mut at) = (Vec::<i16>::new(), 0u64);
+        while at < 44_100 {
+            let frames = 1024.min(44_100 - at as usize);
+            arena.reclaim();
+            let mut slot = arena.acquire().expect("a free slot");
+            for i in 0..frames {
+                let t = (at + i as u64) as f32 / 44_100.0;
+                let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 16_000.0) as i16;
+                slot.data_mut()[i * 2..i * 2 + 2].copy_from_slice(&sample.to_be_bytes());
+            }
+            let mut metadata =
+                Metadata::from_pts(ClockTime::from_nanos(at * 1_000_000_000 / 44_100));
+            metadata.format = Some(MediaFormat::AudioRaw(from));
+            let input = Buffer::new(MemoryHandle::with_len(slot, frames * 2), metadata);
+
+            let output = conform
+                .transform(input)
+                .unwrap()
+                .into_single()
+                .expect("a buffer");
+            assert_eq!(format_of(&output), target, "it says what it now is");
+            out.extend(
+                output
+                    .as_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_be_bytes(*b)),
+            );
+            at += frames as u64;
+        }
+
+        assert!(
+            (47_900..=48_000).contains(&out.len()),
+            "{} frames",
+            out.len()
+        );
+        // Read as big-endian it is the 440 Hz tone at its level; read the
+        // other way round it would be noise at full scale.
+        let as_f32: Vec<f32> = out.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+        assert!(
+            (438..=442).contains(&cycles(&as_f32)),
+            "{} cycles",
+            cycles(&as_f32)
+        );
+        let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!((15_000..=17_500).contains(&peak), "peak {peak}");
+    }
+
     /// The case this exists for: 44.1 kHz in, 48 kHz out, and it is still
     /// the same sound — as long, at the same pitch, stamped with the same
     /// times.
@@ -332,7 +381,7 @@ mod tests {
     fn another_rate_is_resampled_to_the_same_length_and_pitch() {
         let arena = SharedArena::new(64 * 1024, 8).unwrap();
         let mut conform = AudioConform::new(TARGET);
-        let from = AudioFormat::new(44_100, 2, SampleFormat::F32);
+        let from = AudioFormat::new(44_100, 2, SampleFormat::F32Le);
 
         // One second, in the 1024-frame buffers an AAC decoder produces.
         let (mut left, mut at) = (Vec::new(), 0u64);
@@ -371,7 +420,7 @@ mod tests {
         let arena = SharedArena::new(64 * 1024, 8).unwrap();
 
         let mut up = AudioConform::new(TARGET);
-        let mono = AudioFormat::new(48_000, 1, SampleFormat::F32);
+        let mono = AudioFormat::new(48_000, 1, SampleFormat::F32Le);
         let input = tone(&arena, mono, 0, 480);
         let heard = samples(&input);
         let output = up.transform(input).unwrap().into_single().unwrap();
@@ -393,7 +442,7 @@ mod tests {
 
         // Both at once: 44.1 kHz mono to 48 kHz stereo.
         let mut both = AudioConform::new(TARGET);
-        let from = AudioFormat::new(44_100, 1, SampleFormat::F32);
+        let from = AudioFormat::new(44_100, 1, SampleFormat::F32Le);
         let output = both
             .transform(tone(&arena, from, 0, 4410))
             .unwrap()
@@ -414,7 +463,7 @@ mod tests {
     fn a_format_that_changes_mid_stream_is_followed() {
         let arena = SharedArena::new(64 * 1024, 8).unwrap();
         let mut conform = AudioConform::new(TARGET);
-        let advert = AudioFormat::new(44_100, 2, SampleFormat::F32);
+        let advert = AudioFormat::new(44_100, 2, SampleFormat::F32Le);
 
         let programme = tone(&arena, TARGET, 0, 1024);
         let ptr = programme.as_bytes().as_ptr();
@@ -470,7 +519,7 @@ mod tests {
         assert!(error.contains("AudioRaw"), "{error}");
 
         // Surround is the downmixer's.
-        let surround = AudioFormat::new(48_000, 6, SampleFormat::F32);
+        let surround = AudioFormat::new(48_000, 6, SampleFormat::F32Le);
         let error = conform
             .transform(tone(&arena, surround, 0, 16))
             .unwrap_err()
@@ -482,7 +531,7 @@ mod tests {
         pcm.metadata_mut().format = Some(MediaFormat::AudioRaw(AudioFormat::new(
             48_000,
             2,
-            SampleFormat::S16,
+            SampleFormat::S16Le,
         )));
         let error = conform.transform(pcm).unwrap_err().to_string();
         assert!(error.contains("audioconvert"), "{error}");

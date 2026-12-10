@@ -9,7 +9,7 @@ use crate::elements::{
 };
 use crate::error::{Error, Result};
 
-use crate::converters::{SampleFormat, ScaleMode};
+use crate::converters::ScaleMode;
 
 pub(super) fn register(f: &mut ElementFactory) {
     f.register("videotestsrc", create_videotestsrc);
@@ -32,19 +32,6 @@ pub(super) fn register(f: &mut ElementFactory) {
     f.register("timeout", create_timeout);
     f.register("debounce", create_debounce);
 }
-
-const SAMPLE_FORMATS: &[(&str, SampleFormat)] = &[
-    ("u8", SampleFormat::U8),
-    ("s16", SampleFormat::S16Le),
-    ("s16le", SampleFormat::S16Le),
-    ("s16be", SampleFormat::S16Be),
-    ("s32", SampleFormat::S32Le),
-    ("s32le", SampleFormat::S32Le),
-    ("s32be", SampleFormat::S32Be),
-    ("f32", SampleFormat::F32Le),
-    ("f32le", SampleFormat::F32Le),
-    ("f32be", SampleFormat::F32Be),
-];
 
 fn create_videotestsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::testing::{VideoPattern, VideoTestSrc};
@@ -167,10 +154,10 @@ fn create_videoscale(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 
 fn create_audioconvert(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let mut element = AudioConvertElement::new();
-    if let Some(fmt) = props.get_enum("from", SAMPLE_FORMATS)? {
+    if let Some(fmt) = props.get_enum("from", super::SAMPLE_FORMATS)? {
         element = element.with_input_format(fmt);
     }
-    if let Some(fmt) = props.get_enum("to", SAMPLE_FORMATS)? {
+    if let Some(fmt) = props.get_enum("to", super::SAMPLE_FORMATS)? {
         element = element.with_output_format(fmt);
     }
     if let Some(ch) = props.get_u32("channels")? {
@@ -188,7 +175,7 @@ fn create_audioresample(props: &Props) -> Result<Box<DynAsyncElement<'static>>> 
     if let Some(ch) = props.get_u32("channels")? {
         element = element.with_channels(ch);
     }
-    if let Some(fmt) = props.get_enum("format", SAMPLE_FORMATS)? {
+    if let Some(fmt) = props.get_enum("format", super::SAMPLE_FORMATS)? {
         element = element.with_format(fmt);
     }
     if let Some(q) = props.get_enum(

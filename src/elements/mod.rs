@@ -321,8 +321,8 @@ pub use codec::Eac3Decoder;
     feature = "eac3"
 ))]
 pub use codec::{
-    AudioDecoder, AudioDecoderElement, AudioEncoder, AudioEncoderElement, AudioSampleFormat,
-    AudioSamples, AudioSamplesRef,
+    AudioDecoder, AudioDecoderElement, AudioEncoder, AudioEncoderElement, AudioSamples,
+    AudioSamplesRef,
 };
 
 // Image codecs - common types
@@ -363,7 +363,7 @@ pub use device::{V4l2DeviceInfo, V4l2Src};
 
 // Device capture - ALSA
 #[cfg(feature = "alsa")]
-pub use device::{AlsaDeviceInfo, AlsaFormat, AlsaSampleFormat, AlsaSink, AlsaSrc};
+pub use device::{AlsaDeviceInfo, AlsaFormat, AlsaSink, AlsaSrc};
 
 // Streaming protocols
 #[cfg(feature = "hls")]

@@ -191,40 +191,38 @@ impl Transform for Gain {
         // Fast path: mute. Digital silence is 0 for the signed and float
         // formats but the midpoint for unsigned 8-bit.
         if factor == 0.0 {
-            let silence = match fmt.sample_format {
-                SampleFormat::U8 => 0x80,
-                _ => 0,
-            };
-            buffer.as_bytes_mut().fill(silence);
+            buffer.as_bytes_mut().fill(fmt.sample_format.silence_byte());
             return Ok(Output::single(buffer));
         }
 
         // Scale in-place, branched on the stream's actual sample format.
         let data = buffer.as_bytes_mut();
+        // One body per sample type; the byte order picks the codec.
+        macro_rules! scale {
+            ($n:literal, $from:path, $to:ident, $map:expr) => {
+                for sample in data.as_chunks_mut::<$n>().0 {
+                    let out = $map($from(*sample));
+                    *sample = out.$to();
+                }
+            };
+        }
+        let s16 = |v: i16| (f32::from(v) * factor).clamp(-32768.0, 32767.0) as i16;
+        // f64: f32's 24-bit mantissa cannot represent i32 exactly.
+        let s32 = |v: i32| {
+            (f64::from(v) * f64::from(factor)).clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+                as i32
+        };
+        let f32s = |v: f32| v * factor;
+        let f64s = |v: f64| v * f64::from(factor);
         match fmt.sample_format {
-            SampleFormat::F32 => {
-                for sample in data.as_chunks_mut::<4>().0 {
-                    let val = f32::from_le_bytes(*sample);
-                    *sample = (val * factor).to_le_bytes();
-                }
-            }
-            SampleFormat::S16 => {
-                for sample in data.as_chunks_mut::<2>().0 {
-                    let val = i16::from_le_bytes(*sample);
-                    let out = (f32::from(val) * factor).clamp(-32768.0, 32767.0) as i16;
-                    *sample = out.to_le_bytes();
-                }
-            }
-            SampleFormat::S32 => {
-                // f64: f32's 24-bit mantissa cannot represent i32 exactly.
-                for sample in data.as_chunks_mut::<4>().0 {
-                    let val = i32::from_le_bytes(*sample);
-                    let out = (f64::from(val) * f64::from(factor))
-                        .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
-                        as i32;
-                    sample.copy_from_slice(&out.to_le_bytes());
-                }
-            }
+            SampleFormat::S16Le => scale!(2, i16::from_le_bytes, to_le_bytes, s16),
+            SampleFormat::S16Be => scale!(2, i16::from_be_bytes, to_be_bytes, s16),
+            SampleFormat::S32Le => scale!(4, i32::from_le_bytes, to_le_bytes, s32),
+            SampleFormat::S32Be => scale!(4, i32::from_be_bytes, to_be_bytes, s32),
+            SampleFormat::F32Le => scale!(4, f32::from_le_bytes, to_le_bytes, f32s),
+            SampleFormat::F32Be => scale!(4, f32::from_be_bytes, to_be_bytes, f32s),
+            SampleFormat::F64Le => scale!(8, f64::from_le_bytes, to_le_bytes, f64s),
+            SampleFormat::F64Be => scale!(8, f64::from_be_bytes, to_be_bytes, f64s),
             SampleFormat::U8 => {
                 // Scale around the unsigned midpoint, not around zero.
                 for sample in data.iter_mut() {
@@ -276,7 +274,7 @@ mod tests {
         let slot = arena.acquire().unwrap();
         let byte_len = samples.len() * 4;
         let handle = MemoryHandle::with_len(slot, byte_len);
-        let mut buffer = Buffer::new(handle, audio_metadata(seq, SampleFormat::F32));
+        let mut buffer = Buffer::new(handle, audio_metadata(seq, SampleFormat::F32Le));
         let data = buffer.as_bytes_mut();
         for (i, &sample) in samples.iter().enumerate() {
             data[i * 4..(i + 1) * 4].copy_from_slice(&sample.to_le_bytes());
@@ -289,7 +287,7 @@ mod tests {
         let slot = arena.acquire().unwrap();
         let byte_len = samples.len() * 2;
         let handle = MemoryHandle::with_len(slot, byte_len);
-        let mut buffer = Buffer::new(handle, audio_metadata(seq, SampleFormat::S16));
+        let mut buffer = Buffer::new(handle, audio_metadata(seq, SampleFormat::S16Le));
         let data = buffer.as_bytes_mut();
         for (i, &sample) in samples.iter().enumerate() {
             data[i * 2..(i + 1) * 2].copy_from_slice(&sample.to_le_bytes());
@@ -352,6 +350,80 @@ mod tests {
         let buffer = create_s16_buffer(&[10_000, -10_000, 0, 32_000], 0);
         let result = gain.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(read_s16_samples(&result), vec![5_000, -5_000, 0, 16_000]);
+    }
+
+    /// The byte order is part of the format (#462): big-endian samples are
+    /// read and written big-endian, and 64-bit floats as 64-bit floats.
+    #[test]
+    fn big_endian_and_f64_streams_scale_in_their_own_layout() {
+        fn buffer(bytes: &[u8], format: SampleFormat) -> Buffer {
+            let slot = test_arena().acquire().unwrap();
+            let mut buffer = Buffer::new(
+                MemoryHandle::with_len(slot, bytes.len()),
+                audio_metadata(0, format),
+            );
+            buffer.as_bytes_mut().copy_from_slice(bytes);
+            buffer
+        }
+        let half = |bytes: &[u8], format| {
+            Gain::new(0.5)
+                .transform(buffer(bytes, format))
+                .unwrap()
+                .into_single()
+                .unwrap()
+                .as_bytes()
+                .to_vec()
+        };
+
+        let s16: Vec<u8> = [10_000i16, -10_000]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        let want: Vec<u8> = [5_000i16, -5_000]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        assert_eq!(half(&s16, SampleFormat::S16Be), want);
+
+        let s32: Vec<u8> = [1_000_000i32, -2]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        let want: Vec<u8> = [500_000i32, -1]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        assert_eq!(half(&s32, SampleFormat::S32Be), want);
+
+        let f32s: Vec<u8> = [0.5f32, -1.0]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        let want: Vec<u8> = [0.25f32, -0.5]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        assert_eq!(half(&f32s, SampleFormat::F32Be), want);
+
+        let f64s: Vec<u8> = [0.5f64, -1.0]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let want: Vec<u8> = [0.25f64, -0.5]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        assert_eq!(half(&f64s, SampleFormat::F64Le), want);
+
+        let f64s: Vec<u8> = [0.5f64, -1.0]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        let want: Vec<u8> = [0.25f64, -0.5]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        assert_eq!(half(&f64s, SampleFormat::F64Be), want);
     }
 
     #[test]

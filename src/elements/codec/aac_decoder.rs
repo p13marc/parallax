@@ -17,9 +17,10 @@
 //! [`Mp4Demux`]: crate::elements::demux::Mp4Demux
 //! [`SymphoniaDecoder`]: crate::elements::codec::SymphoniaDecoder
 
-use super::audio_traits::{AudioDecoder, AudioSampleFormat, AudioSamples};
+use super::audio_traits::{AudioDecoder, AudioSamples};
 use crate::codec::adts::{self, AdtsConfig};
 use crate::error::{Error, Result};
+use crate::format::SampleFormat;
 
 use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
 use symphonia::core::codecs::audio::{
@@ -293,7 +294,7 @@ impl AudioDecoder for AacDecoder {
 
         Ok(AudioSamples {
             data,
-            format: AudioSampleFormat::F32,
+            format: SampleFormat::F32Le,
             channels: self.channels,
             sample_rate: self.sample_rate,
             samples_per_channel: frames,
@@ -324,8 +325,8 @@ impl AudioDecoder for AacDecoder {
         self.channels
     }
 
-    fn output_format(&self) -> AudioSampleFormat {
-        AudioSampleFormat::F32
+    fn output_format(&self) -> SampleFormat {
+        SampleFormat::F32Le
     }
 
     fn recycle(&mut self, mut data: Vec<u8>) {
@@ -353,7 +354,7 @@ mod tests {
         let dec = AacDecoder::from_asc(&ASC_LC_48K_STEREO).unwrap();
         assert_eq!(dec.output_sample_rate(), 48000);
         assert_eq!(dec.output_channels(), 2);
-        assert_eq!(dec.output_format(), AudioSampleFormat::F32);
+        assert_eq!(dec.output_format(), SampleFormat::F32Le);
     }
 
     #[test]
@@ -375,7 +376,7 @@ mod tests {
         let out = dec.decode(&SILENT_MONO_FRAME).unwrap();
         assert_eq!(out.sample_rate, 48000);
         assert_eq!(out.channels, 1);
-        assert_eq!(out.format, AudioSampleFormat::F32);
+        assert_eq!(out.format, SampleFormat::F32Le);
         assert_eq!(out.samples_per_channel, 1024, "one AAC-LC frame");
         assert_eq!(
             out.data.len(),

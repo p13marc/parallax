@@ -180,19 +180,11 @@ impl Transform for AudioResampleElement {
     }
 
     fn input_caps(&self) -> Caps {
-        Caps::audio_raw(
-            self.input_rate,
-            self.channels as u16,
-            convert_sample_format(self.format),
-        )
+        Caps::audio_raw(self.input_rate, self.channels as u16, self.format)
     }
 
     fn output_caps(&self) -> Caps {
-        Caps::audio_raw(
-            self.output_rate,
-            self.channels as u16,
-            convert_sample_format(self.format),
-        )
+        Caps::audio_raw(self.output_rate, self.channels as u16, self.format)
     }
 }
 
@@ -204,21 +196,6 @@ impl AudioResampleElement {
             resampler.reset();
         }
         Ok(None)
-    }
-}
-
-/// Convert from converters::SampleFormat to format::SampleFormat.
-///
-/// Note: The converters module has more detailed endianness variants,
-/// while format::SampleFormat is simplified. We map to the closest match.
-fn convert_sample_format(sf: SampleFormat) -> crate::format::SampleFormat {
-    match sf {
-        SampleFormat::U8 => crate::format::SampleFormat::U8,
-        SampleFormat::S16Le | SampleFormat::S16Be => crate::format::SampleFormat::S16,
-        SampleFormat::S32Le | SampleFormat::S32Be => crate::format::SampleFormat::S32,
-        SampleFormat::F32Le | SampleFormat::F32Be => crate::format::SampleFormat::F32,
-        // F64 maps to F32 (closest available)
-        SampleFormat::F64Le | SampleFormat::F64Be => crate::format::SampleFormat::F32,
     }
 }
 

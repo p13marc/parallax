@@ -370,14 +370,14 @@ fn f32_into_s16_pipeline() -> Pipeline {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source(
         "app",
-        PinnedAudioSource::new(48_000, 2, SampleFormat::F32, 2),
+        PinnedAudioSource::new(48_000, 2, SampleFormat::F32Le, 2),
     );
     let sink = pipeline.add_sink(
         "alsasink",
         PinnedAudioSink {
             rate: 48_000,
             channels: 2,
-            sample_format: SampleFormat::S16,
+            sample_format: SampleFormat::S16Le,
         },
     );
     pipeline.link(src, sink).unwrap();
@@ -423,14 +423,14 @@ fn matching_audio_formats_insert_nothing() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source(
         "app",
-        PinnedAudioSource::new(48_000, 2, SampleFormat::S16, 2),
+        PinnedAudioSource::new(48_000, 2, SampleFormat::S16Le, 2),
     );
     let sink = pipeline.add_sink(
         "alsasink",
         PinnedAudioSink {
             rate: 48_000,
             channels: 2,
-            sample_format: SampleFormat::S16,
+            sample_format: SampleFormat::S16Le,
         },
     );
     pipeline.link(src, sink).unwrap();

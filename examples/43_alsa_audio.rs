@@ -14,8 +14,9 @@
 //! ```
 
 use parallax::elements::device::alsa::{
-    AlsaFormat, AlsaSampleFormat, AlsaSink, AlsaSrc, enumerate_devices, is_available,
+    AlsaFormat, AlsaSink, AlsaSrc, enumerate_devices, is_available,
 };
+use parallax::format::SampleFormat;
 
 fn main() {
     println!("=== ALSA Audio Example ===\n");
@@ -54,7 +55,7 @@ fn main() {
     let format = AlsaFormat {
         sample_rate: 48000,
         channels: 2,
-        format: AlsaSampleFormat::S16LE,
+        format: SampleFormat::S16Le,
         buffer_frames: 4096,
         period_frames: 1024,
     };

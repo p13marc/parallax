@@ -37,6 +37,7 @@ use crate::element::{
 use crate::error::Result;
 use crate::format::{
     AudioFormatCaps, CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps,
+    SampleFormat,
 };
 use crate::pipeline::flow::FlowStateHandle;
 use crate::pipeline::sync::{
@@ -120,7 +121,7 @@ pub struct AlsaFormat {
     /// Number of channels.
     pub channels: u32,
     /// Sample format.
-    pub format: AlsaSampleFormat,
+    pub format: SampleFormat,
     /// Buffer size in frames.
     pub buffer_frames: u32,
     /// Period size in frames.
@@ -132,73 +133,25 @@ impl Default for AlsaFormat {
         Self {
             sample_rate: 48000,
             channels: 2,
-            format: AlsaSampleFormat::S16LE,
+            format: SampleFormat::S16Le,
             buffer_frames: 4096,
             period_frames: 1024,
         }
     }
 }
 
-/// ALSA sample format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlsaSampleFormat {
-    /// Signed 16-bit little-endian.
-    S16LE,
-    /// Signed 32-bit little-endian.
-    S32LE,
-    /// 32-bit float little-endian.
-    F32LE,
-    /// Unsigned 8-bit.
-    U8,
-}
-
-impl AlsaSampleFormat {
-    /// Convert to ALSA format enum.
-    fn to_alsa(self) -> Format {
-        match self {
-            AlsaSampleFormat::S16LE => Format::s16(),
-            AlsaSampleFormat::S32LE => Format::s32(),
-            AlsaSampleFormat::F32LE => Format::float(),
-            AlsaSampleFormat::U8 => Format::U8,
-        }
-    }
-
-    /// Get bytes per sample.
-    pub fn bytes_per_sample(self) -> usize {
-        match self {
-            AlsaSampleFormat::S16LE => 2,
-            AlsaSampleFormat::S32LE => 4,
-            AlsaSampleFormat::F32LE => 4,
-            AlsaSampleFormat::U8 => 1,
-        }
-    }
-
-    /// The byte pattern that means digital silence in this format.
-    ///
-    /// Zero for the signed and float formats; U8 is offset-binary, so its
-    /// zero point is mid-scale.
-    pub fn silence_byte(self) -> u8 {
-        match self {
-            AlsaSampleFormat::U8 => 0x80,
-            _ => 0,
-        }
-    }
-
-    /// The pipeline caps sample format this maps onto.
-    ///
-    /// Parallax's [`SampleFormat`] carries no endianness — everything in the
-    /// tree is native-endian, and ALSA is configured little-endian, so on the
-    /// platforms this crate supports the two agree.
-    ///
-    /// [`SampleFormat`]: crate::format::SampleFormat
-    pub fn to_caps_format(self) -> crate::format::SampleFormat {
-        use crate::format::SampleFormat;
-        match self {
-            AlsaSampleFormat::S16LE => SampleFormat::S16,
-            AlsaSampleFormat::S32LE => SampleFormat::S32,
-            AlsaSampleFormat::F32LE => SampleFormat::F32,
-            AlsaSampleFormat::U8 => SampleFormat::U8,
-        }
+/// The ALSA format for a sample format: every one has one.
+fn to_alsa(format: SampleFormat) -> Format {
+    match format {
+        SampleFormat::U8 => Format::U8,
+        SampleFormat::S16Le => Format::S16LE,
+        SampleFormat::S16Be => Format::S16BE,
+        SampleFormat::S32Le => Format::S32LE,
+        SampleFormat::S32Be => Format::S32BE,
+        SampleFormat::F32Le => Format::FloatLE,
+        SampleFormat::F32Be => Format::FloatBE,
+        SampleFormat::F64Le => Format::Float64LE,
+        SampleFormat::F64Be => Format::Float64BE,
     }
 }
 
@@ -213,7 +166,7 @@ fn alsa_media_caps(format: &AlsaFormat) -> ElementMediaCaps {
     let caps = AudioFormatCaps {
         sample_rate: CapsValue::Fixed(format.sample_rate),
         channels: CapsValue::Fixed(format.channels as u16),
-        sample_format: CapsValue::Fixed(format.format.to_caps_format()),
+        sample_format: CapsValue::Fixed(format.format),
     };
 
     ElementMediaCaps::new(vec![FormatMemoryCap::new(
@@ -264,7 +217,7 @@ impl AlsaSrc {
             hwp.set_access(Access::RWInterleaved)
                 .map_err(|e| DeviceError::Alsa(e.to_string()))?;
 
-            hwp.set_format(requested.format.to_alsa())
+            hwp.set_format(to_alsa(requested.format))
                 .map_err(|e| DeviceError::Alsa(e.to_string()))?;
 
             hwp.set_channels(requested.channels)
@@ -660,7 +613,7 @@ impl AlsaSink {
             hwp.set_access(Access::RWInterleaved)
                 .map_err(|e| DeviceError::Alsa(e.to_string()))?;
 
-            hwp.set_format(requested.format.to_alsa())
+            hwp.set_format(to_alsa(requested.format))
                 .map_err(|e| DeviceError::Alsa(e.to_string()))?;
 
             hwp.set_channels(requested.channels)
@@ -1581,20 +1534,13 @@ mod tests {
     // Configured sample format is honoured (#70)
     // ------------------------------------------------------------------
 
+    /// The device's format is the caps format (#462): no second enum to
+    /// map, and every sample format has an ALSA one of the same width.
     #[test]
-    fn every_alsa_format_maps_onto_a_caps_format() {
-        use crate::format::SampleFormat;
-
-        // The mapping must be total: a format with no caps equivalent would
-        // mean a device that cannot advertise what it plays.
-        for (alsa, expected, bytes) in [
-            (AlsaSampleFormat::S16LE, SampleFormat::S16, 2),
-            (AlsaSampleFormat::S32LE, SampleFormat::S32, 4),
-            (AlsaSampleFormat::F32LE, SampleFormat::F32, 4),
-            (AlsaSampleFormat::U8, SampleFormat::U8, 1),
-        ] {
-            assert_eq!(alsa.to_caps_format(), expected, "{alsa:?}");
-            assert_eq!(alsa.bytes_per_sample(), bytes, "{alsa:?}");
+    fn every_sample_format_has_an_alsa_format_of_its_width() {
+        for format in SampleFormat::ALL {
+            let width = to_alsa(format).physical_width().unwrap() as usize;
+            assert_eq!(width, format.bytes_per_sample() * 8, "{format:?}");
         }
     }
 
@@ -1622,7 +1568,7 @@ mod tests {
         let format = AlsaFormat {
             sample_rate: 44_100,
             channels: 1,
-            format: AlsaSampleFormat::F32LE,
+            format: SampleFormat::F32Le,
             ..AlsaFormat::default()
         };
 
@@ -1639,7 +1585,7 @@ mod tests {
         assert_eq!(audio.channels, CapsValue::Fixed(1));
         assert_eq!(
             audio.sample_format,
-            CapsValue::Fixed(SampleFormat::F32),
+            CapsValue::Fixed(SampleFormat::F32Le),
             "an f32 device must not advertise itself as accepting anything"
         );
     }
@@ -1829,10 +1775,10 @@ mod tests {
         // The write loop converts frames to bytes with this, so a wrong value
         // here silently truncates or over-reads every buffer.
         for (format, channels, expected) in [
-            (AlsaSampleFormat::S16LE, 2, 4),
-            (AlsaSampleFormat::S32LE, 2, 8),
-            (AlsaSampleFormat::F32LE, 1, 4),
-            (AlsaSampleFormat::U8, 2, 2),
+            (SampleFormat::S16Le, 2, 4),
+            (SampleFormat::S32Le, 2, 8),
+            (SampleFormat::F32Le, 1, 4),
+            (SampleFormat::U8, 2, 2),
         ] {
             assert_eq!(
                 format.bytes_per_sample() * channels,
@@ -1929,7 +1875,7 @@ mod tests {
         let asked = AlsaFormat {
             sample_rate: 44_100,
             channels: 2,
-            format: AlsaSampleFormat::S16LE,
+            format: SampleFormat::S16Le,
             buffer_frames: 4096,
             period_frames: 1024,
         };

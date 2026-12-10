@@ -169,7 +169,7 @@ impl parallax::element::Source for AudioNullSource {
         metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
             48_000,
             2,
-            SampleFormat::F32,
+            SampleFormat::F32Le,
         )));
         let buffer = Buffer::new(MemoryHandle::with_len(slot, 64), metadata);
         self.count += 1;
@@ -1235,7 +1235,7 @@ fn test_rt_processing_allocation_free() {
             m.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
                 48_000,
                 2,
-                SampleFormat::F32,
+                SampleFormat::F32Le,
             )));
             m
         };

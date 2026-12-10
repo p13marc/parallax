@@ -563,7 +563,7 @@ mod decode {
             let Some(MediaFormat::AudioRaw(format)) = meta.format else {
                 panic!("decoded audio must describe itself: {:?}", meta.format);
             };
-            assert_eq!(format.sample_format, SampleFormat::F32);
+            assert_eq!(format.sample_format, SampleFormat::F32Le);
             assert_eq!(format.channels, 1);
             assert_eq!(b.len(), 1024 * 4, "one frame of mono f32");
             pcm.push((meta.pts.nanos(), format.sample_rate));

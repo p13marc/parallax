@@ -316,7 +316,7 @@ impl PipeWireSrc {
     /// Captures 48 kHz stereo S16; [`audio_with_format`](Self::audio_with_format)
     /// asks for something else.
     pub fn audio(device: Option<&str>) -> Result<Self> {
-        Self::audio_with_format(device, AudioFormat::new(48_000, 2, SampleFormat::S16))
+        Self::audio_with_format(device, AudioFormat::new(48_000, 2, SampleFormat::S16Le))
     }
 
     /// An audio capture source that asks the graph for `format`. PipeWire
@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn a_captured_pipewire_buffer_says_the_format_the_stream_asked_for() {
         let (mut capture, mut rx) = capture(4);
-        let format = AudioFormat::new(44_100, 1, SampleFormat::F32);
+        let format = AudioFormat::new(44_100, 1, SampleFormat::F32Le);
         capture.format = Some(format);
         capture.take(&[0; 8]);
         let buffer = rx.try_recv().expect("queued");

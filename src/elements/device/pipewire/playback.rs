@@ -171,24 +171,19 @@ fn frames_this_cycle(capacity: usize, requested: usize) -> usize {
 // Format description
 // ============================================================================
 
-/// The SPA sample format for one of ours. Interleaved, little-endian — the
-/// layout every parallax audio buffer has.
+/// The SPA sample format for one of ours, interleaved: every one has one.
 fn spa_format(format: SampleFormat) -> spa::param::audio::AudioFormat {
     use spa::param::audio::AudioFormat as Spa;
     match format {
-        SampleFormat::S16 => Spa::S16LE,
-        SampleFormat::S32 => Spa::S32LE,
-        SampleFormat::F32 => Spa::F32LE,
+        SampleFormat::S16Le => Spa::S16LE,
+        SampleFormat::S32Le => Spa::S32LE,
+        SampleFormat::F32Le => Spa::F32LE,
         SampleFormat::U8 => Spa::U8,
-    }
-}
-
-/// The byte that encodes silence: the midpoint for unsigned samples, zero
-/// otherwise.
-fn silence_byte(format: SampleFormat) -> u8 {
-    match format {
-        SampleFormat::U8 => 0x80,
-        SampleFormat::S16 | SampleFormat::S32 | SampleFormat::F32 => 0,
+        SampleFormat::S16Be => Spa::S16BE,
+        SampleFormat::S32Be => Spa::S32BE,
+        SampleFormat::F32Be => Spa::F32BE,
+        SampleFormat::F64Le => Spa::F64LE,
+        SampleFormat::F64Be => Spa::F64BE,
     }
 }
 
@@ -338,9 +333,9 @@ fn open_caps() -> ElementMediaCaps {
             sample_rate: CapsValue::Any,
             channels: CapsValue::Any,
             sample_format: CapsValue::List(vec![
-                SampleFormat::F32,
-                SampleFormat::S16,
-                SampleFormat::S32,
+                SampleFormat::F32Le,
+                SampleFormat::S16Le,
+                SampleFormat::S32Le,
                 SampleFormat::U8,
             ]),
         }),
@@ -549,7 +544,7 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
     };
     let requested = buffer.requested() as usize;
     let frame_size = format.bytes_per_frame();
-    let silence = silence_byte(format.sample_format);
+    let silence = format.sample_format.silence_byte();
     let draining = shared.draining.load(Ordering::Acquire);
     let paused = shared.paused.load(Ordering::Acquire);
 
@@ -937,7 +932,7 @@ impl AsyncSink for PipeWireSink {
             if frames == 0 {
                 return Ok(());
             }
-            vec![silence_byte(format.sample_format); frames * frame_size]
+            vec![format.sample_format.silence_byte(); frames * frame_size]
         } else {
             self.announce_rate(ctx, 1.0);
             input[skip * frame_size..(skip + keep) * frame_size].to_vec()
@@ -1140,7 +1135,7 @@ mod tests {
 
     #[test]
     fn the_queue_holds_a_hundred_milliseconds() {
-        let format = AudioFormat::new(48_000, 2, SampleFormat::S16);
+        let format = AudioFormat::new(48_000, 2, SampleFormat::S16Le);
         assert_eq!(queue_limit(&format), 4800 * 4);
         assert_eq!(
             duration_of(queue_limit(&format), &format),
@@ -1167,16 +1162,16 @@ mod tests {
 
     #[test]
     fn silence_is_the_midpoint_of_unsigned_samples() {
-        assert_eq!(silence_byte(SampleFormat::U8), 0x80);
-        assert_eq!(silence_byte(SampleFormat::S16), 0);
-        assert_eq!(silence_byte(SampleFormat::F32), 0);
+        assert_eq!(SampleFormat::U8.silence_byte(), 0x80);
+        assert_eq!(SampleFormat::S16Le.silence_byte(), 0);
+        assert_eq!(SampleFormat::F32Le.silence_byte(), 0);
     }
 
     /// The pod is what PipeWire reads the stream's format from; parsing it
     /// back the way the daemon does proves it says what we meant.
     #[test]
     fn the_format_pod_describes_the_stream() {
-        let format = AudioFormat::new(44_100, 6, SampleFormat::F32);
+        let format = AudioFormat::new(44_100, 6, SampleFormat::F32Le);
         let bytes = format_pod(&format).expect("a playable format");
         let pod = spa::pod::Pod::from_bytes(&bytes).expect("a pod");
         let (media_type, media_subtype) =
@@ -1192,21 +1187,21 @@ mod tests {
 
     #[test]
     fn an_unplayable_format_is_refused_before_the_daemon_sees_it() {
-        assert!(format_pod(&AudioFormat::new(0, 2, SampleFormat::S16)).is_err());
-        assert!(format_pod(&AudioFormat::new(48_000, 0, SampleFormat::S16)).is_err());
-        assert!(format_pod(&AudioFormat::new(48_000, 65, SampleFormat::S16)).is_err());
+        assert!(format_pod(&AudioFormat::new(0, 2, SampleFormat::S16Le)).is_err());
+        assert!(format_pod(&AudioFormat::new(48_000, 0, SampleFormat::S16Le)).is_err());
+        assert!(format_pod(&AudioFormat::new(48_000, 65, SampleFormat::S16Le)).is_err());
     }
 
     #[test]
     fn a_pinned_format_pins_every_axis() {
-        let caps = pinned_caps(&AudioFormat::new(44_100, 1, SampleFormat::F32));
+        let caps = pinned_caps(&AudioFormat::new(44_100, 1, SampleFormat::F32Le));
         let pair = caps.preferred().expect("one pair");
         let FormatCaps::AudioRaw(audio) = &pair.format else {
             panic!("raw audio expected, got {:?}", pair.format);
         };
         assert_eq!(audio.sample_rate, CapsValue::Fixed(44_100));
         assert_eq!(audio.channels, CapsValue::Fixed(1));
-        assert_eq!(audio.sample_format, CapsValue::Fixed(SampleFormat::F32));
+        assert_eq!(audio.sample_format, CapsValue::Fixed(SampleFormat::F32Le));
     }
 
     #[test]

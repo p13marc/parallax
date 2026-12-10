@@ -9,9 +9,10 @@
 //!
 //! [`SymphoniaDecoder`]: crate::elements::codec::SymphoniaDecoder
 
-use super::audio_traits::{AudioDecoder, AudioSampleFormat, AudioSamples};
+use super::audio_traits::{AudioDecoder, AudioSamples};
 use crate::codec::mpa::{self, MpaHeader, MpaLayer};
 use crate::error::{Error, Result};
+use crate::format::SampleFormat;
 
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3};
 use symphonia::core::codecs::audio::{
@@ -207,7 +208,7 @@ impl Mp3Decoder {
         AudioSamples {
             samples_per_channel: data.len() / frame_bytes,
             data,
-            format: AudioSampleFormat::F32,
+            format: SampleFormat::F32Le,
             channels: self.channels,
             sample_rate: self.sample_rate,
             pts: 0, // Set by the element wrapper.
@@ -277,8 +278,8 @@ impl AudioDecoder for Mp3Decoder {
         self.channels
     }
 
-    fn output_format(&self) -> AudioSampleFormat {
-        AudioSampleFormat::F32
+    fn output_format(&self) -> SampleFormat {
+        SampleFormat::F32Le
     }
 
     fn recycle(&mut self, mut data: Vec<u8>) {

@@ -111,9 +111,9 @@ impl Transform for AudioDownmix {
 
         let data = buffer.as_bytes();
         let (frames, out_len) = match fmt.sample_format {
-            SampleFormat::F32 | SampleFormat::S16 => {
+            SampleFormat::F32Le | SampleFormat::S16Le => {
                 let bps = match fmt.sample_format {
-                    SampleFormat::F32 => 4,
+                    SampleFormat::F32Le => 4,
                     _ => 2,
                 };
                 let frames = data.len() / (ch * bps);
@@ -130,7 +130,7 @@ impl Transform for AudioDownmix {
         {
             let out = &mut slot.data_mut()[..out_len];
             match fmt.sample_format {
-                SampleFormat::F32 => {
+                SampleFormat::F32Le => {
                     for i in 0..frames {
                         let mut frame = [0f32; 8];
                         for (c, f) in frame.iter_mut().enumerate().take(ch) {
@@ -217,7 +217,7 @@ mod tests {
         // One frame: FL=1, FR=0.5, FC=0.4, LFE=1 (dropped), BL=0.2, BR=0.1.
         let samples: [f32; 6] = [1.0, 0.5, 0.4, 1.0, 0.2, 0.1];
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let buf = buffer_with_format(&bytes, 48_000, 6, SampleFormat::F32);
+        let buf = buffer_with_format(&bytes, 48_000, 6, SampleFormat::F32Le);
 
         let mut dm = AudioDownmix::new();
         let out = dm.transform(buf).unwrap().into_single().unwrap();
@@ -247,7 +247,7 @@ mod tests {
         // Full-scale on every channel: normalization keeps it in range.
         let samples: [i16; 6] = [i16::MAX; 6];
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let buf = buffer_with_format(&bytes, 48_000, 6, SampleFormat::S16);
+        let buf = buffer_with_format(&bytes, 48_000, 6, SampleFormat::S16Le);
 
         let mut dm = AudioDownmix::new();
         let out = dm.transform(buf).unwrap().into_single().unwrap();
@@ -261,7 +261,7 @@ mod tests {
     fn stereo_passes_through_untouched() {
         let samples: [f32; 4] = [0.1, 0.2, 0.3, 0.4];
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let buf = buffer_with_format(&bytes, 44_100, 2, SampleFormat::F32);
+        let buf = buffer_with_format(&bytes, 44_100, 2, SampleFormat::F32Le);
 
         let mut dm = AudioDownmix::new();
         let out = dm.transform(buf).unwrap().into_single().unwrap();
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn odd_channel_counts_error() {
         let bytes = vec![0u8; 5 * 4];
-        let buf = buffer_with_format(&bytes, 48_000, 5, SampleFormat::F32);
+        let buf = buffer_with_format(&bytes, 48_000, 5, SampleFormat::F32Le);
         assert!(AudioDownmix::new().transform(buf).is_err());
     }
 }

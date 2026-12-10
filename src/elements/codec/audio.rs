@@ -70,7 +70,7 @@ pub struct AudioFrameInfo {
 impl AudioFrameInfo {
     /// Calculate total frame size in bytes.
     pub fn frame_size(&self) -> usize {
-        self.samples_per_channel * self.channels as usize * self.sample_format.bytes()
+        self.samples_per_channel * self.channels as usize * self.sample_format.bytes_per_sample()
     }
 }
 
@@ -248,7 +248,7 @@ mod symphonia_decoder {
             let info = AudioFrameInfo {
                 sample_rate,
                 channels,
-                sample_format: SampleFormat::F32,
+                sample_format: SampleFormat::F32Le,
                 samples_per_channel,
                 timestamp: self.frame_count,
             };
@@ -280,9 +280,9 @@ mod tests {
 
     #[test]
     fn test_sample_format_bytes() {
-        assert_eq!(SampleFormat::S16.bytes(), 2);
-        assert_eq!(SampleFormat::S32.bytes(), 4);
-        assert_eq!(SampleFormat::F32.bytes(), 4);
+        assert_eq!(SampleFormat::S16Le.bytes_per_sample(), 2);
+        assert_eq!(SampleFormat::S32Le.bytes_per_sample(), 4);
+        assert_eq!(SampleFormat::F32Le.bytes_per_sample(), 4);
     }
 
     #[test]
@@ -290,7 +290,7 @@ mod tests {
         let info = AudioFrameInfo {
             sample_rate: 48000,
             channels: 2,
-            sample_format: SampleFormat::F32,
+            sample_format: SampleFormat::F32Le,
             samples_per_channel: 1024,
             timestamp: 0,
         };

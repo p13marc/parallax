@@ -11,8 +11,9 @@
 //! truncated/garbage packets error per-frame without corrupting decoder
 //! state — the executor's shed path, not a terminal failure.
 
-use super::audio_traits::{AudioDecoder, AudioSampleFormat, AudioSamples};
+use super::audio_traits::{AudioDecoder, AudioSamples};
 use crate::error::{Error, Result};
+use crate::format::SampleFormat;
 
 use oxideav_core::{CodecId, CodecParameters, Decoder as OxideavDecoder, Frame, Packet, TimeBase};
 
@@ -113,7 +114,7 @@ impl AudioDecoder for Eac3Decoder {
 
         Ok(AudioSamples {
             data,
-            format: AudioSampleFormat::S16,
+            format: SampleFormat::S16Le,
             channels,
             sample_rate: self.sample_rate,
             samples_per_channel,
@@ -142,8 +143,8 @@ impl AudioDecoder for Eac3Decoder {
         self.channels
     }
 
-    fn output_format(&self) -> AudioSampleFormat {
-        AudioSampleFormat::S16
+    fn output_format(&self) -> SampleFormat {
+        SampleFormat::S16Le
     }
 }
 
@@ -156,7 +157,7 @@ mod tests {
         let dec = Eac3Decoder::stereo(48_000).unwrap();
         assert_eq!(dec.output_sample_rate(), 48_000);
         assert_eq!(dec.output_channels(), 2);
-        assert_eq!(dec.output_format(), AudioSampleFormat::S16);
+        assert_eq!(dec.output_format(), SampleFormat::S16Le);
         assert!(Eac3Decoder::passthrough(48_000, 6).is_ok());
     }
 
