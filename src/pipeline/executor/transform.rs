@@ -193,28 +193,41 @@ pub(super) fn spawn_transform_task(
                         tracers.notify_buffer_processed(&name);
 
                         match result {
-                            Ok(Some(out)) => {
-                                tracing::debug!(
-                                    "transform '{}': produced output ({} bytes)",
-                                    name,
-                                    out.len()
-                                );
-                                match probe_registry.invoke_buffer(&src_pad, &out) {
-                                    ProbeReturn::Drop | ProbeReturn::Handled => continue,
-                                    _ => {}
-                                }
-                                shed.reset();
-                                if !send_output(out, in_epoch, &outputs, &output_bridges, &tracers)
-                                    .await
-                                {
-                                    // #191: nobody downstream is listening;
-                                    // exiting drops our input rx so the
-                                    // producer above stops too.
-                                    tracing::info!(
-                                        "transform '{name}': all downstream receivers \
-                                         gone, stopping"
+                            Ok(Some(first)) => {
+                                // One input may have made several buffers:
+                                // all of them leave before the next input
+                                // is offered.
+                                let mut next = Some(first);
+                                while let Some(out) = next {
+                                    next = element.take_pending();
+                                    tracing::debug!(
+                                        "transform '{}': produced output ({} bytes)",
+                                        name,
+                                        out.len()
                                     );
-                                    return Ok(());
+                                    match probe_registry.invoke_buffer(&src_pad, &out) {
+                                        ProbeReturn::Drop | ProbeReturn::Handled => continue,
+                                        _ => {}
+                                    }
+                                    shed.reset();
+                                    if !send_output(
+                                        out,
+                                        in_epoch,
+                                        &outputs,
+                                        &output_bridges,
+                                        &tracers,
+                                    )
+                                    .await
+                                    {
+                                        // #191: nobody downstream is listening;
+                                        // exiting drops our input rx so the
+                                        // producer above stops too.
+                                        tracing::info!(
+                                            "transform '{name}': all downstream receivers \
+                                             gone, stopping"
+                                        );
+                                        return Ok(());
+                                    }
                                 }
                             }
                             Ok(None) => {
@@ -403,20 +416,27 @@ pub(super) fn spawn_transform_task(
                     tracers.notify_buffer_processed(&name);
 
                     match result {
-                        Ok(Some(out)) => {
-                            match probe_registry.invoke_buffer(&src_pad, &out) {
-                                ProbeReturn::Drop | ProbeReturn::Handled => continue,
-                                _ => {}
-                            }
-                            shed.reset();
-                            let epoch = own_epoch.load(Ordering::Acquire);
-                            if !send_output(out, epoch, &outputs, &output_bridges, &tracers).await {
-                                // #191: see the channel path.
-                                tracing::info!(
-                                    "transform '{name}': all downstream receivers gone, \
-                                     stopping"
-                                );
-                                return Ok(());
+                        Ok(Some(first)) => {
+                            // Every buffer of this input, before the next.
+                            let mut next = Some(first);
+                            while let Some(out) = next {
+                                next = element.take_pending();
+                                match probe_registry.invoke_buffer(&src_pad, &out) {
+                                    ProbeReturn::Drop | ProbeReturn::Handled => continue,
+                                    _ => {}
+                                }
+                                shed.reset();
+                                let epoch = own_epoch.load(Ordering::Acquire);
+                                if !send_output(out, epoch, &outputs, &output_bridges, &tracers)
+                                    .await
+                                {
+                                    // #191: see the channel path.
+                                    tracing::info!(
+                                        "transform '{name}': all downstream receivers gone, \
+                                         stopping"
+                                    );
+                                    return Ok(());
+                                }
                             }
                         }
                         Ok(None) => shed.reset(),

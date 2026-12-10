@@ -933,7 +933,9 @@ fn test_plugin_abi_version() {
     // 16: AsyncElementDyn::{mux_pads, process_mux, process_mux_inline,
     //     mux_pad_ended} (#351) — per-pad muxer input
     // 17: AudioCodec grew Flac (#323) — by value across the boundary
-    assert_eq!(PARALLAX_ABI_VERSION, 17);
+    // 18: AsyncElementDyn::take_pending (#463) — a transform's further
+    //     outputs for one input
+    assert_eq!(PARALLAX_ABI_VERSION, 18);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.
@@ -1346,4 +1348,46 @@ async fn test_eos_flush_drains_all_held_buffers() {
         N,
         "every buffer held across EOS must be flushed through to the sink"
     );
+}
+
+/// A transform that answers several buffers for one input delivers all of
+/// them, for every input: 10 inputs, 3 each, 30 at the sink.
+#[tokio::test]
+async fn a_transform_with_several_outputs_per_input_loses_none() {
+    use parallax::buffer::Buffer;
+    use parallax::element::{ConsumeContext, Output, Sink, Transform};
+    use parallax::error::Result;
+
+    struct Triple;
+    impl Transform for Triple {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(vec![buffer.clone(), buffer.clone(), buffer]))
+        }
+    }
+
+    struct CountingSink {
+        count: Arc<AtomicU64>,
+    }
+    impl Sink for CountingSink {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let count = Arc::new(AtomicU64::new(0));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(10));
+    let triple = pipeline.add_transform("triple", Triple);
+    let sink = pipeline.add_sink(
+        "sink",
+        CountingSink {
+            count: count.clone(),
+        },
+    );
+    pipeline.link(src, triple).unwrap();
+    pipeline.link(triple, sink).unwrap();
+
+    Executor::new().run(&mut pipeline).await.unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 30);
 }

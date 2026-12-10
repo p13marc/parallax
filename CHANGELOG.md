@@ -10,6 +10,35 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a transform that returns several buffers per input no longer loses the inputs that follow (#463)
+
+A `Transform` or `AsyncTransform` answering `Output::Multiple` had its
+buffers handed out one per call — and each of those calls consumed the next
+input without transforming it. Ten inputs through a transform that makes three
+buffers each delivered 12, not 30. This reached the RTP payloaders on a
+fragmented access unit and the encoder elements whenever one call yielded
+several packets.
+
+The executor now takes every buffer an input made before it offers the next
+one. On the RT thread they cross the bridge while it has room; what does not
+fit waits and crosses on later cycles, and at the end of the stream the thread
+waits (up to two seconds) for the bridge to take the rest.
+
+**Changed with it:** an RT node whose output bridge is full no longer takes
+its next input from its input bridge and drops what it makes of it. The input
+stays in the bridge and the async task feeding it waits for room, so a slow
+consumer after an RT node holds the producer back, as a `Block` link does,
+where it used to lose buffers with a warning. A node fed by another RT node
+cannot wait and still drops on a full bridge.
+
+An RT→RT edge is the exception to all of this: it carries one buffer a cycle, so there
+the rest leave in order one per cycle, and whatever is still queued when the
+stream ends is not delivered. A multi-output transform does not belong
+between two RT nodes.
+
+- **Plugin ABI 18**: `AsyncElementDyn::take_pending()` is a new vtable slot.
+  Rebuild plugins.
+
 ### Changed: `display-gpu` is on wgpu 31 (#421)
 
 `AutoVideoSink`'s GPU backend moves from wgpu 30 to 31. wgpu 31 dropped the

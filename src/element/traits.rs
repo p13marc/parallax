@@ -13,6 +13,7 @@ use crate::pipeline::EndReason;
 use dynosaur::dynosaur;
 use smallvec::SmallVec;
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 // ============================================================================
@@ -1841,6 +1842,20 @@ pub trait AsyncElementDyn {
         false
     }
 
+    /// The next buffer of the last [`process`](Self::process) call, when it
+    /// made several.
+    ///
+    /// `process` answers one buffer, and a transform may make many from one
+    /// input ([`Output::Multiple`]). The rest wait here: the caller takes
+    /// them, until `None`, **before** it offers the next input. It used to
+    /// have no way to ask, and each further input was spent on fetching one
+    /// waiting buffer — the input itself was never transformed.
+    ///
+    /// An element that makes one buffer per call keeps the default.
+    fn take_pending(&mut self) -> Option<Buffer> {
+        None
+    }
+
     /// Synchronous fast path for [`process`](Self::process).
     ///
     /// Only called when [`dispatches_inline`](Self::dispatches_inline) is
@@ -3091,12 +3106,26 @@ impl SendAsyncElementDyn for BoxedElementAdapter {
     }
 }
 
+/// One answer for `process`, the rest of `output` queued behind whatever is
+/// already waiting — an input is never spent on fetching an older output.
+///
+/// The usual case, one buffer and nothing waiting, touches no queue.
+fn queue_output(pending: &mut VecDeque<Buffer>, output: Output) -> Result<Option<Buffer>> {
+    match output {
+        Output::None => {}
+        Output::Single(buffer) if pending.is_empty() => return Ok(Some(buffer)),
+        Output::Single(buffer) => pending.push_back(buffer),
+        Output::Multiple(buffers) => pending.extend(buffers),
+    }
+    Ok(pending.pop_front())
+}
+
 /// Wrapper to adapt a sync [`Transform`] to [`AsyncElementDyn`].
 ///
 /// This adapter supports transforms that produce multiple outputs.
 pub struct TransformAdapter<T: Transform> {
     inner: T,
-    pending: Vec<Buffer>,
+    pending: VecDeque<Buffer>,
 }
 
 impl<T: Transform> TransformAdapter<T> {
@@ -3104,7 +3133,7 @@ impl<T: Transform> TransformAdapter<T> {
     pub fn new(transform: T) -> Self {
         Self {
             inner: transform,
-            pending: Vec::new(),
+            pending: VecDeque::new(),
         }
     }
 }
@@ -3140,30 +3169,16 @@ impl<T: Transform + Send + 'static> SendAsyncElementDyn for TransformAdapter<T> 
     }
 
     fn process_inline(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
-        // First, return any pending buffers from previous multi-output
-        if !self.pending.is_empty() {
-            return Ok(Some(self.pending.remove(0)));
+        if let Some(buffer) = input {
+            let output = self.inner.transform(buffer)?;
+            queue_output(&mut self.pending, output)
+        } else {
+            Ok(self.pending.pop_front())
         }
+    }
 
-        match input {
-            Some(buffer) => {
-                let output = self.inner.transform(buffer)?;
-                match output {
-                    Output::None => Ok(None),
-                    Output::Single(b) => Ok(Some(b)),
-                    Output::Multiple(mut v) => {
-                        if v.is_empty() {
-                            Ok(None)
-                        } else {
-                            let first = v.remove(0);
-                            self.pending = v;
-                            Ok(Some(first))
-                        }
-                    }
-                }
-            }
-            None => Ok(None),
-        }
+    fn take_pending(&mut self) -> Option<Buffer> {
+        self.pending.pop_front()
     }
 
     async fn process(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
@@ -3192,7 +3207,7 @@ impl<T: Transform + Send + 'static> SendAsyncElementDyn for TransformAdapter<T> 
 
     async fn flush(&mut self) -> Result<Output> {
         // Include any pending buffers plus flush output
-        let mut all = std::mem::take(&mut self.pending);
+        let mut all = Vec::from(std::mem::take(&mut self.pending));
         let flush_output = self.inner.flush()?;
         match flush_output {
             Output::None => {}
@@ -3547,7 +3562,7 @@ impl<S: AsyncSink + Send + 'static> SendAsyncElementDyn for AsyncSinkAdapter<S> 
 /// Wrapper to adapt an [`AsyncTransform`] to [`AsyncElementDyn`].
 pub struct AsyncTransformAdapter<T: AsyncTransform> {
     inner: T,
-    pending: Vec<Buffer>,
+    pending: VecDeque<Buffer>,
 }
 
 impl<T: AsyncTransform> AsyncTransformAdapter<T> {
@@ -3555,7 +3570,7 @@ impl<T: AsyncTransform> AsyncTransformAdapter<T> {
     pub fn new(transform: T) -> Self {
         Self {
             inner: transform,
-            pending: Vec::new(),
+            pending: VecDeque::new(),
         }
     }
 }
@@ -3586,30 +3601,16 @@ impl<T: AsyncTransform + Send + 'static> SendAsyncElementDyn for AsyncTransformA
     }
 
     async fn process(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
-        // First, return any pending buffers from previous multi-output
-        if !self.pending.is_empty() {
-            return Ok(Some(self.pending.remove(0)));
+        if let Some(buffer) = input {
+            let output = self.inner.transform(buffer).await?;
+            queue_output(&mut self.pending, output)
+        } else {
+            Ok(self.pending.pop_front())
         }
+    }
 
-        match input {
-            Some(buffer) => {
-                let output = self.inner.transform(buffer).await?;
-                match output {
-                    Output::None => Ok(None),
-                    Output::Single(b) => Ok(Some(b)),
-                    Output::Multiple(mut v) => {
-                        if v.is_empty() {
-                            Ok(None)
-                        } else {
-                            let first = v.remove(0);
-                            self.pending = v;
-                            Ok(Some(first))
-                        }
-                    }
-                }
-            }
-            None => Ok(None),
-        }
+    fn take_pending(&mut self) -> Option<Buffer> {
+        self.pending.pop_front()
     }
 
     fn input_caps(&self) -> Caps {
@@ -3626,7 +3627,7 @@ impl<T: AsyncTransform + Send + 'static> SendAsyncElementDyn for AsyncTransformA
 
     async fn flush(&mut self) -> Result<Output> {
         // Include any pending buffers plus flush output
-        let mut all = std::mem::take(&mut self.pending);
+        let mut all = Vec::from(std::mem::take(&mut self.pending));
         let flush_output = self.inner.flush().await?;
         match flush_output {
             Output::None => {}
@@ -4583,5 +4584,101 @@ mod tests {
             assert!(matches!(out, Some(Event::FlushStart)));
             assert_eq!(adapter.inner.seen, ["flush-start"]);
         }
+    }
+
+    /// Three buffers for every input.
+    struct Triple;
+    impl Transform for Triple {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(vec![buffer.clone(), buffer.clone(), buffer]))
+        }
+    }
+    struct AsyncTriple;
+    impl AsyncTransform for AsyncTriple {
+        async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(vec![buffer.clone(), buffer.clone(), buffer]))
+        }
+    }
+
+    fn numbered(arena: &SharedArena, sequence: u64) -> Buffer {
+        let slot = arena.acquire().unwrap();
+        Buffer::new(
+            MemoryHandle::with_len(slot, 8),
+            Metadata::from_sequence(sequence),
+        )
+    }
+
+    /// The caller that drains gets every buffer; `take_pending` is what it
+    /// drains through.
+    #[test]
+    fn several_outputs_for_one_input_are_handed_over_through_take_pending() {
+        let arena = SharedArena::new(64, 8).unwrap();
+        let mut adapter = DynAsyncElement::new_box(TransformAdapter::new(Triple));
+        let mut seen = Vec::new();
+        for sequence in 0..3 {
+            let mut next =
+                SendAsyncElementDyn::process_inline(&mut adapter, Some(numbered(&arena, sequence)))
+                    .unwrap();
+            while let Some(buffer) = next {
+                seen.push(buffer.metadata().sequence);
+                next = SendAsyncElementDyn::take_pending(&mut adapter);
+            }
+        }
+        assert_eq!(seen, [0, 0, 0, 1, 1, 1, 2, 2, 2]);
+    }
+
+    /// A caller that does not drain still loses nothing: an input offered
+    /// while buffers wait is transformed and queued behind them (#463 — it
+    /// used to be dropped, and one waiting buffer returned in its place).
+    #[test]
+    fn an_input_offered_while_outputs_wait_is_not_dropped() {
+        let arena = SharedArena::new(64, 8).unwrap();
+        let mut adapter = DynAsyncElement::new_box(TransformAdapter::new(Triple));
+        let mut seen = Vec::new();
+        for sequence in 0..2 {
+            let out =
+                SendAsyncElementDyn::process_inline(&mut adapter, Some(numbered(&arena, sequence)))
+                    .unwrap();
+            seen.push(out.unwrap().metadata().sequence);
+        }
+        while let Some(buffer) = SendAsyncElementDyn::take_pending(&mut adapter) {
+            seen.push(buffer.metadata().sequence);
+        }
+        assert_eq!(seen, [0, 0, 0, 1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn the_async_adapter_queues_and_hands_over_the_same_way() {
+        let arena = SharedArena::new(64, 8).unwrap();
+        let mut adapter = DynAsyncElement::new_box(AsyncTransformAdapter::new(AsyncTriple));
+        let mut seen = Vec::new();
+        for sequence in 0..2 {
+            let out = SendAsyncElementDyn::process(&mut adapter, Some(numbered(&arena, sequence)))
+                .await
+                .unwrap();
+            seen.push(out.unwrap().metadata().sequence);
+        }
+        while let Some(buffer) = SendAsyncElementDyn::take_pending(&mut adapter) {
+            seen.push(buffer.metadata().sequence);
+        }
+        assert_eq!(seen, [0, 0, 0, 1, 1, 1]);
+    }
+
+    /// What is still waiting at the end of the stream leaves with the flush.
+    #[tokio::test]
+    async fn buffers_still_waiting_leave_with_the_flush() {
+        let arena = SharedArena::new(64, 8).unwrap();
+        let mut adapter = DynAsyncElement::new_box(TransformAdapter::new(Triple));
+        let first =
+            SendAsyncElementDyn::process_inline(&mut adapter, Some(numbered(&arena, 7))).unwrap();
+        assert!(first.is_some());
+        assert_eq!(
+            SendAsyncElementDyn::flush(&mut adapter)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(SendAsyncElementDyn::take_pending(&mut adapter).is_none());
     }
 }

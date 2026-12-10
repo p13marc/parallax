@@ -462,6 +462,131 @@ async fn test_hybrid_pipeline_data_flow() {
     }
 }
 
+/// A transform on the RT thread that makes three buffers from each input
+/// sends all three across the bridge before it takes the next input (#463).
+#[tokio::test]
+async fn test_rt_transform_with_several_outputs_per_input() {
+    use parallax::element::{Output, Transform};
+
+    /// `self.0` buffers for each input.
+    struct RtFanOut(usize);
+    impl Transform for RtFanOut {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(vec![buffer; self.0]))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    async fn delivered(inputs: u64, per_input: usize) -> u64 {
+        let sink_count = Arc::new(AtomicU64::new(0));
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source("src", NullSource::new(inputs));
+        let rt = pipeline.add_transform("rt", RtFanOut(per_input));
+        let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
+        pipeline.link(src, rt).unwrap();
+        pipeline.link(rt, sink).unwrap();
+
+        let executor = Executor::with_config(ExecutorConfig::hybrid());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor.run(&mut pipeline),
+        )
+        .await
+        .expect("the pipeline ends")
+        .unwrap();
+        sink_count.load(Ordering::Relaxed)
+    }
+
+    assert_eq!(delivered(10, 3).await, 30);
+    // More from one input than the bridge holds (16): what does not fit
+    // waits and crosses on later cycles and at the end of the stream.
+    assert_eq!(delivered(3, 100).await, 300);
+}
+
+/// The same with a sink slower than the RT cycle: the bridge stays full, so
+/// what the transform made waits — and while the bridge is full the node
+/// takes no input. Taking one would push what it answered at a full bridge,
+/// which drops it (159 of 160 before the node waited).
+#[tokio::test]
+async fn test_rt_multi_output_transform_with_a_slow_sink_loses_none() {
+    use parallax::element::{AsyncSink, ConsumeContext, Output, Transform};
+
+    struct RtFanOut(usize);
+    impl Transform for RtFanOut {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(vec![buffer; self.0]))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    struct SlowSink(Arc<AtomicU64>);
+    impl AsyncSink for SlowSink {
+        async fn consume(&mut self, _ctx: &ConsumeContext<'_>) -> Result<()> {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let seen = Arc::new(AtomicU64::new(0));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(4));
+    let rt = pipeline.add_transform("rt", RtFanOut(40));
+    let sink = pipeline.add_async_sink("sink", SlowSink(seen.clone()));
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, sink).unwrap();
+
+    let executor = Executor::with_config(ExecutorConfig::hybrid());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        executor.run(&mut pipeline),
+    )
+    .await
+    .expect("the pipeline ends")
+    .unwrap();
+    assert_eq!(seen.load(Ordering::Relaxed), 4 * 40);
+}
+
+/// A sink that fails mid-stream leaves the RT node's output bridge full with
+/// nobody to empty it. The node holds its input back on a full bridge, so
+/// this is the case that must not turn into a hang: the run ends with the
+/// sink's error.
+#[tokio::test]
+async fn test_a_failed_sink_after_an_rt_node_ends_the_run() {
+    use parallax::element::{AsyncSink, ConsumeContext};
+
+    struct FailsAfter(u32);
+    impl AsyncSink for FailsAfter {
+        async fn consume(&mut self, _ctx: &ConsumeContext<'_>) -> Result<()> {
+            if self.0 == 0 {
+                return Err(parallax::error::Error::Element("the sink gave up".into()));
+            }
+            self.0 -= 1;
+            Ok(())
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(100_000));
+    let rt = pipeline.add_transform("rt", PassThrough::new());
+    let sink = pipeline.add_async_sink("sink", FailsAfter(3));
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, sink).unwrap();
+
+    let executor = Executor::with_config(ExecutorConfig::hybrid());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        executor.run(&mut pipeline),
+    )
+    .await
+    .expect("the run ends when its sink fails");
+    assert!(result.is_err(), "the sink's error is the run's");
+}
+
 /// Test that PassThrough (RT-safe + low latency) runs in the RT thread
 /// when the executor is in Hybrid mode.
 #[tokio::test]
