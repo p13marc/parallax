@@ -235,7 +235,9 @@ pub use mux::{
 pub use mux::{TsMux, TsMuxConfig, TsMuxStats, TsMuxStreamType, TsMuxTrack};
 
 // Metadata
-pub use metadata::{KlvEncoder, KlvTag, StanagMetadataBuilder, Uls, decode_ber_length};
+pub use metadata::{
+    KlvEncoder, KlvPacket, KlvTag, StanagMetadataBuilder, Uas0601, Uls, decode_ber_length,
+};
 
 // Utility
 pub use util::{Identity, IdentityStats, PassThrough};

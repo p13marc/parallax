@@ -594,7 +594,8 @@ Not feature-gated (pure Rust).
 
 | Element | Description |
 |---------|-------------|
-| `KlvEncoder` | KLV (Key-Length-Value) encoding for STANAG 4609 / MISB metadata (`KlvTag`, `Uls`, BER lengths) |
+| `KlvEncoder` | KLV (Key-Length-Value) encoding for STANAG 4609 / MISB metadata (`KlvTag`, `Uls`, BER lengths); `write_to(uls, &mut store)` puts a packet in a `UnitStore` (`ArenaStore::<KlvProfile>` for a `Buffer`) |
+| `KlvPacket` / `Uas0601` | Read a KLV packet back: key, items, checksum verdict; and its MISB ST 0601 fields in engineering units |
 | `StanagMetadataBuilder` | Fluent builder for common MISB 0601 fields |
 
 Attach KLV to buffers via `metadata.set_klv(bytes)` and mux it as a private data track in MPEG-TS (`TsMuxStreamType::Klv`).

@@ -223,6 +223,25 @@ untold.sample(0);
 assert.equal(untold.state(500), "live");
 assert.equal(untold.state(1500), "stalled");
 
+// --- KLV: sensor metadata beside the picture (MISB ST 0601) -------------------
+const klvBytes = readFileSync(join(fixtures, "klv", "st0601.klv"));
+const klv = px.decodeKlv(klvBytes);
+assert.equal(klv.isSt0601, true);
+assert.equal(klv.checksumOk, true);
+assert.equal(klv.length, klvBytes.length);
+assert.equal(klv.timestampUs, 1_700_000_000_123_456);
+assert.equal(klv.missionId, "OVERWATCH");
+assert.equal(klv.platformDesignation, "MQ-9");
+assert.ok(Math.abs(klv.sensorLatitude - 37.235) < 1e-6);
+assert.ok(Math.abs(klv.sensorLongitude + 115.8111) < 1e-6);
+assert.ok(Math.abs(klv.sensorAltitude - 1500) < 0.2);
+assert.ok(Math.abs(klv.platformRoll - 12.5) < 0.01);
+assert.equal(klv.version, 17);
+const damagedKlv = Uint8Array.from(klvBytes);
+damagedKlv[damagedKlv.length - 5] ^= 1;
+assert.equal(px.decodeKlv(damagedKlv).checksumOk, false, "damage is reported, not thrown");
+assert.throws(() => px.decodeKlv(new Uint8Array([1, 2, 3])), /16-byte key/);
+
 // --- MPEG-TS: a stream that arrives in a container ---------------------------
 const ts = readFileSync(join(fixtures, "tiny_h264_aac.ts"));
 const demux = new px.TsDemuxer();

@@ -1,8 +1,14 @@
-//! Metadata encoding/decoding elements.
+//! Metadata encoding and decoding: KLV (STANAG 4609 / MISB).
 //!
-//! - [`KlvEncoder`]: KLV encoder for STANAG 4609 / MISB metadata
-//! - [`StanagMetadataBuilder`]: Convenient builder for STANAG metadata
+//! The code is [`parallax_media::klv`]; this module is its place in the
+//! engine's element namespace.
+//!
+//! - [`KlvEncoder`], [`StanagMetadataBuilder`]: write packets
+//! - [`KlvPacket`], [`Uas0601`]: read them
+//!
+//! A packet becomes a `Buffer` through [`KlvEncoder::write_to`] and a
+//! [`crate::memory::ArenaStore`] (`KlvProfile` sizes one for metadata).
 
-mod klv;
-
-pub use klv::{KlvEncoder, KlvTag, StanagMetadataBuilder, Uls, decode_ber_length};
+pub use parallax_media::klv::{
+    KlvEncoder, KlvPacket, KlvTag, StanagMetadataBuilder, Uas0601, Uls, decode_ber_length,
+};

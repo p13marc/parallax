@@ -10,6 +10,41 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed: KLV is in the media crate, reads as well as writes, and matches the standard (#449)
+
+`KlvEncoder`, `StanagMetadataBuilder`, `KlvTag` and `Uls` moved to
+`parallax-pipeline-media` (`parallax_media::klv`); `parallax::elements::…` are
+the same paths. New: **`KlvPacket::parse`** reads a packet back (key, items,
+checksum verdict, how many bytes it took) and **`Uas0601::read`** gives its
+ST 0601 fields in engineering units. `parallax-web` exports it as
+`decodeKlv(bytes)`.
+
+Two things the encoder wrote did not match MISB ST 0601, and a decoder that
+is right could not have read them:
+
+- **Fixed — the checksum.** It was summed over the local set's items only.
+  The standard sums the whole packet, from the first byte of the 16-byte key
+  through the checksum item's length byte. Every packet this encoder wrote
+  failed a conforming receiver's check.
+- **Fixed — platform pitch and roll.** Both were scaled over ±90°. Tag 6 is
+  ±20° and tag 7 is ±50°, so 5° of pitch was written as what a reader takes
+  for 1.1°. A value outside the range is now the standard's out-of-range
+  indicator, not the nearest limit.
+- **Fixed — tags above 127.** A tag is a BER-OID; `KlvTag::Custom(n)` with
+  `n ≥ 128` was written as one raw byte, which reads as the first half of a
+  longer tag. It is two bytes now.
+
+Breaking:
+
+- `KlvEncoder::to_buffer` / `to_st0601_buffer` and
+  `StanagMetadataBuilder::build_st0601_buffer` are gone, with the arena each
+  encoder carried for them. `encoder.write_to(uls, &mut store)` writes into
+  any `UnitStore`; `memory::ArenaStore::<KlvProfile>::default()` is the one
+  that yields a `Buffer`.
+- `add_current_timestamp()` and `timestamp_now()` are gone: nothing in the
+  media crate reads a clock. Pass the time — `add_timestamp(micros)`,
+  `.timestamp(micros)`.
+
 ### Fixed: a transform that returns several buffers per input no longer loses the inputs that follow (#463)
 
 A `Transform` or `AsyncTransform` answering `Output::Multiple` had its

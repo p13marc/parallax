@@ -18,4 +18,6 @@ The bytes-to-bytes crate (package `parallax-pipeline-media`, lib `parallax_media
 - `SeekSnap` and `TrackLabel` moved to the **core** (`parallax_core::seek`, `::track`) for the reader to name; the engine re-exports both where they were. `TrackLabel::to_tags` could not follow (it returns the engine's `TagList`): it is the free function `elements::track_tags`.
 - The parser's tests that need a muxer (`TsMux` is still in the engine) stayed in `src/elements/demux/mpegts.rs` and run through the alias; the ones that need only bytes are here.
 
-What is here: `converters` (#447), `output`, `ts`, `packed_audio`, `mp4`, `fmp4` (#448). What is coming: KLV (#449); the muxers (`TsMux`, `FMp4Mux`) are still in the engine.
+- **`klv` (#449) is unfeatured and reads no clock**: `KlvEncoder`/`StanagMetadataBuilder` write, `KlvPacket::parse` + `Uas0601::read` read. The checksum covers the packet from the key's first byte through the checksum item's length byte (it used to cover the local set only — wrong, and every conforming receiver said so); pitch is ±20° and roll ±50° (they were ±90°), and out of range is the indicator value, never a clamp. `tests/fixtures/klv/st0601.klv` is what the encoder writes — `parallax-web`'s test fails if they part, and regenerates it under `PARALLAX_WRITE_FIXTURES=1`. No packet from another implementation has been checked against it.
+
+What is here: `converters` (#447), `output`, `ts`, `packed_audio`, `mp4`, `fmp4` (#448), `klv` (#449). The muxers (`TsMux`, `FMp4Mux`) are still in the engine.

@@ -17,6 +17,9 @@
 //! CMAF) first: bytes in, access units out, by the same parsers the engine's
 //! `tsdemux` and `fmp4demux` elements wrap (`parallax-media`).
 //!
+//! Sensor metadata that rides beside the picture as KLV (STANAG 4609 /
+//! MISB ST 0601) is read by [`decodeKlv`](decode_klv).
+//!
 //! Transport (zenoh-ts), decode (WebCodecs) and display (canvas / WebGPU) are
 //! the browser's. Everything here is a pure function of bytes, so every
 //! function is tested on the host by `cargo test -p parallax-web` against the
@@ -35,6 +38,7 @@ use parallax_core::media_key::MediaKeyShape;
 use parallax_core::video::fit;
 use parallax_core::wire::FrameMeta;
 use parallax_media::fmp4::{FMp4Parser, FMp4Track};
+use parallax_media::klv::{KlvPacket, Uas0601, Uls};
 use parallax_media::output::SharedUnit;
 use parallax_media::ts::{TsDemux, TsFrame, TsStreamType};
 use wasm_bindgen::prelude::*;
@@ -376,6 +380,142 @@ impl TsDemuxer {
     }
 }
 
+/// A KLV packet's MISB ST 0601 fields, in engineering units.
+///
+/// A field is `undefined` when the packet does not carry it, or carries the
+/// standard's "out of range" value.
+#[wasm_bindgen]
+#[derive(Debug, Clone, PartialEq)]
+pub struct KlvInfo {
+    fields: Uas0601,
+    st0601: bool,
+    checksum_ok: Option<bool>,
+    length: usize,
+}
+
+#[wasm_bindgen]
+impl KlvInfo {
+    /// Whether the packet's key is the ST 0601 UAS Datalink Local Set's.
+    /// The fields are read either way; for another set they mean nothing.
+    #[wasm_bindgen(getter, js_name = isSt0601)]
+    pub fn is_st0601(&self) -> bool {
+        self.st0601
+    }
+
+    /// Whether the packet's checksum matches; `undefined` when it has none.
+    #[wasm_bindgen(getter, js_name = checksumOk)]
+    pub fn checksum_ok(&self) -> Option<bool> {
+        self.checksum_ok
+    }
+
+    /// Bytes the packet took: the next one, if any, starts there.
+    #[wasm_bindgen(getter)]
+    pub fn length(&self) -> usize {
+        self.length
+    }
+
+    /// Microseconds since the Unix epoch, as a number: exact until the year
+    /// 2255, which is where a `f64` runs out of whole microseconds.
+    #[wasm_bindgen(getter, js_name = timestampUs)]
+    pub fn timestamp_us(&self) -> Option<f64> {
+        self.fields.timestamp_us.map(|us| us as f64)
+    }
+
+    /// Mission identifier.
+    #[wasm_bindgen(getter, js_name = missionId)]
+    pub fn mission_id(&self) -> Option<String> {
+        self.fields.mission_id.clone()
+    }
+
+    /// Platform designation (the airframe's name).
+    #[wasm_bindgen(getter, js_name = platformDesignation)]
+    pub fn platform_designation(&self) -> Option<String> {
+        self.fields.platform_designation.clone()
+    }
+
+    /// Platform heading in degrees, 0 to 360.
+    #[wasm_bindgen(getter, js_name = platformHeading)]
+    pub fn platform_heading(&self) -> Option<f64> {
+        self.fields.platform_heading
+    }
+
+    /// Platform pitch in degrees, ±20.
+    #[wasm_bindgen(getter, js_name = platformPitch)]
+    pub fn platform_pitch(&self) -> Option<f64> {
+        self.fields.platform_pitch
+    }
+
+    /// Platform roll in degrees, ±50.
+    #[wasm_bindgen(getter, js_name = platformRoll)]
+    pub fn platform_roll(&self) -> Option<f64> {
+        self.fields.platform_roll
+    }
+
+    /// Sensor latitude in degrees.
+    #[wasm_bindgen(getter, js_name = sensorLatitude)]
+    pub fn sensor_latitude(&self) -> Option<f64> {
+        self.fields.sensor_latitude
+    }
+
+    /// Sensor longitude in degrees.
+    #[wasm_bindgen(getter, js_name = sensorLongitude)]
+    pub fn sensor_longitude(&self) -> Option<f64> {
+        self.fields.sensor_longitude
+    }
+
+    /// Sensor altitude in metres above mean sea level.
+    #[wasm_bindgen(getter, js_name = sensorAltitude)]
+    pub fn sensor_altitude(&self) -> Option<f64> {
+        self.fields.sensor_altitude
+    }
+
+    /// Slant range to the frame centre, in metres.
+    #[wasm_bindgen(getter, js_name = slantRange)]
+    pub fn slant_range(&self) -> Option<f64> {
+        self.fields.slant_range
+    }
+
+    /// Frame centre latitude in degrees.
+    #[wasm_bindgen(getter, js_name = frameCenterLatitude)]
+    pub fn frame_center_latitude(&self) -> Option<f64> {
+        self.fields.frame_center_latitude
+    }
+
+    /// Frame centre longitude in degrees.
+    #[wasm_bindgen(getter, js_name = frameCenterLongitude)]
+    pub fn frame_center_longitude(&self) -> Option<f64> {
+        self.fields.frame_center_longitude
+    }
+
+    /// The version of ST 0601 the packet was written to.
+    #[wasm_bindgen(getter)]
+    pub fn version(&self) -> Option<u8> {
+        self.fields.version
+    }
+}
+
+/// Read the KLV packet at the start of `data`.
+///
+/// Throws for bytes that are not a whole packet. A packet whose checksum
+/// does not match is returned, with `checksumOk` false: whether to show
+/// damaged metadata is the page's decision.
+#[wasm_bindgen(js_name = decodeKlv)]
+pub fn decode_klv(data: &[u8]) -> Result<KlvInfo, JsError> {
+    read_klv(data).map_err(|e| JsError::new(&e))
+}
+
+/// [`decode_klv`] with an error the host tests can read: a `JsError` cannot
+/// be built off wasm.
+fn read_klv(data: &[u8]) -> Result<KlvInfo, String> {
+    let packet = KlvPacket::parse(data).map_err(|e| e.to_string())?;
+    Ok(KlvInfo {
+        fields: Uas0601::read(&packet),
+        st0601: packet.is(Uls::MisbSt0601),
+        checksum_ok: packet.checksum_ok,
+        length: packet.len,
+    })
+}
+
 /// One sample out of an [`FMp4Demuxer`].
 #[wasm_bindgen]
 #[derive(Debug)]
@@ -496,6 +636,56 @@ impl FMp4Demuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KLV_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/fixtures/klv/st0601.klv"
+    );
+
+    /// The packet `tests/fixtures/klv/st0601.klv` holds, as the encoder
+    /// writes it today.
+    fn klv_packet() -> Vec<u8> {
+        parallax_media::klv::StanagMetadataBuilder::new()
+            .timestamp(1_700_000_000_123_456)
+            .mission_id("OVERWATCH")
+            .platform_designation("MQ-9")
+            .sensor_position(37.2350, -115.8111, 1500.0)
+            .frame_center(37.2300, -115.8100)
+            .platform_attitude(182.5, -4.25, 12.5)
+            .slant_range(12_345.0)
+            .version(17)
+            .build_st0601()
+    }
+
+    /// The fixture `smoke.mjs` decodes is what the encoder writes: a change
+    /// to the encoding fails here, with the file to regenerate
+    /// (`PARALLAX_WRITE_FIXTURES=1 cargo test -p parallax-web`).
+    #[test]
+    fn the_klv_fixture_is_what_the_encoder_writes() {
+        let packet = klv_packet();
+        if std::env::var_os("PARALLAX_WRITE_FIXTURES").is_some() {
+            std::fs::write(KLV_FIXTURE, &packet).expect("write the fixture");
+        }
+        assert_eq!(std::fs::read(KLV_FIXTURE).expect("fixture"), packet);
+    }
+
+    #[test]
+    fn a_klv_packet_reads_as_its_fields() {
+        let info = read_klv(&klv_packet()).unwrap();
+        assert!(info.is_st0601());
+        assert_eq!(info.checksum_ok(), Some(true));
+        assert_eq!(info.timestamp_us(), Some(1_700_000_000_123_456.0));
+        assert_eq!(info.mission_id().as_deref(), Some("OVERWATCH"));
+        assert!((info.sensor_latitude().unwrap() - 37.2350).abs() < 1e-6);
+        assert!((info.platform_pitch().unwrap() + 4.25).abs() < 1e-3);
+        assert_eq!(info.version(), Some(17));
+
+        let mut damaged = klv_packet();
+        let last = damaged.len() - 5;
+        damaged[last] ^= 1;
+        assert_eq!(read_klv(&damaged).unwrap().checksum_ok(), Some(false));
+        assert!(read_klv(&[1, 2, 3]).unwrap_err().contains("16-byte key"));
+    }
 
     fn fragmented() -> Vec<Vec<u8>> {
         ["init.mp4", "seg0.m4s", "seg1.m4s"]

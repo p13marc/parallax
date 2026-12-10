@@ -23,6 +23,8 @@ pub trait ArenaProfile {
     const NAME: &'static str;
     /// Slots a standalone demuxer gets (no executor, no budget).
     const SLOTS: usize;
+    /// The smallest slot the arena is built with; it grows past it to fit.
+    const MIN_SLOT_SIZE: usize = defaults::DEMUX_MIN_SLOT_SIZE;
 }
 
 /// The MPEG-TS demuxer's sizing.
@@ -42,6 +44,17 @@ pub struct PackedAudioProfile;
 impl ArenaProfile for PackedAudioProfile {
     const NAME: &'static str = "packed audio";
     const SLOTS: usize = defaults::TS_DEMUX_SLOT_COUNT;
+}
+
+/// Sizing for small metadata packets (KLV): what `KlvEncoder::write_to`
+/// wants of a store.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KlvProfile;
+
+impl ArenaProfile for KlvProfile {
+    const NAME: &'static str = "klvencoder";
+    const SLOTS: usize = defaults::METADATA_SLOT_COUNT;
+    const MIN_SLOT_SIZE: usize = defaults::METADATA_SLOT_SIZE;
 }
 
 /// Demuxed access units in an [`OutputArena`]: one slot per run, each unit a
@@ -66,7 +79,7 @@ impl<P: ArenaProfile> Default for ArenaStore<P> {
     fn default() -> Self {
         Self {
             arena: OutputArena::new(P::SLOTS)
-                .with_min_slot_size(defaults::DEMUX_MIN_SLOT_SIZE)
+                .with_min_slot_size(P::MIN_SLOT_SIZE)
                 .grow_to_fit(),
             profile: PhantomData,
         }
@@ -120,5 +133,27 @@ mod tests {
         );
         drop((a, b));
         assert!(store.acquire(6).unwrap().is_some());
+    }
+
+    /// A KLV packet as a `Buffer`, and one past the slot size: the arena
+    /// grows to fit instead of panicking on the copy, as the process-wide
+    /// arena this replaced did (#95).
+    #[test]
+    fn a_klv_packet_becomes_a_buffer_whatever_its_size() {
+        use parallax_media::klv::{KlvEncoder, KlvTag, Uls};
+        let mut store = ArenaStore::<KlvProfile>::default();
+        let mut encoder = KlvEncoder::new();
+        let small = encoder
+            .write_to(Uls::MisbSt0601, &mut store)
+            .unwrap()
+            .unwrap();
+        assert_eq!(small.as_bytes(), encoder.encode_st0601());
+
+        encoder.add_tag(KlvTag::Custom(90), vec![0xAB; 100_000]);
+        let large = encoder
+            .write_to(Uls::MisbSt0601, &mut store)
+            .unwrap()
+            .unwrap();
+        assert!(large.len() > 100_000);
     }
 }

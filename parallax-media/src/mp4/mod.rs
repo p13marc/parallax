@@ -18,14 +18,17 @@
 //! # Example
 //!
 //! ```rust,ignore
-//! use parallax::elements::Mp4Demux;
+//! use parallax_media::mp4::Mp4Demux;
+//! use parallax_media::output::VecStore;
 //! use std::fs::File;
 //! use std::io::BufReader;
 //!
 //! let file = File::open("video.mp4")?;
 //! let size = file.metadata()?.len();
 //! let reader = BufReader::new(file);
-//! let mut demux = Mp4Demux::new(reader, size)?;
+//! // The second parameter is where the samples go: the heap here, the
+//! // engine's arena store in a pipeline.
+//! let mut demux: Mp4Demux<_, VecStore> = Mp4Demux::new(reader, size)?;
 //!
 //! // Get track information
 //! for track in demux.tracks() {
@@ -697,7 +700,8 @@ fn write_params(cfg: &crate::codec::annexb::NalConfig, out: &mut [u8]) -> usize 
 /// # Example
 ///
 /// ```rust,ignore
-/// use parallax::elements::Mp4Demux;
+/// use parallax_media::mp4::Mp4Demux;
+/// use parallax_media::output::VecStore;
 /// use std::fs::File;
 /// use std::io::BufReader;
 ///
@@ -705,7 +709,7 @@ fn write_params(cfg: &crate::codec::annexb::NalConfig, out: &mut [u8]) -> usize 
 /// let size = file.metadata()?.len();
 /// let reader = BufReader::new(file);
 ///
-/// let mut demux = Mp4Demux::new(reader, size)?;
+/// let mut demux: Mp4Demux<_, VecStore> = Mp4Demux::new(reader, size)?;
 ///
 /// // Iterate through tracks
 /// for track in demux.tracks() {

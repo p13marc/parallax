@@ -23,6 +23,7 @@
 pub mod converters;
 #[cfg(feature = "mp4")]
 pub mod fmp4;
+pub mod klv;
 #[cfg(feature = "mp4")]
 pub mod mp4;
 pub mod output;

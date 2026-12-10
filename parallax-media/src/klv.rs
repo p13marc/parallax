@@ -1,31 +1,38 @@
-//! KLV (Key-Length-Value) encoder for STANAG 4609 / MISB metadata.
+//! KLV (Key-Length-Value) metadata: STANAG 4609 / MISB, written and read.
 //!
-//! This module provides utilities for creating KLV-encoded metadata packets
-//! that can be multiplexed into MPEG-TS streams. Commonly used for:
+//! A KLV packet is a 16-byte universal label, a BER length, and a *local
+//! set* of tag-length-value items — the form sensor metadata takes beside
+//! the video in an MPEG-TS stream:
 //!
 //! - STANAG 4609 (NATO motion imagery)
 //! - MISB ST 0601 (UAS Datalink Local Set)
 //! - MISB ST 0102 (Security Metadata Local Set)
 //!
-//! # Example
+//! [`KlvEncoder`] and [`StanagMetadataBuilder`] write packets;
+//! [`KlvPacket::parse`] reads one back, and [`Uas0601`] is its ST 0601
+//! fields in engineering units.
 //!
-//! ```rust,ignore
-//! use parallax::elements::metadata::{KlvEncoder, KlvTag, Uls};
-//!
-//! let mut encoder = KlvEncoder::new();
-//!
-//! // Add platform location
-//! encoder.add_tag(KlvTag::SensorLatitude, 37.2350_f64.to_be_bytes().to_vec());
-//! encoder.add_tag(KlvTag::SensorLongitude, (-115.8111_f64).to_be_bytes().to_vec());
-//!
-//! // Get encoded KLV packet (with MISB ST 0601 ULS)
-//! let klv_data = encoder.encode_with_uls(Uls::MisbSt0601);
 //! ```
+//! use parallax_media::klv::{KlvPacket, StanagMetadataBuilder, Uas0601};
+//!
+//! let bytes = StanagMetadataBuilder::new()
+//!     .timestamp(1_700_000_000_000_000)
+//!     .sensor_position(37.2350, -115.8111, 1500.0)
+//!     .build_st0601();
+//!
+//! let packet = KlvPacket::parse(&bytes).unwrap();
+//! assert_eq!(packet.checksum_ok, Some(true));
+//! let fields = Uas0601::read(&packet);
+//! assert!((fields.sensor_latitude.unwrap() - 37.2350).abs() < 1e-6);
+//! ```
+//!
+//! Nothing here reads a clock: a timestamp is the caller's to give
+//! ([`KlvEncoder::add_timestamp`]), which is also what makes a packet
+//! reproducible.
 
-use crate::buffer::{Buffer, MemoryHandle};
 use crate::error::{Error, Result};
-use crate::memory::{OutputArena, defaults};
 use crate::metadata::Metadata;
+use crate::output::UnitStore;
 
 use std::collections::BTreeMap;
 
@@ -314,27 +321,16 @@ pub fn decode_ber_length(data: &[u8]) -> Option<(usize, usize)> {
 // ============================================================================
 
 /// KLV encoder for creating STANAG 4609 / MISB metadata packets.
-#[derive(Debug)]
+#[derive(Debug, Clone, Default)]
 pub struct KlvEncoder {
     /// Tags and their values (BTreeMap for deterministic ordering).
     tags: BTreeMap<u8, Vec<u8>>,
-    /// Per-instance arena for [`to_buffer`](Self::to_buffer) outputs.
-    ///
-    /// This used to be a process-wide `static OnceLock<SharedArena>` shared
-    /// by every encoder in the process, with an unchecked copy that panicked
-    /// on a packet over the slot size (#95). `grow_to_fit` rebuilds instead.
-    output: OutputArena,
 }
 
 impl KlvEncoder {
     /// Create a new empty KLV encoder.
     pub fn new() -> Self {
-        Self {
-            tags: BTreeMap::new(),
-            output: OutputArena::new(defaults::METADATA_SLOT_COUNT)
-                .with_min_slot_size(defaults::METADATA_SLOT_SIZE)
-                .grow_to_fit(),
-        }
+        Self::default()
     }
 
     /// Add a tag with raw bytes value.
@@ -376,16 +372,6 @@ impl KlvEncoder {
     /// Add Unix timestamp (microseconds since epoch).
     pub fn add_timestamp(&mut self, micros: u64) -> &mut Self {
         self.add_u64(KlvTag::UnixTimeStamp, micros)
-    }
-
-    /// Add current Unix timestamp.
-    pub fn add_current_timestamp(&mut self) -> &mut Self {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let micros = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
-            .unwrap_or(0);
-        self.add_timestamp(micros)
     }
 
     /// Add sensor latitude (degrees, -90 to +90).
@@ -466,8 +452,14 @@ impl KlvEncoder {
                 continue; // Checksum is added at the end
             }
 
-            // Tag (1 byte for local set)
-            local_set.push(tag);
+            // Tag: a BER-OID — one byte below 128, two from there (ST 0601
+            // defines tags past 127, and a raw high byte would read as the
+            // first half of a longer tag).
+            if tag < 0x80 {
+                local_set.push(tag);
+            } else {
+                local_set.extend([0x81, tag & 0x7F]);
+            }
             // Length (BER encoded)
             local_set.extend(encode_ber_length(value.len()));
             // Value
@@ -486,24 +478,17 @@ impl KlvEncoder {
         // ULS key (16 bytes)
         packet.extend_from_slice(uls.as_bytes());
 
-        // Encode local set
         let local_set = self.encode_local_set();
 
-        // Calculate checksum over local set
-        let checksum = calculate_checksum(&local_set);
-
-        // Total value length = local set + checksum tag (1) + checksum length (1) + checksum (2)
-        let total_length = local_set.len() + 1 + 1 + 2;
-
-        // BER-encoded length
-        packet.extend(encode_ber_length(total_length));
-
-        // Local set
+        // Value length = local set + checksum tag (1) + its length (1) + checksum (2)
+        packet.extend(encode_ber_length(local_set.len() + 1 + 1 + 2));
         packet.extend(local_set);
 
-        // Checksum (tag 1, length 2, value 2 bytes)
+        // The checksum item closes the packet, and covers everything before
+        // its own two value bytes — the key and the length included.
         packet.push(u8::from(KlvTag::Checksum));
-        packet.push(2); // Length
+        packet.push(2);
+        let checksum = calculate_checksum(&packet);
         packet.extend(checksum.to_be_bytes());
 
         packet
@@ -514,27 +499,18 @@ impl KlvEncoder {
         self.encode_with_uls(Uls::MisbSt0601)
     }
 
-    /// Create a Buffer containing the encoded KLV data.
+    /// Write the packet into `store` as one unit.
     ///
-    /// `&mut self` because the buffer comes from the encoder's own arena —
-    /// the process-wide arena this replaced could not be sized or reclaimed
-    /// per instance (#95).
-    pub fn to_buffer(&mut self, uls: Uls) -> Result<Buffer> {
+    /// `Ok(None)` when the store has no room now — nothing was written, ask
+    /// again. The engine's store is an arena slot and the unit a `Buffer`.
+    pub fn write_to<S: UnitStore>(&self, uls: Uls, store: &mut S) -> Result<Option<S::Unit>> {
         let data = self.encode_with_uls(uls);
-        if data.is_empty() {
-            return Err(Error::Element("Empty KLV data".into()));
-        }
-        let mut slot = self.output.acquire(data.len(), "klvencoder")?;
-        slot.data_mut()[..data.len()].copy_from_slice(&data);
-        Ok(Buffer::new(
-            MemoryHandle::with_len(slot, data.len()),
-            Metadata::new(),
-        ))
-    }
-
-    /// Create a MISB ST 0601 Buffer.
-    pub fn to_st0601_buffer(&mut self) -> Result<Buffer> {
-        self.to_buffer(Uls::MisbSt0601)
+        let Some(mut slot) = store.acquire(data.len())? else {
+            return Ok(None);
+        };
+        S::bytes(&mut slot)[..data.len()].copy_from_slice(&data);
+        let run = store.seal(slot, data.len());
+        Ok(Some(store.unit(&run, 0, data.len(), Metadata::new())))
     }
 }
 
@@ -574,25 +550,38 @@ fn encode_heading(degrees: f64) -> u16 {
     scaled.round() as u16
 }
 
-/// Encode pitch (-90 to +90 degrees) as 2-byte IMAPB.
-fn encode_pitch(degrees: f64) -> i16 {
-    let clamped = degrees.clamp(-90.0, 90.0);
-    let scaled = (clamped / 90.0) * (i16::MAX as f64);
-    scaled.round() as i16
+/// Tag 6's range: platform pitch is ±20°. Steeper is "out of range".
+const PITCH_RANGE: f64 = 20.0;
+/// Tag 7's range: platform roll is ±50°.
+const ROLL_RANGE: f64 = 50.0;
+
+/// Map `degrees` in `±range` onto `±(2^15 - 1)`; outside it, the standard's
+/// out-of-range indicator (`-2^15`) — not the nearest limit, which would be
+/// a wrong attitude stated with confidence.
+fn encode_angle_i16(degrees: f64, range: f64) -> i16 {
+    if !(-range..=range).contains(&degrees) {
+        return i16::MIN;
+    }
+    ((degrees / range) * (i16::MAX as f64)).round() as i16
 }
 
-/// Encode roll (-90 to +90 degrees) as 2-byte IMAPB.
+/// Encode pitch (±20 degrees) as tag 6's 2 bytes.
+fn encode_pitch(degrees: f64) -> i16 {
+    encode_angle_i16(degrees, PITCH_RANGE)
+}
+
+/// Encode roll (±50 degrees) as tag 7's 2 bytes.
 fn encode_roll(degrees: f64) -> i16 {
-    let clamped = degrees.clamp(-90.0, 90.0);
-    let scaled = (clamped / 90.0) * (i16::MAX as f64);
-    scaled.round() as i16
+    encode_angle_i16(degrees, ROLL_RANGE)
 }
 
 // ============================================================================
 // Checksum Calculation
 // ============================================================================
 
-/// Calculate MISB checksum (running 16-bit sum).
+/// The ST 0601 checksum: a running 16-bit sum of the packet **from the first
+/// byte of its key through the checksum item's length byte**, even-indexed
+/// bytes in the high half and odd-indexed in the low.
 fn calculate_checksum(data: &[u8]) -> u16 {
     let mut sum: u16 = 0;
     for (i, &byte) in data.iter().enumerate() {
@@ -603,12 +592,181 @@ fn calculate_checksum(data: &[u8]) -> u16 {
 }
 
 // ============================================================================
-// Buffer Creation
+// Reading
 // ============================================================================
 
-impl Default for KlvEncoder {
-    fn default() -> Self {
-        Self::new()
+/// Decode a BER-OID tag (7 bits a byte, high bit set on all but the last),
+/// returning `(tag, bytes consumed)`.
+fn decode_ber_oid(data: &[u8]) -> Option<(u32, usize)> {
+    let mut tag = 0u32;
+    for (i, &byte) in data.iter().enumerate().take(4) {
+        tag = (tag << 7) | u32::from(byte & 0x7F);
+        if byte & 0x80 == 0 {
+            return Some((tag, i + 1));
+        }
+    }
+    None
+}
+
+/// One KLV packet, read: its key and the items of its local set.
+///
+/// Borrowed from the bytes it was parsed from — nothing is copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KlvPacket<'a> {
+    /// The 16-byte universal label.
+    pub key: [u8; 16],
+    /// The local set's items in the order they were written, the checksum
+    /// item included. A tag is a BER-OID, so it can exceed a byte.
+    pub items: Vec<(u32, &'a [u8])>,
+    /// Whether the checksum item matches the packet: `None` when the packet
+    /// has none (it is mandatory in ST 0601, absent in other sets).
+    pub checksum_ok: Option<bool>,
+    /// How many bytes of the input the packet took: several can follow one
+    /// another in a PES payload.
+    pub len: usize,
+}
+
+impl<'a> KlvPacket<'a> {
+    /// Read the packet at the start of `data`.
+    ///
+    /// Errors on bytes that are not a whole packet: a short key, a length
+    /// that runs past the end, an item cut in two. A wrong checksum is not
+    /// an error — it is reported in [`checksum_ok`](Self::checksum_ok), and
+    /// the caller decides whether a damaged packet is worth showing.
+    pub fn parse(data: &'a [u8]) -> Result<Self> {
+        let bad = |what: &str| Error::Element(format!("KLV: {what}"));
+        let key: [u8; 16] = data
+            .get(..16)
+            .and_then(|k| k.try_into().ok())
+            .ok_or_else(|| bad("shorter than a 16-byte key"))?;
+        if key[..4] != [0x06, 0x0E, 0x2B, 0x34] {
+            return Err(bad("the key is not a SMPTE universal label"));
+        }
+        let (value_len, len_bytes) =
+            decode_ber_length(&data[16..]).ok_or_else(|| bad("a truncated length"))?;
+        let start = 16 + len_bytes;
+        let end = start
+            .checked_add(value_len)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| bad("the length runs past the end of the data"))?;
+
+        let mut items = Vec::new();
+        let mut checksum_ok = None;
+        let mut at = start;
+        while at < end {
+            let (tag, tag_bytes) =
+                decode_ber_oid(&data[at..end]).ok_or_else(|| bad("a truncated tag"))?;
+            let (len, len_bytes) = decode_ber_length(&data[at + tag_bytes..end])
+                .ok_or_else(|| bad("a truncated item length"))?;
+            let value_at = at + tag_bytes + len_bytes;
+            let value_end = value_at
+                .checked_add(len)
+                .filter(|e| *e <= end)
+                .ok_or_else(|| bad("an item runs past the end of its set"))?;
+            let value = &data[value_at..value_end];
+            if tag == u32::from(u8::from(KlvTag::Checksum)) && len == 2 {
+                let stated = u16::from_be_bytes([value[0], value[1]]);
+                checksum_ok = Some(stated == calculate_checksum(&data[..value_at]));
+            }
+            items.push((tag, value));
+            at = value_end;
+        }
+        Ok(Self {
+            key,
+            items,
+            checksum_ok,
+            len: end,
+        })
+    }
+
+    /// Whether the key is `uls`'s.
+    pub fn is(&self, uls: Uls) -> bool {
+        &self.key == uls.as_bytes()
+    }
+
+    /// The value of the first item tagged `tag`.
+    pub fn get(&self, tag: KlvTag) -> Option<&'a [u8]> {
+        let tag = u32::from(u8::from(tag));
+        self.items.iter().find(|(t, _)| *t == tag).map(|(_, v)| *v)
+    }
+}
+
+/// The MISB ST 0601 fields this crate writes, read back in engineering
+/// units. A field is `None` when the packet does not carry it, carries it at
+/// the wrong length, or carries the standard's "out of range" indicator.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Uas0601 {
+    /// Tag 2: microseconds since the Unix epoch.
+    pub timestamp_us: Option<u64>,
+    /// Tag 3.
+    pub mission_id: Option<String>,
+    /// Tag 10.
+    pub platform_designation: Option<String>,
+    /// Tag 5: degrees, 0 to 360.
+    pub platform_heading: Option<f64>,
+    /// Tag 6: degrees, ±20.
+    pub platform_pitch: Option<f64>,
+    /// Tag 7: degrees, ±50.
+    pub platform_roll: Option<f64>,
+    /// Tag 13: degrees, ±90.
+    pub sensor_latitude: Option<f64>,
+    /// Tag 14: degrees, ±180.
+    pub sensor_longitude: Option<f64>,
+    /// Tag 15: metres above mean sea level, −900 to 19 000.
+    pub sensor_altitude: Option<f64>,
+    /// Tag 21: metres, 0 to 5 000 000.
+    pub slant_range: Option<f64>,
+    /// Tag 23: degrees, ±90.
+    pub frame_center_latitude: Option<f64>,
+    /// Tag 24: degrees, ±180.
+    pub frame_center_longitude: Option<f64>,
+    /// Tag 65: the version of ST 0601 the packet was written to.
+    pub version: Option<u8>,
+}
+
+impl Uas0601 {
+    /// Read the fields out of a parsed packet. Does not look at the key or
+    /// the checksum: the caller has both in the packet.
+    pub fn read(packet: &KlvPacket<'_>) -> Self {
+        fn be<const N: usize>(v: Option<&[u8]>) -> Option<[u8; N]> {
+            v?.try_into().ok()
+        }
+        // A signed value's most negative number is "out of range / error".
+        let signed32 = |tag, range: f64| {
+            let raw = i32::from_be_bytes(be(packet.get(tag))?);
+            (raw != i32::MIN).then(|| f64::from(raw) / f64::from(i32::MAX) * range)
+        };
+        let signed16 = |tag, range: f64| {
+            let raw = i16::from_be_bytes(be(packet.get(tag))?);
+            (raw != i16::MIN).then(|| f64::from(raw) / f64::from(i16::MAX) * range)
+        };
+        let unsigned16 = |tag| Some(f64::from(u16::from_be_bytes(be(packet.get(tag))?)));
+        let text = |tag| {
+            packet
+                .get(tag)
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(str::to_owned)
+        };
+        Self {
+            timestamp_us: be(packet.get(KlvTag::UnixTimeStamp)).map(u64::from_be_bytes),
+            mission_id: text(KlvTag::MissionId),
+            platform_designation: text(KlvTag::PlatformDesignation),
+            platform_heading: unsigned16(KlvTag::PlatformHeadingAngle)
+                .map(|raw| raw / f64::from(u16::MAX) * 360.0),
+            platform_pitch: signed16(KlvTag::PlatformPitchAngle, PITCH_RANGE),
+            platform_roll: signed16(KlvTag::PlatformRollAngle, ROLL_RANGE),
+            sensor_latitude: signed32(KlvTag::SensorLatitude, 90.0),
+            sensor_longitude: signed32(KlvTag::SensorLongitude, 180.0),
+            sensor_altitude: unsigned16(KlvTag::SensorTrueAltitude)
+                .map(|raw| raw / f64::from(u16::MAX) * 19_900.0 - 900.0),
+            slant_range: be(packet.get(KlvTag::SlantRange))
+                .map(|raw| f64::from(u32::from_be_bytes(raw)) / f64::from(u32::MAX) * 5_000_000.0),
+            frame_center_latitude: signed32(KlvTag::FrameCenterLatitude, 90.0),
+            frame_center_longitude: signed32(KlvTag::FrameCenterLongitude, 180.0),
+            version: packet
+                .get(KlvTag::UasLsVersion)
+                .and_then(|v| (v.len() == 1).then(|| v[0])),
+        }
     }
 }
 
@@ -620,17 +778,17 @@ impl Default for KlvEncoder {
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use parallax::elements::metadata::StanagMetadataBuilder;
+/// ```
+/// use parallax_media::klv::StanagMetadataBuilder;
 ///
 /// let klv = StanagMetadataBuilder::new()
-///     .timestamp_now()
+///     .timestamp(1_700_000_000_000_000)
 ///     .sensor_position(37.2350, -115.8111, 1500.0)
 ///     .frame_center(37.2300, -115.8100)
 ///     .platform_attitude(180.0, 5.0, 0.0)
 ///     .build_st0601();
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct StanagMetadataBuilder {
     encoder: KlvEncoder,
 }
@@ -641,12 +799,6 @@ impl StanagMetadataBuilder {
         Self {
             encoder: KlvEncoder::new(),
         }
-    }
-
-    /// Add current timestamp.
-    pub fn timestamp_now(mut self) -> Self {
-        self.encoder.add_current_timestamp();
-        self
     }
 
     /// Add Unix timestamp in microseconds.
@@ -716,11 +868,6 @@ impl StanagMetadataBuilder {
     /// Build as MISB ST 0601 encoded bytes.
     pub fn build_st0601(self) -> Vec<u8> {
         self.encoder.encode_st0601()
-    }
-
-    /// Build as a Buffer containing MISB ST 0601 data.
-    pub fn build_st0601_buffer(mut self) -> Result<Buffer> {
-        self.encoder.to_st0601_buffer()
     }
 
     /// Build with a custom ULS.
@@ -853,11 +1000,170 @@ mod tests {
         assert!(klv.len() > 40);
     }
 
+    /// The standard's rule, on bytes small enough to add by hand: even
+    /// positions are the high byte, odd the low, and the sum wraps.
     #[test]
-    fn test_checksum_calculation() {
-        let data = vec![0x01, 0x02, 0x03, 0x04];
-        let checksum = calculate_checksum(&data);
-        assert_ne!(checksum, 0);
+    fn the_checksum_is_a_running_sum_of_byte_pairs() {
+        assert_eq!(calculate_checksum(&[0x01, 0x02, 0x03, 0x04]), 0x0406);
+        assert_eq!(calculate_checksum(&[0x01, 0x02, 0x03]), 0x0402);
+        assert_eq!(calculate_checksum(&[0xFF, 0xFF, 0x01, 0x01]), 0x0100);
+    }
+
+    /// It covers the packet from the key's first byte through the checksum
+    /// item's length — not the local set alone, which is what this encoder
+    /// summed before: a receiver that checks would have refused every packet.
+    #[test]
+    fn the_checksum_covers_the_key_and_the_length() {
+        let packet = StanagMetadataBuilder::new()
+            .timestamp(1_700_000_000_000_000)
+            .mission_id("M1")
+            .build_st0601();
+        let n = packet.len();
+        assert_eq!(
+            packet[n - 4..n - 2],
+            [1, 2],
+            "the checksum item closes the packet"
+        );
+        let stated = u16::from_be_bytes([packet[n - 2], packet[n - 1]]);
+        assert_eq!(stated, calculate_checksum(&packet[..n - 2]));
+
+        // Any byte before it is covered: the key's first and last, the
+        // packet's length, an item, the checksum item's own length. Asked of
+        // the sum itself — damage to the key or a length is no packet at all
+        // to the reader.
+        for at in [0, 15, 16, 20, n - 3] {
+            let mut damaged = packet.clone();
+            damaged[at] ^= 0x10;
+            assert_ne!(
+                calculate_checksum(&damaged[..n - 2]),
+                stated,
+                "byte {at} is not in the sum"
+            );
+        }
+        // And where the damage leaves a packet, the reader says so.
+        let mut damaged = packet.clone();
+        damaged[20] ^= 0x10;
+        let read = KlvPacket::parse(&damaged).unwrap();
+        assert_eq!(read.checksum_ok, Some(false));
+    }
+
+    /// A tag past 127 is two bytes on the wire, and reads back as itself.
+    #[test]
+    fn a_tag_above_127_round_trips() {
+        let mut encoder = KlvEncoder::new();
+        encoder.add_u8(KlvTag::Custom(200), 7);
+        encoder.add_u8(KlvTag::Custom(90), 9);
+        assert_eq!(
+            encoder.encode_local_set(),
+            [90, 1, 9, 0x81, 200 & 0x7F, 1, 7]
+        );
+
+        let bytes = encoder.encode_st0601();
+        let packet = KlvPacket::parse(&bytes).unwrap();
+        assert_eq!(packet.checksum_ok, Some(true));
+        assert_eq!(packet.get(KlvTag::Custom(200)), Some(&[7u8][..]));
+        assert_eq!(packet.get(KlvTag::Custom(90)), Some(&[9u8][..]));
+    }
+
+    #[test]
+    fn what_the_builder_writes_reads_back() {
+        let bytes = StanagMetadataBuilder::new()
+            .timestamp(1_700_000_000_123_456)
+            .mission_id("OVERWATCH")
+            .platform_designation("MQ-9")
+            .sensor_position(37.2350, -115.8111, 1500.0)
+            .frame_center(37.2300, -115.8100)
+            .platform_attitude(182.5, -4.25, 12.5)
+            .slant_range(12_345.0)
+            .version(17)
+            .build_st0601();
+
+        let packet = KlvPacket::parse(&bytes).unwrap();
+        assert!(packet.is(Uls::MisbSt0601));
+        assert_eq!(packet.checksum_ok, Some(true));
+        assert_eq!(packet.len, bytes.len());
+
+        let f = Uas0601::read(&packet);
+        let near = |got: Option<f64>, want: f64, tolerance: f64| {
+            let got = got.expect("present");
+            assert!((got - want).abs() < tolerance, "{got} is not {want}");
+        };
+        assert_eq!(f.timestamp_us, Some(1_700_000_000_123_456));
+        assert_eq!(f.mission_id.as_deref(), Some("OVERWATCH"));
+        assert_eq!(f.platform_designation.as_deref(), Some("MQ-9"));
+        near(f.sensor_latitude, 37.2350, 1e-7);
+        near(f.sensor_longitude, -115.8111, 1e-7);
+        near(f.sensor_altitude, 1500.0, 0.2);
+        near(f.frame_center_latitude, 37.2300, 1e-7);
+        near(f.frame_center_longitude, -115.8100, 1e-7);
+        near(f.platform_heading, 182.5, 0.01);
+        near(f.platform_pitch, -4.25, 0.001);
+        near(f.platform_roll, 12.5, 0.002);
+        near(f.slant_range, 12_345.0, 0.01);
+        assert_eq!(f.version, Some(17));
+    }
+
+    /// Pitch is ±20° and roll ±50° in the standard. Past that the value is
+    /// the out-of-range indicator, which reads back as absent — it used to
+    /// be scaled over ±90°, so 5° of pitch was written as what a conforming
+    /// reader takes for 1.1°.
+    #[test]
+    fn attitude_outside_the_standards_range_is_out_of_range_not_clamped() {
+        assert_eq!(encode_pitch(20.0), i16::MAX);
+        assert_eq!(encode_pitch(-20.0), -i16::MAX);
+        assert_eq!(encode_pitch(20.5), i16::MIN);
+        assert_eq!(encode_roll(50.0), i16::MAX);
+        assert_eq!(encode_roll(-75.0), i16::MIN);
+
+        let bytes = StanagMetadataBuilder::new()
+            .platform_attitude(10.0, 45.0, 0.0)
+            .build_st0601();
+        let f = Uas0601::read(&KlvPacket::parse(&bytes).unwrap());
+        assert_eq!(f.platform_pitch, None);
+        assert_eq!(f.platform_roll, Some(0.0));
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_packet_are_refused_in_words() {
+        let good = StanagMetadataBuilder::new().mission_id("M").build_st0601();
+        let refuse = |data: &[u8]| KlvPacket::parse(data).unwrap_err().to_string();
+        assert!(refuse(&good[..10]).contains("16-byte key"));
+        assert!(refuse(&good[..good.len() - 1]).contains("past the end"));
+        let mut not_smpte = good.clone();
+        not_smpte[0] = 0x47;
+        assert!(refuse(&not_smpte).contains("universal label"));
+        // An item whose length overruns its set.
+        let mut overrun = good.clone();
+        overrun[18] = 0x7F;
+        assert!(refuse(&overrun).contains("past the end of its set"));
+    }
+
+    /// Two packets back to back, as a PES payload may hold them, and a tag
+    /// past 127 — which takes two bytes.
+    #[test]
+    fn packets_follow_one_another_and_tags_can_be_long() {
+        let one = StanagMetadataBuilder::new().mission_id("A").build_st0601();
+        let two = StanagMetadataBuilder::new().mission_id("B").build_st0601();
+        let both = [one.clone(), two].concat();
+        let first = KlvPacket::parse(&both).unwrap();
+        assert_eq!(first.len, one.len());
+        let second = KlvPacket::parse(&both[first.len..]).unwrap();
+        assert_eq!(Uas0601::read(&second).mission_id.as_deref(), Some("B"));
+
+        assert_eq!(decode_ber_oid(&[0x41]), Some((65, 1)));
+        assert_eq!(decode_ber_oid(&[0x81, 0x10]), Some((144, 2)));
+        assert_eq!(decode_ber_oid(&[0x81]), None);
+    }
+
+    #[test]
+    fn a_packet_goes_into_a_store_as_one_unit() {
+        use crate::output::VecStore;
+        let encoder = StanagMetadataBuilder::new().mission_id("M").into_encoder();
+        let unit = encoder
+            .write_to(Uls::MisbSt0601, &mut VecStore)
+            .unwrap()
+            .expect("the heap is never full");
+        assert_eq!(unit.as_bytes(), encoder.encode_st0601());
     }
 
     #[test]
@@ -882,24 +1188,6 @@ mod tests {
     }
 
     #[test]
-    fn test_klv_buffer_creation() {
-        let mut encoder = KlvEncoder::new();
-        let buffer = encoder.to_st0601_buffer().unwrap();
-        assert!(buffer.len() > 16); // At least ULS + length + checksum
-    }
-
-    #[test]
-    fn oversized_klv_grows_the_arena_instead_of_panicking() {
-        // The old process-wide arena had fixed 64 KiB slots and an unchecked
-        // copy — a packet past the slot size panicked (#95). grow_to_fit
-        // rebuilds instead.
-        let mut encoder = KlvEncoder::new();
-        encoder.add_tag(KlvTag::Custom(90), vec![0xAB; 100_000]);
-        let buffer = encoder.to_st0601_buffer().unwrap();
-        assert!(buffer.len() > 100_000);
-    }
-
-    #[test]
     fn test_heading_encoding() {
         let zero = encode_heading(0.0);
         assert_eq!(zero, 0);
@@ -916,11 +1204,10 @@ mod tests {
         let zero_pitch = encode_pitch(0.0);
         assert_eq!(zero_pitch, 0);
 
-        let max_pitch = encode_pitch(90.0);
+        let max_pitch = encode_pitch(20.0);
         assert_eq!(max_pitch, i16::MAX);
 
-        let min_pitch = encode_pitch(-90.0);
-        // Allow for rounding
-        assert!(min_pitch < 0);
+        let min_pitch = encode_pitch(-20.0);
+        assert_eq!(min_pitch, -i16::MAX);
     }
 }

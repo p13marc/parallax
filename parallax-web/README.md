@@ -22,6 +22,7 @@ zenoh-ts ── sample ──▶ decodeFrameMeta(attachment)  ─┐
 | `decodeFrameMeta(attachment)` | keyframe flag, timestamps (µs), sequence, size — or `undefined` for a foreign attachment |
 | `codecString(codec, accessUnit)` | the `VideoDecoderConfig.codec` string; `undefined` until a keyframe's headers arrive; throws for a profile no browser decodes |
 | `isKeyframe(codec, accessUnit)` | whether a decoder can start here, from the bytes |
+| `decodeKlv(bytes)` | a KLV packet's MISB ST 0601 fields in engineering units (`timestampUs`, `missionId`, `sensorLatitude`, `platformHeading`, …), plus `isSt0601`, `checksumOk` and `length`; throws for bytes that are not a packet, reports a bad checksum instead of throwing |
 | `new TsDemuxer()` → `push(bytes)`, `flush()`, `discontinuity()` | MPEG-TS in, access units out (`TsUnit`: `codec`, `video`, `pid`, `timestampUs`, `decodeTimestampUs`, `keyframe`, `discontinuity`, `data`) — the parser the engine's `tsdemux` runs |
 | `new FMp4Demuxer()` → `push(bytes)`, `discontinuity()` | fragmented MP4 (CMAF) in — init segment first — samples out (`Mp4Unit`: `codec`, `video`, `timestampUs`, `decodeTimestampUs`, `durationUs`, `keyframe`, `discontinuity`, `data`) — the parser the engine's `fmp4demux` runs |
 | `letterbox(sw, sh, dw, dh)` | `[x, y, w, h]`, the same arithmetic the native player uses |

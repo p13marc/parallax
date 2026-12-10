@@ -378,7 +378,7 @@ fn read_moof(
 
         for run in runs {
             let mut f = Fields(run);
-            let Some((version, flags)) = f.version_flags() else {
+            let Some((_, flags)) = f.version_flags() else {
                 continue;
             };
             let Some(count) = f.u32() else {
@@ -425,7 +425,6 @@ fn read_moof(
                     .unwrap_or(defaults.flags);
                 // Unsigned in version 0, signed from version 1 — and written
                 // signed by encoders that say version 0, so read it signed.
-                let _ = version;
                 let composition = field(0x800, &mut f).map_or(0, |raw| raw as i32);
                 samples.push(SampleRef {
                     track: header.track,
