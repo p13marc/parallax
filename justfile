@@ -227,7 +227,7 @@ update-yt-dlp *ARGS:
     scripts/update_yt_dlp.py {{ARGS}}
 
 # Vulkan Video (#3). Mirrors CI's vulkan-check, and exists because of root
-# CLAUDE.md gotcha 11b: `elements::codec::hw_encoder`/`hw_decoder` need
+# src/gpu/CLAUDE.md (was gotcha 11b): `elements::codec::hw_encoder`/`hw_decoder` need
 # `vulkan-video` AND a codec feature, so this combination is the only one
 # that compiles them. They had rotted before; a `gpu::Codec` variant added
 # for VA-API broke them again.

@@ -42,12 +42,10 @@ Feature-gated code is NOT compiled by default — after touching gated modules (
 
 ## Element System
 
-Two coexisting generations:
-
-**Legacy traits** (`element/traits.rs`) — most built-ins use these. `Source`/`Sink`/`Element`/`Transform` plus async variants, `Demuxer` (1-to-N), `Muxer` (N-to-1), `SyncElement` (RT path); author traits reach the runtime through per-trait adapters (`SourceAdapter`, `SinkAdapter`, …) that erase into `DynAsyncElement`. Two things the signatures won't tell you:
+**The author traits** (`element/traits.rs`): `Source`/`Sink`/`Transform` plus async variants, `Demuxer` (1-to-N), `Muxer` (N-to-1), `SyncElement` (RT path); author traits reach the runtime through per-trait adapters (`SourceAdapter`, `SinkAdapter`, …) that erase into `DynAsyncElement`. Two things the signatures won't tell you:
 - Muxer and demuxer nodes keep channels **per pad** and route by pad name (`Muxer::pad_name`, `Demuxer::pad_name`); `LinkId` is a link's creation order, not an edge index. Detail: `src/pipeline/CLAUDE.md`.
 
-**Unified simple traits** (`element/pipeline_element.rs`) — no adapter boilerplate. Wrap a `SimpleSource`/`SimpleSink`/`SimpleTransform` in `Src(...)`, `Snk(...)`, `Xfm(...)` and pass to `pipeline.add_element(name, ...)`.
+**Two things here are being removed (#452) — write no new code on them**: the `Element` trait (`process` → `Option<Buffer>`; 76 implementations, being moved to `Transform`, which first has to gain `set_bus`/`set_negotiated_memory`/`latency`/`retained_buffers`/`passthrough`), and the second generation in `element/pipeline_element.rs` (`PipelineElement`, `SimpleSource`/`SimpleSink`/`SimpleTransform` behind `Src(...)`/`Snk(...)`/`Xfm(...)` and `pipeline.add_element`). The layering the tree is moving to (core → `parallax-media` → engine, epic #446) is in `docs/architecture.md` § Crates and layers.
 
 **ProduceResult** (pool-aware sources): `Produced(usize)` (wrote into ctx buffer), `Eos`, `OwnBuffer(Buffer)` (own memory — CPU-arena or dmabuf-backed alike, #145), `WouldBlock`.
 
@@ -190,6 +188,7 @@ Per-codec and per-device specifics — supported types, their feature flags, enc
 | `parallax-core/CLAUDE.md` | what the core owns, the wire schema, timed text, what `Metadata` carries, codec header parsers |
 | `parallax-web/CLAUDE.md` | the wasm bindings, the viewer, `web-e2e` |
 | `src/pipeline/CLAUDE.md` | pads, flush/finish, runtime control, the factory, stopping, seeking, segments, pause, QoS, clocks and `SyncBase` |
+| `src/wire/CLAUDE.md` | a pointer: the IPC descriptor's rules are in the core's file |
 | `src/memory/CLAUDE.md` | arenas, pools, output budgets, the allocation rule, dma-buf/External, IPC |
 | `src/elements/CLAUDE.md` | the per-codec and per-device table |
 | `src/elements/demux/CLAUDE.md` | what demuxers declare, discontinuities, fragmented MP4, audio renditions |

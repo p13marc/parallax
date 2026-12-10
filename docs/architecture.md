@@ -34,6 +34,32 @@ This document describes how the pieces of Parallax fit together. Detailed guides
 └────────────────────────────────────────────────────────────────────┘
 ```
 
+## Crates and layers
+
+Parallax is a small stack of crates, each allowed to depend only on the ones under it:
+
+| Crate | Rule | Holds |
+|-------|------|-------|
+| `parallax-core` (`parallax-pipeline-core`) | Names no operating system and no runtime: no tokio, no fds, no `Buffer`. Compiled for `wasm32-unknown-unknown` in CI. | The vocabulary: formats and caps, `Metadata`, errors, codec header parsers, timed text, `ClockTime`, the wire code table, the presentation maths, the m3u8 parser. |
+| the engine (`parallax-pipeline`, lib `parallax`) | Linux. Owns memory and the runtime. | memfd arenas and `Buffer`, the pipeline graph and executor, negotiation, every element, devices, network, plugins. Re-exports the core, so `parallax::format::…` is one path. |
+| `parallax-web` | wasm. Depends on the core only. | wasm-bindgen bindings and the browser viewer (zenoh-ts → WebCodecs). |
+| `parallax-iced`, `parallax-player` | Applications on the engine. | The Iced video widget and the player. |
+
+**Where this is going** (epic [#446](https://git.marcpardo.eu/marcpardo/parallax/issues/446)). A good deal of the engine only turns bytes into bytes and is out of a browser's reach because of where it lives, not what it does. A third library crate goes between the two:
+
+| Crate | Rule | Receives |
+|-------|------|----------|
+| `parallax-media` (`parallax-pipeline-media`) | No operating system, no runtime; may allocate. Compiled for wasm32 in CI like the core. | The converters — colourspace, scale, audio convert, resample ([#447](https://git.marcpardo.eu/marcpardo/parallax/issues/447)); the MPEG-TS and fragmented-MP4 parsers and writers, behind a small "give me N writable bytes" trait that the engine implements with arena slots ([#448](https://git.marcpardo.eu/marcpardo/parallax/issues/448)); KLV ([#449](https://git.marcpardo.eu/marcpardo/parallax/issues/449)). |
+
+The engine keeps thin element wrappers around that crate and re-exports it, so public paths do not move.
+
+Two things are deliberately **not** planned:
+
+- **The executor and `Buffer` on wasm.** Memory is memfd arenas, the executor wants a multi-threaded runtime with timers, and in a browser WebCodecs plus JavaScript already is the pipeline.
+- **One crate per element domain.** It would cut build times and CI's feature matrix, at the price of many crates to publish and a reworked factory. To be looked at again once the media crate shows where the seams are.
+
+The same epic removes what the code itself calls legacy: the `Element` trait in favour of `Transform`, and the second "simple" trait generation ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)). New code should be written against `Source`/`Sink`/`Transform`/`Demuxer`/`Muxer` and their async forms.
+
 ## Layers
 
 ### 1. Memory (`src/memory/`, `src/buffer.rs`, `parallax-core/src/metadata.rs`)
@@ -56,7 +82,7 @@ An element is a `Source`, `Sink`, `Element`/`Transform`, `Demuxer`, or `Muxer` i
 - Sources produce into pool-provided buffers via `ProduceContext` (`ProduceResult::Produced(n)`) or hand over their own buffers (`OwnBuffer` — CPU-arena or dmabuf-backed alike, #145).
 - Elements declare **`ExecutionHints`** — `rt_safe`, `processing` (CPU/IO/memory-bound), `latency`, `memory` — which the executor uses to pick a strategy.
 - Elements may also expose caps (`output_media_caps`/`input_media_caps`), seeking (`is_seekable`/`query_duration` on the source traits), flow policies for live sources, and clocks (`as_clock_provider`).
-- A newer "simple" API (`SimpleSource`/`SimpleSink`/`SimpleTransform` + `Src`/`Snk`/`Xfm` wrappers) removes adapter boilerplate for straightforward elements.
+- Two things in `src/element/` are on their way out ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)) and should not be used for new elements: the `Element` trait (`process` returning `Option<Buffer>` — most built-in transforms still implement it and are being moved to `Transform`), and the "simple" generation (`SimpleSource`/`SimpleSink`/`SimpleTransform` with the `Src`/`Snk`/`Xfm` wrappers).
 
 The built-in library (~100 elements across io/network/rtp/flow/transform/timing/mux/demux/codec/device/streaming categories) is cataloged in [elements.md](elements.md).
 
@@ -78,7 +104,7 @@ Details: [pipeline.md](pipeline.md).
 
 Elements declare preference-ordered lists of `FormatMemoryCap` (a format constraint coupled with acceptable memory types). During `prepare()`, the solver walks each link and picks the first intersection of source and sink capabilities, fixating ranges/lists into concrete formats and choosing a memory type (e.g. DMA-BUF when both ends support it, CPU otherwise).
 
-If no intersection exists, behavior follows the `ConverterPolicy`: `Deny` (default) fails with a message listing every attempted combination; `Warn`/`Allow` consult the `ConverterRegistry` and auto-insert a converter element (single hop).
+If no intersection exists, behavior follows the `ConverterPolicy`: `Deny` (default) fails with a message listing every attempted combination; `Warn`/`Allow` consult the `ConverterRegistry` and auto-insert the cheapest converter *chain* that covers every conflicting axis (format, geometry, rate, memory) — or fail if none covers them all.
 
 Negotiation is per-link (first-match, preference-ordered) — not a global constraint solve. Details: [formats.md](formats.md).
 

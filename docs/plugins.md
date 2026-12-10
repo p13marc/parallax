@@ -2,6 +2,8 @@
 
 This guide explains how to create plugins for Parallax.
 
+> **Which trait.** The examples here implement `Element`, which is the plugin macros' default `element_type` (they also take `Transform`, `Source` and `Sink`). `Element` is being removed in favour of `Transform` ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)); the default, the macros and these examples move with it. The plugin ABI (`AsyncElementDyn`) is not expected to change.
+
 ## Overview
 
 Parallax plugins are dynamic libraries (`.so` files on Linux) that provide additional elements. Plugins use a C-compatible ABI for stability across Rust versions.

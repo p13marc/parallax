@@ -44,9 +44,9 @@ value      := "double-quoted" | 'single-quoted' | integer | float
 let mut p = Pipeline::new();
 let src  = p.add_source("src", MySource);              // Source impl
 let xfm  = p.add_transform("xfm", MyTransform);        // Transform impl
-let flt  = p.add_filter("flt", MyElement);             // Element impl
+let flt  = p.add_filter("flt", MyElement);             // Element impl (being removed, #452)
 let sink = p.add_sink("sink", MySink);                 // Sink impl
-let el   = p.add_element("el", Xfm(MySimpleXfm));      // unified Simple* API
+let el   = p.add_element("el", Xfm(MySimpleXfm));      // Simple* API (being removed, #452)
 
 p.link(src, xfm)?;                        // = link_pads(src, "src", xfm, "sink")
 p.link_pads(xfm, "src", flt, "sink")?;    // explicit pads for multi-pad elements

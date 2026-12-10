@@ -37,11 +37,11 @@ brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `
 
 | Item | Purpose |
 |------|---------|
-| `Source`, `Sink`, `Element`, `Transform` | Sync author traits (ctx-based produce/consume; `process`/`transform`) |
+| `Source`, `Sink`, `Transform` | Sync author traits (ctx-based produce/consume; `transform`) |
+| `Element` | The older transform trait (`process` → `Option<Buffer>`). Being removed in favour of `Transform` ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)); not for new code |
 | `AsyncSource`, `AsyncSink`, `AsyncTransform` | Async variants for real I/O |
 | `Demuxer`, `Muxer`, `SyncElement` | 1-to-N (`RoutedOutput`, `PadId`), N-to-1 (`MuxerInput`), RT-path processing |
-| `SimpleSource`, `SimpleSink`, `SimpleTransform` + `Src`/`Snk`/`Xfm` | Boilerplate-free element API (`ProcessOutput`) |
-| `PipelineElement` / `SendPipelineElement` | Unified next-gen element trait |
+| `SimpleSource`, `SimpleSink`, `SimpleTransform` + `Src`/`Snk`/`Xfm`, `PipelineElement` / `SendPipelineElement` | A second generation of the element API. Being removed ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)); not for new code |
 | `ProduceContext`, `ConsumeContext`, `ProcessContext`, `ElementContext` | Contexts: pooled buffers, metadata setters, clock access, bus posting |
 | `ProduceResult` | `Produced(n)` / `Eos` / `OwnBuffer` / `WouldBlock` |
 | `Output`, `ProcessOutput`, `SourceResult` | Multi-output enums |

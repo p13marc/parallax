@@ -5,7 +5,7 @@
 | Doc | Contents |
 |-----|----------|
 | [getting-started.md](getting-started.md) | Install, first pipeline, writing custom elements |
-| [architecture.md](architecture.md) | System overview: graph, executor, memory, negotiation, links |
+| [architecture.md](architecture.md) | System overview: the crates and their layering (and where it is going), graph, executor, memory, negotiation, links |
 | [pipeline.md](pipeline.md) | Pipeline construction, parse syntax, states, bus, events, seeking, probes, tracers, flow control, typefind |
 | [scheduling.md](scheduling.md) | Executor internals: auto strategy, hybrid RT scheduling, drivers, bridges, clocks |
 | [memory.md](memory.md) | SharedArena, cross-process refcounting, buffer pools, DMA-BUF, fd passing |

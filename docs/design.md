@@ -73,7 +73,7 @@ Honest record of designs that shipped in earlier drafts of this document and wer
 
 ### Process isolation / sandboxing (removed)
 
-The original "Principle 0" was per-element sandboxed processes (seccomp, namespaces, per-buffer mmap permissions, supervisor with crash-restart, `ExecutionMode::{InProcess, Isolated, Grouped}`). A prototype existed (`src/execution/`) and was **removed in commit `da6df59`**: the fork/supervisor design carried a fork-bomb risk, and the isolation boundary interacted badly with the executor rewrite. What remains: `ExecutionHints::trust_level`/`uses_native_code` (currently informational) and `plans/16_PROCESS_ISOLATION.md`, which tracks a possible reintroduction (likely spawn-based, element-group processes connected by the existing IPC elements rather than fork-per-element). Until then, isolation is an OS-level deployment concern — see [security.md](security.md).
+The original "Principle 0" was per-element sandboxed processes (seccomp, namespaces, per-buffer mmap permissions, supervisor with crash-restart, `ExecutionMode::{InProcess, Isolated, Grouped}`). A prototype existed (`src/execution/`) and was **removed in commit `da6df59`**: the fork/supervisor design carried a fork-bomb risk, and the isolation boundary interacted badly with the executor rewrite. Nothing of it remains: the `trust_level`/`uses_native_code` hints that once asked for it were removed in 0.11, and the plan for a redesign (spawn-based, element-group processes connected by the existing IPC elements) was dropped — nobody intends to build it. Isolation is an OS-level deployment concern — see [security.md](security.md).
 
 ### stabby plugin ABI (never implemented)
 
@@ -218,7 +218,7 @@ Framework maturity phases (details in `plans/`):
 | Device capture (V4L2/libcamera/PipeWire/ALSA/screen), RTP/RTSP, MP4/TS mux/demux, HLS/DASH | **Shipped, maturing** |
 | Vulkan Video decode (finish H.264 submission path, then H.265/AV1) | **In progress** (~scaffold; plan 11) |
 | Vulkan Video encode; rust-gpu compute converters | Planned |
-| Process isolation (redesigned, spawn-based) | Deferred (plan 16) |
+| Process isolation (redesigned, spawn-based) | Not planned |
 | WHIP sink; MoQ sink; Wayland ext-image-copy-capture source | Proposed |
 | `parallax-launch` CLI; full element registration in the parse factory | **Shipped** (#187; feature `cli`) |
 | RDMA / GPUDirect | Future |

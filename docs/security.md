@@ -11,7 +11,7 @@ This document describes what Parallax currently does — and deliberately does *
 Earlier versions of this documentation described a process-isolation feature (`ElementSandbox`, seccomp policies, namespaces, `run_isolated()`, an `Isolated` execution strategy for untrusted elements). That feature was **prototyped and removed** (commit `da6df59`) — the supervisor/fork design had a fork-bomb risk and was not production-ready. The related hints survive in the API:
 
 - `ExecutionHints` has no trust or isolation fields: `trust_level`, `crash_safe` and `uses_native_code` were removed in 0.11 (#322) — the executor never read them, and keeping fields that look like a security control but do nothing is worse than not having them. Strategy is always in-process `Async` or `RealTime`.
-- `plans/16_PROCESS_ISOLATION.md` tracks a possible reintroduction with a sounder design.
+- Nothing tracks a reintroduction. The plan that once did described a design nobody intends to build and was removed; `docs/design.md` § History keeps why the prototype was deleted.
 
 Do not rely on any Parallax API for confinement of untrusted code today.
 

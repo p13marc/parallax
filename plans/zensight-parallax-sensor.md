@@ -1,7 +1,7 @@
 # ZenSight "parallax" Video Sensor — Gap Analysis & Roadmap
 
 > **Historical (2026-08-25).** A gap-analysis report from 2026-07-04, superseded by
-> [plan 29](29_multi_machine_browser.md) and by what shipped. Several of its findings were true
+> plan 29 (done; its file is in git history, the guide is `docs/multi-machine.md`) and by what shipped. Several of its findings were true
 > when written and are not now — most visibly the note below that "the `zenoh` feature does not
 > compile", which was fixed long ago. Read it for the reasoning behind the keyspace (§4) and the
 > `FrameMeta` schema (§2b), not as a description of the tree. The GitHub issue links are stale
