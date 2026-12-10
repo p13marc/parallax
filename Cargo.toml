@@ -26,7 +26,7 @@ default-members = ["."]
 # Package is `parallax-pipeline` on crates.io (the bare name is squatted);
 # the lib target below keeps the import name `parallax`.
 name = "parallax-pipeline"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.97"
 description = "Parallax: a Rust-native streaming pipeline engine with zero-copy multi-process support"
@@ -80,7 +80,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 name = "parallax"
 
 [dependencies]
-parallax-core = { package = "parallax-pipeline-core", version = "0.12.1", path = "parallax-core" }
+parallax-core = { package = "parallax-pipeline-core", version = "0.13.0", path = "parallax-core" }
 # Async runtime
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "fs", "io-util", "macros", "sync", "time", "signal"] }
 

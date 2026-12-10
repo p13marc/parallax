@@ -17,7 +17,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-parallax-core = { package = "parallax-pipeline-core", version = "0.12.1", path = "../parallax-core", features = ["cbor"] }
+parallax-core = { package = "parallax-pipeline-core", version = "0.13.0", path = "../parallax-core", features = ["cbor"] }
 # Pinned exactly: the `wasm-bindgen` CLI that generates the JS glue refuses a
 # module built against any other version, and `just build-web` installs the
 # CLI at this one.

@@ -10,6 +10,32 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-10
+
+Camera to browser: a gateway example takes RTSP cameras, rescales and
+re-encodes them and publishes on zenoh's `@media` plane, and a browser page
+(`parallax-web`, WebCodecs) shows them as a wall. The branch it runs holds
+1080p at 60 frames a second on the development machine, after the scaler
+and the default build's colour conversion went to fixed point. The OS-free
+half of the engine is published for the first time as its own crate,
+**`parallax-pipeline-core`** (0.13.0; publish it before `parallax-pipeline`,
+which depends on it). `parallax-pipeline-macros` is unchanged at **0.2.0**.
+`parallax-player` gains track keys and three fixes, and `PipeWireSrc` audio
+capture works.
+
+**Breaking, on the receiving side:** the sequence number a zenoh sample
+carries is now the publisher's own count, on both planes, not whatever
+`Metadata::sequence` the last element left. A receiver that read gaps in it
+as its own signal sees different numbers; one that only relied on parallax's
+loss accounting sees it corrected (see the `zenohsink` entry below).
+
+Not verified for this release: the gateway against a real RTSP camera (the
+tests and measurements use test patterns), the viewer in a browser with GPU
+decode (headless Firefox, software), AV1 at live rates without rav1e's
+assembly, the just-ended-broadcast fix against YouTube itself (#412 stays
+open for that), and the track keys against a file with several audio tracks
+(the choice logic is unit-tested; no such fixture exists).
+
 - **Fixed: `PipeWireSrc` captured nothing, and a pipeline with it could not
   be stopped** (part of #394). An audio capture stream offered PipeWire no
   format, so there was nothing to negotiate: the stream was never linked and
@@ -2310,7 +2336,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.12.1...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.13.0...HEAD
+[0.13.0]: https://github.com/p13marc/parallax/releases/tag/0.13.0
 [0.12.1]: https://github.com/p13marc/parallax/releases/tag/0.12.1
 [0.12.0]: https://github.com/p13marc/parallax/releases/tag/0.12.0
 [0.11.0]: https://github.com/p13marc/parallax/releases/tag/0.11.0

@@ -4716,7 +4716,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-iced"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "bytemuck",
  "iced",
@@ -4728,7 +4728,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-pipeline"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "alsa",
  "ash",
@@ -4806,7 +4806,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-pipeline-core"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "ciborium",
  "rkyv",
@@ -4828,7 +4828,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-player"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "ashpd",

@@ -64,6 +64,17 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.13.0" date="2026-12-10">
+      <description>
+        <p>Track keys, and fixes.</p>
+        <ul>
+          <li>Keys to change track: a for the next audio track, j for subtitles</li>
+          <li>A YouTube broadcast that has just ended plays from its start</li>
+          <li>Playing without sound no longer downloads a stream's audio</li>
+          <li>Fixed a crash that could happen as the window closed</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.12.1" date="2026-12-06">
       <description>
         <p>YouTube in the Flatpak.</p>
