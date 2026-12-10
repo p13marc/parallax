@@ -1240,10 +1240,65 @@ pub trait Transform: Send {
 
     /// How many buffers the downstream graph can hold in flight.
     ///
-    /// See [`Element::set_output_budget`] — same contract, same reason to
-    /// override it: this transform owns the arena its output buffers come from.
+    /// Called by the executor before the pipeline starts. Override it if
+    /// this transform owns the arena its output buffers come from: store the
+    /// budget and size the arena from it, because an arena smaller than what
+    /// the links can hold runs out of slots as soon as a consumer falls
+    /// behind. Arenas are usually built lazily from the first frame's
+    /// geometry, so store the budget and consult it again on the rebuild
+    /// that follows a resolution change.
+    ///
+    /// Default: ignore, which is right for a transform that does not
+    /// allocate its own output buffers.
     fn set_output_budget(&mut self, _budget: crate::memory::OutputBudget) {
         // Default: ignore
+    }
+
+    /// The bus, for posting messages (QoS, warnings, element messages).
+    ///
+    /// Called before the pipeline starts. Default: ignore.
+    fn set_bus(&mut self, _bus: crate::pipeline::bus::BusHandle) {
+        // Default: ignore
+    }
+
+    /// The memory type negotiation fixated for this transform's output link
+    /// (#194), delivered before start like
+    /// [`set_output_budget`](Self::set_output_budget). A transform that can
+    /// emit [`External`](crate::memory::MemoryType::External) buffers (a
+    /// decoder wrapping codec-owned pictures) does so only when it is told
+    /// `MemoryType::External` here, and packs into its arena otherwise.
+    ///
+    /// Default: ignore.
+    fn set_negotiated_memory(&mut self, _memory: crate::memory::MemoryType) {
+        // Default: ignore
+    }
+
+    /// The latency this transform deliberately introduces (#184) — a jitter
+    /// buffer's depth, an encoder's lookahead. Summed into the pipeline
+    /// latency at start. Default: none.
+    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+        None
+    }
+
+    /// Buffers held beyond the one in hand (#189); see
+    /// [`Sink::retained_buffers`]. A transform that keeps inputs in a queue
+    /// of its own (a timeshift window, an interleave stash) declares the
+    /// queue's depth here so the *upstream* arena is sized for it.
+    fn retained_buffers(&self) -> usize {
+        0
+    }
+
+    /// May this transform forward its **input buffer** as its output (#189)?
+    ///
+    /// A zero-copy passthrough — returning the input, mutated in place or
+    /// not — keeps the *upstream producer's* arena slot live through this
+    /// transform's own downstream links, so the executor carries the
+    /// producer's budget straight through every element that answers `true`.
+    /// Answer from configuration where it decides: a converter pinned to a
+    /// format, which always copies, stays `false`.
+    /// Default: `false` (the output comes from this transform's own memory).
+    fn passthrough(&self) -> bool {
+        false
     }
 }
 
@@ -1321,10 +1376,65 @@ pub trait AsyncTransform: Send {
 
     /// How many buffers the downstream graph can hold in flight.
     ///
-    /// See [`Element::set_output_budget`] — same contract, same reason to
-    /// override it: this transform owns the arena its output buffers come from.
+    /// Called by the executor before the pipeline starts. Override it if
+    /// this transform owns the arena its output buffers come from: store the
+    /// budget and size the arena from it, because an arena smaller than what
+    /// the links can hold runs out of slots as soon as a consumer falls
+    /// behind. Arenas are usually built lazily from the first frame's
+    /// geometry, so store the budget and consult it again on the rebuild
+    /// that follows a resolution change.
+    ///
+    /// Default: ignore, which is right for a transform that does not
+    /// allocate its own output buffers.
     fn set_output_budget(&mut self, _budget: crate::memory::OutputBudget) {
         // Default: ignore
+    }
+
+    /// The bus, for posting messages (QoS, warnings, element messages).
+    ///
+    /// Called before the pipeline starts. Default: ignore.
+    fn set_bus(&mut self, _bus: crate::pipeline::bus::BusHandle) {
+        // Default: ignore
+    }
+
+    /// The memory type negotiation fixated for this transform's output link
+    /// (#194), delivered before start like
+    /// [`set_output_budget`](Self::set_output_budget). A transform that can
+    /// emit [`External`](crate::memory::MemoryType::External) buffers (a
+    /// decoder wrapping codec-owned pictures) does so only when it is told
+    /// `MemoryType::External` here, and packs into its arena otherwise.
+    ///
+    /// Default: ignore.
+    fn set_negotiated_memory(&mut self, _memory: crate::memory::MemoryType) {
+        // Default: ignore
+    }
+
+    /// The latency this transform deliberately introduces (#184) — a jitter
+    /// buffer's depth, an encoder's lookahead. Summed into the pipeline
+    /// latency at start. Default: none.
+    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+        None
+    }
+
+    /// Buffers held beyond the one in hand (#189); see
+    /// [`Sink::retained_buffers`]. A transform that keeps inputs in a queue
+    /// of its own (a timeshift window, an interleave stash) declares the
+    /// queue's depth here so the *upstream* arena is sized for it.
+    fn retained_buffers(&self) -> usize {
+        0
+    }
+
+    /// May this transform forward its **input buffer** as its output (#189)?
+    ///
+    /// A zero-copy passthrough — returning the input, mutated in place or
+    /// not — keeps the *upstream producer's* arena slot live through this
+    /// transform's own downstream links, so the executor carries the
+    /// producer's budget straight through every element that answers `true`.
+    /// Answer from configuration where it decides: a converter pinned to a
+    /// format, which always copies, stays `false`.
+    /// Default: `false` (the output comes from this transform's own memory).
+    fn passthrough(&self) -> bool {
+        false
     }
 }
 
@@ -1350,8 +1460,48 @@ impl<T: Element> Transform for T {
         Element::output_caps(self)
     }
 
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        Element::input_media_caps(self)
+    }
+
+    fn output_media_caps(&self) -> ElementMediaCaps {
+        Element::output_media_caps(self)
+    }
+
+    fn execution_hints(&self) -> ExecutionHints {
+        Element::execution_hints(self)
+    }
+
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        Element::handle_downstream_event(self, event)
+    }
+
+    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+        Element::handle_upstream_event(self, event)
+    }
+
     fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
         Element::set_output_budget(self, budget);
+    }
+
+    fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
+        Element::set_bus(self, bus);
+    }
+
+    fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
+        Element::set_negotiated_memory(self, memory);
+    }
+
+    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+        Element::latency(self)
+    }
+
+    fn retained_buffers(&self) -> usize {
+        Element::retained_buffers(self)
+    }
+
+    fn passthrough(&self) -> bool {
+        Element::passthrough(self)
     }
 }
 
@@ -3168,6 +3318,26 @@ impl<T: Transform + Send + 'static> SendAsyncElementDyn for TransformAdapter<T> 
         self.inner.set_output_budget(budget);
     }
 
+    fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
+        self.inner.set_bus(bus);
+    }
+
+    fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
+        self.inner.set_negotiated_memory(memory);
+    }
+
+    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+        self.inner.latency()
+    }
+
+    fn retained_buffers(&self) -> usize {
+        self.inner.retained_buffers()
+    }
+
+    fn passthrough(&self) -> bool {
+        self.inner.passthrough()
+    }
+
     fn process_inline(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
         if let Some(buffer) = input {
             let output = self.inner.transform(buffer)?;
@@ -3598,6 +3768,26 @@ impl<T: AsyncTransform + Send + 'static> SendAsyncElementDyn for AsyncTransformA
 
     fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
         self.inner.set_output_budget(budget);
+    }
+
+    fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
+        self.inner.set_bus(bus);
+    }
+
+    fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
+        self.inner.set_negotiated_memory(memory);
+    }
+
+    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+        self.inner.latency()
+    }
+
+    fn retained_buffers(&self) -> usize {
+        self.inner.retained_buffers()
+    }
+
+    fn passthrough(&self) -> bool {
+        self.inner.passthrough()
     }
 
     async fn process(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
@@ -4680,5 +4870,228 @@ mod tests {
             2
         );
         assert!(SendAsyncElementDyn::take_pending(&mut adapter).is_none());
+    }
+
+    /// The hooks `Element` had and `Transform` lacked (#452): the bus, the
+    /// negotiated memory, latency, retained buffers and passthrough. A
+    /// transform that answers them, and what it was told.
+    #[derive(Default)]
+    struct Hooked {
+        bus: Option<crate::pipeline::bus::BusHandle>,
+        memory: Option<crate::memory::MemoryType>,
+    }
+
+    impl Hooked {
+        fn latency_range() -> crate::pipeline::seek::LatencyRange {
+            crate::pipeline::seek::LatencyRange::fixed(crate::clock::ClockTime::from_millis(40))
+        }
+    }
+
+    impl Transform for Hooked {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(buffer))
+        }
+        fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
+            self.bus = Some(bus);
+        }
+        fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
+            self.memory = Some(memory);
+        }
+        fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+            Some(Self::latency_range())
+        }
+        fn retained_buffers(&self) -> usize {
+            7
+        }
+        fn passthrough(&self) -> bool {
+            true
+        }
+    }
+
+    impl AsyncTransform for Hooked {
+        async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(buffer))
+        }
+        fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
+            self.bus = Some(bus);
+        }
+        fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
+            self.memory = Some(memory);
+        }
+        fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+            Some(Self::latency_range())
+        }
+        fn retained_buffers(&self) -> usize {
+            7
+        }
+        fn passthrough(&self) -> bool {
+            true
+        }
+    }
+
+    /// A transform that overrides nothing: what the executor is told about
+    /// one that has nothing to say.
+    struct Plain;
+
+    impl Transform for Plain {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(buffer))
+        }
+    }
+
+    /// Each hook, asked through the erased trait the executor holds — for
+    /// both adapters, since a hook the adapter does not forward is one the
+    /// author overrides for nothing.
+    macro_rules! transform_hook_tests {
+        ($module:ident, $adapter:ident) => {
+            mod $module {
+                use super::*;
+
+                #[test]
+                fn the_bus_reaches_the_transform() {
+                    let mut adapter = $adapter::new(Hooked::default());
+                    let (mut bus, handle) = crate::pipeline::bus::Bus::new();
+                    SendAsyncElementDyn::set_bus(&mut adapter, handle);
+                    adapter
+                        .inner
+                        .bus
+                        .as_ref()
+                        .expect("the bus was delivered")
+                        .post_info("from the transform");
+                    assert!(bus.poll().is_some(), "and it is the pipeline's bus");
+                }
+
+                #[test]
+                fn the_negotiated_memory_reaches_the_transform() {
+                    let mut adapter = $adapter::new(Hooked::default());
+                    let external = crate::memory::MemoryType::External;
+                    SendAsyncElementDyn::set_negotiated_memory(&mut adapter, external);
+                    assert_eq!(adapter.inner.memory, Some(external));
+                }
+
+                #[test]
+                fn latency_is_the_transforms_answer() {
+                    let adapter = $adapter::new(Hooked::default());
+                    assert_eq!(
+                        SendAsyncElementDyn::latency(&adapter),
+                        Some(Hooked::latency_range())
+                    );
+                }
+
+                #[test]
+                fn retained_buffers_is_the_transforms_answer() {
+                    let adapter = $adapter::new(Hooked::default());
+                    assert_eq!(SendAsyncElementDyn::retained_buffers(&adapter), 7);
+                }
+
+                #[test]
+                fn passthrough_is_the_transforms_answer() {
+                    let adapter = $adapter::new(Hooked::default());
+                    assert!(SendAsyncElementDyn::passthrough(&adapter));
+                }
+            }
+        };
+    }
+
+    transform_hook_tests!(transform_hooks, TransformAdapter);
+    transform_hook_tests!(async_transform_hooks, AsyncTransformAdapter);
+
+    #[test]
+    fn a_transform_that_overrides_no_hook_declares_nothing() {
+        let adapter = TransformAdapter::new(Plain);
+        assert_eq!(SendAsyncElementDyn::latency(&adapter), None);
+        assert_eq!(SendAsyncElementDyn::retained_buffers(&adapter), 0);
+        assert!(!SendAsyncElementDyn::passthrough(&adapter));
+    }
+
+    #[tokio::test]
+    async fn an_async_transform_that_overrides_no_hook_declares_nothing() {
+        struct PlainAsync;
+        impl AsyncTransform for PlainAsync {
+            async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+                Ok(Output::from(buffer))
+            }
+        }
+        let adapter = AsyncTransformAdapter::new(PlainAsync);
+        assert_eq!(SendAsyncElementDyn::latency(&adapter), None);
+        assert_eq!(SendAsyncElementDyn::retained_buffers(&adapter), 0);
+        assert!(!SendAsyncElementDyn::passthrough(&adapter));
+    }
+
+    /// An `Element` handed to `add_transform` goes through the blanket
+    /// `Transform` impl. It forwarded five methods of fifteen: hints, media
+    /// caps, events and every hook here were dropped on the way, so the
+    /// same element behaved differently by which `add_*` it was given to.
+    #[test]
+    fn an_element_used_as_a_transform_keeps_what_it_declared() {
+        struct Declares;
+        impl Element for Declares {
+            fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+                Ok(Some(buffer))
+            }
+            fn execution_hints(&self) -> ExecutionHints {
+                ExecutionHints::rt_safe()
+            }
+            fn retained_buffers(&self) -> usize {
+                3
+            }
+            fn passthrough(&self) -> bool {
+                true
+            }
+            fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+                Some(Hooked::latency_range())
+            }
+            fn handle_downstream_event(&mut self, _event: Event) -> Option<Event> {
+                None
+            }
+            fn handle_upstream_event(&mut self, _event: &Event) -> EventResult {
+                EventResult::Handled { position: Some(7) }
+            }
+            fn input_media_caps(&self) -> ElementMediaCaps {
+                Declares::caps()
+            }
+            fn output_media_caps(&self) -> ElementMediaCaps {
+                Declares::caps()
+            }
+        }
+        impl Declares {
+            /// Anything that is not the `any()` a default answers.
+            fn caps() -> ElementMediaCaps {
+                use crate::format::{CapsValue, FormatMemoryCap, MemoryCaps, VideoFormatCaps};
+                ElementMediaCaps::new(vec![FormatMemoryCap::new(
+                    VideoFormatCaps {
+                        width: CapsValue::Fixed(64),
+                        ..VideoFormatCaps::any()
+                    }
+                    .into(),
+                    MemoryCaps::cpu_only(),
+                )])
+            }
+        }
+
+        let mut adapter = TransformAdapter::new(Declares);
+        assert_eq!(
+            SendAsyncElementDyn::input_media_caps(&adapter),
+            Declares::caps()
+        );
+        assert_eq!(
+            SendAsyncElementDyn::output_media_caps(&adapter),
+            Declares::caps()
+        );
+        assert!(matches!(
+            SendAsyncElementDyn::handle_upstream_event(&mut adapter, &Event::FlushStart),
+            EventResult::Handled { position: Some(7) }
+        ));
+        assert!(SendAsyncElementDyn::execution_hints(&adapter).is_rt_safe());
+        assert_eq!(SendAsyncElementDyn::retained_buffers(&adapter), 3);
+        assert!(SendAsyncElementDyn::passthrough(&adapter));
+        assert_eq!(
+            SendAsyncElementDyn::latency(&adapter),
+            Some(Hooked::latency_range())
+        );
+        assert!(
+            SendAsyncElementDyn::handle_downstream_event(&mut adapter, Event::FlushStart).is_none(),
+            "the element swallowed the event, and the adapter let it"
+        );
     }
 }

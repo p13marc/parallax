@@ -39,6 +39,25 @@ between two RT nodes.
 - **Plugin ABI 18**: `AsyncElementDyn::take_pending()` is a new vtable slot.
   Rebuild plugins.
 
+### Added: `Transform` and `AsyncTransform` can say everything `Element` could (#452)
+
+Five hooks `Element` had and the transform traits lacked: `set_bus`,
+`set_negotiated_memory`, `latency`, `retained_buffers` and `passthrough`, with
+`TransformAdapter` and `AsyncTransformAdapter` forwarding each. All default to
+what was assumed before, so no existing `impl Transform` changes. This is
+the first step of removing `Element`: nothing now needs it.
+
+**Fixed, and a behaviour change for that one case:** an `Element` handed to
+`add_transform` (not `add_filter`) now takes part in scheduling and
+negotiation as itself — an `rt_safe` low-latency one can be placed on an RT
+thread in hybrid mode, and its media caps can make `prepare()` ask for a
+converter where the link used to negotiate as `Any`. Before, it went through a blanket
+`Transform` impl that forwarded five of its methods and dropped the rest —
+its `execution_hints`, media caps, event handlers, latency, retained buffers
+and passthrough were the defaults, so the same element was scheduled, sized
+and negotiated differently by which `add_*` it was given to. The blanket impl
+forwards all of them.
+
 ### Changed: `display-gpu` is on wgpu 31 (#421)
 
 `AutoVideoSink`'s GPU backend moves from wgpu 30 to 31. wgpu 31 dropped the
