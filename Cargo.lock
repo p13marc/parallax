@@ -4768,6 +4768,7 @@ dependencies = [
  "oxideav-core",
  "parallax-pipeline-core",
  "parallax-pipeline-macros",
+ "parallax-pipeline-media",
  "paste",
  "pipewire",
  "png 0.18.1",
@@ -4806,7 +4807,6 @@ dependencies = [
  "wgpu 31.0.1",
  "winit",
  "winnow 1.0.5",
- "yuv",
  "zenoh",
  "zune-jpeg 0.5.15",
 ]
@@ -4831,6 +4831,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "parallax-pipeline-media"
+version = "0.13.0"
+dependencies = [
+ "parallax-pipeline-core",
+ "tracing",
+ "yuv",
 ]
 
 [[package]]

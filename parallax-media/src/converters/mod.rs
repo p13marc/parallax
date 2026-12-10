@@ -45,9 +45,12 @@ pub use colorspace::{
 pub use resample::{AudioResample, ResampleQuality};
 pub use scale::{ScaleEngine, ScaleMode};
 
-/// Test-only helpers shared by the engine test modules.
-#[cfg(test)]
-pub(crate) mod testutil {
+/// Test helpers shared with the engine's own test modules. Another crate's
+/// tests cannot see a `cfg(test)` item, so the engine's dev-dependency turns
+/// on the `test-util` feature; a normal build does not have this module.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod testutil {
     use crate::format::PlaneLayout;
 
     /// Build a strided twin of a packed frame: every plane's rows are moved
@@ -58,7 +61,7 @@ pub(crate) mod testutil {
     /// row keeps its trailing padding — the shape real strided producers
     /// allocate (dav1d aligns plane heights to 128 rows, V4L2 hands out
     /// `bytesperline * height`).
-    pub(crate) fn strided_twin(
+    pub fn strided_twin(
         packed: &[u8],
         format: crate::format::PixelFormat,
         width: u32,

@@ -24,6 +24,25 @@ frame. `parallax-iced` and the player are untouched: they use Iced's wgpu (27).
 Checked on Intel UHD (Vulkan): the import read-back test is exact, and a test
 pattern presents through the GPU backend under a private weston.
 
+### Added: `parallax-pipeline-media`, a second wasm-clean crate, holding the converters (#447)
+
+The converters — `VideoConvert`, `ScaleEngine`, `AudioConvert`,
+`AudioChannelMix`, `AudioResample` — move out of the engine into a new crate,
+`parallax-pipeline-media` (lib `parallax_media`), which depends on the core
+only. Its rule is the core's with one word relaxed: no operating system and no
+runtime, but it may allocate. CI builds it for `wasm32-unknown-unknown`, with
+and without `simd-colorspace`. It is the first step of #446: code that turns
+bytes into bytes becomes reachable from a browser.
+
+Nothing moves for a user of the engine: `parallax::converters::…` is the same
+path (the engine re-exports the crate), and the engine's `simd-colorspace`
+feature forwards to the new crate's. The code is moved, not changed;
+`benches/colorspace.rs` reads the same before and after (within 1 % at VGA,
+720p, 1080p and 4K, both directions).
+
+For a release this is a third crate to publish: core, then media, then the
+engine (`publish-crates.yml` has it as a choice).
+
 ## [0.13.0] — 2026-12-10
 
 Camera to browser: a gateway example takes RTSP cameras, rescales and

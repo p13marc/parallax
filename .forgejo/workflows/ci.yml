@@ -428,6 +428,18 @@ jobs:
       - run: cargo doc --no-deps -p parallax-pipeline-core --features cbor
         env:
           RUSTDOCFLAGS: "-D warnings"
+      # The media crate makes the same promise (no operating system, no
+      # runtime) and is held to it the same way. Both arms of the colour
+      # conversion: the scalar one and the `yuv` one are twins.
+      - run: cargo clippy -p parallax-pipeline-media --all-targets -- -D warnings
+      - run: cargo clippy -p parallax-pipeline-media --all-targets --features simd-colorspace -- -D warnings
+      - run: cargo test -p parallax-pipeline-media
+      - run: cargo test -p parallax-pipeline-media --features simd-colorspace
+      - run: cargo check -p parallax-pipeline-media --target wasm32-unknown-unknown
+      - run: cargo check -p parallax-pipeline-media --features simd-colorspace --target wasm32-unknown-unknown
+      - run: cargo doc --no-deps -p parallax-pipeline-media
+        env:
+          RUSTDOCFLAGS: "-D warnings"
       - run: cargo clippy -p parallax-web --all-targets -- -D warnings
       - run: cargo test -p parallax-web
       # The rest — a release wasm build, the glue generator, node, npm — only
@@ -442,7 +454,7 @@ jobs:
           git fetch --depth=1 origin master
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] ||
              git diff --name-only FETCH_HEAD HEAD |
-               grep -qE '^(parallax-core/|parallax-web/|Cargo\.lock$|\.forgejo/workflows/ci\.yml$)'; then
+               grep -qE '^(parallax-core/|parallax-media/|parallax-web/|Cargo\.lock$|\.forgejo/workflows/ci\.yml$)'; then
             echo "web=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.touched.outputs.web == 'true'

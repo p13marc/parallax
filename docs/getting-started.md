@@ -101,7 +101,7 @@ Key points:
   - `WouldBlock` — no data right now,
   - `Eos` — stream finished.
 - Transforms implement `Transform` (`transform(&mut self, Buffer) -> Result<Output>`). The older `Element` trait (`process` returning `Option<Buffer>`) still exists and most built-ins still use it, but it is being removed ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)): write new transforms against `Transform`. There are async variants (`AsyncSource`, `AsyncSink`, `AsyncTransform`) for real I/O.
-- At end-of-stream `flush()` is called — implement it if your element buffers data (encoders, muxers, batchers). A `Transform::flush` is called **once** and returns everything it still holds (`Output::Multiple` for several buffers); `Element`/`Muxer` are called repeatedly until they return `None`.
+- At end-of-stream `flush()` is called — implement it if your element buffers data (encoders, muxers, batchers). A `Transform::flush` is called **once** and returns everything it still holds (`Output::Multiple` for several buffers); `Element`/`SyncElement`/`Muxer` are called repeatedly until they return `None`.
 
 ## The simpler element API
 

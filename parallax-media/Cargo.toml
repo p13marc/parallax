@@ -1,0 +1,34 @@
+[package]
+# Published as `parallax-pipeline-media` (the bare `parallax` names are
+# squatted); the lib target keeps the import name `parallax_media`.
+name = "parallax-pipeline-media"
+version = "0.13.0"
+edition = "2024"
+rust-version = "1.97"
+description = "The bytes-to-bytes half of Parallax: pixel and sample format conversion, scaling and resampling, with no operating system and no runtime. Builds for wasm32."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/p13marc/parallax"
+documentation = "https://docs.rs/parallax-pipeline-media"
+readme = "README.md"
+keywords = ["streaming", "video", "audio", "wasm", "codec"]
+categories = ["multimedia", "wasm"]
+
+[lib]
+name = "parallax_media"
+
+# Like the core, nothing here may name an operating system or a runtime: no
+# tokio, no file descriptors, no `Buffer`. Unlike the core it may allocate
+# and do real work on payloads. `just check-wasm` and CI's `web` job build it
+# for `wasm32-unknown-unknown` to hold the line.
+[dependencies]
+parallax-core = { package = "parallax-pipeline-core", version = "0.13.0", path = "../parallax-core" }
+tracing = "0.1"
+yuv = { version = "0.8", optional = true }
+
+[features]
+# The SIMD colourspace arm (the `yuv` crate). The scalar arm is its twin and
+# is what builds without it; a conversion change needs both.
+simd-colorspace = ["dep:yuv"]
+# Compiles `converters::testutil` for another crate's tests. Not API: the
+# engine enables it from its dev-dependencies and nothing else should.
+test-util = []

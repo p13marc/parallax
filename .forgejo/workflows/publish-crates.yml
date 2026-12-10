@@ -9,12 +9,17 @@ on:
         # The core crate is a third: the engine's manifest pins its version
         # too, so it goes first whenever it changed — which, since most of the
         # engine's public data types live in it, is most releases.
-        description: which package to publish (core and macros go first when they changed)
+        # The media crate is a fourth, pinned by the engine twice (a
+        # dependency and a dev-dependency, both with a version, so both must
+        # exist in the registry): it goes out before the engine every
+        # release. `tests/crate_versions.rs` fails if a pin is left behind.
+        description: which package to publish (core first, then media, then macros when it changed, then the engine)
         type: choice
         options:
           - parallax-pipeline
           - parallax-pipeline-macros
           - parallax-pipeline-core
+          - parallax-pipeline-media
         default: parallax-pipeline
 
 jobs:

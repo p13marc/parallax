@@ -2,6 +2,7 @@
 members = [
     ".",
     "parallax-core",
+    "parallax-media",
     "parallax-web",
     "parallax-macros",
     "parallax-iced",
@@ -81,6 +82,8 @@ name = "parallax"
 
 [dependencies]
 parallax-core = { package = "parallax-pipeline-core", version = "0.13.0", path = "parallax-core" }
+# The bytes-to-bytes half (the converters), also wasm-clean. Same pin rule.
+parallax-media = { package = "parallax-pipeline-media", version = "0.13.0", path = "parallax-media" }
 # Async runtime
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "fs", "io-util", "macros", "sync", "time", "signal"] }
 
@@ -234,9 +237,6 @@ zune-jpeg = { version = "0.5", optional = true }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std", "simd"], optional = true }
 png = { version = "0.18", optional = true }
 
-# Color space conversion (SIMD-accelerated, pure Rust)
-yuv = { version = "0.8", optional = true }
-
 # Container formats (pure Rust)
 mp4 = { version = "0.14", optional = true }
 matroska-demuxer = { version = "0.8", optional = true }
@@ -297,6 +297,8 @@ trait-variant = "0.1"
 clap = { version = "4", features = ["derive"], optional = true }
 
 [dev-dependencies]
+# The converters' test helpers (`strided_twin`), for the element tests.
+parallax-media = { package = "parallax-pipeline-media", version = "0.13.0", path = "parallax-media", features = ["test-util"] }
 tokio-test = "0.4"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 criterion = "0.8"
@@ -332,7 +334,7 @@ image-codecs = ["image-jpeg", "image-png"]
 image-jpeg = ["dep:zune-jpeg", "dep:jpeg-encoder"]
 image-png = ["dep:png"]
 # Color space conversion (SIMD-accelerated)
-simd-colorspace = ["dep:yuv"]
+simd-colorspace = ["parallax-media/simd-colorspace"]
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]  # HTTP client, source/sink elements
 hls = ["http", "mpeg-ts", "dep:url"]  # HLS client source (HlsSrc); the HLS/DASH sinks need no feature
 websocket = ["tungstenite"]  # WebSocket source/sink elements

@@ -57,7 +57,7 @@ pub mod buffer;
 pub mod clock;
 pub use parallax_core::codec;
 pub mod control;
-pub mod converters;
+pub use parallax_media::converters;
 pub mod element;
 pub mod elements;
 pub use parallax_core::error;

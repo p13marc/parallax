@@ -3,9 +3,9 @@
 //! Provides pure Rust implementations of video scaling algorithms.
 //!
 //! [`ScaleEngine`] is the slice-level engine; the pipeline element wrapping it
-//! is [`VideoScale`](crate::elements::transform::VideoScale). There is exactly
+//! is `VideoScale` (in the engine). There is exactly
 //! one type per job — the engine resamples bytes, the element reads geometry
-//! from [`Metadata`](crate::metadata::Metadata) and drives the engine.
+//! from `Metadata` and drives the engine.
 
 use crate::error::{Error, Result};
 use crate::format::PlaneLayout;
@@ -15,7 +15,7 @@ use super::PixelFormat;
 /// Scaling interpolation mode.
 ///
 /// Shared by [`ScaleEngine`] and the
-/// [`VideoScale`](crate::elements::transform::VideoScale) element — one enum,
+/// `VideoScale` (in the engine) element — one enum,
 /// one meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScaleMode {
@@ -38,7 +38,7 @@ struct PlaneIn<'a> {
 ///
 /// Scales video frames between different resolutions, operating on plain byte
 /// slices. Built for one exact `(format, source, target)` conversion; the
-/// [`VideoScale`](crate::elements::transform::VideoScale) element caches and
+/// `VideoScale` element (in the engine) caches and
 /// rebuilds engines as the stream's geometry changes.
 pub struct ScaleEngine {
     input_width: u32,

@@ -106,6 +106,13 @@ check-wasm:
     cargo test -p parallax-pipeline-core --features cbor
     cargo check -p parallax-pipeline-core --features cbor --target wasm32-unknown-unknown
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p parallax-pipeline-core --features cbor
+    cargo clippy -p parallax-pipeline-media --all-targets -- -D warnings
+    cargo clippy -p parallax-pipeline-media --all-targets --features simd-colorspace -- -D warnings
+    cargo test -p parallax-pipeline-media
+    cargo test -p parallax-pipeline-media --features simd-colorspace
+    cargo check -p parallax-pipeline-media --target wasm32-unknown-unknown
+    cargo check -p parallax-pipeline-media --features simd-colorspace --target wasm32-unknown-unknown
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p parallax-pipeline-media
 
 wasm_bindgen_version := `sed -n 's/^wasm-bindgen = "=\(.*\)"$/\1/p' parallax-web/Cargo.toml`
 
