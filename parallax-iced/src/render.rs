@@ -4,7 +4,15 @@
 //! `iced::wgpu` re-export. Parallax's own `display-gpu` backend is on a
 //! different major and the two cannot exchange types — what they share is
 //! [`parallax::video`], which is arithmetic, a `&'static str` of WGSL and the
-//! golden tests that pin them together.
+//! golden tests that pin them together. Which textures to create, where each
+//! binds, what the uniform holds and how a plane uploads are all decided
+//! there (#451); what is left in this file is the calls.
+//!
+//! One thing the engine's presenter does and this one does not: importing a
+//! dma-buf frame instead of uploading it. The import API is in wgpu 30 and
+//! later, Iced is on 27, and Iced's compositor creates the device with no
+//! features and no way to ask for any — #269 has the measurements and the
+//! recipe.
 
 use std::collections::HashMap;
 
@@ -92,16 +100,16 @@ impl shader::Pipeline for VideoPipeline {
             label: Some("parallax-video-bind-layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
+                    binding: video::BINDING_SAMPLER,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                texture_entry(1),
-                texture_entry(2),
-                texture_entry(3),
+                texture_entry(video::BINDING_PLANES[0]),
+                texture_entry(video::BINDING_PLANES[1]),
+                texture_entry(video::BINDING_PLANES[2]),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 4,
+                    binding: video::BINDING_PARAMS,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -189,45 +197,26 @@ impl VideoPipeline {
             return Ok(());
         }
 
-        let planes = layout::plane_formats(frame.format).map_err(|e| e.to_string())?;
-        let (w, h) = (frame.width.max(1), frame.height.max(1));
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-
-        let make = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat| {
+        // Which textures, of what size and format, is the library's plan —
+        // the same one its own presenter creates from, on its own wgpu.
+        let plan = layout::plane_textures(frame.format, frame.width, frame.height)
+            .map_err(|e| e.to_string())?;
+        let planes: [wgpu::Texture; 3] = plan.map(|plane| {
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
+                label: Some(plane.label),
                 size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
+                    width: plane.width,
+                    height: plane.height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format,
+                format: texel(plane.format),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
-        };
-        // The shader always binds three textures; unused ones are 1x1 padding.
-        let dummy = || make("parallax-video-dummy", 1, 1, wgpu::TextureFormat::R8Unorm);
-        let planes: [wgpu::Texture; 3] = match frame.format {
-            PixelFormat::I420 => [
-                make("parallax-video-y", w, h, texel(planes[0])),
-                make("parallax-video-u", cw, ch, texel(planes[1])),
-                make("parallax-video-v", cw, ch, texel(planes[2])),
-            ],
-            PixelFormat::Nv12 => [
-                make("parallax-video-y", w, h, texel(planes[0])),
-                make("parallax-video-uv", cw, ch, texel(planes[1])),
-                dummy(),
-            ],
-            _ => [
-                make("parallax-video-rgb", w, h, texel(planes[0])),
-                dummy(),
-                dummy(),
-            ],
-        };
+        });
 
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("parallax-video-params"),
@@ -242,23 +231,23 @@ impl VideoPipeline {
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 0,
+                    binding: video::BINDING_SAMPLER,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
+                    binding: video::BINDING_PLANES[0],
                     resource: wgpu::BindingResource::TextureView(&view(&planes[0])),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: video::BINDING_PLANES[1],
                     resource: wgpu::BindingResource::TextureView(&view(&planes[1])),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 3,
+                    binding: video::BINDING_PLANES[2],
                     resource: wgpu::BindingResource::TextureView(&view(&planes[2])),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 4,
+                    binding: video::BINDING_PARAMS,
                     resource: params.as_entire_binding(),
                 },
             ],

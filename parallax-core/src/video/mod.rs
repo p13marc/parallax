@@ -20,9 +20,20 @@ use crate::format::PixelFormat;
 /// engine's own wgpu and a GUI host's, which need not be the same — and it
 /// is worth keeping true.
 ///
-/// Bindings are `0` sampler, `1` luma (or the packed RGB plane), `2` Cb (or
-/// NV12's interleaved chroma), `3` Cr, `4` the [`shader_params`] uniform.
+/// Bindings are [`BINDING_SAMPLER`], [`BINDING_PLANES`] — luma (or the
+/// packed RGB plane), Cb (or NV12's interleaved chroma), Cr — and
+/// [`BINDING_PARAMS`], the [`shader_params`] uniform.
 pub const PRESENT_WGSL: &str = include_str!("present.wgsl");
+
+/// The binding [`PRESENT_WGSL`] declares its sampler at.
+pub const BINDING_SAMPLER: u32 = 0;
+
+/// The bindings [`PRESENT_WGSL`] declares its plane textures at, in the
+/// order [`layout::plane_textures`] returns them.
+pub const BINDING_PLANES: [u32; layout::TEXTURE_BINDINGS] = [1, 2, 3];
+
+/// The binding [`PRESENT_WGSL`] declares its [`shader_params`] uniform at.
+pub const BINDING_PARAMS: u32 = 4;
 
 /// Which plane arrangement [`PRESENT_WGSL`] should sample.
 ///
@@ -104,6 +115,28 @@ pub fn shader_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The binding numbers are written twice — in the shader and here, for
+    /// the presenters — and a presenter built on a number the shader does
+    /// not declare fails at pipeline creation, on a machine with a GPU.
+    #[test]
+    fn the_binding_constants_are_what_the_shader_declares() {
+        let declares = |binding: u32, what: &str| {
+            PRESENT_WGSL
+                .lines()
+                .any(|line| line.contains(&format!("@binding({binding}) {what}")))
+        };
+        assert!(declares(BINDING_SAMPLER, "var samp: sampler"));
+        for binding in BINDING_PLANES {
+            assert!(declares(binding, "var tex_"), "plane binding {binding}");
+        }
+        assert!(declares(BINDING_PARAMS, "var<uniform> params"));
+        assert_eq!(
+            PRESENT_WGSL.matches("@binding(").count(),
+            2 + BINDING_PLANES.len(),
+            "a binding the constants do not name"
+        );
+    }
 
     #[test]
     fn the_shader_is_the_one_the_backends_compile() {

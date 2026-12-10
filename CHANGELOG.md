@@ -10,6 +10,18 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: `video::layout::plane_textures`, the texture plan both presenters create from (#451)
+
+The engine's presenter (wgpu 31) and `parallax-iced`'s (Iced's wgpu, 27)
+cannot share a type, so they share everything that is not a wgpu call. The
+last thing each still decided for itself was which three textures to create
+for a frame and how big the chroma ones are. `plane_textures(format, w, h)`
+answers it once — three bindings whatever the format, chroma rounded up, a
+zero dimension created as one texel — beside `plane_uploads`,
+`shader_params` and `PRESENT_WGSL`, which were shared already. The binding
+numbers are `video::BINDING_SAMPLER`, `BINDING_PLANES` and `BINDING_PARAMS`,
+held to what the shader declares by a test.
+
 ### Removed (breaking): second paths that were being kept (#454)
 
 Each of these was dead or a duplicate, and was labelled as kept for

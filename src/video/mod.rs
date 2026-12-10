@@ -38,6 +38,6 @@ pub use mailbox::{
 // The arithmetic and the shader are in `parallax-core`, which builds for
 // `wasm32` too: a browser presenter shares them and their golden tests.
 pub use parallax_core::video::{
-    LAYOUT_PLANAR, LAYOUT_RGB, LAYOUT_SEMIPLANAR, PARAMS_SIZE, PRESENT_WGSL, TexelFormat, color,
-    fit, layout, shader_layout, shader_params,
+    BINDING_PARAMS, BINDING_PLANES, BINDING_SAMPLER, LAYOUT_PLANAR, LAYOUT_RGB, LAYOUT_SEMIPLANAR,
+    PARAMS_SIZE, PRESENT_WGSL, TexelFormat, color, fit, layout, shader_layout, shader_params,
 };

@@ -257,16 +257,16 @@ impl WgpuBackend {
             label: Some("autovideosink-bind-layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
+                    binding: crate::video::BINDING_SAMPLER,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                texture_entry(1),
-                texture_entry(2),
-                texture_entry(3),
+                texture_entry(crate::video::BINDING_PLANES[0]),
+                texture_entry(crate::video::BINDING_PLANES[1]),
+                texture_entry(crate::video::BINDING_PLANES[2]),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 4,
+                    binding: crate::video::BINDING_PARAMS,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -452,23 +452,23 @@ impl WgpuBackend {
             layout: &self.bind_layout,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 0,
+                    binding: crate::video::BINDING_SAMPLER,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
+                    binding: crate::video::BINDING_PLANES[0],
                     resource: wgpu::BindingResource::TextureView(&view(&textures[0])),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: crate::video::BINDING_PLANES[1],
                     resource: wgpu::BindingResource::TextureView(&view(&textures[1])),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 3,
+                    binding: crate::video::BINDING_PLANES[2],
                     resource: wgpu::BindingResource::TextureView(&view(&textures[2])),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 4,
+                    binding: crate::video::BINDING_PARAMS,
                     resource: self.params.as_entire_binding(),
                 },
             ],
@@ -533,52 +533,28 @@ impl WgpuBackend {
             return Ok(());
         }
 
-        let (w, h) = (frame.width, frame.height);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let make = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat| {
+        // Which textures, of what size and format, comes from `crate::video`,
+        // so this backend and a host renderer on another wgpu major cannot
+        // drift apart.
+        let layout_kind = crate::video::shader_layout(frame.format)?;
+        let plan = crate::video::layout::plane_textures(frame.format, frame.width, frame.height)?;
+        let [y, u, v] = plan.map(|plane| {
             self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
+                label: Some(plane.label),
                 size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
+                    width: plane.width,
+                    height: plane.height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format,
+                format: texel(plane.format),
                 texture_binding_view_dimension: None,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
-        };
-
-        // Formats and plane arrangement come from `crate::video`, so this backend and a
-        // host renderer on another wgpu major cannot drift apart.
-        let layout_kind = crate::video::shader_layout(frame.format)?;
-        let planes = crate::video::layout::plane_formats(frame.format)?;
-        // The shader always binds three textures; unused ones are 1x1 padding.
-        let dummy = || make("dummy", 1, 1, wgpu::TextureFormat::R8Unorm);
-        let (y, u, v) = match frame.format {
-            PixelFormat::I420 => (
-                make("y", w, h, texel(planes[0])),
-                make("u", cw, ch, texel(planes[1])),
-                make("v", cw, ch, texel(planes[2])),
-            ),
-            PixelFormat::Nv12 => (
-                make("y", w, h, texel(planes[0])),
-                make("uv", cw, ch, texel(planes[1])),
-                dummy(),
-            ),
-            PixelFormat::Rgba | PixelFormat::Bgra => {
-                (make("rgb", w, h, texel(planes[0])), dummy(), dummy())
-            }
-            other => {
-                return Err(Error::Element(format!(
-                    "autovideosink/wgpu: unsupported display format {other:?}"
-                )));
-            }
-        };
+        });
 
         self.queue.write_buffer(
             &self.params,
@@ -598,23 +574,23 @@ impl WgpuBackend {
             layout: &self.bind_layout,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 0,
+                    binding: crate::video::BINDING_SAMPLER,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
+                    binding: crate::video::BINDING_PLANES[0],
                     resource: wgpu::BindingResource::TextureView(&view(&y)),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: crate::video::BINDING_PLANES[1],
                     resource: wgpu::BindingResource::TextureView(&view(&u)),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 3,
+                    binding: crate::video::BINDING_PLANES[2],
                     resource: wgpu::BindingResource::TextureView(&view(&v)),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 4,
+                    binding: crate::video::BINDING_PARAMS,
                     resource: self.params.as_entire_binding(),
                 },
             ],

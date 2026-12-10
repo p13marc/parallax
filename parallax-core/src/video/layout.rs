@@ -87,6 +87,87 @@ pub fn plane_formats(format: PixelFormat) -> Result<&'static [TexelFormat]> {
     })
 }
 
+/// One of the textures a frame is bound as: what to create, in a form no
+/// wgpu major owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaneTexture {
+    /// A debug label (`"video-y"`, `"video-uv"`, `"video-pad"`, …).
+    pub label: &'static str,
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Texel format.
+    pub format: TexelFormat,
+}
+
+/// How many textures [`PRESENT_WGSL`](super::PRESENT_WGSL) binds, whatever
+/// the format.
+pub const TEXTURE_BINDINGS: usize = 3;
+
+/// The textures to create for a `width`×`height` frame of `format`, in
+/// shader binding order.
+///
+/// Always [`TEXTURE_BINDINGS`] of them: the shader binds three whatever the
+/// format, so a format with fewer planes gets 1×1 padding in the rest.
+/// Chroma planes are half size, rounded up — an odd luma dimension still has
+/// a chroma sample for its last column and row. A zero dimension is created
+/// as one texel, because a zero-sized texture is a validation error and an
+/// empty frame is not worth one.
+///
+/// This is the plan and only the plan: each presenter turns it into the
+/// calls of the wgpu it is built against (the engine's and Iced's are
+/// different majors), and neither decides plane sizes for itself.
+///
+/// `Err` for a format that has no presentation path.
+pub fn plane_textures(
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+) -> Result<[PlaneTexture; TEXTURE_BINDINGS]> {
+    let formats = plane_formats(format)?;
+    let (w, h) = (width.max(1), height.max(1));
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let full = |label, format| PlaneTexture {
+        label,
+        width: w,
+        height: h,
+        format,
+    };
+    let chroma = |label, format| PlaneTexture {
+        label,
+        width: cw,
+        height: ch,
+        format,
+    };
+    let pad = PlaneTexture {
+        label: "video-pad",
+        width: 1,
+        height: 1,
+        format: TexelFormat::R8,
+    };
+    Ok(match format {
+        PixelFormat::I420 => [
+            full("video-y", formats[0]),
+            chroma("video-u", formats[1]),
+            chroma("video-v", formats[2]),
+        ],
+        PixelFormat::Nv12 => [
+            full("video-y", formats[0]),
+            chroma("video-uv", formats[1]),
+            pad,
+        ],
+        PixelFormat::Rgba | PixelFormat::Bgra => [full("video-rgb", formats[0]), pad, pad],
+        // A format `plane_formats` learns to present needs its plan written
+        // here: refused, not guessed as one packed plane.
+        other => {
+            return Err(Error::Element(format!(
+                "video: no texture plan for display format {other:?}"
+            )));
+        }
+    })
+}
+
 /// Resolve a frame's planes against its (possibly strided) layout into
 /// texture-write geometry, validating the data length. Plane order matches
 /// the texture binding order: Y/U/V for I420, Y/UV for NV12, one packed
@@ -215,6 +296,39 @@ pub fn plane_imports(
 mod tests {
     use super::*;
     use crate::format::PlaneDesc;
+
+    #[test]
+    fn the_texture_plan_is_three_bindings_whatever_the_format() {
+        let sizes = |format, w, h| {
+            plane_textures(format, w, h)
+                .unwrap()
+                .map(|t| (t.width, t.height))
+        };
+        assert_eq!(
+            sizes(PixelFormat::I420, 640, 480),
+            [(640, 480), (320, 240), (320, 240)]
+        );
+        assert_eq!(
+            sizes(PixelFormat::Nv12, 640, 480),
+            [(640, 480), (320, 240), (1, 1)]
+        );
+        assert_eq!(
+            sizes(PixelFormat::Bgra, 640, 480),
+            [(640, 480), (1, 1), (1, 1)]
+        );
+        // Odd luma: chroma rounds up, so the last column and row have a sample.
+        assert_eq!(sizes(PixelFormat::I420, 5, 3), [(5, 3), (3, 2), (3, 2)]);
+        // An empty frame is one texel, not a validation error.
+        assert_eq!(sizes(PixelFormat::Rgba, 0, 0)[0], (1, 1));
+
+        let formats = |format| plane_textures(format, 2, 2).unwrap().map(|t| t.format);
+        assert_eq!(
+            formats(PixelFormat::Nv12),
+            [TexelFormat::R8, TexelFormat::Rg8, TexelFormat::R8]
+        );
+        assert_eq!(formats(PixelFormat::Bgra)[0], TexelFormat::Bgra8);
+        assert!(plane_textures(PixelFormat::Yuyv, 2, 2).is_err());
+    }
 
     fn layout(planes: &[(usize, usize)]) -> PlaneLayout {
         PlaneLayout::from_planes(
