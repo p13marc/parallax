@@ -723,6 +723,10 @@ impl Drop for DataThreadHandle {
 /// How long the data thread waits, once its inputs are over, for a full output
 /// bridge to take one more buffer. A bridge that stays full that long has no
 /// consumer left, and what was still meant for it is dropped.
+///
+/// The bound is per buffer, not for the end of the stream as a whole: a
+/// consumer that is slow but alive is waited on for every buffer in flight,
+/// so the thread can be here for that many times this.
 const END_OF_STREAM_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Run a future to completion on the data thread: the fallback for an

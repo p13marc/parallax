@@ -50,7 +50,7 @@ Parallax is a small stack of crates, each allowed to depend only on the ones und
 
 | Crate | Rule | Receives |
 |-------|------|----------|
-| `parallax-media` (`parallax-pipeline-media`) | No operating system, no runtime; may allocate. Compiled for wasm32 in CI like the core. | Done: the converters — colourspace, scale, audio convert, resample ([#447](https://git.marcpardo.eu/marcpardo/parallax/issues/447)). Done too: the MPEG-TS, packed-audio, MP4 and fragmented-MP4 parsers, behind a small "give me N writable bytes" trait (`output::UnitStore`) that the engine implements with arena slots. KLV, read and written ([#449](https://git.marcpardo.eu/marcpardo/parallax/issues/449)). To come: the writers (`TsMux`, `FMp4Mux`), behind the same trait ([#448](https://git.marcpardo.eu/marcpardo/parallax/issues/448)). |
+| `parallax-media` (`parallax-pipeline-media`) | No operating system, no runtime; may allocate. Compiled for wasm32 in CI like the core. | Done: the converters — colourspace, scale, audio convert, resample ([#447](https://git.marcpardo.eu/marcpardo/parallax/issues/447)). Done too: the MPEG-TS, packed-audio, MP4 and fragmented-MP4 parsers, behind a small "give me N writable bytes" trait (`output::UnitStore`) that the engine implements with arena slots. KLV, read and written ([#449](https://git.marcpardo.eu/marcpardo/parallax/issues/449)). The writers too: `TsMux`, and the fragmented-MP4 writer behind the same trait ([#448](https://git.marcpardo.eu/marcpardo/parallax/issues/448)). |
 
 The engine keeps thin element wrappers around that crate and re-exports it, so public paths do not move.
 

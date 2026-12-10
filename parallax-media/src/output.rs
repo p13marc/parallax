@@ -33,6 +33,18 @@ pub trait UnitStore {
     /// than the store can ever hold).
     fn acquire(&mut self, len: usize) -> Result<Option<Self::Slot>>;
 
+    /// Memory for a run that cannot be offered again: [`acquire`], and when
+    /// that has none free, whatever else the store can do. A writer asks
+    /// this for what would otherwise be lost — the last fragment of a
+    /// stream, a header nothing can start without. The engine's store takes
+    /// an arena of its own; one that cannot answers
+    /// [`Error::PoolExhausted`](crate::error::Error::PoolExhausted).
+    ///
+    /// [`acquire`]: Self::acquire
+    fn acquire_now(&mut self, len: usize) -> Result<Self::Slot> {
+        self.acquire(len)?.ok_or(crate::error::Error::PoolExhausted)
+    }
+
     /// The slot's bytes, at least the `len` it was acquired for.
     fn bytes(slot: &mut Self::Slot) -> &mut [u8];
 

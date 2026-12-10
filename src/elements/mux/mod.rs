@@ -32,9 +32,6 @@ mod fmp4;
 mod mp4;
 
 #[cfg(feature = "mpeg-ts")]
-mod mpegts;
-
-#[cfg(feature = "mpeg-ts")]
 mod ts_element;
 
 #[cfg(feature = "mp4-demux")]
@@ -47,7 +44,9 @@ pub use mp4::{
 };
 
 #[cfg(feature = "mpeg-ts")]
-pub use mpegts::{PesOptions, TsMux, TsMuxConfig, TsMuxStats, TsMuxStreamType, TsMuxTrack};
+pub use parallax_media::ts_mux::{
+    PesOptions, TsMux, TsMuxConfig, TsMuxStats, TsMuxStreamType, TsMuxTrack,
+};
 
 #[cfg(feature = "mpeg-ts")]
 pub use ts_element::{TsMuxElement, create_av_klv_muxer, create_video_klv_muxer};

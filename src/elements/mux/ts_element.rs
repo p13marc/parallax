@@ -29,12 +29,12 @@
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::muxer::{CollectedInput, MuxerSyncConfig, MuxerSyncState, PadInfo, StreamType};
 use crate::element::{Muxer, MuxerInput, PadAddedCallback, PadId};
-use crate::elements::mux::mpegts::pes_timestamps;
 use crate::elements::mux::{PesOptions, TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack};
 use crate::error::{Error, Result};
 use crate::format::{AudioCodec, Caps, MediaFormat, VideoCodec};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
+use parallax_media::ts_mux::pes_timestamps;
 
 use std::collections::HashMap;
 

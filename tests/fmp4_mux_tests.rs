@@ -526,6 +526,55 @@ fn a_silent_track_holds_the_stream_back_ten_seconds_at_most() {
     assert!(demux.audio_track().is_none());
 }
 
+/// A fragment is as large as what it holds, and the muxer's arena grows to
+/// it (#448 — the element's store is the writer's, and must size slots as
+/// the element's own arena did): 200 KB access units make 5 MB fragments,
+/// and they go out as the stream runs, not at its end.
+#[test]
+fn a_fragment_of_megabytes_goes_out_mid_stream() {
+    const UNIT: usize = 200 * 1024;
+    let arena = SharedArena::new(UNIT + 4096, 8).unwrap();
+    let mut mux = FMp4Mux::new().with_video();
+    let (mut mid_stream, mut out) = (0usize, Vec::new());
+    for n in 0..3 * 25u64 {
+        let key = n.is_multiple_of(25);
+        let mut au: Vec<u8> = Vec::new();
+        if key {
+            au.extend([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0xab]);
+            au.extend([0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
+            au.extend([0, 0, 0, 1, 0x65, 0x88]);
+        } else {
+            au.extend([0, 0, 0, 1, 0x41, 0x9a]);
+        }
+        au.resize(UNIT, 0x55);
+        let mut input = buffer(&arena, &au, ClockTime::from_millis(n * 40));
+        let meta = input.metadata_mut();
+        meta.set_coded_video_dims(parallax::format::VideoCodec::H264, 64, 64);
+        if key {
+            *meta = meta.clone().keyframe();
+        }
+        if let Some(b) = mux.mux(MuxerInput::new(VIDEO, input)).expect("mux") {
+            mid_stream += 1;
+            out.push(b);
+        }
+    }
+    while let Some(b) = mux.flush().expect("flush") {
+        out.push(b);
+    }
+
+    // The init segment and two whole seconds before the end; the third
+    // second at the flush.
+    assert_eq!(mid_stream, 3, "init + two fragments while the stream ran");
+    assert_eq!(out.len(), 4);
+    assert!(
+        out[1].len() > 24 * UNIT,
+        "a fragment holds its second: {} bytes",
+        out[1].len()
+    );
+    let (_, samples) = read_back(&concat(&out));
+    assert_eq!(samples.len(), 75, "every access unit comes back");
+}
+
 /// An audio buffer with no timestamp starts where the one before ended.
 #[test]
 fn unstamped_audio_continues_the_count() {

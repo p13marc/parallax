@@ -14,7 +14,7 @@
 //! # Example
 //!
 //! ```rust,ignore
-//! use parallax::elements::mux::{TsMux, TsMuxConfig, TsMuxTrack, TsMuxStreamType};
+//! use parallax_media::ts_mux::{TsMux, TsMuxConfig, TsMuxTrack, TsMuxStreamType};
 //!
 //! // Create muxer with video and metadata tracks
 //! let config = TsMuxConfig::new()
@@ -30,7 +30,6 @@
 //! let ts_packets = mux.write_pes(257, &klv_data, Some(pts), None)?;
 //! ```
 
-use crate::buffer::Buffer;
 use crate::clock::ClockTime;
 use crate::codec::adts::{self, AdtsConfig};
 use crate::error::{Error, Result};
@@ -693,8 +692,8 @@ impl TsMux {
     }
 
     /// [`write_pes_into`](Self::write_pes_into) for one **access unit** of
-    /// the track's stream: what [`TsMuxElement`](super::TsMuxElement) and
-    /// [`write_buffer`](Self::write_buffer) write.
+    /// the track's stream: what `TsMuxElement` (the engine's element) and
+    /// [`write_unit`](Self::write_unit) write.
     ///
     /// The difference is the stream's framing. On an
     /// [`AacAdts`](TsMuxStreamType::AacAdts) track the unit must come out as
@@ -979,7 +978,7 @@ impl TsMux {
         self.psi_written = false;
     }
 
-    /// Write a Buffer as PES data.
+    /// Write one access unit, timed and flagged by its metadata, into a `Vec`.
     ///
     /// PTS, DTS and the entry-point flag come from the buffer's metadata. On a
     /// video or audio track a PTS of zero is a time and only
@@ -987,22 +986,26 @@ impl TsMux {
     /// reads as unstamped, which is what asynchronous KLV wants. A DTS is
     /// written only when it is set, non-zero and earlier than the PTS.
     ///
-    /// The buffer is one access unit of the track's stream, written by
+    /// `unit` is one access unit of the track's stream, written by
     /// [`write_unit_into`](Self::write_unit_into)'s rules.
-    pub fn write_buffer(&mut self, pid: u16, buffer: &Buffer) -> Result<Vec<u8>> {
+    pub fn write_unit(
+        &mut self,
+        pid: u16,
+        unit: &[u8],
+        metadata: &crate::metadata::Metadata,
+    ) -> Result<Vec<u8>> {
         let timed = self
             .config
             .tracks
             .iter()
             .find(|t| t.pid == pid)
             .is_some_and(|t| !t.stream_type.is_data());
-        let (pts, dts) = pes_timestamps(buffer.metadata(), timed);
+        let (pts, dts) = pes_timestamps(metadata, timed);
         let options = PesOptions {
-            random_access: buffer.metadata().is_keyframe(),
+            random_access: metadata.is_keyframe(),
         };
-        let mut output = vec![0u8; Self::pes_bound(buffer.len())];
-        let written =
-            self.write_unit_into(pid, buffer.as_bytes(), pts, dts, options, &mut output)?;
+        let mut output = vec![0u8; Self::pes_bound(unit.len())];
+        let written = self.write_unit_into(pid, unit, pts, dts, options, &mut output)?;
         output.truncate(written);
         Ok(output)
     }
@@ -1084,7 +1087,7 @@ impl PesOptions {
 /// so an encoder that states none leaves none, and a reordered stream whose
 /// first frame decodes at zero keeps that frame's DTS and takes its first
 /// PCR from it.
-pub(crate) fn pes_timestamps(
+pub fn pes_timestamps(
     metadata: &crate::metadata::Metadata,
     timed: bool,
 ) -> (Option<ClockTime>, Option<ClockTime>) {

@@ -10,6 +10,30 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed: the MPEG-TS and fragmented-MP4 writers are in `parallax-media` (#448)
+
+The second half of #448: the readers moved in 0.13's successor PRs, the
+writers follow, so a consumer that cannot link the engine — a browser — can
+write a transport stream or fMP4 fragments as well as read them.
+
+- `TsMux`, `TsMuxConfig`, `TsMuxTrack`, `TsMuxStreamType`, `TsMuxStats` and
+  `PesOptions` are `parallax_media::ts_mux`'s, re-exported where they were
+  (`parallax::elements::mux`). The muxer already wrote into a caller's
+  slice; nothing about its output changed (the byte-for-byte fingerprint
+  test moved with it and passes).
+- **Breaking:** `TsMux::write_buffer(pid, &Buffer)` is
+  `TsMux::write_unit(pid, bytes, &Metadata)` — the media crate has no
+  `Buffer`. Call it with `buffer.as_bytes()` and `buffer.metadata()`.
+- `ts_mux::pes_timestamps` is public: the element needs it from the other
+  side of the crate boundary, and it is the one place that says which of a
+  unit's PTS and DTS a PES header carries.
+- New `parallax_media::fmp4_mux::FMp4Writer<S: UnitStore>`: what `FMp4Mux`
+  did, over any store. `FMp4Mux` is now the element around it and behaves
+  as before.
+- `UnitStore::acquire_now`: room for a run that cannot be offered again.
+  Provided — `acquire`, or `PoolExhausted` — so existing stores need no
+  change.
+
 ### Fixed: the RT thread back-pressures between its own nodes and flushes them at the end (#467)
 
 Two real-time nodes next to each other pass buffers through one slot. A

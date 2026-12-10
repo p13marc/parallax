@@ -256,7 +256,11 @@ fn demuxed_frames_remux_byte_for_byte() {
     let mut remux = audio_mux();
     let mut ts2 = Vec::new();
     for f in &once {
-        ts2.extend(remux.write_buffer(AUDIO_PID, &f.buffer).unwrap());
+        ts2.extend(
+            remux
+                .write_unit(AUDIO_PID, f.buffer.as_bytes(), f.buffer.metadata())
+                .unwrap(),
+        );
     }
     let twice = demux_all(&ts2);
 
