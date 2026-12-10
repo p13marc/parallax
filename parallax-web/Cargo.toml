@@ -18,6 +18,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 parallax-core = { package = "parallax-pipeline-core", version = "0.13.0", path = "../parallax-core", features = ["cbor"] }
+# The MPEG-TS parser, for streams that arrive in a container.
+parallax-media = { package = "parallax-pipeline-media", version = "0.13.0", path = "../parallax-media", features = ["mpeg-ts"] }
 # Pinned exactly: the `wasm-bindgen` CLI that generates the JS glue refuses a
 # module built against any other version, and `just build-web` installs the
 # CLI at this one.

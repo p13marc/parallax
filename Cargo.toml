@@ -166,9 +166,6 @@ retina = { version = "0.4", optional = true }
 pretty-hex = { version = "=0.4.2", optional = true }
 url = { version = "2", optional = true }
 
-# MPEG-TS demuxer (optional)
-mpeg2ts-reader = { version = "0.18", optional = true }
-
 # Display (winit + softbuffer for autovideosink)
 winit = { version = "0.30", optional = true }
 softbuffer = { version = "0.4", optional = true }
@@ -342,7 +339,7 @@ zenoh = ["dep:zenoh", "dep:ciborium", "dep:serde_json", "parallax-core/cbor"] # 
 zenoh-unstable = ["zenoh", "zenoh/unstable"] # reliability control + matching listeners
 rtp = ["dep:rtp", "dep:rtcp", "dep:webrtc-util"]  # RTP/RTCP elements
 rtsp = ["rtp", "dep:retina", "dep:url", "dep:pretty-hex"]  # RTSP client (includes RTP support)
-mpeg-ts = ["dep:mpeg2ts-reader"]  # MPEG-TS demuxer
+mpeg-ts = ["parallax-media/mpeg-ts"]  # MPEG-TS demuxer
 mkv-demux = ["dep:matroska-demuxer"]  # Matroska/WebM container demuxer
 mp4-demux = ["dep:mp4"]  # MP4/MOV container demuxer
 display = ["dep:winit", "dep:softbuffer", "dep:crossbeam-channel"]  # Video display window (autovideosink)

@@ -22,6 +22,7 @@ zenoh-ts ── sample ──▶ decodeFrameMeta(attachment)  ─┐
 | `decodeFrameMeta(attachment)` | keyframe flag, timestamps (µs), sequence, size — or `undefined` for a foreign attachment |
 | `codecString(codec, accessUnit)` | the `VideoDecoderConfig.codec` string; `undefined` until a keyframe's headers arrive; throws for a profile no browser decodes |
 | `isKeyframe(codec, accessUnit)` | whether a decoder can start here, from the bytes |
+| `new TsDemuxer()` → `push(bytes)`, `flush()`, `discontinuity()` | MPEG-TS in, access units out (`TsUnit`: `codec`, `video`, `pid`, `timestampUs`, `decodeTimestampUs`, `keyframe`, `discontinuity`, `data`) — the parser the engine's `tsdemux` runs |
 | `letterbox(sw, sh, dw, dh)` | `[x, y, w, h]`, the same arithmetic the native player uses |
 
 Codec strings are read from the stream itself for every codec the plane

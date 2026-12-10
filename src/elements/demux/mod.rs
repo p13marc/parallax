@@ -171,13 +171,10 @@ pub(crate) fn post_streams(
 
 mod streamid_demux;
 
-#[cfg(feature = "mpeg-ts")]
-mod mpegts;
-#[cfg(feature = "mpeg-ts")]
-mod packed_audio;
-
 #[cfg(feature = "mp4-demux")]
 mod mp4;
+#[cfg(feature = "mpeg-ts")]
+mod mpegts;
 
 #[cfg(feature = "mp4-demux")]
 mod fmp4;
@@ -195,12 +192,12 @@ mod mkv_cues;
 pub use streamid_demux::{StreamIdDemux, StreamIdDemuxStats, StreamOutput};
 
 #[cfg(feature = "mpeg-ts")]
+pub use mpegts::PackedAudio;
+#[cfg(feature = "mpeg-ts")]
 pub use mpegts::{
     TS_PACKET_SIZE, TsByteIndex, TsDemux, TsDemuxElement, TsDemuxStats, TsElementaryStream,
     TsFrame, TsProgram, TsStreamType,
 };
-#[cfg(feature = "mpeg-ts")]
-pub use packed_audio::PackedAudio;
 
 #[cfg(feature = "mp4-demux")]
 pub use fmp4::{FMp4Demux, FMp4DemuxStats};

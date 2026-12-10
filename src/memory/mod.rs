@@ -54,6 +54,7 @@ mod external;
 pub mod ipc;
 mod ipc_ring;
 mod shared_refcount;
+mod unit_store;
 
 pub use budget::{OutputArena, OutputBudget};
 pub use buffer_pool::{BufferPool, FixedBufferPool, PoolStats, PooledBuffer};
@@ -69,3 +70,4 @@ pub use parallax_core::memory::MemoryType;
 pub use shared_refcount::{
     ArenaMetrics, SharedArena, SharedArenaCache, SharedIpcSlotRef, SharedSlotRef,
 };
+pub use unit_store::{ArenaProfile, ArenaStore, PackedAudioProfile, TsProfile};

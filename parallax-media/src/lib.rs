@@ -21,7 +21,14 @@
 #![allow(clippy::result_large_err)]
 
 pub mod converters;
+pub mod output;
+#[cfg(feature = "mpeg-ts")]
+pub mod packed_audio;
+#[cfg(feature = "mpeg-ts")]
+pub mod ts;
 
 // The modules of the core that code here names as `crate::…`, so a file
 // reads the same whichever of the three crates it lives in.
-pub(crate) use parallax_core::{error, format, video};
+#[cfg(feature = "mpeg-ts")]
+pub(crate) use parallax_core::{clock, codec};
+pub(crate) use parallax_core::{error, format, metadata, video};

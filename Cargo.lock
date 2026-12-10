@@ -4760,7 +4760,6 @@ dependencies = [
  "matroska-demuxer",
  "metrics",
  "mp4",
- "mpeg2ts-reader",
  "openh264",
  "openh264-sys2",
  "opus",
@@ -4837,6 +4836,7 @@ dependencies = [
 name = "parallax-pipeline-media"
 version = "0.13.0"
 dependencies = [
+ "mpeg2ts-reader",
  "parallax-pipeline-core",
  "tracing",
  "yuv",
@@ -4873,6 +4873,7 @@ version = "0.1.0"
 dependencies = [
  "ciborium",
  "parallax-pipeline-core",
+ "parallax-pipeline-media",
  "wasm-bindgen",
 ]
 

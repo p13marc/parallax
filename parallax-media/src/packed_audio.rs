@@ -10,24 +10,23 @@
 //!
 //! [`PackedAudio`] turns such bytes into one buffer per ADTS frame, stamped
 //! from the tag and a sample count, and hands them out as [`TsFrame`]s — so
-//! that `TsDemuxElement`, which reads an HLS presentation's video, can read
+//! that the engine's `TsDemuxElement`, which reads an HLS presentation's video, can read
 //! its audio rendition beside it and order the two by time.
 //!
 //! AAC in ADTS is the only payload read. Packed audio may also be AC-3,
 //! E-AC-3 or MP3; those are refused by name, once, and dropped.
 
-use super::mpegts::{TsFrame, TsStreamType, Unwrap33, ticks_to_ns};
-use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
 use crate::codec::adts::{self, AdtsClock, AdtsHeader};
 use crate::codec::id3::{self, TagStart};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::format::{AudioCodec, MediaFormat};
-use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::{BufferFlags, Metadata};
+use crate::output::{UnitStore, VecStore};
+use crate::ts::{TsFrame, TsStreamType, Unwrap33, ticks_to_ns};
 
 /// Reads packed audio segments into ADTS access units. See the module docs.
-pub struct PackedAudio {
+pub struct PackedAudio<S: UnitStore = VecStore> {
     /// Bytes not yet turned into frames: the head of a tag or of a frame
     /// that a call boundary cut in two.
     carry: Vec<u8>,
@@ -38,7 +37,7 @@ pub struct PackedAudio {
     /// The frames one call found, before they have a slot. Kept between
     /// calls so that finding them allocates nothing.
     found: Vec<Found>,
-    arena: OutputArena,
+    store: S,
     /// The next frame is the first after a break, and says so.
     discont_next: bool,
     /// Rate-limits the lost-sync warning.
@@ -53,7 +52,7 @@ struct Found {
     duration: u64,
 }
 
-impl PackedAudio {
+impl<S: UnitStore + Default> PackedAudio<S> {
     /// What the frames give as their PID. Packed audio has none; this is
     /// outside the 13-bit range, so it is never a transport stream's.
     pub const PID: u16 = 0x2000;
@@ -69,9 +68,7 @@ impl PackedAudio {
             clock: AdtsClock::default(),
             unwrap: Unwrap33::default(),
             found: Vec::new(),
-            arena: OutputArena::new(defaults::TS_DEMUX_SLOT_COUNT)
-                .with_min_slot_size(defaults::DEMUX_MIN_SLOT_SIZE)
-                .grow_to_fit(),
+            store: S::default(),
             discont_next: false,
             resyncs: 0,
         }
@@ -83,25 +80,32 @@ impl PackedAudio {
         matches!(id3::tag_start(data), TagStart::Tag(_)) || AdtsHeader::parse(data).is_some()
     }
 
-    /// Size the output arena from the executor's budget.
-    pub fn set_output_budget(&mut self, budget: OutputBudget) {
-        self.arena.set_budget(budget);
+    /// The store frames are written to — the engine sizes its arena
+    /// through this.
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
     }
 
     /// Read `data`, the next bytes of the stream, and append the frames it
     /// completes to `out`.
     ///
-    /// Every frame of one call shares one arena slot, as `TsDemux`'s do.
-    /// With no slot free nothing is lost: the bytes wait, and come out of a
+    /// Every frame of one call shares one run of the store, as `TsDemux`'s
+    /// do. With none free nothing is lost: the bytes wait, and come out of a
     /// later call.
-    pub fn push_into(&mut self, data: &[u8], out: &mut Vec<TsFrame>) -> Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// The store's refusal of a run — asking again cannot help, so the
+    /// frames that run held are dropped and nothing of `data` is kept.
+    pub fn push_into(&mut self, data: &[u8], out: &mut Vec<TsFrame<S::Unit>>) -> Result<()> {
         if self.carry.is_empty() {
-            let consumed = self.take(data, out);
+            let consumed = self.take(data, out)?;
             self.carry.extend_from_slice(&data[consumed..]);
         } else {
             self.carry.extend_from_slice(data);
             let mut carry = std::mem::take(&mut self.carry);
-            let consumed = self.take(&carry, out);
+            // On a refusal `carry` is dropped here, with the frames in it.
+            let consumed = self.take(&carry, out)?;
             carry.drain(..consumed);
             self.carry = carry;
         }
@@ -119,11 +123,13 @@ impl PackedAudio {
     }
 
     /// The stream ends: whatever is complete comes out, the rest is lost.
-    pub fn flush_into(&mut self, out: &mut Vec<TsFrame>) {
-        let carry = std::mem::take(&mut self.carry);
-        self.take(&carry, out);
+    pub fn flush_into(&mut self, out: &mut Vec<TsFrame<S::Unit>>) {
+        let mut carry = std::mem::take(&mut self.carry);
+        if let Err(e) = self.take(&carry, out) {
+            tracing::warn!("{e}");
+        }
+        carry.clear();
         self.carry = carry;
-        self.carry.clear();
     }
 
     /// What follows does not continue what came before — a segment was
@@ -149,31 +155,43 @@ impl PackedAudio {
 
     /// Turn the frames `bytes` completes into buffers. Returns how many
     /// bytes were used; the rest is the caller's to keep.
-    fn take(&mut self, bytes: &[u8], out: &mut Vec<TsFrame>) -> usize {
+    ///
+    /// `Err` is the store refusing the run: the frames found are dropped and
+    /// the clock no longer knows where it is.
+    fn take(&mut self, bytes: &[u8], out: &mut Vec<TsFrame<S::Unit>>) -> Result<usize> {
         let before = self.clock;
         let consumed = self.scan(bytes);
         if self.found.is_empty() {
-            return consumed;
+            return Ok(consumed);
         }
         let total: usize = self.found.iter().map(|f| f.len).sum();
-        let mut slot = match self.arena.acquire(total, "packed audio") {
-            Ok(slot) => slot,
-            Err(e) => {
+        let mut slot = match self.store.acquire(total) {
+            Ok(Some(slot)) => slot,
+            Ok(None) => {
                 // Nothing taken: the next call reads the same bytes again,
                 // from the same clock.
-                tracing::debug!("packed audio: no output slot free ({e}); waiting");
+                tracing::debug!("packed audio: no output slot free; waiting");
                 self.clock = before;
                 self.found.clear();
-                return 0;
+                return Ok(0);
+            }
+            Err(e) => {
+                let lost = self.found.len();
+                self.found.clear();
+                self.clock.lose_time();
+                return Err(Error::Element(format!(
+                    "packed audio: the store refused a run of {total} bytes ({e}); \
+                     {lost} frame(s) dropped"
+                )));
             }
         };
-        let data = slot.data_mut();
+        let data = S::bytes(&mut slot);
         let mut at = 0;
         for found in &self.found {
             data[at..at + found.len].copy_from_slice(&bytes[found.start..found.start + found.len]);
             at += found.len;
         }
-        let run = MemoryHandle::with_len(slot, at);
+        let run = self.store.seal(slot, at);
         let mut offset = 0;
         for found in self.found.drain(..) {
             let pts = found.pts.map(ClockTime::from_nanos);
@@ -190,7 +208,7 @@ impl PackedAudio {
                 metadata.flags |= BufferFlags::DISCONT;
             }
             out.push(TsFrame {
-                buffer: Buffer::new(run.slice(offset, found.len), metadata),
+                buffer: self.store.unit(&run, offset, found.len, metadata),
                 pid: Self::PID,
                 stream_type: TsStreamType::AacAdts,
                 pts,
@@ -198,7 +216,7 @@ impl PackedAudio {
             });
             offset += found.len;
         }
-        consumed
+        Ok(consumed)
     }
 
     /// Find the frames in `bytes`, reading tags on the way, into
@@ -291,7 +309,7 @@ impl PackedAudio {
     }
 }
 
-impl Default for PackedAudio {
+impl<S: UnitStore + Default> Default for PackedAudio<S> {
     fn default() -> Self {
         Self::new()
     }
@@ -301,6 +319,9 @@ impl Default for PackedAudio {
 mod tests {
     use super::*;
     use crate::codec::adts::AdtsConfig;
+
+    type PackedAudio = super::PackedAudio<VecStore>;
+    type TsFrame = crate::ts::TsFrame<crate::output::SharedUnit>;
 
     /// AAC-LC, 48 kHz, stereo: a frame is 1024 samples, 21.333… ms.
     const CONFIG: AdtsConfig = AdtsConfig {
@@ -478,5 +499,67 @@ mod tests {
         assert!(PackedAudio::looks_like(&segment(0, 1, 1)));
         assert!(PackedAudio::looks_like(&frame(1, 20)));
         assert!(!PackedAudio::looks_like(&[0x47, 0x40, 0x00, 0x10]));
+    }
+
+    /// A heap store that answers what it is told to.
+    #[derive(Default)]
+    struct Moody {
+        inner: VecStore,
+        /// `None`: give. `Some(false)`: none free. `Some(true)`: never.
+        refuse: Option<bool>,
+    }
+
+    impl UnitStore for Moody {
+        type Slot = Vec<u8>;
+        type Run = std::sync::Arc<[u8]>;
+        type Unit = crate::output::SharedUnit;
+
+        fn acquire(&mut self, len: usize) -> Result<Option<Vec<u8>>> {
+            match self.refuse {
+                None => self.inner.acquire(len),
+                Some(false) => Ok(None),
+                Some(true) => Err(Error::AllocationFailed("too large".into())),
+            }
+        }
+
+        fn bytes(slot: &mut Vec<u8>) -> &mut [u8] {
+            slot
+        }
+
+        fn seal(&mut self, slot: Vec<u8>, len: usize) -> Self::Run {
+            self.inner.seal(slot, len)
+        }
+
+        fn unit(&mut self, run: &Self::Run, start: usize, len: usize, m: Metadata) -> Self::Unit {
+            self.inner.unit(run, start, len, m)
+        }
+    }
+
+    /// "None free" keeps the bytes for the next call; "never" is an error,
+    /// and the frames of that run are not offered again.
+    #[test]
+    fn a_store_with_none_free_waits_and_one_that_refuses_errors() {
+        let bytes = segment(90_000, 1, 3);
+
+        let mut packed = super::PackedAudio::<Moody>::new();
+        packed.store_mut().refuse = Some(false);
+        let mut out = Vec::new();
+        packed.push_into(&bytes, &mut out).unwrap();
+        assert!(out.is_empty());
+        packed.store_mut().refuse = None;
+        packed.push_into(&[], &mut out).unwrap();
+        assert_eq!(out.len(), 3, "nothing lost while waiting");
+
+        let mut packed = super::PackedAudio::<Moody>::new();
+        packed.store_mut().refuse = Some(true);
+        let mut out = Vec::new();
+        let err = packed.push_into(&bytes, &mut out).unwrap_err().to_string();
+        assert!(
+            err.contains("refused") && err.contains("too large"),
+            "{err}"
+        );
+        packed.store_mut().refuse = None;
+        packed.push_into(&[], &mut out).unwrap();
+        assert!(out.is_empty(), "the refused run is gone, not retried");
     }
 }

@@ -24,6 +24,28 @@ frame. `parallax-iced` and the player are untouched: they use Iced's wgpu (27).
 Checked on Intel UHD (Vulkan): the import read-back test is exact, and a test
 pattern presents through the GPU backend under a private weston.
 
+### Changed: the MPEG-TS parser is in the media crate, and runs in a browser (#448)
+
+`TsDemux` and `PackedAudio` — packets in, access units out — moved to
+`parallax-pipeline-media` (`parallax_media::ts`, `::packed_audio`, feature
+`mpeg-ts`), generic over a new `output::UnitStore`: where an access unit's
+bytes go. The engine's store is an arena slot; `VecStore` is the heap. The
+elements (`TsDemuxElement`, seeking, renditions) stay in the engine.
+
+- `parallax::elements::{TsDemux, TsFrame, PackedAudio}` are now type aliases
+  for the parser over `memory::ArenaStore`; `new()`, `push()`,
+  `flush()` and the frame's fields are unchanged.
+- **Breaking**: `TsDemux::set_output_budget(b)` and
+  `PackedAudio::set_output_budget(b)` are `store_mut().set_budget(b)`.
+- **Changed**: a store that *refuses* a run (`acquire` → `Err`: too large
+  for it ever to hold, a failed mapping) is now an error from `push` /
+  `push_into`, and the access units of that run are dropped. Both parsers
+  used to treat it like "none free" and offer the same, growing run again on
+  every call. "None free" is unchanged: nothing is lost, the units wait.
+- `parallax-web` gains `TsDemuxer` / `TsUnit`: the same parser from
+  JavaScript, handing out what `codecString` and WebCodecs take. The wasm
+  module grows from 153 kB to 259 kB.
+
 ### Changed (breaking): one `PixelFormat` (#447)
 
 `converters::PixelFormat` was a second enum, 11 variants beside

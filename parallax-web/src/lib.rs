@@ -12,6 +12,10 @@
 //!                        parseMediaKey(key)             ─┘      letterbox()
 //! ```
 //!
+//! A stream that arrives in a container instead — an HLS segment, a capture —
+//! goes through [`TsDemuxer`] first: MPEG-TS bytes in, access units out, by
+//! the same parser the engine's `tsdemux` element wraps (`parallax-media`).
+//!
 //! Transport (zenoh-ts), decode (WebCodecs) and display (canvas / WebGPU) are
 //! the browser's. Everything here is a pure function of bytes, so every
 //! function is tested on the host by `cargo test -p parallax-web` against the
@@ -29,6 +33,8 @@ use parallax_core::format::VideoCodec;
 use parallax_core::media_key::MediaKeyShape;
 use parallax_core::video::fit;
 use parallax_core::wire::FrameMeta;
+use parallax_media::output::SharedUnit;
+use parallax_media::ts::{TsDemux, TsFrame, TsStreamType};
 use wasm_bindgen::prelude::*;
 
 /// The `@media` wire name of a codec — the chunk it has in a key expression.
@@ -247,9 +253,175 @@ pub fn letterbox(src_width: u32, src_height: u32, dst_width: u32, dst_height: u3
     vec![x as u32, y as u32, w as u32, h as u32]
 }
 
+/// One access unit out of a [`TsDemuxer`]: a whole video picture, or one
+/// audio frame.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct TsUnit {
+    frame: TsFrame<SharedUnit>,
+}
+
+#[wasm_bindgen]
+impl TsUnit {
+    /// What the bytes are: `"h264"`, `"h265"`, `"mpeg2video"`, `"aac"`
+    /// (ADTS), `"aac-latm"`, `"mp3"` (MPEG audio, any layer), `"ac3"` — or
+    /// `undefined` for a stream type this does not name.
+    #[wasm_bindgen(getter)]
+    pub fn codec(&self) -> Option<String> {
+        let name = match self.frame.stream_type {
+            TsStreamType::H264 => "h264",
+            TsStreamType::H265 => "h265",
+            TsStreamType::Mpeg2Video => "mpeg2video",
+            TsStreamType::AacAdts => "aac",
+            TsStreamType::AacLatm => "aac-latm",
+            TsStreamType::MpegAudio => "mp3",
+            TsStreamType::Ac3 => "ac3",
+            TsStreamType::PrivateData | TsStreamType::Unknown(_) => return None,
+        };
+        Some(name.to_owned())
+    }
+
+    /// Whether this is a video access unit; otherwise it is audio or data.
+    #[wasm_bindgen(getter)]
+    pub fn video(&self) -> bool {
+        self.frame.stream_type.is_video()
+    }
+
+    /// The elementary stream's PID.
+    #[wasm_bindgen(getter)]
+    pub fn pid(&self) -> u16 {
+        self.frame.pid
+    }
+
+    /// Presentation time in microseconds, unwrapped across the 33-bit
+    /// rollover; `undefined` when the PES carried none.
+    #[wasm_bindgen(getter, js_name = timestampUs)]
+    pub fn timestamp_us(&self) -> Option<f64> {
+        micros(self.frame.pts.map(|t| t.nanos()))
+    }
+
+    /// Decode time in microseconds, when the stream reorders.
+    #[wasm_bindgen(getter, js_name = decodeTimestampUs)]
+    pub fn decode_timestamp_us(&self) -> Option<f64> {
+        micros(self.frame.dts.map(|t| t.nanos()))
+    }
+
+    /// Whether a fresh decoder can start here (an IDR or a recovery point).
+    /// Audio frames are never flagged: every one is a start.
+    #[wasm_bindgen(getter)]
+    pub fn keyframe(&self) -> bool {
+        self.frame.buffer.metadata().is_keyframe()
+    }
+
+    /// Whether the timeline breaks before this unit.
+    #[wasm_bindgen(getter)]
+    pub fn discontinuity(&self) -> bool {
+        self.frame.buffer.metadata().is_discont()
+    }
+
+    /// The access unit's bytes: Annex B for H.264/H.265, one ADTS frame for
+    /// AAC. A copy — the unit keeps its own.
+    #[wasm_bindgen(getter)]
+    pub fn data(&self) -> Vec<u8> {
+        self.frame.buffer.as_bytes().to_vec()
+    }
+}
+
+/// An MPEG transport stream demultiplexer: bytes in, access units out.
+///
+/// Feed it the stream in pieces of any size — a packet cut in two by the end
+/// of one call is put back together by the next. It is the parser the
+/// engine's `tsdemux` element runs, so what it calls an access unit, and how
+/// it stamps one, is the same on both sides.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct TsDemuxer {
+    inner: TsDemux,
+}
+
+#[wasm_bindgen]
+impl TsDemuxer {
+    /// A demuxer at the start of a stream.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The next bytes of the stream; returns the access units they complete.
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<TsUnit>, JsError> {
+        let frames = self
+            .inner
+            .push(data)
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(frames.into_iter().map(|frame| TsUnit { frame }).collect())
+    }
+
+    /// The stream ended: the access unit each PID was still assembling.
+    ///
+    /// A PES packet has no end marker, so the last unit of every stream is
+    /// held until this is called.
+    pub fn flush(&mut self) -> Vec<TsUnit> {
+        let frames = self.inner.flush();
+        frames.into_iter().map(|frame| TsUnit { frame }).collect()
+    }
+
+    /// The next bytes do not continue the last — a segment was skipped, or
+    /// the playlist announced a discontinuity. The next unit of each stream
+    /// is flagged.
+    pub fn discontinuity(&mut self) -> Vec<TsUnit> {
+        let frames = self.inner.discontinuity();
+        frames.into_iter().map(|frame| TsUnit { frame }).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tiny_h264_aac.mkv` remuxed: `ffmpeg -i tiny_h264_aac.mkv -c copy
+    /// -bsf:v h264_mp4toannexb -f mpegts`. 20 pictures, 88 AAC frames.
+    fn transport_stream() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/fixtures/tiny_h264_aac.ts"
+        ))
+        .expect("fixture")
+    }
+
+    /// Cut anywhere, the stream gives the same access units — and they are
+    /// what the bitstream functions above expect to be handed.
+    #[test]
+    fn a_transport_stream_becomes_access_units() {
+        let ts = transport_stream();
+        let mut by_chunk = Vec::new();
+        for chunk in [ts.len(), 1000, 188, 61] {
+            let mut demux = TsDemuxer::new();
+            let mut units = Vec::new();
+            for piece in ts.chunks(chunk) {
+                units.extend(demux.inner.push(piece).unwrap());
+            }
+            units.extend(demux.inner.flush());
+            let units: Vec<TsUnit> = units.into_iter().map(|frame| TsUnit { frame }).collect();
+            by_chunk.push(
+                units
+                    .iter()
+                    .map(|u| (u.codec(), u.timestamp_us(), u.data()))
+                    .collect::<Vec<_>>(),
+            );
+
+            let video: Vec<&TsUnit> = units.iter().filter(|u| u.video()).collect();
+            let audio = units.iter().filter(|u| !u.video()).count();
+            assert_eq!((video.len(), audio), (20, 88), "cut every {chunk} bytes");
+            assert_eq!(video[0].codec().as_deref(), Some("h264"));
+            assert!(video[0].keyframe(), "the stream opens on an IDR");
+            assert!(video[0].timestamp_us().is_some());
+            // What comes out is what `codecString` reads.
+            let au = video[0].data();
+            assert!(codec_string("h264", &au).unwrap().is_some());
+            assert_eq!(is_keyframe("h264", &au), Some(true));
+        }
+        assert!(by_chunk.windows(2).all(|w| w[0] == w[1]));
+    }
 
     fn fixture() -> Vec<u8> {
         std::fs::read(concat!(

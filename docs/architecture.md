@@ -41,16 +41,16 @@ Parallax is a small stack of crates, each allowed to depend only on the ones und
 | Crate | Rule | Holds |
 |-------|------|-------|
 | `parallax-core` (`parallax-pipeline-core`) | Names no operating system and no runtime: no tokio, no fds, no `Buffer`. Compiled for `wasm32-unknown-unknown` in CI. | The vocabulary: formats and caps, `Metadata`, errors, codec header parsers, timed text, `ClockTime`, the wire code table, the presentation maths, the m3u8 parser. |
-| `parallax-media` (`parallax-pipeline-media`, lib `parallax_media`) | The core's rule with one word relaxed: no operating system, no runtime, but it may allocate. Compiled for wasm32 in CI, with and without SIMD. | Code that turns bytes into bytes. Today the converters (`parallax::converters`). |
+| `parallax-media` (`parallax-pipeline-media`, lib `parallax_media`) | The core's rule with one word relaxed: no operating system, no runtime, but it may allocate. Compiled for wasm32 in CI, with and without SIMD. | Code that turns bytes into bytes. Today the converters (`parallax::converters`) and the MPEG-TS and packed-audio parsers, which write through `output::UnitStore` so they do not know whose memory it is. |
 | the engine (`parallax-pipeline`, lib `parallax`) | Linux. Owns memory and the runtime. | memfd arenas and `Buffer`, the pipeline graph and executor, negotiation, every element, devices, network, plugins. Re-exports the core, so `parallax::format::…` is one path. |
-| `parallax-web` | wasm. Depends on the core only. | wasm-bindgen bindings and the browser viewer (zenoh-ts → WebCodecs). |
+| `parallax-web` | wasm. Depends on the core and the media crate, never the engine. | wasm-bindgen bindings (wire, codec strings, the MPEG-TS demuxer) and the browser viewer (zenoh-ts → WebCodecs). |
 | `parallax-iced`, `parallax-player` | Applications on the engine. | The Iced video widget and the player. |
 
 **Where this is going** (epic [#446](https://git.marcpardo.eu/marcpardo/parallax/issues/446)). A good deal of the engine only turns bytes into bytes and is out of a browser's reach because of where it lives, not what it does. A third library crate sits between the two. It exists and holds the converters; the rest of its row is still to come:
 
 | Crate | Rule | Receives |
 |-------|------|----------|
-| `parallax-media` (`parallax-pipeline-media`) | No operating system, no runtime; may allocate. Compiled for wasm32 in CI like the core. | Done: the converters — colourspace, scale, audio convert, resample ([#447](https://git.marcpardo.eu/marcpardo/parallax/issues/447)). To come: the MPEG-TS and fragmented-MP4 parsers and writers, behind a small "give me N writable bytes" trait that the engine implements with arena slots ([#448](https://git.marcpardo.eu/marcpardo/parallax/issues/448)); KLV ([#449](https://git.marcpardo.eu/marcpardo/parallax/issues/449)). |
+| `parallax-media` (`parallax-pipeline-media`) | No operating system, no runtime; may allocate. Compiled for wasm32 in CI like the core. | Done: the converters — colourspace, scale, audio convert, resample ([#447](https://git.marcpardo.eu/marcpardo/parallax/issues/447)). Done too: the MPEG-TS and packed-audio parsers, behind a small "give me N writable bytes" trait (`output::UnitStore`) that the engine implements with arena slots. To come: the fragmented-MP4 parser and the writers, behind the same trait ([#448](https://git.marcpardo.eu/marcpardo/parallax/issues/448)); KLV ([#449](https://git.marcpardo.eu/marcpardo/parallax/issues/449)). |
 
 The engine keeps thin element wrappers around that crate and re-exports it, so public paths do not move.
 

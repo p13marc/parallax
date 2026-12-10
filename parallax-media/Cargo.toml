@@ -24,6 +24,7 @@ name = "parallax_media"
 parallax-core = { package = "parallax-pipeline-core", version = "0.13.0", path = "../parallax-core" }
 tracing = "0.1"
 yuv = { version = "0.8", optional = true }
+mpeg2ts-reader = { version = "0.18", optional = true }
 
 [features]
 # The SIMD colourspace arm (the `yuv` crate). The scalar arm is its twin and
@@ -32,3 +33,5 @@ simd-colorspace = ["dep:yuv"]
 # Compiles `converters::testutil` for another crate's tests. Not API: the
 # engine enables it from its dev-dependencies and nothing else should.
 test-util = []
+# The MPEG-TS parser (`ts`), on the `mpeg2ts-reader` crate.
+mpeg-ts = ["dep:mpeg2ts-reader"]

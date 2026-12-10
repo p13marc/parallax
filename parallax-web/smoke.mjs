@@ -223,4 +223,25 @@ untold.sample(0);
 assert.equal(untold.state(500), "live");
 assert.equal(untold.state(1500), "stalled");
 
-console.log(`parallax-web: ok (${vectors.length} FrameMeta vectors, codec ${codec})`);
+// --- MPEG-TS: a stream that arrives in a container ---------------------------
+const ts = readFileSync(join(fixtures, "tiny_h264_aac.ts"));
+const demux = new px.TsDemuxer();
+const units = [];
+for (let at = 0; at < ts.length; at += 1000) {
+  units.push(...demux.push(ts.subarray(at, at + 1000)));
+}
+units.push(...demux.flush());
+const pictures = units.filter((u) => u.video);
+assert.equal(pictures.length, 20);
+assert.equal(units.length - pictures.length, 88);
+assert.equal(pictures[0].codec, "h264");
+assert.equal(pictures[0].keyframe, true);
+assert.equal(typeof pictures[0].timestampUs, "number");
+assert.ok(pictures[0].data instanceof Uint8Array);
+// What it hands out is what the bitstream functions read.
+assert.match(px.codecString("h264", pictures[0].data), /^avc1\./);
+assert.equal(units.find((u) => !u.video).codec, "aac");
+
+console.log(
+  `parallax-web: ok (${vectors.length} FrameMeta vectors, codec ${codec}, ${units.length} TS access units)`,
+);
