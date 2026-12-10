@@ -10,6 +10,29 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: the RT thread back-pressures between its own nodes and flushes them at the end (#467)
+
+Two real-time nodes next to each other pass buffers through one slot. A
+transform that made several buffers from one input was still fed every
+cycle, so its queue grew for as long as the stream ran — allocation on the
+RT thread and arena slots pinned without limit — and a node holding a buffer
+for a full bridge had its next input replaced unread. When the stream ended,
+only output bridges were emptied, and `flush` was never called on an element
+running on the RT thread: an encoder's last frames, or the remainder of a
+`Chunk`, were lost in hybrid and real-time mode.
+
+- A node on the RT thread takes no input while its own output is waiting or
+  has nowhere to go, whatever feeds it; the wait reaches back to the async
+  side, as a blocking link does.
+  A source on the RT thread is not held back, as before. Towards an RT
+  neighbour its new buffer replaces the one not read yet (the newest frame
+  wins, as before); towards a full bridge the new buffer is the one dropped.
+  Drops are counted and logged at 1, 2, 4, 8….
+- Buffers already inside the RT graph travel on to its end within the cycle
+  that produced them.
+- At the end of the stream every element on the RT thread is flushed,
+  upstream first, and what it gives up passes through the nodes after it.
+
 ### Changed (breaking): one `SampleFormat`, with the byte order in its name (#462)
 
 There were four enums for an audio sample format: `format::SampleFormat`

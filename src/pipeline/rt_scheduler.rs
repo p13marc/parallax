@@ -720,37 +720,340 @@ impl Drop for DataThreadHandle {
     }
 }
 
-/// Move what a multi-output transform still has for its bridge — the buffer
-/// held from an earlier attempt first — until the bridge refuses one. That one
-/// is kept in `held`, which is also how the caller knows the node still has
-/// output waiting: [`AsyncElementDyn::take_pending`] can only be asked by
-/// taking.
+/// How long the data thread waits, once its inputs are over, for a full output
+/// bridge to take one more buffer. A bridge that stays full that long has no
+/// consumer left, and what was still meant for it is dropped.
+const END_OF_STREAM_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run a future to completion on the data thread: the fallback for an
+/// element with no inline body, and how `flush` is called at the end. The
+/// thread has no runtime of its own, so one is built the first time it is
+/// needed and kept in `fallback` for the thread's life.
+fn block_on<F: std::future::Future>(
+    fallback: &mut Option<tokio::runtime::Runtime>,
+    future: F,
+) -> Result<F::Output> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Ok(handle.block_on(future));
+    }
+    let rt = match fallback {
+        Some(rt) => rt,
+        None => fallback.insert(
+            // With the time and I/O drivers: a `flush` or a `process` that
+            // awaits a timer or a socket must not find them missing.
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(Error::Io)?,
+        ),
+    };
+    Ok(rt.block_on(future))
+}
+
+/// The nodes of one data thread and the buffers in flight between them.
 ///
-/// [`AsyncElementDyn::take_pending`]: crate::element::AsyncElementDyn::take_pending
-fn drain_pending(
-    bridge: &AsyncRtBridge,
-    element: &mut Box<DynAsyncElement<'static>>,
-    held: &mut HashMap<NodeId, crate::buffer::Buffer>,
-    node_id: NodeId,
-) {
-    loop {
-        let buffer = match held.remove(&node_id) {
-            Some(buffer) => buffer,
-            None => match element.take_pending() {
+/// Every edge out of a node holds **one** buffer at most — a bridge has its
+/// ring, an RT neighbour has one input slot — and a node whose output has
+/// nowhere to go keeps it in `held` and is given no input until it has left.
+/// That is the whole of the flow control: a transform that makes several
+/// buffers from one input hands them on one per cycle and takes its next
+/// input when the last has gone, so nothing queues without bound and nothing
+/// is replaced before it was read (#467).
+struct RtNodes {
+    elements: HashMap<NodeId, Box<DynAsyncElement<'static>>>,
+    output_bridges: HashMap<NodeId, Arc<AsyncRtBridge>>,
+    downstream_map: HashMap<NodeId, Vec<NodeId>>,
+    /// The input slot of a node fed by an RT neighbour.
+    slots: HashMap<NodeId, crate::buffer::Buffer>,
+    /// A node's output that its destination had no room for.
+    held: HashMap<NodeId, crate::buffer::Buffer>,
+    /// The sources. A source is what paces the thread and has no input to
+    /// leave waiting, so it is never held back: what it makes when there is
+    /// no room is dropped, which is what a live capture needs — the newest
+    /// data is lost here, not an ever older backlog kept.
+    sources: std::collections::HashSet<NodeId>,
+    /// Output bridges nobody is reading any more (end of stream only).
+    dead: std::collections::HashSet<NodeId>,
+    /// Buffers dropped at the end of the stream for a dead bridge.
+    lost: usize,
+    /// Buffers a source made that had nowhere to go.
+    source_drops: u64,
+    /// The runtime `block_on` runs on, once something needed one.
+    fallback: Option<tokio::runtime::Runtime>,
+}
+
+impl RtNodes {
+    /// The RT neighbour a node's output goes to (the first one: an RT→RT
+    /// edge has a single reader).
+    fn downstream(&self, node: NodeId) -> Option<NodeId> {
+        self.downstream_map.get(&node)?.first().copied()
+    }
+
+    /// Hand a node's output to where it goes, or give it back if there is
+    /// no room. A node with no destination is a sink: the buffer is done.
+    fn place(
+        &mut self,
+        node: NodeId,
+        buffer: crate::buffer::Buffer,
+    ) -> std::result::Result<(), crate::buffer::Buffer> {
+        if let Some(bridge) = self.output_bridges.get(&node) {
+            bridge.try_push(buffer)
+        } else if let Some(next) = self.downstream(node) {
+            let is_source = self.sources.contains(&node);
+            let replaced = match self.slots.entry(next) {
+                // A source is not held back, and what its neighbour has not
+                // read yet is the older frame: the new one takes its place.
+                std::collections::hash_map::Entry::Occupied(mut slot) if is_source => {
+                    slot.insert(buffer);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => return Err(buffer),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(buffer);
+                    false
+                }
+            };
+            if replaced {
+                self.source_dropped(node);
+            }
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Count a buffer a source made that was lost. Said at 1, 2, 4, 8…
+    /// drops: a stalled consumer makes this every cycle, and a line a cycle
+    /// is noise (and work) on this thread.
+    fn source_dropped(&mut self, node: NodeId) {
+        self.source_drops += 1;
+        if self.source_drops.is_power_of_two() {
+            tracing::warn!(
+                "node {:?}: no room for a source's output; {} buffer(s) dropped so far",
+                node,
+                self.source_drops
+            );
+        }
+    }
+
+    /// Move on what a node made earlier — the buffer held from a refused
+    /// attempt first, then whatever its transform still has queued — until
+    /// the destination refuses one. That one is kept in `held`.
+    fn drain(&mut self, node: NodeId) {
+        loop {
+            let buffer = match self.held.remove(&node) {
                 Some(buffer) => buffer,
-                None => break,
-            },
+                None => match self.elements.get_mut(&node).and_then(|e| e.take_pending()) {
+                    Some(buffer) => buffer,
+                    None => return,
+                },
+            };
+            if let Err(back) = self.place(node, buffer) {
+                self.held.insert(node, back);
+                return;
+            }
+        }
+    }
+
+    /// Whether a node must not be given input this cycle: it still has
+    /// output waiting, or what it would make has nowhere to go. Its input
+    /// stays where it is — in its slot, which holds its RT neighbour back in
+    /// turn, or in its bridge, where the async task feeding it waits for
+    /// room. A slow consumer holds the producer back all the way up, as a
+    /// `Block` link does.
+    fn blocked(&self, node: NodeId) -> bool {
+        if self.sources.contains(&node) {
+            return false;
+        }
+        if self.held.contains_key(&node) {
+            return true;
+        }
+        if let Some(bridge) = self.output_bridges.get(&node) {
+            bridge.is_full()
+        } else if let Some(next) = self.downstream(node) {
+            self.slots.contains_key(&next)
+        } else {
+            false
+        }
+    }
+
+    /// Run one node on one input.
+    fn run(
+        &mut self,
+        node: NodeId,
+        input: Option<crate::buffer::Buffer>,
+    ) -> Result<Option<crate::buffer::Buffer>> {
+        let Some(element) = self.elements.get_mut(&node) else {
+            return Ok(None);
         };
-        if let Err(back) = bridge.try_push(buffer) {
-            held.insert(node_id, back);
-            break;
+        if element.dispatches_inline() {
+            // A sync author trait: its inline body is the RT path (#175) —
+            // no runtime, no boxed future.
+            element.process_inline(input)
+        } else {
+            // An element with no inline body in a hybrid graph: correct,
+            // not real-time.
+            block_on(&mut self.fallback, element.process(input))?
+        }
+    }
+
+    /// Finish the cycle: walk what is already inside the thread's graph on
+    /// to its end, taking nothing new in. A transform that made several
+    /// buffers from the input of this cycle hands all of them to its RT
+    /// neighbour within the cycle — one at a time through the one slot —
+    /// instead of one a cycle, which would hold its own input back for as
+    /// many cycles as it makes buffers.
+    ///
+    /// These runs are outside the cycle's activation bookkeeping (status,
+    /// pending counts), which only gates the first pass: a node may run more
+    /// than once a cycle.
+    ///
+    /// Ends when a pass moves nothing: every slot is empty, or the buffers
+    /// left are behind a full bridge and wait for the next cycle.
+    fn settle(&mut self, order: &[NodeId]) {
+        loop {
+            let mut moved = false;
+            for &node in order {
+                self.drain(node);
+                if self.blocked(node) {
+                    continue;
+                }
+                let Some(input) = self.slots.remove(&node) else {
+                    continue;
+                };
+                moved = true;
+                self.step(node, Some(input));
+            }
+            if !moved {
+                return;
+            }
+        }
+    }
+
+    /// Run a node on one input and hand on what it makes, keeping what its
+    /// destination has no room for.
+    fn step(&mut self, node: NodeId, input: Option<crate::buffer::Buffer>) {
+        match self.run(node, input) {
+            Ok(Some(buffer)) => match self.place(node, buffer) {
+                // A transform may have made several buffers from this
+                // input: they leave now, while there is room.
+                Ok(()) => self.drain(node),
+                // Only a full bridge refuses a source: the ring keeps what
+                // it has, so the new buffer is the one lost.
+                Err(back) if self.sources.contains(&node) => {
+                    drop(back);
+                    self.source_dropped(node);
+                }
+                Err(back) => {
+                    self.held.insert(node, back);
+                }
+            },
+            Ok(None) => {
+                // Filtered/dropped — no output to propagate
+            }
+            Err(e) => {
+                tracing::error!("node {:?} error: {}", node, e);
+            }
+        }
+    }
+
+    // ---- end of stream: no cycle any more, every buffer is walked to the
+    // ---- end of the thread's graph before the next is looked at.
+
+    /// Deliver a node's output at the end of the stream: across its bridge,
+    /// waiting for room, or straight through its RT neighbour.
+    fn emit(&mut self, node: NodeId, mut buffer: crate::buffer::Buffer) {
+        if let Some(bridge) = self.output_bridges.get(&node) {
+            if self.dead.contains(&node) {
+                self.lost += 1;
+                return;
+            }
+            // The consumer is an async task that may be slow: a full bridge
+            // is waited on — the stream is over, this is no longer the
+            // real-time path — but not for ever. Each buffer gets the whole
+            // wait, so a slow consumer loses nothing; one that is gone
+            // costs it once.
+            let deadline = std::time::Instant::now() + END_OF_STREAM_DRAIN;
+            loop {
+                match bridge.try_push(buffer) {
+                    Ok(()) => return,
+                    Err(back) if std::time::Instant::now() < deadline => {
+                        buffer = back;
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    Err(_) => {
+                        self.dead.insert(node);
+                        self.lost += 1;
+                        return;
+                    }
+                }
+            }
+        } else if let Some(next) = self.downstream(node) {
+            self.feed(next, buffer);
+        }
+    }
+
+    /// Run a node on one input at the end of the stream and deliver
+    /// everything it makes of it.
+    fn feed(&mut self, node: NodeId, input: crate::buffer::Buffer) {
+        match self.run(node, Some(input)) {
+            Ok(Some(buffer)) => self.emit(node, buffer),
+            Ok(None) => {}
+            Err(e) => tracing::error!("node {:?} error: {}", node, e),
+        }
+        self.emit_pending(node);
+    }
+
+    /// Deliver what a node's transform still has queued.
+    fn emit_pending(&mut self, node: NodeId) {
+        while let Some(buffer) = self.elements.get_mut(&node).and_then(|e| e.take_pending()) {
+            self.emit(node, buffer);
+        }
+    }
+
+    /// The end of the stream: everything in flight is delivered, then every
+    /// element is flushed, upstream first, and what it gives up is delivered
+    /// too.
+    fn finish(&mut self, order: &[NodeId]) {
+        // What is in flight, the node nearest the end first: what it holds
+        // is older than anything upstream of it will send through it.
+        for &node in order.iter().rev() {
+            if let Some(buffer) = self.held.remove(&node) {
+                self.emit(node, buffer);
+            }
+            self.emit_pending(node);
+            if let Some(input) = self.slots.remove(&node) {
+                self.feed(node, input);
+            }
+        }
+        // Then what the elements were keeping for the end. Upstream first:
+        // a node is flushed after it has seen everything upstream gave up.
+        for &node in order {
+            let Some(element) = self.elements.get_mut(&node) else {
+                continue;
+            };
+            let flushed = match block_on(&mut self.fallback, element.flush()) {
+                Ok(Ok(output)) => output,
+                Ok(Err(e)) | Err(e) => {
+                    tracing::error!("node {:?}: flush failed: {}", node, e);
+                    continue;
+                }
+            };
+            for buffer in flushed {
+                self.emit(node, buffer);
+            }
+            self.emit_pending(node);
+        }
+        if self.lost > 0 {
+            tracing::warn!(
+                "{} buffer(s) still in flight at the end of the stream were dropped: \
+                 an output bridge stayed full for {:?}",
+                self.lost,
+                END_OF_STREAM_DRAIN
+            );
         }
     }
 }
-
-/// How long the data thread waits, once its inputs are over, for each full output
-/// bridge to take what a multi-output transform still holds.
-const END_OF_STREAM_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Spawn a data thread for RT processing.
 ///
@@ -762,7 +1065,7 @@ pub fn spawn_data_thread(
     config: RtConfig,
     processing_order: Vec<NodeId>,
     activations: HashMap<NodeId, Arc<ActivationRecord>>,
-    mut elements: HashMap<NodeId, Box<DynAsyncElement<'static>>>,
+    elements: HashMap<NodeId, Box<DynAsyncElement<'static>>>,
     input_bridges: HashMap<NodeId, Arc<AsyncRtBridge>>,
     output_bridges: HashMap<NodeId, Arc<AsyncRtBridge>>,
     downstream_map: HashMap<NodeId, Vec<NodeId>>,
@@ -785,9 +1088,27 @@ pub fn spawn_data_thread(
 
             tracing::info!("data thread '{}' started", name);
 
-            // Track which elements have the sync path (log once at startup)
+            let mut nodes = RtNodes {
+                // Sized once: the cycle must not grow a map.
+                slots: HashMap::with_capacity(elements.len()),
+                held: HashMap::with_capacity(elements.len()),
+                sources: elements
+                    .iter()
+                    .filter(|(_, e)| e.element_type() == crate::element::ElementType::Source)
+                    .map(|(&id, _)| id)
+                    .collect(),
+                dead: std::collections::HashSet::new(),
+                lost: 0,
+                source_drops: 0,
+                fallback: None,
+                elements,
+                output_bridges,
+                downstream_map,
+            };
+
+            // Which elements have the inline path (logged once at startup)
             for &node_id in &processing_order {
-                if let Some(element) = elements.get_mut(&node_id) {
+                if let Some(element) = nodes.elements.get(&node_id) {
                     if element.dispatches_inline() {
                         tracing::debug!(
                             "node {:?} '{}': using sync RT path",
@@ -803,14 +1124,6 @@ pub fn spawn_data_thread(
                     }
                 }
             }
-
-            // Buffer passing between RT nodes (rt1 output → rt2 input)
-            let mut rt_buffers: HashMap<NodeId, crate::buffer::Buffer> = HashMap::new();
-
-            // A buffer taken out of a multi-output transform that its bridge
-            // had no room for. While a node has one, it is given no input:
-            // see `drain_pending`.
-            let mut held: HashMap<NodeId, crate::buffer::Buffer> = HashMap::new();
 
             // Main processing loop
             while !stop_signal_clone.load(std::sync::atomic::Ordering::Acquire) {
@@ -839,46 +1152,8 @@ pub fn spawn_data_thread(
                         "data thread '{}': all input bridges done, signaling EOS on output bridges",
                         name
                     );
-                    // What a multi-output transform still holds for its
-                    // bridge leaves before the end is announced. The
-                    // consumer is an async task that may be slow, so a full
-                    // bridge is waited on — the stream is over, this is no
-                    // longer the real-time path — but not for ever: a
-                    // consumer that is gone must not hang the thread.
-                    for (node_id, bridge) in &output_bridges {
-                        let Some(element) = elements.get_mut(node_id) else {
-                            continue;
-                        };
-                        // Each bridge its own wait: a slow one must not
-                        // spend the others' time.
-                        let deadline = std::time::Instant::now() + END_OF_STREAM_DRAIN;
-                        let mut lost = 0usize;
-                        while let Some(mut buffer) =
-                            held.remove(node_id).or_else(|| element.take_pending())
-                        {
-                            loop {
-                                match bridge.try_push(buffer) {
-                                    Ok(()) => break,
-                                    Err(back) if std::time::Instant::now() < deadline => {
-                                        buffer = back;
-                                        std::thread::sleep(std::time::Duration::from_micros(200));
-                                    }
-                                    Err(_) => {
-                                        lost += 1;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if lost > 0 {
-                            tracing::warn!(
-                                "node {:?}: {lost} buffer(s) still queued at the end of the \
-                                 stream did not fit its output bridge and were dropped",
-                                node_id
-                            );
-                        }
-                    }
-                    for bridge in output_bridges.values() {
+                    nodes.finish(&processing_order);
+                    for bridge in nodes.output_bridges.values() {
                         bridge.signal_eos();
                     }
                     break;
@@ -900,106 +1175,17 @@ pub fn spawn_data_thread(
                         activation.set_status(NodeStatus::Processing);
                     }
 
-                    // What this node made from earlier inputs and its bridge
-                    // had no room for goes first, and while its bridge is
-                    // full the node takes no input from a bridge of its own:
-                    // whatever it answered would be pushed at a full bridge
-                    // and dropped. The input stays where it is, and the
-                    // async task feeding that bridge waits for room — a slow
-                    // consumer holds the producer back, as a `Block` link
-                    // does. An input from an RT neighbour cannot wait (the
-                    // neighbour's next output replaces it), so there the
-                    // node runs and a full bridge still drops.
-                    let waiting = match (output_bridges.get(&node_id), elements.get_mut(&node_id)) {
-                        (Some(bridge), Some(element)) => {
-                            drain_pending(bridge, element, &mut held, node_id);
-                            held.contains_key(&node_id)
-                                || (bridge.is_full()
-                                    && !rt_buffers.contains_key(&node_id)
-                                    && input_bridges.contains_key(&node_id))
-                        }
-                        _ => false,
-                    };
-
-                    // Get input: first check RT-internal buffers, then bridges
-                    let input = if waiting {
-                        None
-                    } else if let Some(buffer) = rt_buffers.remove(&node_id) {
-                        Some(buffer)
-                    } else if let Some(bridge) = input_bridges.get(&node_id) {
-                        bridge.try_pop()
-                    } else {
-                        None
-                    };
-
-                    // Process the element
-                    let output = if waiting {
-                        Ok(None)
-                    } else if let Some(element) = elements.get_mut(&node_id) {
-                        if element.dispatches_inline() {
-                            // A sync author trait: its inline body is the
-                            // RT path (#175) — no runtime, no boxed future.
-                            element.process_inline(input)
-                        } else {
-                            // Fallback for non-RT-safe elements in Hybrid mode.
-                            // This is suboptimal but allows gradual migration.
-                            let rt = tokio::runtime::Handle::try_current();
-                            match rt {
-                                Ok(handle) => handle.block_on(element.process(input)),
-                                Err(_) => {
-                                    // Create a minimal runtime for this thread
-                                    let rt = tokio::runtime::Builder::new_current_thread()
-                                        .build()
-                                        .map_err(Error::Io)?;
-                                    rt.block_on(element.process(input))
-                                }
-                            }
-                        }
-                    } else {
-                        Ok(None)
-                    };
-
-                    match output {
-                        Ok(Some(buffer)) => {
-                            // Route output to the appropriate destination
-                            if let Some(bridge) = output_bridges.get(&node_id) {
-                                if let Err(buf) = bridge.try_push(buffer) {
-                                    tracing::warn!(
-                                        "node {:?}: output bridge full, dropping buffer",
-                                        node_id
-                                    );
-                                    drop(buf);
-                                }
-                                // A transform may have made several buffers
-                                // from this input: they cross now, while the
-                                // bridge has room. What does not fit waits,
-                                // and the node takes no input until it has
-                                // crossed.
-                                if let Some(element) = elements.get_mut(&node_id) {
-                                    drain_pending(bridge, element, &mut held, node_id);
-                                }
-                            } else if let Some(downstreams) = downstream_map.get(&node_id) {
-                                // An RT→RT edge carries one buffer a cycle.
-                                // What a multi-output transform made beyond
-                                // that stays queued in it and leaves one per
-                                // cycle, in order — it falls behind, and
-                                // what is still queued when the stream ends
-                                // is not delivered (only a bridge is drained
-                                // at the end). Such an element does not
-                                // belong between two RT nodes.
-                                // RT→RT edge: store buffer for the downstream node
-                                // (supports single downstream; first downstream gets the buffer)
-                                if let Some(&downstream_id) = downstreams.first() {
-                                    rt_buffers.insert(downstream_id, buffer);
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            // Filtered/dropped — no output to propagate
-                        }
-                        Err(e) => {
-                            tracing::error!("node {:?} error: {}", node_id, e);
-                        }
+                    // What this node made earlier goes first; while any of
+                    // it is still here, or its destination is full, it takes
+                    // no input (see `RtNodes`).
+                    nodes.drain(node_id);
+                    if !nodes.blocked(node_id) {
+                        // Input: an RT neighbour's buffer, else the bridge.
+                        let input = match nodes.slots.remove(&node_id) {
+                            Some(buffer) => Some(buffer),
+                            None => input_bridges.get(&node_id).and_then(|b| b.try_pop()),
+                        };
+                        nodes.step(node_id, input);
                     }
 
                     // Mark this node as having data
@@ -1008,7 +1194,7 @@ pub fn spawn_data_thread(
                     }
 
                     // Signal downstream RT nodes by decrementing their pending counts
-                    if let Some(downstreams) = downstream_map.get(&node_id) {
+                    if let Some(downstreams) = nodes.downstream_map.get(&node_id) {
                         for downstream_id in downstreams {
                             if let Some(downstream_activation) = activations.get(downstream_id)
                                 && downstream_activation.decrement_pending()
@@ -1025,10 +1211,12 @@ pub fn spawn_data_thread(
                         }
                     }
                 }
+
+                nodes.settle(&processing_order);
             }
 
             // On exit, signal EOS on all output bridges
-            for bridge in output_bridges.values() {
+            for bridge in nodes.output_bridges.values() {
                 bridge.signal_eos();
             }
 

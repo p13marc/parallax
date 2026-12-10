@@ -551,6 +551,164 @@ async fn test_rt_multi_output_transform_with_a_slow_sink_loses_none() {
     assert_eq!(seen.load(Ordering::Relaxed), 4 * 40);
 }
 
+/// #467: a transform that makes several buffers from each input, with
+/// another RT node after it. The edge between two RT nodes holds one buffer,
+/// so the transform hands them on one a cycle — and is given no input until
+/// the last has gone. Before, it was fed every cycle regardless: its queue
+/// grew by `per_input - 1` a cycle for as long as the stream ran, and what
+/// was still queued when the stream ended never left.
+#[tokio::test]
+async fn test_rt_multi_output_transform_before_another_rt_node() {
+    use parallax::element::{Output, Transform};
+
+    /// `per` buffers for each input, counting the inputs it was given.
+    struct RtFanOut {
+        per: usize,
+        taken: Arc<AtomicU64>,
+    }
+    impl Transform for RtFanOut {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            self.taken.fetch_add(1, Ordering::Relaxed);
+            Ok(Output::from(vec![buffer; self.per]))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    /// Passes buffers on, recording the most the transform before it was
+    /// ever ahead: buffers it had made that had not arrived here yet.
+    struct RtWatch {
+        per: u64,
+        taken: Arc<AtomicU64>,
+        seen: u64,
+        backlog: Arc<AtomicU64>,
+    }
+    impl Transform for RtWatch {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            self.seen += 1;
+            let made = self.taken.load(Ordering::Relaxed) * self.per;
+            self.backlog
+                .fetch_max(made.saturating_sub(self.seen), Ordering::Relaxed);
+            Ok(Output::single(buffer))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    async fn run(inputs: u64, per: usize) -> (u64, u64) {
+        let taken = Arc::new(AtomicU64::new(0));
+        let backlog = Arc::new(AtomicU64::new(0));
+        let sink_count = Arc::new(AtomicU64::new(0));
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source("src", NullSource::new(inputs));
+        let fan = pipeline.add_transform(
+            "fan",
+            RtFanOut {
+                per,
+                taken: taken.clone(),
+            },
+        );
+        let watch = pipeline.add_transform(
+            "watch",
+            RtWatch {
+                per: per as u64,
+                taken,
+                seen: 0,
+                backlog: backlog.clone(),
+            },
+        );
+        let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
+        pipeline.link(src, fan).unwrap();
+        pipeline.link(fan, watch).unwrap();
+        pipeline.link(watch, sink).unwrap();
+
+        let executor = Executor::with_config(ExecutorConfig::hybrid());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            executor.run(&mut pipeline),
+        )
+        .await
+        .expect("the pipeline ends")
+        .unwrap();
+        (
+            sink_count.load(Ordering::Relaxed),
+            backlog.load(Ordering::Relaxed),
+        )
+    }
+
+    let (delivered, backlog) = run(200, 4).await;
+    assert_eq!(delivered, 800, "every buffer arrives, the last ones too");
+    assert!(
+        backlog < 8,
+        "the transform ran {backlog} buffers ahead of its reader: it was fed while it had output waiting"
+    );
+
+    // More from one input than a bridge holds.
+    let (delivered, _) = run(3, 100).await;
+    assert_eq!(delivered, 300);
+}
+
+/// #467: the RT thread flushes its elements when the stream ends, upstream
+/// first, and what one gives up goes through the RT nodes after it — which
+/// are flushed in turn. Two transforms that pair buffers up, one after the
+/// other on the RT thread, each left with an odd one at the end.
+#[tokio::test]
+async fn test_the_rt_thread_flushes_its_elements_at_the_end() {
+    use parallax::element::{Output, Transform};
+
+    /// Hands buffers on two at a time; the odd one out leaves at `flush`.
+    struct RtPairs(Vec<Buffer>);
+    impl Transform for RtPairs {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            self.0.push(buffer);
+            if self.0.len() == 2 {
+                Ok(Output::from(std::mem::take(&mut self.0)))
+            } else {
+                Ok(Output::none())
+            }
+        }
+        fn flush(&mut self) -> Result<Output> {
+            Ok(Output::from(std::mem::take(&mut self.0)))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    async fn delivered(inputs: u64, stages: usize) -> u64 {
+        let sink_count = Arc::new(AtomicU64::new(0));
+        let mut pipeline = Pipeline::new();
+        let mut last = pipeline.add_source("src", NullSource::new(inputs));
+        for n in 0..stages {
+            let stage = pipeline.add_transform(format!("pairs{n}"), RtPairs(Vec::new()));
+            pipeline.link(last, stage).unwrap();
+            last = stage;
+        }
+        let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
+        pipeline.link(last, sink).unwrap();
+
+        let executor = Executor::with_config(ExecutorConfig::hybrid());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor.run(&mut pipeline),
+        )
+        .await
+        .expect("the pipeline ends")
+        .unwrap();
+        sink_count.load(Ordering::Relaxed)
+    }
+
+    assert_eq!(
+        delivered(7, 1).await,
+        7,
+        "one RT node: its odd buffer leaves"
+    );
+    assert_eq!(delivered(7, 2).await, 7, "two: the second sees the first's");
+    assert_eq!(delivered(9, 3).await, 9);
+}
+
 /// A sink that fails mid-stream leaves the RT node's output bridge full with
 /// nobody to empty it. The node holds its input back on a full bridge, so
 /// this is the case that must not turn into a hang: the run ends with the
