@@ -244,14 +244,26 @@ async fn only_the_watched_camera_is_encoded_and_it_arrives_scaled_and_thinned() 
         span > Duration::from_millis(1600),
         "25 samples arrived in {span:?}: the throttle is not thinning"
     );
-    let stamps = seen
-        .iter()
-        .map(|s| s.meta.as_ref().unwrap().pts_ns.unwrap())
+    // The PTS step is judged per published sample and by its median: a
+    // sample the plane dropped doubles the step either side of it, and a
+    // source frame that came late makes the throttle pass the next one, a
+    // third of a step on. Either moved the mean out of bounds on a loaded
+    // runner (148 ms over 24 intervals) with the throttle doing its job.
+    let mut steps = seen
+        .windows(2)
+        .map(|pair| {
+            let (a, b) = (
+                pair[0].meta.as_ref().unwrap(),
+                pair[1].meta.as_ref().unwrap(),
+            );
+            (b.pts_ns.unwrap() - a.pts_ns.unwrap()) / (b.sequence - a.sequence)
+        })
         .collect::<Vec<_>>();
-    let step = (stamps[24] - stamps[0]) / 24;
+    steps.sort_unstable();
+    let step = steps[steps.len() / 2];
     assert!(
         (80_000_000..=140_000_000).contains(&step),
-        "mean PTS step {step} ns is not about a tenth of a second"
+        "median PTS step {step} ns is not about a tenth of a second ({steps:?})"
     );
 
     // The other camera was never encoded.
