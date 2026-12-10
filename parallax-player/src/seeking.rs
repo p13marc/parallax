@@ -1,0 +1,264 @@
+//! Seeking, frame stepping, the live edge and playback speed.
+
+use super::*;
+
+impl Player {
+    pub(super) fn seek_relative(&mut self, secs: i64) {
+        self.seek_relative_ns(secs.saturating_mul(1_000_000_000));
+    }
+
+    /// `Home` and `End` (#325). The end is the end: the file finishes there
+    /// and the playlist goes on, as it would have.
+    pub(super) fn jump_to(&mut self, edge: Edge) -> Task<Message> {
+        if self.engine.is_none() {
+            return Task::none();
+        }
+        if self.live() {
+            match edge {
+                Edge::Start => {
+                    self.refuse_live("it cannot be wound back");
+                }
+                Edge::End => self.go_live(),
+            }
+            return Task::none();
+        }
+        let target = match edge {
+            Edge::Start => 0,
+            Edge::End => match self.duration().to_option() {
+                Some(total) => total.nanos().saturating_sub(1),
+                None => {
+                    self.note(Level::Warning, "this file does not state its length");
+                    return Task::none();
+                }
+            },
+        };
+        self.aim(target);
+        self.restart_if_ended(true)
+    }
+
+    /// Where a relative seek counts from: where the last press aimed, not
+    /// `position()` — until the seek's Segment lands that still reports the
+    /// old position, so a second press would walk from there and undo the
+    /// first.
+    pub(super) fn seek_origin_ns(&self) -> i64 {
+        self.seek.target().map(|t| t as i64).unwrap_or_else(|| {
+            self.position
+                .to_option()
+                .map(|p| p.nanos() as i64)
+                .unwrap_or(0)
+        })
+    }
+
+    pub(super) fn seek_relative_ns(&mut self, offset_ns: i64) {
+        if self.live() {
+            // Forwards on a live stream there is one place to go: where
+            // the broadcast is now. Backwards there is none — the window
+            // behind is the origin's, and it is seconds long.
+            if offset_ns > 0 {
+                self.go_live();
+            } else {
+                self.refuse_live("it cannot be wound back");
+            }
+            return;
+        }
+        let mut target = self.seek_origin_ns().saturating_add(offset_ns).max(0);
+        // A duration of NONE means *unknown* (MKV with no Segment Duration),
+        // not an empty file — clamping against zero sends every seek to the
+        // start.
+        if let Some(total) = self.duration().to_option() {
+            target = target.min(total.nanos().saturating_sub(1) as i64);
+        }
+        self.aim(target as u64);
+    }
+
+    /// Put a live stream back at its live edge (#350): what a viewer who
+    /// paused, or whose machine fell behind, presses → for.
+    ///
+    /// A seek to the end, which is the one seek a live `HlsSrc` takes —
+    /// flushing, so what the pipeline still holds of the old position is
+    /// dropped and the jump is seen at once. Not a rebuild: nothing is
+    /// opened again, so nothing of the stream's opening is sat through
+    /// again either.
+    fn go_live(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        if self.ended {
+            self.note(Level::Info, "The stream has ended");
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .live_jump
+            .is_some_and(|at| now.saturating_duration_since(at) < LIVE_JUMP_EVERY)
+        {
+            return;
+        }
+        // Past the seekability gate, which is about positions: a live
+        // stream has none, and declares itself unseekable.
+        let seek = SeekEvent::new(SegmentFormat::Time, SeekPosition::end(0));
+        if !engine.handle().dispatch_event_upstream(Event::Seek(seek)) {
+            return;
+        }
+        self.live_jump = Some(now);
+        // Going live is watching live: a paused stream at "the edge" would
+        // be behind it again by the time it was resumed.
+        if self.paused {
+            engine.handle().resume();
+            self.paused = false;
+        }
+        self.flash("Live");
+    }
+
+    pub(super) fn aim(&mut self, target_ns: u64) {
+        self.seek.pending = Some(target_ns);
+        self.seek.due = Some(Instant::now() + SEEK_DEBOUNCE);
+        self.seek.accurate = false;
+    }
+
+    /// Step one frame, pausing first (#281).
+    ///
+    /// A flushing `ACCURATE` seek per frame is wasteful — a flush trio, a
+    /// decoder reset and a keyframe re-decode to advance by one frame
+    /// duration — but it is correct, and it is built out of a path that
+    /// already works. The cheaper answer is a real `Event::Step` that a paced
+    /// sink consumes by releasing exactly N frames; that design is written up
+    /// in `plans/30_iced_player.md` and deliberately not built here.
+    ///
+    /// Backward stepping is a backward seek like any other. Decoding
+    /// backwards is what the engine cannot do; seeking backwards it does
+    /// every time an arrow key is pressed.
+    pub(super) fn step(&mut self, frames: i32) -> Task<Message> {
+        if self.refuse_live("it cannot be stepped through") {
+            return Task::none();
+        }
+        let Some(frame) = self
+            .source()
+            .and_then(|s| s.video.as_ref())
+            .and_then(|v| v.frame_duration())
+        else {
+            // Guessing 30 fps here would step 33 ms and call it a frame. The
+            // container said nothing; say so.
+            self.note(
+                Level::Warning,
+                "this file does not state a frame rate, so it cannot be stepped",
+            );
+            return Task::none();
+        };
+
+        // Stepping is a paused gesture: it is how you look at one frame.
+        let task = if self.paused {
+            Task::none()
+        } else {
+            self.update(Message::TogglePause)
+        };
+
+        let target = step_target(self.step_origin(), frame, frames, self.duration());
+
+        // No debounce: holding `.` should step frame by frame, not coalesce
+        // four presses into one. And ACCURATE, or the seek lands on the
+        // previous keyframe and the picture goes backwards instead of on.
+        self.seek.pending = Some(target);
+        self.seek.due = None;
+        self.seek.accurate = true;
+        self.dispatch_seek();
+        task
+    }
+
+    /// Where a step counts from.
+    ///
+    /// The last aim if there is one, for the same reason `seek_relative`
+    /// walks from it: `position()` does not move until the seek's Segment
+    /// lands, so counting from it would make the second of two quick steps
+    /// undo the first.
+    pub(super) fn step_origin(&self) -> i64 {
+        self.seek.target().map(|t| t as i64).unwrap_or_else(|| {
+            self.position
+                .to_option()
+                .map(|p| p.nanos() as i64)
+                .unwrap_or(0)
+        })
+    }
+
+    /// Send the accumulated seek, once the debounce has expired and the last
+    /// one is out of the way.
+    pub(super) fn dispatch_seek(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let now = Instant::now();
+        if self.seek.due.is_some_and(|due| now < due) {
+            return;
+        }
+        let Some(target) = self.seek.pending else {
+            return;
+        };
+        // At most one in flight — but do not wait forever for a `SeekDone`
+        // that may have been lost. Dispatching twice is harmless: the engine
+        // takes the newest.
+        if self.seek.in_flight.is_some()
+            && self.seek.sent.is_some_and(|at| now - at < SEEK_SUPERSEDE)
+        {
+            return;
+        }
+
+        let mut event = SeekEvent::new_time(ClockTime::from_nanos(target));
+        if self.seek.accurate {
+            // `new_time` is FLUSH | KEY_UNIT, and `with_flags` replaces
+            // rather than ORs — so the whole set has to be restated.
+            //
+            // SNAP_BEFORE matters as much as ACCURATE here, and it is not
+            // obvious: the per-container default snap is *forward* for MKV,
+            // so a step from 600 ms to 700 ms would land on the keyframe at
+            // 1000 ms — a step forward that skips most of a GOP. Snapping
+            // backward puts the decoder at the keyframe before the target and
+            // ACCURATE makes it decode-but-drop the gap, so the frame that
+            // appears is the one that was asked for.
+            event = event.with_flags(
+                SeekFlags::FLUSH
+                    | SeekFlags::KEY_UNIT
+                    | SeekFlags::ACCURATE
+                    | SeekFlags::SNAP_BEFORE,
+            );
+        }
+        let seqnum = event.seqnum();
+        if engine.handle().dispatch_seek(event) {
+            self.seek.in_flight = Some((seqnum, target));
+            self.seek.sent = Some(now);
+        } else {
+            self.note(Level::Warning, "this source cannot seek");
+        }
+        self.seek.pending = None;
+        self.seek.due = None;
+        self.seek.accurate = false;
+    }
+
+    /// Ask the pipeline to play at `rate` (#280).
+    ///
+    /// An `INSTANT_RATE_CHANGE` seek: no flush, no repositioning, and it
+    /// terminates at the sinks — so it works on a live pipeline that cannot
+    /// seek at all. Audio goes silent above or below 1x, because `AlsaSink`
+    /// plays at the hardware rate and there is no pitch-preserving
+    /// time-stretch in the tree; it keeps writing silence at the running-time
+    /// rate so the clock — which that sink provides — stays true and video
+    /// stays locked to it.
+    pub(super) fn set_speed(&mut self, rate: f64) {
+        // 1x is always allowed: it is how a rate carried over from a file
+        // is put back.
+        if rate != 1.0 && self.refuse_live("it plays at the speed it is sent") {
+            return;
+        }
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        if engine
+            .handle()
+            .dispatch_seek(SeekEvent::new_instant_rate(rate))
+        {
+            self.speed = rate;
+        } else {
+            // A sign flip, or nothing playing yet. Reverse needs a real seek.
+            self.note(Level::Warning, format!("cannot play at {rate}x"));
+        }
+    }
+}

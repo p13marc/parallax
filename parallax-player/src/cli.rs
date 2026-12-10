@@ -1,0 +1,218 @@
+//! The command line: its arguments, the log filter, and `--resolve`.
+
+use super::*;
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "parallax-player",
+    version,
+    about = "A video player built on parallax and Iced"
+)]
+pub(super) struct Args {
+    /// What to play, in order: MP4/MOV, MKV/WebM or MPEG-TS files, HLS
+    /// playlist addresses, twitch.tv channels and videos, or YouTube videos
+    /// and broadcasts (through yt-dlp; `PARALLAX_YTDLP` says where it is if
+    /// it is not on `PATH`).
+    #[arg(value_parser = |text: &str| Ok::<_, std::convert::Infallible>(Location::parse(text)))]
+    pub(super) files: Vec<Location>,
+
+    /// Play without audio.
+    #[arg(long)]
+    pub(super) no_audio: bool,
+
+    /// Start with repeat set to "one": the file loops, gaplessly.
+    ///
+    /// The same mode the repeat button and `r` cycle through — it is only the
+    /// starting position. `--loop` is kept as an alias: it is what the
+    /// crossterm player called this, and scripts outlive rewrites.
+    #[arg(long = "repeat", alias = "loop")]
+    pub(super) repeat: bool,
+
+    /// Whether to try the GPU video engine.
+    #[arg(long, value_enum, default_value_t = HwDec::Auto)]
+    pub(super) hwdec: HwDec,
+
+    /// Finished frames the decoder may run ahead of the screen.
+    #[arg(long, default_value_t = 4)]
+    pub(super) decode_ahead: usize,
+
+    /// dav1d worker threads; 0 picks by resolution.
+    #[arg(long, default_value_t = 0)]
+    pub(super) dav1d_threads: u32,
+
+    /// dav1d frame-delay bound; 0 leaves the decoder's own choice.
+    #[arg(long, default_value_t = 0)]
+    pub(super) frame_delay: u32,
+
+    /// Executor link capacity for edges that do not set their own.
+    #[arg(long, default_value_t = 4)]
+    pub(super) channel_capacity: usize,
+
+    /// Decode as fast as possible instead of presenting at the due time.
+    ///
+    /// The batch-decode floor: it measures what the decode path costs with
+    /// pacing out of the way, which is how #192 was measured. Playback is
+    /// meaningless in this mode.
+    #[arg(long)]
+    pub(super) no_sync: bool,
+
+    /// ALSA device to play through; `--audio-device list` prints them.
+    #[arg(long, default_value = "default")]
+    pub(super) audio_device: String,
+
+    /// Video track to play, by container id; the default is the container's.
+    #[arg(long)]
+    pub(super) video_track: Option<u64>,
+
+    /// Audio track to play, by container id.
+    #[arg(long)]
+    pub(super) audio_track: Option<u64>,
+
+    /// Subtitle track to show, by container id; none by default.
+    #[arg(long)]
+    pub(super) subtitle_track: Option<u64>,
+
+    /// A SubRip file to show alongside the video.
+    #[arg(long = "sub", value_name = "FILE.srt")]
+    pub(super) sidecar: Option<PathBuf>,
+
+    /// Play with no window at all, printing the machine-readable summary.
+    ///
+    /// The pipeline is the same one the window drives, and this process is
+    /// the host: it drains the frame mailbox at each frame's due time exactly
+    /// as the widget does. What it cannot exercise is the shader and the
+    /// swapchain — `just play-headless` runs the real widget under weston for
+    /// that.
+    #[arg(long)]
+    pub(super) headless: bool,
+
+    /// Quit after this many seconds, printing a machine-readable summary.
+    ///
+    /// The window still opens and the pipeline still runs — this only bounds
+    /// the run, so a headless box can prove playback works and measure it.
+    #[arg(long)]
+    pub(super) exit_after: Option<u64>,
+
+    /// Open a separate player rather than handing the files to the one
+    /// already running.
+    ///
+    /// By default a second launch passes its files to the first over the
+    /// session bus and exits (#313) — what the file manager's "Open" expects.
+    /// `--exit-after` implies this: a timed run must measure itself.
+    #[arg(long)]
+    pub(super) new_window: bool,
+
+    /// For a network stream, the quality to play: `best` (the default),
+    /// `lowest`, a height such as `720`, or a variant's name (`720p60`).
+    #[arg(long, value_name = "NAME")]
+    pub(super) quality: Option<String>,
+
+    /// Play a live stream as close to the broadcast as its origin allows.
+    ///
+    /// On twitch.tv this asks for the low-latency playlist and plays the
+    /// segments it announces while they are still being made — a couple of
+    /// seconds behind the broadcaster instead of six to ten. The price is
+    /// that nothing is held in reserve: a network that hesitates shows.
+    #[arg(long)]
+    pub(super) low_latency: bool,
+
+    /// Print the HLS playlist a twitch.tv or YouTube address resolves to,
+    /// and exit.
+    ///
+    /// For finding out which half failed when a stream will not play: the
+    /// address that comes out can be given to anything that plays HLS, and
+    /// what is wrong with one that will not resolve is said in words. It is
+    /// a credential: Twitch's carries a playback token good for a few
+    /// minutes; YouTube's is good for hours, from this machine only, and
+    /// has this machine's IP address in it — do not paste it anywhere
+    /// public. Unlike opening a Twitch stream, this asks the playlist
+    /// server as well as the API, so that an address about to be refused is
+    /// reported as that.
+    #[arg(long, value_name = "URL")]
+    pub(super) resolve: Option<String>,
+}
+
+impl Args {
+    pub(super) fn options(&self) -> Options {
+        Options {
+            hwdec: self.hwdec,
+            audio: !self.no_audio,
+            looping: self.repeat,
+            decode_ahead: self.decode_ahead,
+            dav1d_threads: self.dav1d_threads,
+            frame_delay: self.frame_delay,
+            channel_capacity: self.channel_capacity.max(1),
+            sync: !self.no_sync,
+            audio_device: self.audio_device.clone(),
+            video_track: self.video_track,
+            audio_track: self.audio_track,
+            subtitle_track: self.subtitle_track,
+        }
+    }
+
+    pub(super) fn stream_options(&self) -> stream::StreamOptions {
+        stream::StreamOptions {
+            quality: self.quality.clone(),
+            low_latency: self.low_latency,
+            session: None,
+            no_audio: self.no_audio,
+        }
+    }
+}
+
+/// What to log: `RUST_LOG`, quieter about one crate unless it is named.
+///
+/// YouTube's transport streams carry packets whose header says a payload
+/// follows while their adaptation field fills all 188 bytes, and
+/// `mpeg2ts_reader` warns about every one — dozens a minute, in which a
+/// warning that means something drowns (#395). Naming the crate in
+/// `RUST_LOG` gets them back.
+pub(super) fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let filter = tracing_subscriber::EnvFilter::new(rust_log.unwrap_or_default());
+    if rust_log.is_some_and(|directives| directives.contains("mpeg2ts_reader")) {
+        filter
+    } else {
+        filter.add_directive("mpeg2ts_reader::packet=error".parse().expect("a directive"))
+    }
+}
+
+/// `--resolve`: a twitch.tv or YouTube address in, its playlist URL out.
+pub(super) fn resolve(address: &str, low_latency: bool) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    if let Some(target) = youtube::Target::parse(address) {
+        let resolved = runtime.block_on(youtube::Resolver::new().resolve(&target))?;
+        tracing::info!(
+            "{}: {} ({})",
+            target.address(),
+            resolved.title,
+            resolved.kind()
+        );
+        println!("{}", resolved.playlist_url);
+        return Ok(());
+    }
+    let Some(target) = twitch::Target::parse(address) else {
+        anyhow::bail!("{address:?} is not a Twitch or YouTube address");
+    };
+    let resolved = runtime.block_on(async {
+        let client = parallax::elements::HttpClient::shared()?;
+        let resolver = twitch::Resolver::new(client).low_latency(low_latency);
+        let resolved = resolver.resolve(&target).await?;
+        // A diagnostic should not hand over an address that is about to
+        // refuse: ask the playlist server too, and say what it says.
+        resolver.check(&target, &resolved.playlist_url).await?;
+        anyhow::Ok(resolved)
+    })?;
+    tracing::info!(
+        "{}: {} ({})",
+        target.address(),
+        resolved.title,
+        if resolved.live { "live" } else { "a recording" }
+    );
+    for quality in &resolved.restricted_qualities {
+        tracing::warn!("{quality} needs a subscription and will not play");
+    }
+    println!("{}", resolved.playlist_url);
+    Ok(())
+}

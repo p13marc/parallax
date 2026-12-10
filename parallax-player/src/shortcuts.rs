@@ -1,0 +1,236 @@
+//! The key map, and the table the shortcuts overlay is drawn from.
+
+use super::*;
+
+/// The key map. Deliberately the one the old player had, plus the diagnostics
+/// panel — muscle memory is a feature.
+pub(super) fn shortcut(key: &Key) -> Option<Message> {
+    match key {
+        Key::Named(Named::Space) => Some(Message::TogglePause),
+        Key::Named(Named::ArrowLeft) => Some(Message::SeekBy(-10)),
+        Key::Named(Named::ArrowRight) => Some(Message::SeekBy(10)),
+        Key::Named(Named::ArrowUp) => Some(Message::VolumeBy(2.0)),
+        Key::Named(Named::ArrowDown) => Some(Message::VolumeBy(-2.0)),
+        // Escape *leaves* fullscreen rather than toggling into it, which is
+        // what every other application does with it; `f` is the toggle. What
+        // it does from a window is decided in `update`, where the state is.
+        Key::Named(Named::Escape) => Some(Message::Escape),
+        Key::Character(c) => match c.as_str() {
+            "q" => Some(Message::Quit),
+            "f" => Some(Message::ToggleFullscreen),
+            "m" => Some(Message::ToggleMute),
+            "i" => Some(Message::ToggleStats),
+            "." => Some(Message::StepBy(1)),
+            "," => Some(Message::StepBy(-1)),
+            "c" => Some(Message::Snapshot),
+            "d" => Some(Message::DumpGraph),
+            "+" | "=" => Some(Message::SubtitleSize(2.0)),
+            "-" => Some(Message::SubtitleSize(-2.0)),
+            "o" => Some(Message::OpenDialog),
+            "p" => Some(Message::TogglePlaylist),
+            "n" => Some(Message::Next),
+            "b" => Some(Message::Previous),
+            "r" => Some(Message::CycleRepeat),
+            "s" => Some(Message::CycleSpeed),
+            "a" => Some(Message::CycleTrack(engine::TrackKind::Audio)),
+            "j" => Some(Message::CycleTrack(engine::TrackKind::Subtitle)),
+            "?" => Some(Message::ToggleShortcuts),
+            " " => Some(Message::TogglePause),
+            _ => None,
+        },
+        Key::Named(Named::F1) => Some(Message::ToggleShortcuts),
+        Key::Named(Named::F11) => Some(Message::ToggleFullscreen),
+        Key::Named(Named::Home) => Some(Message::JumpTo(Edge::Start)),
+        Key::Named(Named::End) => Some(Message::JumpTo(Edge::End)),
+        // Media keys reach the focused window on some desktops; on others
+        // the desktop takes them and they arrive over MPRIS (#318), as the
+        // same commands.
+        Key::Named(Named::MediaPlayPause) => Some(Message::TogglePause),
+        Key::Named(Named::MediaPlay) => Some(Message::Remote(mpris::Command::Play)),
+        Key::Named(Named::MediaPause) => Some(Message::Remote(mpris::Command::Pause)),
+        Key::Named(Named::MediaStop) => Some(Message::Remote(mpris::Command::Stop)),
+        Key::Named(Named::MediaTrackNext) => Some(Message::Next),
+        Key::Named(Named::MediaTrackPrevious) => Some(Message::Previous),
+        Key::Named(Named::MediaFastForward) => Some(Message::SeekBy(10)),
+        Key::Named(Named::MediaRewind) => Some(Message::SeekBy(-10)),
+        _ => None,
+    }
+}
+
+/// The key map, with the bindings that need a modifier: Shift+F10 (the
+/// desktop's "open the context menu") opens ⚙, Shift+←/→ seek finely,
+/// Ctrl+L opens an address and Ctrl+Q quits.
+pub(super) fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    match key {
+        // Each chord exactly: Ctrl+Shift+← is not Shift+←.
+        Key::Named(Named::F10) if modifiers == Modifiers::SHIFT => {
+            Some(Message::OpenMenu(Menu::Options))
+        }
+        Key::Named(Named::ArrowLeft) if modifiers == Modifiers::SHIFT => {
+            Some(Message::SeekFine(-1))
+        }
+        Key::Named(Named::ArrowRight) if modifiers == Modifiers::SHIFT => {
+            Some(Message::SeekFine(1))
+        }
+        Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "l" => {
+            Some(Message::OpenLocation)
+        }
+        Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "q" => {
+            Some(Message::Quit)
+        }
+        // A chord that is not ours is somebody else's — the compositor's,
+        // usually — and must not fall through to the letter it contains:
+        // Ctrl+Q is not `q`.
+        _ if modifiers.control() || modifiers.alt() || modifiers.logo() => None,
+        _ => shortcut(key),
+    }
+}
+
+/// What a key does while an address is being typed: nothing, except Escape.
+///
+/// The key map is letters — `q` quits, `f` goes fullscreen — and a text
+/// field does not stop the window from hearing them. Typing an address with
+/// a `q` in it must not close the player.
+pub(super) fn shortcut_while_typing(key: &Key) -> Option<Message> {
+    matches!(key, Key::Named(Named::Escape)).then_some(Message::Escape)
+}
+
+/// A key, as the shortcuts sheet names it and as [`shortcut_with`] matches
+/// it.
+#[derive(Debug, Clone, Copy)]
+pub enum Hotkey {
+    /// A named key.
+    Named(Named),
+    /// A character key.
+    Char(&'static str),
+    /// A named key with Shift held.
+    Shift(Named),
+    /// A character key with Ctrl held.
+    Ctrl(&'static str),
+}
+
+impl Hotkey {
+    /// How the sheet writes it.
+    pub fn label(self) -> String {
+        fn named(key: Named) -> String {
+            match key {
+                Named::Space => "Space".into(),
+                Named::ArrowLeft => "←".into(),
+                Named::ArrowRight => "→".into(),
+                Named::ArrowUp => "↑".into(),
+                Named::ArrowDown => "↓".into(),
+                Named::Escape => "Esc".into(),
+                Named::Home => "Home".into(),
+                Named::End => "End".into(),
+                other => format!("{other:?}"),
+            }
+        }
+        match self {
+            Self::Named(key) => named(key),
+            Self::Char(c) => c.to_uppercase(),
+            Self::Shift(key) => format!("Shift+{}", named(key)),
+            Self::Ctrl(c) => format!("Ctrl+{}", c.to_uppercase()),
+        }
+    }
+
+    /// The key event it is.
+    #[cfg(test)]
+    pub(super) fn event(self) -> (Key, Modifiers) {
+        match self {
+            Self::Named(key) => (Key::Named(key), Modifiers::empty()),
+            Self::Char(c) => (Key::Character(c.into()), Modifiers::empty()),
+            Self::Shift(key) => (Key::Named(key), Modifiers::SHIFT),
+            Self::Ctrl(c) => (Key::Character(c.into()), Modifiers::CTRL),
+        }
+    }
+}
+
+/// One group of the shortcuts sheet: its name, then `(keys, what they do)`.
+pub(super) type ShortcutGroup = (&'static str, &'static [(&'static [Hotkey], &'static str)]);
+
+/// Every key the player answers, as the shortcuts sheet (`?`) lists them.
+///
+/// A test runs each through [`shortcut_with`], so the sheet cannot advertise
+/// a key that does nothing.
+pub const SHORTCUTS: &[ShortcutGroup] = &[
+    (
+        "Playback",
+        &[
+            (&[Hotkey::Named(Named::Space)], "Play / pause"),
+            (
+                &[
+                    Hotkey::Named(Named::ArrowLeft),
+                    Hotkey::Named(Named::ArrowRight),
+                ],
+                "Back / forward 10 seconds — live: → to the live edge",
+            ),
+            (
+                &[
+                    Hotkey::Shift(Named::ArrowLeft),
+                    Hotkey::Shift(Named::ArrowRight),
+                ],
+                "Back / forward 1 second, to the frame",
+            ),
+            (
+                &[Hotkey::Named(Named::Home), Hotkey::Named(Named::End)],
+                "Start / end",
+            ),
+            (
+                &[Hotkey::Char(","), Hotkey::Char(".")],
+                "Previous / next frame",
+            ),
+            (&[Hotkey::Char("s")], "Next playback speed"),
+            (&[Hotkey::Char("r")], "Repeat: off, all, one"),
+            (
+                &[Hotkey::Char("b"), Hotkey::Char("n")],
+                "Previous / next file",
+            ),
+        ],
+    ),
+    (
+        "Sound",
+        &[
+            (
+                &[
+                    Hotkey::Named(Named::ArrowUp),
+                    Hotkey::Named(Named::ArrowDown),
+                ],
+                "Volume up / down",
+            ),
+            (&[Hotkey::Char("m")], "Mute"),
+            (&[Hotkey::Char("a")], "Next audio track"),
+        ],
+    ),
+    (
+        "View",
+        &[
+            (
+                &[Hotkey::Char("f"), Hotkey::Named(Named::F11)],
+                "Fullscreen",
+            ),
+            (&[Hotkey::Named(Named::Escape)], "Close, leave fullscreen"),
+            (
+                &[Hotkey::Char("+"), Hotkey::Char("-")],
+                "Larger / smaller subtitles",
+            ),
+            (&[Hotkey::Char("j")], "Next subtitle track, then off"),
+            (&[Hotkey::Shift(Named::F10)], "Playback options"),
+            (&[Hotkey::Char("p")], "Queue"),
+            (&[Hotkey::Char("i")], "Statistics"),
+            (
+                &[Hotkey::Char("?"), Hotkey::Named(Named::F1)],
+                "Keyboard shortcuts",
+            ),
+        ],
+    ),
+    (
+        "General",
+        &[
+            (&[Hotkey::Char("o")], "Open…"),
+            (&[Hotkey::Ctrl("l")], "Open Location…"),
+            (&[Hotkey::Char("c")], "Take snapshot"),
+            (&[Hotkey::Char("d")], "Write the pipeline graph"),
+            (&[Hotkey::Char("q"), Hotkey::Ctrl("q")], "Quit"),
+        ],
+    ),
+];
