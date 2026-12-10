@@ -409,9 +409,13 @@ impl<E: VideoEncoder> super::Controllable for EncoderElement<E> {
 /// Only planar/semi-planar YUV layouts are representable as encoder input;
 /// packed YUV, RGB and grayscale need a `VideoConvert` upstream.
 fn map_pixel_format(format: crate::format::PixelFormat) -> Result<crate::format::PixelFormat> {
-    use crate::format::PixelFormat as Caps;
+    use crate::format::PixelFormat;
     Ok(match format {
-        Caps::I420 | Caps::I420_10Le | Caps::I422 | Caps::I444 | Caps::Nv12 => format,
+        PixelFormat::I420
+        | PixelFormat::I420_10Le
+        | PixelFormat::I422
+        | PixelFormat::I444
+        | PixelFormat::Nv12 => format,
         other => {
             return Err(Error::InvalidCaps(format!(
                 "encoder cannot take {other:?} input; insert VideoConvert upstream"
@@ -909,15 +913,15 @@ mod tests {
     /// strides — the layout it declared, not one derived from its width.
     #[test]
     fn a_strided_buffer_reaches_the_encoder_with_its_own_layout() {
-        use crate::format::{PixelFormat as Caps, PlaneDesc, PlaneLayout};
+        use crate::format::{PixelFormat, PlaneDesc, PlaneLayout};
         const W: u32 = 64;
         const H: u32 = 48;
         const PAD: usize = 16;
 
-        let packed = PlaneLayout::packed(Caps::I420, W, H);
+        let packed = PlaneLayout::packed(PixelFormat::I420, W, H);
         let mut descs = Vec::new();
         let mut offset = 0usize;
-        for p in packed.resolved(Caps::I420, W, H) {
+        for p in packed.resolved(PixelFormat::I420, W, H) {
             descs.push(PlaneDesc {
                 offset,
                 stride: p.stride + PAD,
@@ -925,13 +929,13 @@ mod tests {
             offset += (p.stride + PAD) * p.rows;
         }
         let layout = PlaneLayout::from_planes(&descs);
-        let len = layout.full_span_len(Caps::I420, W, H);
+        let len = layout.full_span_len(PixelFormat::I420, W, H);
 
         let arena = SharedArena::new(len, 2).unwrap();
         let mut slot = arena.acquire().unwrap();
         slot.data_mut()[..len].fill(0x40);
         let mut metadata = Metadata::from_sequence(0);
-        metadata.set_video_planes(W, H, Caps::I420, layout);
+        metadata.set_video_planes(W, H, PixelFormat::I420, layout);
         let buffer = Buffer::new(MemoryHandle::with_len(slot, len), metadata);
 
         let mut element = EncoderElement::new(RecordingEncoder { frames: vec![] });

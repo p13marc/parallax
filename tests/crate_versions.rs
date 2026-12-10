@@ -41,6 +41,10 @@ fn read(path: &str) -> String {
 }
 
 /// The value of `key = "…"` on a line, if the line has one.
+///
+/// A pin is read from **one line**: `x = { package = "…", version = "…" }`.
+/// One written as a `[dependencies.x]` table, or split across lines, is not
+/// seen — keep them inline, as every one in the tree is.
 fn quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let at = line.find(key)?;
     let rest = line[at + key.len()..].trim_start().strip_prefix('=')?;

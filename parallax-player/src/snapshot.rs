@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use parallax::converters::{PixelFormat as ConvertFormat, VideoConvert};
+use parallax::converters::VideoConvert;
 use parallax::format::{PixelFormat, PlaneLayout};
 use parallax::video::{PacedFrame, VideoFrame};
 
@@ -105,7 +105,7 @@ pub(crate) fn rgb24_from(
     height: u32,
 ) -> Result<Vec<u8>> {
     convert_to(
-        ConvertFormat::Rgb24,
+        PixelFormat::Rgb24,
         bytes,
         format,
         layout,
@@ -123,7 +123,7 @@ pub(crate) fn rgb24_from(
 /// the one the pipeline uses, told what the stream declared, so every picture
 /// this player produces agrees about matrix and range (#265).
 pub(crate) fn convert_to(
-    target: ConvertFormat,
+    target: PixelFormat,
     bytes: &[u8],
     format: PixelFormat,
     layout: Option<PlaneLayout>,
@@ -131,16 +131,15 @@ pub(crate) fn convert_to(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>> {
-    let target_as_caps = PixelFormat::from(target);
-    if format == target_as_caps && layout.is_none() {
+    if format == target && layout.is_none() {
         return Ok(bytes.to_vec());
     }
 
-    let input: ConvertFormat = format
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("cannot convert {format:?} to {target:?}"))?;
+    if !format.is_convertible() {
+        anyhow::bail!("cannot convert {format:?} to {target:?}");
+    }
     let mut converter =
-        VideoConvert::new(input, target, width, height).context("building the converter")?;
+        VideoConvert::new(format, target, width, height).context("building the converter")?;
     if let Some(color) = color {
         converter = converter.with_color_info(color);
     }

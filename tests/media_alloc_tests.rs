@@ -121,7 +121,7 @@ fn empty_metadata_clone_is_alloc_free() {
 mod decode_convert {
     use super::tracked;
     use parallax::buffer::{Buffer, MemoryHandle};
-    use parallax::converters::PixelFormat as ConvPixelFormat;
+    use parallax::converters::PixelFormat;
     use parallax::element::Element;
     use parallax::elements::transform::VideoConvertElement;
     use parallax::elements::{H264Decoder, H264Encoder, H264EncoderConfig};
@@ -184,8 +184,8 @@ mod decode_convert {
 
         let mut dec = H264Decoder::new().unwrap();
         let mut convert = VideoConvertElement::new()
-            .with_input_format(ConvPixelFormat::I420)
-            .with_output_format(ConvPixelFormat::Rgba)
+            .with_input_format(PixelFormat::I420)
+            .with_output_format(PixelFormat::Rgba)
             .with_size(WIDTH, HEIGHT);
 
         // Warm-up: arenas built, converter cached, decoder primed.

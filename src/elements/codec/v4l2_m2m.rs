@@ -1347,7 +1347,7 @@ mod tests {
     /// found through the layout, not by multiplying width.
     #[test]
     fn fill_reads_a_strided_source_frame() {
-        use crate::format::{PixelFormat as Caps, PlaneDesc, PlaneLayout};
+        use crate::format::{PixelFormat, PlaneDesc, PlaneLayout};
         const W: usize = 16;
         const H: usize = 8;
         const PAD: usize = 5;
@@ -1370,9 +1370,9 @@ mod tests {
                 stride: W + PAD,
             },
         ]);
-        let mut strided = vec![0xEEu8; layout.full_span_len(Caps::Nv12, W as u32, H as u32)];
+        let mut strided = vec![0xEEu8; layout.full_span_len(PixelFormat::Nv12, W as u32, H as u32)];
         let mut src = 0usize;
-        for plane in layout.resolved(Caps::Nv12, W as u32, H as u32) {
+        for plane in layout.resolved(PixelFormat::Nv12, W as u32, H as u32) {
             for row in 0..plane.rows {
                 let d = plane.offset + row * plane.stride;
                 strided[d..d + plane.row_bytes]

@@ -106,6 +106,10 @@ fn create_videotestsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     Ok(DynAsyncElement::new_box(SourceAdapter::new(src)))
 }
 
+// Every entry is a format the converter has code for. A name added here for
+// one it has not is still an error and not a panic — the builders below are
+// the fallible ones — but an error that contradicts the "accepted:" list it
+// came with, so the test below holds the table to it.
 const PIXEL_FORMATS: &[(&str, crate::converters::PixelFormat)] = &[
     ("rgb", crate::converters::PixelFormat::Rgb24),
     ("rgb24", crate::converters::PixelFormat::Rgb24),
@@ -125,10 +129,10 @@ fn create_videoconvert(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 
     let mut element = VideoConvertElement::new();
     if let Some(fmt) = props.get_enum("in-format", PIXEL_FORMATS)? {
-        element = element.with_input_format(fmt);
+        element = element.try_with_input_format(fmt)?;
     }
     if let Some(fmt) = props.get_enum("out-format", PIXEL_FORMATS)? {
-        element = element.with_output_format(fmt);
+        element = element.try_with_output_format(fmt)?;
     }
     if let Some((w, h)) = props.get_size()? {
         element = element.with_size(w, h);
@@ -337,4 +341,35 @@ fn create_debounce(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     Ok(DynAsyncElement::new_box(ElementAdapter::new(
         Debounce::new(t),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::Pipeline;
+
+    /// The table is what a parse string can name; every entry is a format
+    /// the converter writes from any input.
+    #[test]
+    fn every_pixel_format_a_parse_string_can_name_is_one_the_converter_writes() {
+        for (name, format) in PIXEL_FORMATS {
+            assert!(
+                format.is_convertible() && !format.is_high_bit_depth(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A format the converter has no code for, or reads and cannot write,
+    /// is a parse error that names what is accepted.
+    #[test]
+    fn a_format_the_converter_cannot_write_is_a_parse_error() {
+        for format in ["i444", "i422", "p010", "gray16le"] {
+            for prop in ["in-format", "out-format"] {
+                let line = format!("videotestsrc ! videoconvert {prop}={format} ! nullsink");
+                let error = Pipeline::parse(&line).expect_err(&line).to_string();
+                assert!(error.contains("accepted: rgb"), "{line}: {error}");
+            }
+        }
+    }
 }

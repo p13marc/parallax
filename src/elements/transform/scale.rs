@@ -415,13 +415,7 @@ fn scalable_caps(memory: MemoryCaps) -> ElementMediaCaps {
     let format = VideoFormatCaps {
         width: CapsValue::Any,
         height: CapsValue::Any,
-        pixel_format: CapsValue::List(
-            converters::PixelFormat::ALL
-                .iter()
-                .copied()
-                .map(Into::into)
-                .collect(),
-        ),
+        pixel_format: CapsValue::List(converters::PixelFormat::CONVERTIBLE.to_vec()),
         ..VideoFormatCaps::any()
     };
 
@@ -450,9 +444,13 @@ impl Element for VideoScale {
 
     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
         // What is this buffer? Ask it — do not infer.
-        let (caps_format, src_w, src_h) = Self::resolve_input(buffer.metadata())?;
-        // Caps-only formats (I444, 10-bit, …) fail here with a message naming them.
-        let format = converters::PixelFormat::try_from(caps_format)?;
+        let (format, src_w, src_h) = Self::resolve_input(buffer.metadata())?;
+        // A format with no conversion code at all (I444, …) fails here with
+        // a message naming it. 10-bit passes: `ScaleEngine::new` refuses it
+        // below, in words that say what to do (convert to 8 bits first).
+        if !format.is_convertible() {
+            return Err(converters::UnsupportedPixelFormat(format).into());
+        }
 
         // Plane geometry comes from the buffer and only from the buffer
         // (#194): packed for an ordinary frame, the producer's real strides
@@ -468,7 +466,7 @@ impl Element for VideoScale {
         let (dst_w, dst_h) = self.control.resolve(src_w, src_h);
 
         self.frames_processed += 1;
-        self.last_source = Some((src_w, src_h, caps_format));
+        self.last_source = Some((src_w, src_h, format));
         self.last_target = Some((dst_w, dst_h));
 
         // Passthrough. The buffer already describes itself correctly, so forward
@@ -482,23 +480,20 @@ impl Element for VideoScale {
             if buffer.memory_type() == MemoryType::Cpu && !buffer.metadata().has_strided_planes() {
                 return Ok(Some(buffer));
             }
-            let packed_len = PlaneLayout::packed(caps_format, src_w, src_h).required_len(
-                caps_format,
-                src_w,
-                src_h,
-            );
+            let packed_len =
+                PlaneLayout::packed(format, src_w, src_h).required_len(format, src_w, src_h);
             let mut slot = self.output.acquire(packed_len, "videoscale")?;
             layout
                 .repack_into(
                     buffer.as_bytes(),
-                    caps_format,
+                    format,
                     src_w,
                     src_h,
                     &mut slot.data_mut()[..packed_len],
                 )
                 .map_err(Error::Element)?;
             let mut metadata = buffer.metadata().clone();
-            metadata.set_video_dims(src_w, src_h, caps_format);
+            metadata.set_video_dims(src_w, src_h, format);
             return Ok(Some(Buffer::new(
                 MemoryHandle::with_len(slot, packed_len),
                 metadata,
@@ -518,18 +513,18 @@ impl Element for VideoScale {
         // The engine resamples strided planes in place, provided each is
         // addressable for its whole `stride * rows` (#196). One that ends
         // tight against its last row is repacked first.
-        let (data, layout) = if layout.is_packed(caps_format, src_w, src_h)
-            || buffer.as_bytes().len() >= layout.full_span_len(caps_format, src_w, src_h)
+        let (data, layout) = if layout.is_packed(format, src_w, src_h)
+            || buffer.as_bytes().len() >= layout.full_span_len(format, src_w, src_h)
         {
             (buffer.as_bytes(), layout)
         } else {
-            let packed = PlaneLayout::packed(caps_format, src_w, src_h);
-            let packed_len = packed.required_len(caps_format, src_w, src_h);
+            let packed = PlaneLayout::packed(format, src_w, src_h);
+            let packed_len = packed.required_len(format, src_w, src_h);
             self.repack_scratch.resize(packed_len, 0);
             layout
                 .repack_into(
                     buffer.as_bytes(),
-                    caps_format,
+                    format,
                     src_w,
                     src_h,
                     &mut self.repack_scratch,
@@ -545,7 +540,7 @@ impl Element for VideoScale {
         // The INPUT format, not a hardcoded I420: scaling preserves the format.
         // And the size we actually produced — without this the downstream encoder
         // keeps encoding at the old geometry and the resize never takes effect.
-        metadata.set_video_dims(dst_w, dst_h, caps_format);
+        metadata.set_video_dims(dst_w, dst_h, format);
 
         Ok(Some(Buffer::new(
             MemoryHandle::with_len(slot, output_size),
@@ -575,9 +570,7 @@ mod tests {
     /// A raw frame of `format` at `w`x`h`, describing itself the way any real
     /// source or decoder now does.
     fn frame(format: PixelFormat, w: u32, h: u32) -> Buffer {
-        let size = converters::PixelFormat::try_from(format)
-            .unwrap()
-            .buffer_size(w, h);
+        let size = format.buffer_size(w, h);
         frame_with_bytes(format, w, h, &vec![0x40; size])
     }
 
@@ -665,17 +658,15 @@ mod tests {
     /// output length. (Structure, not fidelity: the YUYV/UYVY path is a
     /// deliberately simplified resampler.)
     #[test]
-    fn every_engine_format_can_be_scaled() {
-        for engine_format in converters::PixelFormat::ALL {
-            let format: PixelFormat = engine_format.into();
-
+    fn every_format_can_be_scaled() {
+        for format in PixelFormat::CONVERTIBLE {
             let mut scaler = VideoScale::new();
             scaler.control().set_target(4, 4);
 
             let out = scale_once(&mut scaler, frame(format, 8, 8));
             assert_eq!(
                 out.len(),
-                engine_format.buffer_size(4, 4),
+                format.buffer_size(4, 4),
                 "{format:?} produced the wrong number of bytes"
             );
             assert_eq!(out.metadata().video_pixel_format(), Some(format));

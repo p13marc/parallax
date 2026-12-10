@@ -568,9 +568,7 @@ impl V4l2Src {
     /// their bytes are not raw video, and claiming a `VideoRaw` format for them
     /// would be a lie that a decoder then has to undo.
     fn stamp_geometry(&self, metadata: &mut Metadata) {
-        let Some(pixel_format) =
-            crate::converters::PixelFormat::from_fourcc(&self.fourcc).map(Into::into)
-        else {
+        let Some(pixel_format) = crate::converters::PixelFormat::from_fourcc(&self.fourcc) else {
             return;
         };
 

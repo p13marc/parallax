@@ -159,7 +159,7 @@ fn bench_decode_720p(c: &mut Criterion) {
 fn bench_decode_convert_720p(c: &mut Criterion) {
     use criterion::{BatchSize, Throughput};
     use encoded_fixture as fx;
-    use parallax::converters::PixelFormat as ConvPixelFormat;
+    use parallax::converters::PixelFormat;
     use parallax::element::Element;
     use parallax::elements::H264Decoder;
     use parallax::elements::transform::VideoConvertElement;
@@ -174,8 +174,8 @@ fn bench_decode_convert_720p(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let convert = VideoConvertElement::new()
-                    .with_input_format(ConvPixelFormat::I420)
-                    .with_output_format(ConvPixelFormat::Rgba)
+                    .with_input_format(PixelFormat::I420)
+                    .with_output_format(PixelFormat::Rgba)
                     .with_size(fx::WIDTH, fx::HEIGHT);
                 (
                     H264Decoder::new().expect("decoder"),

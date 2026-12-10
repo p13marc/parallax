@@ -498,7 +498,7 @@ mod tests {
     /// preceding planes' sizes.
     #[test]
     fn plane_views_follow_a_strided_layout() {
-        use crate::format::{PixelFormat as Caps, PlaneDesc, PlaneLayout};
+        use crate::format::{PixelFormat, PlaneDesc, PlaneLayout};
         // Y 16x16 at stride 24, then U and V 8x8 at stride 12.
         let layout = PlaneLayout::from_planes(&[
             PlaneDesc {
@@ -514,7 +514,7 @@ mod tests {
                 stride: 12,
             },
         ]);
-        let len = layout.full_span_len(Caps::I420, 16, 16);
+        let len = layout.full_span_len(PixelFormat::I420, 16, 16);
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let view = VideoFrameRef {
             width: 16,

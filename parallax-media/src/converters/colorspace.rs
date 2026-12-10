@@ -59,155 +59,19 @@ use yuv::{
     yuyv422_to_rgba,
 };
 
-/// Pixel format enumeration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PixelFormat {
-    /// Planar YUV 4:2:0 (Y plane, then U plane, then V plane)
-    I420,
-    /// Semi-planar YUV 4:2:0 (Y plane, then interleaved UV plane)
-    Nv12,
-    /// Packed YUV 4:2:2 (YUYV/YUY2) - common webcam format
-    /// Layout: Y0 U0 Y1 V0 (4 bytes per 2 pixels)
-    Yuyv,
-    /// Packed YUV 4:2:2 (UYVY) - alternative webcam format
-    /// Layout: U0 Y0 V0 Y1 (4 bytes per 2 pixels)
-    Uyvy,
-    /// Packed RGB, 3 bytes per pixel (R, G, B)
-    Rgb24,
-    /// Packed RGBA, 4 bytes per pixel (R, G, B, A)
-    Rgba,
-    /// Packed BGR, 3 bytes per pixel (B, G, R)
-    Bgr24,
-    /// Packed BGRA, 4 bytes per pixel (B, G, R, A)
-    Bgra,
-    /// Grayscale, 1 byte per pixel
-    Gray8,
-    /// Planar YUV 4:2:0, 10 bits in the low bits of each little-endian
-    /// 16-bit sample — what dav1d decodes a 10-bit stream to. Read, never
-    /// written (#324): see [`PixelFormat::HIGH_BIT_DEPTH`].
-    I420_10Le,
-    /// Semi-planar YUV 4:2:0, 10 bits in the high bits of each
-    /// little-endian 16-bit sample — what hardware decoders emit. Read,
-    /// never written.
-    P010,
-}
+/// The pixel format the converters work on is the caps vocabulary's own
+/// ([`format::PixelFormat`](crate::format::PixelFormat)) — there used to be
+/// a second, narrower enum here with a conversion each way between the two.
+/// A format with no conversion code is now a value the constructors refuse
+/// ([`UnsupportedPixelFormat`]) rather than one the type cannot name;
+/// [`PixelFormat::CONVERTIBLE`] is the list an element advertises.
+pub use crate::format::PixelFormat;
 
-impl PixelFormat {
-    /// Returns the number of bytes per pixel for packed formats.
-    /// For planar formats and packed YUV 4:2:2, returns None (use buffer_size instead).
-    pub fn bytes_per_pixel(&self) -> Option<usize> {
-        match self {
-            PixelFormat::I420 | PixelFormat::Nv12 => None,
-            PixelFormat::Yuyv | PixelFormat::Uyvy => None, // 2 bytes per pixel average
-            PixelFormat::Rgb24 | PixelFormat::Bgr24 => Some(3),
-            PixelFormat::Rgba | PixelFormat::Bgra => Some(4),
-            PixelFormat::Gray8 => Some(1),
-            PixelFormat::I420_10Le | PixelFormat::P010 => None,
-        }
-    }
-
-    /// Calculate total buffer size for given dimensions.
-    pub fn buffer_size(&self, width: u32, height: u32) -> usize {
-        let w = width as usize;
-        let h = height as usize;
-        match self {
-            PixelFormat::I420 => w * h + 2 * (w / 2) * (h / 2), // Y + U + V
-            PixelFormat::Nv12 => w * h + (w / 2) * (h / 2) * 2, // Y + UV interleaved
-            PixelFormat::Yuyv | PixelFormat::Uyvy => w * h * 2, // 4 bytes per 2 pixels
-            PixelFormat::Rgb24 | PixelFormat::Bgr24 => w * h * 3,
-            PixelFormat::Rgba | PixelFormat::Bgra => w * h * 4,
-            PixelFormat::Gray8 => w * h,
-            // Two bytes a sample, the 4:2:0 sample count.
-            PixelFormat::I420_10Le | PixelFormat::P010 => 2 * (w * h + 2 * (w / 2) * (h / 2)),
-        }
-    }
-
-    /// Returns true if this is a YUV format.
-    pub fn is_yuv(&self) -> bool {
-        matches!(
-            self,
-            PixelFormat::I420
-                | PixelFormat::Nv12
-                | PixelFormat::Yuyv
-                | PixelFormat::Uyvy
-                | PixelFormat::I420_10Le
-                | PixelFormat::P010
-        )
-    }
-
-    /// Returns true for the formats of more than 8 bits a sample — which the
-    /// engine reads and does not write.
-    pub fn is_high_bit_depth(&self) -> bool {
-        matches!(self, PixelFormat::I420_10Le | PixelFormat::P010)
-    }
-
-    /// The 8-bit format of the same layout — what a high-bit-depth format is
-    /// read into with no colour maths (#324). Every other format is its own.
-    pub fn eight_bit(&self) -> PixelFormat {
-        match self {
-            PixelFormat::I420_10Le => PixelFormat::I420,
-            PixelFormat::P010 => PixelFormat::Nv12,
-            other => *other,
-        }
-    }
-
-    /// Returns true if this is an RGB format.
-    pub fn is_rgb(&self) -> bool {
-        matches!(
-            self,
-            PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgr24 | PixelFormat::Bgra
-        )
-    }
-
-    /// Every format the conversion and scaling engines can both read and
-    /// write.
-    ///
-    /// The caps vocabulary ([`format::PixelFormat`](crate::format::PixelFormat))
-    /// is deliberately wider than this — it can *name* 4:2:2 and 4:4:4
-    /// planar formats that no engine here handles. This is the subset an
-    /// element should advertise if it delegates to `converters`; the
-    /// [`HIGH_BIT_DEPTH`](Self::HIGH_BIT_DEPTH) formats are not in it.
-    pub const ALL: [PixelFormat; 9] = [
-        PixelFormat::I420,
-        PixelFormat::Nv12,
-        PixelFormat::Yuyv,
-        PixelFormat::Uyvy,
-        PixelFormat::Rgb24,
-        PixelFormat::Rgba,
-        PixelFormat::Bgr24,
-        PixelFormat::Bgra,
-        PixelFormat::Gray8,
-    ];
-
-    /// Formats of more than 8 bits a sample, which the converter **reads**
-    /// (#324): to 8-bit planes of the same layout (I420, NV12) and to RGB.
-    /// Nothing writes them and the scaler does not take them, so an element
-    /// advertising [`ALL`](Self::ALL) is right to leave them out.
-    pub const HIGH_BIT_DEPTH: [PixelFormat; 2] = [PixelFormat::I420_10Le, PixelFormat::P010];
-
-    /// Try to parse a V4L2 fourcc code into a PixelFormat.
-    pub fn from_fourcc(fourcc: &[u8; 4]) -> Option<Self> {
-        match fourcc {
-            b"YUYV" | b"YUY2" => Some(PixelFormat::Yuyv),
-            b"UYVY" => Some(PixelFormat::Uyvy),
-            b"I420" | b"YU12" => Some(PixelFormat::I420),
-            b"NV12" => Some(PixelFormat::Nv12),
-            b"RGB3" => Some(PixelFormat::Rgb24),
-            b"BGR3" => Some(PixelFormat::Bgr24),
-            b"RGBP" | b"RGB4" => Some(PixelFormat::Rgba),
-            b"GREY" | b"Y800" => Some(PixelFormat::Gray8),
-            b"P010" => Some(PixelFormat::P010),
-            _ => None,
-        }
-    }
-}
-
-/// A caps pixel format that no conversion engine can handle.
+/// A pixel format that no conversion engine can handle.
 ///
-/// [`format::PixelFormat`](crate::format::PixelFormat) has 15 variants because
-/// caps must be able to *describe* what a device produces; `converters` has 11
-/// because those are the ones there is code for. Converting between them is
-/// therefore total in one direction and fallible in the other.
+/// [`PixelFormat`] has 15 variants because caps must be able to *describe*
+/// what a device produces; there is conversion code for 11 of them
+/// ([`PixelFormat::is_convertible`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnsupportedPixelFormat(pub crate::format::PixelFormat);
 
@@ -217,7 +81,7 @@ impl std::fmt::Display for UnsupportedPixelFormat {
             f,
             "pixel format {:?} has no conversion engine (supported: {:?})",
             self.0,
-            PixelFormat::ALL
+            PixelFormat::CONVERTIBLE
         )
     }
 }
@@ -227,49 +91,6 @@ impl std::error::Error for UnsupportedPixelFormat {}
 impl From<UnsupportedPixelFormat> for crate::error::Error {
     fn from(e: UnsupportedPixelFormat) -> Self {
         crate::error::Error::InvalidCaps(e.to_string())
-    }
-}
-
-/// Total: every engine format has a name in the caps vocabulary.
-impl From<PixelFormat> for crate::format::PixelFormat {
-    fn from(pf: PixelFormat) -> Self {
-        use crate::format::PixelFormat as Caps;
-        match pf {
-            PixelFormat::I420 => Caps::I420,
-            PixelFormat::Nv12 => Caps::Nv12,
-            PixelFormat::Yuyv => Caps::Yuyv,
-            PixelFormat::Uyvy => Caps::Uyvy,
-            PixelFormat::Rgb24 => Caps::Rgb24,
-            PixelFormat::Rgba => Caps::Rgba,
-            PixelFormat::Bgr24 => Caps::Bgr24,
-            PixelFormat::Bgra => Caps::Bgra,
-            PixelFormat::Gray8 => Caps::Gray8,
-            PixelFormat::I420_10Le => Caps::I420_10Le,
-            PixelFormat::P010 => Caps::P010,
-        }
-    }
-}
-
-/// Partial: only 11 of the 15 caps formats have an engine behind them.
-impl TryFrom<crate::format::PixelFormat> for PixelFormat {
-    type Error = UnsupportedPixelFormat;
-
-    fn try_from(pf: crate::format::PixelFormat) -> std::result::Result<Self, Self::Error> {
-        use crate::format::PixelFormat as Caps;
-        Ok(match pf {
-            Caps::I420 => PixelFormat::I420,
-            Caps::Nv12 => PixelFormat::Nv12,
-            Caps::Yuyv => PixelFormat::Yuyv,
-            Caps::Uyvy => PixelFormat::Uyvy,
-            Caps::Rgb24 => PixelFormat::Rgb24,
-            Caps::Rgba => PixelFormat::Rgba,
-            Caps::Bgr24 => PixelFormat::Bgr24,
-            Caps::Bgra => PixelFormat::Bgra,
-            Caps::Gray8 => PixelFormat::Gray8,
-            Caps::I420_10Le => PixelFormat::I420_10Le,
-            Caps::P010 => PixelFormat::P010,
-            other => return Err(UnsupportedPixelFormat(other)),
-        })
     }
 }
 
@@ -483,6 +304,13 @@ impl VideoConvert {
             return Err(Error::Config("Width and height must be non-zero".into()));
         }
 
+        // The type can name formats there is no conversion code for.
+        for format in [input_format, output_format] {
+            if !format.is_convertible() {
+                return Err(UnsupportedPixelFormat(format).into());
+            }
+        }
+
         // 10-bit is read, not written (#324): there is no arm that writes it
         // and no consumer in the tree that would take it.
         if output_format.is_high_bit_depth() && output_format != input_format {
@@ -584,7 +412,7 @@ impl VideoConvert {
     /// what a caller holding an ordinary arena buffer passes to
     /// [`convert`](Self::convert).
     pub fn packed_input_layout(&self) -> PlaneLayout {
-        PlaneLayout::packed(self.input_format.into(), self.width, self.height)
+        PlaneLayout::packed(self.input_format, self.width, self.height)
     }
 
     /// One input plane, resolved against the buffer: exactly its
@@ -597,7 +425,7 @@ impl VideoConvert {
     /// [`PlaneLayout::full_span_len`] before any of this runs.
     fn input_plane<'a>(&self, input: &'a [u8], layout: PlaneLayout, index: usize) -> PlaneIn<'a> {
         let p = layout
-            .resolved(self.input_format.into(), self.width, self.height)
+            .resolved(self.input_format, self.width, self.height)
             .nth(index)
             .expect("plane index within the format's plane count");
         PlaneIn {
@@ -640,8 +468,7 @@ impl VideoConvert {
         // whole rows (see `input_plane`). A caller holding a frame that ends
         // tight against its last row must repack it first — the elements'
         // scaffold does exactly that.
-        let expected_input =
-            input_layout.full_span_len(self.input_format.into(), self.width, self.height);
+        let expected_input = input_layout.full_span_len(self.input_format, self.width, self.height);
         let expected_output = self.output_format.buffer_size(self.width, self.height);
 
         if input.len() < expected_input {
@@ -673,13 +500,7 @@ impl VideoConvert {
             // padding into a packed output.
             (a, b) if a == b => {
                 input_layout
-                    .repack_into(
-                        input,
-                        self.input_format.into(),
-                        self.width,
-                        self.height,
-                        output,
-                    )
+                    .repack_into(input, self.input_format, self.width, self.height, output)
                     .map_err(Error::Config)?;
             }
 
@@ -2684,28 +2505,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_engine_format_round_trips_through_the_caps_vocabulary() {
-        for engine in PixelFormat::ALL
+    fn a_format_with_no_conversion_code_is_refused_by_name() {
+        // The vocabulary can *name* these; nothing converts or scales them.
+        for format in [
+            PixelFormat::I422,
+            PixelFormat::I444,
+            PixelFormat::Argb,
+            PixelFormat::Gray16Le,
+        ] {
+            assert!(!format.is_convertible());
+            for (input, output) in [(format, PixelFormat::Rgba), (PixelFormat::Rgba, format)] {
+                let err = VideoConvert::new(input, output, 4, 4)
+                    .err()
+                    .expect("refused");
+                assert!(
+                    err.to_string().contains("no conversion engine"),
+                    "{input:?} -> {output:?}: {err}"
+                );
+            }
+            let err = crate::converters::ScaleEngine::new(4, 4, 2, 2, format)
+                .err()
+                .expect("refused");
+            assert!(err.to_string().contains("no conversion engine"), "{err}");
+        }
+        for format in PixelFormat::CONVERTIBLE
             .into_iter()
             .chain(PixelFormat::HIGH_BIT_DEPTH)
         {
-            let caps: crate::format::PixelFormat = engine.into();
-            assert_eq!(
-                PixelFormat::try_from(caps),
-                Ok(engine),
-                "{engine:?} did not survive the round trip"
-            );
-        }
-    }
-
-    #[test]
-    fn caps_only_formats_have_no_engine() {
-        use crate::format::PixelFormat as Caps;
-        // Caps can *name* these; there is no code that converts them.
-        for caps in [Caps::I422, Caps::I444, Caps::Argb, Caps::Gray16Le] {
-            let err = PixelFormat::try_from(caps).unwrap_err();
-            assert_eq!(err, UnsupportedPixelFormat(caps));
-            assert!(err.to_string().contains("no conversion engine"));
+            assert!(format.is_convertible(), "{format:?}");
         }
     }
 
@@ -3406,9 +3233,8 @@ mod tests {
         ];
         for format in FORMATS {
             for (w, h) in [(2u32, 2u32), (16, 16), (64, 48), (640, 480), (1920, 1080)] {
-                let caps: crate::format::PixelFormat = format.into();
                 assert_eq!(
-                    PlaneLayout::packed(caps, w, h).required_len(caps, w, h),
+                    PlaneLayout::packed(format, w, h).required_len(format, w, h),
                     format.buffer_size(w, h),
                     "{format:?} at {w}x{h}"
                 );
@@ -3418,9 +3244,8 @@ mod tests {
             // format is involved.
             if !format.is_yuv() {
                 for (w, h) in [(1u32, 1u32), (65, 49), (639, 481)] {
-                    let caps: crate::format::PixelFormat = format.into();
                     assert_eq!(
-                        PlaneLayout::packed(caps, w, h).required_len(caps, w, h),
+                        PlaneLayout::packed(format, w, h).required_len(format, w, h),
                         format.buffer_size(w, h),
                         "{format:?} at {w}x{h}"
                     );
@@ -3447,11 +3272,10 @@ mod tests {
         const H: u32 = 24;
 
         let mut pairs = 0usize;
-        for input in PixelFormat::ALL
+        for input in PixelFormat::CONVERTIBLE
             .into_iter()
             .chain(PixelFormat::HIGH_BIT_DEPTH)
         {
-            let caps: crate::format::PixelFormat = input.into();
             let packed: Vec<u8> = (0..input.buffer_size(W, H))
                 .map(|i| (i % 251) as u8)
                 .collect();
@@ -3460,9 +3284,9 @@ mod tests {
             // to the reference instead (`yuv10_to_rgb`) — a different arm,
             // which is the next test's business, not this one's.
             let pad = if input.is_high_bit_depth() { 12 } else { 11 };
-            let (strided, layout) = strided_twin(&packed, caps, W, H, pad);
+            let (strided, layout) = strided_twin(&packed, input, W, H, pad);
 
-            for output in PixelFormat::ALL {
+            for output in PixelFormat::CONVERTIBLE {
                 let Ok(conv) = VideoConvert::new(input, output, W, H) else {
                     continue;
                 };
@@ -3514,15 +3338,14 @@ mod tests {
         use crate::converters::testutil::strided_twin;
         const W: u32 = 32;
         const H: u32 = 24;
-        let caps: crate::format::PixelFormat = PixelFormat::I420.into();
         let packed: Vec<u8> = (0..PixelFormat::I420.buffer_size(W, H))
             .map(|i| (i % 251) as u8)
             .collect();
-        let (strided, layout) = strided_twin(&packed, caps, W, H, 11);
+        let (strided, layout) = strided_twin(&packed, PixelFormat::I420, W, H, 11);
 
-        let tight = layout.required_len(caps, W, H);
+        let tight = layout.required_len(PixelFormat::I420, W, H);
         assert!(
-            tight < layout.full_span_len(caps, W, H),
+            tight < layout.full_span_len(PixelFormat::I420, W, H),
             "test premise: padding a stride leaves the last row short of a full chunk"
         );
 

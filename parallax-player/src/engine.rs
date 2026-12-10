@@ -18,7 +18,7 @@ use anyhow::{Context, bail};
 
 use parallax::clock::ClockTime;
 use parallax::control::Controllable;
-use parallax::converters::PixelFormat as ConvertFormat;
+use parallax::converters::PixelFormat;
 use parallax::elements::streaming::HlsSrcHandle;
 use parallax::elements::streaming::m3u8::Container;
 use parallax::elements::transform::{AudioConform, AudioDownmix, VideoConvertElement};
@@ -1072,7 +1072,7 @@ impl Engine {
                 decoder.push_str(&format!(" · {bits}-bit shown at 8"));
                 let convert = pipeline.add_filter(
                     "eightbit",
-                    VideoConvertElement::new().with_output_format(ConvertFormat::I420),
+                    VideoConvertElement::new().with_output_format(PixelFormat::I420),
                 );
                 // One frame between them: the decode-ahead window below is
                 // what bounds how far the decoder runs ahead of the screen.

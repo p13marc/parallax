@@ -121,6 +121,11 @@ impl ScaleEngine {
             return Err(Error::Config("Dimensions must be non-zero".into()));
         }
 
+        // The type can name formats there is no scaling code for.
+        if !format.is_convertible() {
+            return Err(super::UnsupportedPixelFormat(format).into());
+        }
+
         // The converter reads 10-bit and writes 8 (#324); nothing here scales
         // it. Convert first.
         if format.is_high_bit_depth() {
@@ -169,7 +174,7 @@ impl ScaleEngine {
     /// — what a caller holding an ordinary arena buffer passes to
     /// [`scale`](Self::scale).
     pub fn packed_input_layout(&self) -> PlaneLayout {
-        PlaneLayout::packed(self.format.into(), self.input_width, self.input_height)
+        PlaneLayout::packed(self.format, self.input_width, self.input_height)
     }
 
     /// Scale a frame.
@@ -182,7 +187,7 @@ impl ScaleEngine {
     pub fn scale(&self, input: &[u8], input_layout: PlaneLayout, output: &mut [u8]) -> Result<()> {
         // `full_span_len`, not `required_len` — see `plane`.
         let expected_input =
-            input_layout.full_span_len(self.format.into(), self.input_width, self.input_height);
+            input_layout.full_span_len(self.format, self.input_width, self.input_height);
         let expected_output = self
             .format
             .buffer_size(self.output_width, self.output_height);
@@ -238,8 +243,13 @@ impl ScaleEngine {
                 self.scale_nv12(input, input_layout, output);
             }
             // Refused by `new`.
-            PixelFormat::I420_10Le | PixelFormat::P010 => {
-                unreachable!("ScaleEngine::new refuses high-bit-depth formats")
+            PixelFormat::I420_10Le
+            | PixelFormat::P010
+            | PixelFormat::I422
+            | PixelFormat::I444
+            | PixelFormat::Argb
+            | PixelFormat::Gray16Le => {
+                unreachable!("ScaleEngine::new refuses {:?}", self.format)
             }
         }
 
@@ -254,7 +264,7 @@ impl ScaleEngine {
     /// [`scale`](Self::scale) gates on [`PlaneLayout::full_span_len`].
     fn plane<'a>(&self, input: &'a [u8], layout: PlaneLayout, index: usize) -> PlaneIn<'a> {
         let p = layout
-            .resolved(self.format.into(), self.input_width, self.input_height)
+            .resolved(self.format, self.input_width, self.input_height)
             .nth(index)
             .expect("plane index within the format's plane count");
         PlaneIn {
@@ -951,12 +961,11 @@ mod tests {
     #[test]
     fn strided_input_scales_identically_to_its_packed_twin() {
         const SRC: (u32, u32) = (32, 24);
-        for format in PixelFormat::ALL {
-            let caps: crate::format::PixelFormat = format.into();
+        for format in PixelFormat::CONVERTIBLE {
             let packed: Vec<u8> = (0..format.buffer_size(SRC.0, SRC.1))
                 .map(|i| (i % 251) as u8)
                 .collect();
-            let (strided, layout) = strided_twin(&packed, caps, SRC.0, SRC.1, 13);
+            let (strided, layout) = strided_twin(&packed, format, SRC.0, SRC.1, 13);
 
             for dst in [(16u32, 12u32), (64, 48), (32, 24), (48, 16)] {
                 for mode in [ScaleMode::Bilinear, ScaleMode::NearestNeighbor] {

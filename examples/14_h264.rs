@@ -8,7 +8,7 @@
 //!
 //! Run: `cargo run --example 14_h264 --features h264`
 
-use parallax::converters::PixelFormat as ConverterPixelFormat;
+use parallax::converters::PixelFormat;
 use parallax::elements::codec::{H264Encoder, H264EncoderConfig};
 use parallax::elements::transform::VideoConvertElement;
 use parallax::elements::{FileSink, VideoTestSrc};
@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
     // this example used to do, silently.
     let convert = pipeline.add_filter(
         "videoconvert",
-        VideoConvertElement::new().with_output_format(ConverterPixelFormat::I420),
+        VideoConvertElement::new().with_output_format(PixelFormat::I420),
     );
 
     // H.264 encoder. No dimensions: it encodes whatever each frame declares.

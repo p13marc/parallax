@@ -113,6 +113,7 @@ check-wasm:
     cargo check -p parallax-pipeline-media --target wasm32-unknown-unknown
     cargo check -p parallax-pipeline-media --features simd-colorspace --target wasm32-unknown-unknown
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p parallax-pipeline-media
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p parallax-pipeline-media --features simd-colorspace
 
 wasm_bindgen_version := `sed -n 's/^wasm-bindgen = "=\(.*\)"$/\1/p' parallax-web/Cargo.toml`
 
@@ -246,8 +247,12 @@ check-vulkan:
 # conversion arm. The scalar arms are the default-feature fallback — what a
 # bare `cargo build` ships — so both families need running: a stride, format
 # or colorimetry change touches two twins, and #265 is what happens when only
-# one of them is checked.
+# one of them is checked. The converters live in the media crate (#447) and
+# their unit tests run only under `-p`: both arms, here, or this recipe would
+# test no conversion code at all.
 check-simd:
+    cargo test -p parallax-pipeline-media
+    cargo test -p parallax-pipeline-media --features simd-colorspace
     cargo nextest run --features simd-colorspace
     cargo clippy --all-targets --features simd-colorspace -- -D warnings
 

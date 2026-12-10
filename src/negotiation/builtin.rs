@@ -250,8 +250,8 @@ fn target_pixel_format(request: &ConversionRequest) -> Option<crate::converters:
     let FormatCaps::VideoRaw(caps) = &request.output else {
         return None;
     };
-    let format: crate::converters::PixelFormat = caps.pixel_format.fixate()?.try_into().ok()?;
-    (!format.is_high_bit_depth()).then_some(format)
+    let format = caps.pixel_format.fixate()?;
+    (format.is_convertible() && !format.is_high_bit_depth()).then_some(format)
 }
 
 /// The geometry the downstream element wants, if it pins one.
@@ -293,6 +293,8 @@ pub fn builtin_registry() -> ConverterRegistry {
         cost: 5,
         factory: Arc::new(|request: &ConversionRequest| {
             let mut element = crate::elements::transform::VideoConvertElement::new();
+            // `target_pixel_format` answers only with a format the
+            // converter writes, which is a subset of what this accepts.
             if let Some(format) = target_pixel_format(request) {
                 element = element.with_output_format(format);
             }

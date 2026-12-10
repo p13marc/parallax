@@ -219,7 +219,7 @@ impl CpuBackend {
     /// and both engine families address planes by stride. The repack below
     /// only catches a frame whose buffer ends tight against its last row.
     fn convert_yuv(&mut self, frame: &DisplayFrame) -> Result<()> {
-        use crate::converters::{PixelFormat as ConvFormat, VideoConvert};
+        use crate::converters::{PixelFormat, VideoConvert};
         if !self.warned_yuv {
             self.warned_yuv = true;
             tracing::warn!(
@@ -228,15 +228,12 @@ impl CpuBackend {
                 frame.format
             );
         }
-        let conv_format = match frame.format {
-            PixelFormat::I420 => ConvFormat::I420,
-            PixelFormat::Nv12 => ConvFormat::Nv12,
-            other => {
-                return Err(Error::Element(format!(
-                    "autovideosink: unsupported display format {other:?}"
-                )));
-            }
-        };
+        if !matches!(frame.format, PixelFormat::I420 | PixelFormat::Nv12) {
+            return Err(Error::Element(format!(
+                "autovideosink: unsupported display format {:?}",
+                frame.format
+            )));
+        }
         // Colour is part of the key (#265): a stream that changes matrix or
         // range mid-flight must not keep the previous one's converter.
         let color = frame.resolved_color();
@@ -244,7 +241,7 @@ impl CpuBackend {
         if self.converter.as_ref().is_none_or(|(k, _)| *k != key) {
             self.converter = Some((
                 key,
-                VideoConvert::new(conv_format, ConvFormat::Bgra, frame.width, frame.height)?
+                VideoConvert::new(frame.format, PixelFormat::Bgra, frame.width, frame.height)?
                     .with_color_info(color),
             ));
         }

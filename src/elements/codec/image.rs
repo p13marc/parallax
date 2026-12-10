@@ -596,13 +596,13 @@ mod png_codec {
         color_type: png::ColorType,
         bit_depth: png::BitDepth,
     ) -> Result<crate::format::PixelFormat> {
-        use crate::format::PixelFormat as Pf;
+        use crate::format::PixelFormat;
         use png::{BitDepth, ColorType};
 
         match (color_type, bit_depth) {
-            (ColorType::Grayscale, BitDepth::Eight) => Ok(Pf::Gray8),
-            (ColorType::Rgb, BitDepth::Eight) => Ok(Pf::Rgb24),
-            (ColorType::Rgba, BitDepth::Eight) => Ok(Pf::Rgba),
+            (ColorType::Grayscale, BitDepth::Eight) => Ok(PixelFormat::Gray8),
+            (ColorType::Rgb, BitDepth::Eight) => Ok(PixelFormat::Rgb24),
+            (ColorType::Rgba, BitDepth::Eight) => Ok(PixelFormat::Rgba),
             _ => Err(Error::InvalidCaps(format!(
                 "PNG is {color_type:?}/{bit_depth:?}, which has no raw-video pixel format \
                  parallax can describe (supported: 8-bit Grayscale, Rgb, Rgba)"

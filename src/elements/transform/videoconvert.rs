@@ -76,16 +76,58 @@ impl VideoConvertElement {
         }
     }
 
-    /// Set the input pixel format.
-    pub fn with_input_format(mut self, format: PixelFormat) -> Self {
-        self.input_format = Some(format);
-        self
+    /// Set the input pixel format, for a format written in source.
+    ///
+    /// # Panics
+    ///
+    /// If there is no conversion code for `format`
+    /// ([`PixelFormat::is_convertible`]). For a format that arrives at run
+    /// time — out of `Metadata`, caps, a configuration file — use
+    /// [`try_with_input_format`](Self::try_with_input_format).
+    pub fn with_input_format(self, format: PixelFormat) -> Self {
+        self.try_with_input_format(format)
+            .unwrap_or_else(|e| panic!("videoconvert input: {e}"))
     }
 
-    /// Set the output pixel format.
-    pub fn with_output_format(mut self, format: PixelFormat) -> Self {
+    /// Set the output pixel format, for a format written in source.
+    ///
+    /// # Panics
+    ///
+    /// As [`with_input_format`](Self::with_input_format); the fallible form
+    /// is [`try_with_output_format`](Self::try_with_output_format).
+    pub fn with_output_format(self, format: PixelFormat) -> Self {
+        self.try_with_output_format(format)
+            .unwrap_or_else(|e| panic!("videoconvert output: {e}"))
+    }
+
+    /// Set the input pixel format, or say why not.
+    ///
+    /// `PixelFormat` names more than the converters handle (`I422`, `I444`,
+    /// `Argb`, `Gray16Le` have no conversion code). An element built on one
+    /// of those would advertise it, negotiate, and fail on its first frame,
+    /// so it is refused here with
+    /// [`UnsupportedPixelFormat`](crate::converters::UnsupportedPixelFormat).
+    pub fn try_with_input_format(mut self, format: PixelFormat) -> Result<Self> {
+        if !format.is_convertible() {
+            return Err(crate::converters::UnsupportedPixelFormat(format).into());
+        }
+        self.input_format = Some(format);
+        Ok(self)
+    }
+
+    /// Set the output pixel format, or say why not.
+    ///
+    /// Refused for the same formats as
+    /// [`try_with_input_format`](Self::try_with_input_format). A
+    /// high-bit-depth format is accepted: the converter writes it for an
+    /// input of the same format and no other, which only the first frame
+    /// can tell — it says so then, as it always has.
+    pub fn try_with_output_format(mut self, format: PixelFormat) -> Result<Self> {
+        if !format.is_convertible() {
+            return Err(crate::converters::UnsupportedPixelFormat(format).into());
+        }
         self.output_format = format;
-        self
+        Ok(self)
     }
 
     /// Set the frame dimensions.
@@ -146,7 +188,7 @@ impl VideoConvertElement {
     ) -> Result<(PixelFormat, u32, u32)> {
         let format = metadata
             .video_pixel_format()
-            .and_then(|pf| PixelFormat::try_from(pf).ok())
+            .filter(PixelFormat::is_convertible)
             .or(self.input_format);
         let dims = metadata
             .video_dims()
@@ -251,7 +293,6 @@ impl Element for VideoConvertElement {
         // follow it rather than keep converting at the first frame's geometry.
         let (input_format, width, height) =
             self.resolve_input(buffer.metadata(), input_data.len())?;
-        let caps_format: crate::format::PixelFormat = input_format.into();
         // What the stream said about its colour, or nothing — in which case
         // the converter falls back to the same height heuristic the
         // presentation path uses, so the two agree (#265).
@@ -265,7 +306,7 @@ impl Element for VideoConvertElement {
         let layout = buffer
             .metadata()
             .plane_layout()
-            .unwrap_or_else(|| PlaneLayout::packed(caps_format, width, height));
+            .unwrap_or_else(|| PlaneLayout::packed(input_format, width, height));
 
         // No-op conversion: forward the input untouched (the VideoScale /
         // AudioDownmix passthrough precedent) — zero copies, zero slots.
@@ -279,8 +320,8 @@ impl Element for VideoConvertElement {
             if buffer.memory_type() == MemoryType::Cpu && !buffer.metadata().has_strided_planes() {
                 return Ok(Some(buffer));
             }
-            let packed_len = PlaneLayout::packed(caps_format, width, height).required_len(
-                caps_format,
+            let packed_len = PlaneLayout::packed(input_format, width, height).required_len(
+                input_format,
                 width,
                 height,
             );
@@ -288,14 +329,14 @@ impl Element for VideoConvertElement {
             layout
                 .repack_into(
                     input_data,
-                    caps_format,
+                    input_format,
                     width,
                     height,
                     &mut slot.data_mut()[..packed_len],
                 )
                 .map_err(Error::Element)?;
             let mut metadata = buffer.metadata().clone();
-            metadata.set_video_dims(width, height, caps_format);
+            metadata.set_video_dims(width, height, input_format);
             return Ok(Some(Buffer::new(
                 MemoryHandle::with_len(slot, packed_len),
                 metadata,
@@ -318,18 +359,18 @@ impl Element for VideoConvertElement {
         // its whole `stride * rows` (#196). One that ends tight against its
         // last row is repacked first; real strided producers allocate past
         // it, so this stays cold.
-        let (data, layout) = if layout.is_packed(caps_format, width, height)
-            || input_data.len() >= layout.full_span_len(caps_format, width, height)
+        let (data, layout) = if layout.is_packed(input_format, width, height)
+            || input_data.len() >= layout.full_span_len(input_format, width, height)
         {
             (input_data, layout)
         } else {
-            let packed = PlaneLayout::packed(caps_format, width, height);
-            let packed_len = packed.required_len(caps_format, width, height);
+            let packed = PlaneLayout::packed(input_format, width, height);
+            let packed_len = packed.required_len(input_format, width, height);
             self.repack_scratch.resize(packed_len, 0);
             layout
                 .repack_into(
                     input_data,
-                    caps_format,
+                    input_format,
                     width,
                     height,
                     &mut self.repack_scratch,
@@ -349,7 +390,7 @@ impl Element for VideoConvertElement {
         // only the pixel format changes — but the input's dimension metadata
         // must be carried forward in both representations, or a downstream
         // encoder and AutoVideoSink can disagree about the frame size.
-        metadata.set_video_dims(width, height, self.output_format.into());
+        metadata.set_video_dims(width, height, self.output_format);
         let output = Buffer::new(handle, metadata);
 
         Ok(Some(output))
@@ -371,7 +412,7 @@ impl Element for VideoConvertElement {
     fn output_caps(&self) -> Caps {
         // Output is always the configured output format
         // Use 0x0 dimensions since we don't know them until we process the first frame
-        Caps::video_raw_any_resolution(self.output_format.into())
+        Caps::video_raw_any_resolution(self.output_format)
     }
 
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
@@ -418,7 +459,7 @@ impl Element for VideoConvertElement {
         let format = VideoFormatCaps {
             width: CapsValue::Any,
             height: CapsValue::Any,
-            pixel_format: CapsValue::Fixed(self.output_format.into()),
+            pixel_format: CapsValue::Fixed(self.output_format),
             framerate: CapsValue::Any,
             layout: MemoryLayout::AVX, // Produce aligned output
         };
@@ -434,6 +475,46 @@ impl Element for VideoConvertElement {
 mod tests {
     use super::*;
     use crate::memory::SharedArena;
+
+    /// `PixelFormat` names formats the converters have no code for. An
+    /// element configured with one would advertise it, negotiate, and fail
+    /// on the first frame; the builders refuse instead — as an error for a
+    /// format that arrives at run time, as a panic for one written in source.
+    #[test]
+    fn every_format_the_builders_take_is_one_the_converter_handles() {
+        for format in [
+            PixelFormat::I422,
+            PixelFormat::I444,
+            PixelFormat::Argb,
+            PixelFormat::Gray16Le,
+        ] {
+            assert!(!format.is_convertible());
+            for refusal in [
+                VideoConvertElement::new().try_with_input_format(format),
+                VideoConvertElement::new().try_with_output_format(format),
+            ] {
+                let error = refusal.err().expect("refused").to_string();
+                assert!(error.contains(&format!("{format:?}")), "{error}");
+            }
+        }
+        for format in PixelFormat::CONVERTIBLE
+            .into_iter()
+            .chain(PixelFormat::HIGH_BIT_DEPTH)
+        {
+            VideoConvertElement::new()
+                .try_with_input_format(format)
+                .and_then(|element| element.try_with_output_format(format))
+                .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        }
+
+        let panics = |f: fn() -> VideoConvertElement| std::panic::catch_unwind(f).is_err();
+        assert!(panics(
+            || VideoConvertElement::new().with_output_format(PixelFormat::I444)
+        ));
+        assert!(panics(
+            || VideoConvertElement::new().with_input_format(PixelFormat::I422)
+        ));
+    }
 
     #[test]
     fn test_detect_yuyv_640x480() {
@@ -453,7 +534,7 @@ mod tests {
 
     /// A raw frame of `format` at `w`x`h`, carrying its geometry in metadata.
     fn frame(format: crate::format::PixelFormat, w: u32, h: u32) -> Buffer {
-        let size = PixelFormat::try_from(format).unwrap().buffer_size(w, h);
+        let size = format.buffer_size(w, h);
         let arena = SharedArena::new(size, 4).unwrap();
         let mut slot = arena.acquire().unwrap();
         slot.data_mut()[..size].fill(0x40);
@@ -472,15 +553,15 @@ mod tests {
     #[test]
     fn a_tight_trailing_row_falls_back_to_the_repack_and_stays_correct() {
         use crate::converters::testutil::strided_twin;
-        use crate::format::PixelFormat as Caps;
+        use crate::format::PixelFormat;
         const W: u32 = 32;
         const H: u32 = 24;
 
         let packed: Vec<u8> = (0..PixelFormat::I420.buffer_size(W, H))
             .map(|i| (i % 251) as u8)
             .collect();
-        let (strided, layout) = strided_twin(&packed, Caps::I420, W, H, 11);
-        let tight = layout.required_len(Caps::I420, W, H);
+        let (strided, layout) = strided_twin(&packed, PixelFormat::I420, W, H, 11);
+        let tight = layout.required_len(PixelFormat::I420, W, H);
         assert!(
             tight < strided.len(),
             "test premise: the twin has a padded tail"
@@ -491,7 +572,7 @@ mod tests {
         let mut slot = arena.acquire().unwrap();
         slot.data_mut()[..tight].copy_from_slice(&strided[..tight]);
         let mut metadata = Metadata::new();
-        metadata.set_video_planes(W, H, Caps::I420, layout);
+        metadata.set_video_planes(W, H, PixelFormat::I420, layout);
         let buffer = Buffer::new(MemoryHandle::with_len(slot, tight), metadata);
 
         let mut element = VideoConvertElement::new().with_output_format(PixelFormat::Bgra);
@@ -515,10 +596,10 @@ mod tests {
     #[test]
     fn resolution_change_mid_stream_rebuilds_the_converter() {
         let mut element = rgb_to_i420();
-        use crate::format::PixelFormat as Caps;
+        use crate::format::PixelFormat;
 
         let big = element
-            .process(frame(Caps::Rgb24, 640, 480))
+            .process(frame(PixelFormat::Rgb24, 640, 480))
             .unwrap()
             .expect("640x480 converts");
         assert_eq!(
@@ -527,7 +608,7 @@ mod tests {
         );
 
         let small = element
-            .process(frame(Caps::Rgb24, 320, 240))
+            .process(frame(PixelFormat::Rgb24, 320, 240))
             .unwrap()
             .expect("320x240 must convert too, not reuse the 640x480 converter");
         assert_eq!(
@@ -540,11 +621,13 @@ mod tests {
     #[test]
     fn pixel_format_change_mid_stream_rebuilds_the_converter() {
         let mut element = rgb_to_i420();
-        use crate::format::PixelFormat as Caps;
+        use crate::format::PixelFormat;
 
-        element.process(frame(Caps::Rgb24, 640, 480)).unwrap();
+        element
+            .process(frame(PixelFormat::Rgb24, 640, 480))
+            .unwrap();
         let out = element
-            .process(frame(Caps::Rgba, 640, 480))
+            .process(frame(PixelFormat::Rgba, 640, 480))
             .unwrap()
             .expect("a format change must rebuild the converter");
         assert_eq!(
@@ -567,11 +650,15 @@ mod tests {
     fn unchanged_geometry_reuses_the_cached_converter() {
         // The hot path: same format and size every frame must not rebuild.
         let mut element = rgb_to_i420();
-        use crate::format::PixelFormat as Caps;
+        use crate::format::PixelFormat;
 
-        element.process(frame(Caps::Rgb24, 640, 480)).unwrap();
+        element
+            .process(frame(PixelFormat::Rgb24, 640, 480))
+            .unwrap();
         let key = element.converter_key;
-        element.process(frame(Caps::Rgb24, 640, 480)).unwrap();
+        element
+            .process(frame(PixelFormat::Rgb24, 640, 480))
+            .unwrap();
 
         assert_eq!(element.converter_key, key, "converter must be reused");
         assert_eq!(

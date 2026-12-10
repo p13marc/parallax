@@ -113,12 +113,12 @@ impl TryFrom<crate::format::PixelFormat> for TestFormat {
     type Error = crate::error::Error;
 
     fn try_from(format: crate::format::PixelFormat) -> crate::error::Result<Self> {
-        use crate::format::PixelFormat as Caps;
+        use crate::format::PixelFormat;
         Ok(match format {
-            Caps::Rgb24 => Self::Rgb24,
-            Caps::Rgba => Self::Rgba32,
-            Caps::Bgr24 => Self::Bgr24,
-            Caps::Bgra => Self::Bgra32,
+            PixelFormat::Rgb24 => Self::Rgb24,
+            PixelFormat::Rgba => Self::Rgba32,
+            PixelFormat::Bgr24 => Self::Bgr24,
+            PixelFormat::Bgra => Self::Bgra32,
             other => {
                 return Err(crate::error::Error::InvalidCaps(format!(
                     "the video test source draws Rgb24, Rgba, Bgr24 or Bgra, not {other:?}"
@@ -1413,7 +1413,7 @@ mod tests {
     }
     use crate::buffer::Buffer;
     use crate::element::Source;
-    use crate::format::PixelFormat as CapsFormat;
+    use crate::format::PixelFormat;
     use crate::memory::SharedArena;
     use std::sync::OnceLock;
 
@@ -1459,13 +1459,13 @@ mod tests {
     fn test_videotestsrc_frame_size() {
         let src = VideoTestSrc::new()
             .with_resolution(100, 100)
-            .with_pixel_format(CapsFormat::Rgb24)
+            .with_pixel_format(PixelFormat::Rgb24)
             .unwrap();
         assert_eq!(src.frame_size(), 100 * 100 * 3);
 
         let src = VideoTestSrc::new()
             .with_resolution(100, 100)
-            .with_pixel_format(CapsFormat::Rgba)
+            .with_pixel_format(PixelFormat::Rgba)
             .unwrap();
         assert_eq!(src.frame_size(), 100 * 100 * 4);
     }
@@ -1634,7 +1634,7 @@ mod tests {
     fn test_videotestsrc_rgba_format() {
         let mut src = VideoTestSrc::new()
             .with_pattern(VideoPattern::Red)
-            .with_pixel_format(CapsFormat::Rgba)
+            .with_pixel_format(PixelFormat::Rgba)
             .unwrap()
             .with_resolution(10, 10)
             .with_num_frames(1);
@@ -1653,7 +1653,7 @@ mod tests {
     fn test_videotestsrc_bgr_format() {
         let mut src = VideoTestSrc::new()
             .with_pattern(VideoPattern::Red)
-            .with_pixel_format(CapsFormat::Bgr24)
+            .with_pixel_format(PixelFormat::Bgr24)
             .unwrap()
             .with_resolution(10, 10)
             .with_num_frames(1);
@@ -1719,7 +1719,7 @@ mod tests {
     fn test_videotestsrc_preferred_buffer_size() {
         let src = VideoTestSrc::new()
             .with_resolution(100, 100)
-            .with_pixel_format(CapsFormat::Rgb24)
+            .with_pixel_format(PixelFormat::Rgb24)
             .unwrap();
         assert_eq!(src.preferred_buffer_size(), Some(100 * 100 * 3));
     }
@@ -1786,13 +1786,13 @@ mod tests {
     fn test_async_videotestsrc_frame_size() {
         let src = AsyncVideoTestSrc::new()
             .with_resolution(100, 100)
-            .with_pixel_format(CapsFormat::Rgb24)
+            .with_pixel_format(PixelFormat::Rgb24)
             .unwrap();
         assert_eq!(src.frame_size(), 100 * 100 * 3);
 
         let src = AsyncVideoTestSrc::new()
             .with_resolution(100, 100)
-            .with_pixel_format(CapsFormat::Rgba)
+            .with_pixel_format(PixelFormat::Rgba)
             .unwrap();
         assert_eq!(src.frame_size(), 100 * 100 * 4);
     }
@@ -1988,7 +1988,7 @@ mod tests {
         use crate::element::AsyncSource;
         let src = AsyncVideoTestSrc::new()
             .with_resolution(100, 100)
-            .with_pixel_format(CapsFormat::Rgb24)
+            .with_pixel_format(PixelFormat::Rgb24)
             .unwrap();
         assert_eq!(src.preferred_buffer_size(), Some(100 * 100 * 3));
     }
@@ -2000,10 +2000,10 @@ mod tests {
     #[test]
     fn produced_buffers_describe_their_own_geometry() {
         for format in [
-            CapsFormat::Rgb24,
-            CapsFormat::Rgba,
-            CapsFormat::Bgr24,
-            CapsFormat::Bgra,
+            PixelFormat::Rgb24,
+            PixelFormat::Rgba,
+            PixelFormat::Bgr24,
+            PixelFormat::Bgra,
         ] {
             let mut src = VideoTestSrc::new()
                 .with_resolution(64, 32)
@@ -2041,7 +2041,7 @@ mod tests {
     fn test_async_videotestsrc_builder_methods() {
         let src = AsyncVideoTestSrc::new()
             .with_pattern(VideoPattern::Gradient)
-            .with_pixel_format(CapsFormat::Rgba)
+            .with_pixel_format(PixelFormat::Rgba)
             .unwrap()
             .with_resolution(1920, 1080)
             .with_framerate(60, 1)

@@ -1051,6 +1051,136 @@ pub enum PixelFormat {
     Gray16Le,
 }
 
+impl PixelFormat {
+    /// Every format the conversion and scaling engines can both read and
+    /// write.
+    ///
+    /// The vocabulary is deliberately wider than this — it can *name* 4:2:2
+    /// and 4:4:4 planar formats that no engine handles. This is the subset
+    /// an element should advertise if it delegates to the converters; the
+    /// [`HIGH_BIT_DEPTH`](Self::HIGH_BIT_DEPTH) formats are not in it.
+    pub const CONVERTIBLE: [PixelFormat; 9] = [
+        PixelFormat::I420,
+        PixelFormat::Nv12,
+        PixelFormat::Yuyv,
+        PixelFormat::Uyvy,
+        PixelFormat::Rgb24,
+        PixelFormat::Rgba,
+        PixelFormat::Bgr24,
+        PixelFormat::Bgra,
+        PixelFormat::Gray8,
+    ];
+
+    /// Formats of more than 8 bits a sample, which the converter **reads**
+    /// (#324): to 8-bit planes of the same layout (I420, NV12) and to RGB.
+    /// Nothing writes them and the scaler does not take them, so an element
+    /// advertising [`CONVERTIBLE`](Self::CONVERTIBLE) is right to leave them
+    /// out.
+    pub const HIGH_BIT_DEPTH: [PixelFormat; 2] = [PixelFormat::I420_10Le, PixelFormat::P010];
+
+    /// Whether there is conversion code for this format at all — as input at
+    /// least ([`CONVERTIBLE`](Self::CONVERTIBLE) or
+    /// [`HIGH_BIT_DEPTH`](Self::HIGH_BIT_DEPTH)). The rest can be named,
+    /// negotiated and carried, and not converted.
+    pub fn is_convertible(&self) -> bool {
+        Self::CONVERTIBLE.contains(self) || Self::HIGH_BIT_DEPTH.contains(self)
+    }
+
+    /// Returns the number of bytes per pixel for packed formats.
+    /// For planar formats and packed YUV 4:2:2, returns None (use buffer_size instead).
+    pub fn bytes_per_pixel(&self) -> Option<usize> {
+        match self {
+            PixelFormat::I420 | PixelFormat::Nv12 => None,
+            PixelFormat::I422 | PixelFormat::I444 => None,
+            PixelFormat::Yuyv | PixelFormat::Uyvy => None, // 2 bytes per pixel average
+            PixelFormat::Rgb24 | PixelFormat::Bgr24 => Some(3),
+            PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Argb => Some(4),
+            PixelFormat::Gray8 => Some(1),
+            PixelFormat::Gray16Le => Some(2),
+            PixelFormat::I420_10Le | PixelFormat::P010 => None,
+        }
+    }
+
+    /// Calculate total buffer size for given dimensions (a packed frame: no
+    /// row padding).
+    pub fn buffer_size(&self, width: u32, height: u32) -> usize {
+        let w = width as usize;
+        let h = height as usize;
+        match self {
+            PixelFormat::I420 => w * h + 2 * (w / 2) * (h / 2), // Y + U + V
+            PixelFormat::Nv12 => w * h + (w / 2) * (h / 2) * 2, // Y + UV interleaved
+            PixelFormat::I422 => w * h + 2 * (w / 2) * h,
+            PixelFormat::I444 => w * h * 3,
+            PixelFormat::Yuyv | PixelFormat::Uyvy => w * h * 2, // 4 bytes per 2 pixels
+            PixelFormat::Rgb24 | PixelFormat::Bgr24 => w * h * 3,
+            PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Argb => w * h * 4,
+            PixelFormat::Gray8 => w * h,
+            PixelFormat::Gray16Le => w * h * 2,
+            // Two bytes a sample, the 4:2:0 sample count.
+            PixelFormat::I420_10Le | PixelFormat::P010 => 2 * (w * h + 2 * (w / 2) * (h / 2)),
+        }
+    }
+
+    /// Returns true if this is a YUV format.
+    pub fn is_yuv(&self) -> bool {
+        matches!(
+            self,
+            PixelFormat::I420
+                | PixelFormat::Nv12
+                | PixelFormat::I422
+                | PixelFormat::I444
+                | PixelFormat::Yuyv
+                | PixelFormat::Uyvy
+                | PixelFormat::I420_10Le
+                | PixelFormat::P010
+        )
+    }
+
+    /// Returns true for the YUV formats of more than 8 bits a sample — which
+    /// the converters read and do not write.
+    pub fn is_high_bit_depth(&self) -> bool {
+        matches!(self, PixelFormat::I420_10Le | PixelFormat::P010)
+    }
+
+    /// The 8-bit format of the same layout — what a high-bit-depth format is
+    /// read into with no colour maths (#324). Every other format is its own.
+    pub fn eight_bit(&self) -> PixelFormat {
+        match self {
+            PixelFormat::I420_10Le => PixelFormat::I420,
+            PixelFormat::P010 => PixelFormat::Nv12,
+            other => *other,
+        }
+    }
+
+    /// Returns true if this is an RGB format.
+    pub fn is_rgb(&self) -> bool {
+        matches!(
+            self,
+            PixelFormat::Rgb24
+                | PixelFormat::Rgba
+                | PixelFormat::Bgr24
+                | PixelFormat::Bgra
+                | PixelFormat::Argb
+        )
+    }
+
+    /// Try to parse a V4L2 fourcc code into a PixelFormat.
+    pub fn from_fourcc(fourcc: &[u8; 4]) -> Option<Self> {
+        match fourcc {
+            b"YUYV" | b"YUY2" => Some(PixelFormat::Yuyv),
+            b"UYVY" => Some(PixelFormat::Uyvy),
+            b"I420" | b"YU12" => Some(PixelFormat::I420),
+            b"NV12" => Some(PixelFormat::Nv12),
+            b"RGB3" => Some(PixelFormat::Rgb24),
+            b"BGR3" => Some(PixelFormat::Bgr24),
+            b"RGBP" | b"RGB4" => Some(PixelFormat::Rgba),
+            b"GREY" | b"Y800" => Some(PixelFormat::Gray8),
+            b"P010" => Some(PixelFormat::P010),
+            _ => None,
+        }
+    }
+}
+
 /// Video codecs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]

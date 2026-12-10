@@ -37,10 +37,9 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 
 use parallax::clock::ClockTime;
-use parallax::converters::{PixelFormat as ConvertFormat, ScaleEngine};
+use parallax::converters::{PixelFormat, ScaleEngine};
 use parallax::element::{Demuxer, DemuxerProduce, Element};
 use parallax::event::{Event, EventResult, SeekEvent, SeekFlags, SeekSnap};
-use parallax::format::PixelFormat;
 use parallax::memory::OutputBudget;
 use parallax::video::{FrameView, VideoFrame};
 
@@ -285,10 +284,10 @@ impl Thumbnailer {
         }
 
         let (target_w, target_h) = target_size(&view, self.max_edge);
-        let format: ConvertFormat = view
-            .format
-            .try_into()
-            .map_err(|_| anyhow!("cannot scale {:?}", view.format))?;
+        let format = view.format;
+        if !format.is_convertible() {
+            bail!("cannot scale {format:?}");
+        }
         // The scaler takes 8-bit planes: a 10-bit frame is brought down to
         // them first (#324), as the display branch does.
         let eight;
@@ -316,9 +315,9 @@ impl Thumbnailer {
             .context("scaling the frame")?;
 
         let rgba = snapshot::convert_to(
-            ConvertFormat::Rgba,
+            PixelFormat::Rgba,
             &scaled,
-            PixelFormat::from(scale_format),
+            scale_format,
             None,
             view.color,
             target_w,

@@ -8,7 +8,7 @@
 //! and resolve planes through `Metadata::plane_layout`, so a codec-owned
 //! frame reaches them without a repack hop in between.
 
-use parallax::converters::{PixelFormat as ConvFormat, ScaleEngine, VideoConvert};
+use parallax::converters::{ScaleEngine, VideoConvert};
 use parallax::element::{ConsumeContext, Sink};
 use parallax::elements::testing::{
     ExternalTestSrc, PAD_BYTE, TEST_HEIGHT, TEST_WIDTH, packed_reference_frame,
@@ -346,8 +346,8 @@ impl Sink for ReferenceSink {
 
 /// The reference conversion: run the engine over the *packed* frame for
 /// each pool slot. A strided input must produce these bytes exactly.
-fn converted_references(output: ConvFormat) -> Vec<Vec<u8>> {
-    let conv = VideoConvert::new(ConvFormat::I420, output, TEST_WIDTH, TEST_HEIGHT).unwrap();
+fn converted_references(output: PixelFormat) -> Vec<Vec<u8>> {
+    let conv = VideoConvert::new(PixelFormat::I420, output, TEST_WIDTH, TEST_HEIGHT).unwrap();
     (0..4)
         .map(|slot| {
             let mut out = vec![0u8; conv.output_size()];
@@ -364,7 +364,8 @@ fn converted_references(output: ConvFormat) -> Vec<Vec<u8>> {
 
 /// The reference scale, same idea.
 fn scaled_references(dst_w: u32, dst_h: u32) -> Vec<Vec<u8>> {
-    let engine = ScaleEngine::new(TEST_WIDTH, TEST_HEIGHT, dst_w, dst_h, ConvFormat::I420).unwrap();
+    let engine =
+        ScaleEngine::new(TEST_WIDTH, TEST_HEIGHT, dst_w, dst_h, PixelFormat::I420).unwrap();
     (0..4)
         .map(|slot| {
             let mut out = vec![0u8; engine.output_size()];
@@ -402,14 +403,14 @@ async fn videoconvert_takes_external_frames_directly() {
     let src = pipeline.add_source("src", ExternalTestSrc::new(POOL, FRAMES));
     let cvt = pipeline.add_filter(
         "convert",
-        VideoConvertElement::new().with_output_format(ConvFormat::Bgra),
+        VideoConvertElement::new().with_output_format(PixelFormat::Bgra),
     );
     let snk = pipeline.add_sink(
         "sink",
         ReferenceSink {
             seen: seen.clone(),
             errors: errors.clone(),
-            expected: converted_references(ConvFormat::Bgra),
+            expected: converted_references(PixelFormat::Bgra),
             name: "convert_ref_sink",
         },
     );
@@ -526,7 +527,7 @@ async fn passthrough_arms_land_external_input_in_the_arena() {
         let mid = if which == "convert" {
             pipeline.add_filter(
                 "mid",
-                VideoConvertElement::new().with_output_format(ConvFormat::I420),
+                VideoConvertElement::new().with_output_format(PixelFormat::I420),
             )
         } else {
             let scale = VideoScale::new();

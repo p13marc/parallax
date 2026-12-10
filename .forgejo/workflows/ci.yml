@@ -437,7 +437,9 @@ jobs:
       - run: cargo test -p parallax-pipeline-media --features simd-colorspace
       - run: cargo check -p parallax-pipeline-media --target wasm32-unknown-unknown
       - run: cargo check -p parallax-pipeline-media --features simd-colorspace --target wasm32-unknown-unknown
-      - run: cargo doc --no-deps -p parallax-pipeline-media
+      - run: |
+          cargo doc --no-deps -p parallax-pipeline-media
+          cargo doc --no-deps -p parallax-pipeline-media --features simd-colorspace
         env:
           RUSTDOCFLAGS: "-D warnings"
       - run: cargo clippy -p parallax-web --all-targets -- -D warnings

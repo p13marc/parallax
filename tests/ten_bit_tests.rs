@@ -75,7 +75,6 @@ mod mkv {
 #[cfg(all(feature = "mp4-demux", feature = "av1-decode"))]
 mod decode {
     use parallax::buffer::Buffer;
-    use parallax::converters::PixelFormat as ConvertFormat;
     use parallax::element::Element;
     use parallax::elements::Dav1dDecoder;
     use parallax::elements::demux::Mp4Demux;
@@ -107,7 +106,7 @@ mod decode {
         out
     }
 
-    fn convert(frame: Buffer, to: ConvertFormat) -> Buffer {
+    fn convert(frame: Buffer, to: PixelFormat) -> Buffer {
         VideoConvertElement::new()
             .with_output_format(to)
             .process(frame)
@@ -124,7 +123,7 @@ mod decode {
                     Some(PixelFormat::I420_10Le),
                     "dav1d says what it decoded"
                 );
-                let eight = convert(frame, ConvertFormat::I420);
+                let eight = convert(frame, PixelFormat::I420);
                 assert_eq!(
                     eight.metadata().video_pixel_format(),
                     Some(PixelFormat::I420)
@@ -169,7 +168,7 @@ mod decode {
             ColorMatrix::Bt709,
             ColorRange::Limited,
         );
-        let rgb = convert(frame, ConvertFormat::Rgb24);
+        let rgb = convert(frame, PixelFormat::Rgb24);
         for px in rgb.as_bytes().as_chunks::<3>().0 {
             for c in 0..3 {
                 assert!(

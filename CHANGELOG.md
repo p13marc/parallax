@@ -24,6 +24,33 @@ frame. `parallax-iced` and the player are untouched: they use Iced's wgpu (27).
 Checked on Intel UHD (Vulkan): the import read-back test is exact, and a test
 pattern presents through the GPU backend under a private weston.
 
+### Changed (breaking): one `PixelFormat` (#447)
+
+`converters::PixelFormat` was a second enum, 11 variants beside
+`format::PixelFormat`'s 15, with a `From` one way and a `TryFrom` the other.
+It is now a re-export of `format::PixelFormat`; the converters take the type
+caps and `Metadata` already use.
+
+- `PixelFormat::ALL` is **`PixelFormat::CONVERTIBLE`** (the nine formats read
+  and written); `HIGH_BIT_DEPTH` keeps its name; `is_convertible()` is new.
+- `buffer_size`, `bytes_per_pixel`, `is_yuv`, `is_rgb`, `is_high_bit_depth`,
+  `eight_bit` and `from_fourcc` are methods of the one enum (in the core
+  crate), and answer for all 15 variants.
+- A format with no conversion code (`I422`, `I444`, `Argb`, `Gray16Le`) is
+  refused by `VideoConvert::new` and `ScaleEngine::new` with
+  `UnsupportedPixelFormat`, rather than being a value the type could not hold.
+- The `From`/`TryFrom` impls between the two are gone. Code that converted
+  with `.into()` or `try_from` drops the call; code that used `try_from` to
+  ask "can this be converted?" calls `is_convertible()`.
+- **`VideoConvertElement::with_input_format` / `with_output_format` now panic**
+  on a format with no conversion code — the type used to make that
+  unwritable. They are for a format written in source. For one that arrives
+  at run time (out of `Metadata`, caps, a file), where `try_from(format)?`
+  used to stand, call the new **`try_with_input_format` /
+  `try_with_output_format`**, which return `UnsupportedPixelFormat`.
+
+`SampleFormat` is still two types; see the note on #447.
+
 ### Added: `parallax-pipeline-media`, a second wasm-clean crate, holding the converters (#447)
 
 The converters — `VideoConvert`, `ScaleEngine`, `AudioConvert`,
