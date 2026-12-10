@@ -432,14 +432,14 @@ jobs:
       # runtime) and is held to it the same way. Both arms of the colour
       # conversion: the scalar one and the `yuv` one are twins.
       - run: cargo clippy -p parallax-pipeline-media --all-targets -- -D warnings
-      - run: cargo clippy -p parallax-pipeline-media --all-targets --features simd-colorspace,mpeg-ts -- -D warnings
+      - run: cargo clippy -p parallax-pipeline-media --all-targets --features simd-colorspace,mpeg-ts,mp4 -- -D warnings
       - run: cargo test -p parallax-pipeline-media
-      - run: cargo test -p parallax-pipeline-media --features simd-colorspace,mpeg-ts
+      - run: cargo test -p parallax-pipeline-media --features simd-colorspace,mpeg-ts,mp4
       - run: cargo check -p parallax-pipeline-media --target wasm32-unknown-unknown
-      - run: cargo check -p parallax-pipeline-media --features simd-colorspace,mpeg-ts --target wasm32-unknown-unknown
+      - run: cargo check -p parallax-pipeline-media --features simd-colorspace,mpeg-ts,mp4 --target wasm32-unknown-unknown
       - run: |
           cargo doc --no-deps -p parallax-pipeline-media
-          cargo doc --no-deps -p parallax-pipeline-media --features simd-colorspace,mpeg-ts
+          cargo doc --no-deps -p parallax-pipeline-media --features simd-colorspace,mpeg-ts,mp4
         env:
           RUSTDOCFLAGS: "-D warnings"
       - run: cargo clippy -p parallax-web --all-targets -- -D warnings

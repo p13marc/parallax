@@ -501,47 +501,13 @@ mod tests {
         assert!(!PackedAudio::looks_like(&[0x47, 0x40, 0x00, 0x10]));
     }
 
-    /// A heap store that answers what it is told to.
-    #[derive(Default)]
-    struct Moody {
-        inner: VecStore,
-        /// `None`: give. `Some(false)`: none free. `Some(true)`: never.
-        refuse: Option<bool>,
-    }
-
-    impl UnitStore for Moody {
-        type Slot = Vec<u8>;
-        type Run = std::sync::Arc<[u8]>;
-        type Unit = crate::output::SharedUnit;
-
-        fn acquire(&mut self, len: usize) -> Result<Option<Vec<u8>>> {
-            match self.refuse {
-                None => self.inner.acquire(len),
-                Some(false) => Ok(None),
-                Some(true) => Err(Error::AllocationFailed("too large".into())),
-            }
-        }
-
-        fn bytes(slot: &mut Vec<u8>) -> &mut [u8] {
-            slot
-        }
-
-        fn seal(&mut self, slot: Vec<u8>, len: usize) -> Self::Run {
-            self.inner.seal(slot, len)
-        }
-
-        fn unit(&mut self, run: &Self::Run, start: usize, len: usize, m: Metadata) -> Self::Unit {
-            self.inner.unit(run, start, len, m)
-        }
-    }
-
     /// "None free" keeps the bytes for the next call; "never" is an error,
     /// and the frames of that run are not offered again.
     #[test]
     fn a_store_with_none_free_waits_and_one_that_refuses_errors() {
         let bytes = segment(90_000, 1, 3);
 
-        let mut packed = super::PackedAudio::<Moody>::new();
+        let mut packed = super::PackedAudio::<crate::output::testing::Moody>::new();
         packed.store_mut().refuse = Some(false);
         let mut out = Vec::new();
         packed.push_into(&bytes, &mut out).unwrap();
@@ -550,7 +516,7 @@ mod tests {
         packed.push_into(&[], &mut out).unwrap();
         assert_eq!(out.len(), 3, "nothing lost while waiting");
 
-        let mut packed = super::PackedAudio::<Moody>::new();
+        let mut packed = super::PackedAudio::<crate::output::testing::Moody>::new();
         packed.store_mut().refuse = Some(true);
         let mut out = Vec::new();
         let err = packed.push_into(&bytes, &mut out).unwrap_err().to_string();

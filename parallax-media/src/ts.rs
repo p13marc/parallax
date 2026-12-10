@@ -2499,4 +2499,65 @@ mod tests {
         let adts: TsStreamType = StreamType::ADTS.into();
         assert_eq!(adts, TsStreamType::AacAdts);
     }
+
+    // ------------------------------------------------------------------
+    // What the demuxer does with each of a store's three answers: "here",
+    // "none free now" and "never". The second loses nothing — the access
+    // units stay staged and come out of a later call. The third is an error
+    // the caller sees, and what was staged goes with it: held, it would be
+    // offered again on every push, larger each time.
+    // ------------------------------------------------------------------
+
+    const TINY_TS: &[u8] = include_bytes!("../../tests/fixtures/tiny_h264_aac.ts");
+
+    type MoodyDemux = super::TsDemux<crate::output::testing::Moody>;
+
+    fn whole_stream() -> usize {
+        let mut demux = MoodyDemux::new();
+        let mut frames = demux.push(TINY_TS).unwrap();
+        frames.extend(demux.flush());
+        assert!(frames.len() > 10, "the fixture holds a stream");
+        frames.len()
+    }
+
+    #[test]
+    fn none_free_holds_the_access_units_and_loses_none() {
+        let all = whole_stream();
+        let (first, rest) = TINY_TS.split_at(TINY_TS.len() / 2 / 188 * 188);
+
+        let mut demux = MoodyDemux::new();
+        demux.store_mut().refuse = Some(false);
+        assert!(demux.push(first).unwrap().is_empty());
+        assert!(demux.has_staged_frames());
+
+        demux.store_mut().refuse = None;
+        let mut frames = demux.push(rest).unwrap();
+        frames.extend(demux.flush());
+        assert_eq!(frames.len(), all);
+    }
+
+    #[test]
+    fn a_refusal_is_an_error_and_the_demuxer_carries_on_without_the_run() {
+        let all = whole_stream();
+        let (first, rest) = TINY_TS.split_at(TINY_TS.len() / 2 / 188 * 188);
+
+        let mut demux = MoodyDemux::new();
+        demux.store_mut().refuse = Some(true);
+        let err = demux.push(first).unwrap_err().to_string();
+        assert!(
+            err.contains("refused") && err.contains("too large"),
+            "{err}"
+        );
+        // Not offered again: the next acquisition is for the next run only.
+        assert!(!demux.has_staged_frames());
+
+        demux.store_mut().refuse = None;
+        let mut frames = demux.push(rest).unwrap();
+        frames.extend(demux.flush());
+        assert!(
+            !frames.is_empty() && frames.len() < all,
+            "{} of {all}",
+            frames.len()
+        );
+    }
 }

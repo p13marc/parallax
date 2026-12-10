@@ -170,7 +170,7 @@ impl Thumbnailer {
         let budget = OutputBudget::new(1, 2);
         self.decoder.set_output_budget(budget);
         match &mut self.source {
-            Source::Mp4 { demux, .. } => demux.set_output_budget(budget),
+            Source::Mp4 { demux, .. } => demux.store_mut().set_budget(budget),
             Source::Mkv { demux } => demux.set_output_budget(budget),
         }
     }

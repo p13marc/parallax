@@ -341,7 +341,7 @@ rtp = ["dep:rtp", "dep:rtcp", "dep:webrtc-util"]  # RTP/RTCP elements
 rtsp = ["rtp", "dep:retina", "dep:url", "dep:pretty-hex"]  # RTSP client (includes RTP support)
 mpeg-ts = ["parallax-media/mpeg-ts"]  # MPEG-TS demuxer
 mkv-demux = ["dep:matroska-demuxer"]  # Matroska/WebM container demuxer
-mp4-demux = ["dep:mp4"]  # MP4/MOV container demuxer
+mp4-demux = ["dep:mp4", "parallax-media/mp4"]  # MP4/MOV container demuxer
 display = ["dep:winit", "dep:softbuffer", "dep:crossbeam-channel"]  # Video display window (autovideosink)
 display-gpu = ["display", "dep:wgpu", "dep:pollster"]  # wgpu presentation: I420/NV12 in, shader convert+scale (#190)
 # Device capture (modern Linux stack)

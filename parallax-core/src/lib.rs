@@ -30,7 +30,9 @@ pub mod m3u8;
 pub mod media_key;
 pub mod memory;
 pub mod metadata;
+pub mod seek;
 pub mod subtitle;
+pub mod track;
 pub mod video;
 pub mod wire;
 

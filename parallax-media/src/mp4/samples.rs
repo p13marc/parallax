@@ -2,7 +2,7 @@
 //!
 //! The `mp4` crate will read a sample for us, and to do it allocates a
 //! `Vec` the size of the sample, reads into that, and hands it over — from
-//! where it was copied into the arena slot. Every sample of every file
+//! where it was copied into its output slot. Every sample of every file
 //! played went through the heap on its way to pipeline memory.
 //!
 //! The crate's lookups are private; the tables they read are not. This is

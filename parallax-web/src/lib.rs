@@ -13,8 +13,9 @@
 //! ```
 //!
 //! A stream that arrives in a container instead — an HLS segment, a capture —
-//! goes through [`TsDemuxer`] first: MPEG-TS bytes in, access units out, by
-//! the same parser the engine's `tsdemux` element wraps (`parallax-media`).
+//! goes through [`TsDemuxer`] (MPEG-TS) or [`FMp4Demuxer`] (fragmented MP4,
+//! CMAF) first: bytes in, access units out, by the same parsers the engine's
+//! `tsdemux` and `fmp4demux` elements wrap (`parallax-media`).
 //!
 //! Transport (zenoh-ts), decode (WebCodecs) and display (canvas / WebGPU) are
 //! the browser's. Everything here is a pure function of bytes, so every
@@ -29,10 +30,11 @@
 #![forbid(unsafe_code)]
 
 use parallax_core::codec::{annexb, av1, vpx, webcodecs};
-use parallax_core::format::VideoCodec;
+use parallax_core::format::{AudioCodec, MediaFormat, VideoCodec};
 use parallax_core::media_key::MediaKeyShape;
 use parallax_core::video::fit;
 use parallax_core::wire::FrameMeta;
+use parallax_media::fmp4::{FMp4Parser, FMp4Track};
 use parallax_media::output::SharedUnit;
 use parallax_media::ts::{TsDemux, TsFrame, TsStreamType};
 use wasm_bindgen::prelude::*;
@@ -374,9 +376,164 @@ impl TsDemuxer {
     }
 }
 
+/// One sample out of an [`FMp4Demuxer`].
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct Mp4Unit {
+    track: FMp4Track,
+    unit: SharedUnit,
+}
+
+#[wasm_bindgen]
+impl Mp4Unit {
+    /// What the bytes are: a video codec as [`codecString`](codec_string)
+    /// takes it (`"h264"`, `"h265"`, `"vp8"`, `"vp9"`, `"av1"`, `"jpeg"`),
+    /// or `"aac"`, `"opus"`, `"mp3"`, `"vorbis"`, `"eac3"`, `"flac"`,
+    /// `"pcmu"`, `"pcma"` — `undefined` for a track this does not name.
+    #[wasm_bindgen(getter)]
+    pub fn codec(&self) -> Option<String> {
+        let name = match self.unit.metadata().format.as_ref()? {
+            MediaFormat::Video(codec) => codec_name(*codec),
+            MediaFormat::Audio(codec) => match codec {
+                AudioCodec::Aac => "aac",
+                AudioCodec::Opus => "opus",
+                AudioCodec::Mp3 => "mp3",
+                AudioCodec::Vorbis => "vorbis",
+                AudioCodec::Eac3 => "eac3",
+                AudioCodec::Flac => "flac",
+                AudioCodec::Pcmu => "pcmu",
+                AudioCodec::Pcma => "pcma",
+            },
+            _ => return None,
+        };
+        Some(name.to_owned())
+    }
+
+    /// Whether this is a sample of the video track; otherwise the audio one.
+    #[wasm_bindgen(getter)]
+    pub fn video(&self) -> bool {
+        self.track == FMp4Track::Video
+    }
+
+    /// Presentation time in microseconds.
+    #[wasm_bindgen(getter, js_name = timestampUs)]
+    pub fn timestamp_us(&self) -> Option<f64> {
+        micros(self.unit.metadata().pts.to_option().map(|t| t.nanos()))
+    }
+
+    /// Decode time in microseconds.
+    #[wasm_bindgen(getter, js_name = decodeTimestampUs)]
+    pub fn decode_timestamp_us(&self) -> Option<f64> {
+        micros(self.unit.metadata().dts.to_option().map(|t| t.nanos()))
+    }
+
+    /// How long the sample lasts, in microseconds.
+    #[wasm_bindgen(getter, js_name = durationUs)]
+    pub fn duration_us(&self) -> Option<f64> {
+        micros(self.unit.metadata().duration.to_option().map(|t| t.nanos()))
+    }
+
+    /// Whether a fresh decoder can start here (a sync sample).
+    #[wasm_bindgen(getter)]
+    pub fn keyframe(&self) -> bool {
+        self.unit.metadata().is_keyframe()
+    }
+
+    /// Whether the timeline breaks before this sample.
+    #[wasm_bindgen(getter)]
+    pub fn discontinuity(&self) -> bool {
+        self.unit.metadata().is_discont()
+    }
+
+    /// The sample's bytes: Annex B with parameter sets in band on keyframes
+    /// for H.264/H.265, as stored for everything else. A copy.
+    #[wasm_bindgen(getter)]
+    pub fn data(&self) -> Vec<u8> {
+        self.unit.as_bytes().to_vec()
+    }
+}
+
+/// A fragmented-MP4 (CMAF) demultiplexer: an init segment and fragments in,
+/// samples out.
+///
+/// Feed it the stream in pieces of any size, init segment first. A fragment
+/// is handed over when it is whole, its tracks interleaved by decode time.
+/// It is the parser the engine's `fmp4demux` element runs.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct FMp4Demuxer {
+    inner: FMp4Parser,
+}
+
+#[wasm_bindgen]
+impl FMp4Demuxer {
+    /// A demuxer that has seen nothing yet.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The next bytes of the stream; returns the samples of every fragment
+    /// they complete.
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<Mp4Unit>, JsError> {
+        let units = self
+            .inner
+            .push_all(data)
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(units
+            .into_iter()
+            .map(|(track, unit)| Mp4Unit { track, unit })
+            .collect())
+    }
+
+    /// The next bytes do not continue the last: the half-read box is
+    /// dropped, the tracks are kept, and the next sample of each is flagged.
+    pub fn discontinuity(&mut self) {
+        self.inner.discontinuity();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fragmented() -> Vec<Vec<u8>> {
+        ["init.mp4", "seg0.m4s", "seg1.m4s"]
+            .iter()
+            .map(|name| {
+                let path = format!(
+                    "{}/../tests/fixtures/fmp4/h264/{name}",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                std::fs::read(path).expect("fixture")
+            })
+            .collect()
+    }
+
+    /// An init segment and two fragments become samples WebCodecs can take:
+    /// timed, keyframes marked, H.264 as Annex B with its headers.
+    #[test]
+    fn fragments_become_samples() {
+        let mut demux = FMp4Demuxer::new();
+        let mut units = Vec::new();
+        for piece in fragmented() {
+            for part in piece.chunks(777) {
+                let got = demux.inner.push_all(part).unwrap();
+                units.extend(got.into_iter().map(|(track, unit)| Mp4Unit { track, unit }));
+            }
+        }
+        let video: Vec<&Mp4Unit> = units.iter().filter(|u| u.video()).collect();
+        let audio: Vec<&Mp4Unit> = units.iter().filter(|u| !u.video()).collect();
+        assert!(!video.is_empty() && !audio.is_empty());
+        assert_eq!(video[0].codec().as_deref(), Some("h264"));
+        assert_eq!(audio[0].codec().as_deref(), Some("aac"));
+        assert!(video[0].keyframe());
+        assert!(video.iter().all(|u| u.timestamp_us().is_some()));
+        assert!(video[0].duration_us().unwrap() > 0.0);
+        let au = video[0].data();
+        assert!(codec_string("h264", &au).unwrap().is_some());
+        assert_eq!(is_keyframe("h264", &au), Some(true));
+    }
 
     /// `tiny_h264_aac.mkv` remuxed: `ffmpeg -i tiny_h264_aac.mkv -c copy
     /// -bsf:v h264_mp4toannexb -f mpegts`. 20 pictures, 88 AAC frames.

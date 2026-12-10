@@ -133,3 +133,44 @@ mod tests {
         assert_eq!(Arc::strong_count(&run), 3);
     }
 }
+
+/// A store for the tests of what a parser does with each answer.
+#[cfg(all(test, any(feature = "mpeg-ts", feature = "mp4")))]
+pub(crate) mod testing {
+    use super::*;
+    use crate::error::Error;
+
+    /// A heap store that answers what it is told to.
+    #[derive(Default)]
+    pub(crate) struct Moody {
+        inner: VecStore,
+        /// `None`: give. `Some(false)`: none free. `Some(true)`: never.
+        pub(crate) refuse: Option<bool>,
+    }
+
+    impl UnitStore for Moody {
+        type Slot = Vec<u8>;
+        type Run = Arc<[u8]>;
+        type Unit = SharedUnit;
+
+        fn acquire(&mut self, len: usize) -> Result<Option<Vec<u8>>> {
+            match self.refuse {
+                None => self.inner.acquire(len),
+                Some(false) => Ok(None),
+                Some(true) => Err(Error::AllocationFailed("too large".into())),
+            }
+        }
+
+        fn bytes(slot: &mut Vec<u8>) -> &mut [u8] {
+            slot
+        }
+
+        fn seal(&mut self, slot: Vec<u8>, len: usize) -> Arc<[u8]> {
+            self.inner.seal(slot, len)
+        }
+
+        fn unit(&mut self, run: &Arc<[u8]>, start: usize, len: usize, m: Metadata) -> SharedUnit {
+            self.inner.unit(run, start, len, m)
+        }
+    }
+}

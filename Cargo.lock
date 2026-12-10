@@ -4836,8 +4836,10 @@ dependencies = [
 name = "parallax-pipeline-media"
 version = "0.13.0"
 dependencies = [
+ "mp4",
  "mpeg2ts-reader",
  "parallax-pipeline-core",
+ "smallvec",
  "tracing",
  "yuv",
 ]

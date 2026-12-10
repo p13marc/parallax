@@ -242,6 +242,22 @@ assert.ok(pictures[0].data instanceof Uint8Array);
 assert.match(px.codecString("h264", pictures[0].data), /^avc1\./);
 assert.equal(units.find((u) => !u.video).codec, "aac");
 
+// --- fragmented MP4 (CMAF): an init segment, then fragments ------------------
+const cmaf = join(fixtures, "fmp4", "h264");
+const fmp4 = new px.FMp4Demuxer();
+const samples = [];
+for (const name of ["init.mp4", "seg0.m4s", "seg1.m4s"]) {
+  samples.push(...fmp4.push(readFileSync(join(cmaf, name))));
+}
+const frames = samples.filter((s) => s.video);
+assert.ok(frames.length > 0 && samples.length > frames.length, "both tracks");
+assert.equal(frames[0].codec, "h264");
+assert.equal(frames[0].keyframe, true);
+assert.equal(typeof frames[0].durationUs, "number");
+assert.match(px.codecString("h264", frames[0].data), /^avc1\./);
+assert.equal(samples.find((s) => !s.video).codec, "aac");
+
 console.log(
-  `parallax-web: ok (${vectors.length} FrameMeta vectors, codec ${codec}, ${units.length} TS access units)`,
+  `parallax-web: ok (${vectors.length} FrameMeta vectors, codec ${codec}, ` +
+    `${units.length} TS access units, ${samples.length} fMP4 samples)`,
 );

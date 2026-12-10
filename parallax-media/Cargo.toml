@@ -25,6 +25,8 @@ parallax-core = { package = "parallax-pipeline-core", version = "0.13.0", path =
 tracing = "0.1"
 yuv = { version = "0.8", optional = true }
 mpeg2ts-reader = { version = "0.18", optional = true }
+mp4 = { version = "0.14", optional = true }
+smallvec = { version = "1", optional = true }
 
 [features]
 # The SIMD colourspace arm (the `yuv` crate). The scalar arm is its twin and
@@ -35,3 +37,5 @@ simd-colorspace = ["dep:yuv"]
 test-util = []
 # The MPEG-TS parser (`ts`), on the `mpeg2ts-reader` crate.
 mpeg-ts = ["dep:mpeg2ts-reader"]
+# The MP4 reader and the fragmented-MP4 parser (`mp4`, `fmp4`), on the `mp4` crate.
+mp4 = ["dep:mp4", "dep:smallvec"]

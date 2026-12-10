@@ -23,6 +23,7 @@ zenoh-ts ── sample ──▶ decodeFrameMeta(attachment)  ─┐
 | `codecString(codec, accessUnit)` | the `VideoDecoderConfig.codec` string; `undefined` until a keyframe's headers arrive; throws for a profile no browser decodes |
 | `isKeyframe(codec, accessUnit)` | whether a decoder can start here, from the bytes |
 | `new TsDemuxer()` → `push(bytes)`, `flush()`, `discontinuity()` | MPEG-TS in, access units out (`TsUnit`: `codec`, `video`, `pid`, `timestampUs`, `decodeTimestampUs`, `keyframe`, `discontinuity`, `data`) — the parser the engine's `tsdemux` runs |
+| `new FMp4Demuxer()` → `push(bytes)`, `discontinuity()` | fragmented MP4 (CMAF) in — init segment first — samples out (`Mp4Unit`: `codec`, `video`, `timestampUs`, `decodeTimestampUs`, `durationUs`, `keyframe`, `discontinuity`, `data`) — the parser the engine's `fmp4demux` runs |
 | `letterbox(sw, sh, dw, dh)` | `[x, y, w, h]`, the same arithmetic the native player uses |
 
 Codec strings are read from the stream itself for every codec the plane

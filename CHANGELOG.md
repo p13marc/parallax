@@ -53,6 +53,30 @@ frame. `parallax-iced` and the player are untouched: they use Iced's wgpu (27).
 Checked on Intel UHD (Vulkan): the import read-back test is exact, and a test
 pattern presents through the GPU backend under a private weston.
 
+### Changed: the MP4 reader and the fragmented-MP4 parser are in the media crate too (#448)
+
+`Mp4Demux` (the file reader: tracks, sample tables, seeking, Annex-B and ADTS
+on the way out) and the box parser inside `FMp4Demux` moved to
+`parallax-pipeline-media` (`parallax_media::mp4`, `::fmp4`, feature `mp4`),
+over the same `UnitStore`. `Mp4DemuxSource` and `FMp4Demux` — the pipeline
+elements — stay in the engine and wrap them.
+
+- `parallax::elements::{Mp4Demux, Mp4Sample}` are type aliases for the reader
+  over `memory::ArenaStore`; `FMp4Demux` keeps its whole public surface.
+- **Breaking**: `Mp4Demux::set_output_budget(b)` is
+  `store_mut().set_budget(b)`; `TrackLabel::to_tags()` is the free function
+  `elements::track_tags(&label)` (the type moved to the core, the tag list
+  did not).
+- `SeekSnap` and `TrackLabel` are defined in the core now
+  (`parallax_core::seek`, `::track`); `parallax::event::SeekSnap` and
+  `parallax::elements::TrackLabel` are the same paths as before.
+- A store that refuses a run is an error from `FMp4Parser::take` (and so
+  from `FMp4Demux::push`), with that run's samples dropped — the same rule
+  `TsDemux` and `PackedAudio` follow. "None free" still loses nothing.
+- `parallax-web` gains `FMp4Demuxer` / `Mp4Unit`. With both container parsers
+  the wasm module is 496 kB (153 kB before #448; the `mp4` crate is most of
+  the difference).
+
 ### Changed: the MPEG-TS parser is in the media crate, and runs in a browser (#448)
 
 `TsDemux` and `PackedAudio` — packets in, access units out — moved to

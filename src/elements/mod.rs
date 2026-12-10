@@ -205,7 +205,7 @@ pub use timing::{
 };
 
 // Demux
-pub use demux::{StreamIdDemux, StreamIdDemuxStats, StreamOutput, TrackLabel};
+pub use demux::{StreamIdDemux, StreamIdDemuxStats, StreamOutput, TrackLabel, track_tags};
 
 #[cfg(feature = "mpeg-ts")]
 pub use demux::PackedAudio;

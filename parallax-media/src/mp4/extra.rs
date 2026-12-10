@@ -476,7 +476,7 @@ impl<R: Seek> Seek for PatchedReader<R> {
 
 /// One reader, two holders: the `mp4` crate, which reads the header through
 /// it and keeps it, and the demuxer, which reads samples through it into
-/// arena slots (#389). The crate gives no way back to a reader it was
+/// the store's slots (#389). The crate gives no way back to a reader it was
 /// handed, so it is handed this.
 ///
 /// The lock is never contended — both holders are inside one `Mp4Demux`,
