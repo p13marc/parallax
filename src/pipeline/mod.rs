@@ -48,6 +48,7 @@ mod builder;
 pub mod bus;
 mod driver;
 mod events;
+mod executor;
 pub mod factory;
 pub mod flow;
 mod graph;
@@ -62,7 +63,6 @@ pub mod sync;
 pub mod tags;
 pub mod tracer;
 pub mod typefind;
-mod unified_executor;
 
 pub use bus::{
     BufferingMode, Bus, BusHandle, BusStream, Message, MessageKind, MessageValue, StreamInfo,
@@ -97,10 +97,10 @@ pub use tracer::{
 pub use typefind::{MediaType, TypeFindProbability, TypeFindRegistry, TypeFindResult};
 // Unified executor (primary API)
 /// Deprecated alias for [`ExecutorConfig`]; there is only one executor now.
-pub use unified_executor::ExecutorConfig as UnifiedExecutorConfig;
+pub use executor::ExecutorConfig as UnifiedExecutorConfig;
 /// Deprecated alias for [`PipelineHandle`]; there is only one executor now.
-pub use unified_executor::PipelineHandle as UnifiedPipelineHandle;
-pub use unified_executor::{Ended, Executor, ExecutorConfig, PipelineHandle, Stopper};
+pub use executor::PipelineHandle as UnifiedPipelineHandle;
+pub use executor::{Ended, Executor, ExecutorConfig, PipelineHandle, Stopper};
 
 // Builder API
 pub use builder::{

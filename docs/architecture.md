@@ -109,7 +109,7 @@ If no intersection exists, behavior follows the `ConverterPolicy`: `Deny` (defau
 
 Negotiation is per-link (first-match, preference-ordered) — not a global constraint solve. Details: [formats.md](formats.md).
 
-### 5. Executor (`src/pipeline/unified_executor.rs`, `rt_scheduler.rs`, `rt_bridge.rs`, `driver.rs`)
+### 5. Executor (`src/pipeline/executor/`, `rt_scheduler.rs`, `rt_bridge.rs`, `driver.rs`)
 
 One executor, two element strategies:
 

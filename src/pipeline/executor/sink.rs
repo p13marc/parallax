@@ -1,0 +1,567 @@
+//! The sink task: consume, pace against the clock, linger at the end, finish.
+
+use super::*;
+
+/// How a sink task turns a presented timestamp into the pipeline's
+/// position, from the Time segment it last saw.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PositionMap {
+    /// Reverse playback (#165): timestamps legitimately decrease.
+    pub(super) reverse: bool,
+    /// [`SegmentEvent::stream_shift`] of that segment.
+    pub(super) shift: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_sink_task(
+    name: String,
+    node_id: NodeId,
+    mut element: Box<DynAsyncElement<'static>>,
+    inputs: Vec<InputBranch>,
+    input_bridges: Vec<Arc<AsyncRtBridge>>,
+    events: EventSender,
+    probe_registry: ProbeRegistry,
+    tracers: TracerRegistry,
+    position: Arc<AtomicU64>,
+    own_epoch: Arc<AtomicU64>,
+    pause_rx: watch::Receiver<bool>,
+    upstream: Option<UpstreamHop>,
+    bus: BusHandle,
+    mut shed: ShedTracker,
+    finish_timeout: Duration,
+    share: TaskGuard,
+) -> JoinHandle<Result<()>> {
+    // Advance the shared last-presented-PTS cell. `max` keeps it monotonic
+    // against decoder reordering; the FlushStop reset is what lets a backwards
+    // seek move it backwards.
+    //
+    // The cell holds **stream time** (#346): the timestamp plus the current
+    // segment's shift, which is zero wherever timestamps are positions in
+    // the content and is not behind an HLS source.
+    fn present(position: &AtomicU64, pts: ClockTime, map: PositionMap) {
+        let Some(pts) = pts.to_option() else { return };
+        let pts =
+            ClockTime::from_nanos((pts.nanos() as i64).saturating_add(map.shift).max(0) as u64);
+        if map.reverse {
+            // Reverse playback (#165): PTS legitimately decrease; max-only
+            // would freeze the reported position at the first frame.
+            position.store(pts.nanos(), Ordering::Release);
+            return;
+        }
+        let _ = position.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur == u64::MAX || pts.nanos() > cur).then_some(pts.nanos())
+        });
+    }
+
+    /// Deliver one in-band event to the sink element, with the probe and
+    /// position bookkeeping the event arms rely on. Shared by the running
+    /// loop and the paused drain, so a flushing seek acts identically in
+    /// both states.
+    ///
+    /// No `flush()` call here: a sink's flush *commits* buffered output (an
+    /// Mp4FileSink finalizes the file) — the element decides what a
+    /// flush-seek means for it.
+    fn deliver_sink_event(
+        element: &mut Box<DynAsyncElement<'static>>,
+        event: Event,
+        probe_registry: &ProbeRegistry,
+        sink_pad: &crate::pipeline::probe::PadRef,
+        position: &AtomicU64,
+        map: &mut PositionMap,
+        answered: &mut u64,
+    ) {
+        // The newest seek whose flush has reached this sink (#391), before
+        // any probe can swallow the event: the ledger asks about the flush
+        // having *arrived*, not about the element having seen it.
+        if let Event::FlushStop(stop) = &event {
+            *answered = (*answered).max(stop.epoch);
+        }
+        match probe_registry.invoke_event(sink_pad, &event, true) {
+            ProbeReturn::Drop | ProbeReturn::Handled => return,
+            _ => {}
+        }
+        match &event {
+            Event::FlushStop(_) => {
+                // Forget the pre-seek position; the Segment that follows
+                // re-anchors it, and `present`'s max() starts fresh there.
+                position.store(u64::MAX, Ordering::Release);
+            }
+            Event::Segment(seg) if seg.format == crate::event::SegmentFormat::Time => {
+                // Reverse playback (#165) starts at the range's top.
+                map.reverse = seg.rate < 0.0;
+                map.shift = seg.stream_shift();
+                let anchor = if map.reverse && seg.stop >= 0 {
+                    seg.stop
+                } else {
+                    seg.start.max(0)
+                };
+                let anchor = anchor.saturating_add(map.shift).max(0) as u64;
+                position.store(anchor, Ordering::Release);
+            }
+            _ => {}
+        }
+        let _ = element.handle_downstream_event(event);
+    }
+
+    let wind_down = share.wind_down();
+    tokio::spawn(reporting(share, async move {
+        let inline_dispatch = element.dispatches_inline();
+        tracing::debug!("sink '{}' started", name);
+        events.send_node_started(&name);
+
+        let sink_pad = crate::pipeline::probe::PadRef::sink(node_id);
+        let mut count: u64 = 0;
+        // #221: which of the seven exits this task took. The two `return`
+        // paths say goodbye where they stand; every `break` records it here
+        // and the tail below does it once.
+        let mut end_reason: Option<EndReason> = None;
+
+        let n_inputs = inputs.len();
+        tracing::debug!("sink '{}': {} inputs", name, n_inputs);
+        if let Some(mut rx) = inputs.into_iter().next() {
+            // Split the hop: tokio recv needs `&mut rx` while the parents
+            // list stays shared with the handler calls.
+            let (mut up_rx, up_parents, up_marker) = match upstream {
+                Some(hop) => (Some(hop.rx), hop.parents, hop.marker),
+                None => (None, Vec::new(), None),
+            };
+            let mut last_seek_epoch: u64 = 0;
+            // Reverse playback (#165) and the stream-time shift (#346), from
+            // the current segment.
+            let mut position_map = PositionMap::default();
+            // #163 phase B: set when this element converts a seek into another
+            // format and forwards it upstream; cleared when the completion is
+            // reported in the format the application asked in.
+            let mut pending_translation: Option<PendingTranslation> = None;
+            // #391: the newest seek epoch whose flush has arrived, and a
+            // message taken while holding the end, to go round again.
+            let mut answered: u64 = 0;
+            let mut replay: Option<Message> = None;
+            // Standard path: read from the link channel
+            loop {
+                wind_down.hold_if_cut().await;
+                // Runtime pause (#156). Gating only the producers leaves the
+                // queued stream ahead of this sink playing out (~2.6 s of
+                // audio on a real pipeline), so the sink holds too: tell the
+                // element once (AlsaSink silences its device), then drain
+                // non-blockingly until resume — stale-epoch buffers drop (a
+                // seek can land while paused), events act immediately (its
+                // FlushStart must silence the device now, not at resume), and
+                // the first fresh buffer is *stashed*, because pause is not
+                // flush: it replays right after resume. Eos/Error end the
+                // hold — a run that has ended stays ended, paused or not.
+                //
+                // A sink parked in `recv()` on an idle channel sees the gate
+                // only with the next message; during playback the channel is
+                // never idle, and an idle sink has nothing to silence.
+                let msg = if let Some(msg) = replay.take() {
+                    Some(msg)
+                } else if *pause_rx.borrow() {
+                    let _ = element.handle_downstream_event(Event::Pause);
+                    let mut stashed: Option<Message> = None;
+                    while *pause_rx.borrow() {
+                        // Upstream events must keep moving while paused — a
+                        // seek lands during pause by design (#71), and since
+                        // #163 its path runs through this sink.
+                        if let Some(rx_up) = up_rx.as_mut() {
+                            while let Ok(event) = rx_up.try_recv() {
+                                let _ = handle_upstream_hop(
+                                    &name,
+                                    &mut element,
+                                    &event,
+                                    &[],
+                                    &sink_pad,
+                                    &probe_registry,
+                                    &own_epoch,
+                                    &bus,
+                                    &up_parents,
+                                    up_marker.as_ref(),
+                                    &mut last_seek_epoch,
+                                    false,
+                                    &mut pending_translation,
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
+                        // A run that has ended stays ended, paused or not.
+                        if matches!(stashed, Some(Message::Eos | Message::Error(_))) {
+                            break;
+                        }
+                        // Holding a fresh buffer: stop draining (its
+                        // successors keep FIFO order in the channel) and
+                        // just wait for resume.
+                        if stashed.is_some() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            continue;
+                        }
+                        match rx.try_recv() {
+                            Ok(Message::Buffer(buffer, epoch)) => {
+                                if rx.is_stale(epoch, &own_epoch) {
+                                    count += 1;
+                                    tracers.notify_drop(&name);
+                                } else {
+                                    stashed = Some(Message::Buffer(buffer, epoch));
+                                }
+                            }
+                            Ok(Message::Event(event)) => {
+                                deliver_sink_event(
+                                    &mut element,
+                                    event,
+                                    &probe_registry,
+                                    &sink_pad,
+                                    &position,
+                                    &mut position_map,
+                                    &mut answered,
+                                );
+                            }
+                            Ok(terminal) => stashed = Some(terminal),
+                            Err(TryRecvError::Empty) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            // Disconnected only fires once the queue is empty
+                            // AND every sender is gone, so buffered messages
+                            // still drain first. The recv below reports the
+                            // close to the normal teardown arm.
+                            Err(TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    let _ = element.handle_downstream_event(Event::Resume);
+                    match stashed {
+                        Some(m) => Some(m),
+                        None => rx.recv().await,
+                    }
+                } else if up_rx.is_some() {
+                    // Upstream events enter the graph here (#163): the sink
+                    // is the dispatch point, offering each event to its
+                    // element and forwarding unhandled ones toward the
+                    // sources. `biased` polls the inbox first so control
+                    // outruns queued data; both receives are cancel-safe, so
+                    // the losing branch simply resumes next iteration.
+                    let incoming = {
+                        let rx_up = up_rx.as_mut().expect("checked above");
+                        tokio::select! {
+                            biased;
+                            ev = rx_up.recv() => Incoming::Upstream(ev),
+                            msg = rx.recv() => Incoming::Data(msg),
+                        }
+                    };
+                    match incoming {
+                        Incoming::Upstream(Some(event)) => {
+                            let _ = handle_upstream_hop(
+                                &name,
+                                &mut element,
+                                &event,
+                                &[],
+                                &sink_pad,
+                                &probe_registry,
+                                &own_epoch,
+                                &bus,
+                                &up_parents,
+                                up_marker.as_ref(),
+                                &mut last_seek_epoch,
+                                false,
+                                &mut pending_translation,
+                                None,
+                            )
+                            .await;
+                            continue;
+                        }
+                        Incoming::Upstream(None) => {
+                            // Inbox closed (handle dropped): stop selecting.
+                            up_rx = None;
+                            continue;
+                        }
+                        Incoming::Data(msg) => msg,
+                    }
+                } else {
+                    rx.recv().await
+                };
+                match msg {
+                    Some(Message::Buffer(buffer, epoch)) => {
+                        count += 1;
+                        tracing::debug!("sink '{}': received buffer {}", name, count);
+                        // Pre-seek data: queued ahead of the flush trio, shed
+                        // at receive speed instead of presented (#157).
+                        if rx.is_stale(epoch, &own_epoch) {
+                            tracers.notify_drop(&name);
+                            continue;
+                        }
+                        match probe_registry.invoke_buffer(&sink_pad, &buffer) {
+                            ProbeReturn::Drop | ProbeReturn::Handled => continue,
+                            _ => {}
+                        }
+                        tracers.notify_buffer(&name, &buffer);
+                        let pts = buffer.metadata().pts;
+                        match guard(
+                            &name,
+                            hybrid_process(&mut element, inline_dispatch, Some(buffer)),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                shed.reset();
+                                tracers.notify_buffer_processed(&name);
+                                present(&position, pts, position_map);
+                            }
+                            // Same rule as the transform arm (gotcha 13): a sink
+                            // that allocates — an encoder-backed sink, a sink
+                            // with its own output arena — sheds the frame
+                            // instead of killing a live pipeline.
+                            Err(Error::PoolExhausted) => {
+                                shed.record(&name, &tracers)?;
+                            }
+                            // #191: a cooperative shutdown request (the user
+                            // closed the display window) is not a failure —
+                            // wind the whole run down and exit clean; the run
+                            // ends EndReason::Eos once the cascade drains.
+                            Err(Error::Shutdown) => {
+                                tracing::info!("sink '{name}': element requested shutdown");
+                                // A cooperative shutdown ends the run as Eos
+                                // (#191), so that is what the goodbye says.
+                                finish_sink(
+                                    &mut element,
+                                    &name,
+                                    EndReason::Eos,
+                                    finish_timeout,
+                                    &bus,
+                                )
+                                .await;
+                                wind_down.begin();
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                let reason =
+                                    EndReason::Error(StreamError::new(name.clone(), e.to_string()));
+                                finish_sink(&mut element, &name, reason, finish_timeout, &bus)
+                                    .await;
+                                events.send_error(e.to_string(), Some(name.clone()));
+                                return Err(e);
+                            }
+                        }
+                        // #184: a sink is the natural QoS origin — poll for
+                        // an event it wants to send upstream. Routed toward
+                        // the sources on the #163 transport; QoS is also
+                        // mirrored onto the bus here, the single point where
+                        // sink-originated traffic surfaces.
+                        while let Some(event) = element.take_upstream_event() {
+                            if let Event::Qos(qos) = &event {
+                                bus.post_qos(qos);
+                            }
+                            if up_parents.is_empty() {
+                                tracing::debug!(
+                                    "sink '{name}': originated {} with no upstream peer",
+                                    event.name()
+                                );
+                            } else {
+                                forward_to_parents(&up_parents, &event, &bus);
+                            }
+                        }
+                    }
+                    Some(Message::Event(event)) => {
+                        deliver_sink_event(
+                            &mut element,
+                            event,
+                            &probe_registry,
+                            &sink_pad,
+                            &position,
+                            &mut position_map,
+                            &mut answered,
+                        );
+                    }
+                    Some(Message::Eos) => {
+                        // #391: a flushing seek this sink sent upstream may
+                        // still come back as a flush — the seek and the end
+                        // passed each other on the way, and the source
+                        // that took the seek is restarting. Until the
+                        // ledger says it will not, this end is not the end.
+                        if let Some(marker) = up_marker.as_ref()
+                            && marker.awaits_flush(answered)
+                        {
+                            tracing::debug!(
+                                "sink '{name}': holding the end of the stream for a seek"
+                            );
+                            let backstop = tokio::time::sleep(HOLD_BACKSTOP);
+                            tokio::pin!(backstop);
+                            let resumed = loop {
+                                let changed = marker.changed();
+                                if !marker.awaits_flush(answered) {
+                                    break None;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    event = next_upstream(&mut up_rx) => match event {
+                                        Some(event) => {
+                                            let _ = handle_upstream_hop(
+                                                &name,
+                                                &mut element,
+                                                &event,
+                                                &[],
+                                                &sink_pad,
+                                                &probe_registry,
+                                                &own_epoch,
+                                                &bus,
+                                                &up_parents,
+                                                up_marker.as_ref(),
+                                                &mut last_seek_epoch,
+                                                false,
+                                                &mut pending_translation,
+                                                None,
+                                            )
+                                            .await;
+                                        }
+                                        None => up_rx = None,
+                                    },
+                                    msg = rx.recv() => match msg {
+                                        Some(Message::Eos) => {}
+                                        // The flush, as a rule: whatever it
+                                        // is, the run goes on with it.
+                                        other => break other,
+                                    },
+                                    () = changed => {}
+                                    () = &mut backstop => {
+                                        bus.post_warning(
+                                            format!(
+                                                "sink '{name}': a seek sent before the end \
+                                                 of the stream was not answered in {}s; ending",
+                                                HOLD_BACKSTOP.as_secs()
+                                            ),
+                                            None,
+                                        );
+                                        break None;
+                                    }
+                                }
+                            };
+                            if let Some(msg) = resumed {
+                                replay = Some(msg);
+                                continue;
+                            }
+                        }
+                        tracing::debug!("sink '{}': EOS after {}", name, count);
+                        // Deliver EOS to the element so sinks with external
+                        // consumers (AppSink) can unblock them.
+                        let _ = element.handle_downstream_event(crate::event::Event::Eos);
+                        end_reason = Some(EndReason::Eos);
+                        break;
+                    }
+                    Some(Message::Error(err)) => {
+                        // The whole point of #85: the consumer learns the
+                        // pipeline *failed*, not that the stream ended.
+                        tracing::error!("sink '{}': upstream failed: {}", name, err);
+                        end_reason = Some(EndReason::Error(err.clone()));
+                        let _ = element.handle_downstream_event(crate::event::Event::Error(err));
+                        break;
+                    }
+                    None => {
+                        // Upstream now sends a terminal message before dropping
+                        // its sender, so a bare close means the pipeline was
+                        // aborted rather than that it ended.
+                        tracing::debug!("sink '{}': channel closed after {}", name, count);
+                        // The in-band event stays `Eos` — `Event` has no
+                        // aborted variant and an AppSink consumer must still
+                        // be released — but `finish()` is told the truth
+                        // (#221), because that is the reason the executor
+                        // itself will record.
+                        let _ = element.handle_downstream_event(crate::event::Event::Eos);
+                        end_reason = Some(EndReason::Aborted);
+                        break;
+                    }
+                }
+            }
+        } else if let Some(bridge) = input_bridges.into_iter().next() {
+            // Bridge path: read from RT→Async bridge. Observability mirrors the
+            // channel path above; it used to be missing here entirely.
+            loop {
+                wind_down.hold_if_cut().await;
+                // Drain all available buffers
+                while let Some(buffer) = bridge.try_pop() {
+                    // The drain never waits, so a cut lands only here.
+                    wind_down.hold_if_cut().await;
+                    count += 1;
+                    match probe_registry.invoke_buffer(&sink_pad, &buffer) {
+                        ProbeReturn::Drop | ProbeReturn::Handled => continue,
+                        _ => {}
+                    }
+                    tracers.notify_buffer(&name, &buffer);
+                    let pts = buffer.metadata().pts;
+                    let result = guard(
+                        &name,
+                        hybrid_process(&mut element, inline_dispatch, Some(buffer)),
+                    )
+                    .await;
+                    tracers.notify_buffer_processed(&name);
+                    match result {
+                        Ok(_) => {
+                            shed.reset();
+                            // RT bridges carry no events, so no segment can
+                            // flip this path into reverse.
+                            present(&position, pts, PositionMap::default());
+                        }
+                        // Mirrors the channel path: arena exhaustion is flow
+                        // control, not failure.
+                        Err(Error::PoolExhausted) => {
+                            shed.record(&name, &tracers)?;
+                        }
+                        // #191: see the channel path.
+                        Err(Error::Shutdown) => {
+                            tracing::info!("sink '{name}': element requested shutdown");
+                            // See the channel path.
+                            finish_sink(&mut element, &name, EndReason::Eos, finish_timeout, &bus)
+                                .await;
+                            wind_down.begin();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let reason =
+                                EndReason::Error(StreamError::new(name.clone(), e.to_string()));
+                            finish_sink(&mut element, &name, reason, finish_timeout, &bus).await;
+                            events.send_error(e.to_string(), Some(name.clone()));
+                            return Err(e);
+                        }
+                    }
+                }
+                // Check if we're done (EOS + empty)
+                if bridge.is_done() {
+                    // Same distinction as the channel path: an RT producer that
+                    // failed left a reason on the bridge, and reporting a clean
+                    // EOS instead would re-hide it for hybrid pipelines.
+                    let event = match bridge.take_error() {
+                        Some(err) => {
+                            tracing::error!("sink '{}': upstream RT failed: {}", name, err);
+                            crate::event::Event::Error(err)
+                        }
+                        None => {
+                            tracing::info!("sink '{}': bridge EOS after {} buffers", name, count);
+                            crate::event::Event::Eos
+                        }
+                    };
+                    end_reason = Some(match &event {
+                        crate::event::Event::Error(err) => EndReason::Error(err.clone()),
+                        _ => EndReason::Eos,
+                    });
+                    let _ = element.handle_downstream_event(event);
+                    break;
+                }
+                // Wait for more data or EOS signal
+                match bridge.data_eventfd().wait_async().await {
+                    Ok(()) => {}
+                    Err(e) => {
+                        tracing::error!("sink '{}': bridge eventfd error: {}", name, e);
+                        end_reason = Some(EndReason::Error(StreamError::new(
+                            name.clone(),
+                            format!("bridge eventfd error: {e}"),
+                        )));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = end_reason {
+            finish_sink(&mut element, &name, reason, finish_timeout, &bus).await;
+        }
+
+        events.send_node_finished(&name, count);
+        Ok(())
+    }))
+}

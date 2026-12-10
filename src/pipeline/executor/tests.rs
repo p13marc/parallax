@@ -1,0 +1,518 @@
+//! The executor's unit tests.
+
+use super::*;
+use crate::buffer::MemoryHandle;
+
+mod segment_tracker {
+    use super::super::SegmentTracker;
+    use crate::clock::ClockTime;
+    use crate::event::SegmentEvent;
+
+    #[test]
+    fn no_segment_means_base_zero() {
+        let t = SegmentTracker::default();
+        assert_eq!(t.accumulated_base(), 0);
+    }
+
+    #[test]
+    fn accumulates_running_time_of_last_pts() {
+        let mut t = SegmentTracker::default();
+        t.installed(&SegmentEvent::new_time(ClockTime::from_nanos(1_000), None));
+        t.observe(ClockTime::from_nanos(4_000));
+        // (4000 - 1000) / 1.0 + 0
+        assert_eq!(t.accumulated_base(), 3_000);
+    }
+
+    #[test]
+    fn nothing_played_falls_back_to_current_base() {
+        let mut t = SegmentTracker::default();
+        t.installed(&SegmentEvent::new_time(ClockTime::from_nanos(0), None).with_base(7_000));
+        // Two queued seeks back to back: the second inherits the
+        // first's base rather than resetting to 0.
+        assert_eq!(t.accumulated_base(), 7_000);
+    }
+
+    #[test]
+    fn rate_scales_the_accumulation() {
+        let mut t = SegmentTracker::default();
+        t.installed(&SegmentEvent::new_time(ClockTime::from_nanos(0), None).with_rate(2.0));
+        t.observe(ClockTime::from_nanos(10_000));
+        // 10_000 elapsed at 2x = 5_000 of running time.
+        assert_eq!(t.accumulated_base(), 5_000);
+    }
+
+    #[test]
+    fn observe_keeps_the_max() {
+        let mut t = SegmentTracker::default();
+        t.installed(&SegmentEvent::new_time(ClockTime::ZERO, None));
+        t.observe(ClockTime::from_nanos(5_000));
+        t.observe(ClockTime::from_nanos(2_000)); // B-frame style regression
+        assert_eq!(t.accumulated_base(), 5_000);
+    }
+
+    #[test]
+    fn bytes_segments_are_ignored() {
+        let mut t = SegmentTracker::default();
+        t.installed(&SegmentEvent::new_bytes(0, None));
+        assert!(t.current.is_none());
+        assert_eq!(t.accumulated_base(), 0);
+    }
+
+    #[test]
+    fn install_resets_last_pts() {
+        let mut t = SegmentTracker::default();
+        t.installed(&SegmentEvent::new_time(ClockTime::ZERO, None));
+        t.observe(ClockTime::from_nanos(9_000));
+        t.installed(&SegmentEvent::new_time(ClockTime::from_nanos(20_000), None).with_base(9_000));
+        // Nothing observed under the new segment yet.
+        assert_eq!(t.accumulated_base(), 9_000);
+    }
+}
+use crate::element::{
+    ConsumeContext, DynAsyncElement, ProduceContext, ProduceResult, Sink, SinkAdapter, Source,
+    SourceAdapter,
+};
+use crate::memory::SharedArena;
+use crate::metadata::Metadata;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn test_arena() -> &'static SharedArena {
+    static ARENA: OnceLock<SharedArena> = OnceLock::new();
+    ARENA.get_or_init(|| SharedArena::new(64, 64).unwrap())
+}
+
+struct CountingSource {
+    count: u64,
+    max: u64,
+}
+
+impl Source for CountingSource {
+    fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+        if self.count >= self.max {
+            return Ok(ProduceResult::Eos);
+        }
+        let arena = test_arena();
+        let slot = arena.acquire().unwrap();
+        let handle = MemoryHandle::new(slot);
+        let buffer = Buffer::new(handle, Metadata::from_sequence(self.count));
+        self.count += 1;
+        Ok(ProduceResult::OwnBuffer(buffer))
+    }
+}
+
+struct CountingSink {
+    received: Arc<AtomicU64>,
+}
+
+impl Sink for CountingSink {
+    fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+        self.received.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn test_executor_config_defaults() {
+    let config = ExecutorConfig::default();
+    assert_eq!(config.scheduling, SchedulingMode::Async);
+    assert_eq!(config.channel_capacity, 16);
+    assert!(config.driver.is_none());
+}
+
+#[test]
+fn test_executor_config_presets() {
+    let config = ExecutorConfig::hybrid();
+    assert_eq!(config.scheduling, SchedulingMode::Hybrid);
+
+    let config = ExecutorConfig::low_latency_audio();
+    assert_eq!(config.scheduling, SchedulingMode::Hybrid);
+    assert!(config.driver.is_some());
+
+    let config = ExecutorConfig::video(60);
+    assert!(config.driver.is_some());
+}
+
+#[tokio::test]
+async fn test_unified_executor() {
+    let mut pipeline = Pipeline::new();
+
+    let src = pipeline.add_node(
+        "src",
+        DynAsyncElement::new_box(SourceAdapter::new(CountingSource { count: 0, max: 5 })),
+    );
+    let received = Arc::new(AtomicU64::new(0));
+    let sink = pipeline.add_node(
+        "sink",
+        DynAsyncElement::new_box(SinkAdapter::new(CountingSink {
+            received: received.clone(),
+        })),
+    );
+    pipeline.link(src, sink).unwrap();
+
+    let executor = Executor::new();
+    executor.run(&mut pipeline).await.unwrap();
+
+    assert_eq!(received.load(Ordering::Relaxed), 5);
+    assert_eq!(pipeline.state(), PipelineState::Running);
+}
+
+#[tokio::test]
+async fn test_unified_executor_with_config() {
+    let mut pipeline = Pipeline::new();
+
+    let src = pipeline.add_node(
+        "src",
+        DynAsyncElement::new_box(SourceAdapter::new(CountingSource { count: 0, max: 3 })),
+    );
+    let received = Arc::new(AtomicU64::new(0));
+    let sink = pipeline.add_node(
+        "sink",
+        DynAsyncElement::new_box(SinkAdapter::new(CountingSink {
+            received: received.clone(),
+        })),
+    );
+    pipeline.link(src, sink).unwrap();
+
+    let config = ExecutorConfig::default().with_channel_capacity(32);
+    let executor = Executor::with_config(config);
+    executor.run(&mut pipeline).await.unwrap();
+
+    assert_eq!(received.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn test_determine_element_strategy_defaults() {
+    let hints = ExecutionHints::default();
+
+    // Default hints -> Async
+    let strategy = determine_element_strategy(&hints);
+    assert_eq!(strategy, ElementStrategy::Async);
+}
+
+#[test]
+fn test_determine_element_strategy_rt_safe() {
+    // RT-safe profile (rt_safe + low latency) -> RealTime
+    let hints = ExecutionHints::rt_safe();
+    let strategy = determine_element_strategy(&hints);
+    assert_eq!(strategy, ElementStrategy::RealTime);
+
+    // RT-safe but normal latency -> Async (RT needs low latency)
+    let hints = ExecutionHints::default().with_rt_safe(true);
+    let strategy = determine_element_strategy(&hints);
+    assert_eq!(strategy, ElementStrategy::Async);
+}
+
+#[test]
+fn test_determine_element_strategy_low_latency() {
+    // Low latency + RT-safe -> RealTime
+    let hints = ExecutionHints::low_latency().with_rt_safe(true);
+    let strategy = determine_element_strategy(&hints);
+    assert_eq!(strategy, ElementStrategy::RealTime);
+
+    // Low latency but NOT RT-safe -> Async
+    let hints = ExecutionHints::low_latency().with_rt_safe(false);
+    let strategy = determine_element_strategy(&hints);
+    assert_eq!(strategy, ElementStrategy::Async);
+}
+
+#[test]
+fn test_determine_element_strategy_io_bound() {
+    let hints = ExecutionHints::io_bound();
+
+    // I/O-bound -> always Async
+    let strategy = determine_element_strategy(&hints);
+    assert_eq!(strategy, ElementStrategy::Async);
+}
+
+#[test]
+fn test_execution_plan_analysis() {
+    let mut pipeline = Pipeline::new();
+
+    // Add a simple source and sink
+    let src = pipeline.add_node(
+        "src",
+        DynAsyncElement::new_box(SourceAdapter::new(CountingSource { count: 0, max: 5 })),
+    );
+    let sink = pipeline.add_node(
+        "sink",
+        DynAsyncElement::new_box(SinkAdapter::new(CountingSink {
+            received: Arc::new(AtomicU64::new(0)),
+        })),
+    );
+    pipeline.link(src, sink).unwrap();
+
+    // Analyze the pipeline
+    let plan = analyze_pipeline(&pipeline);
+
+    // Default elements should be async
+    assert!(!plan.needs_rt);
+    assert_eq!(plan.async_nodes.len(), 2);
+    assert_eq!(plan.rt_nodes.len(), 0);
+}
+
+#[test]
+fn test_executor_config_auto_strategy() {
+    // Default config should have auto_strategy enabled
+    let config = ExecutorConfig::default();
+    assert!(config.auto_strategy);
+
+    // Preset configs should disable auto_strategy
+    let config = ExecutorConfig::async_only();
+    assert!(!config.auto_strategy);
+
+    let config = ExecutorConfig::hybrid();
+    assert!(!config.auto_strategy);
+
+    // without_auto_strategy should disable it
+    let config = ExecutorConfig::default().without_auto_strategy();
+    assert!(!config.auto_strategy);
+}
+
+// ---- ShedTracker ------------------------------------------------------
+
+#[test]
+fn the_warning_ladder_is_powers_of_ten() {
+    let on: Vec<u64> = (0..=1000).filter(|&n| is_power_of_ten(n)).collect();
+    assert_eq!(on, vec![1, 10, 100, 1000]);
+    assert!(!is_power_of_ten(0), "zero sheds is not a shed");
+}
+
+#[test]
+fn shedding_is_not_fatal_by_default() {
+    let tracers = TracerRegistry::new();
+    let mut shed = ShedTracker::new(None);
+    for _ in 0..10_000 {
+        shed.record("t", &tracers)
+            .expect("shedding must never fail by default");
+    }
+    assert_eq!(shed.total, 10_000);
+}
+
+#[test]
+fn shed_fatal_after_fires_on_consecutive_sheds_only() {
+    let tracers = TracerRegistry::new();
+    let mut shed = ShedTracker::new(Some(3));
+
+    assert!(shed.record("t", &tracers).is_ok());
+    assert!(shed.record("t", &tracers).is_ok());
+    // A buffer got through: the burst is over and the count restarts.
+    shed.reset();
+
+    assert!(shed.record("t", &tracers).is_ok());
+    assert!(shed.record("t", &tracers).is_ok());
+    let err = shed
+        .record("t", &tracers)
+        .expect_err("3 in a row should trip the limit");
+    assert!(format!("{err}").contains("shed"), "unhelpful: {err}");
+    assert_eq!(
+        shed.total, 5,
+        "the total counts every shed, not just the run"
+    );
+}
+
+// ---- output_slot_budget ----------------------------------------------
+
+/// A source, and `branches` sinks hanging off its single src pad with the
+/// given per-link capacities.
+fn fan_out(capacities: &[Option<usize>]) -> (Pipeline, NodeId) {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", CountingSource { count: 0, max: 0 });
+    for (i, capacity) in capacities.iter().enumerate() {
+        let sink = pipeline.add_sink(
+            format!("sink{i}"),
+            CountingSink {
+                received: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        pipeline
+            .link_pads_full(src, "src", sink, "sink", LinkPolicy::Block, *capacity)
+            .unwrap();
+    }
+    (pipeline, src)
+}
+
+#[test]
+fn a_sink_gets_no_downstream_capacity() {
+    let (pipeline, src) = fan_out(&[None]);
+    let executor = Executor::new();
+    let sink = pipeline.node_ids().into_iter().find(|&n| n != src).unwrap();
+
+    let budget = executor.output_slot_budget(&pipeline, sink, 0, &HoldSnapshot::default());
+    assert_eq!(budget.downstream_capacity, 0);
+    assert_eq!(budget.in_flight_margin, defaults::IN_FLIGHT_MARGIN);
+}
+
+#[test]
+fn one_link_takes_the_configured_channel_capacity() {
+    let (pipeline, src) = fan_out(&[None]);
+    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(64));
+
+    assert_eq!(
+        executor
+            .output_slot_budget(&pipeline, src, 0, &HoldSnapshot::default())
+            .slots(),
+        64 + defaults::IN_FLIGHT_MARGIN
+    );
+}
+
+#[test]
+fn a_per_link_capacity_override_is_honoured() {
+    let (pipeline, src) = fan_out(&[Some(128)]);
+    let executor = Executor::new();
+
+    assert_eq!(
+        executor
+            .output_slot_budget(&pipeline, src, 0, &HoldSnapshot::default())
+            .slots(),
+        128 + defaults::IN_FLIGHT_MARGIN
+    );
+}
+
+#[test]
+fn fan_out_on_one_pad_takes_the_max_not_the_sum() {
+    // Three branches off the same src pad share each buffer — a clone is a
+    // refcount bump on the same slot — so the deepest link bounds the pad.
+    // Summing would ask for 8 + 64 + 16 = 88 slots for 64 slots of work.
+    let (pipeline, src) = fan_out(&[Some(8), Some(64), Some(16)]);
+    let executor = Executor::new();
+
+    let budget = executor.output_slot_budget(&pipeline, src, 0, &HoldSnapshot::default());
+    assert_eq!(budget.downstream_capacity, 64);
+    assert_eq!(budget.slots(), 64 + defaults::IN_FLIGHT_MARGIN);
+}
+
+#[test]
+fn a_bridged_edge_adds_the_bridge_capacity() {
+    let (pipeline, src) = fan_out(&[Some(8)]);
+    let executor = Executor::new();
+    let bridge_capacity = executor.config.rt.bridge_capacity;
+
+    let budget = executor.output_slot_budget(&pipeline, src, 1, &HoldSnapshot::default());
+    assert_eq!(budget.downstream_capacity, 8 + bridge_capacity);
+}
+
+#[test]
+fn a_retaining_consumer_grows_the_budget_by_its_hold() {
+    // #189: a consumer that keeps buffers past delivery (display queue,
+    // app pull queue) pins that many producer slots on top of the
+    // channel. The snapshot in `Executor::start` fills the map from
+    // `retained_buffers()`; here we hand it in directly.
+    let (pipeline, src) = fan_out(&[Some(8)]);
+    let executor = Executor::new();
+    let sink = pipeline.node_ids().into_iter().find(|&n| n != src).unwrap();
+
+    let holds = HoldSnapshot {
+        retained: HashMap::from([(sink, 5)]),
+        ..Default::default()
+    };
+    let budget = executor.output_slot_budget(&pipeline, src, 0, &holds);
+    assert_eq!(budget.downstream_capacity, 8 + 5);
+}
+
+#[test]
+fn hold_snapshot_reads_the_elements_before_start() {
+    // The end-to-end half: retention and passthrough declarations are
+    // picked up from the nodes, per the same path `Executor::start` uses.
+    struct HoldingSink;
+    impl crate::element::Sink for HoldingSink {
+        fn consume(&mut self, _ctx: &crate::element::ConsumeContext<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn retained_buffers(&self) -> usize {
+            7
+        }
+    }
+    struct Forwarder;
+    impl crate::element::Element for Forwarder {
+        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+            Ok(Some(buffer))
+        }
+        fn passthrough(&self) -> bool {
+            true
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", CountingSource { count: 0, max: 0 });
+    let fwd = pipeline.add_filter("fwd", Forwarder);
+    let sink = pipeline.add_sink("sink", HoldingSink);
+    pipeline
+        .link_pads_full(src, "src", fwd, "sink", LinkPolicy::Block, Some(4))
+        .unwrap();
+    pipeline
+        .link_pads_full(fwd, "src", sink, "sink", LinkPolicy::Block, Some(3))
+        .unwrap();
+
+    let holds = HoldSnapshot::capture(&pipeline);
+    assert_eq!(holds.retained.get(&sink), Some(&7));
+    assert!(holds.passthrough.contains(&fwd));
+
+    let executor = Executor::new();
+    // src's budget accumulates through the passthrough: its own link
+    // (4), the one in fwd's hand, fwd's downstream link (3), and the
+    // sink's retention (7).
+    let budget = executor.output_slot_budget(&pipeline, src, 0, &holds);
+    assert_eq!(budget.downstream_capacity, 4 + 1 + 3 + 7);
+    // fwd itself (were it to allocate) only sees its own downstream.
+    let budget = executor.output_slot_budget(&pipeline, fwd, 0, &holds);
+    assert_eq!(budget.downstream_capacity, 3 + 7);
+}
+
+#[test]
+fn a_passthrough_chain_accumulates_every_hop() {
+    // The audio-tail shape that shed in the field (#189): decoder →
+    // downmix → gain → sink, all passthrough, all default-capacity
+    // links. The decoder's arena must cover every channel in the chain,
+    // and the buffer each forwarder holds while it waits to send (#360).
+    struct Forwarder;
+    impl crate::element::Element for Forwarder {
+        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+            Ok(Some(buffer))
+        }
+        fn passthrough(&self) -> bool {
+            true
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", CountingSource { count: 0, max: 0 });
+    let a = pipeline.add_filter("a", Forwarder);
+    let b = pipeline.add_filter("b", Forwarder);
+    let sink = pipeline.add_sink(
+        "sink",
+        CountingSink {
+            received: Arc::new(AtomicU64::new(0)),
+        },
+    );
+    pipeline
+        .link_pads_full(src, "src", a, "sink", LinkPolicy::Block, Some(4))
+        .unwrap();
+    pipeline
+        .link_pads_full(a, "src", b, "sink", LinkPolicy::Block, Some(4))
+        .unwrap();
+    pipeline
+        .link_pads_full(b, "src", sink, "sink", LinkPolicy::Block, Some(4))
+        .unwrap();
+
+    let holds = HoldSnapshot::capture(&pipeline);
+    let executor = Executor::new();
+    let budget = executor.output_slot_budget(&pipeline, src, 0, &holds);
+    assert_eq!(budget.downstream_capacity, 4 + 1 + 4 + 1 + 4);
+}
+
+#[test]
+fn a_deep_link_outgrows_the_codec_floor() {
+    // The point of the whole exercise: the arena must track the channel, so
+    // a consumer holding a full channel cannot starve the producer.
+    let (pipeline, src) = fan_out(&[None]);
+    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(256));
+
+    let slots = executor
+        .output_slot_budget(&pipeline, src, 0, &HoldSnapshot::default())
+        .resolve(defaults::MIN_OUTPUT_SLOT_COUNT, 4096);
+    assert!(
+        slots > 256,
+        "{slots} slots cannot outlive a 256-deep channel"
+    );
+}

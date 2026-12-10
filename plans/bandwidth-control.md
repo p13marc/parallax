@@ -64,7 +64,7 @@ bandwidth-affecting parameter is frozen at process start**:
 
 The root cause is in Parallax, not ZenSight: **elements are moved out of the graph at
 `Executor::start()`** (`Node::take_element()`, `pipeline/graph.rs:255`, called from
-`unified_executor.rs:680,923`), so `get_element_mut()` returns `None` on a running pipeline.
+`src/pipeline/executor/`), so `get_element_mut()` returns `None` on a running pipeline.
 The only way to touch a live element is an `Arc<Atomic*>` control handle cloned *before*
 start. For codecs, exactly one such handle exists today: `KeyframeHandle`
 (`elements/codec/control.rs:44`).
@@ -151,9 +151,12 @@ degrade gracefully.
    simply not atomic.
 5. **QoS is dead weight.** `Event::Qos` is defined but never emitted in-band and never handled
    by any element (`grep Event::Qos` → zero hits outside the enum). Not a usable feedback path.
-6. **Probes only fire on source src-pads** (`unified_executor.rs:1164` is the only
-   `invoke_buffer` call site); `invoke_event`/`invoke_idle`/`BufferMut` are never invoked. So
-   probes are not a general control channel either.
+6. **Probes only fire on source src-pads** (one `invoke_buffer` call site, in the source
+   task); `invoke_event`/`invoke_idle`/`BufferMut` are never invoked. So probes are not a
+   general control channel either. *(True when this was written, and no longer: buffer
+   probes are called from every task kind — `source.rs`, `sink.rs`, `transform.rs`,
+   `demuxer.rs` and `muxer.rs` under `src/pipeline/executor/` — and `invoke_event` wherever a
+   task emits or forwards an event. `invoke_idle` is still never called.)*
 
 ### 1.4 Consequences for ZenSight's three pipeline shapes
 
