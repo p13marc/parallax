@@ -351,7 +351,7 @@ fn a_silent_track_is_left_out_at_the_end() {
 mod dash {
     use super::*;
     use parallax::converters::PixelFormat;
-    use parallax::element::{Snk, Transform};
+    use parallax::element::Transform;
     use parallax::elements::VideoTestSrc;
     use parallax::elements::codec::{H264Decoder, H264Encoder, H264EncoderConfig};
     use parallax::elements::streaming::{
@@ -390,10 +390,10 @@ mod dash {
 
         let mut pipeline = Pipeline::new();
         let s = pipeline.add_source("src", src);
-        let c = pipeline.add_filter("convert", convert);
-        let e = pipeline.add_filter("enc", encoder);
+        let c = pipeline.add_transform("convert", convert);
+        let e = pipeline.add_transform("enc", encoder);
         let m = pipeline.add_muxer("mux", FMp4Mux::new().with_video());
-        let k = pipeline.add_element("dash", Snk(DashSink::new(config).unwrap()));
+        let k = pipeline.add_sink("dash", DashSink::new(config).unwrap());
         pipeline.link(s, c).unwrap();
         pipeline.link(c, e).unwrap();
         pipeline.link_pads(e, "src", m, "video_0").unwrap();

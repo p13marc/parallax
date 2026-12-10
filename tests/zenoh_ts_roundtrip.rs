@@ -86,7 +86,7 @@ async fn a_transport_stream_published_over_zenoh_demuxes_and_decodes_on_the_far_
     let mut consumer = Pipeline::new();
     let src = consumer.add_async_source("zenoh", source);
     let demux = consumer.add_demuxer("tsdemux", TsDemuxElement::new());
-    let dec = consumer.add_filter("decode", H264Decoder::new().unwrap());
+    let dec = consumer.add_transform("decode", H264Decoder::new().unwrap());
     let out = consumer.add_async_sink("pictures", pictures);
     consumer.link(src, demux).unwrap();
     consumer.link_pads(demux, "video", dec, "sink").unwrap();
@@ -133,11 +133,11 @@ async fn a_transport_stream_published_over_zenoh_demuxes_and_decodes_on_the_far_
             .live(true),
         SharedArena::new(320 * 240 * 3, 16).unwrap(),
     );
-    let convert = producer.add_filter(
+    let convert = producer.add_transform(
         "convert",
         VideoConvertElement::new().with_output_format(PixelFormat::I420),
     );
-    let enc = producer.add_filter("encode", H264Encoder::new(encoder_config).unwrap());
+    let enc = producer.add_transform("encode", H264Encoder::new(encoder_config).unwrap());
     let mux = producer.add_muxer(
         "tsmux",
         TsMuxElement::new(

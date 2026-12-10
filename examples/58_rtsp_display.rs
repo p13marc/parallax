@@ -94,8 +94,8 @@ async fn main() -> Result<()> {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_async_source("rtsp", session);
-    let dec = pipeline.add_filter("decode", H264Decoder::new()?);
-    let cvt = pipeline.add_filter("convert", convert);
+    let dec = pipeline.add_transform("decode", H264Decoder::new()?);
+    let cvt = pipeline.add_transform("convert", convert);
     let sink = pipeline.add_async_sink("display", AutoVideoSink::new().with_title("Parallax RTSP"));
     pipeline.link(src, dec)?;
     pipeline.link(dec, cvt)?;

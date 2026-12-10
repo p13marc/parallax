@@ -166,7 +166,7 @@ pub struct Rav1eEncoder {
     /// Arena for output buffer allocation.
     output: OutputArena,
     /// Packets that are out of rav1e and not yet handed on, oldest first:
-    /// `Element::process` and `Element::flush` each return one per call.
+    /// `transform` hands on one per call, `flush` the rest.
     ready: std::collections::VecDeque<Encoded>,
     /// What each frame sent to the current context said about itself, by
     /// the number rav1e knows it under (#354). A packet is the encoding of
@@ -180,7 +180,7 @@ pub struct Rav1eEncoder {
     /// Frames sent to the current context: the next one's number.
     sent: u64,
     /// Whether frames are coming in with descriptions at all — they are as
-    /// an `Element`, and are not through `VideoEncoder`.
+    /// a `Transform`, and are not through `VideoEncoder`.
     described: bool,
     /// Whether the rav1e context has been flushed.
     flushed: bool,

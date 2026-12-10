@@ -1413,7 +1413,7 @@ impl RtspSession {
 /// ```rust,ignore
 /// let session = RtspSrc::new("rtsp://camera/stream").connect().await?;
 /// let src = pipeline.add_async_source("rtsp", session);
-/// let dec = pipeline.add_filter("dec", H264Decoder::new()?);
+/// let dec = pipeline.add_transform("dec", H264Decoder::new()?);
 /// pipeline.link(src, dec)?;
 /// ```
 impl crate::element::AsyncSource for RtspSession {

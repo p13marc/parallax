@@ -31,10 +31,9 @@ struct Frame {
 
 /// Drive a decoder over the whole fixture, including the EOS drain.
 ///
-/// `Element::process` returns at most one buffer, so a decoder that has
-/// several frames ready hands them over across later calls — and whatever is
-/// still held at the end comes out of `flush`, which is called until it
-/// answers `None`.
+/// The decoder hands over at most one buffer per call, so one that has
+/// several frames ready gives them up across later calls — and whatever is
+/// still held at the end comes out of `flush`, all at once.
 fn drive(mut dec: impl Transform, webm: &[u8]) -> Vec<Frame> {
     let mut demux = MkvDemux::new(Cursor::new(webm.to_vec()))
         .expect("fixture parses")

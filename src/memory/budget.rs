@@ -154,12 +154,12 @@ impl OutputBudget {
 ///     }
 /// }
 ///
-/// impl Element for MyEncoder {
+/// impl Transform for MyEncoder {
 ///     fn set_output_budget(&mut self, budget: OutputBudget) {
 ///         self.output.set_budget(budget);
 ///     }
 ///
-///     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+///     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
 ///         self.output.admit()?;                     // before irreversible work
 ///         let encoded = self.encode(&buffer)?;
 ///         let mut slot = self.output.acquire(encoded.len(), "myencoder")?;

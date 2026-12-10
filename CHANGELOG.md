@@ -76,14 +76,42 @@ between two RT nodes.
 - **Plugin ABI 18**: `AsyncElementDyn::take_pending()` is a new vtable slot.
   Rebuild plugins.
 
+### Removed (breaking): `Element`, `SyncElement` and the `Simple*` generation — one trait family (#452)
+
+There were three ways to write a transform and two to write a source or a
+sink. There is one of each now.
+
+- **`Element` is gone**, with `ElementAdapter`, `BoxedElementAdapter` and the
+  blanket `impl<T: Element> Transform for T`. Write `impl Transform`
+  (`transform` → `Output`); a boxed one is `Box<dyn Transform + Send>`, which
+  `TransformAdapter` takes.
+- **`SyncElement` is gone**, with `SyncElementAdapter` and
+  `AsyncElementDyn::as_sync_element`. The RT thread runs a sync author trait's
+  own body (`dispatches_inline()` / `process_inline`), so an RT-safe element is
+  a `Transform` that says `ExecutionHints::rt_safe()`.
+- **The second generation is gone**: `PipelineElement`, `SimpleSource`,
+  `SimpleSink`, `SimpleTransform`, the `Src`/`Snk`/`Xfm` wrappers,
+  `ProcessOutput`, `PipelineElementAdapter`. Its adapter kept only the first
+  buffer of a multi-buffer answer.
+- **`Pipeline::add_element`, `add_element_auto` and `add_filter` are gone**;
+  so are `PipelineBuilder::then_element*`. Use `add_source` / `add_transform` /
+  `add_sink` and `then`.
+- **`HlsSink` and `DashSink` are `Sink`s** (they were `Element`s that returned
+  nothing): `add_sink`, and `consume(&ConsumeContext)` by hand.
+- **`parallax-pipeline-macros` 0.3.0**: `#[pipeline_element]` defaults to
+  `element_type = "Transform"`; the `"Element"` kind is refused.
+  `define_plugin!` is unchanged; a `create` closure that wrapped its
+  element in `ElementAdapter::new` wraps it in `TransformAdapter::new`.
+- **Plugin ABI 19**: a vtable slot was removed. Rebuild plugins.
+- The prelude no longer exports `Element`.
+
 ### Changed (breaking): every element in the tree is a `Transform` (#452)
 
 Every implementation of `Element` in the library, the player, the tests,
 benches and examples — filters, converters, decoders, encoders, payloaders —
-implements `Transform` instead. (The plugin macros and the example plugin
-follow with the trait's removal.)
-In a pipeline nothing changes: `add_filter`, `add_transform` and the parse
-factory take them as before.
+implements `Transform` instead.
+In a pipeline nothing changes beyond the method name: `add_transform` and the
+parse factory take them as before.
 
 For code that drives one by hand:
 
@@ -98,7 +126,6 @@ For code that drives one by hand:
   `VpxDecoder`, `EncoderElement`, …) hand on one per `transform` and the rest
   at `flush`, as before.
 
-`Element` itself, and what served it, goes in the next change.
 
 ### Added: `Transform` and `AsyncTransform` can say everything `Element` could (#452)
 

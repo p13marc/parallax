@@ -326,7 +326,7 @@ impl Transform for Chunk {
     }
 
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        // For Element trait, we process and return first chunk if available
+        // The first chunk only: the others are dropped (#465).
         let mut chunks = self.process_all(buffer)?;
         if chunks.is_empty() {
             Ok(Output::none())

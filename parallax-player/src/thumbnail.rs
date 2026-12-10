@@ -6,7 +6,7 @@
 //! The issue proposed a second short-lived *pipeline* — `Mp4Demux` → decoder →
 //! `AppSink` → `JpegEncoder` — built and dropped per hover. It is right that
 //! nothing here decodes a frame at T, and wrong that a pipeline is needed:
-//! every video decoder implements [`Element`] directly (#160), and `process`
+//! every video decoder implements [`Transform`] directly (#160), and `transform`
 //! and `flush` are ordinary synchronous methods. Driving a demuxer straight
 //! into a decoder off any graph is already how `tests/mp4_av1_tests.rs`,
 //! `tests/codec_tests.rs` and `benches/media_path.rs` work.

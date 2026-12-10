@@ -45,7 +45,6 @@
 use std::path::PathBuf;
 
 use parallax::converters::PixelFormat;
-use parallax::element::Snk;
 use parallax::elements::VideoTestSrc;
 use parallax::elements::codec::{H264Encoder, H264EncoderConfig};
 use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxTrack};
@@ -108,10 +107,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", src);
-    let convert = pipeline.add_filter("convert", convert);
-    let encoder = pipeline.add_filter("encoder", encoder);
+    let convert = pipeline.add_transform("convert", convert);
+    let encoder = pipeline.add_transform("encoder", encoder);
     let mux = pipeline.add_muxer("tsmux", mux);
-    let sink = pipeline.add_element("hlssink", Snk(HlsSink::new(config)?));
+    let sink = pipeline.add_sink("hlssink", HlsSink::new(config)?);
     pipeline.link(src, convert)?;
     pipeline.link(convert, encoder)?;
     // The muxer's pads are named after its tracks.

@@ -401,7 +401,7 @@ async fn videoconvert_takes_external_frames_directly() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", ExternalTestSrc::new(POOL, FRAMES));
-    let cvt = pipeline.add_filter(
+    let cvt = pipeline.add_transform(
         "convert",
         VideoConvertElement::new().with_output_format(PixelFormat::Bgra),
     );
@@ -462,7 +462,7 @@ async fn videoscale_takes_external_frames_directly() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", ExternalTestSrc::new(POOL, FRAMES));
-    let sc = pipeline.add_filter("scale", scale);
+    let sc = pipeline.add_transform("scale", scale);
     let snk = pipeline.add_sink(
         "sink",
         ReferenceSink {
@@ -525,14 +525,14 @@ async fn passthrough_arms_land_external_input_in_the_arena() {
         // Both are no-ops by configuration: same format in and out, and a
         // target equal to the source geometry.
         let mid = if which == "convert" {
-            pipeline.add_filter(
+            pipeline.add_transform(
                 "mid",
                 VideoConvertElement::new().with_output_format(PixelFormat::I420),
             )
         } else {
             let scale = VideoScale::new();
             scale.control().set_target(TEST_WIDTH, TEST_HEIGHT);
-            pipeline.add_filter("mid", scale)
+            pipeline.add_transform("mid", scale)
         };
         let snk = pipeline.add_sink(
             "sink",

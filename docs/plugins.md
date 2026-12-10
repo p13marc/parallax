@@ -2,7 +2,7 @@
 
 This guide explains how to create plugins for Parallax.
 
-> **Which trait.** The examples here implement `Element`, which is the plugin macros' default `element_type` (they also take `Transform`, `Source` and `Sink`). `Element` is being removed in favour of `Transform` ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)); the default, the macros and these examples move with it. The plugin ABI (`AsyncElementDyn`) is not expected to change.
+> **Which trait.** A transform plugin implements `Transform`, which is the plugin macros' default `element_type` (they also take `Source` and `Sink`).
 
 ## Overview
 
@@ -37,7 +37,7 @@ parallax-pipeline = "0.13"  # lib name is `parallax`: code still writes `use par
 ```rust
 // src/lib.rs
 use parallax::buffer::Buffer;
-use parallax::element::Element;
+use parallax::element::{Output, Transform};
 use parallax::error::Result;
 
 /// A simple element that doubles values
@@ -49,10 +49,10 @@ impl Default for Doubler {
     }
 }
 
-impl Element for Doubler {
-    fn process(&mut self, buffer: Buffer<()>) -> Result<Option<Buffer<()>>> {
+impl Transform for Doubler {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Process the buffer...
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 }
 
@@ -67,10 +67,10 @@ impl Default for Counter {
     }
 }
 
-impl Element for Counter {
-    fn process(&mut self, buffer: Buffer<()>) -> Result<Option<Buffer<()>>> {
+impl Transform for Counter {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count += 1;
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 }
 ```
@@ -78,7 +78,7 @@ impl Element for Counter {
 ### 4. Define the Plugin Descriptor
 
 ```rust
-use parallax::element::{DynAsyncElement, ElementAdapter};
+use parallax::element::{DynAsyncElement, TransformAdapter};
 
 // Element type constants
 const TRANSFORM: i32 = 1;
@@ -94,13 +94,13 @@ parallax::define_plugin! {
             name: "doubler",
             description: "Doubles values in buffers",
             element_type: TRANSFORM,
-            create: || DynAsyncElement::new_box(ElementAdapter::new(Doubler::default())),
+            create: || DynAsyncElement::new_box(TransformAdapter::new(Doubler::default())),
         },
         {
             name: "counter",
             description: "Counts buffers passing through",
             element_type: TRANSFORM,
-            create: || DynAsyncElement::new_box(ElementAdapter::new(Counter::default())),
+            create: || DynAsyncElement::new_box(TransformAdapter::new(Counter::default())),
         },
     ]
 }
@@ -295,20 +295,20 @@ create: || DynAsyncElement::new_box(SinkAdapter::new(MySink::new())),
 ### Transform Elements
 
 ```rust
-use parallax::element::{Element, ElementAdapter};
+use parallax::element::{Output, Transform, TransformAdapter};
 
 pub struct MyTransform {
     // ...
 }
 
-impl Element for MyTransform {
-    fn process(&mut self, buffer: Buffer<()>) -> Result<Option<Buffer<()>>> {
+impl Transform for MyTransform {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Transform buffer...
     }
 }
 
 // In plugin descriptor:
-create: || DynAsyncElement::new_box(ElementAdapter::new(MyTransform::new())),
+create: || DynAsyncElement::new_box(TransformAdapter::new(MyTransform::new())),
 ```
 
 ## Best Practices
@@ -323,7 +323,7 @@ create: || DynAsyncElement::new_box(ElementAdapter::new(MyTransform::new())),
 
 ```rust
 // Good: type-erase through DynAsyncElement::new_box
-create: || DynAsyncElement::new_box(ElementAdapter::new(MyElement::default())),
+create: || DynAsyncElement::new_box(TransformAdapter::new(MyElement::default())),
 
 // The plugin system handles memory correctly:
 // - create() returns a Box that's converted to raw pointer
@@ -333,8 +333,8 @@ create: || DynAsyncElement::new_box(ElementAdapter::new(MyElement::default())),
 ### Error Handling
 
 ```rust
-impl Element for MyElement {
-    fn process(&mut self, buffer: Buffer<()>) -> Result<Option<Buffer<()>>> {
+impl Transform for MyElement {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Use ? for error propagation
         let data = self.parse_data(&buffer)?;
         
@@ -343,7 +343,7 @@ impl Element for MyElement {
             return Err(Error::Element("invalid data".into()));
         }
         
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 }
 ```

@@ -301,7 +301,7 @@ async fn runtime_flush_seek_sheds_the_queued_backlog() {
     let sink = AppSink::with_max_buffers(2);
     let sink_handle = sink.handle();
     let src = pipeline.add_source("src", source);
-    let mid = pipeline.add_filter("mid", PassThrough::new());
+    let mid = pipeline.add_transform("mid", PassThrough::new());
     let snk = pipeline.add_async_sink("snk", sink);
     // The wide queue sits *upstream* of the transform: its 16 stale buffers
     // can only reach the sink after the transform re-checks them, and by then

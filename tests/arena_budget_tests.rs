@@ -188,7 +188,7 @@ async fn a_full_channel_no_longer_exhausts_the_arena() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(frames));
-    let xfm = pipeline.add_filter("xfm", transform);
+    let xfm = pipeline.add_transform("xfm", transform);
     let snk = pipeline.add_sink("sink", sink);
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -264,10 +264,10 @@ async fn a_full_passthrough_chain_does_not_exhaust_the_arena_feeding_it() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(frames));
-    let xfm = pipeline.add_filter("xfm", transform);
-    let downmix = pipeline.add_filter("downmix", Forwarder);
-    let conform = pipeline.add_filter("conform", Forwarder);
-    let volume = pipeline.add_filter("volume", Forwarder);
+    let xfm = pipeline.add_transform("xfm", transform);
+    let downmix = pipeline.add_transform("downmix", Forwarder);
+    let conform = pipeline.add_transform("conform", Forwarder);
+    let volume = pipeline.add_transform("volume", Forwarder);
     let snk = pipeline.add_async_sink(
         "sink",
         PausingSink {
@@ -327,7 +327,7 @@ async fn a_consumer_that_hoards_then_recovers_sheds_but_keeps_running() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(frames));
-    let xfm = pipeline.add_filter("xfm", ArenaTransform::new());
+    let xfm = pipeline.add_transform("xfm", ArenaTransform::new());
     let snk = pipeline.add_sink("sink", sink);
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -365,7 +365,7 @@ async fn a_consumer_that_never_releases_sheds_instead_of_dying() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(200));
-    let xfm = pipeline.add_filter("xfm", ArenaTransform::new());
+    let xfm = pipeline.add_transform("xfm", ArenaTransform::new());
     let snk = pipeline.add_sink("sink", sink);
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -400,7 +400,7 @@ async fn shed_fatal_after_turns_shedding_back_into_a_failure() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(500));
-    let xfm = pipeline.add_filter("xfm", ArenaTransform::new());
+    let xfm = pipeline.add_transform("xfm", ArenaTransform::new());
     let snk = pipeline.add_sink("sink", sink);
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -514,7 +514,7 @@ async fn the_arena_scales_with_the_channel_capacity() {
 
         let mut pipeline = Pipeline::new();
         let src = pipeline.add_source("src", CountingSource::new(4));
-        let xfm = pipeline.add_filter("xfm", transform);
+        let xfm = pipeline.add_transform("xfm", transform);
         let snk = pipeline.add_sink("sink", GatedSink::prompt());
         pipeline.link(src, xfm).unwrap();
         pipeline.link(xfm, snk).unwrap();
@@ -545,7 +545,7 @@ async fn fan_out_sizes_from_the_deepest_branch_not_the_total() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(4));
-    let xfm = pipeline.add_filter("xfm", transform);
+    let xfm = pipeline.add_transform("xfm", transform);
     let a = pipeline.add_sink("a", GatedSink::prompt());
     let b = pipeline.add_sink("b", GatedSink::prompt());
     pipeline.link(src, xfm).unwrap();
@@ -581,7 +581,7 @@ async fn an_explicit_slot_count_overrides_the_budget() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(4));
-    let xfm = pipeline.add_filter("xfm", transform);
+    let xfm = pipeline.add_transform("xfm", transform);
     let snk = pipeline.add_sink("sink", GatedSink::prompt());
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -815,7 +815,7 @@ impl Transform for GrowingTransform {
 async fn run_growing(grow: bool) -> Result<()> {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(8));
-    let xfm = pipeline.add_filter("xfm", GrowingTransform::new(grow));
+    let xfm = pipeline.add_transform("xfm", GrowingTransform::new(grow));
     let snk = pipeline.add_sink("sink", GatedSink::prompt());
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();

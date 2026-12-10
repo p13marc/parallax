@@ -111,8 +111,8 @@ async fn bitrate_and_resolution_change_on_a_running_pipeline() {
 
     let mut pipeline = Pipeline::new();
     let s = pipeline.add_source("src", src);
-    let sc = pipeline.add_filter("scale", scaler);
-    let e = pipeline.add_filter("enc", encoder);
+    let sc = pipeline.add_transform("scale", scaler);
+    let e = pipeline.add_transform("enc", encoder);
     let k = pipeline.add_async_sink("sink", sink);
     pipeline.link(s, sc).unwrap();
     pipeline.link(sc, e).unwrap();
@@ -213,8 +213,8 @@ async fn resolution_can_be_lowered_and_restored_while_running() {
 
     let mut pipeline = Pipeline::new();
     let s = pipeline.add_source("src", src);
-    let sc = pipeline.add_filter("scale", scaler);
-    let e = pipeline.add_filter("enc", encoder);
+    let sc = pipeline.add_transform("scale", scaler);
+    let e = pipeline.add_transform("enc", encoder);
     let k = pipeline.add_async_sink("sink", sink);
     pipeline.link(s, sc).unwrap();
     pipeline.link(sc, e).unwrap();
@@ -276,7 +276,7 @@ async fn run_with_change(
 
     let mut pipeline = Pipeline::new();
     let s = pipeline.add_source("src", src);
-    let e = pipeline.add_filter("enc", encoder);
+    let e = pipeline.add_transform("enc", encoder);
     let k = pipeline.add_async_sink("sink", sink);
     pipeline.link(s, e).unwrap();
     pipeline.link(e, k).unwrap();
@@ -419,7 +419,7 @@ async fn encoder_stats_are_readable_on_a_running_pipeline() {
 
     let mut pipeline = Pipeline::new();
     let s = pipeline.add_source("src", src);
-    let e = pipeline.add_filter("enc", encoder);
+    let e = pipeline.add_transform("enc", encoder);
     let k = pipeline.add_async_sink("sink", sink);
     pipeline.link(s, e).unwrap();
     pipeline.link(e, k).unwrap();
@@ -501,7 +501,7 @@ async fn a_mid_flight_bitrate_change_moves_the_reported_bitrate() {
 
     let mut pipeline = Pipeline::new();
     let s = pipeline.add_source("src", src);
-    let e = pipeline.add_filter("enc", encoder);
+    let e = pipeline.add_transform("enc", encoder);
     let k = pipeline.add_async_sink("sink", sink);
     pipeline.link(s, e).unwrap();
     pipeline.link(e, k).unwrap();
@@ -578,7 +578,7 @@ async fn the_encode_latency_distribution_fills_in_on_a_running_pipeline() {
 
     let mut pipeline = Pipeline::new();
     let s = pipeline.add_source("src", src);
-    let e = pipeline.add_filter("enc", encoder);
+    let e = pipeline.add_transform("enc", encoder);
     let k = pipeline.add_async_sink("sink", sink);
     pipeline.link(s, e).unwrap();
     pipeline.link(e, k).unwrap();

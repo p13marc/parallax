@@ -1030,7 +1030,7 @@ fn contains_idr(data: &[u8]) -> bool {
     crate::codec::annexb::has_idr(data)
 }
 
-/// Element trait implementation for H264Encoder.
+/// `Transform` implementation for H264Encoder.
 impl Transform for H264Encoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
@@ -1329,7 +1329,7 @@ pub struct H264Decoder {
     /// stamp a frame with is the one with the smallest PTS still in flight,
     /// which degenerates to plain FIFO for a stream without B-frames.
     pending: InFlight,
-    /// Frames drained by [`Element::flush`], handed out one per call.
+    /// Frames drained at end of stream, handed out one per call.
     ///
     /// `None` outside a drain; `Some(remaining)` while one is being handed
     /// out. Reset once empty, so each flush *cycle* (a seek's FlushStart, the
@@ -1396,7 +1396,7 @@ impl H264Decoder {
     /// reordering, and a mid-stream force-flush corrupts the decoder's
     /// NAL bookkeeping — openh264 then fails with dsOutOfMemory a few
     /// AUs later (reproduced on H.264 Main WEB-DL streams). Delayed
-    /// frames drain through `Element::flush` at EOS instead.
+    /// frames drain through `Transform::flush` at EOS instead.
     fn build_decoder() -> Result<Decoder> {
         let config = openh264::decoder::DecoderConfig::new()
             .flush_after_decode(openh264::decoder::Flush::NoFlush);
@@ -1542,7 +1542,7 @@ impl H264Decoder {
     /// Decode H.264 NAL units into an owned frame.
     ///
     /// Internal since #160: the hot path writes planes straight into arena
-    /// slots (#149) and external callers go through `Element::process`, so
+    /// slots (#149) and external callers go through `Transform::transform`, so
     /// the owned-`DecodedFrame` surface survives only for in-module tests.
     #[cfg(test)]
     fn decode(&mut self, nal_data: &[u8]) -> Result<Option<DecodedFrame>> {
@@ -1565,7 +1565,7 @@ impl H264Decoder {
     /// Drain openh264's remaining pictures into owned frames.
     ///
     /// The private EOS-drain half of the old public `flush()` (#160):
-    /// `Element::flush` is the outside surface.
+    /// `Transform::flush` is the outside surface.
     fn drain_remaining(&mut self) -> Result<Vec<DecodedFrame>> {
         let frames = self
             .decoder
@@ -1599,7 +1599,7 @@ impl std::fmt::Debug for H264Decoder {
     }
 }
 
-/// Element trait implementation for H264Decoder.
+/// `Transform` implementation for H264Decoder.
 impl Transform for H264Decoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);

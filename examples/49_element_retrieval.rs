@@ -156,7 +156,7 @@ fn main() -> Result<()> {
 
     // Add elements with explicit names (returns NodeId for linking)
     let src = pipeline.add_source("my_source", FileSrc::new("data.bin"));
-    let filter = pipeline.add_filter("my_filter", PassThrough::new());
+    let filter = pipeline.add_transform("my_filter", PassThrough::new());
     let sink = pipeline.add_sink("my_sink", NullSink::new());
 
     // Link them using NodeIds

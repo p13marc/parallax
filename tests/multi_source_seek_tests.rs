@@ -453,7 +453,7 @@ fn fan_in_into_a_non_muxer_is_rejected() {
             stream_id: 2,
         },
     );
-    let f = p.add_filter("f", PassThrough::new());
+    let f = p.add_transform("f", PassThrough::new());
     p.link(a, f).unwrap();
     assert!(p.link(b, f).is_err());
 

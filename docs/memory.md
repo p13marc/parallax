@@ -185,12 +185,12 @@ impl MyEncoder {
     }
 }
 
-impl Element for MyEncoder {
+impl Transform for MyEncoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);      // stored; the arena is built lazily
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.output.admit()?;                // before irreversible work
         let encoded = self.encode(&buffer)?;
         let mut slot = self.output.acquire(encoded.len(), "myencoder")?;
@@ -213,9 +213,9 @@ The surface, and when to reach for each:
 Every slot is 64-byte aligned — `SharedArena::new` asks for a cache line, which
 also satisfies `MemoryLayout::{SSE, AVX, AVX512}`. Nothing needs `new_avx`.
 
-`set_output_budget` is on `Element`, `Transform`, `AsyncTransform`, `Source`,
-`AsyncSource`, `Muxer`, `Demuxer`, `SyncElement`, `PipelineElement` and the three
-`Simple*` traits — every kind of element that can emit a buffer.
+`set_output_budget` is on `Transform`, `AsyncTransform`, `Source`,
+`AsyncSource`, `Muxer` and `Demuxer` — every kind of element that can emit a
+buffer.
 
 The invariant is `slots ≥ max(downstream link capacity) + IN_FLIGHT_MARGIN`.
 Per src pad it is the **maximum** over that pad's links, not the sum: fan-out

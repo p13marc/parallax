@@ -156,7 +156,7 @@ async fn test_pts_preservation_through_transform() {
         "src",
         TimestampedSource::new(5, 40_000_000), // 40ms in nanoseconds
     );
-    let transform = pipeline.add_filter("transform", PtsPassthroughTransform);
+    let transform = pipeline.add_transform("transform", PtsPassthroughTransform);
     let sink = pipeline.add_sink("sink", PtsRecordingSink::new(received_pts.clone()));
 
     pipeline.link(src, transform).unwrap();
@@ -190,9 +190,9 @@ async fn test_pts_preservation_through_chain() {
         "src",
         TimestampedSource::new(3, 100_000_000), // 100ms
     );
-    let t1 = pipeline.add_filter("t1", PtsPassthroughTransform);
-    let t2 = pipeline.add_filter("t2", PtsPassthroughTransform);
-    let t3 = pipeline.add_filter("t3", PtsPassthroughTransform);
+    let t1 = pipeline.add_transform("t1", PtsPassthroughTransform);
+    let t2 = pipeline.add_transform("t2", PtsPassthroughTransform);
+    let t3 = pipeline.add_transform("t3", PtsPassthroughTransform);
     let sink = pipeline.add_sink("sink", PtsRecordingSink::new(received_pts.clone()));
 
     pipeline.link(src, t1).unwrap();

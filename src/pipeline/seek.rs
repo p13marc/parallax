@@ -3,7 +3,7 @@
 //! # The two surfaces
 //!
 //! **Element authors** declare seek support on the trait they implement —
-//! [`Source`], [`Demuxer`] and [`SimpleSource`] each carry optional
+//! [`Source`] and [`Demuxer`] each carry optional
 //! `is_seekable()` / `query_position()` / `query_duration()` methods plus
 //! `handle_upstream_event` for the actual reposition. Declaring
 //! `is_seekable() == true` is what makes seeks reach the element at all.
@@ -50,7 +50,6 @@
 //!
 //! [`Source`]: crate::element::Source
 //! [`Demuxer`]: crate::element::Demuxer
-//! [`SimpleSource`]: crate::element::SimpleSource
 //! [`PipelineHandle`]: crate::pipeline::PipelineHandle
 
 use crate::event::SegmentFormat;

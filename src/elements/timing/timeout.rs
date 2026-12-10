@@ -276,7 +276,7 @@ pub struct DebounceStats {
 /// ```rust,ignore
 /// let throttle = Throttle::rate(30.0);
 /// let rate = throttle.control();      // BEFORE start
-/// pipeline.add_filter("rate", throttle);
+/// pipeline.add_transform("rate", throttle);
 /// let handle = executor.start(&mut pipeline)?;
 ///
 /// rate.set_rate(10.0);   // drop to 10 fps

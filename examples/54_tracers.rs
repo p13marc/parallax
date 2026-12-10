@@ -29,7 +29,7 @@ async fn main() -> parallax::error::Result<()> {
     let mut pipeline = Pipeline::new();
 
     let src = pipeline.add_source("src", NullSource::new(100));
-    let xfm = pipeline.add_filter("transform", PassThrough::new());
+    let xfm = pipeline.add_transform("transform", PassThrough::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, xfm)?;
     pipeline.link(xfm, sink)?;

@@ -12,7 +12,7 @@ async fn test_queue2_stream_mode_pipeline() {
 
     let src = pipeline.add_source("src", NullSource::new(20));
     let queue = Queue2::stream(4096).with_watermarks(10, 90);
-    let q = pipeline.add_filter("queue2", queue);
+    let q = pipeline.add_transform("queue2", queue);
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, q).unwrap();
@@ -29,7 +29,7 @@ async fn test_queue2_buffering_messages() {
 
     let src = pipeline.add_source("src", NullSource::new(10));
     let queue = Queue2::stream(4096).with_watermarks(10, 90);
-    let q = pipeline.add_filter("queue2", queue);
+    let q = pipeline.add_transform("queue2", queue);
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, q).unwrap();

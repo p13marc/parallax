@@ -33,7 +33,7 @@
 //!
 //! // Add elements
 //! let src = pipeline.add_source("src", FileSrc::new("input.bin"));
-//! let filter = pipeline.add_element("filter", PassThrough::new());
+//! let filter = pipeline.add_transform("filter", PassThrough::new());
 //! let sink = pipeline.add_sink("sink", ConsoleSink::new());
 //!
 //! // Link them

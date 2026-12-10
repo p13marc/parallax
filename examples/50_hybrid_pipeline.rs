@@ -172,7 +172,7 @@ async fn main() -> Result<()> {
             max: num_buffers,
         },
     );
-    let gain = pipeline.add_filter(
+    let gain = pipeline.add_transform(
         "rt_gain",
         RtGain {
             factor: gain_factor,

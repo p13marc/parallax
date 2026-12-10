@@ -1,6 +1,6 @@
 //! VA-API hardware video decode (#193).
 //!
-//! Implements [`Element`] directly, per the #160 codec-surface rule: a
+//! Implements [`Transform`] directly, per the #160 codec-surface rule: a
 //! wrapper cannot carry the input access unit's PTS and metadata through to
 //! the frame it becomes, and that is the whole job of a decoder element.
 //!

@@ -49,7 +49,7 @@ impl Sink for LatentSink {
 async fn linear_pipeline_sums_declared_latency() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(5));
-    let mid = pipeline.add_filter("mid", Latent(100));
+    let mid = pipeline.add_transform("mid", Latent(100));
     let snk = pipeline.add_sink("snk", LatentSink(40));
     pipeline.link(src, mid).unwrap();
     pipeline.link(mid, snk).unwrap();
@@ -82,8 +82,8 @@ async fn linear_pipeline_sums_declared_latency() {
 async fn diamond_reports_the_worst_path() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(5));
-    let slow = pipeline.add_filter("slow", Latent(100));
-    let fast = pipeline.add_filter("fast", Latent(30));
+    let slow = pipeline.add_transform("slow", Latent(100));
+    let fast = pipeline.add_transform("fast", Latent(30));
     let snk_a = pipeline.add_sink("snk_a", NullSink::new());
     let snk_b = pipeline.add_sink("snk_b", NullSink::new());
     pipeline.link(src, slow).unwrap();

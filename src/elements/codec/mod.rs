@@ -137,7 +137,7 @@ pub use audio_traits::{
 
 // Video element wrappers.
 //
-// Video decoders implement `Element` directly (h264/dav1d/vpx) — a wrapper
+// Video decoders implement `Transform` directly (h264/dav1d/vpx) — a wrapper
 // trait cannot carry input metadata/PTS through, which is why every real
 // decoder bypassed the old `DecoderElement` (deleted, #160). Encoders keep
 // the `VideoEncoder` + `EncoderElement` split.
@@ -145,7 +145,7 @@ mod encoder_element;
 pub use encoder_element::EncoderElement;
 
 // VA-API hardware decode (#193). Unlike the Vulkan wrappers below this
-// implements `Element` directly, per the #160 codec-surface rule.
+// implements `Transform` directly, per the #160 codec-surface rule.
 #[cfg(feature = "vaapi")]
 mod vaapi;
 #[cfg(feature = "vaapi")]

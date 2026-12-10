@@ -43,7 +43,7 @@ pub trait TypedSink: Send {
 
 /// A typed transform element that converts `Input` to `Output`.
 ///
-/// This trait is the typed counterpart to [`crate::element::Element`].
+/// This trait is the typed counterpart to [`crate::element::Transform`].
 /// Both input and output types are known at compile time.
 pub trait TypedTransform: Send {
     /// The type of data this transform accepts.

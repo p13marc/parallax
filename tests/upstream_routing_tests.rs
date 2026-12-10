@@ -784,7 +784,7 @@ async fn force_key_unit_travels_from_sink_toward_the_source() {
     let appsrc = AppSrc::with_max_buffers(32);
     let src_handle = appsrc.handle();
     let src = pipeline.add_source("src", appsrc);
-    let xfm = pipeline.add_filter("mid", PassThrough::new());
+    let xfm = pipeline.add_transform("mid", PassThrough::new());
     let snk = pipeline.add_async_sink("keyframe_sink", KeyframeRequestingSink::new());
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -836,7 +836,7 @@ async fn qos_travels_from_sink_to_source_and_bus() {
     let appsrc = AppSrc::with_max_buffers(32);
     let src_handle = appsrc.handle();
     let src = pipeline.add_source("src", appsrc);
-    let xfm = pipeline.add_filter("mid", PassThrough::new());
+    let xfm = pipeline.add_transform("mid", PassThrough::new());
     let snk = pipeline.add_async_sink("qos_sink", QosReportingSink::new(3));
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -918,7 +918,7 @@ async fn throttle_degrades_on_qos_underflow() {
     let src = pipeline.add_source("src", appsrc);
     let throttle = Throttle::from_millis(1);
     let control = throttle.control();
-    let thr = pipeline.add_filter("throttle", throttle);
+    let thr = pipeline.add_transform("throttle", throttle);
     let snk = pipeline.add_async_sink("qos_sink", QosReportingSink::new(2));
     pipeline.link(src, thr).unwrap();
     pipeline.link(thr, snk).unwrap();

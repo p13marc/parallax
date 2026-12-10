@@ -48,10 +48,10 @@ async fn main() -> Result<()> {
 
     // PNG encoder. No dimensions and no colour type: it reads both from each
     // buffer's metadata, which VideoTestSrc stamps.
-    let encoder = pipeline.add_filter("png_enc", PngEncoder::new());
+    let encoder = pipeline.add_transform("png_enc", PngEncoder::new());
 
     // PNG decoder
-    let decoder = pipeline.add_filter("png_dec", PngDecoder::new());
+    let decoder = pipeline.add_transform("png_dec", PngDecoder::new());
 
     // Sink
     let sink = pipeline.add_sink("sink", ImageSink { count: 0 });

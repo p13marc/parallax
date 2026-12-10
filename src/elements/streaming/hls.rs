@@ -36,7 +36,7 @@
 //! };
 //!
 //! let sink = HlsSink::new(config)?;
-//! pipeline.add_node("hls", Snk(sink));
+//! pipeline.add_sink("hls", sink);
 //! ```
 
 use std::collections::VecDeque;
@@ -45,8 +45,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter};
-use crate::buffer::Buffer;
-use crate::element::{ExecutionHints, SimpleSink};
+use crate::element::{ConsumeContext, ExecutionHints, Sink};
 use crate::error::{Error, Result};
 
 /// HLS output sink configuration.
@@ -485,8 +484,9 @@ impl HlsSink {
     }
 }
 
-impl SimpleSink for HlsSink {
-    fn consume(&mut self, buffer: &Buffer) -> Result<()> {
+impl Sink for HlsSink {
+    fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
+        let buffer = ctx.buffer();
         let data = buffer.as_bytes();
         // An unstamped buffer is where the last one was: it belongs to the
         // segment being written and moves nothing — in particular it is not
@@ -561,7 +561,7 @@ impl SimpleSink for HlsSink {
     }
 }
 
-/// Last-resort finalization; the real one is [`SimpleSink::finish`] (#221).
+/// Last-resort finalization; the real one is [`Sink::finish`] (#221).
 /// `abort()` runs no hook, and `finalize` is idempotent.
 impl Drop for HlsSink {
     fn drop(&mut self) {
@@ -602,6 +602,7 @@ pub struct HlsStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::Buffer;
 
     #[test]
     fn test_config_default() {
@@ -795,8 +796,11 @@ mod tests {
                 metadata = first(metadata);
             }
             let slot = arena.acquire().unwrap();
-            sink.consume(&Buffer::new(MemoryHandle::with_len(slot, 64), metadata))
-                .unwrap();
+            sink.consume(&ConsumeContext::new(&Buffer::new(
+                MemoryHandle::with_len(slot, 64),
+                metadata,
+            )))
+            .unwrap();
             arena.reclaim();
         }
     }
@@ -918,8 +922,11 @@ mod tests {
         let unstamped = |sink: &mut HlsSink| {
             let slot = arena.acquire().unwrap();
             let metadata = Metadata::new().with_pts(ClockTime::NONE);
-            sink.consume(&Buffer::new(MemoryHandle::with_len(slot, 64), metadata))
-                .unwrap();
+            sink.consume(&ConsumeContext::new(&Buffer::new(
+                MemoryHandle::with_len(slot, 64),
+                metadata,
+            )))
+            .unwrap();
             arena.reclaim();
         };
         // An hour in, so that "zero" would be far behind.

@@ -152,7 +152,7 @@ fn start_rig(initial_bytes: u64, total: u64) -> Rig {
     );
     let queue = Queue2::download(temp.path(), Some(total));
     let ranges = queue.control();
-    let q = pipeline.add_filter("queue2", queue);
+    let q = pipeline.add_transform("queue2", queue);
     let appsink = AppSink::with_max_buffers(4);
     let sink = appsink.handle();
     let snk = pipeline.add_async_sink("sink", appsink);
@@ -342,7 +342,7 @@ async fn filesrc_through_queue2_reports_ranges_and_progress() {
     );
     let queue = Queue2::download(download.path(), Some(8192));
     let ranges = queue.control();
-    let q = pipeline.add_filter("queue2", queue);
+    let q = pipeline.add_transform("queue2", queue);
     let appsink = AppSink::new();
     let sink = appsink.handle();
     let snk = pipeline.add_async_sink("sink", appsink);
@@ -379,7 +379,7 @@ async fn filesrc_through_queue2_reports_ranges_and_progress() {
 }
 
 /// The adapter fix, end-to-end: a source-handled flushing seek travels back
-/// down through an `add_filter`-wrapped stream-mode Queue2, whose FlushStart
+/// down through a stream-mode Queue2 behind its adapter, whose FlushStart
 /// handling (ring drop + re-entering buffering) now actually runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flush_from_upstream_reaches_queue2_through_the_adapter() {
@@ -397,7 +397,7 @@ async fn a_flush_from_upstream_reaches_queue2_through_the_adapter() {
     );
     // Tiny stream-mode queue: fills to 100% immediately, so the post-flush
     // re-entry into buffering is observable as a percent drop.
-    let q = pipeline.add_filter("queue2", Queue2::stream(256));
+    let q = pipeline.add_transform("queue2", Queue2::stream(256));
     let appsink = AppSink::with_max_buffers(4);
     let sink = appsink.handle();
     let snk = pipeline.add_async_sink("sink", appsink);

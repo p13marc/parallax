@@ -5,7 +5,7 @@
 //! - `counter`: A transform element that counts buffers passing through
 
 use parallax::buffer::Buffer;
-use parallax::element::{DynAsyncElement, Element, ElementAdapter};
+use parallax::element::{DynAsyncElement, Output, Transform, TransformAdapter};
 use parallax::error::Result;
 
 /// A transform element that doubles each byte value in a buffer.
@@ -17,12 +17,12 @@ impl Default for Doubler {
     }
 }
 
-impl Element for Doubler {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for Doubler {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // For this example, we just pass through since modifying
         // the buffer would require allocation. In a real plugin,
         // you might allocate a new buffer with doubled values.
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 }
 
@@ -32,10 +32,10 @@ pub struct Counter {
     count: u64,
 }
 
-impl Element for Counter {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for Counter {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count += 1;
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 }
 
@@ -60,13 +60,13 @@ parallax::define_plugin! {
             name: "doubler",
             description: "Doubles byte values in buffers",
             element_type: TRANSFORM,
-            create: || DynAsyncElement::new_box(ElementAdapter::new(Doubler)),
+            create: || DynAsyncElement::new_box(TransformAdapter::new(Doubler)),
         },
         {
             name: "counter",
             description: "Counts buffers passing through",
             element_type: TRANSFORM,
-            create: || DynAsyncElement::new_box(ElementAdapter::new(Counter::default())),
+            create: || DynAsyncElement::new_box(TransformAdapter::new(Counter::default())),
         },
     ]
 }

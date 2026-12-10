@@ -74,7 +74,7 @@ async fn test_multiple_tracers() {
 fn test_pipeline_stats_snapshot() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let filter = pipeline.add_filter("filter", parallax::elements::PassThrough::new());
+    let filter = pipeline.add_transform("filter", parallax::elements::PassThrough::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, filter).unwrap();
     pipeline.link(filter, sink).unwrap();
@@ -127,7 +127,7 @@ async fn a_transform_appears_in_the_latency_report() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(50));
-    let filter = pipeline.add_filter("filter", PassThrough::new());
+    let filter = pipeline.add_transform("filter", PassThrough::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, filter).unwrap();
     pipeline.link(filter, sink).unwrap();
@@ -229,7 +229,7 @@ async fn a_transform_appears_in_the_framerate_report() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(50));
-    let filter = pipeline.add_filter("filter", PassThrough::new());
+    let filter = pipeline.add_transform("filter", PassThrough::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, filter).unwrap();
     pipeline.link(filter, sink).unwrap();

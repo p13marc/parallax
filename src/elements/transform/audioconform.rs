@@ -15,7 +15,7 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 /// ```rust,ignore
 /// // Whatever the decoder turns out to produce, the device gets 48 kHz stereo.
 /// let target = AudioFormat::new(48_000, 2, SampleFormat::F32);
-/// let conform = pipeline.add_filter("conform", AudioConform::new(target));
+/// let conform = pipeline.add_transform("conform", AudioConform::new(target));
 /// pipeline.link(decoder, conform)?;
 /// pipeline.link(conform, alsa_sink)?;
 /// ```

@@ -15,8 +15,7 @@
 //! Note: Not all V4L2 devices support DMA-BUF export. If your device doesn't
 //! support it, you'll see an error during pipeline setup.
 
-use parallax::buffer::Buffer;
-use parallax::element::{SimpleSink, Snk, Source};
+use parallax::element::{ConsumeContext, Sink, Source};
 use parallax::elements::device::{V4l2Config, V4l2Src, enumerate_video_devices};
 use parallax::error::Result;
 use parallax::format::Caps;
@@ -46,8 +45,9 @@ impl GpuPreferredSink {
     }
 }
 
-impl SimpleSink for GpuPreferredSink {
-    fn consume(&mut self, buffer: &Buffer) -> Result<()> {
+impl Sink for GpuPreferredSink {
+    fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
+        let buffer = ctx.buffer();
         let frame_num = self.frames_received.fetch_add(1, Ordering::Relaxed) + 1;
 
         // Check memory type
@@ -167,7 +167,7 @@ async fn main() -> Result<()> {
     let mut pipeline = Pipeline::new();
 
     let src_node = pipeline.add_source("camera", camera);
-    let sink_node = pipeline.add_element("gpu_sink", Snk(sink));
+    let sink_node = pipeline.add_sink("gpu_sink", sink);
     pipeline.link(src_node, sink_node)?;
 
     println!("\n--- Pipeline Negotiation ---");

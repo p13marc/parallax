@@ -794,7 +794,7 @@ pub(crate) mod fixture {
     use parallax::clock::ClockTime;
     use parallax::codec::adts::AdtsConfig;
     use parallax::converters::PixelFormat;
-    use parallax::element::{ProduceContext, ProduceResult, Snk, Source};
+    use parallax::element::{ProduceContext, ProduceResult, Source};
     use parallax::elements::VideoTestSrc;
     use parallax::elements::codec::{H264Encoder, H264EncoderConfig};
     use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxTrack};
@@ -883,13 +883,13 @@ pub(crate) mod fixture {
                 .with_framerate(FPS, 1)
                 .with_num_frames(seconds * u64::from(FPS)),
         );
-        let convert = pipeline.add_filter(
+        let convert = pipeline.add_transform(
             "convert",
             VideoConvertElement::new().with_output_format(PixelFormat::I420),
         );
-        let encode = pipeline.add_filter("encode", H264Encoder::new(encoder).unwrap());
+        let encode = pipeline.add_transform("encode", H264Encoder::new(encoder).unwrap());
         let mux = pipeline.add_muxer("mux", mux);
-        let sink = pipeline.add_element("hls", Snk(HlsSink::new(config).unwrap()));
+        let sink = pipeline.add_sink("hls", HlsSink::new(config).unwrap());
         pipeline.link(src, convert).unwrap();
         pipeline.link(convert, encode).unwrap();
         pipeline.link_pads(encode, "src", mux, "video_0").unwrap();

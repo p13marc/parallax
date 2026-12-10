@@ -62,7 +62,7 @@ fn bench_pipeline_linear(c: &mut Criterion) {
                     let src = pipeline.add_source("src", NullSource::new(BUFFERS));
                     let mut prev = src;
                     for i in 0..filters {
-                        let f = pipeline.add_filter(format!("f{i}"), PassThrough::new());
+                        let f = pipeline.add_transform(format!("f{i}"), PassThrough::new());
                         pipeline.link(prev, f).expect("link");
                         prev = f;
                     }
@@ -98,7 +98,7 @@ fn bench_pipeline_hybrid(c: &mut Criterion) {
                 rt.block_on(async {
                     let mut pipeline = Pipeline::new();
                     let src = pipeline.add_source("src", NullSource::new(BUFFERS));
-                    let filter = pipeline.add_filter("rt", PassThrough::new());
+                    let filter = pipeline.add_transform("rt", PassThrough::new());
                     let sink = pipeline.add_sink("sink", NullSink::new());
                     pipeline.link(src, filter).expect("link");
                     pipeline.link(filter, sink).expect("link");
@@ -189,11 +189,11 @@ fn bench_fanout_policy(c: &mut Criterion) {
                     pipeline.link(src, fast).expect("link");
 
                     // Slow branch: a chain of stages, so it drains later.
-                    let head = pipeline.add_filter("slow0", PassThrough::new());
+                    let head = pipeline.add_transform("slow0", PassThrough::new());
                     pipeline.link_with(src, head, policy).expect("link");
                     let mut prev = head;
                     for i in 1..4 {
-                        let f = pipeline.add_filter(format!("slow{i}"), PassThrough::new());
+                        let f = pipeline.add_transform(format!("slow{i}"), PassThrough::new());
                         pipeline.link(prev, f).expect("link");
                         prev = f;
                     }

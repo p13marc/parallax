@@ -20,8 +20,7 @@ use syn::{ItemStruct, LitStr, parse_macro_input};
 ///
 /// | `element_type` | trait | adapter |
 /// |---|---|---|
-/// | `"Element"` (default) | `Element` | `ElementAdapter` |
-/// | `"Transform"` | `Transform` | `TransformAdapter` |
+/// | `"Transform"` (default) | `Transform` | `TransformAdapter` |
 /// | `"Source"` | `Source` | `SourceAdapter` |
 /// | `"Sink"` | `Sink` | `SinkAdapter` |
 ///
@@ -37,9 +36,9 @@ use syn::{ItemStruct, LitStr, parse_macro_input};
 ///     // fields
 /// }
 ///
-/// impl Element for MyFilter {
-///     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-///         Ok(Some(buffer))
+/// impl Transform for MyFilter {
+///     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+///         Ok(Output::single(buffer))
 ///     }
 /// }
 /// ```
@@ -55,7 +54,7 @@ pub fn pipeline_element(attr: TokenStream, item: TokenStream) -> TokenStream {
     let element_desc = args
         .description
         .unwrap_or_else(|| format!("{} element", struct_name));
-    let element_type = args.element_type.unwrap_or_else(|| "Element".to_string());
+    let element_type = args.element_type.unwrap_or_else(|| "Transform".to_string());
 
     let create_fn_name = format_ident!("__parallax_create_{}", element_name.replace('-', "_"));
     let name_const = format_ident!(
@@ -71,12 +70,11 @@ pub fn pipeline_element(attr: TokenStream, item: TokenStream) -> TokenStream {
         "Source" => (0i32, quote! { ::parallax::element::SourceAdapter }),
         "Sink" => (2i32, quote! { ::parallax::element::SinkAdapter }),
         "Transform" => (1i32, quote! { ::parallax::element::TransformAdapter }),
-        "Element" => (1i32, quote! { ::parallax::element::ElementAdapter }),
         other => {
             return syn::Error::new(
                 proc_macro2::Span::call_site(),
                 format!(
-                    "unknown element_type \"{other}\": expected \"Element\", \"Transform\", \"Source\" or \"Sink\""
+                    "unknown element_type \"{other}\": expected \"Transform\", \"Source\" or \"Sink\""
                 ),
             )
             .to_compile_error()

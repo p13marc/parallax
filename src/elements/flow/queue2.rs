@@ -85,7 +85,7 @@ impl Default for BufferingConfig {
 
 /// Action determined by the buffering state machine.
 ///
-/// Element mode records it but always forwards (see [`Element::process`]);
+/// Element mode records it but always forwards (see [`Transform::transform`]);
 /// honoring Hold/Pause is blocked on the seek/flow wiring of #163/#164.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BufferingAction {
@@ -956,7 +956,7 @@ mod tests {
         use crate::element::Transform;
 
         let mut q = Queue2::stream(1024);
-        // Fill the ring through the push half alone (Element::process is
+        // Fill the ring through the push half alone (Transform::transform is
         // 1-in-1-out and would drain as it goes).
         for seq in 0..3 {
             let _ = q.process_stream_push(make_buffer(64, seq));

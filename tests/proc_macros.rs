@@ -12,7 +12,9 @@
 use std::ffi::CStr;
 
 use parallax::buffer::Buffer;
-use parallax::element::{ConsumeContext, Element, ProduceContext, ProduceResult, Sink, Source};
+use parallax::element::{
+    ConsumeContext, Output, ProduceContext, ProduceResult, Sink, Source, Transform,
+};
 use parallax::error::Result;
 use parallax::macros::{pipeline_element, plugin};
 
@@ -20,9 +22,9 @@ use parallax::macros::{pipeline_element, plugin};
 #[derive(Default)]
 pub struct Passthrough;
 
-impl Element for Passthrough {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        Ok(Some(buffer))
+impl Transform for Passthrough {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        Ok(Output::single(buffer))
     }
 }
 

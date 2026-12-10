@@ -2,8 +2,8 @@
 
 use crate::clock::{Clock, ClockProvider, ClockTime, PipelineClock};
 use crate::element::{
-    AsyncElementDyn, DynAsyncElement, ElementType, Pad, PipelineElementAdapter,
-    SendPipelineElement, Sink, SinkAdapter, Source, SourceAdapter, Transform, TransformAdapter,
+    AsyncElementDyn, DynAsyncElement, ElementType, Pad, Sink, SinkAdapter, Source, SourceAdapter,
+    Transform, TransformAdapter,
 };
 use crate::error::{Error, Result};
 use crate::format::{Caps, ElementMediaCaps, MediaFormat};
@@ -975,7 +975,6 @@ impl Pipeline {
     /// - [`add_source`](Self::add_source) for source elements
     /// - [`add_sink`](Self::add_sink) for sink elements
     /// - [`add_transform`](Self::add_transform) for transform elements
-    /// - [`add_element`](Self::add_element) for generic elements
     pub(crate) fn add_node(
         &mut self,
         name: impl Into<String>,
@@ -1018,44 +1017,6 @@ impl Pipeline {
         let name = format!("node_{}", self.name_counter);
         self.name_counter += 1;
         self.add_node(name, element)
-    }
-
-    /// Add an element to the pipeline using the new unified `PipelineElement` trait.
-    ///
-    /// This is the recommended way to add elements to a pipeline. It accepts any type
-    /// implementing `SendPipelineElement` (including wrapped simple elements like
-    /// `Src<T>`, `Snk<T>`, and `Xfm<T>`).
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// use parallax::element::{Src, Snk, Xfm, SimpleSource, SimpleSink, SimpleTransform};
-    ///
-    /// struct MySource { count: u32 }
-    /// impl SimpleSource for MySource { /* ... */ }
-    ///
-    /// struct MySink;
-    /// impl SimpleSink for MySink { /* ... */ }
-    ///
-    /// let mut pipeline = Pipeline::new();
-    /// let src = pipeline.add_element("src", Src(MySource { count: 0 }));
-    /// let sink = pipeline.add_element("sink", Snk(MySink));
-    /// pipeline.link(src, sink)?;
-    /// ```
-    pub fn add_element<T: SendPipelineElement + 'static>(
-        &mut self,
-        name: impl Into<String>,
-        element: T,
-    ) -> NodeId {
-        let adapted = PipelineElementAdapter::new(element);
-        self.add_node(name, DynAsyncElement::new_box(adapted))
-    }
-
-    /// Add an element with an auto-generated name.
-    pub fn add_element_auto<T: SendPipelineElement + 'static>(&mut self, element: T) -> NodeId {
-        let name = format!("node_{}", self.name_counter);
-        self.name_counter += 1;
-        self.add_element(name, element)
     }
 
     /// Add a source element to the pipeline.
@@ -1227,40 +1188,6 @@ impl Pipeline {
             name,
             DynAsyncElement::new_box(TransformAdapter::new(transform)),
         )
-    }
-
-    /// Add an element (filter) to the pipeline.
-    ///
-    /// This automatically wraps the element in a [`TransformAdapter`] for execution.
-    /// The same as [`add_transform`](Self::add_transform), under the name filters used.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// use parallax::pipeline::Pipeline;
-    /// use parallax::element::{Output, Transform};
-    /// use parallax::buffer::Buffer;
-    ///
-    /// struct DropEmpty;
-    /// impl Element for DropEmpty {
-    ///     fn process(&mut self, buffer: Buffer) -> parallax::Result<Option<Buffer>> {
-    ///         if buffer.is_empty() {
-    ///             Ok(None)  // Drop empty buffers
-    ///         } else {
-    ///             Ok(Some(buffer))
-    ///         }
-    ///     }
-    /// }
-    ///
-    /// let mut pipeline = Pipeline::new();
-    /// let filter = pipeline.add_filter("drop_empty", DropEmpty);
-    /// ```
-    pub fn add_filter<E: Transform + 'static>(
-        &mut self,
-        name: impl Into<String>,
-        element: E,
-    ) -> NodeId {
-        self.add_transform(name, element)
     }
 
     /// Add an async source element to the pipeline.

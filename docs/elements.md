@@ -305,15 +305,15 @@ N-to-1 synchronization (PTS alignment across pads) is provided by `element::muxe
 
 ## Codecs — `elements::codec`
 
-Codec surface rule (#160): video decoders implement `Element` directly; audio codecs implement `AudioDecoder`/`AudioEncoder` wrapped by `AudioDecoderElement`/`AudioEncoderElement`; video encoders implement `VideoEncoder` wrapped by `EncoderElement`. All codec traits have `flush()` for EOS draining. Encoder input is borrowed (#146): `VideoEncoder::encode` takes a `VideoFrameRef<'_>` and `AudioEncoder::encode` an `AudioSamplesRef<'_>`, so the wrappers feed the input buffer's bytes without copying; the owned `VideoFrame`/`AudioSamples` remain the decoder-output types and convert with `as_view()`.
+Codec surface rule (#160): video decoders implement `Transform` directly; audio codecs implement `AudioDecoder`/`AudioEncoder` wrapped by `AudioDecoderElement`/`AudioEncoderElement`; video encoders implement `VideoEncoder` wrapped by `EncoderElement`. All codec traits have `flush()` for EOS draining. Encoder input is borrowed (#146): `VideoEncoder::encode` takes a `VideoFrameRef<'_>` and `AudioEncoder::encode` an `AudioSamplesRef<'_>`, so the wrappers feed the input buffer's bytes without copying; the owned `VideoFrame`/`AudioSamples` remain the decoder-output types and convert with `as_view()`.
 
 | Codec | Types | Feature | Notes |
 |-------|-------|---------|-------|
-| H.264 | `H264Encoder`, `H264Decoder` (impl `Element` directly) | `h264` | OpenH264 (BSD-2); needs a C++ compiler. Live bitrate/GOP/QP via `EncoderControl`; resolution follows the buffer's metadata. Knobs: `rate_control`, `skip_frames`, `max_slice_len`, `profile`, `complexity`, `usage_type` |
+| H.264 | `H264Encoder`, `H264Decoder` (impl `Transform` directly) | `h264` | OpenH264 (BSD-2); needs a C++ compiler. Live bitrate/GOP/QP via `EncoderControl`; resolution follows the buffer's metadata. Knobs: `rate_control`, `skip_frames`, `max_slice_len`, `profile`, `complexity`, `usage_type` |
 | H.264 hardware encode | `V4l2M2mH264Encoder` (impl `VideoEncoder`; wrap: `EncoderElement::new(enc)`) | `v4l2-m2m` | V4L2 M2M stateful encoder (RPi, i.MX, Rockchip…); locate with `find_m2m_encoder(b"H264")`; building needs libclang + kernel headers; VAAPI backend planned |
-| AV1 encode | `Rav1eEncoder` — an `Element` itself: `pipeline.add_filter("av1enc", Rav1eEncoder::new(cfg)?)`. Each packet carries the timestamps of the frame it encodes (rav1e looks ahead), `SYNC_POINT` on key frames only, and `Video(Av1)` with its coded size. It also implements `VideoEncoder`, and behind `EncoderElement` the packets are described the same way | `av1-encode` | rav1e, pure Rust; install nasm for SIMD |
-| AV1 decode | `Dav1dDecoder` (impl `Element`) | `av1-decode` | libdav1d system library. A 10-bit stream decodes to `I420_10Le`, which no display draws: put a `VideoConvertElement` to I420 between them (#324) — `Mp4VideoInfo`/`MkvVideoInfo::bit_depth` (from the `av1C` record) says when, before decoding anything, and `AppVideoSink` refuses a format its host does not draw instead of showing noise |
-| VP8/VP9 decode | `VpxDecoder::vp8()/vp9()` (impl `Element`) | `vpx` | libvpx system library (`libvpx-devel`; bindings generated via bindgen, needs libclang at build time); I420 output, display-order 1:1 timestamps, mid-stream resolution changes. **VP9 emits `MemoryType::External` zero-copy** when the link negotiates it (#198) — libvpx decodes into buffers parallax supplies and the frame carries their strides; VP8 cannot (libvpx's caller-supplied frame buffers are VP9-only) and declares CPU-only caps |
+| AV1 encode | `Rav1eEncoder` — a `Transform` itself: `pipeline.add_transform("av1enc", Rav1eEncoder::new(cfg)?)`. Each packet carries the timestamps of the frame it encodes (rav1e looks ahead), `SYNC_POINT` on key frames only, and `Video(Av1)` with its coded size. It also implements `VideoEncoder`, and behind `EncoderElement` the packets are described the same way | `av1-encode` | rav1e, pure Rust; install nasm for SIMD |
+| AV1 decode | `Dav1dDecoder` (impl `Transform`) | `av1-decode` | libdav1d system library. A 10-bit stream decodes to `I420_10Le`, which no display draws: put a `VideoConvertElement` to I420 between them (#324) — `Mp4VideoInfo`/`MkvVideoInfo::bit_depth` (from the `av1C` record) says when, before decoding anything, and `AppVideoSink` refuses a format its host does not draw instead of showing noise |
+| VP8/VP9 decode | `VpxDecoder::vp8()/vp9()` (impl `Transform`) | `vpx` | libvpx system library (`libvpx-devel`; bindings generated via bindgen, needs libclang at build time); I420 output, display-order 1:1 timestamps, mid-stream resolution changes. **VP9 emits `MemoryType::External` zero-copy** when the link negotiates it (#198) — libvpx decodes into buffers parallax supplies and the frame carries their strides; VP8 cannot (libvpx's caller-supplied frame buffers are VP9-only) and declares CPU-only caps |
 | FLAC/MP3/AAC/Vorbis one-shot file decode | `SymphoniaDecoder::decode_chunk` (convenience, not an element) | `audio-flac`/`-mp3`/`-aac`/`-vorbis` | Symphonia, pure Rust |
 | AAC streaming decode | `AacDecoder::from_asc(&asc)` for raw access units with the configuration out of band (MP4, Matroska); **`AacDecoder::adts()`** for ADTS (MPEG-TS, HLS, RTSP) — no configuration to hand over, it is read from the first frame's header and the decoder is **rebuilt when it changes mid-stream** (impl `AudioDecoder`; wrap: `AudioDecoderElement`) | `audio-aac` | Symphonia packet-level, pure Rust. AAC-LC, mono or stereo. HE-AAC in ADTS is signalled implicitly (the header says LC), so it decodes its **core only** — right speed and pitch, half the sampling rate, no top octave. LATM framing is refused by name |
 | Vorbis streaming decode | `VorbisDecoder::from_codec_private` (impl `AudioDecoder`; wrap: `AudioDecoderElement`) | `audio-vorbis` | Symphonia packet-level; takes the Xiph-laced Matroska CodecPrivate directly |
@@ -324,7 +324,7 @@ Codec surface rule (#160): video decoders implement `Element` directly; audio co
 | AAC encode | `AacEncoder` (impl `AudioEncoder`) | `aac-encode` | FDK-AAC — **license restrictions for commercial use**. `new` emits raw access units (MP4, Matroska), `adts` ADTS frames (MPEG-TS, HLS); `adts_config()` is the stream as an ADTS header names it, for `TsMuxTrack::with_aac_config` |
 | JPEG | `JpegEncoder` / `JpegDecoder` | `image-jpeg` | zune-jpeg + jpeg-encoder, pure Rust |
 | PNG | `PngEncoder` / `PngDecoder` | `image-png` | png crate, pure Rust |
-| **Hardware decode (VA-API)** | `VaapiDecoder::{h264,vp8,vp9}()` / `open(Codec)` (impl `Element`) | `vaapi` | Intel/AMD video engine, one element for any codec. Packed NV12 out. Construction returns `Err` with the reason so the caller can fall back to software. HEVC is **not** built — see below. Needs libva-devel + libclang to build, a VA driver and `/dev/udmabuf` at runtime. Measured −77% player CPU at 1080p H.264, −47% at 1440p VP9 on Comet Lake Gen9.5 |
+| **Hardware decode (VA-API)** | `VaapiDecoder::{h264,vp8,vp9}()` / `open(Codec)` (impl `Transform`) | `vaapi` | Intel/AMD video engine, one element for any codec. Packed NV12 out. Construction returns `Err` with the reason so the caller can fall back to software. HEVC is **not** built — see below. Needs libva-devel + libclang to build, a VA driver and `/dev/udmabuf` at runtime. Measured −77% player CPU at 1080p H.264, −47% at 1440p VP9 on Comet Lake Gen9.5 |
 | GPU H.264 decode (Vulkan Video) | `HwDecoderElement` | `vulkan-video` | Fully wired but **unvalidated on hardware** (#3); needs Gen12+/RADV. Prefer `vaapi` where it is available |
 
 ### Hardware decode: what your driver decodes is a packaging question
@@ -463,8 +463,8 @@ let scale   = scaler.control();
 let control = encoder.control();
 let stats   = encoder.stats();
 
-pipeline.add_filter("scale", scaler);
-pipeline.add_filter("enc", encoder);
+pipeline.add_transform("scale", scaler);
+pipeline.add_transform("enc", encoder);
 let handle = executor.start(&mut pipeline)?;   // sync — elements move into their tasks here
 
 // ...later, on a viewer's request or a congested link:

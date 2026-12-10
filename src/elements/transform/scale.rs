@@ -23,7 +23,7 @@
 //!
 //! let scaler = VideoScale::new().with_mode(ScaleMode::NearestNeighbor);
 //! let scale = scaler.control();   // BEFORE executor.start()
-//! pipeline.add_filter("scale", scaler);
+//! pipeline.add_transform("scale", scaler);
 //!
 //! scale.set_max_height(360);      // downscale to 360p, aspect preserved
 //! scale.passthrough();            // back to the source resolution
@@ -76,7 +76,7 @@ pub use crate::converters::ScaleMode;
 /// ```rust,ignore
 /// let scaler = VideoScale::new();
 /// let scale = scaler.control();          // BEFORE start
-/// pipeline.add_filter("scale", scaler);
+/// pipeline.add_transform("scale", scaler);
 /// let handle = executor.start(&mut pipeline)?;
 ///
 /// scale.set_max_height(360);  // downscale to 360p, aspect preserved

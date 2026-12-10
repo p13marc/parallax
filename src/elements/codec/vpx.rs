@@ -19,7 +19,7 @@
 //! use parallax::elements::codec::VpxDecoder;
 //!
 //! let decoder = VpxDecoder::vp9()?; // or ::vp8()
-//! pipeline.add_filter("decode", decoder);
+//! pipeline.add_transform("decode", decoder);
 //! ```
 
 use crate::buffer::{Buffer, MemoryHandle};
@@ -54,7 +54,7 @@ impl std::fmt::Display for VpxCodec {
 /// that never produces a picture must not grow it without bound.
 const MAX_PENDING_METADATA: usize = 64;
 
-/// VP8/VP9 software decoder (libvpx), usable directly as an [`Element`].
+/// VP8/VP9 software decoder (libvpx), usable directly as a [`Transform`].
 ///
 /// Emits packed I420 with `set_video_dims` metadata; a mid-stream
 /// resolution change rebuilds the output arena. libvpx outputs at most one

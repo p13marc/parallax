@@ -755,8 +755,8 @@ const END_OF_STREAM_DRAIN: std::time::Duration = std::time::Duration::from_secs(
 /// Spawn a data thread for RT processing.
 ///
 /// The data thread runs a tight loop processing nodes in dependency order,
-/// using the sync `SyncElement` path when available and falling back to
-/// `block_on()` for non-RT-safe elements in hybrid mode.
+/// calling a sync author trait's inline body and falling back to
+/// `block_on()` for an async element in hybrid mode.
 pub fn spawn_data_thread(
     name: String,
     config: RtConfig,
@@ -788,7 +788,7 @@ pub fn spawn_data_thread(
             // Track which elements have the sync path (log once at startup)
             for &node_id in &processing_order {
                 if let Some(element) = elements.get_mut(&node_id) {
-                    if element.as_sync_element().is_some() {
+                    if element.dispatches_inline() {
                         tracing::debug!(
                             "node {:?} '{}': using sync RT path",
                             node_id,
@@ -936,17 +936,9 @@ pub fn spawn_data_thread(
                     let output = if waiting {
                         Ok(None)
                     } else if let Some(element) = elements.get_mut(&node_id) {
-                        // Try the sync RT-safe path first
-                        if let Some(sync_elem) = element.as_sync_element() {
-                            // True RT-safe path — no async, no blocking
-                            match input {
-                                Some(buffer) => sync_elem.process_sync(buffer),
-                                None => Ok(None),
-                            }
-                        } else if element.dispatches_inline() {
-                            // Sync author trait behind an async facade: call
-                            // the inline body directly (#175) — no runtime,
-                            // no boxed future.
+                        if element.dispatches_inline() {
+                            // A sync author trait: its inline body is the
+                            // RT path (#175) — no runtime, no boxed future.
                             element.process_inline(input)
                         } else {
                             // Fallback for non-RT-safe elements in Hybrid mode.

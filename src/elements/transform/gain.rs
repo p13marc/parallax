@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// ```rust,ignore
 /// let gain = Gain::new(1.0);
 /// let volume = gain.control();        // BEFORE start
-/// pipeline.add_filter("volume", gain);
+/// pipeline.add_transform("volume", gain);
 /// let handle = executor.start(&mut pipeline)?;
 ///
 /// volume.set_db(-6.0);                // half amplitude, while playing

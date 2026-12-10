@@ -8,7 +8,7 @@ A map of the public API surface. For complete signatures and doc comments, run `
 use parallax::prelude::*;
 ```
 
-brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `ClockTime`, `ClockProvider`, `PipelineClock`, `SystemClock`), element traits (`Source`, `Sink`, `Element`, `Transform`, async variants, `DynAsyncElement`), `Event`/`PipelineItem`/`TagList`, format types (`Caps`, `MediaCaps`, `ElementMediaCaps`, `FormatMemoryCap`, …), `MemoryType`, `Pipeline`/`Executor`, and `Error`/`Result`.
+brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `ClockTime`, `ClockProvider`, `PipelineClock`, `SystemClock`), element traits (`Source`, `Sink`, `Transform`, async variants, `DynAsyncElement`), `Event`/`PipelineItem`/`TagList`, format types (`Caps`, `MediaCaps`, `ElementMediaCaps`, `FormatMemoryCap`, …), `MemoryType`, `Pipeline`/`Executor`, and `Error`/`Result`.
 
 ## Modules
 
@@ -16,7 +16,7 @@ brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `
 
 | Item | Purpose |
 |------|---------|
-| `Pipeline` | The graph: `new()`, `parse(desc)`, `parse_with_factory`, `add_source[_with_arena/_with_pool]`, `add_sink`, `add_transform`, `add_filter`, `add_element`, `link`, `link_pads`, `get_element::<T>`, state methods (`prepare`/`activate`/`pause`/`suspend`), `run()`, `run_with_bus`, `start()`, seek/query surface, probes, `to_dot`/`to_json`, `select_clock`/`set_clock`, `set_converter_policy` |
+| `Pipeline` | The graph: `new()`, `parse(desc)`, `parse_with_factory`, `add_source[_with_arena/_with_pool]`, `add_sink`, `add_transform`, `link`, `link_pads`, `get_element::<T>`, state methods (`prepare`/`activate`/`pause`/`suspend`), `run()`, `run_with_bus`, `start()`, seek/query surface, probes, `to_dot`/`to_json`, `select_clock`/`set_clock`, `set_converter_policy` |
 | `Executor`, `ExecutorConfig`, `SchedulingMode`, `RtConfig` | Execution: strategy config, hybrid RT setup; `Executor::start` (sync) → `PipelineHandle`; `run` (async) |
 | `PipelineHandle` | `wait()`, `ended()`/`end_reason()` (terminal outcome, retained), `stop()`/`stopper()`, `abort()`, `subscribe()` (typed events), bus access |
 | `PipelineState`, `ConverterPolicy`, `DotOptions` | State enum; Deny/Warn/Allow; DOT export options |
@@ -38,15 +38,13 @@ brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `
 | Item | Purpose |
 |------|---------|
 | `Source`, `Sink`, `Transform` | Sync author traits (ctx-based produce/consume; `transform`) |
-| `Element` | The older transform trait (`process` → `Option<Buffer>`). Being removed in favour of `Transform` ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)); not for new code |
 | `AsyncSource`, `AsyncSink`, `AsyncTransform` | Async variants for real I/O |
-| `Demuxer`, `Muxer`, `SyncElement` | 1-to-N (`RoutedOutput`, `PadId`), N-to-1 (`MuxerInput`), RT-path processing |
-| `SimpleSource`, `SimpleSink`, `SimpleTransform` + `Src`/`Snk`/`Xfm`, `PipelineElement` / `SendPipelineElement` | A second generation of the element API. Being removed ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)); not for new code |
+| `Demuxer`, `Muxer` | 1-to-N (`RoutedOutput`, `PadId`), N-to-1 (`MuxerInput`) |
 | `ProduceContext`, `ConsumeContext`, `ProcessContext`, `ElementContext` | Contexts: pooled buffers, metadata setters, clock access, bus posting |
 | `ProduceResult` | `Produced(n)` / `Eos` / `OwnBuffer` / `WouldBlock` |
-| `Output`, `ProcessOutput`, `SourceResult` | Multi-output enums |
+| `Output`, `SourceResult` | Multi-output enums |
 | `ExecutionHints`, `ProcessingHint`, `LatencyHint`, `MemoryHint` | Scheduling hints (profiles: `rt_safe()`, `io_bound()`, …) |
-| `*Adapter` (Source/Sink/Element/Transform/Muxer/…) | Wrap author traits into `DynAsyncElement` |
+| `*Adapter` (Source/Sink/Transform/Muxer/…) | Wrap author traits into `DynAsyncElement` |
 | `muxer::{MuxerSyncState, MuxerSyncConfig, SyncMode, PadInfo, StreamType, CollectedInput}` | PTS-based N-to-1 synchronization |
 | `pad::{Pad, PadTemplate, PadDirection, PadPresence}` | Pad descriptions |
 

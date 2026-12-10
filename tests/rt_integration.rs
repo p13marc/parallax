@@ -254,7 +254,7 @@ fn test_activation_record_reset_between_cycles() {
 async fn test_partition_all_async() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let pt = pipeline.add_filter("pt", PassThrough::new());
+    let pt = pipeline.add_transform("pt", PassThrough::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, pt).unwrap();
     pipeline.link(pt, sink).unwrap();
@@ -275,7 +275,7 @@ async fn test_partition_all_async() {
 async fn test_partition_hybrid_with_rt_element() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let rt_elem = pipeline.add_filter("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, rt_elem).unwrap();
     pipeline.link(rt_elem, sink).unwrap();
@@ -296,12 +296,12 @@ async fn test_partition_hybrid_with_rt_element() {
 async fn test_partition_mixed_pipeline() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let async_elem = pipeline.add_filter(
+    let async_elem = pipeline.add_transform(
         "async_filter",
         AsyncCounter::new("async_filter", Arc::new(AtomicU64::new(0))),
     );
-    let rt_elem = pipeline.add_filter("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
-    let pt = pipeline.add_filter("pt", PassThrough::new()); // RT-safe + low latency
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
+    let pt = pipeline.add_transform("pt", PassThrough::new()); // RT-safe + low latency
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, async_elem).unwrap();
@@ -328,7 +328,7 @@ async fn test_partition_mixed_pipeline() {
 async fn test_bridge_creation_for_boundaries() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let rt_elem = pipeline.add_filter("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, rt_elem).unwrap();
     pipeline.link(rt_elem, sink).unwrap();
@@ -359,8 +359,8 @@ async fn test_bridge_creation_for_boundaries() {
 async fn test_processing_order_respects_topology() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let rt1 = pipeline.add_filter("rt1", RtDoubler::new("rt1", Arc::new(AtomicU64::new(0))));
-    let rt2 = pipeline.add_filter("rt2", RtDoubler::new("rt2", Arc::new(AtomicU64::new(0))));
+    let rt1 = pipeline.add_transform("rt1", RtDoubler::new("rt1", Arc::new(AtomicU64::new(0))));
+    let rt2 = pipeline.add_transform("rt2", RtDoubler::new("rt2", Arc::new(AtomicU64::new(0))));
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, rt1).unwrap();
@@ -395,8 +395,8 @@ async fn test_processing_order_respects_topology() {
 async fn test_downstream_map() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let rt1 = pipeline.add_filter("rt1", RtDoubler::new("rt1", Arc::new(AtomicU64::new(0))));
-    let rt2 = pipeline.add_filter("rt2", RtDoubler::new("rt2", Arc::new(AtomicU64::new(0))));
+    let rt1 = pipeline.add_transform("rt1", RtDoubler::new("rt1", Arc::new(AtomicU64::new(0))));
+    let rt2 = pipeline.add_transform("rt2", RtDoubler::new("rt2", Arc::new(AtomicU64::new(0))));
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, rt1).unwrap();
@@ -425,7 +425,7 @@ async fn test_hybrid_pipeline_data_flow() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(num_buffers));
-    let rt_elem = pipeline.add_filter("rt", RtDoubler::new("rt", rt_count.clone()));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", rt_count.clone()));
     let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
 
     pipeline.link(src, rt_elem).unwrap();
@@ -596,7 +596,7 @@ async fn test_passthrough_in_hybrid_mode() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(num_buffers));
-    let pt = pipeline.add_filter("pt", PassThrough::new());
+    let pt = pipeline.add_transform("pt", PassThrough::new());
     let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
 
     pipeline.link(src, pt).unwrap();
@@ -635,7 +635,7 @@ async fn test_gain_hybrid_pipeline() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", AudioNullSource::new(num_buffers));
-    let gain = pipeline.add_filter("gain", Gain::new(2.0));
+    let gain = pipeline.add_transform("gain", Gain::new(2.0));
     let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
 
     pipeline.link(src, gain).unwrap();
@@ -682,12 +682,12 @@ async fn test_mixed_async_rt_pipeline() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(num_buffers));
-    let async_elem = pipeline.add_filter(
+    let async_elem = pipeline.add_transform(
         "async_filter",
         AsyncCounter::new("async_filter", async_count.clone()),
     );
-    let rt1 = pipeline.add_filter("rt1", RtDoubler::new("rt1", rt1_count.clone()));
-    let rt2 = pipeline.add_filter("rt2", RtDoubler::new("rt2", rt2_count.clone()));
+    let rt1 = pipeline.add_transform("rt1", RtDoubler::new("rt1", rt1_count.clone()));
+    let rt2 = pipeline.add_transform("rt2", RtDoubler::new("rt2", rt2_count.clone()));
     let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
 
     pipeline.link(src, async_elem).unwrap();
@@ -745,7 +745,7 @@ async fn test_rt_thread_name() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(100));
-    let rt_elem = pipeline.add_filter("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, rt_elem).unwrap();
     pipeline.link(rt_elem, sink).unwrap();
@@ -781,11 +781,11 @@ async fn test_rt_thread_name() {
 }
 
 // ============================================================================
-// Test: SyncElement trait dispatch
+// Test: a sync transform is dispatched inline
 // ============================================================================
 
 #[test]
-fn test_sync_element_dispatch_on_rt_safe_element() {
+fn test_a_sync_transform_dispatches_inline() {
     use parallax::element::{DynAsyncElement, TransformAdapter};
 
     let passthrough = PassThrough::new();
@@ -799,20 +799,6 @@ fn test_sync_element_dispatch_on_rt_safe_element() {
     );
 }
 
-#[test]
-fn test_sync_element_dispatch_on_non_rt_safe_element() {
-    use parallax::element::{DynAsyncElement, TransformAdapter};
-
-    let counter = AsyncCounter::new("test", Arc::new(AtomicU64::new(0)));
-    let mut adapter = DynAsyncElement::new_box(TransformAdapter::new(counter));
-
-    // AsyncCounter is not RT-safe, so as_sync_element should return None
-    assert!(
-        adapter.as_sync_element().is_none(),
-        "Non-RT-safe element should NOT provide SyncElement interface"
-    );
-}
-
 // ============================================================================
 // Test: Dependency setup in activations
 // ============================================================================
@@ -821,8 +807,8 @@ fn test_sync_element_dispatch_on_non_rt_safe_element() {
 async fn test_dependency_setup() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let rt1 = pipeline.add_filter("rt1", RtDoubler::new("rt1", Arc::new(AtomicU64::new(0))));
-    let rt2 = pipeline.add_filter("rt2", RtDoubler::new("rt2", Arc::new(AtomicU64::new(0))));
+    let rt1 = pipeline.add_transform("rt1", RtDoubler::new("rt1", Arc::new(AtomicU64::new(0))));
+    let rt2 = pipeline.add_transform("rt2", RtDoubler::new("rt2", Arc::new(AtomicU64::new(0))));
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, rt1).unwrap();
@@ -863,7 +849,7 @@ async fn test_auto_strategy_detects_rt_elements() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(num_buffers));
-    let rt_elem = pipeline.add_filter("rt", RtDoubler::new("rt", rt_count.clone()));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", rt_count.clone()));
     let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
 
     pipeline.link(src, rt_elem).unwrap();
@@ -902,7 +888,7 @@ async fn test_hybrid_falls_back_to_async_when_no_rt() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(num_buffers));
-    let async_elem = pipeline.add_filter(
+    let async_elem = pipeline.add_transform(
         "async_filter",
         AsyncCounter::new("async_filter", Arc::new(AtomicU64::new(0))),
     );
@@ -939,7 +925,7 @@ async fn test_hybrid_falls_back_to_async_when_no_rt() {
 async fn realtime_mode_takes_every_rt_safe_node() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(10));
-    let rt_elem = pipeline.add_filter("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, rt_elem).unwrap();
     pipeline.link(rt_elem, sink).unwrap();
@@ -967,7 +953,7 @@ async fn realtime_scheduling_does_not_need_rt_config_set_separately() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(num_buffers));
-    let rt_elem = pipeline.add_filter("rt", RtDoubler::new("rt", rt_count.clone()));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", rt_count.clone()));
     let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
     pipeline.link(src, rt_elem).unwrap();
     pipeline.link(rt_elem, sink).unwrap();
@@ -1014,7 +1000,8 @@ async fn realtime_with_no_rt_safe_nodes_still_runs() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(num_buffers));
     // AsyncCounter reports default hints, i.e. not RT-safe.
-    let filter = pipeline.add_filter("async_filter", AsyncCounter::new("f", async_count.clone()));
+    let filter =
+        pipeline.add_transform("async_filter", AsyncCounter::new("f", async_count.clone()));
     let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
     pipeline.link(src, filter).unwrap();
     pipeline.link(filter, sink).unwrap();
@@ -1060,7 +1047,7 @@ fn test_manual_driver_gated_processing() {
     // Build a pipeline to get valid NodeIds, then extract the RT element
     let mut pipeline = Pipeline::new();
     let _src = pipeline.add_source("src", NullSource::new(100));
-    let rt_node = pipeline.add_filter("rt", PassThrough::new());
+    let rt_node = pipeline.add_transform("rt", PassThrough::new());
     let _sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(_src, rt_node).unwrap();
     pipeline.link(rt_node, _sink).unwrap();

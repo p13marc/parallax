@@ -59,7 +59,7 @@ Two things are deliberately **not** planned:
 - **The executor and `Buffer` on wasm.** Memory is memfd arenas, the executor wants a multi-threaded runtime with timers, and in a browser WebCodecs plus JavaScript already is the pipeline.
 - **One crate per element domain.** It would cut build times and CI's feature matrix, at the price of many crates to publish and a reworked factory. To be looked at again once the media crate shows where the seams are.
 
-The same epic removes what the code itself calls legacy: the `Element` trait in favour of `Transform`, and the second "simple" trait generation ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)). New code should be written against `Source`/`Sink`/`Transform`/`Demuxer`/`Muxer` and their async forms.
+The same epic removed what the code itself called legacy: the `Element` trait, in favour of `Transform`, and the second "simple" trait generation ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)). There is one family of author traits: `Source`/`Sink`/`Transform`/`Demuxer`/`Muxer` and their async forms.
 
 ## Layers
 
@@ -83,7 +83,6 @@ An element is a `Source`, `Sink`, `Transform`, `Demuxer`, or `Muxer` implementat
 - Sources produce into pool-provided buffers via `ProduceContext` (`ProduceResult::Produced(n)`) or hand over their own buffers (`OwnBuffer` — CPU-arena or dmabuf-backed alike, #145).
 - Elements declare **`ExecutionHints`** — `rt_safe`, `processing` (CPU/IO/memory-bound), `latency`, `memory` — which the executor uses to pick a strategy.
 - Elements may also expose caps (`output_media_caps`/`input_media_caps`), seeking (`is_seekable`/`query_duration` on the source traits), flow policies for live sources, and clocks (`as_clock_provider`).
-- Two things in `src/element/` are on their way out ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)) and should not be used for new elements: the `Element` trait (`process` returning `Option<Buffer>` — most built-in transforms still implement it and are being moved to `Transform`), and the "simple" generation (`SimpleSource`/`SimpleSink`/`SimpleTransform` with the `Src`/`Snk`/`Xfm` wrappers).
 
 The built-in library (~100 elements across io/network/rtp/flow/transform/timing/mux/demux/codec/device/streaming categories) is cataloged in [elements.md](elements.md).
 

@@ -25,7 +25,7 @@ async fn test_source_passthrough_sink() {
     let mut pipeline = Pipeline::new();
 
     let src = pipeline.add_source("src", NullSource::new(50));
-    let passthrough = pipeline.add_filter("passthrough", PassThrough::new());
+    let passthrough = pipeline.add_transform("passthrough", PassThrough::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, passthrough).unwrap();
@@ -41,7 +41,7 @@ async fn test_source_tee_sink() {
     let mut pipeline = Pipeline::new();
 
     let src = pipeline.add_source("src", NullSource::new(25));
-    let tee = pipeline.add_filter("inspect", Inspect::new());
+    let tee = pipeline.add_transform("inspect", Inspect::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, tee).unwrap();
@@ -57,10 +57,10 @@ async fn test_long_pipeline() {
     let mut pipeline = Pipeline::new();
 
     let src = pipeline.add_source("src", NullSource::new(10));
-    let p1 = pipeline.add_filter("p1", PassThrough::new());
-    let p2 = pipeline.add_filter("p2", PassThrough::new());
-    let p3 = pipeline.add_filter("p3", PassThrough::new());
-    let tee = pipeline.add_filter("inspect", Inspect::new());
+    let p1 = pipeline.add_transform("p1", PassThrough::new());
+    let p2 = pipeline.add_transform("p2", PassThrough::new());
+    let p3 = pipeline.add_transform("p3", PassThrough::new());
+    let tee = pipeline.add_transform("inspect", Inspect::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
 
     pipeline.link(src, p1).unwrap();
@@ -149,7 +149,7 @@ async fn test_filter_element() {
 
     // Source produces 100 buffers, filter passes every 10th (10 buffers)
     let src = pipeline.add_source("src", NullSource::new(100));
-    let filter = pipeline.add_filter("filter", EveryNth { n: 10, current: 0 });
+    let filter = pipeline.add_transform("filter", EveryNth { n: 10, current: 0 });
     let sink = pipeline.add_sink(
         "sink",
         CountingSink {
@@ -216,9 +216,9 @@ async fn a_node_name_used_twice_fails_validation() {
 async fn test_cycle_detection() {
     let mut pipeline = Pipeline::new();
 
-    let a = pipeline.add_filter("a", PassThrough::new());
-    let b = pipeline.add_filter("b", PassThrough::new());
-    let c = pipeline.add_filter("c", PassThrough::new());
+    let a = pipeline.add_transform("a", PassThrough::new());
+    let b = pipeline.add_transform("b", PassThrough::new());
+    let c = pipeline.add_transform("c", PassThrough::new());
 
     // Create a chain: a -> b -> c
     pipeline.link(a, b).unwrap();
@@ -935,7 +935,8 @@ fn test_plugin_abi_version() {
     // 17: AudioCodec grew Flac (#323) — by value across the boundary
     // 18: AsyncElementDyn::take_pending (#463) — a transform's further
     //     outputs for one input
-    assert_eq!(PARALLAX_ABI_VERSION, 18);
+    // 19: AsyncElementDyn::as_sync_element removed (#452) — a slot gone
+    assert_eq!(PARALLAX_ABI_VERSION, 19);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.
@@ -1284,10 +1285,11 @@ fn test_alignment_strategies() {
 
 /// EOS flush drains ALL held buffers, not just the first.
 ///
-/// The `Element::flush` contract is "called repeatedly until `Ok(None)`", but
-/// the executor calls the dyn `flush()` once — the adapter owns the loop. This
-/// pins the fix: an element modeling a decoder's reorder/frame-delay pipeline
-/// (holds every input, emits one per flush call) must deliver its full tail.
+/// The executor calls the dyn `flush()` once, so a transform returns
+/// everything it holds from that one call (`Output::drain` over a
+/// one-at-a-time drain). This pins it: an element modeling a decoder's
+/// reorder/frame-delay pipeline (holds every input, gives up one per inner
+/// call) must deliver its full tail.
 #[tokio::test]
 async fn test_eos_flush_drains_all_held_buffers() {
     use parallax::buffer::Buffer;
@@ -1332,7 +1334,7 @@ async fn test_eos_flush_drains_all_held_buffers() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(N));
-    let hold = pipeline.add_filter(
+    let hold = pipeline.add_transform(
         "hold",
         HoldAll {
             held: std::collections::VecDeque::new(),

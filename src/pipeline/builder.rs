@@ -232,35 +232,6 @@ impl PipelineBuilder<HasSource> {
         self
     }
 
-    /// Add an Element (legacy trait that returns `Option<Buffer>`).
-    pub fn then_element<E: Transform + 'static>(self, element: E) -> Self {
-        let name = self.auto_name_inner::<E>();
-        self.then_element_named(name, element)
-    }
-
-    /// Add an Element with a specific name.
-    pub fn then_element_named<E: Transform + 'static>(
-        mut self,
-        name: impl Into<String>,
-        element: E,
-    ) -> Self {
-        let name = name.into();
-        let adapter = TransformAdapter::new(element);
-        let node_id = self
-            .pipeline
-            .add_node(&name, DynAsyncElement::new_box(adapter));
-
-        if let Some(prev) = self.current_node
-            && let Err(e) = self.pipeline.link(prev, node_id)
-        {
-            self.pipeline.defer_error(e);
-        }
-
-        self.current_node = Some(node_id);
-        self.name_counter += 1;
-        self
-    }
-
     /// Add a sink element and complete the pipeline.
     ///
     /// # Example

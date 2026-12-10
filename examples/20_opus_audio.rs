@@ -211,8 +211,8 @@ fn demonstrate_pipeline_elements() -> Result<()> {
     println!("  Created AudioDecoderElement<OpusDecoder>");
 
     println!("\n  In a pipeline, these would be used as:");
-    println!("    pipeline.add_element(\"opus_enc\", Xfm(enc_element));");
-    println!("    pipeline.add_element(\"opus_dec\", Xfm(dec_element));");
+    println!("    pipeline.add_transform(\"opus_enc\", enc_element);");
+    println!("    pipeline.add_transform(\"opus_dec\", dec_element);");
 
     Ok(())
 }

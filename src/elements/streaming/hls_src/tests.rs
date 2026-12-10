@@ -1475,7 +1475,7 @@ async fn an_unplayable_presentation_is_refused_at_open() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_presentation_written_by_hls_sink_plays_back_whole() {
     use crate::buffer::Buffer;
-    use crate::element::{ConsumeContext, Muxer, MuxerInput, SimpleSink, Sink};
+    use crate::element::{ConsumeContext, Muxer, MuxerInput, Sink};
     use crate::elements::TsDemuxElement;
     use crate::elements::mux::TsMuxElement;
     use crate::elements::streaming::{HlsConfig, HlsSink};
@@ -1545,13 +1545,13 @@ async fn a_presentation_written_by_hls_sink_plays_back_whole() {
     for (pts, pad, bytes, keyframe) in inputs {
         let input = MuxerInput::new(pad, buffer(&bytes, pts, keyframe));
         if let Some(out) = mux.mux(input).unwrap() {
-            SimpleSink::consume(&mut sink, &out).unwrap();
+            Sink::consume(&mut sink, &ConsumeContext::new(&out)).unwrap();
         }
     }
     while let Some(out) = Muxer::flush(&mut mux).unwrap() {
-        SimpleSink::consume(&mut sink, &out).unwrap();
+        Sink::consume(&mut sink, &ConsumeContext::new(&out)).unwrap();
     }
-    SimpleSink::finish(&mut sink, EndReason::Eos).unwrap();
+    Sink::finish(&mut sink, EndReason::Eos).unwrap();
 
     // --- Serve it.
     let root = dir.path().to_path_buf();
@@ -1630,7 +1630,7 @@ async fn an_encoded_presentation_decodes_frame_for_frame() {
     use crate::buffer::Buffer;
     use crate::codec::adts::AdtsConfig;
     use crate::converters::PixelFormat;
-    use crate::element::{ConsumeContext, Sink, Snk, Source};
+    use crate::element::{ConsumeContext, Sink, Source};
     use crate::elements::codec::{
         AacDecoder, AudioDecoderElement, H264Decoder, H264Encoder, H264EncoderConfig,
     };
@@ -1708,11 +1708,11 @@ async fn an_encoded_presentation_decodes_frame_for_frame() {
             .with_framerate(VIDEO_FPS, 1)
             .with_num_frames(VIDEO_FRAMES),
     );
-    let convert = write.add_filter(
+    let convert = write.add_transform(
         "convert",
         VideoConvertElement::new().with_output_format(PixelFormat::I420),
     );
-    let encode = write.add_filter("encode", H264Encoder::new(encoder).unwrap());
+    let encode = write.add_transform("encode", H264Encoder::new(encoder).unwrap());
     let sound = write.add_source(
         "sound",
         SilentAac {
@@ -1721,7 +1721,7 @@ async fn an_encoded_presentation_decodes_frame_for_frame() {
         },
     );
     let mux = write.add_muxer("tsmux", mux);
-    let sink = write.add_element("hls", Snk(hls));
+    let sink = write.add_sink("hls", hls);
     write.link(picture, convert).unwrap();
     write.link(convert, encode).unwrap();
     write.link_pads(encode, "src", mux, "video_0").unwrap();
@@ -1776,7 +1776,7 @@ async fn an_encoded_presentation_decodes_frame_for_frame() {
     let mut play = Pipeline::new();
     let hls = play.add_async_source("hls", src);
     let demux = play.add_demuxer("tsdemux", TsDemuxElement::new());
-    let h264 = play.add_filter("h264dec", H264Decoder::new().unwrap());
+    let h264 = play.add_transform("h264dec", H264Decoder::new().unwrap());
     let aac = play.add_transform("aacdec", AudioDecoderElement::new(AacDecoder::adts()));
     let pictures = play.add_sink("pictures", Pictures(decoded.clone()));
     let samples = play.add_sink("samples", Samples(decoded.clone()));

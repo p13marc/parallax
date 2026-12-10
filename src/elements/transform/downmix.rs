@@ -26,7 +26,7 @@ const SURROUND_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2; // −3 dB
 /// everything a caller needs is here and on the methods below.
 ///
 /// ```rust,ignore
-/// let node = pipeline.add_filter("downmix", AudioDownmix::new());
+/// let node = pipeline.add_transform("downmix", AudioDownmix::new());
 /// pipeline.link(decoder, node)?;
 /// pipeline.link(node, sink)?;
 /// ```

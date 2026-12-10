@@ -436,7 +436,7 @@ fn hold_snapshot_reads_the_elements_before_start() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource { count: 0, max: 0 });
-    let fwd = pipeline.add_filter("fwd", Forwarder);
+    let fwd = pipeline.add_transform("fwd", Forwarder);
     let sink = pipeline.add_sink("sink", HoldingSink);
     pipeline
         .link_pads_full(src, "src", fwd, "sink", LinkPolicy::Block, Some(4))
@@ -478,8 +478,8 @@ fn a_passthrough_chain_accumulates_every_hop() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource { count: 0, max: 0 });
-    let a = pipeline.add_filter("a", Forwarder);
-    let b = pipeline.add_filter("b", Forwarder);
+    let a = pipeline.add_transform("a", Forwarder);
+    let b = pipeline.add_transform("b", Forwarder);
     let sink = pipeline.add_sink(
         "sink",
         CountingSink {

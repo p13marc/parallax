@@ -43,8 +43,8 @@ use std::sync::Arc;
 /// # Example
 ///
 /// ```rust,ignore
-/// impl Element for MyGainFilter {
-///     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> { /* ... */ }
+/// impl Transform for MyGainFilter {
+///     fn transform(&mut self, buffer: Buffer) -> Result<Output> { /* ... */ }
 ///
 ///     fn execution_hints(&self) -> ExecutionHints {
 ///         ExecutionHints::rt_safe()
@@ -597,7 +597,7 @@ pub trait Source: Send {
 
     /// How many buffers the downstream graph can hold in flight.
     ///
-    /// See [`Element::set_output_budget`] — same contract, same reason to
+    /// See [`Transform::set_output_budget`] — same contract, same reason to
     /// override it: this source owns the arena its output buffers come from.
     fn set_output_budget(&mut self, _budget: crate::memory::OutputBudget) {
         // Default: ignore
@@ -701,7 +701,7 @@ pub trait AsyncSource: Send {
 
     /// How many buffers the downstream graph can hold in flight.
     ///
-    /// See [`Element::set_output_budget`] — same contract, same reason to
+    /// See [`Transform::set_output_budget`] — same contract, same reason to
     /// override it: this source owns the arena its output buffers come from.
     fn set_output_budget(&mut self, _budget: crate::memory::OutputBudget) {
         // Default: ignore
@@ -973,207 +973,30 @@ pub trait AsyncSink: Send {
 }
 
 // ============================================================================
-// Element Trait (Legacy)
+// Transform Trait
 // ============================================================================
 
-/// A transform element that processes buffers.
+/// A transform: one buffer in, an [`Output`] back — none (the buffer was
+/// filtered or is being held), one, or several.
 ///
-/// Elements sit in the middle of a pipeline, receiving buffers from
-/// upstream and sending transformed buffers downstream.
-///
-/// # Return Values
-///
-/// - `Ok(Some(buffer))`: Emit a buffer downstream
-/// - `Ok(None)`: Drop this buffer (filter it out)
-/// - `Err(...)`: Signal an error
-///
-/// # Note
-///
-/// This is the legacy trait that returns `Option<Buffer>`. For new elements
-/// that produce multiple outputs, use [`Transform`] which returns [`Output`].
+/// This is the trait of every mid-graph element that is not a muxer or a
+/// demuxer: filters, converters, decoders, encoders, payloaders.
 ///
 /// # Example
 ///
 /// ```rust,ignore
-/// struct UppercaseFilter;
+/// struct DropEmpty;
 ///
-/// impl Element for UppercaseFilter {
-///     fn process(&mut self, mut buffer: Buffer) -> Result<Option<Buffer>> {
-///         // This is a simplified example - real implementation would
-///         // need to handle the buffer's memory properly
-///         Ok(Some(buffer))
+/// impl Transform for DropEmpty {
+///     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+///         if buffer.is_empty() {
+///             Ok(Output::none())
+///         } else {
+///             Ok(Output::single(buffer))
+///         }
 ///     }
 /// }
-/// ```
-pub trait Element: Send {
-    /// Process an input buffer and optionally produce an output buffer.
-    ///
-    /// Return `Ok(None)` to filter out (drop) the buffer.
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>>;
-
-    /// Flush any buffered data at end-of-stream.
-    ///
-    /// Called by the executor when EOS is received. Elements that buffer
-    /// data (like video encoders) should drain their internal buffers here.
-    ///
-    /// The executor will call this method repeatedly until it returns
-    /// `Ok(None)`, allowing elements to produce multiple outputs during flush.
-    ///
-    /// Default implementation returns `Ok(None)` (no buffered data).
-    fn flush(&mut self) -> Result<Option<Buffer>> {
-        Ok(None)
-    }
-
-    /// Set the bus handle for posting messages.
-    ///
-    /// Called by the adapter before pipeline execution. Override this
-    /// to receive a bus handle for posting QoS, error, or other messages.
-    fn set_bus(&mut self, _bus: crate::pipeline::bus::BusHandle) {
-        // Default: ignore
-    }
-
-    /// How many buffers the downstream graph can hold in flight.
-    ///
-    /// Called by the executor before the pipeline starts. Override it if this
-    /// element owns an output [`SharedArena`](crate::memory::SharedArena):
-    /// store the budget and size the arena from it, because an arena smaller
-    /// than what the links can hold will run out of slots as soon as a consumer
-    /// falls behind.
-    ///
-    /// Arenas are usually built lazily from the first frame's geometry, so
-    /// store the budget rather than acting on it here — and consult it again on
-    /// the rebuild that follows a resolution change:
-    ///
-    /// ```rust,ignore
-    /// fn set_output_budget(&mut self, budget: OutputBudget) {
-    ///     self.budget = Some(budget);
-    /// }
-    ///
-    /// // ...later, on the first frame:
-    /// let slots = self.budget.unwrap_or_default().resolve(
-    ///     defaults::VIDEO_ENCODER_SLOT_COUNT, slot_size);
-    /// self.arena = Some(SharedArena::new(slot_size, slots)?);
-    /// ```
-    ///
-    /// Default: ignore, which is right for any element that does not allocate
-    /// its own output buffers.
-    fn set_output_budget(&mut self, _budget: crate::memory::OutputBudget) {
-        // Default: ignore
-    }
-
-    /// The memory type negotiation fixated for this element's output link
-    /// (#194). Delivered by the executor before start, like
-    /// [`set_output_budget`](Self::set_output_budget). An element that can
-    /// emit [`External`](crate::memory::MemoryType::External) buffers (a
-    /// decoder wrapping codec-owned pictures) gates on receiving
-    /// `MemoryType::External` here and packs into its arena otherwise —
-    /// the mid-graph mirror of `Source::set_negotiated_memory` (#145).
-    ///
-    /// Default: ignore.
-    fn set_negotiated_memory(&mut self, _memory: crate::memory::MemoryType) {
-        // Default: ignore
-    }
-
-    /// Get the name of this element (for debugging/logging).
-    fn name(&self) -> &str {
-        std::any::type_name::<Self>()
-    }
-
-    /// Get the input caps (what formats this element accepts).
-    fn input_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the output caps (what formats this element produces).
-    fn output_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the input media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `input_caps()` assuming CPU memory.
-    fn input_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.input_caps())
-    }
-
-    /// Get the output media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `output_caps()` assuming CPU memory.
-    fn output_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.output_caps())
-    }
-
-    /// Get execution hints for automatic scheduling decisions.
-    fn execution_hints(&self) -> ExecutionHints {
-        ExecutionHints::default()
-    }
-
-    /// Handle a downstream event (EOS, segment, tags, etc.).
-    ///
-    /// Transform elements can intercept and modify events.
-    /// Return `Some(event)` to forward, `None` to consume.
-    ///
-    /// Default implementation forwards all events.
-    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
-        Some(event)
-    }
-
-    /// Handle an upstream event (seek, QoS, etc.).
-    ///
-    /// Return `EventResult::Handled` if processed, `EventResult::NotHandled` to pass upstream.
-    ///
-    /// Default implementation passes all events upstream.
-    fn handle_upstream_event(&mut self, _event: &Event) -> EventResult {
-        EventResult::NotHandled
-    }
-
-    /// The latency this element deliberately introduces (#184) — e.g. a
-    /// jitter buffer's depth. Summed into the pipeline latency at start.
-    /// Default: none.
-    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
-        None
-    }
-
-    /// Buffers held beyond the one in hand (#189); see
-    /// [`Sink::retained_buffers`]. A transform that clones inputs into an
-    /// internal queue (a timeshift window, an interleave stash) declares
-    /// the queue's depth here so the *upstream* arena is sized for it.
-    fn retained_buffers(&self) -> usize {
-        0
-    }
-
-    /// May this element forward its **input buffer** as its output (#189)?
-    ///
-    /// A zero-copy passthrough (`Ok(Some(buffer))` with the input, in-place
-    /// mutation included) keeps the *upstream producer's* arena slot live
-    /// through this element's own downstream links, so the executor
-    /// accumulates the producer's budget straight through every element
-    /// that answers `true`. Answer from configuration where it decides —
-    /// a pinned-format converter that always copies stays `false`.
-    /// Default: `false` (the element emits from its own memory).
-    fn passthrough(&self) -> bool {
-        false
-    }
-}
-
-// ============================================================================
-// Transform Trait (New)
-// ============================================================================
-
-/// A transform element that processes buffers and may produce multiple outputs.
 ///
-/// This is the modern version of [`Element`] that returns [`Output`] instead
-/// of `Option<Buffer>`, allowing elements to produce zero, one, or multiple
-/// output buffers per input.
-///
-/// # When to Use
-///
-/// - Use `Transform` for new elements that may produce multiple outputs
-/// - Use `Element` for simple 1-to-1 or filter elements
-///
-/// # Example
-///
-/// ```rust,ignore
 /// struct LineSplitter;
 ///
 /// impl Transform for LineSplitter {
@@ -1265,7 +1088,18 @@ pub trait Transform: Send {
     /// the links can hold runs out of slots as soon as a consumer falls
     /// behind. Arenas are usually built lazily from the first frame's
     /// geometry, so store the budget and consult it again on the rebuild
-    /// that follows a resolution change.
+    /// that follows a resolution change:
+    ///
+    /// ```rust,ignore
+    /// fn set_output_budget(&mut self, budget: OutputBudget) {
+    ///     self.budget = Some(budget);
+    /// }
+    ///
+    /// // ...later, on the first frame:
+    /// let slots = self.budget.unwrap_or_default().resolve(
+    ///     defaults::VIDEO_ENCODER_SLOT_COUNT, slot_size);
+    /// self.arena = Some(SharedArena::new(slot_size, slots)?);
+    /// ```
     ///
     /// Default: ignore, which is right for a transform that does not
     /// allocate its own output buffers.
@@ -1454,73 +1288,6 @@ pub trait AsyncTransform: Send {
     /// Default: `false` (the output comes from this transform's own memory).
     fn passthrough(&self) -> bool {
         false
-    }
-}
-
-// Blanket implementation: Element implements Transform
-impl<T: Element> Transform for T {
-    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        self.process(buffer).map(Output::from)
-    }
-
-    fn flush(&mut self) -> Result<Output> {
-        drain_flush(|| Element::flush(self))
-    }
-
-    fn name(&self) -> &str {
-        Element::name(self)
-    }
-
-    fn input_caps(&self) -> Caps {
-        Element::input_caps(self)
-    }
-
-    fn output_caps(&self) -> Caps {
-        Element::output_caps(self)
-    }
-
-    fn input_media_caps(&self) -> ElementMediaCaps {
-        Element::input_media_caps(self)
-    }
-
-    fn output_media_caps(&self) -> ElementMediaCaps {
-        Element::output_media_caps(self)
-    }
-
-    fn execution_hints(&self) -> ExecutionHints {
-        Element::execution_hints(self)
-    }
-
-    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
-        Element::handle_downstream_event(self, event)
-    }
-
-    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
-        Element::handle_upstream_event(self, event)
-    }
-
-    fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
-        Element::set_output_budget(self, budget);
-    }
-
-    fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
-        Element::set_bus(self, bus);
-    }
-
-    fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
-        Element::set_negotiated_memory(self, memory);
-    }
-
-    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
-        Element::latency(self)
-    }
-
-    fn retained_buffers(&self) -> usize {
-        Element::retained_buffers(self)
-    }
-
-    fn passthrough(&self) -> bool {
-        Element::passthrough(self)
     }
 }
 
@@ -1884,7 +1651,7 @@ pub trait Demuxer: Send {
 
     /// How many buffers the downstream graph can hold in flight.
     ///
-    /// See [`Element::set_output_budget`] — same contract, same reason to
+    /// See [`Transform::set_output_budget`] — same contract, same reason to
     /// override it: this demuxer owns the arena its output buffers come from.
     fn set_output_budget(&mut self, _budget: crate::memory::OutputBudget) {
         // Default: ignore
@@ -1981,7 +1748,7 @@ pub trait Muxer: Send {
 
     /// How many buffers the downstream graph can hold in flight.
     ///
-    /// See [`Element::set_output_budget`] — same contract, same reason to
+    /// See [`Transform::set_output_budget`] — same contract, same reason to
     /// override it: this muxer owns the arena its output buffers come from.
     fn set_output_budget(&mut self, _budget: crate::memory::OutputBudget) {
         // Default: ignore
@@ -2096,8 +1863,7 @@ pub trait AsyncElementDyn {
     /// Synchronous fast path for [`process`](Self::process).
     ///
     /// Only called when [`dispatches_inline`](Self::dispatches_inline) is
-    /// `true`. (`SyncElement::process_sync` is a different, RT-scheduler
-    /// facing method — hence the `_inline` name.)
+    /// `true`. It is also the call the RT data thread makes.
     fn process_inline(&mut self, _input: Option<Buffer>) -> Result<Option<Buffer>> {
         Err(crate::error::Error::Element(
             "process_inline called on an async element".into(),
@@ -2419,7 +2185,7 @@ pub trait AsyncElementDyn {
     ///
     /// Called by the executor when starting the pipeline, before the element
     /// moves into its task. Elements that own an output arena size it from
-    /// this; see [`Element::set_output_budget`].
+    /// this; see [`Transform::set_output_budget`].
     ///
     /// Default implementation does nothing. Adapters override this to forward
     /// to the element they wrap.
@@ -2462,87 +2228,6 @@ pub trait AsyncElementDyn {
     fn as_clock_provider(&self) -> Option<&dyn ClockProvider> {
         None
     }
-
-    /// Get a sync processing interface if this element supports it.
-    ///
-    /// Elements that implement [`SyncElement`] and are wrapped via
-    /// [`SyncElementAdapter`] return `Some`. All others return `None`.
-    ///
-    /// This is used by the RT data thread to dispatch processing without
-    /// going through the async `process()` method.
-    fn as_sync_element(&mut self) -> Option<&mut dyn SyncElement> {
-        None
-    }
-}
-
-// ============================================================================
-// Sync Element Trait (RT-safe)
-// ============================================================================
-
-/// Trait for RT-safe synchronous element processing.
-///
-/// Elements implementing this trait can run in the RT data thread
-/// without blocking on async operations. They must not:
-/// - Allocate memory (no `Vec::push`, no `Box::new`)
-/// - Block on I/O (no file/network operations)
-/// - Take locks that might be held by non-RT threads
-///
-/// The buffer is processed in-place or replaced.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use parallax::element::SyncElement;
-/// use parallax::buffer::Buffer;
-/// use parallax::error::Result;
-///
-/// struct Gain { factor: f32 }
-///
-/// impl SyncElement for Gain {
-///     fn process_sync(&mut self, mut buffer: Buffer) -> Result<Option<Buffer>> {
-///         let data = buffer.data_mut();
-///         for sample in data.chunks_exact_mut(4) {
-///             let val = f32::from_le_bytes(sample.try_into().unwrap());
-///             let out = val * self.factor;
-///             sample.copy_from_slice(&out.to_le_bytes());
-///         }
-///         Ok(Some(buffer))
-///     }
-/// }
-/// ```
-pub trait SyncElement: Send {
-    /// Process a buffer synchronously. Returns `None` for filtered/dropped buffers.
-    fn process_sync(&mut self, buffer: Buffer) -> Result<Option<Buffer>>;
-
-    /// Flush at EOS. Returns any buffered data.
-    fn flush_sync(&mut self) -> Result<Option<Buffer>> {
-        Ok(None)
-    }
-
-    /// How many buffers the downstream graph can hold in flight.
-    ///
-    /// See [`Element::set_output_budget`] — same contract, same reason to
-    /// override it: this element owns the arena its output buffers come from.
-    fn set_output_budget(&mut self, _budget: crate::memory::OutputBudget) {
-        // Default: ignore
-    }
-}
-
-// Blanket impl: every sync Element is also a SyncElement.
-// This allows ElementAdapter to return as_sync_element() for any Element,
-// but the RT thread only uses it when is_rt_safe() is true.
-impl<T: Element> SyncElement for T {
-    fn process_sync(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        self.process(buffer)
-    }
-
-    fn flush_sync(&mut self) -> Result<Option<Buffer>> {
-        self.flush()
-    }
-
-    fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
-        Element::set_output_budget(self, budget);
-    }
 }
 
 /// Upper bound on one EOS drain, guarding against a flush that never
@@ -2552,8 +2237,9 @@ const FLUSH_DRAIN_LIMIT: usize = 4096;
 
 /// Drain a one-buffer-per-call `flush` into a single [`Output`].
 ///
-/// The `Element`/`SyncElement`/`Muxer` flush contract is "called repeatedly
-/// until `Ok(None)`", but the executor calls the dyn `flush()` exactly once
+/// The `Muxer` flush contract is "called repeatedly until `Ok(None)`" — and
+/// a transform that holds frames often has a one-at-a-time drain of its own
+/// ([`Output::drain`]) — but the executor calls the dyn `flush()` exactly once
 /// at EOS — so the adapters own the loop. Without it, a decoder holding a
 /// reorder/frame-delay pipeline (dav1d, openh264) emitted only its first
 /// held frame at EOS and silently dropped the rest.
@@ -2573,86 +2259,6 @@ fn drain_flush(mut flush_once: impl FnMut() -> Result<Option<Buffer>>) -> Result
         }
     }
     Ok(Output::from(drained))
-}
-
-/// Adapter: [`SyncElement`] → [`AsyncElementDyn`].
-///
-/// Wraps a `SyncElement` so it can be used in the pipeline graph
-/// (which requires `AsyncElementDyn`). In the RT data thread, the
-/// executor calls `as_sync_element()` to bypass the async path entirely.
-pub struct SyncElementAdapter<T: SyncElement> {
-    inner: T,
-    name: String,
-}
-
-impl<T: SyncElement> SyncElementAdapter<T> {
-    /// Create a new sync element adapter.
-    pub fn new(element: T, name: impl Into<String>) -> Self {
-        Self {
-            inner: element,
-            name: name.into(),
-        }
-    }
-
-    /// Get a reference to the inner element.
-    pub fn inner(&self) -> &T {
-        &self.inner
-    }
-
-    /// Get a mutable reference to the inner element.
-    pub fn inner_mut(&mut self) -> &mut T {
-        &mut self.inner
-    }
-}
-
-impl<T: SyncElement + 'static> SendAsyncElementDyn for SyncElementAdapter<T> {
-    // Sync author trait: the inline forms are the canonical bodies (#175).
-    fn dispatches_inline(&self) -> bool {
-        true
-    }
-
-    fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
-        self.inner.set_output_budget(budget);
-    }
-
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn element_type(&self) -> ElementType {
-        ElementType::Transform
-    }
-
-    fn process_inline(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
-        match input {
-            Some(buffer) => self.inner.process_sync(buffer),
-            None => Ok(None),
-        }
-    }
-
-    async fn process(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
-        SendAsyncElementDyn::process_inline(self, input)
-    }
-
-    fn execution_hints(&self) -> ExecutionHints {
-        ExecutionHints::rt_safe()
-    }
-
-    async fn flush(&mut self) -> Result<Output> {
-        drain_flush(|| self.inner.flush_sync())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        &self.inner
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        &mut self.inner
-    }
-
-    fn as_sync_element(&mut self) -> Option<&mut dyn SyncElement> {
-        Some(&mut self.inner)
-    }
 }
 
 // ============================================================================
@@ -3118,231 +2724,6 @@ impl<S: Sink + Send + 'static> SendAsyncElementDyn for SinkAdapter<S> {
     }
 }
 
-/// Wrapper to adapt a sync [`Element`] to [`AsyncElementDyn`].
-pub struct ElementAdapter<E: Element> {
-    inner: E,
-}
-
-impl<E: Element> ElementAdapter<E> {
-    /// Create a new element adapter.
-    pub fn new(element: E) -> Self {
-        Self { inner: element }
-    }
-}
-
-impl<E: Element + Send + 'static> SendAsyncElementDyn for ElementAdapter<E> {
-    // Sync author trait: the inline forms are the canonical bodies (#175).
-    fn dispatches_inline(&self) -> bool {
-        true
-    }
-
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn element_type(&self) -> ElementType {
-        ElementType::Transform
-    }
-
-    // #163: upstream events route hop-by-hop; the adapter forwards them to
-    // the author trait so mid-graph elements can handle or translate them.
-    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
-        self.inner.handle_upstream_event(event)
-    }
-
-    // #184: declared latency feeds the start-time pipeline aggregate.
-    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
-        self.inner.latency()
-    }
-
-    // #189: retained buffers and passthrough feed the upstream producer's
-    // arena budget.
-    fn retained_buffers(&self) -> usize {
-        self.inner.retained_buffers()
-    }
-
-    fn passthrough(&self) -> bool {
-        self.inner.passthrough()
-    }
-
-    // #164: without this override the dyn default swallowed the call, so a
-    // mid-graph element (Queue2's FlushStart handling, for one) never saw
-    // downstream events in a running pipeline.
-    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
-        self.inner.handle_downstream_event(event)
-    }
-
-    fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
-        self.inner.set_bus(bus);
-    }
-
-    fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
-        self.inner.set_output_budget(budget);
-    }
-
-    fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
-        self.inner.set_negotiated_memory(memory);
-    }
-
-    fn process_inline(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
-        match input {
-            Some(buffer) => self.inner.process(buffer),
-            None => Ok(None),
-        }
-    }
-
-    async fn process(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
-        SendAsyncElementDyn::process_inline(self, input)
-    }
-
-    fn input_caps(&self) -> Caps {
-        self.inner.input_caps()
-    }
-
-    fn output_caps(&self) -> Caps {
-        self.inner.output_caps()
-    }
-
-    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
-        self.inner.input_media_caps()
-    }
-
-    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
-        self.inner.output_media_caps()
-    }
-
-    fn execution_hints(&self) -> ExecutionHints {
-        self.inner.execution_hints()
-    }
-
-    async fn flush(&mut self) -> Result<Output> {
-        drain_flush(|| self.inner.flush())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        &self.inner
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        &mut self.inner
-    }
-
-    fn as_sync_element(&mut self) -> Option<&mut dyn SyncElement> {
-        if self.inner.execution_hints().is_rt_safe() {
-            Some(&mut self.inner)
-        } else {
-            None
-        }
-    }
-}
-
-/// Wrapper to adapt a boxed [`Element`] trait object to [`AsyncElementDyn`].
-///
-/// This is used when the element type is not known at compile time,
-/// such as when creating elements from a factory.
-pub struct BoxedElementAdapter {
-    inner: Box<dyn Element + Send>,
-}
-
-impl BoxedElementAdapter {
-    /// Create a new boxed element adapter.
-    pub fn new(element: Box<dyn Element + Send>) -> Self {
-        Self { inner: element }
-    }
-}
-
-impl SendAsyncElementDyn for BoxedElementAdapter {
-    // Sync author trait: the inline forms are the canonical bodies (#175).
-    fn dispatches_inline(&self) -> bool {
-        true
-    }
-
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn element_type(&self) -> ElementType {
-        ElementType::Transform
-    }
-
-    // #163: upstream events route hop-by-hop; the adapter forwards them to
-    // the author trait so mid-graph elements can handle or translate them.
-    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
-        self.inner.handle_upstream_event(event)
-    }
-
-    // #184: declared latency feeds the start-time pipeline aggregate.
-    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
-        self.inner.latency()
-    }
-
-    // #189: retained buffers and passthrough feed the upstream producer's
-    // arena budget.
-    fn retained_buffers(&self) -> usize {
-        self.inner.retained_buffers()
-    }
-
-    fn passthrough(&self) -> bool {
-        self.inner.passthrough()
-    }
-
-    // #164: without this override the dyn default swallowed the call, so a
-    // mid-graph element (Queue2's FlushStart handling, for one) never saw
-    // downstream events in a running pipeline.
-    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
-        self.inner.handle_downstream_event(event)
-    }
-
-    fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
-        self.inner.set_bus(bus);
-    }
-
-    fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
-        self.inner.set_output_budget(budget);
-    }
-
-    fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
-        self.inner.set_negotiated_memory(memory);
-    }
-
-    fn process_inline(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
-        match input {
-            Some(buffer) => self.inner.process(buffer),
-            None => Ok(None),
-        }
-    }
-
-    async fn process(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
-        SendAsyncElementDyn::process_inline(self, input)
-    }
-
-    fn input_caps(&self) -> Caps {
-        self.inner.input_caps()
-    }
-
-    fn output_caps(&self) -> Caps {
-        self.inner.output_caps()
-    }
-
-    fn execution_hints(&self) -> ExecutionHints {
-        self.inner.execution_hints()
-    }
-
-    async fn flush(&mut self) -> Result<Output> {
-        drain_flush(|| self.inner.flush())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        // BoxedElementAdapter contains a trait object, not a concrete type.
-        // We return self since the original type is not recoverable.
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
 /// One answer for `process`, the rest of `output` queued behind whatever is
 /// already waiting — an input is never spent on fetching an older output.
 ///
@@ -3395,8 +2776,7 @@ impl<T: Transform + Send + 'static> SendAsyncElementDyn for TransformAdapter<T> 
         self.inner.handle_upstream_event(event)
     }
 
-    // #164: without this override the dyn default swallowed the call — see
-    // ElementAdapter.
+    // #164: without this override the dyn default swallowed the call.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
         self.inner.handle_downstream_event(event)
     }
@@ -3847,8 +3227,7 @@ impl<T: AsyncTransform + Send + 'static> SendAsyncElementDyn for AsyncTransformA
         self.inner.handle_upstream_event(event)
     }
 
-    // #164: without this override the dyn default swallowed the call — see
-    // ElementAdapter.
+    // #164: without this override the dyn default swallowed the call.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
         self.inner.handle_downstream_event(event)
     }
@@ -4320,9 +3699,9 @@ mod tests {
 
     struct PassThrough;
 
-    impl Element for PassThrough {
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-            Ok(Some(buffer))
+    impl Transform for PassThrough {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::single(buffer))
         }
     }
 
@@ -4436,9 +3815,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_element_adapter() {
+    async fn test_transform_adapter() {
         let element = PassThrough;
-        let mut adapter = ElementAdapter::new(element);
+        let mut adapter = TransformAdapter::new(element);
 
         assert_eq!(
             AsyncElementDyn::element_type(&adapter),
@@ -4455,20 +3834,6 @@ mod tests {
             .unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().metadata().sequence, 42);
-    }
-
-    #[test]
-    fn test_element_implements_transform() {
-        let mut element = PassThrough;
-
-        let arena = SharedArena::new(1024, 4).unwrap();
-        let slot = arena.acquire().unwrap();
-        let handle = MemoryHandle::new(slot);
-        let buffer = Buffer::new(handle, Metadata::from_sequence(42));
-
-        // Use Transform trait on Element
-        let output = Transform::transform(&mut element, buffer).unwrap();
-        assert!(output.is_single());
     }
 
     #[test]
@@ -4658,17 +4023,17 @@ mod tests {
     #[test]
     fn test_element_default_hints() {
         let element = PassThrough;
-        let hints = Element::execution_hints(&element);
+        let hints = Transform::execution_hints(&element);
         assert!(!hints.is_rt_safe());
     }
 
     // Test custom RT-safe element
     struct RtSafeProcessor;
 
-    impl Element for RtSafeProcessor {
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    impl Transform for RtSafeProcessor {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
             // No allocations, just pass through
-            Ok(Some(buffer))
+            Ok(Output::single(buffer))
         }
 
         fn execution_hints(&self) -> ExecutionHints {
@@ -4679,7 +4044,7 @@ mod tests {
     #[test]
     fn test_custom_rt_safe_element() {
         let element = RtSafeProcessor;
-        let hints = Element::execution_hints(&element);
+        let hints = Transform::execution_hints(&element);
         assert!(hints.is_rt_safe());
         assert_eq!(hints.latency, LatencyHint::Low);
     }
@@ -4688,7 +4053,7 @@ mod tests {
     async fn test_adapter_forwards_hints() {
         // Test that adapters correctly forward execution_hints
         let element = RtSafeProcessor;
-        let adapter = ElementAdapter::new(element);
+        let adapter = TransformAdapter::new(element);
 
         let hints = SendAsyncElementDyn::execution_hints(&adapter);
         assert!(hints.is_rt_safe());
@@ -4760,15 +4125,10 @@ mod tests {
 
     /// #164: the mid-graph adapters must forward `handle_downstream_event`
     /// to the author trait. Before the fix the dyn default swallowed the
-    /// call, so an `Element`'s FlushStart handling (Queue2's ring drop) was
+    /// call, so a transform's FlushStart handling (Queue2's ring drop) was
     /// dead code in a running pipeline.
     mod downstream_event_forwarding {
         use super::*;
-
-        /// Records the downstream events it is offered.
-        struct RecordingElement {
-            seen: Vec<&'static str>,
-        }
 
         fn label(event: &Event) -> &'static str {
             match event {
@@ -4778,16 +4138,7 @@ mod tests {
             }
         }
 
-        impl Element for RecordingElement {
-            fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-                Ok(Some(buffer))
-            }
-            fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
-                self.seen.push(label(&event));
-                Some(event)
-            }
-        }
-
+        /// Records the downstream events it is offered.
         struct RecordingTransform {
             seen: Vec<&'static str>,
         }
@@ -4817,27 +4168,20 @@ mod tests {
         }
 
         #[test]
-        fn element_adapter_forwards() {
-            let mut adapter = ElementAdapter::new(RecordingElement { seen: vec![] });
-            let out = SendAsyncElementDyn::handle_downstream_event(&mut adapter, Event::FlushStart);
-            assert!(matches!(out, Some(Event::FlushStart)));
-            assert_eq!(adapter.inner.seen, ["flush-start"]);
-        }
-
-        #[test]
-        fn boxed_element_adapter_forwards() {
-            // The recorder is behind a Box<dyn Element>, so observe through
+        fn a_boxed_transform_forwards() {
+            // The recorder is behind a Box<dyn Transform>, so observe through
             // the returned event only: a consuming inner (None) must surface.
             struct Consuming;
-            impl Element for Consuming {
-                fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-                    Ok(Some(buffer))
+            impl Transform for Consuming {
+                fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+                    Ok(Output::single(buffer))
                 }
                 fn handle_downstream_event(&mut self, _event: Event) -> Option<Event> {
                     None
                 }
             }
-            let mut adapter = BoxedElementAdapter::new(Box::new(Consuming));
+            let boxed: Box<dyn Transform + Send> = Box::new(Consuming);
+            let mut adapter = TransformAdapter::new(boxed);
             let out = SendAsyncElementDyn::handle_downstream_event(&mut adapter, Event::FlushStart);
             assert!(
                 out.is_none(),
@@ -5105,9 +4449,9 @@ mod tests {
         assert!(!SendAsyncElementDyn::passthrough(&adapter));
     }
 
-    /// A boxed transform is the transform: the forwarding impl leaves no
-    /// method of the trait to its default. Asked through the adapter, as the
-    /// executor would.
+    /// A boxed transform is the transform inside: its name, hints, media
+    /// caps, retention, passthrough, latency and both event answers, asked
+    /// through the adapter as the executor would.
     #[test]
     fn a_boxed_transform_declares_what_the_transform_inside_does() {
         struct Says;
@@ -5133,6 +4477,27 @@ mod tests {
             fn handle_downstream_event(&mut self, _event: Event) -> Option<Event> {
                 None
             }
+            fn handle_upstream_event(&mut self, _event: &Event) -> EventResult {
+                EventResult::Handled { position: Some(7) }
+            }
+            fn input_media_caps(&self) -> ElementMediaCaps {
+                narrow_caps()
+            }
+            fn output_media_caps(&self) -> ElementMediaCaps {
+                narrow_caps()
+            }
+        }
+        /// Anything that is not the `any()` a default answers.
+        fn narrow_caps() -> ElementMediaCaps {
+            use crate::format::{CapsValue, FormatMemoryCap, MemoryCaps, VideoFormatCaps};
+            ElementMediaCaps::new(vec![FormatMemoryCap::new(
+                VideoFormatCaps {
+                    width: CapsValue::Fixed(64),
+                    ..VideoFormatCaps::any()
+                }
+                .into(),
+                MemoryCaps::cpu_only(),
+            )])
         }
 
         let boxed: Box<dyn Transform + Send> = Box::new(Says);
@@ -5148,18 +4513,28 @@ mod tests {
         assert!(
             SendAsyncElementDyn::handle_downstream_event(&mut adapter, Event::FlushStart).is_none()
         );
+        assert!(matches!(
+            SendAsyncElementDyn::handle_upstream_event(&mut adapter, &Event::FlushStart),
+            EventResult::Handled { position: Some(7) }
+        ));
+        assert_eq!(
+            SendAsyncElementDyn::input_media_caps(&adapter),
+            narrow_caps()
+        );
+        assert_eq!(
+            SendAsyncElementDyn::output_media_caps(&adapter),
+            narrow_caps()
+        );
     }
 
-    /// An `Element` handed to `add_transform` goes through the blanket
-    /// `Transform` impl. It forwarded five methods of fifteen: hints, media
-    /// caps, events and every hook here were dropped on the way, so the
-    /// same element behaved differently by which `add_*` it was given to.
+    /// Everything a transform declares reaches the runtime through its
+    /// adapter: hints, media caps, retention, passthrough, latency and events.
     #[test]
-    fn an_element_used_as_a_transform_keeps_what_it_declared() {
+    fn the_adapter_keeps_what_a_transform_declared() {
         struct Declares;
-        impl Element for Declares {
-            fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-                Ok(Some(buffer))
+        impl Transform for Declares {
+            fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+                Ok(Output::single(buffer))
             }
             fn execution_hints(&self) -> ExecutionHints {
                 ExecutionHints::rt_safe()

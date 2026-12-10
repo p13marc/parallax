@@ -43,7 +43,7 @@
 //! let encoder = H264Encoder::new(config)?;
 //! let control = encoder.control();      // BEFORE start()
 //! let stats = encoder.stats();          //  ""
-//! pipeline.add_filter("enc", encoder);
+//! pipeline.add_transform("enc", encoder);
 //!
 //! let handle = executor.start(&mut pipeline)?;
 //! // ... later, when a new viewer subscribes:
@@ -268,7 +268,7 @@ impl EncoderParams {
 /// ```rust,ignore
 /// let encoder = H264Encoder::new(H264EncoderConfig::new())?;
 /// let control = encoder.control();          // BEFORE start
-/// pipeline.add_filter("enc", encoder);
+/// pipeline.add_transform("enc", encoder);
 /// let handle = executor.start(&mut pipeline)?;
 ///
 /// control.set_bitrate(800_000);        // 800 kbps

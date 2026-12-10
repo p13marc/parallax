@@ -27,7 +27,7 @@ async fn main() -> parallax::error::Result<()> {
 
     // Queue2 in stream mode: 4KB buffer, pause at 10%, resume at 90%
     let queue = Queue2::stream(4096).with_watermarks(10, 90);
-    let q = pipeline.add_filter("queue2", queue);
+    let q = pipeline.add_transform("queue2", queue);
 
     let sink = pipeline.add_sink("sink", NullSink::new());
 

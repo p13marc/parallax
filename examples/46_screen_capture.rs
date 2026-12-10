@@ -144,9 +144,9 @@ async fn main() -> Result<()> {
     let mut pipeline = Pipeline::new();
 
     let src = pipeline.add_source_with_arena("screen_capture", capture, arena);
-    let convert = pipeline.add_filter("videoconvert", converter);
-    let enc = pipeline.add_filter("h264enc", encoder);
-    let mux = pipeline.add_filter("mp4mux", mp4_mux);
+    let convert = pipeline.add_transform("videoconvert", converter);
+    let enc = pipeline.add_transform("h264enc", encoder);
+    let mux = pipeline.add_transform("mp4mux", mp4_mux);
     let sink = pipeline.add_async_sink("filesink", file_sink);
 
     pipeline.link(src, convert)?;

@@ -19,7 +19,7 @@ use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
 use parallax::codec::adts::AdtsConfig;
 use parallax::codec::annexb::{self, NalCodec};
-use parallax::element::{Muxer, MuxerInput, PadId, SimpleSink};
+use parallax::element::{ConsumeContext, Muxer, MuxerInput, PadId, Sink};
 use parallax::elements::TsDemux;
 use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxTrack};
 use parallax::elements::streaming::{HlsConfig, HlsSink};
@@ -215,13 +215,13 @@ fn segments_cut_from_the_muxer_start_at_keyframes() {
     for (pts, pad, bytes, keyframe) in inputs {
         let input = MuxerInput::new(pad, buffer(&bytes, pts, keyframe));
         if let Some(out) = mux.mux(input).expect("mux") {
-            SimpleSink::consume(&mut sink, &out).expect("consume");
+            Sink::consume(&mut sink, &ConsumeContext::new(&out)).expect("consume");
         }
     }
     while let Some(out) = mux.flush().expect("flush") {
-        SimpleSink::consume(&mut sink, &out).expect("consume");
+        Sink::consume(&mut sink, &ConsumeContext::new(&out)).expect("consume");
     }
-    SimpleSink::finish(&mut sink, EndReason::Eos).expect("finish");
+    Sink::finish(&mut sink, EndReason::Eos).expect("finish");
 
     let segments = read_segments(dir.path(), &playlist);
     assert_segments_start_clean(&segments);
@@ -307,13 +307,13 @@ fn write_two_runs(dir: &Path) -> String {
             *metadata = std::mem::take(metadata).discont();
         }
         if let Some(out) = mux.mux(MuxerInput::new(pad, buffer)).expect("mux") {
-            SimpleSink::consume(&mut sink, &out).expect("consume");
+            Sink::consume(&mut sink, &ConsumeContext::new(&out)).expect("consume");
         }
     }
     while let Some(out) = mux.flush().expect("flush") {
-        SimpleSink::consume(&mut sink, &out).expect("consume");
+        Sink::consume(&mut sink, &ConsumeContext::new(&out)).expect("consume");
     }
-    SimpleSink::finish(&mut sink, EndReason::Eos).expect("finish");
+    Sink::finish(&mut sink, EndReason::Eos).expect("finish");
     playlist
 }
 
@@ -485,7 +485,7 @@ fn serve(dir: std::path::PathBuf) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_encoder_pipeline_writes_segments_that_decode_on_their_own() {
     use parallax::converters::PixelFormat;
-    use parallax::element::{Snk, Transform};
+    use parallax::element::Transform;
     use parallax::elements::VideoTestSrc;
     use parallax::elements::codec::{H264Decoder, H264Encoder, H264EncoderConfig};
     use parallax::elements::transform::VideoConvertElement;
@@ -524,10 +524,10 @@ async fn a_real_encoder_pipeline_writes_segments_that_decode_on_their_own() {
 
     let mut pipeline = Pipeline::new();
     let s = pipeline.add_source("src", src);
-    let c = pipeline.add_filter("convert", convert);
-    let e = pipeline.add_filter("enc", encoder);
+    let c = pipeline.add_transform("convert", convert);
+    let e = pipeline.add_transform("enc", encoder);
     let m = pipeline.add_muxer("tsmux", mux);
-    let k = pipeline.add_element("hls", Snk(HlsSink::new(config).expect("hls sink")));
+    let k = pipeline.add_sink("hls", HlsSink::new(config).expect("hls sink"));
     pipeline.link(s, c).unwrap();
     pipeline.link(c, e).unwrap();
     pipeline.link(e, m).unwrap();

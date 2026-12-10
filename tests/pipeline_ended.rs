@@ -292,7 +292,7 @@ async fn stop_is_a_clean_end_not_an_abort() {
 async fn a_panicking_element_ends_the_pipeline_with_an_error() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(5));
-    let xfm = pipeline.add_filter("xfm", PanickingTransform);
+    let xfm = pipeline.add_transform("xfm", PanickingTransform);
     let snk = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -354,7 +354,7 @@ async fn a_panic_outside_the_guarded_calls_is_still_an_error() {
 async fn an_all_rt_graph_does_not_report_eos_before_it_runs() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", RtSource::new(20));
-    let xfm = pipeline.add_filter("rt", PassThrough::new());
+    let xfm = pipeline.add_transform("rt", PassThrough::new());
     let snk = pipeline.add_sink("sink", RtSink);
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();
@@ -381,7 +381,7 @@ async fn an_all_rt_graph_does_not_report_eos_before_it_runs() {
 async fn hybrid_reports_eos_once_the_rt_threads_are_joined() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(20));
-    let xfm = pipeline.add_filter("rt", PassThrough::new());
+    let xfm = pipeline.add_transform("rt", PassThrough::new());
     let snk = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, xfm).unwrap();
     pipeline.link(xfm, snk).unwrap();

@@ -33,7 +33,7 @@
 //! };
 //!
 //! let sink = DashSink::new(config)?;
-//! pipeline.add_node("dash", Snk(sink));
+//! pipeline.add_sink("dash", sink);
 //! ```
 
 use std::collections::VecDeque;
@@ -45,8 +45,7 @@ use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
 
 use super::segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter};
-use crate::buffer::Buffer;
-use crate::element::{ExecutionHints, SimpleSink};
+use crate::element::{ConsumeContext, ExecutionHints, Sink};
 use crate::error::{Error, Result};
 
 /// DASH output sink configuration.
@@ -659,8 +658,9 @@ impl DashSink {
     }
 }
 
-impl SimpleSink for DashSink {
-    fn consume(&mut self, buffer: &Buffer) -> Result<()> {
+impl Sink for DashSink {
+    fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
+        let buffer = ctx.buffer();
         let data = buffer.as_bytes();
         let pts = if buffer.metadata().pts.is_none() {
             self.current_pts
@@ -739,7 +739,7 @@ impl SimpleSink for DashSink {
     }
 }
 
-/// Last-resort finalization; the real one is [`SimpleSink::finish`] (#221).
+/// Last-resort finalization; the real one is [`Sink::finish`] (#221).
 impl Drop for DashSink {
     fn drop(&mut self) {
         // Try to finalize on drop
@@ -823,6 +823,7 @@ pub struct DashStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::Buffer;
 
     /// A buffer of `bytes` at `pts_ms`, with `flags`.
     fn fragment(bytes: &[u8], pts_ms: u64, flags: crate::metadata::BufferFlags) -> Buffer {
@@ -864,7 +865,11 @@ mod tests {
         .unwrap();
 
         // An initialization segment in band is the `HEADER` buffer.
-        SimpleSink::consume(&mut sink, &fragment(b"ftyp+moov", 0, BufferFlags::HEADER)).unwrap();
+        Sink::consume(
+            &mut sink,
+            &ConsumeContext::new(&fragment(b"ftyp+moov", 0, BufferFlags::HEADER)),
+        )
+        .unwrap();
 
         for frame in 0..7 * 30u64 {
             let flags = if frame % 30 == 0 {
@@ -873,7 +878,11 @@ mod tests {
                 BufferFlags::DELTA
             };
             let pts_ms = frame * 1000 / 30;
-            SimpleSink::consume(&mut sink, &fragment(b"moof+mdat", pts_ms, flags)).unwrap();
+            Sink::consume(
+                &mut sink,
+                &ConsumeContext::new(&fragment(b"moof+mdat", pts_ms, flags)),
+            )
+            .unwrap();
         }
         sink.finalize().unwrap();
 

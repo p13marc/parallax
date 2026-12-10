@@ -1625,8 +1625,8 @@ impl Executor {
                         tracing::warn!(
                             "SchedulingMode::RealTime requested, but no element reported \
                              ExecutionHints::rt_safe — running fully async. \
-                             Nodes: [{names}]. Implement SyncElement and return \
-                             ExecutionHints::rt_safe() from execution_hints() to opt in."
+                             Nodes: [{names}]. Return ExecutionHints::rt_safe() from a \
+                             sync element's execution_hints() to opt in."
                         );
                     } else {
                         tracing::warn!(

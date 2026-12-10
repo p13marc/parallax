@@ -220,11 +220,11 @@ async fn add_camera(
 
     let node = |what: &str| format!("{name}-{what}");
     let src = pipeline.add_async_source(node("rtsp"), camera);
-    let dec = pipeline.add_filter(node("decode"), decoder);
-    let gate = pipeline.add_filter(node("valve"), valve);
-    let scale = pipeline.add_filter(node("scale"), scale);
-    let thin = pipeline.add_filter(node("throttle"), throttle);
-    let enc = pipeline.add_filter(node("encode"), encoder);
+    let dec = pipeline.add_transform(node("decode"), decoder);
+    let gate = pipeline.add_transform(node("valve"), valve);
+    let scale = pipeline.add_transform(node("scale"), scale);
+    let thin = pipeline.add_transform(node("throttle"), throttle);
+    let enc = pipeline.add_transform(node("encode"), encoder);
     let out = pipeline.add_async_sink(node("publish"), sink);
     pipeline.link(src, dec)?;
     pipeline.link(dec, gate)?;

@@ -51,7 +51,7 @@ async fn dmabuf_flows_end_to_end_and_slots_recycle() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", DmaBufTestSrc::new(4096, POOL, FRAMES).unwrap());
-    let mid = pipeline.add_filter("mid", PassThrough::new());
+    let mid = pipeline.add_transform("mid", PassThrough::new());
     let appsink = AppSink::with_max_buffers(2);
     let handle_sink = appsink.handle();
     let snk = pipeline.add_async_sink("sink", appsink);

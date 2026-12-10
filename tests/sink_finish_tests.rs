@@ -11,7 +11,6 @@
 //! bounded so an unreachable peer cannot hang the teardown.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parallax::buffer::Buffer;
@@ -186,38 +185,6 @@ async fn a_sink_without_the_hook_is_untouched() {
     assert_eq!(handle.ended().await, EndReason::Eos);
 }
 
-/// `SimpleSink` is the third sink family, and the one that carries the two
-/// sinks whose only close path used to be `Drop` (`HlsSink`, `DashSink`).
-#[tokio::test(flavor = "multi_thread")]
-async fn the_simple_sink_family_gets_the_hook_too() {
-    use parallax::element::{SimpleSink, Snk};
-
-    struct SimpleRecorder(Arc<AtomicBool>);
-    impl SimpleSink for SimpleRecorder {
-        fn consume(&mut self, _buffer: &Buffer) -> Result<()> {
-            Ok(())
-        }
-        fn finish(&mut self, _reason: EndReason) -> Result<()> {
-            self.0.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-        fn name(&self) -> &str {
-            "simple_recorder"
-        }
-    }
-
-    let said = Arc::new(AtomicBool::new(false));
-    let mut pipeline = Pipeline::new();
-    let src = pipeline.add_source("src", NullSource::new(3));
-    let sink = pipeline.add_element("sink", Snk(SimpleRecorder(said.clone())));
-    pipeline.link(src, sink).unwrap();
-
-    let handle = Executor::new().start(&mut pipeline).unwrap();
-    handle.wait().await.unwrap();
-
-    assert!(said.load(Ordering::SeqCst));
-}
-
 /// #221's whole point, on the two sinks that actually motivated it.
 ///
 /// The hook's *mechanism* was pinned above with a fake sink. What was never
@@ -228,7 +195,7 @@ async fn the_simple_sink_family_gets_the_hook_too() {
 /// string built by a pure function.
 #[test]
 fn hls_finish_writes_the_endlist_that_marks_the_stream_over() {
-    use parallax::element::SimpleSink;
+    use parallax::element::{ConsumeContext, Sink};
     use parallax::elements::streaming::{HlsConfig, HlsSink};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -249,7 +216,11 @@ fn hls_finish_writes_the_endlist_that_marks_the_stream_over() {
         meta.pts = parallax::clock::ClockTime::from_millis(pts_ms);
         meta.flags |= parallax::metadata::BufferFlags::SYNC_POINT;
         meta.sequence = i as u64;
-        SimpleSink::consume(&mut sink, &payload(&[0xAB; 512], meta)).expect("consume");
+        Sink::consume(
+            &mut sink,
+            &ConsumeContext::new(&payload(&[0xAB; 512], meta)),
+        )
+        .expect("consume");
     }
 
     // Whatever is on disk now is a *live* playlist: still running.
@@ -260,7 +231,7 @@ fn hls_finish_writes_the_endlist_that_marks_the_stream_over() {
         );
     }
 
-    SimpleSink::finish(&mut sink, EndReason::Eos).expect("finish");
+    Sink::finish(&mut sink, EndReason::Eos).expect("finish");
 
     let after = std::fs::read_to_string(&playlist).expect("a playlist on disk");
     assert!(

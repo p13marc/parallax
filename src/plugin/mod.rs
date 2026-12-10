@@ -19,13 +19,13 @@
 //!
 //! ```ignore
 //! use parallax::plugin::{PluginDescriptor, ElementDescriptor};
-//! use parallax::element::Element;
+//! use parallax::element::{Output, Transform};
 //!
 //! struct MyFilter;
 //!
-//! impl Element for MyFilter {
-//!     fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-//!         Ok(Some(buffer))
+//! impl Transform for MyFilter {
+//!     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+//!         Ok(Output::single(buffer))
 //!     }
 //! }
 //!

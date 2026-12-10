@@ -13,16 +13,15 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use parallax::buffer::Buffer;
-use parallax::element::{SimpleSink, Snk};
+use parallax::element::{ConsumeContext, Sink};
 use parallax::elements::VideoTestSrc;
 use parallax::elements::flow::Valve;
 use parallax::pipeline::{ExecutorConfig, Pipeline};
 
 struct Arrivals(Arc<Mutex<Vec<Instant>>>);
 
-impl SimpleSink for Arrivals {
-    fn consume(&mut self, _buffer: &Buffer) -> parallax::error::Result<()> {
+impl Sink for Arrivals {
+    fn consume(&mut self, _ctx: &ConsumeContext) -> parallax::error::Result<()> {
         self.0.lock().unwrap().push(Instant::now());
         Ok(())
     }
@@ -43,11 +42,11 @@ async fn arrival_gaps(config: ExecutorConfig, hops: usize) -> Vec<Duration> {
             .live(true),
     );
     for i in 0..hops {
-        let hop = pipeline.add_filter(format!("hop{i}"), Valve::new());
+        let hop = pipeline.add_transform(format!("hop{i}"), Valve::new());
         pipeline.link(last, hop).unwrap();
         last = hop;
     }
-    let sink = pipeline.add_element("sink", Snk(Arrivals(seen.clone())));
+    let sink = pipeline.add_sink("sink", Arrivals(seen.clone()));
     pipeline.link(last, sink).unwrap();
     pipeline
         .start_with_config(config)

@@ -379,14 +379,10 @@ impl std::fmt::Debug for Probed {
 /// per preview is the wrong trade, and `hw_decoder`'s fallback logging would
 /// fire a second time for a decision the playback path has already made.
 ///
-/// `Element` is what a video decoder implements directly (#160), so the box is
-/// enough — but it is enough only *off* a pipeline, where the caller drives
-/// `process`/`flush`/`set_output_budget` by hand. `Pipeline::add_filter` takes
-/// `impl Element`, and boxing behind a forwarding newtype to satisfy it would
-/// silently drop every defaulted method the newtype forgot —
-/// `handle_downstream_event` among them, which is how a decoder learns about
-/// a flush. So `build` keeps its own construction; only the dav1d arm, which
-/// is the one with real configuration, is shared.
+/// `Transform` is what a video decoder implements directly (#160), so the box
+/// is enough off a pipeline, where the caller drives `transform`/`flush`/
+/// `set_output_budget` by hand. `build` keeps its own construction; only the
+/// dav1d arm, which is the one with real configuration, is shared.
 pub(crate) fn software_decoder(
     codec: &VideoCodecKind,
     height: u32,
@@ -880,7 +876,7 @@ pub struct Engine {
     pub audio_problem: Option<String>,
     /// Which decoder actually won — hardware or software, and which one.
     ///
-    /// The choice is made once and then consumed by `add_filter`, so it has
+    /// The choice is made once and then consumed by `add_transform`, so it has
     /// to be recorded on the way past. It used to be logged and forgotten,
     /// which meant the only way to find out whether VA-API was live was to
     /// read the logs at startup.
@@ -1027,20 +1023,20 @@ impl Engine {
                     "H.264",
                     &mut decoder,
                 ) {
-                    Some(hw) => pipeline.add_filter("decode", hw),
-                    None => pipeline.add_filter("decode", H264Decoder::new()?),
+                    Some(hw) => pipeline.add_transform("decode", hw),
+                    None => pipeline.add_transform("decode", H264Decoder::new()?),
                 }
             }
             VideoCodecKind::Vp8 => {
                 match hw_decoder(opts.hwdec, parallax::gpu::Codec::Vp8, "VP8", &mut decoder) {
-                    Some(hw) => pipeline.add_filter("decode", hw),
-                    None => pipeline.add_filter("decode", VpxDecoder::vp8()?),
+                    Some(hw) => pipeline.add_transform("decode", hw),
+                    None => pipeline.add_transform("decode", VpxDecoder::vp8()?),
                 }
             }
             VideoCodecKind::Vp9 => {
                 match hw_decoder(opts.hwdec, parallax::gpu::Codec::Vp9, "VP9", &mut decoder) {
-                    Some(hw) => pipeline.add_filter("decode", hw),
-                    None => pipeline.add_filter("decode", VpxDecoder::vp9()?),
+                    Some(hw) => pipeline.add_transform("decode", hw),
+                    None => pipeline.add_transform("decode", VpxDecoder::vp9()?),
                 }
             }
             VideoCodecKind::Av1 => {
@@ -1050,7 +1046,7 @@ impl Engine {
                     dav1d = dav1d.with_max_frame_delay(opts.frame_delay)?;
                 }
                 decoder = format!("AV1 · dav1d, {threads} threads");
-                pipeline.add_filter("decode", dav1d)
+                pipeline.add_transform("decode", dav1d)
             }
             // `probe` rejects these, so reaching here is a bug rather than a
             // user error.
@@ -1070,7 +1066,7 @@ impl Engine {
         let to_screen = match deep {
             Some(bits) => {
                 decoder.push_str(&format!(" · {bits}-bit shown at 8"));
-                let convert = pipeline.add_filter(
+                let convert = pipeline.add_transform(
                     "eightbit",
                     VideoConvertElement::new().with_output_format(PixelFormat::I420),
                 );
@@ -1127,7 +1123,7 @@ impl Engine {
                 AudioDec::Mp3(d) => pipeline.add_transform("audiodec", d),
                 AudioDec::Flac(d) => pipeline.add_transform("audiodec", d),
             };
-            let adownmix = pipeline.add_filter("adownmix", AudioDownmix::new());
+            let adownmix = pipeline.add_transform("adownmix", AudioDownmix::new());
             // A stream is several encodings spliced together and they need
             // not agree: an advertisement at 44.1 kHz in a 48 kHz programme
             // would play fast and sharp through a device opened for the
@@ -1140,13 +1136,13 @@ impl Engine {
                 .map(|a| {
                     AudioFormat::new(a.sample_rate, a.channels.min(2) as u16, SampleFormat::F32)
                 })
-                .map(|target| pipeline.add_filter("aconform", AudioConform::new(target)));
+                .map(|target| pipeline.add_transform("aconform", AudioConform::new(target)));
             // Format-aware software volume: it reads each buffer's AudioRaw
             // metadata, so it sits safely on the S16 and F32 branches alike.
             // The handle must be taken BEFORE start moves the element.
             let gain = Gain::new(1.0).with_name("volume");
             volume = Some(gain.control());
-            let avolume = pipeline.add_filter("volume", gain);
+            let avolume = pipeline.add_transform("volume", gain);
             let aout = pipeline.add_async_sink("speaker", alsa_sink);
             // ~2 s of audio read-ahead at ~20 ms per packet.
             pipeline.link_pads_full(src, "audio", adec, "sink", LinkPolicy::Block, Some(96))?;

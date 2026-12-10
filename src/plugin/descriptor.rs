@@ -17,6 +17,9 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// bump is not a compatibility inconvenience — it is undefined behaviour.
 ///
 /// History:
+/// - **19**: `AsyncElementDyn::as_sync_element` is gone (#452) — a vtable
+///   slot removed, with `SyncElement` and the `Element` trait it served. The
+///   RT thread calls `process_inline`.
 /// - **18**: `AsyncElementDyn::take_pending` (#463) — a new vtable slot. A
 ///   transform that makes several buffers from one input hands the rest over
 ///   through it; before this the caller could not ask, and the inputs that
@@ -70,7 +73,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// - **3**: `AsyncElementDyn::process_demux` (demuxer routing).
 /// - **2**: `AsyncElementDyn::set_output_budget` (executor-sized output arenas).
 /// - **1**: initial hand-rolled `#[repr(C)]` descriptor ABI.
-pub const PARALLAX_ABI_VERSION: u32 = 18;
+pub const PARALLAX_ABI_VERSION: u32 = 19;
 
 /// Function pointer type for creating element instances.
 ///
@@ -446,8 +449,9 @@ mod tests {
         // (#221). 13: set_clock takes a shared SyncBase (#265). 14: a Text
         // arm on MediaFormat/FormatCaps (#279). 15: ExecutionHints lost its
         // isolation fields (#322). 16: the muxer pad slots (#351). 17:
-        // AudioCodec::Flac (#323). 18: take_pending (#463).
-        assert_eq!(PARALLAX_ABI_VERSION, 18);
+        // AudioCodec::Flac (#323). 18: take_pending (#463). 19: as_sync_element
+        // is gone (#452).
+        assert_eq!(PARALLAX_ABI_VERSION, 19);
     }
 
     #[test]

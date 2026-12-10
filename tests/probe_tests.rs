@@ -166,7 +166,7 @@ async fn probes_fire_on_a_transform_pads() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(20));
-    let filter = pipeline.add_filter("filter", PassThrough::new());
+    let filter = pipeline.add_transform("filter", PassThrough::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, filter).unwrap();
     pipeline.link(filter, sink).unwrap();
@@ -205,7 +205,7 @@ async fn a_probe_can_drop_buffers_at_a_transform() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", NullSource::new(20));
-    let filter = pipeline.add_filter("filter", PassThrough::new());
+    let filter = pipeline.add_transform("filter", PassThrough::new());
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, filter).unwrap();
     pipeline.link(filter, sink).unwrap();

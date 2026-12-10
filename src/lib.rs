@@ -108,8 +108,8 @@ pub mod prelude {
         ThrottleControl, ValveControl,
     };
     pub use crate::element::{
-        AsyncElementDyn, AsyncSink, AsyncSource, AsyncTransform, DynAsyncElement, Element, Output,
-        Sink, Source, Transform,
+        AsyncElementDyn, AsyncSink, AsyncSource, AsyncTransform, DynAsyncElement, Output, Sink,
+        Source, Transform,
     };
     pub use crate::error::{Error, Result};
     pub use crate::event::{Event, PipelineItem, TagList};

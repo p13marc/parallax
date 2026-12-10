@@ -36,13 +36,13 @@ async fn main() -> Result<()> {
     // VideoTestSrc emits RGB24; H.264 encodes I420 planes. Without this the
     // encoder would read RGB bytes as if they were Y/U/V — which is exactly what
     // this example used to do, silently.
-    let convert = pipeline.add_filter(
+    let convert = pipeline.add_transform(
         "videoconvert",
         VideoConvertElement::new().with_output_format(PixelFormat::I420),
     );
 
     // H.264 encoder. No dimensions: it encodes whatever each frame declares.
-    let encoder = pipeline.add_filter("h264enc", H264Encoder::new(H264EncoderConfig::new())?);
+    let encoder = pipeline.add_transform("h264enc", H264Encoder::new(H264EncoderConfig::new())?);
 
     // File sink
     let sink = pipeline.add_async_sink("filesink", FileSink::new(&output_path));

@@ -269,9 +269,9 @@ async fn main() -> Result<()> {
 
         let mut pipeline = Pipeline::new();
         let src = pipeline.add_source_with_arena("camera", source, SharedArena::new(64, 4)?);
-        let dec = pipeline.add_filter("decode", H264Decoder::new()?);
-        let scale = pipeline.add_filter("scale", scale);
-        let enc = pipeline.add_filter("encode", encoder);
+        let dec = pipeline.add_transform("decode", H264Decoder::new()?);
+        let scale = pipeline.add_transform("scale", scale);
+        let enc = pipeline.add_transform("encode", encoder);
         let sink = pipeline.add_sink("out", NullSink::new());
         pipeline.link(src, dec)?;
         pipeline.link(dec, scale)?;

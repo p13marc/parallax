@@ -619,7 +619,7 @@ async fn a_real_mkv_keeps_lip_sync_across_a_seek() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_demuxer("demux", demux);
-    let dec = pipeline.add_filter("decode", H264Decoder::new().expect("openh264"));
+    let dec = pipeline.add_transform("decode", H264Decoder::new().expect("openh264"));
     // AAC decodes to interleaved f32.
     let audio = ClockAudioSink::new(rate, channels, 4);
     let audio_log = audio.log();
@@ -759,7 +759,7 @@ async fn a_looping_real_pipeline_survives_repeated_seeks() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_demuxer("demux", demux);
-    let dec = pipeline.add_filter("decode", H264Decoder::new().expect("openh264"));
+    let dec = pipeline.add_transform("decode", H264Decoder::new().expect("openh264"));
     let audio = ClockAudioSink::new(info.sample_rate, info.channels as u32, 4);
     let audio_log = audio.log();
     let video = PacedVideoSink::new();

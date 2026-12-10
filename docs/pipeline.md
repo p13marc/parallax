@@ -44,15 +44,13 @@ value      := "double-quoted" | 'single-quoted' | integer | float
 let mut p = Pipeline::new();
 let src  = p.add_source("src", MySource);              // Source impl
 let xfm  = p.add_transform("xfm", MyTransform);        // Transform impl
-let flt  = p.add_filter("flt", MyElement);             // Element impl (being removed, #452)
 let sink = p.add_sink("sink", MySink);                 // Sink impl
-let el   = p.add_element("el", Xfm(MySimpleXfm));      // Simple* API (being removed, #452)
 
 p.link(src, xfm)?;                        // = link_pads(src, "src", xfm, "sink")
-p.link_pads(xfm, "src", flt, "sink")?;    // explicit pads for multi-pad elements
+p.link_pads(xfm, "src", sink, "sink")?;   // explicit pads for multi-pad elements
 ```
 
-Variants: `add_source_with_arena(name, src, arena)` and `add_source_with_pool(name, src, pool)` attach buffer backing; `add_element_auto` auto-names. `add_async_source` takes an `AsyncSource` (e.g. a connected `RtspSession`).
+Variants: `add_source_with_arena(name, src, arena)` and `add_source_with_pool(name, src, pool)` attach buffer backing. `add_async_source` takes an `AsyncSource` (e.g. a connected `RtspSession`).
 
 Cycles are rejected (`daggy` enforces a DAG). Introspection: `sources()`, `sinks()`, `children(id)`, `parents(id)`, `nodes()`, `links()`, `validate()`, `describe()`, `to_dot()`, `to_json()`.
 

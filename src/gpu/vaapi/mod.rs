@@ -11,7 +11,7 @@
 //! codecs the driver will actually decode, and answering
 //! [`vaapi_available`](crate::gpu::vaapi_available). The decoder elements
 //! themselves are in [`crate::elements::codec`], per the #160 codec-surface
-//! rule (video decoders implement `Element` directly).
+//! rule (video decoders implement `Transform` directly).
 //!
 //! # Probe first, always
 //!

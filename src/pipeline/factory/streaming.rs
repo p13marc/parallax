@@ -2,7 +2,7 @@
 //! the HLS client source.
 
 use super::{ElementFactory, Props};
-use crate::element::{DynAsyncElement, PipelineElementAdapter, Snk};
+use crate::element::{DynAsyncElement, SinkAdapter};
 use crate::elements::streaming::{DashConfig, DashSink, HlsConfig, HlsSink};
 use crate::error::Result;
 
@@ -102,9 +102,7 @@ fn create_hlssink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
         config.program_date_time = on;
     }
     let sink = HlsSink::new(config)?;
-    Ok(DynAsyncElement::new_box(PipelineElementAdapter::new(Snk(
-        sink,
-    ))))
+    Ok(DynAsyncElement::new_box(SinkAdapter::new(sink)))
 }
 
 fn create_dashsink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
@@ -128,7 +126,5 @@ fn create_dashsink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
         config.is_live = live;
     }
     let sink = DashSink::new(config)?;
-    Ok(DynAsyncElement::new_box(PipelineElementAdapter::new(Snk(
-        sink,
-    ))))
+    Ok(DynAsyncElement::new_box(SinkAdapter::new(sink)))
 }

@@ -121,14 +121,14 @@ async fn add_branch(pipeline: &mut Pipeline, session: &zenoh::Session, index: us
         source,
         SharedArena::new(320 * 240 * 3, 16).unwrap(),
     );
-    let decoded = pipeline.add_filter(
+    let decoded = pipeline.add_transform(
         n("decoded"),
         VideoConvertElement::new().with_output_format(PixelFormat::I420),
     );
-    let gate = pipeline.add_filter(n("valve"), valve);
-    let scale = pipeline.add_filter(n("scale"), scale);
-    let thin = pipeline.add_filter(n("throttle"), Throttle::rate(10.0));
-    let enc = pipeline.add_filter(n("encode"), encoder);
+    let gate = pipeline.add_transform(n("valve"), valve);
+    let scale = pipeline.add_transform(n("scale"), scale);
+    let thin = pipeline.add_transform(n("throttle"), Throttle::rate(10.0));
+    let enc = pipeline.add_transform(n("encode"), encoder);
     let out = pipeline.add_async_sink(n("publish"), sink);
     pipeline.link(src, decoded).unwrap();
     pipeline.link(decoded, gate).unwrap();
@@ -364,10 +364,10 @@ async fn a_camera_over_rtsp_is_decoded_scaled_and_published() {
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_async_source("rtsp", camera);
-    let dec = pipeline.add_filter("decode", H264Decoder::new().unwrap());
-    let valve = pipeline.add_filter("valve", valve);
-    let scale = pipeline.add_filter("scale", scale);
-    let enc = pipeline.add_filter("encode", encoder);
+    let dec = pipeline.add_transform("decode", H264Decoder::new().unwrap());
+    let valve = pipeline.add_transform("valve", valve);
+    let scale = pipeline.add_transform("scale", scale);
+    let enc = pipeline.add_transform("encode", encoder);
     let out = pipeline.add_async_sink("publish", sink);
     pipeline.link(src, dec).unwrap();
     pipeline.link(dec, valve).unwrap();

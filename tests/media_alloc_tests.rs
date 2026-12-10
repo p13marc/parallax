@@ -271,7 +271,7 @@ mod executor_steady_state {
                 let src = p.add_source("src", NullSource::new(buffers));
                 let mut prev = src;
                 for i in 0..hops {
-                    let f = p.add_filter(format!("f{i}"), PassThrough::new());
+                    let f = p.add_transform(format!("f{i}"), PassThrough::new());
                     p.link(prev, f).expect("link");
                     prev = f;
                 }
@@ -1370,7 +1370,7 @@ mod heap_share {
 
     #[test]
     fn hls_sink_heap_share() {
-        use parallax::element::SimpleSink;
+        use parallax::element::{ConsumeContext, Sink};
         use parallax::elements::{HlsConfig, HlsSink};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1385,7 +1385,7 @@ mod heap_share {
         // stream that lasts.
         let measured = steady("HlsSink", access_units(150), 30, |unit| {
             let len = unit.len() as u64;
-            sink.consume(&unit).unwrap();
+            sink.consume(&ConsumeContext::new(&unit)).unwrap();
             (1, len)
         });
         measured.within(super::PAYLOAD_FREE, "");

@@ -100,43 +100,8 @@ Key points:
   - (a dmabuf- or external-backed frame is just `OwnBuffer` with `MemoryHandle::DmaBuf`/`External` memory, #145/#194),
   - `WouldBlock` — no data right now,
   - `Eos` — stream finished.
-- Transforms implement `Transform` (`transform(&mut self, Buffer) -> Result<Output>`). The older `Element` trait (`process` returning `Option<Buffer>`) still exists and most built-ins still use it, but it is being removed ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)): write new transforms against `Transform`. There are async variants (`AsyncSource`, `AsyncSink`, `AsyncTransform`) for real I/O.
-- At end-of-stream `flush()` is called — implement it if your element buffers data (encoders, muxers, batchers). A `Transform::flush` is called **once** and returns everything it still holds (`Output::Multiple` for several buffers); `Element`/`SyncElement`/`Muxer` are called repeatedly until they return `None`.
-
-## The simpler element API
-
-> **Going away** ([#452](https://git.marcpardo.eu/marcpardo/parallax/issues/452)): the "simple" traits below are a second generation of the element API that never replaced the first. They work today; do not build on them.
-
-If you don't need pooled buffers or contexts, the unified "simple" traits remove all boilerplate:
-
-```rust
-use parallax::element::{ProcessOutput, SimpleSink, SimpleSource, Snk, Src};
-
-struct Hello { sent: bool }
-
-impl SimpleSource for Hello {
-    fn produce(&mut self) -> parallax::Result<ProcessOutput> {
-        // construct and return a Buffer, or:
-        Ok(ProcessOutput::Eos)
-    }
-}
-
-struct Log;
-
-impl SimpleSink for Log {
-    fn consume(&mut self, buffer: &parallax::buffer::Buffer) -> parallax::Result<()> {
-        println!("{} bytes", buffer.len());
-        Ok(())
-    }
-}
-
-let mut pipeline = parallax::pipeline::Pipeline::new();
-let src = pipeline.add_element("src", Src(Hello { sent: false }));
-let sink = pipeline.add_element("sink", Snk(Log));
-pipeline.link(src, sink)?;
-```
-
-Wrap simple implementations in `Src(...)`, `Xfm(...)`, or `Snk(...)` and add them with `add_element`.
+- Transforms implement `Transform` (`transform(&mut self, Buffer) -> Result<Output>`). It answers none, one or several buffers for each one it is given. There are async variants (`AsyncSource`, `AsyncSink`, `AsyncTransform`) for real I/O.
+- At end-of-stream `flush()` is called — implement it if your element buffers data (encoders, muxers, batchers). A `Transform::flush` is called **once** and returns everything it still holds (`Output::Multiple` for several buffers); a `Muxer` is called repeatedly until it returns `None`.
 
 ## Typed pipelines
 
