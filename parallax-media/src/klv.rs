@@ -665,8 +665,11 @@ impl<'a> KlvPacket<'a> {
                 .ok_or_else(|| bad("an item runs past the end of its set"))?;
             let value = &data[value_at..value_end];
             if tag == u32::from(u8::from(KlvTag::Checksum)) && len == 2 {
+                // It closes the packet (ST 0601): one that has items after
+                // it has not covered them, so it vouches for nothing.
                 let stated = u16::from_be_bytes([value[0], value[1]]);
-                checksum_ok = Some(stated == calculate_checksum(&data[..value_at]));
+                checksum_ok =
+                    Some(value_end == end && stated == calculate_checksum(&data[..value_at]));
             }
             items.push((tag, value));
             at = value_end;
@@ -1044,6 +1047,26 @@ mod tests {
         let mut damaged = packet.clone();
         damaged[20] ^= 0x10;
         let read = KlvPacket::parse(&damaged).unwrap();
+        assert_eq!(read.checksum_ok, Some(false));
+    }
+
+    /// A checksum item with items after it is right about what precedes it
+    /// and silent about the rest: the packet is not vouched for.
+    #[test]
+    fn a_checksum_that_does_not_close_the_packet_is_not_ok() {
+        let good = StanagMetadataBuilder::new()
+            .timestamp(1_700_000_000_000_000)
+            .build_st0601();
+        assert_eq!(KlvPacket::parse(&good).unwrap().checksum_ok, Some(true));
+
+        // The same packet with one more item (tag 90, one byte) after the
+        // checksum, and the set's length raised to match.
+        let mut trailing = good.clone();
+        assert!(trailing[16] < 0x7D, "a short-form length, with room for 3");
+        trailing[16] += 3;
+        trailing.extend([90, 1, 0]);
+        let read = KlvPacket::parse(&trailing).unwrap();
+        assert_eq!(read.items.last().unwrap().0, 90);
         assert_eq!(read.checksum_ok, Some(false));
     }
 

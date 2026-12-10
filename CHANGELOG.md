@@ -33,6 +33,8 @@ is right could not have read them:
 - **Fixed — tags above 127.** A tag is a BER-OID; `KlvTag::Custom(n)` with
   `n ≥ 128` was written as one raw byte, which reads as the first half of a
   longer tag. It is two bytes now.
+- `KlvPacket::checksum_ok` is `Some(false)` for a checksum item that does not
+  close the packet: what follows it is not covered.
 
 Breaking:
 
