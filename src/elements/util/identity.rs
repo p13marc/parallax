@@ -3,7 +3,7 @@
 //! A pass-through element that allows inspection of buffers via callbacks.
 
 use crate::buffer::Buffer;
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,14 +92,14 @@ impl Default for Identity {
     }
 }
 
-impl Element for Identity {
+impl Transform for Identity {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(buffer.len() as u64, Ordering::Relaxed);
 
@@ -107,7 +107,7 @@ impl Element for Identity {
             cb(&buffer);
         }
 
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -156,7 +156,7 @@ mod tests {
         let mut identity = Identity::new();
 
         let buffer = create_test_buffer(100, 42);
-        let result = identity.process(buffer).unwrap();
+        let result = identity.transform(buffer).unwrap().into_single();
 
         assert!(result.is_some());
         let buf = result.unwrap();
@@ -174,7 +174,10 @@ mod tests {
         });
 
         for i in 0..5 {
-            identity.process(create_test_buffer(50, i)).unwrap();
+            identity
+                .transform(create_test_buffer(50, i))
+                .unwrap()
+                .into_single();
         }
 
         assert_eq!(call_count.load(Ordering::Relaxed), 5);
@@ -184,9 +187,18 @@ mod tests {
     fn test_identity_stats() {
         let mut identity = Identity::new();
 
-        identity.process(create_test_buffer(100, 0)).unwrap();
-        identity.process(create_test_buffer(200, 1)).unwrap();
-        identity.process(create_test_buffer(50, 2)).unwrap();
+        identity
+            .transform(create_test_buffer(100, 0))
+            .unwrap()
+            .into_single();
+        identity
+            .transform(create_test_buffer(200, 1))
+            .unwrap()
+            .into_single();
+        identity
+            .transform(create_test_buffer(50, 2))
+            .unwrap()
+            .into_single();
 
         let stats = identity.stats();
         assert_eq!(stats.buffer_count, 3);
@@ -197,7 +209,10 @@ mod tests {
     fn test_identity_reset_stats() {
         let mut identity = Identity::new();
 
-        identity.process(create_test_buffer(100, 0)).unwrap();
+        identity
+            .transform(create_test_buffer(100, 0))
+            .unwrap()
+            .into_single();
         assert_eq!(identity.buffer_count(), 1);
 
         identity.reset_stats();

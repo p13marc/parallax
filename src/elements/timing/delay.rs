@@ -3,7 +3,7 @@
 //! Introduces a configurable delay before passing buffers downstream.
 
 use crate::buffer::Buffer;
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -92,14 +92,14 @@ impl Delay {
     }
 }
 
-impl Element for Delay {
+impl Transform for Delay {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         if !self.delay.is_zero() {
             let start = Instant::now();
             std::thread::sleep(self.delay);
@@ -109,7 +109,7 @@ impl Element for Delay {
         }
 
         self.count.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -214,7 +214,7 @@ mod tests {
         let mut delay = Delay::new(Duration::ZERO);
 
         let buffer = create_test_buffer(42);
-        let result = delay.process(buffer).unwrap();
+        let result = delay.transform(buffer).unwrap().into_single();
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().metadata().sequence, 42);
@@ -225,7 +225,10 @@ mod tests {
         let mut delay = Delay::from_millis(50);
 
         let start = Instant::now();
-        delay.process(create_test_buffer(0)).unwrap();
+        delay
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         let elapsed = start.elapsed();
 
         assert!(elapsed >= Duration::from_millis(45)); // Allow some margin
@@ -236,8 +239,14 @@ mod tests {
     fn test_delay_stats() {
         let mut delay = Delay::from_millis(10);
 
-        delay.process(create_test_buffer(0)).unwrap();
-        delay.process(create_test_buffer(1)).unwrap();
+        delay
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
+        delay
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
 
         let stats = delay.stats();
         assert_eq!(stats.buffer_count, 2);
@@ -248,7 +257,10 @@ mod tests {
     fn test_delay_reset_stats() {
         let mut delay = Delay::new(Duration::ZERO);
 
-        delay.process(create_test_buffer(0)).unwrap();
+        delay
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         assert_eq!(delay.buffer_count(), 1);
 
         delay.reset_stats();

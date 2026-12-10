@@ -3,7 +3,7 @@
 //! Elements that interact with timing constraints.
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
@@ -119,7 +119,7 @@ impl Timeout {
     }
 }
 
-impl Element for Timeout {
+impl Transform for Timeout {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
@@ -130,10 +130,10 @@ impl Element for Timeout {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.last_buffer = Some(Instant::now());
         self.buffers_passed.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -228,14 +228,14 @@ impl Debounce {
     }
 }
 
-impl Element for Debounce {
+impl Transform for Debounce {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // If we have a held buffer, it gets suppressed
         if self.last_buffer.is_some() {
             self.suppressed.fetch_add(1, Ordering::Relaxed);
@@ -245,7 +245,7 @@ impl Element for Debounce {
         self.last_buffer_time = Some(Instant::now());
 
         // Never return immediately - caller should use check_quiet()
-        Ok(None)
+        Ok(Output::none())
     }
 
     fn name(&self) -> &str {
@@ -415,14 +415,14 @@ impl crate::control::Controllable for Throttle {
     }
 }
 
-impl Element for Throttle {
+impl Transform for Throttle {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let now = Instant::now();
         // One relaxed load per buffer; the rate may have been changed by a
         // ThrottleControl handle since the last one.
@@ -440,10 +440,10 @@ impl Element for Throttle {
         if should_pass {
             self.last_passed = Some(now);
             self.passed.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(buffer))
+            Ok(Output::single(buffer))
         } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
+            Ok(Output::none())
         }
     }
 
@@ -526,7 +526,7 @@ mod tests {
         let mut timeout = Timeout::from_millis(100);
 
         let buffer = create_test_buffer(42);
-        let result = timeout.process(buffer).unwrap();
+        let result = timeout.transform(buffer).unwrap().into_single();
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().metadata().sequence, 42);
@@ -537,7 +537,10 @@ mod tests {
         let mut timeout = Timeout::from_millis(50);
 
         // Process a buffer
-        timeout.process(create_test_buffer(0)).unwrap();
+        timeout
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
 
         // Wait for timeout
         std::thread::sleep(Duration::from_millis(60));
@@ -552,7 +555,10 @@ mod tests {
     fn test_timeout_no_trigger_when_active() {
         let mut timeout = Timeout::from_millis(100);
 
-        timeout.process(create_test_buffer(0)).unwrap();
+        timeout
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
 
         // Check immediately - should not trigger
         let result = timeout.check_timeout().unwrap();
@@ -563,7 +569,10 @@ mod tests {
     fn test_timeout_with_fallback_data() {
         let mut timeout = Timeout::from_millis(10).with_fallback(b"fallback".to_vec());
 
-        timeout.process(create_test_buffer(0)).unwrap();
+        timeout
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         std::thread::sleep(Duration::from_millis(20));
 
         let fallback = timeout.check_timeout().unwrap().unwrap();
@@ -580,8 +589,8 @@ mod tests {
         assert!(!a.output.is_built());
         assert!(!b.output.is_built());
 
-        a.process(create_test_buffer(0)).unwrap();
-        b.process(create_test_buffer(0)).unwrap();
+        a.transform(create_test_buffer(0)).unwrap().into_single();
+        b.transform(create_test_buffer(0)).unwrap().into_single();
         std::thread::sleep(Duration::from_millis(5));
 
         let from_a = a.check_timeout().unwrap().unwrap();
@@ -601,7 +610,10 @@ mod tests {
         let mut timeout = Timeout::from_millis(1).with_fallback(vec![0u8; 8]);
         timeout.set_output_budget(OutputBudget::new(64, 4));
 
-        timeout.process(create_test_buffer(0)).unwrap();
+        timeout
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         std::thread::sleep(Duration::from_millis(5));
         timeout.check_timeout().unwrap().unwrap();
 
@@ -615,7 +627,10 @@ mod tests {
         let mut debounce = Debounce::from_millis(50);
 
         // Process should never return immediately
-        let result = debounce.process(create_test_buffer(0)).unwrap();
+        let result = debounce
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         assert!(result.is_none());
 
         // Check immediately - not enough quiet time
@@ -626,7 +641,10 @@ mod tests {
     fn test_debounce_releases_after_quiet() {
         let mut debounce = Debounce::from_millis(30);
 
-        debounce.process(create_test_buffer(42)).unwrap();
+        debounce
+            .transform(create_test_buffer(42))
+            .unwrap()
+            .into_single();
 
         // Wait for quiet period
         std::thread::sleep(Duration::from_millis(40));
@@ -640,9 +658,18 @@ mod tests {
     fn test_debounce_suppresses() {
         let mut debounce = Debounce::from_millis(100);
 
-        debounce.process(create_test_buffer(0)).unwrap();
-        debounce.process(create_test_buffer(1)).unwrap();
-        debounce.process(create_test_buffer(2)).unwrap();
+        debounce
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
+        debounce
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
+        debounce
+            .transform(create_test_buffer(2))
+            .unwrap()
+            .into_single();
 
         let stats = debounce.stats();
         assert_eq!(stats.suppressed, 2); // First two were suppressed
@@ -652,7 +679,10 @@ mod tests {
     fn test_debounce_flush() {
         let mut debounce = Debounce::from_millis(1000);
 
-        debounce.process(create_test_buffer(42)).unwrap();
+        debounce
+            .transform(create_test_buffer(42))
+            .unwrap()
+            .into_single();
 
         // Flush immediately without waiting
         let result = debounce.flush();
@@ -666,7 +696,10 @@ mod tests {
     fn test_throttle_first_passes() {
         let mut throttle = Throttle::from_millis(100);
 
-        let result = throttle.process(create_test_buffer(0)).unwrap();
+        let result = throttle
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         assert!(result.is_some());
     }
 
@@ -675,11 +708,17 @@ mod tests {
         let mut throttle = Throttle::from_millis(100);
 
         // First passes
-        let r1 = throttle.process(create_test_buffer(0)).unwrap();
+        let r1 = throttle
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         assert!(r1.is_some());
 
         // Immediate second should be dropped
-        let r2 = throttle.process(create_test_buffer(1)).unwrap();
+        let r2 = throttle
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
         assert!(r2.is_none());
 
         let stats = throttle.stats();
@@ -691,11 +730,17 @@ mod tests {
     fn test_throttle_passes_after_interval() {
         let mut throttle = Throttle::from_millis(30);
 
-        throttle.process(create_test_buffer(0)).unwrap();
+        throttle
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
 
         std::thread::sleep(Duration::from_millis(40));
 
-        let result = throttle.process(create_test_buffer(1)).unwrap();
+        let result = throttle
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
         assert!(result.is_some());
 
         assert_eq!(throttle.stats().passed, 2);
@@ -718,13 +763,23 @@ mod tests {
         let control = throttle.control();
 
         // First passes, second is too soon at 100ms.
-        assert!(throttle.process(create_test_buffer(0)).unwrap().is_some());
-        assert!(throttle.process(create_test_buffer(1)).unwrap().is_none());
+        assert!(
+            throttle
+                .transform(create_test_buffer(0))
+                .unwrap()
+                .into_single()
+                .is_some()
+        );
+        assert!(throttle.transform(create_test_buffer(1)).unwrap().is_none());
 
         // Raising the rate applies to the very next buffer.
         control.set_min_interval(Duration::ZERO);
         assert!(
-            throttle.process(create_test_buffer(2)).unwrap().is_some(),
+            throttle
+                .transform(create_test_buffer(2))
+                .unwrap()
+                .into_single()
+                .is_some(),
             "a raised rate must apply to the next buffer, not the next interval"
         );
     }
@@ -734,16 +789,25 @@ mod tests {
         let mut throttle = Throttle::from_millis(1);
         let control = throttle.control();
 
-        throttle.process(create_test_buffer(0)).unwrap();
+        throttle
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         control.set_rate(1.0); // one per second
 
         // The next buffer is dropped (too soon)...
-        assert!(throttle.process(create_test_buffer(1)).unwrap().is_none());
+        assert!(throttle.transform(create_test_buffer(1)).unwrap().is_none());
         // ...but the throttle recovers once the new interval elapses, rather
         // than wedging itself shut.
         control.set_min_interval(Duration::from_millis(5));
         std::thread::sleep(Duration::from_millis(10));
-        assert!(throttle.process(create_test_buffer(2)).unwrap().is_some());
+        assert!(
+            throttle
+                .transform(create_test_buffer(2))
+                .unwrap()
+                .into_single()
+                .is_some()
+        );
     }
 
     #[test]
@@ -756,7 +820,7 @@ mod tests {
 
         for i in 0..5 {
             assert!(
-                throttle.process(create_test_buffer(i)).unwrap().is_none(),
+                throttle.transform(create_test_buffer(i)).unwrap().is_none(),
                 "a rate of zero passes nothing"
             );
         }
@@ -765,7 +829,13 @@ mod tests {
 
         // ...and it reopens.
         control.set_rate(1000.0);
-        assert!(throttle.process(create_test_buffer(9)).unwrap().is_some());
+        assert!(
+            throttle
+                .transform(create_test_buffer(9))
+                .unwrap()
+                .into_single()
+                .is_some()
+        );
     }
 
     #[test]
@@ -788,7 +858,10 @@ mod tests {
             let deadline = Instant::now() + Duration::from_millis(200);
             let mut seq = 0;
             while Instant::now() < deadline {
-                throttle.process(create_test_buffer(seq)).unwrap();
+                throttle
+                    .transform(create_test_buffer(seq))
+                    .unwrap()
+                    .into_single();
                 seq += 1;
                 std::thread::sleep(Duration::from_millis(2));
             }

@@ -1,7 +1,7 @@
 //! Factory registrations: transform and timing elements.
 
 use super::{ElementFactory, Props};
-use crate::element::{DynAsyncElement, ElementAdapter, SourceAdapter, TransformAdapter};
+use crate::element::{DynAsyncElement, SourceAdapter, TransformAdapter};
 use crate::elements::transform::{AudioConvertElement, AudioDownmix, AudioResampleElement};
 use crate::elements::{
     Batch, BufferPad, BufferSlice, BufferTrim, Debounce, Delay, Gain, RateLimiter, SequenceNumber,
@@ -162,7 +162,7 @@ fn create_videoscale(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(h) = props.get_u32("max-height")? {
         scale.control().set_max_height(h);
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(scale)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(scale)))
 }
 
 fn create_audioconvert(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
@@ -176,7 +176,7 @@ fn create_audioconvert(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(ch) = props.get_u32("channels")? {
         element = element.with_channels(ch);
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(element)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(element)))
 }
 
 fn create_audioresample(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
@@ -200,18 +200,18 @@ fn create_audioresample(props: &Props) -> Result<Box<DynAsyncElement<'static>>> 
     )? {
         element = element.with_quality(q);
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(element)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(element)))
 }
 
 fn create_audiodownmix(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         AudioDownmix::new(),
     )))
 }
 
 fn create_gain(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let factor = props.req_f64("gain")? as f32;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(Gain::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(Gain::new(
         factor,
     ))))
 }
@@ -223,19 +223,19 @@ fn create_batch(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(t) = props.get_ms("timeout-ms")? {
         batch = batch.with_timeout(t);
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(batch)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(batch)))
 }
 
 fn create_unbatch(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let chunk = props.req_usize("chunk-size")?;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(Unbatch::new(
-        chunk,
-    ))))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
+        Unbatch::new(chunk),
+    )))
 }
 
 fn create_buffertrim(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let max = props.req_usize("max-size")?;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         BufferTrim::new(max),
     )))
 }
@@ -243,7 +243,7 @@ fn create_buffertrim(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 fn create_bufferslice(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let offset = props.req_usize("offset")?;
     let length = props.req_usize("length")?;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         BufferSlice::new(offset, length),
     )))
 }
@@ -251,7 +251,7 @@ fn create_bufferslice(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 fn create_bufferpad(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let min = props.req_usize("min-size")?;
     let fill = props.get_u8("fill")?.unwrap_or(0);
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         BufferPad::new(min, fill),
     )))
 }
@@ -269,7 +269,7 @@ fn create_timestamper(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
             ],
         )?
         .unwrap_or_default();
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         Timestamper::new(mode),
     )))
 }
@@ -279,12 +279,12 @@ fn create_sequencenumber(props: &Props) -> Result<Box<DynAsyncElement<'static>>>
     if let Some(inc) = props.get_u64("increment")? {
         sn = sn.with_increment(inc);
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(sn)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(sn)))
 }
 
 fn create_delay(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let delay = props.req_ms("ms")?;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(Delay::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(Delay::new(
         delay,
     ))))
 }
@@ -306,7 +306,7 @@ fn create_throttle(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
             ));
         }
     };
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(throttle)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(throttle)))
 }
 
 fn create_ratelimiter(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
@@ -326,19 +326,19 @@ fn create_ratelimiter(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
             ));
         }
     };
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(limiter)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(limiter)))
 }
 
 fn create_timeout(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let t = props.req_ms("ms")?;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(Timeout::new(
-        t,
-    ))))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
+        Timeout::new(t),
+    )))
 }
 
 fn create_debounce(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let t = props.req_ms("ms")?;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         Debounce::new(t),
     )))
 }

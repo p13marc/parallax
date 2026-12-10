@@ -4,7 +4,7 @@
 //! - `OutputSelector`: 1-to-N stream routing
 
 use crate::buffer::Buffer;
-use crate::element::{Element, ProduceContext, ProduceResult, Source};
+use crate::element::{Output, ProduceContext, ProduceResult, Source, Transform};
 use crate::error::Result;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -398,8 +398,8 @@ impl Default for OutputSelector {
     }
 }
 
-impl Element for OutputSelector {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for OutputSelector {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let selected = self.inner.selected.load(Ordering::SeqCst);
         let mut state = self.inner.state.lock().unwrap();
 
@@ -417,7 +417,7 @@ impl Element for OutputSelector {
             }
         }
 
-        Ok(None) // OutputSelector consumes buffers
+        Ok(Output::none()) // OutputSelector consumes buffers
     }
 
     fn name(&self) -> &str {
@@ -599,14 +599,20 @@ mod tests {
         let output1 = selector.new_output();
 
         // Select output 0 (default)
-        selector.process(create_test_buffer(0)).unwrap();
+        selector
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
 
         assert_eq!(output0.queue_len(), 1);
         assert_eq!(output1.queue_len(), 0);
 
         // Switch to output 1
         selector.select(1);
-        selector.process(create_test_buffer(1)).unwrap();
+        selector
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
 
         assert_eq!(output0.queue_len(), 1);
         assert_eq!(output1.queue_len(), 1);
@@ -624,7 +630,10 @@ mod tests {
         let mut selector = OutputSelector::new();
         let output0 = selector.new_output();
 
-        selector.process(create_test_buffer(0)).unwrap();
+        selector
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         selector.send_eos();
 
         // Should get the buffer
@@ -645,8 +654,14 @@ mod tests {
         let mut selector = OutputSelector::new();
         let _output0 = selector.new_output();
 
-        selector.process(create_test_buffer(0)).unwrap();
-        selector.process(create_test_buffer(1)).unwrap();
+        selector
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
+        selector
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
 
         let stats = selector.stats();
         assert_eq!(stats.total_received, 2);

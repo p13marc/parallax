@@ -5,8 +5,8 @@
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{
-    ConsumeContext, DynAsyncElement, ElementAdapter, ProduceContext, ProduceResult, SinkAdapter,
-    SourceAdapter,
+    ConsumeContext, DynAsyncElement, Output, ProduceContext, ProduceResult, SinkAdapter,
+    SourceAdapter, Transform, TransformAdapter,
 };
 use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
@@ -154,7 +154,7 @@ impl<T: TypedTransform> TypedTransformBridge<T> {
     }
 }
 
-impl<T> crate::element::Element for TypedTransformBridge<T>
+impl<T> Transform for TypedTransformBridge<T>
 where
     T: TypedTransform,
     T::Input: TryFrom<Vec<u8>>,
@@ -165,7 +165,7 @@ where
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let bytes = buffer.as_bytes().to_vec();
         let metadata = buffer.metadata().clone();
 
@@ -184,9 +184,9 @@ where
                 slot.data_mut()[..out_bytes.len()].copy_from_slice(&out_bytes);
 
                 let handle = MemoryHandle::with_len(slot, out_bytes.len());
-                Ok(Some(Buffer::new(handle, metadata)))
+                Ok(Output::single(Buffer::new(handle, metadata)))
             }
-            None => Ok(None),
+            None => Ok(Output::none()),
         }
     }
 
@@ -226,7 +226,7 @@ where
     T::Output: Into<Vec<u8>>,
     <T::Input as TryFrom<Vec<u8>>>::Error: std::fmt::Debug,
 {
-    DynAsyncElement::new_box(ElementAdapter::new(TypedTransformBridge::new(transform)))
+    DynAsyncElement::new_box(TransformAdapter::new(TypedTransformBridge::new(transform)))
 }
 
 /// Build a dynamic pipeline from typed elements.

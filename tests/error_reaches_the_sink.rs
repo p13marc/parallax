@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use parallax::buffer::Buffer;
-use parallax::element::{Element, ProduceContext, ProduceResult, Source};
+use parallax::element::{Output, ProduceContext, ProduceResult, Source, Transform};
 use parallax::elements::{AppSink, AppSinkHandle, EndReason, NullSource};
 use parallax::error::{Error, Result};
 use parallax::pipeline::{Executor, Pipeline};
@@ -30,8 +30,8 @@ impl Source for FailingSource {
 
 struct FailingTransform;
 
-impl Element for FailingTransform {
-    fn process(&mut self, _buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for FailingTransform {
+    fn transform(&mut self, _buffer: Buffer) -> Result<Output> {
         Err(Error::Element("simulated encoder failure".into()))
     }
 }

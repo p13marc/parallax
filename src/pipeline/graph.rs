@@ -2,9 +2,8 @@
 
 use crate::clock::{Clock, ClockProvider, ClockTime, PipelineClock};
 use crate::element::{
-    AsyncElementDyn, DynAsyncElement, Element, ElementAdapter, ElementType, Pad,
-    PipelineElementAdapter, SendPipelineElement, Sink, SinkAdapter, Source, SourceAdapter,
-    Transform, TransformAdapter,
+    AsyncElementDyn, DynAsyncElement, ElementType, Pad, PipelineElementAdapter,
+    SendPipelineElement, Sink, SinkAdapter, Source, SourceAdapter, Transform, TransformAdapter,
 };
 use crate::error::{Error, Result};
 use crate::format::{Caps, ElementMediaCaps, MediaFormat};
@@ -1232,15 +1231,14 @@ impl Pipeline {
 
     /// Add an element (filter) to the pipeline.
     ///
-    /// This automatically wraps the element in an [`ElementAdapter`] for execution.
-    /// Use this for elements that implement the [`Element`] trait (process one buffer,
-    /// optionally produce one buffer).
+    /// This automatically wraps the element in a [`TransformAdapter`] for execution.
+    /// The same as [`add_transform`](Self::add_transform), under the name filters used.
     ///
     /// # Example
     ///
     /// ```rust,ignore
     /// use parallax::pipeline::Pipeline;
-    /// use parallax::element::Element;
+    /// use parallax::element::{Output, Transform};
     /// use parallax::buffer::Buffer;
     ///
     /// struct DropEmpty;
@@ -1257,12 +1255,12 @@ impl Pipeline {
     /// let mut pipeline = Pipeline::new();
     /// let filter = pipeline.add_filter("drop_empty", DropEmpty);
     /// ```
-    pub fn add_filter<E: Element + 'static>(
+    pub fn add_filter<E: Transform + 'static>(
         &mut self,
         name: impl Into<String>,
         element: E,
     ) -> NodeId {
-        self.add_node(name, DynAsyncElement::new_box(ElementAdapter::new(element)))
+        self.add_transform(name, element)
     }
 
     /// Add an async source element to the pipeline.
@@ -2382,7 +2380,7 @@ impl Pipeline {
                 let element = (step.factory)(&insertion.request);
                 let name = self.unique_node_name(&format!("auto_{}", step.info.name));
                 let adapted: Box<DynAsyncElement<'static>> =
-                    DynAsyncElement::new_box(crate::element::BoxedElementAdapter::new(element));
+                    DynAsyncElement::new_box(TransformAdapter::new(element));
                 chain_ids.push(self.add_node(&name, adapted));
             }
 
@@ -3289,8 +3287,8 @@ mod tests {
     use super::*;
     use crate::buffer::Buffer;
     use crate::element::{
-        ConsumeContext, DynAsyncElement, Element, ElementAdapter, PadDirection, ProduceContext,
-        ProduceResult, Sink, SinkAdapter, Source, SourceAdapter,
+        ConsumeContext, DynAsyncElement, Output, PadDirection, ProduceContext, ProduceResult, Sink,
+        SinkAdapter, Source, SourceAdapter, Transform, TransformAdapter,
     };
 
     struct TestSource;
@@ -3308,9 +3306,9 @@ mod tests {
     }
 
     struct TestElement;
-    impl Element for TestElement {
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-            Ok(Some(buffer))
+    impl Transform for TestElement {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::single(buffer))
         }
     }
 
@@ -3331,7 +3329,7 @@ mod tests {
         );
         let filter = pipeline.add_node(
             "filter",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
         let sink = pipeline.add_node("sink", DynAsyncElement::new_box(SinkAdapter::new(TestSink)));
 
@@ -3351,7 +3349,7 @@ mod tests {
         );
         let filter = pipeline.add_node(
             "filter",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
         let sink = pipeline.add_node("sink", DynAsyncElement::new_box(SinkAdapter::new(TestSink)));
 
@@ -3380,7 +3378,7 @@ mod tests {
         );
         let filter = pipeline.add_node(
             "filter",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
         let sink = pipeline.add_node("sink", DynAsyncElement::new_box(SinkAdapter::new(TestSink)));
 
@@ -3402,11 +3400,11 @@ mod tests {
 
         let a = pipeline.add_node(
             "a",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
         let b = pipeline.add_node(
             "b",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
 
         pipeline.link(a, b).unwrap();
@@ -3462,7 +3460,7 @@ mod tests {
         );
         let filter = pipeline.add_node(
             "filter",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
         let sink = pipeline.add_node("sink", DynAsyncElement::new_box(SinkAdapter::new(TestSink)));
 
@@ -3490,7 +3488,7 @@ mod tests {
         );
         let filter = pipeline.add_node(
             "filter",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
         let sink = pipeline.add_node("sink", DynAsyncElement::new_box(SinkAdapter::new(TestSink)));
 
@@ -3639,7 +3637,7 @@ mod tests {
 
         let node_id = pipeline.add_node(
             "demux",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
 
         // Initially has default pads
@@ -3662,7 +3660,7 @@ mod tests {
 
         let node_id = pipeline.add_node(
             "mux",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
 
         // Initially has default pads
@@ -3685,7 +3683,7 @@ mod tests {
 
         let node_id = pipeline.add_node(
             "node",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
 
         // Try to add a pad with the same name as default
@@ -3699,7 +3697,7 @@ mod tests {
 
         let node_id = pipeline.add_node(
             "demux",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
 
         // Add a pad then remove it
@@ -3831,11 +3829,11 @@ mod tests {
 
         let demux = pipeline.add_node(
             "demux",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
         let decoder = pipeline.add_node(
             "decoder",
-            DynAsyncElement::new_box(ElementAdapter::new(TestElement)),
+            DynAsyncElement::new_box(TransformAdapter::new(TestElement)),
         );
 
         // Add custom pads

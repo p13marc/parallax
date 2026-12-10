@@ -1,7 +1,7 @@
 //! Inspect element — a 1-in/1-out passthrough that counts what flows through it.
 
 use crate::buffer::Buffer;
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::Result;
 
 /// A passthrough element that counts the buffers and bytes crossing it.
@@ -42,7 +42,7 @@ use crate::error::Result;
 ///
 /// ```rust
 /// use parallax::elements::Inspect;
-/// use parallax::element::Element;
+/// use parallax::element::{Output, Transform};
 /// # use parallax::buffer::{Buffer, MemoryHandle};
 /// # use parallax::memory::SharedArena;
 /// # use parallax::metadata::Metadata;
@@ -53,7 +53,7 @@ use crate::error::Result;
 /// # let slot = arena.acquire().unwrap();
 /// # let handle = MemoryHandle::new(slot);
 /// # let buffer = Buffer::new(handle, Metadata::from_sequence(0));
-/// let result = inspect.process(buffer).unwrap();
+/// let result = inspect.transform(buffer).unwrap().into_single();
 /// assert!(result.is_some());
 /// assert_eq!(inspect.count(), 1);
 /// ```
@@ -107,17 +107,17 @@ impl Default for Inspect {
     }
 }
 
-impl Element for Inspect {
+impl Transform for Inspect {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count += 1;
         self.bytes += buffer.len() as u64;
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -155,7 +155,7 @@ mod tests {
 
         let buffer = make_buffer(64, 42);
 
-        let result = inspect.process(buffer).unwrap();
+        let result = inspect.transform(buffer).unwrap().into_single();
         assert!(result.is_some());
         assert_eq!(result.unwrap().metadata().sequence, 42);
     }
@@ -168,14 +168,14 @@ mod tests {
 
         // Process a 64-byte buffer
         let buffer = make_buffer(64, 0);
-        inspect.process(buffer).unwrap();
+        inspect.transform(buffer).unwrap().into_single();
 
         assert_eq!(inspect.count(), 1);
         assert_eq!(inspect.bytes(), 64);
 
         // Process another 128-byte buffer
         let buffer = make_buffer(128, 1);
-        inspect.process(buffer).unwrap();
+        inspect.transform(buffer).unwrap().into_single();
 
         assert_eq!(inspect.count(), 2);
         assert_eq!(inspect.bytes(), 192);
@@ -186,7 +186,7 @@ mod tests {
         let mut inspect = Inspect::new();
 
         let buffer = make_buffer(64, 0);
-        inspect.process(buffer).unwrap();
+        inspect.transform(buffer).unwrap().into_single();
 
         assert_eq!(inspect.count(), 1);
         inspect.reset();

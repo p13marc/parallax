@@ -14,7 +14,9 @@
 use std::time::Duration;
 
 use parallax::buffer::Buffer;
-use parallax::element::{ConsumeContext, Element, ProduceContext, ProduceResult, Sink, Source};
+use parallax::element::{
+    ConsumeContext, Output, ProduceContext, ProduceResult, Sink, Source, Transform,
+};
 use parallax::elements::{AppSink, EndReason, NullSource};
 use parallax::error::{Error, Result};
 use parallax::pipeline::{Executor, Pipeline};
@@ -35,8 +37,8 @@ impl Source for PanickingSource {
 
 struct PanickingTransform;
 
-impl Element for PanickingTransform {
-    fn process(&mut self, _buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for PanickingTransform {
+    fn transform(&mut self, _buffer: Buffer) -> Result<Output> {
         panic!("encoder hit an impossible state");
     }
 }

@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters;
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::format::{
     CapsValue, ElementMediaCaps, FormatMemoryCap, MemoryCaps, PixelFormat, PlaneLayout,
@@ -430,7 +430,7 @@ impl crate::control::Controllable for VideoScale {
     }
 }
 
-impl Element for VideoScale {
+impl Transform for VideoScale {
     // #189: the same-size arm forwards the input buffer, and whether it
     // fires depends on the *stream's* geometry — unknowable at start, so
     // answer conservatively.
@@ -442,7 +442,7 @@ impl Element for VideoScale {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // What is this buffer? Ask it — do not infer.
         let (format, src_w, src_h) = Self::resolve_input(buffer.metadata())?;
         // A format with no conversion code at all (I444, …) fails here with
@@ -478,7 +478,7 @@ impl Element for VideoScale {
         // rather than forwarded across a link negotiated `Cpu`.
         if (dst_w, dst_h) == (src_w, src_h) {
             if buffer.memory_type() == MemoryType::Cpu && !buffer.metadata().has_strided_planes() {
-                return Ok(Some(buffer));
+                return Ok(Output::single(buffer));
             }
             let packed_len =
                 PlaneLayout::packed(format, src_w, src_h).required_len(format, src_w, src_h);
@@ -494,7 +494,7 @@ impl Element for VideoScale {
                 .map_err(Error::Element)?;
             let mut metadata = buffer.metadata().clone();
             metadata.set_video_dims(src_w, src_h, format);
-            return Ok(Some(Buffer::new(
+            return Ok(Output::single(Buffer::new(
                 MemoryHandle::with_len(slot, packed_len),
                 metadata,
             )));
@@ -542,7 +542,7 @@ impl Element for VideoScale {
         // keeps encoding at the old geometry and the resize never takes effect.
         metadata.set_video_dims(dst_w, dst_h, format);
 
-        Ok(Some(Buffer::new(
+        Ok(Output::single(Buffer::new(
             MemoryHandle::with_len(slot, output_size),
             metadata,
         )))
@@ -586,7 +586,11 @@ mod tests {
     }
 
     fn scale_once(scaler: &mut VideoScale, buffer: Buffer) -> Buffer {
-        scaler.process(buffer).unwrap().expect("an output frame")
+        scaler
+            .transform(buffer)
+            .unwrap()
+            .into_single()
+            .expect("an output frame")
     }
 
     // ------------------------------------------------------------------
@@ -690,7 +694,7 @@ mod tests {
         metadata.set("height", 16u64);
         let buffer = Buffer::new(MemoryHandle::with_len(slot, 384), metadata);
 
-        let err = VideoScale::new().process(buffer).unwrap_err().to_string();
+        let err = VideoScale::new().transform(buffer).unwrap_err().to_string();
         assert!(
             err.contains("no video dimensions"),
             "unhelpful error: {err}"
@@ -704,7 +708,7 @@ mod tests {
         let slot = arena.acquire().unwrap();
         let buffer = Buffer::new(MemoryHandle::with_len(slot, 384), Metadata::new());
 
-        let err = VideoScale::new().process(buffer).unwrap_err().to_string();
+        let err = VideoScale::new().transform(buffer).unwrap_err().to_string();
         assert!(
             err.contains("no video dimensions"),
             "unhelpful error: {err}"
@@ -724,7 +728,7 @@ mod tests {
         let mut scaler = VideoScale::new();
         scaler.control().set_target(8, 8);
 
-        let err = scaler.process(buffer).unwrap_err().to_string();
+        let err = scaler.transform(buffer).unwrap_err().to_string();
         assert!(
             err.contains("I444"),
             "the error must name the format: {err}"

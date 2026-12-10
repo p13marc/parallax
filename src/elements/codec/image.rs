@@ -28,7 +28,7 @@
 //! ```
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
@@ -197,12 +197,12 @@ mod jpeg_codec {
         }
     }
 
-    impl Element for JpegDecoder {
+    impl Transform for JpegDecoder {
         fn set_output_budget(&mut self, budget: OutputBudget) {
             self.output.set_budget(budget);
         }
 
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
             let input = buffer.as_bytes();
 
             // Create decoder
@@ -244,7 +244,7 @@ mod jpeg_codec {
             let mut metadata = buffer.metadata().clone();
             metadata.set_video_dims(width, height, pixel_format);
 
-            Ok(Some(Buffer::new(
+            Ok(Output::single(Buffer::new(
                 MemoryHandle::with_len(slot, pixels.len()),
                 metadata,
             )))
@@ -393,12 +393,12 @@ mod jpeg_codec {
         }
     }
 
-    impl Element for JpegEncoder {
+    impl Transform for JpegEncoder {
         fn set_output_budget(&mut self, budget: OutputBudget) {
             self.output.set_budget(budget);
         }
 
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
             // Admission control before the encode: if downstream is still
             // holding every output slot, spending CPU on a frame with
             // nowhere to go helps nobody. The executor sheds it and the
@@ -477,7 +477,7 @@ mod jpeg_codec {
                     metadata.planes = None;
                 }
             }
-            Ok(Some(Buffer::new(
+            Ok(Output::single(Buffer::new(
                 MemoryHandle::with_len(slot, output.len()),
                 metadata,
             )))
@@ -537,12 +537,12 @@ mod png_codec {
         }
     }
 
-    impl Element for PngDecoder {
+    impl Transform for PngDecoder {
         fn set_output_budget(&mut self, budget: OutputBudget) {
             self.output.set_budget(budget);
         }
 
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
             let input = buffer.as_bytes();
 
             // Create decoder
@@ -573,7 +573,7 @@ mod png_codec {
             let mut metadata = buffer.metadata().clone();
             metadata.set_video_dims(info.width, info.height, pixel_format);
 
-            Ok(Some(Buffer::new(
+            Ok(Output::single(Buffer::new(
                 MemoryHandle::with_len(slot, pixels.len()),
                 metadata,
             )))
@@ -689,12 +689,12 @@ mod png_codec {
         }
     }
 
-    impl Element for PngEncoder {
+    impl Transform for PngEncoder {
         fn set_output_budget(&mut self, budget: OutputBudget) {
             self.output.set_budget(budget);
         }
 
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
             // Admission control before the encode: if downstream is still
             // holding every output slot, spending CPU on a frame with
             // nowhere to go helps nobody. The executor sheds it and the
@@ -758,7 +758,7 @@ mod png_codec {
             metadata.format = None;
             metadata.planes = None;
             metadata.coded = None;
-            Ok(Some(Buffer::new(
+            Ok(Output::single(Buffer::new(
                 MemoryHandle::with_len(slot, output.len()),
                 metadata,
             )))
@@ -845,8 +845,9 @@ mod tests {
 
             let data = gradient_rgb();
             let first = encoder
-                .process(rgb_buffer(&data))
+                .transform(rgb_buffer(&data))
                 .unwrap()
+                .into_single()
                 .expect("encoder output");
             let first_len = first.as_bytes().len();
 
@@ -862,7 +863,7 @@ mod tests {
                 "JPEG has no rate control, so this counter stays zero"
             );
 
-            encoder.process(rgb_buffer(&data)).unwrap();
+            encoder.transform(rgb_buffer(&data)).unwrap().into_single();
             let snap = stats.snapshot();
             assert_eq!(snap.frames_encoded, 2);
             assert!(snap.bytes_encoded as usize > first_len, "bytes accumulate");
@@ -877,15 +878,17 @@ mod tests {
             let control = encoder.control();
 
             let high = encoder
-                .process(rgb_buffer(&original))
+                .transform(rgb_buffer(&original))
                 .unwrap()
+                .into_single()
                 .expect("encoder output");
             let high_len = high.as_bytes().len();
 
             control.set_quality(15);
             let low = encoder
-                .process(rgb_buffer(&original))
+                .transform(rgb_buffer(&original))
                 .unwrap()
+                .into_single()
                 .expect("encoder output");
             let low_len = low.as_bytes().len();
 
@@ -899,7 +902,7 @@ mod tests {
             let mut decoder = JpegDecoder::new();
             for encoded in [high, low] {
                 assert_eq!(&encoded.as_bytes()[..2], &[0xFF, 0xD8], "JPEG SOI marker");
-                assert!(decoder.process(encoded).unwrap().is_some());
+                assert!(decoder.transform(encoded).unwrap().into_single().is_some());
             }
         }
 
@@ -919,8 +922,9 @@ mod tests {
             let original = gradient_rgb();
             let mut encoder = JpegEncoder::new().with_quality(95);
             let encoded = encoder
-                .process(rgb_buffer(&original))
+                .transform(rgb_buffer(&original))
                 .unwrap()
+                .into_single()
                 .expect("encoder output");
 
             // Metadata propagated, JPEG flagged as an independent sync point.
@@ -934,7 +938,11 @@ mod tests {
 
             // Decode back: dimensions + format in metadata, pixels close.
             let mut decoder = JpegDecoder::new();
-            let decoded = decoder.process(encoded).unwrap().expect("decoder output");
+            let decoded = decoder
+                .transform(encoded)
+                .unwrap()
+                .into_single()
+                .expect("decoder output");
             match decoded.metadata().format {
                 Some(MediaFormat::VideoRaw(vf)) => {
                     assert_eq!((vf.width, vf.height), (W, H));
@@ -958,7 +966,12 @@ mod tests {
             let data = gradient_rgb();
             let size_at = |quality: u8| -> usize {
                 let mut encoder = JpegEncoder::new().with_quality(quality);
-                encoder.process(rgb_buffer(&data)).unwrap().unwrap().len()
+                encoder
+                    .transform(rgb_buffer(&data))
+                    .unwrap()
+                    .into_single()
+                    .unwrap()
+                    .len()
             };
             let high = size_at(95);
             let low = size_at(10);
@@ -971,7 +984,7 @@ mod tests {
         #[test]
         fn rejects_undersized_input() {
             let mut encoder = JpegEncoder::new();
-            let result = encoder.process(rgb_buffer(&[0u8; 16]));
+            let result = encoder.transform(rgb_buffer(&[0u8; 16]));
             assert!(result.is_err());
         }
 
@@ -979,7 +992,7 @@ mod tests {
         fn rejects_gray_alpha() {
             let mut encoder = JpegEncoder::new();
             let data = vec![0u8; (W * H * 2) as usize];
-            assert!(encoder.process(rgb_buffer(&data)).is_err());
+            assert!(encoder.transform(rgb_buffer(&data)).is_err());
         }
     }
 }

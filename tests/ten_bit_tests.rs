@@ -75,7 +75,7 @@ mod mkv {
 #[cfg(all(feature = "mp4-demux", feature = "av1-decode"))]
 mod decode {
     use parallax::buffer::Buffer;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::Dav1dDecoder;
     use parallax::elements::demux::Mp4Demux;
     use parallax::elements::transform::VideoConvertElement;
@@ -97,9 +97,9 @@ mod decode {
         }
         let mut out = Vec::new();
         while let Some(sample) = demux.read_sample(id).unwrap() {
-            out.extend(dec.process(sample.buffer).unwrap());
+            out.extend(dec.transform(sample.buffer).unwrap().into_single());
         }
-        while let Some(buf) = dec.flush().unwrap() {
+        for buf in dec.flush().unwrap() {
             out.push(buf);
         }
         assert_eq!(out.len(), 10, "every frame of the fixture");
@@ -109,8 +109,9 @@ mod decode {
     fn convert(frame: Buffer, to: PixelFormat) -> Buffer {
         VideoConvertElement::new()
             .with_output_format(to)
-            .process(frame)
+            .transform(frame)
             .unwrap()
+            .into_single()
             .expect("a converted frame")
     }
 

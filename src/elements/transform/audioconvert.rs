@@ -4,7 +4,7 @@
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{AudioConvert, SampleFormat};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::format::Caps;
 use crate::memory::{OutputArena, OutputBudget, defaults};
@@ -102,12 +102,12 @@ impl Default for AudioConvertElement {
     }
 }
 
-impl Element for AudioConvertElement {
+impl Transform for AudioConvertElement {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let input_data = buffer.as_bytes();
 
         tracing::debug!(
@@ -136,11 +136,7 @@ impl Element for AudioConvertElement {
         let handle = MemoryHandle::with_len(slot, written);
         let output = Buffer::new(handle, buffer.metadata().clone());
 
-        Ok(Some(output))
-    }
-
-    fn flush(&mut self) -> Result<Option<Buffer>> {
-        Ok(None)
+        Ok(Output::single(output))
     }
 
     fn name(&self) -> &str {
@@ -179,7 +175,7 @@ mod tests {
         let handle = MemoryHandle::with_len(slot, input_bytes.len());
         let buffer = Buffer::new(handle, Metadata::from_sequence(0));
 
-        let result = element.process(buffer).unwrap().unwrap();
+        let result = element.transform(buffer).unwrap().into_single().unwrap();
 
         // Output should be 3 f32 samples = 12 bytes
         assert_eq!(result.len(), 12);

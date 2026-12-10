@@ -13,10 +13,10 @@ use crate::element::DynAsyncElement;
     feature = "vpx",
     feature = "image-jpeg",
     feature = "image-png",
-    feature = "vaapi"
+    feature = "vaapi",
+    feature = "opus",
+    feature = "audio-mp3"
 ))]
-use crate::element::ElementAdapter;
-#[cfg(any(feature = "opus", feature = "audio-mp3"))]
 use crate::element::TransformAdapter;
 use crate::error::Result;
 
@@ -131,13 +131,13 @@ fn create_h264enc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     }
 
     let enc = H264Encoder::new(config)?;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(enc)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(enc)))
 }
 
 #[cfg(feature = "h264")]
 fn create_h264dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::codec::H264Decoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         H264Decoder::new()?,
     )))
 }
@@ -163,7 +163,7 @@ fn create_av1enc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
         config.bitrate = b;
     }
     let enc = Rav1eEncoder::new(config)?;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(enc)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(enc)))
 }
 
 #[cfg(feature = "av1-decode")]
@@ -179,13 +179,13 @@ fn create_av1dec(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(g) = props.get_bool("apply-grain")? {
         dec = dec.with_apply_grain(g)?;
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(dec)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(dec)))
 }
 
 #[cfg(feature = "vpx")]
 fn create_vp8dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::codec::VpxDecoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         VpxDecoder::vp8()?,
     )))
 }
@@ -193,7 +193,7 @@ fn create_vp8dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 #[cfg(feature = "vpx")]
 fn create_vp9dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::codec::VpxDecoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         VpxDecoder::vp9()?,
     )))
 }
@@ -201,7 +201,7 @@ fn create_vp9dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 #[cfg(feature = "vaapi")]
 fn create_vaapih264dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::VaapiDecoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         VaapiDecoder::h264()?,
     )))
 }
@@ -209,7 +209,7 @@ fn create_vaapih264dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> 
 #[cfg(feature = "vaapi")]
 fn create_vaapivp8dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::VaapiDecoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         VaapiDecoder::vp8()?,
     )))
 }
@@ -217,7 +217,7 @@ fn create_vaapivp8dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 #[cfg(feature = "vaapi")]
 fn create_vaapivp9dec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::VaapiDecoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         VaapiDecoder::vp9()?,
     )))
 }
@@ -272,13 +272,13 @@ fn create_jpegenc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(q) = props.get_u8("quality")? {
         enc = enc.with_quality(q);
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(enc)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(enc)))
 }
 
 #[cfg(feature = "image-jpeg")]
 fn create_jpegdec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::codec::JpegDecoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         JpegDecoder::new(),
     )))
 }
@@ -286,7 +286,7 @@ fn create_jpegdec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 #[cfg(feature = "image-png")]
 fn create_pngenc(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::codec::PngEncoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         PngEncoder::new(),
     )))
 }
@@ -294,7 +294,7 @@ fn create_pngenc(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 #[cfg(feature = "image-png")]
 fn create_pngdec(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::codec::PngDecoder;
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         PngDecoder::new(),
     )))
 }

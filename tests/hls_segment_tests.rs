@@ -485,7 +485,7 @@ fn serve(dir: std::path::PathBuf) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_encoder_pipeline_writes_segments_that_decode_on_their_own() {
     use parallax::converters::PixelFormat;
-    use parallax::element::{Element, Snk};
+    use parallax::element::{Snk, Transform};
     use parallax::elements::VideoTestSrc;
     use parallax::elements::codec::{H264Decoder, H264Encoder, H264EncoderConfig};
     use parallax::elements::transform::VideoConvertElement;
@@ -554,12 +554,12 @@ async fn a_real_encoder_pipeline_writes_segments_that_decode_on_their_own() {
         for (n, au) in segment.video.iter().enumerate() {
             let pts = ClockTime::from_nanos(n as u64 * 1_000_000_000 / u64::from(FPS));
             let input = buffer(au, pts, n == 0);
-            if let Some(picture) = decoder.process(input).expect("decode") {
+            if let Some(picture) = decoder.transform(input).expect("decode").into_single() {
                 assert_eq!(picture.metadata().video_dims(), Some((320, 240)));
                 pictures += 1;
             }
         }
-        while let Some(_picture) = decoder.flush().expect("drain") {
+        for _picture in decoder.flush().expect("drain") {
             pictures += 1;
         }
         assert_eq!(

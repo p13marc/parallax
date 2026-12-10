@@ -122,7 +122,7 @@ mod decode_convert {
     use super::tracked;
     use parallax::buffer::{Buffer, MemoryHandle};
     use parallax::converters::PixelFormat;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::transform::VideoConvertElement;
     use parallax::elements::{H264Decoder, H264Encoder, H264EncoderConfig};
     use parallax::memory::SharedArena;
@@ -151,11 +151,11 @@ mod decode_convert {
             metadata.set_video_dims(WIDTH, HEIGHT, parallax::format::PixelFormat::I420);
             metadata.pts = parallax::clock::ClockTime::from_millis(i as u64 * 42);
             let buf = Buffer::new(MemoryHandle::with_len(slot, FRAME_SIZE), metadata);
-            if let Some(out) = enc.process(buf).unwrap() {
+            if let Some(out) = enc.transform(buf).unwrap().into_single() {
                 aus.push(out.as_bytes().to_vec());
             }
         }
-        while let Some(out) = enc.flush().unwrap() {
+        for out in enc.flush().unwrap() {
             aus.push(out.as_bytes().to_vec());
         }
         aus
@@ -190,8 +190,12 @@ mod decode_convert {
 
         // Warm-up: arenas built, converter cached, decoder primed.
         for (i, au) in aus.iter().take(10).enumerate() {
-            if let Some(d) = dec.process(au_buffer(&arena, au, i)).unwrap() {
-                let _ = convert.process(d).unwrap();
+            if let Some(d) = dec
+                .transform(au_buffer(&arena, au, i))
+                .unwrap()
+                .into_single()
+            {
+                let _ = convert.transform(d).unwrap().into_single();
             }
         }
 
@@ -209,8 +213,8 @@ mod decode_convert {
         let (frames, allocs) = tracked(|| {
             let mut frames = 0u32;
             for buf in tracked_aus {
-                if let Some(d) = dec.process(buf).unwrap()
-                    && let Some(rgba) = convert.process(d).unwrap()
+                if let Some(d) = dec.transform(buf).unwrap().into_single()
+                    && let Some(rgba) = convert.transform(d).unwrap().into_single()
                 {
                     frames += 1;
                     std::hint::black_box(rgba.as_bytes().len());
@@ -705,12 +709,12 @@ mod heap_share {
     #[cfg(feature = "h264")]
     #[test]
     fn h264_encoder_heap_share() {
-        use parallax::element::Element;
+        use parallax::element::Transform;
         use parallax::elements::{H264Encoder, H264EncoderConfig};
 
         let mut encoder = H264Encoder::new(H264EncoderConfig::new()).unwrap();
         let measured = steady("H264Encoder", frames(40), 10, |frame| {
-            one(encoder.process(frame).unwrap())
+            one(encoder.transform(frame).unwrap().into_single())
         });
         // openh264's bitstream is copied once, into the slot. It used to go
         // by way of a `Vec` (1.02 of every byte, #376).
@@ -943,7 +947,7 @@ mod heap_share {
     #[test]
     fn video_convert_heap_share() {
         use parallax::converters::PixelFormat;
-        use parallax::element::Element;
+        use parallax::element::Transform;
         use parallax::elements::transform::VideoConvertElement;
 
         let mut convert = VideoConvertElement::new()
@@ -951,7 +955,7 @@ mod heap_share {
             .with_output_format(PixelFormat::Rgba)
             .with_size(WIDTH, HEIGHT);
         let measured = steady("VideoConvertElement", frames(24), 8, |frame| {
-            one(convert.process(frame).unwrap())
+            one(convert.transform(frame).unwrap().into_single())
         });
         measured.within(super::PAYLOAD_FREE, "");
     }
@@ -959,18 +963,18 @@ mod heap_share {
     #[cfg(feature = "h264")]
     #[test]
     fn h264_decoder_heap_share() {
-        use parallax::element::Element;
+        use parallax::element::Transform;
         use parallax::elements::{H264Decoder, H264Encoder, H264EncoderConfig};
 
         let mut encoder = H264Encoder::new(H264EncoderConfig::new()).unwrap();
         let packets: Vec<Vec<u8>> = frames(40)
             .into_iter()
-            .filter_map(|frame| encoder.process(frame).unwrap())
+            .filter_map(|frame| encoder.transform(frame).unwrap().into_single())
             .map(|packet| packet.as_bytes().to_vec())
             .collect();
         let mut decoder = H264Decoder::new().unwrap();
         let measured = steady("H264Decoder", replay(&packets, |_, m| m), 10, |packet| {
-            one(decoder.process(packet).unwrap())
+            one(decoder.transform(packet).unwrap().into_single())
         });
         measured.within(super::PAYLOAD_FREE, "");
     }
@@ -1070,7 +1074,7 @@ mod heap_share {
     #[cfg(feature = "rtp")]
     #[test]
     fn rtp_h264_heap_share() {
-        use parallax::element::{Element, Transform};
+        use parallax::element::Transform;
         use parallax::elements::rtp::{RtpH264Depay, RtpH264Pay};
 
         let mut pay = RtpH264Pay::new();
@@ -1082,7 +1086,7 @@ mod heap_share {
         let mut depay = RtpH264Depay::new();
         let warm = input.len() / 3;
         let depaid = steady("RtpH264Depay", input, warm, |packet| {
-            one(depay.process(packet).unwrap())
+            one(depay.transform(packet).unwrap().into_single())
         });
 
         // H.265, whose depacketizer writes into the slot the same way.
@@ -1115,7 +1119,7 @@ mod heap_share {
         let mut depay = parallax::elements::rtp::RtpH265Depay::new();
         let warm = input.len() / 3;
         let depaid_265 = steady("RtpH265Depay", input, warm, |packet| {
-            one(depay.process(packet).unwrap())
+            one(depay.transform(packet).unwrap().into_single())
         });
 
         paid.handles_only();

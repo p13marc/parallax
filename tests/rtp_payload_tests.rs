@@ -16,7 +16,7 @@
 
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
-use parallax::element::{Element, Output, Transform};
+use parallax::element::{Output, Transform};
 use parallax::elements::{RtpH264Depay, RtpH264Pay, RtpH265Depay, RtpH265Pay, RtpOpusPay};
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
@@ -145,7 +145,7 @@ fn the_depayloader_reassembles_the_original_access_unit() {
     let mut reassembled = Vec::new();
     for packet in &out {
         // The depayloader is fed the RTP *payload*; RtpSrc strips the header.
-        if let Some(frame) = depay.process(packet.clone()).unwrap() {
+        if let Some(frame) = depay.transform(packet.clone()).unwrap().into_single() {
             reassembled.extend_from_slice(frame.as_bytes());
         }
     }
@@ -189,7 +189,7 @@ fn the_h265_depayloader_reassembles_a_fragmented_access_unit() {
     let mut reassembled = Vec::new();
     let mut saw_keyframe = false;
     for packet in &out {
-        if let Some(frame) = depay.process(packet.clone()).unwrap() {
+        if let Some(frame) = depay.transform(packet.clone()).unwrap().into_single() {
             saw_keyframe |= frame.metadata().flags.is_keyframe();
             reassembled.extend_from_slice(frame.as_bytes());
         }

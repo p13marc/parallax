@@ -4,7 +4,7 @@ use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{
     AudioChannelMix, AudioResample, ChannelLayout, SampleFormat as RawSampleFormat,
 };
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::format::{AudioFormat, MediaFormat, SampleFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
@@ -142,7 +142,7 @@ impl AudioConform {
     }
 }
 
-impl Element for AudioConform {
+impl Transform for AudioConform {
     // A buffer already in the target format is forwarded as it is, so the
     // producer's arena budget has to count what is held downstream of here.
     fn passthrough(&self) -> bool {
@@ -153,7 +153,7 @@ impl Element for AudioConform {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let Some(MediaFormat::AudioRaw(from)) = buffer.metadata().format.clone() else {
             return Err(Error::Config(format!(
                 "{}: buffer carries no AudioRaw format metadata (decoders set it per buffer)",
@@ -164,7 +164,7 @@ impl Element for AudioConform {
             // Back in step. The converter is dropped rather than kept warm:
             // its filter state belongs to a stretch of audio that has ended.
             self.stage = None;
-            return Ok(Some(buffer));
+            return Ok(Output::single(buffer));
         }
         if self.stage.as_ref().is_none_or(|stage| stage.from != from) {
             tracing::info!(
@@ -206,19 +206,29 @@ impl Element for AudioConform {
         };
         if len == 0 {
             // Shorter than one output sample: its phase is kept for the next.
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         // The timestamp and the duration are the input's: the same stretch
         // of time, described in a different number of samples.
         let mut metadata = buffer.metadata().clone();
         metadata.format = Some(MediaFormat::AudioRaw(self.target));
-        Ok(Some(Buffer::new(
+        Ok(Output::single(Buffer::new(
             MemoryHandle::with_len(slot, len),
             metadata,
         )))
     }
 
+    fn flush(&mut self) -> Result<Output> {
+        Output::drain(|| self.flush_one())
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl AudioConform {
     /// Called at end of stream to drain, and on a seek's flush with the
     /// result discarded. There is nothing worth draining: the resampler
     /// holds back at most the two input samples its kernel was still
@@ -226,15 +236,11 @@ impl Element for AudioConform {
     /// does matter is the other case: after a seek, what follows is not
     /// continuous with what came before, and the resampler's history must
     /// not be carried into it.
-    fn flush(&mut self) -> Result<Option<Buffer>> {
+    fn flush_one(&mut self) -> Result<Option<Buffer>> {
         if let Some(resample) = self.stage.as_mut().and_then(|s| s.resample.as_mut()) {
             resample.reset();
         }
         Ok(None)
-    }
-
-    fn name(&self) -> &str {
-        &self.name
     }
 }
 
@@ -304,7 +310,11 @@ mod tests {
         let input = tone(&arena, TARGET, 0, 1024);
         let before = (input.as_bytes().as_ptr(), input.as_bytes().to_vec());
 
-        let output = conform.process(input).unwrap().expect("a buffer");
+        let output = conform
+            .transform(input)
+            .unwrap()
+            .into_single()
+            .expect("a buffer");
         assert_eq!(
             output.as_bytes().as_ptr(),
             before.0,
@@ -330,7 +340,11 @@ mod tests {
             let frames = 1024.min(44_100 - at as usize);
             let input = tone(&arena, from, at, frames);
             let pts = input.metadata().pts;
-            let output = conform.process(input).unwrap().expect("a buffer");
+            let output = conform
+                .transform(input)
+                .unwrap()
+                .into_single()
+                .expect("a buffer");
             assert_eq!(format_of(&output), TARGET, "it says what it now is");
             assert_eq!(output.metadata().pts, pts, "and when it is from");
             left.extend(samples(&output).chunks(2).map(|frame| frame[0]));
@@ -360,7 +374,7 @@ mod tests {
         let mono = AudioFormat::new(48_000, 1, SampleFormat::F32);
         let input = tone(&arena, mono, 0, 480);
         let heard = samples(&input);
-        let output = up.process(input).unwrap().unwrap();
+        let output = up.transform(input).unwrap().into_single().unwrap();
         assert_eq!(format_of(&output), TARGET);
         let frames = samples(&output);
         assert_eq!(frames.len(), 960);
@@ -369,14 +383,22 @@ mod tests {
         }
 
         let mut down = AudioConform::new(mono);
-        let output = down.process(tone(&arena, TARGET, 0, 480)).unwrap().unwrap();
+        let output = down
+            .transform(tone(&arena, TARGET, 0, 480))
+            .unwrap()
+            .into_single()
+            .unwrap();
         assert_eq!(format_of(&output), mono);
         assert_eq!(samples(&output).len(), 480);
 
         // Both at once: 44.1 kHz mono to 48 kHz stereo.
         let mut both = AudioConform::new(TARGET);
         let from = AudioFormat::new(44_100, 1, SampleFormat::F32);
-        let output = both.process(tone(&arena, from, 0, 4410)).unwrap().unwrap();
+        let output = both
+            .transform(tone(&arena, from, 0, 4410))
+            .unwrap()
+            .into_single()
+            .unwrap();
         let frames = samples(&output);
         assert!(
             (frames.len() / 2).abs_diff(4800) <= 4,
@@ -398,8 +420,9 @@ mod tests {
         let ptr = programme.as_bytes().as_ptr();
         assert_eq!(
             conform
-                .process(programme)
+                .transform(programme)
                 .unwrap()
+                .into_single()
                 .unwrap()
                 .as_bytes()
                 .as_ptr(),
@@ -408,8 +431,9 @@ mod tests {
 
         for at in [0u64, 1024, 2048] {
             let output = conform
-                .process(tone(&arena, advert, at, 1024))
+                .transform(tone(&arena, advert, at, 1024))
                 .unwrap()
+                .into_single()
                 .unwrap();
             assert_eq!(format_of(&output), TARGET);
             let frames = output.len() / 8;
@@ -423,8 +447,9 @@ mod tests {
         let ptr = programme.as_bytes().as_ptr();
         assert_eq!(
             conform
-                .process(programme)
+                .transform(programme)
                 .unwrap()
+                .into_single()
                 .unwrap()
                 .as_bytes()
                 .as_ptr(),
@@ -441,13 +466,13 @@ mod tests {
         // No format at all: there is nothing to go on.
         let mut bare = tone(&arena, TARGET, 0, 16);
         bare.metadata_mut().format = None;
-        let error = conform.process(bare).unwrap_err().to_string();
+        let error = conform.transform(bare).unwrap_err().to_string();
         assert!(error.contains("AudioRaw"), "{error}");
 
         // Surround is the downmixer's.
         let surround = AudioFormat::new(48_000, 6, SampleFormat::F32);
         let error = conform
-            .process(tone(&arena, surround, 0, 16))
+            .transform(tone(&arena, surround, 0, 16))
             .unwrap_err()
             .to_string();
         assert!(error.contains("audiodownmix"), "{error}");
@@ -459,7 +484,7 @@ mod tests {
             2,
             SampleFormat::S16,
         )));
-        let error = conform.process(pcm).unwrap_err().to_string();
+        let error = conform.transform(pcm).unwrap_err().to_string();
         assert!(error.contains("audioconvert"), "{error}");
     }
 }

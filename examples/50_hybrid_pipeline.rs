@@ -17,7 +17,7 @@
 
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::element::{
-    ConsumeContext, Element, ExecutionHints, ProduceContext, ProduceResult, Sink, Source,
+    ConsumeContext, ExecutionHints, Output, ProduceContext, ProduceResult, Sink, Source, Transform,
 };
 use parallax::error::Result;
 use parallax::memory::SharedArena;
@@ -82,15 +82,15 @@ struct RtGain {
     factor: f32,
 }
 
-impl Element for RtGain {
-    fn process(&mut self, mut buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for RtGain {
+    fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
         let data = buffer.as_bytes_mut();
         for sample in data.as_chunks_mut::<4>().0 {
             let val = f32::from_le_bytes(*sample);
             let out = val * self.factor;
             sample.copy_from_slice(&out.to_le_bytes());
         }
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {

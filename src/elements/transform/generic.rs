@@ -3,7 +3,7 @@
 //! Map, FlatMap, and other transformation elements.
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
@@ -64,7 +64,7 @@ where
     }
 }
 
-impl<F> Element for Map<F>
+impl<F> Transform for Map<F>
 where
     F: FnMut(&[u8]) -> Vec<u8> + Send,
 {
@@ -72,7 +72,7 @@ where
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
 
         let input = buffer.as_bytes();
@@ -86,7 +86,10 @@ where
         }
 
         let handle = MemoryHandle::with_len(slot, output.len());
-        Ok(Some(Buffer::new(handle, buffer.metadata().clone())))
+        Ok(Output::single(Buffer::new(
+            handle,
+            buffer.metadata().clone(),
+        )))
     }
 
     fn name(&self) -> &str {
@@ -153,7 +156,7 @@ where
     }
 }
 
-impl<F> Element for FilterMap<F>
+impl<F> Transform for FilterMap<F>
 where
     F: FnMut(&[u8]) -> Option<Vec<u8>> + Send,
 {
@@ -161,7 +164,7 @@ where
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let input = buffer.as_bytes();
 
         match (self.transform)(input) {
@@ -176,11 +179,14 @@ where
                 }
 
                 let handle = MemoryHandle::with_len(slot, output.len());
-                Ok(Some(Buffer::new(handle, buffer.metadata().clone())))
+                Ok(Output::single(Buffer::new(
+                    handle,
+                    buffer.metadata().clone(),
+                )))
             }
             None => {
                 self.filtered.fetch_add(1, Ordering::Relaxed);
-                Ok(None)
+                Ok(Output::none())
             }
         }
     }
@@ -314,18 +320,18 @@ impl Chunk {
     }
 }
 
-impl Element for Chunk {
+impl Transform for Chunk {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // For Element trait, we process and return first chunk if available
         let mut chunks = self.process_all(buffer)?;
         if chunks.is_empty() {
-            Ok(None)
+            Ok(Output::none())
         } else {
-            Ok(Some(chunks.remove(0)))
+            Ok(Output::single(chunks.remove(0)))
         }
     }
 
@@ -455,7 +461,7 @@ where
     }
 }
 
-impl<F> Element for FlatMap<F>
+impl<F> Transform for FlatMap<F>
 where
     F: FnMut(&[u8]) -> Vec<Vec<u8>> + Send,
 {
@@ -463,10 +469,10 @@ where
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // If we have pending outputs, return them first
         if !self.pending.is_empty() {
-            return self.next_pending();
+            return self.next_pending().map(Output::from);
         }
 
         self.input_count.fetch_add(1, Ordering::Relaxed);
@@ -476,14 +482,14 @@ where
         let outputs = (self.transform)(input);
 
         if outputs.is_empty() {
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         // Store remaining outputs for later calls
         self.pending = outputs;
 
         // Return the first one
-        self.next_pending()
+        self.next_pending().map(Output::from)
     }
 
     fn name(&self) -> &str {
@@ -519,7 +525,7 @@ mod tests {
         let mut map = Map::new(|data: &[u8]| data.iter().map(|b| b.wrapping_mul(2)).collect());
 
         let buffer = create_test_buffer(&[1, 2, 3, 4, 5], 0);
-        let result = map.process(buffer).unwrap().unwrap();
+        let result = map.transform(buffer).unwrap().into_single().unwrap();
 
         assert_eq!(result.as_bytes(), &[2, 4, 6, 8, 10]);
     }
@@ -529,7 +535,7 @@ mod tests {
         let mut map = Map::new(|data: &[u8]| data.iter().map(|b| b.to_ascii_uppercase()).collect());
 
         let buffer = create_test_buffer(b"hello", 0);
-        let result = map.process(buffer).unwrap().unwrap();
+        let result = map.transform(buffer).unwrap().into_single().unwrap();
 
         assert_eq!(result.as_bytes(), b"HELLO");
     }
@@ -539,7 +545,7 @@ mod tests {
         let mut map = Map::new(|data: &[u8]| data.to_vec());
 
         let buffer = create_test_buffer(&[1, 2, 3], 42);
-        let result = map.process(buffer).unwrap().unwrap();
+        let result = map.transform(buffer).unwrap().into_single().unwrap();
 
         assert_eq!(result.metadata().sequence, 42);
     }
@@ -548,8 +554,12 @@ mod tests {
     fn test_map_count() {
         let mut map = Map::new(|data: &[u8]| data.to_vec());
 
-        map.process(create_test_buffer(&[1], 0)).unwrap();
-        map.process(create_test_buffer(&[2], 1)).unwrap();
+        map.transform(create_test_buffer(&[1], 0))
+            .unwrap()
+            .into_single();
+        map.transform(create_test_buffer(&[2], 1))
+            .unwrap()
+            .into_single();
 
         assert_eq!(map.buffer_count(), 2);
     }
@@ -569,8 +579,8 @@ mod tests {
         let short = create_test_buffer(&[1, 2], 0);
         let long = create_test_buffer(&[1, 2, 3, 4], 1);
 
-        assert!(fm.process(short).unwrap().is_none());
-        assert!(fm.process(long).unwrap().is_some());
+        assert!(fm.transform(short).unwrap().is_none());
+        assert!(fm.transform(long).unwrap().into_single().is_some());
 
         assert_eq!(fm.passed_count(), 1);
         assert_eq!(fm.filtered_count(), 1);

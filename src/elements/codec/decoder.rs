@@ -22,7 +22,7 @@
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
@@ -58,7 +58,7 @@ impl AsRef<[u8]> for InputData {
 ///
 /// ```rust,ignore
 /// let decoder = Dav1dDecoder::new()?;
-/// pipeline.add_node("av1dec", DynAsyncElement::new_box(ElementAdapter::new(decoder)));
+/// pipeline.add_node("av1dec", DynAsyncElement::new_box(TransformAdapter::new(decoder)));
 /// ```
 pub struct Dav1dDecoder {
     decoder: dav1d::Decoder,
@@ -489,7 +489,7 @@ fn picture_color(picture: &dav1d::Picture) -> crate::format::ColorInfo {
     }
 }
 
-impl Element for Dav1dDecoder {
+impl Transform for Dav1dDecoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
@@ -525,7 +525,7 @@ impl Element for Dav1dDecoder {
 
     // Decoders never skip an input: it would be a reference frame the
     // decoder never sees. Shed the output copy instead.
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         const MAX_PENDING_METADATA: usize = 64;
         if self.pending_meta.len() >= MAX_PENDING_METADATA {
             self.pending_meta.pop_front();
@@ -546,7 +546,7 @@ impl Element for Dav1dDecoder {
         loop {
             match self.emit_ready()? {
                 Some(b) if self.clip.clips(b.metadata().pts) => continue,
-                other => return Ok(other),
+                other => return Ok(other.into()),
             }
         }
     }
@@ -559,9 +559,19 @@ impl Element for Dav1dDecoder {
         Some(event)
     }
 
+    fn flush(&mut self) -> Result<Output> {
+        Output::drain(|| self.flush_one())
+    }
+
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::cpu_intensive() // Native code (FFI), might crash on bad input
+    }
+}
+
+impl Dav1dDecoder {
     /// Drain the pictures dav1d still holds (its frame-delay pipeline) at
     /// EOS, one per call until empty.
-    fn flush(&mut self) -> Result<Option<Buffer>> {
+    fn flush_one(&mut self) -> Result<Option<Buffer>> {
         // Loop, not a single step: a clipped frame must not end the drain —
         // the caller (the adapter's drain loop) stops at the first None.
         loop {
@@ -576,9 +586,5 @@ impl Element for Dav1dDecoder {
                 return Ok(None);
             }
         }
-    }
-
-    fn execution_hints(&self) -> ExecutionHints {
-        ExecutionHints::cpu_intensive() // Native code (FFI), might crash on bad input
     }
 }

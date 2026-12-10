@@ -38,7 +38,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use parallax::clock::ClockTime;
 use parallax::converters::{PixelFormat, ScaleEngine};
-use parallax::element::{Demuxer, DemuxerProduce, Element};
+use parallax::element::{Demuxer, DemuxerProduce, Transform};
 use parallax::event::{Event, EventResult, SeekEvent, SeekFlags, SeekSnap};
 use parallax::memory::OutputBudget;
 use parallax::video::{FrameView, VideoFrame};
@@ -92,7 +92,7 @@ impl std::fmt::Debug for Thumb {
 /// [`frame_at`]: Self::frame_at
 pub struct Thumbnailer {
     source: Source,
-    decoder: Box<dyn Element + Send>,
+    decoder: Box<dyn Transform + Send>,
     /// Longest edge of the preview, in pixels.
     max_edge: u32,
 }
@@ -186,10 +186,14 @@ impl Thumbnailer {
             let Some(input) = self.next_access_unit()? else {
                 break;
             };
+            // The newest frame of whatever the decoder gave for this input:
+            // today that is one at most, and a preview wants the latest.
             let Some(out) = self
                 .decoder
-                .process(input)
+                .transform(input)
                 .context("decoding a preview frame")?
+                .into_iter()
+                .last()
             else {
                 continue;
             };
@@ -208,7 +212,7 @@ impl Thumbnailer {
         // the codec is drained: openh264 and dav1d hold frames back for
         // reorder, so the picture we want can still be inside the decoder.
         if newest.is_none() {
-            while let Some(out) = self.decoder.flush().context("draining the decoder")? {
+            for out in self.decoder.flush().context("draining the decoder")? {
                 newest = Some(VideoFrame::from_buffer(&out).context("reading the decoded frame")?);
             }
         }
@@ -245,7 +249,7 @@ impl Thumbnailer {
         // its openh264 instance rather than refuse everything until the next
         // IDR; the output is discarded exactly as the executor discards it.
         let _ = self.decoder.handle_downstream_event(Event::FlushStart);
-        while self.decoder.flush().unwrap_or(None).is_some() {}
+        let _ = self.decoder.flush();
         Ok(())
     }
 

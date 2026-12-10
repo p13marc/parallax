@@ -16,7 +16,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 #[cfg(feature = "h264")]
 mod encoded_fixture {
     use parallax::buffer::{Buffer, MemoryHandle};
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::{H264Encoder, H264EncoderConfig};
     use parallax::memory::SharedArena;
     use parallax::metadata::Metadata;
@@ -51,11 +51,15 @@ mod encoded_fixture {
         let mut enc = H264Encoder::new(H264EncoderConfig::new()).expect("encoder");
         let mut aus = Vec::with_capacity(FRAMES);
         for i in 0..FRAMES {
-            if let Some(out) = enc.process(raw_frame(&arena, i)).expect("encode") {
+            if let Some(out) = enc
+                .transform(raw_frame(&arena, i))
+                .expect("encode")
+                .into_single()
+            {
                 aus.push(out.as_bytes().to_vec());
             }
         }
-        while let Some(out) = enc.flush().expect("encoder flush") {
+        for out in enc.flush().expect("encoder flush") {
             aus.push(out.as_bytes().to_vec());
         }
         assert!(!aus.is_empty(), "encoder produced access units");
@@ -122,7 +126,7 @@ fn bench_demux_mkv(c: &mut Criterion) {
 fn bench_decode_720p(c: &mut Criterion) {
     use criterion::{BatchSize, Throughput};
     use encoded_fixture as fx;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::H264Decoder;
 
     let aus = fx::encoded_aus();
@@ -137,12 +141,12 @@ fn bench_decode_720p(c: &mut Criterion) {
             |(mut dec, buffers)| {
                 let mut frames = 0u32;
                 for buf in buffers {
-                    if let Some(out) = dec.process(buf).expect("decode") {
+                    if let Some(out) = dec.transform(buf).expect("decode").into_single() {
                         frames += 1;
                         std::hint::black_box(out.as_bytes().len());
                     }
                 }
-                while let Some(out) = Element::flush(&mut dec).expect("flush") {
+                for out in Transform::flush(&mut dec).expect("flush") {
                     frames += 1;
                     std::hint::black_box(out.as_bytes().len());
                 }
@@ -160,7 +164,7 @@ fn bench_decode_convert_720p(c: &mut Criterion) {
     use criterion::{BatchSize, Throughput};
     use encoded_fixture as fx;
     use parallax::converters::PixelFormat;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::H264Decoder;
     use parallax::elements::transform::VideoConvertElement;
 
@@ -186,8 +190,9 @@ fn bench_decode_convert_720p(c: &mut Criterion) {
             |(mut dec, mut convert, buffers)| {
                 let mut frames = 0u32;
                 for buf in buffers {
-                    if let Some(decoded) = dec.process(buf).expect("decode")
-                        && let Some(rgba) = convert.process(decoded).expect("convert")
+                    if let Some(decoded) = dec.transform(buf).expect("decode").into_single()
+                        && let Some(rgba) =
+                            convert.transform(decoded).expect("convert").into_single()
                     {
                         frames += 1;
                         std::hint::black_box(rgba.as_bytes().len());
@@ -211,7 +216,7 @@ fn bench_decode_convert_720p(c: &mut Criterion) {
 #[cfg(feature = "h264")]
 mod gateway {
     use parallax::buffer::{Buffer, MemoryHandle};
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::{H264Encoder, H264EncoderConfig};
     use parallax::memory::SharedArena;
     use parallax::metadata::Metadata;
@@ -277,11 +282,11 @@ mod gateway {
         let mut enc = encoder(0);
         let mut aus = Vec::new();
         for frame in frames {
-            if let Some(out) = enc.process(frame).expect("encode") {
+            if let Some(out) = enc.transform(frame).expect("encode").into_single() {
                 aus.push(out.as_bytes().to_vec());
             }
         }
-        while let Some(out) = enc.flush().expect("encoder flush") {
+        for out in enc.flush().expect("encoder flush") {
             aus.push(out.as_bytes().to_vec());
         }
         aus
@@ -293,7 +298,7 @@ fn bench_gateway(c: &mut Criterion) {
     use criterion::{BatchSize, Throughput};
     use gateway as gw;
     use parallax::converters::{PixelFormat, ScaleEngine, ScaleMode};
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::H264Decoder;
     use parallax::elements::transform::VideoScale;
 
@@ -316,9 +321,9 @@ fn bench_gateway(c: &mut Criterion) {
             },
             |(mut dec, buffers)| {
                 for buf in buffers {
-                    std::hint::black_box(dec.process(buf).expect("decode"));
+                    std::hint::black_box(dec.transform(buf).expect("decode").into_single());
                 }
-                while let Some(out) = Element::flush(&mut dec).expect("flush") {
+                for out in Transform::flush(&mut dec).expect("flush") {
                     std::hint::black_box(out);
                 }
             },
@@ -393,12 +398,12 @@ fn bench_gateway(c: &mut Criterion) {
                     // encoder (and its threads) up, and is not what a
                     // stream spends its time on.
                     let mut enc = gw::encoder(threads);
-                    enc.process(raw[0].clone()).expect("encode");
+                    enc.transform(raw[0].clone()).expect("encode").into_single();
                     (enc, raw.clone())
                 },
                 |(mut enc, raw)| {
                     for frame in raw {
-                        std::hint::black_box(enc.process(frame).expect("encode"));
+                        std::hint::black_box(enc.transform(frame).expect("encode").into_single());
                     }
                 },
                 BatchSize::PerIteration,
@@ -426,10 +431,13 @@ fn bench_gateway(c: &mut Criterion) {
                 },
                 |(mut dec, mut scale, mut enc, buffers)| {
                     for buf in buffers {
-                        if let Some(decoded) = dec.process(buf).expect("decode")
-                            && let Some(scaled) = scale.process(decoded).expect("scale")
+                        if let Some(decoded) = dec.transform(buf).expect("decode").into_single()
+                            && let Some(scaled) =
+                                scale.transform(decoded).expect("scale").into_single()
                         {
-                            std::hint::black_box(enc.process(scaled).expect("encode"));
+                            std::hint::black_box(
+                                enc.transform(scaled).expect("encode").into_single(),
+                            );
                         }
                     }
                 },

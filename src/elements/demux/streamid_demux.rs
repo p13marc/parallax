@@ -3,7 +3,7 @@
 //! Routes buffers to different outputs based on a stream identifier.
 
 use crate::buffer::Buffer;
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -177,8 +177,8 @@ impl StreamIdDemux {
     }
 }
 
-impl Element for StreamIdDemux {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for StreamIdDemux {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let stream_id = (self.extractor)(&buffer);
 
         let mut state = self.inner.state.lock().unwrap();
@@ -210,7 +210,7 @@ impl Element for StreamIdDemux {
             output.data_available.notify_one();
         }
 
-        Ok(None) // Demux consumes buffers
+        Ok(Output::none()) // Demux consumes buffers
     }
 
     fn name(&self) -> &str {
@@ -314,10 +314,22 @@ mod tests {
         let odd_output = demux.get_output(1);
 
         // Process buffers
-        demux.process(create_test_buffer(0)).unwrap(); // -> even
-        demux.process(create_test_buffer(1)).unwrap(); // -> odd
-        demux.process(create_test_buffer(2)).unwrap(); // -> even
-        demux.process(create_test_buffer(3)).unwrap(); // -> odd
+        demux
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single(); // -> even
+        demux
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single(); // -> odd
+        demux
+            .transform(create_test_buffer(2))
+            .unwrap()
+            .into_single(); // -> even
+        demux
+            .transform(create_test_buffer(3))
+            .unwrap()
+            .into_single(); // -> odd
 
         assert_eq!(even_output.queue_len(), 2);
         assert_eq!(odd_output.queue_len(), 2);
@@ -341,9 +353,18 @@ mod tests {
         let mut demux = StreamIdDemux::by_sequence();
 
         // Process buffers - outputs created automatically
-        demux.process(create_test_buffer(0)).unwrap();
-        demux.process(create_test_buffer(1)).unwrap();
-        demux.process(create_test_buffer(2)).unwrap();
+        demux
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
+        demux
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
+        demux
+            .transform(create_test_buffer(2))
+            .unwrap()
+            .into_single();
 
         assert_eq!(demux.stream_count(), 3);
 
@@ -358,7 +379,10 @@ mod tests {
         let mut demux = StreamIdDemux::by_sequence_mod(2);
 
         let output = demux.get_output(0);
-        demux.process(create_test_buffer(0)).unwrap();
+        demux
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         demux.send_eos();
 
         assert!(output.is_eos());
@@ -380,9 +404,18 @@ mod tests {
     fn test_streamid_demux_stats() {
         let mut demux = StreamIdDemux::by_sequence_mod(2);
 
-        demux.process(create_test_buffer(0)).unwrap();
-        demux.process(create_test_buffer(1)).unwrap();
-        demux.process(create_test_buffer(2)).unwrap();
+        demux
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
+        demux
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
+        demux
+            .transform(create_test_buffer(2))
+            .unwrap()
+            .into_single();
 
         let stats = demux.stats();
         assert_eq!(stats.stream_count, 2);
@@ -397,7 +430,10 @@ mod tests {
 
         let output_100 = demux.get_output(100);
 
-        demux.process(create_test_buffer(0)).unwrap();
+        demux
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
 
         assert_eq!(output_100.queue_len(), 1);
     }

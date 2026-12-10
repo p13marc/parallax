@@ -390,7 +390,7 @@ impl std::fmt::Debug for Probed {
 pub(crate) fn software_decoder(
     codec: &VideoCodecKind,
     height: u32,
-) -> anyhow::Result<Box<dyn parallax::element::Element + Send>> {
+) -> anyhow::Result<Box<dyn parallax::element::Transform + Send>> {
     Ok(match codec {
         VideoCodecKind::H264 => Box::new(H264Decoder::new()?),
         VideoCodecKind::Vp8 => Box::new(VpxDecoder::vp8()?),

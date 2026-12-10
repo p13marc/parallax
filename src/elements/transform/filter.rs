@@ -3,7 +3,7 @@
 //! Various filter implementations for different use cases.
 
 use crate::buffer::Buffer;
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -82,17 +82,17 @@ where
     }
 }
 
-impl<F> Element for Filter<F>
+impl<F> Transform for Filter<F>
 where
     F: FnMut(&Buffer) -> bool + Send,
 {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         if (self.predicate)(&buffer) {
             self.passed.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(buffer))
+            Ok(Output::single(buffer))
         } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
+            Ok(Output::none())
         }
     }
 
@@ -224,14 +224,14 @@ impl SampleFilter {
     }
 }
 
-impl Element for SampleFilter {
+impl Transform for SampleFilter {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let count = self.count.fetch_add(1, Ordering::Relaxed);
 
         let pass = match self.mode {
@@ -246,9 +246,9 @@ impl Element for SampleFilter {
 
         if pass {
             self.passed.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(buffer))
+            Ok(Output::single(buffer))
         } else {
-            Ok(None)
+            Ok(Output::none())
         }
     }
 
@@ -344,14 +344,14 @@ impl Default for MetadataFilter {
     }
 }
 
-impl Element for MetadataFilter {
+impl Transform for MetadataFilter {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let meta = buffer.metadata();
         let mut pass = true;
 
@@ -375,10 +375,10 @@ impl Element for MetadataFilter {
 
         if pass {
             self.passed.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(buffer))
+            Ok(Output::single(buffer))
         } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
+            Ok(Output::none())
         }
     }
 
@@ -429,8 +429,8 @@ mod tests {
         let small = create_test_buffer(30, 0);
         let large = create_test_buffer(100, 1);
 
-        assert!(filter.process(small).unwrap().is_none());
-        assert!(filter.process(large).unwrap().is_some());
+        assert!(filter.transform(small).unwrap().is_none());
+        assert!(filter.transform(large).unwrap().into_single().is_some());
 
         let stats = filter.stats();
         assert_eq!(stats.passed, 1);
@@ -443,7 +443,7 @@ mod tests {
 
         for i in 0..10 {
             let buf = create_test_buffer(64, i);
-            let result = filter.process(buf).unwrap();
+            let result = filter.transform(buf).unwrap().into_single();
             if i % 2 == 0 {
                 assert!(result.is_some());
             } else {
@@ -464,7 +464,7 @@ mod tests {
         let mut passed = 0;
         for i in 0..9 {
             let buf = create_test_buffer(64, i);
-            if filter.process(buf).unwrap().is_some() {
+            if filter.transform(buf).unwrap().into_single().is_some() {
                 passed += 1;
             }
         }
@@ -478,7 +478,7 @@ mod tests {
 
         for i in 0..10 {
             let buf = create_test_buffer(64, i);
-            let result = filter.process(buf).unwrap();
+            let result = filter.transform(buf).unwrap().into_single();
             if i < 3 {
                 assert!(result.is_some());
             } else {
@@ -493,7 +493,7 @@ mod tests {
 
         for i in 0..10 {
             let buf = create_test_buffer(64, i);
-            let result = filter.process(buf).unwrap();
+            let result = filter.transform(buf).unwrap().into_single();
             if i < 3 {
                 assert!(result.is_none());
             } else {
@@ -509,7 +509,7 @@ mod tests {
         let mut passed = 0;
         for i in 0..1000 {
             let buf = create_test_buffer(64, i);
-            if filter.process(buf).unwrap().is_some() {
+            if filter.transform(buf).unwrap().into_single().is_some() {
                 passed += 1;
             }
         }
@@ -528,9 +528,9 @@ mod tests {
         let buf1 = create_buffer_with_stream(1, 1);
         let buf2 = create_buffer_with_stream(2, 1);
 
-        assert!(filter.process(buf0).unwrap().is_none());
-        assert!(filter.process(buf1).unwrap().is_some());
-        assert!(filter.process(buf2).unwrap().is_some());
+        assert!(filter.transform(buf0).unwrap().is_none());
+        assert!(filter.transform(buf1).unwrap().into_single().is_some());
+        assert!(filter.transform(buf2).unwrap().into_single().is_some());
 
         assert_eq!(filter.stats().passed, 2);
     }
@@ -541,7 +541,7 @@ mod tests {
 
         for i in 0..15 {
             let buf = create_test_buffer(64, i);
-            let result = filter.process(buf).unwrap();
+            let result = filter.transform(buf).unwrap().into_single();
             if (5..=10).contains(&i) {
                 assert!(result.is_some(), "seq {} should pass", i);
             } else {

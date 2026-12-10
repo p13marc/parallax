@@ -25,7 +25,7 @@ use super::converters::{
     ConversionRequest, ConvertAxes, ConverterElement, ConverterRegistry, ConverterSpec, FormatType,
 };
 use crate::buffer::Buffer;
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::format::{FormatCaps, SampleFormat};
 use crate::memory::MemoryType;
@@ -81,12 +81,12 @@ impl MemoryCopy {
     }
 }
 
-impl Element for MemoryCopy {
+impl Transform for MemoryCopy {
     fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Non-CPU frames land in CPU shm for consumers that negotiated Cpu.
         // Already-CPU input passes through — the graph edge asked for Cpu
         // and that is what it is.
@@ -136,18 +136,21 @@ impl Element for MemoryCopy {
                 let mut metadata = buffer.metadata().clone();
                 // Output is packed: set_video_dims clears the layout.
                 metadata.set_video_dims(w, h, fmt);
-                return Ok(Some(Buffer::new(handle, metadata)));
+                return Ok(Output::single(Buffer::new(handle, metadata)));
             }
             // Packed non-CPU (dmabuf, packed External): flat copy (#145).
             let mut slot = self.output.acquire(buffer.len(), "memorycopy")?;
             let data = buffer.as_bytes();
             slot.data_mut()[..data.len()].copy_from_slice(data);
             let handle = crate::buffer::MemoryHandle::with_len(slot, data.len());
-            return Ok(Some(Buffer::new(handle, buffer.metadata().clone())));
+            return Ok(Output::single(Buffer::new(
+                handle,
+                buffer.metadata().clone(),
+            )));
         }
         // Already in the memory the edge asked for.
         if buffer.memory_type() == self.target_type {
-            return Ok(Some(buffer));
+            return Ok(Output::single(buffer));
         }
         // GPU transfers do not exist (PLAN-11): say so rather than hand a CPU
         // buffer to a consumer that negotiated GPU memory.
@@ -204,9 +207,9 @@ impl ConverterElement for MemoryCopy {
 /// It fixes no [`ConvertAxes`], so negotiation can never auto-insert it.
 pub struct Identity;
 
-impl Element for Identity {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        Ok(Some(buffer))
+impl Transform for Identity {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -586,7 +589,7 @@ mod tests {
         let slot = arena.acquire().unwrap();
         let handle = MemoryHandle::with_len(slot, 4);
         let buffer = Buffer::new(handle, Metadata::from_sequence(0));
-        let result = Element::process(&mut identity, buffer).unwrap();
-        assert_eq!(result.unwrap().len(), 4);
+        let result = Transform::transform(&mut identity, buffer).unwrap();
+        assert_eq!(result.into_single().unwrap().len(), 4);
     }
 }

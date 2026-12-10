@@ -8,7 +8,7 @@
 
 #![cfg(all(feature = "vaapi", feature = "mkv-demux"))]
 
-use parallax::element::{Demuxer, DemuxerProduce, Element};
+use parallax::element::{Demuxer, DemuxerProduce, Transform};
 use parallax::elements::VaapiDecoder;
 use parallax::elements::demux::MkvDemux;
 use std::io::Cursor;
@@ -35,7 +35,7 @@ struct Frame {
 /// several frames ready hands them over across later calls — and whatever is
 /// still held at the end comes out of `flush`, which is called until it
 /// answers `None`.
-fn drive(mut dec: impl Element, webm: &[u8]) -> Vec<Frame> {
+fn drive(mut dec: impl Transform, webm: &[u8]) -> Vec<Frame> {
     let mut demux = MkvDemux::new(Cursor::new(webm.to_vec()))
         .expect("fixture parses")
         .video_only();
@@ -52,7 +52,7 @@ fn drive(mut dec: impl Element, webm: &[u8]) -> Vec<Frame> {
         match demux.produce().expect("demux") {
             DemuxerProduce::Routed(routed) => {
                 for (_, buf) in routed {
-                    if let Some(out) = dec.process(buf).expect("decode") {
+                    if let Some(out) = dec.transform(buf).expect("decode").into_single() {
                         push(out, &mut frames);
                     }
                 }
@@ -61,7 +61,7 @@ fn drive(mut dec: impl Element, webm: &[u8]) -> Vec<Frame> {
             other => panic!("unexpected {other:?}"),
         }
     }
-    while let Some(out) = dec.flush().expect("flush") {
+    for out in dec.flush().expect("flush") {
         push(out, &mut frames);
     }
     frames

@@ -21,7 +21,7 @@
 //! ```
 
 use crate::buffer::Buffer;
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::metadata::RtpMeta;
 
@@ -466,9 +466,9 @@ impl Default for RtpJitterBuffer {
     }
 }
 
-impl Element for RtpJitterBuffer {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        self.push(buffer)
+impl Transform for RtpJitterBuffer {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        self.push(buffer).map(Output::from)
     }
 
     fn name(&self) -> &str {

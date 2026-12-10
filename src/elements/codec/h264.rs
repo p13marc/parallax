@@ -33,7 +33,7 @@
 use super::common::{FrameId, FramePlane, InFlight, PacketOf, PacketSink, VideoFrameRef};
 use crate::buffer::Buffer;
 use crate::control::{EncoderStatsHandle, RateControlMode};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
@@ -1031,7 +1031,7 @@ fn contains_idr(data: &[u8]) -> bool {
 }
 
 /// Element trait implementation for H264Encoder.
-impl Element for H264Encoder {
+impl Transform for H264Encoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
@@ -1087,7 +1087,7 @@ impl Element for H264Encoder {
         EventResult::NotHandled
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Admission control before the frame enters the GOP. Encoding a frame
         // whose packet is then shed would leave the decoder with a reference it
         // never received, corrupt until the next IDR; skipping the input just
@@ -1156,7 +1156,7 @@ impl Element for H264Encoder {
             &mut into,
         )?;
         let Some((slot, len, keyframe)) = into.taken else {
-            return Ok(None);
+            return Ok(Output::none());
         };
         // openh264 said what kind of frame it made; the bitstream is read
         // only if it somehow did not.
@@ -1190,7 +1190,7 @@ impl Element for H264Encoder {
                 .flags
                 .remove(crate::metadata::BufferFlags::SYNC_POINT);
         }
-        Ok(Some(Buffer::new(handle, metadata)))
+        Ok(Output::single(Buffer::new(handle, metadata)))
     }
 
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
@@ -1600,7 +1600,7 @@ impl std::fmt::Debug for H264Decoder {
 }
 
 /// Element trait implementation for H264Decoder.
-impl Element for H264Decoder {
+impl Transform for H264Decoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
@@ -1609,7 +1609,7 @@ impl Element for H264Decoder {
     // reference frame the decoder never sees, so everything after it
     // decodes wrong. Decode, then shed the output copy if there is
     // nowhere to put it — the decoder's own state stays intact.
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // #343: a keyframe flagged `DISCONT` opens a new timeline — an HLS
         // discontinuity, a spliced file. Whatever openh264 still holds for
         // reordering belongs to the old one, and so do the timestamps queued
@@ -1664,7 +1664,7 @@ impl Element for H264Decoder {
                         self.skipped_aus
                     );
                 }
-                return Ok(None);
+                return Ok(Output::none());
             }
         };
         self.skipped_aus = 0;
@@ -1682,11 +1682,11 @@ impl Element for H264Decoder {
                 // the pre-roll between the snapped keyframe and the
                 // requested time is decode-only.
                 if self.clip.clips(out.metadata().pts) {
-                    return Ok(None);
+                    return Ok(Output::none());
                 }
-                Ok(Some(out))
+                Ok(Output::single(out))
             }
-            None => Ok(None),
+            None => Ok(Output::none()),
         }
     }
 
@@ -1712,11 +1712,17 @@ impl Element for H264Decoder {
         Some(event)
     }
 
+    fn flush(&mut self) -> Result<Output> {
+        Output::drain(|| self.flush_one())
+    }
+}
+
+impl H264Decoder {
     /// Drain pictures openh264 still holds when the stream ends.
     ///
     /// Without this the tail of every stream — everything the decoder had
     /// buffered for reordering — was silently discarded at EOS.
-    fn flush(&mut self) -> Result<Option<Buffer>> {
+    fn flush_one(&mut self) -> Result<Option<Buffer>> {
         if self.flushed.is_none() {
             let frames = self.drain_remaining()?;
             self.flushed = Some(frames.into());
@@ -2062,8 +2068,9 @@ mod tests {
         // made the zenoh `Encoding` come out as `video/raw`.
         let mut encoder = H264Encoder::new(H264EncoderConfig::new()).unwrap();
         let out = encoder
-            .process(yuv_buffer(&detailed_frame(320, 240, 0), 320, 240))
+            .transform(yuv_buffer(&detailed_frame(320, 240, 0), 320, 240))
             .unwrap()
+            .into_single()
             .expect("encoded AU");
 
         let meta = out.metadata();
@@ -2174,7 +2181,7 @@ mod tests {
 
     #[test]
     fn config_knobs_survive_a_live_reconfigure() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         // The rebuild path must re-apply every knob, not just the three the
         // control handle carries.
@@ -2188,8 +2195,9 @@ mod tests {
 
         control.set_bitrate(400_000);
         let out = encoder
-            .process(yuv_buffer(&detailed_frame(320, 240, 0), 320, 240))
+            .transform(yuv_buffer(&detailed_frame(320, 240, 0), 320, 240))
             .unwrap()
+            .into_single()
             .unwrap();
 
         assert_eq!(encoder.config().rate_control, RateControlMode::Bitrate);
@@ -2203,7 +2211,7 @@ mod tests {
     /// must actually shrink the stream.
     #[test]
     fn live_bitrate_change_shrinks_the_stream() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         let mut config = H264EncoderConfig::new().bitrate(4_000_000);
         config.scene_change_detect = false;
@@ -2217,7 +2225,10 @@ mod tests {
             (0..15)
                 .map(|i| {
                     let frame = detailed_frame(320, 240, seed_base.wrapping_add(i));
-                    encoder.process(yuv_buffer(&frame, 320, 240)).unwrap();
+                    encoder
+                        .transform(yuv_buffer(&frame, 320, 240))
+                        .unwrap()
+                        .into_single();
                     encoder.bytes_encoded()
                 })
                 .collect::<Vec<_>>()
@@ -2243,7 +2254,7 @@ mod tests {
 
     #[test]
     fn a_live_bitrate_change_breaks_no_gop() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         // A bitrate step goes through OpenH264's SetOption, so the GOP survives
         // it. This used to rebuild the encoder and force an IDR — expensive, and
@@ -2255,14 +2266,16 @@ mod tests {
 
         for i in 0..4 {
             encoder
-                .process(yuv_buffer(&detailed_frame(320, 240, i), 320, 240))
-                .unwrap();
+                .transform(yuv_buffer(&detailed_frame(320, 240, i), 320, 240))
+                .unwrap()
+                .into_single();
         }
 
         control.set_bitrate(400_000);
         let out = encoder
-            .process(yuv_buffer(&detailed_frame(320, 240, 9), 320, 240))
+            .transform(yuv_buffer(&detailed_frame(320, 240, 9), 320, 240))
             .unwrap()
+            .into_single()
             .expect("a frame");
 
         assert_eq!(
@@ -2275,7 +2288,7 @@ mod tests {
 
     #[test]
     fn a_no_op_bitrate_change_does_nothing_at_all() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         // Setting a parameter to the value it already holds must not rebuild the
         // encoder, and so must not force an IDR.
@@ -2287,15 +2300,17 @@ mod tests {
 
         for i in 0..3 {
             encoder
-                .process(yuv_buffer(&detailed_frame(320, 240, i), 320, 240))
-                .unwrap();
+                .transform(yuv_buffer(&detailed_frame(320, 240, i), 320, 240))
+                .unwrap()
+                .into_single();
         }
 
         control.set_bitrate(2_000_000); // same value
         control.set_qp(26); // same value
         let out = encoder
-            .process(yuv_buffer(&detailed_frame(320, 240, 4), 320, 240))
+            .transform(yuv_buffer(&detailed_frame(320, 240, 4), 320, 240))
             .unwrap()
+            .into_single()
             .expect("a frame");
 
         assert_eq!(
@@ -2307,7 +2322,7 @@ mod tests {
 
     #[test]
     fn stats_count_frames_bytes_and_encode_time() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         let mut encoder = H264Encoder::new(H264EncoderConfig::new()).unwrap();
         let stats = encoder.stats();
@@ -2316,8 +2331,9 @@ mod tests {
         let mut total = 0u64;
         for i in 0..5 {
             let out = encoder
-                .process(yuv_buffer(&detailed_frame(320, 240, i), 320, 240))
+                .transform(yuv_buffer(&detailed_frame(320, 240, i), 320, 240))
                 .unwrap()
+                .into_single()
                 .expect("a frame");
             total += out.as_bytes().len() as u64;
         }
@@ -2331,7 +2347,7 @@ mod tests {
 
     #[test]
     fn live_keyframe_interval_change_changes_idr_cadence() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         let mut config = H264EncoderConfig::new().keyframe_interval(100);
         config.scene_change_detect = false;
@@ -2342,8 +2358,9 @@ mod tests {
         let mut idrs = 0;
         for i in 0..15 {
             let out = encoder
-                .process(yuv_buffer(&detailed_frame(320, 240, i), 320, 240))
+                .transform(yuv_buffer(&detailed_frame(320, 240, i), 320, 240))
                 .unwrap()
+                .into_single()
                 .unwrap();
             idrs += count_idr_nals(out.as_bytes());
         }
@@ -2644,7 +2661,11 @@ mod tests {
             metadata.set_video_dims(320, 240, crate::format::PixelFormat::I420);
             let buffer = Buffer::new(MemoryHandle::with_len(slot, frame.len()), metadata);
 
-            let out = encoder.process(buffer).unwrap().expect("encoded AU");
+            let out = encoder
+                .transform(buffer)
+                .unwrap()
+                .into_single()
+                .expect("encoded AU");
             let is_idr = nal_unit_types(out.as_bytes()).contains(&5);
             assert_eq!(
                 out.metadata().flags.contains(BufferFlags::SYNC_POINT),
@@ -2850,7 +2871,11 @@ mod tests {
             let pts = i * FRAME_NS;
             fed.push((pts, pts, FRAME_NS));
 
-            if let Some(decoded) = decoder.process(au_buffer(&au, pts, FRAME_NS)).unwrap() {
+            if let Some(decoded) = decoder
+                .transform(au_buffer(&au, pts, FRAME_NS))
+                .unwrap()
+                .into_single()
+            {
                 let meta = decoded.metadata();
                 out.push((meta.pts.nanos(), meta.dts.nanos(), meta.duration.nanos()));
             }
@@ -2888,7 +2913,11 @@ mod tests {
             if au.is_empty() {
                 continue;
             }
-            if let Some(decoded) = decoder.process(au_buffer(&au, i, 1)).unwrap() {
+            if let Some(decoded) = decoder
+                .transform(au_buffer(&au, i, 1))
+                .unwrap()
+                .into_single()
+            {
                 // Cloning the input metadata must not lose the geometry the
                 // decoder stamps on — nor leave `format` as `Video(H264)`.
                 assert_eq!(
@@ -2924,7 +2953,7 @@ mod tests {
             // owns this field, the demuxer does not.
             let mut buffer = au_buffer(&au, i, 1);
             buffer.metadata_mut().sequence = 900 + i;
-            if let Some(decoded) = decoder.process(buffer).unwrap() {
+            if let Some(decoded) = decoder.transform(buffer).unwrap().into_single() {
                 sequences.push(decoded.metadata().sequence);
             }
         }
@@ -2945,15 +2974,15 @@ mod tests {
                 .encode_yuv420_at(&frame, width as u32, height as u32)
                 .unwrap();
             if !au.is_empty() {
-                let _ = decoder.process(au_buffer(&au, i * 40_000_000, 40_000_000));
+                let _ = decoder.transform(au_buffer(&au, i * 40_000_000, 40_000_000));
             }
         }
 
-        // The executor calls flush until it returns None. Whatever openh264 was
+        // `flush` drains one frame at a time until there is none. Whatever openh264 was
         // still holding comes out here — and every drained frame is a real one,
         // geometry and all.
         let mut drained = 0;
-        while let Some(buffer) = Element::flush(&mut decoder).unwrap() {
+        for buffer in Transform::flush(&mut decoder).unwrap() {
             assert_eq!(
                 buffer.metadata().video_dims(),
                 Some((width as u32, height as u32))
@@ -2963,7 +2992,7 @@ mod tests {
         }
 
         // The cycle terminates: an immediate second call stays None.
-        assert!(Element::flush(&mut decoder).unwrap().is_none());
+        assert!(Transform::flush(&mut decoder).unwrap().is_none());
 
         // But the latch is per *cycle*, not per lifetime: a seek's FlushStart
         // runs a discarded drain through this same path, and decoding (plus a
@@ -2977,18 +3006,16 @@ mod tests {
                 .unwrap();
             if !au.is_empty()
                 && decoder
-                    .process(au_buffer(&au, i * 40_000_000, 40_000_000))
+                    .transform(au_buffer(&au, i * 40_000_000, 40_000_000))
                     .unwrap()
+                    .into_single()
                     .is_some()
             {
                 post_drain_frames += 1;
             }
         }
-        let mut second_cycle = 0;
-        while Element::flush(&mut decoder).unwrap().is_some() {
-            second_cycle += 1;
-            assert!(second_cycle < 64, "second flush cycle never terminated");
-        }
+        // One call returns everything held: there is no cycle to run away.
+        let second_cycle = Transform::flush(&mut decoder).unwrap().len();
         assert!(
             post_drain_frames + second_cycle > 0,
             "decode after a drain cycle still produces frames \
@@ -3020,8 +3047,9 @@ mod tests {
         // look like. It must be skipped, not kill the element.
         let mut decoder = H264Decoder::new().unwrap();
         let out = decoder
-            .process(au_buffer(&aus[1], 0, 40_000_000))
-            .expect("a refused AU is not an element failure");
+            .transform(au_buffer(&aus[1], 0, 40_000_000))
+            .expect("a refused AU is not an element failure")
+            .into_single();
         assert!(out.is_none(), "nothing decodable came out");
         assert_eq!(decoder.skipped_aus, 1);
         assert!(
@@ -3034,14 +3062,15 @@ mod tests {
         let mut produced = false;
         for (i, au) in aus.iter().enumerate() {
             if decoder
-                .process(au_buffer(au, i as u64 * 40_000_000, 40_000_000))
+                .transform(au_buffer(au, i as u64 * 40_000_000, 40_000_000))
                 .expect("the resynced stream decodes")
+                .into_single()
                 .is_some()
             {
                 produced = true;
             }
         }
-        while Element::flush(&mut decoder).unwrap().is_some() {
+        if !Transform::flush(&mut decoder).unwrap().is_empty() {
             produced = true;
         }
         assert!(produced, "frames come out after the resync");
@@ -3055,7 +3084,7 @@ mod tests {
         // Junk that never yields a picture: without the cap this queue would
         // grow one entry per access unit, forever.
         for i in 0..(MAX_PENDING_METADATA * 2) {
-            let _ = decoder.process(au_buffer(&[0, 0, 0, 1, 0x09, 0x10], i as u64, 1));
+            let _ = decoder.transform(au_buffer(&[0, 0, 0, 1, 0x09, 0x10], i as u64, 1));
         }
 
         assert_eq!(decoder.pending.len(), MAX_PENDING_METADATA);
@@ -3077,7 +3106,15 @@ mod tests {
             metadata.pts = ClockTime::from_millis(u64::from(i) * 40);
             let len = slot.data().len();
             let frame = Buffer::new(crate::buffer::MemoryHandle::with_len(slot, len), metadata);
-            aus.push(encoder.process(frame).unwrap().unwrap().as_bytes().to_vec());
+            aus.push(
+                encoder
+                    .transform(frame)
+                    .unwrap()
+                    .into_single()
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+            );
         }
         let p = aus.pop().unwrap();
         (aus.pop().unwrap(), p)
@@ -3101,7 +3138,7 @@ mod tests {
             // pictures yet: an AUD-only unit decodes to nothing and leaves
             // its timestamp queued, which is what reordering does for real.
             for i in 0..3 {
-                let _ = decoder.process(au_buffer(&[0, 0, 0, 1, 0x09, 0x10], old + i, 1));
+                let _ = decoder.transform(au_buffer(&[0, 0, 0, 1, 0x09, 0x10], old + i, 1));
             }
             assert_eq!(decoder.pending.len(), 3);
 
@@ -3111,7 +3148,11 @@ mod tests {
             if flag {
                 *metadata = std::mem::take(metadata).discont();
             }
-            let picture = decoder.process(first).unwrap().expect("the IDR decodes");
+            let picture = decoder
+                .transform(first)
+                .unwrap()
+                .into_single()
+                .expect("the IDR decodes");
             picture.metadata().pts.nanos()
         };
 
@@ -3132,12 +3173,18 @@ mod tests {
     fn a_discontinuity_on_a_delta_frame_keeps_the_decoder() {
         let (idr, p) = idr_then_p();
         let mut decoder = H264Decoder::new().unwrap();
-        assert!(decoder.process(au_buffer(&idr, 0, 1)).unwrap().is_some());
+        assert!(
+            decoder
+                .transform(au_buffer(&idr, 0, 1))
+                .unwrap()
+                .into_single()
+                .is_some()
+        );
 
         let mut gap = au_buffer(&p, 40_000_000, 1);
         let metadata = gap.metadata_mut();
         *metadata = std::mem::take(metadata).discont();
-        let picture = decoder.process(gap).unwrap();
+        let picture = decoder.transform(gap).unwrap().into_single();
         assert!(
             picture.is_some(),
             "the P-frame still has its reference: the decoder was not rebuilt"
@@ -3172,13 +3219,13 @@ mod qos_tests {
 
         // One strong report: hysteresis holds, nothing staged.
         assert!(matches!(
-            Element::handle_upstream_event(&mut enc, &qos(2.0)),
+            Transform::handle_upstream_event(&mut enc, &qos(2.0)),
             crate::event::EventResult::NotHandled
         ));
         assert!(control.poll(&mut generation).is_none());
 
         // Second consecutive: skip staged on the control.
-        let _ = Element::handle_upstream_event(&mut enc, &qos(2.0));
+        let _ = Transform::handle_upstream_event(&mut enc, &qos(2.0));
         let params = control.poll(&mut generation).expect("skip staged");
         assert_eq!(params.skip_frames, Some(true));
     }
@@ -3190,9 +3237,9 @@ mod qos_tests {
         let mut generation = 0u64;
 
         // A recovered report between two strong ones resets the streak.
-        let _ = Element::handle_upstream_event(&mut enc, &qos(2.0));
-        let _ = Element::handle_upstream_event(&mut enc, &qos(1.0));
-        let _ = Element::handle_upstream_event(&mut enc, &qos(2.0));
+        let _ = Transform::handle_upstream_event(&mut enc, &qos(2.0));
+        let _ = Transform::handle_upstream_event(&mut enc, &qos(1.0));
+        let _ = Transform::handle_upstream_event(&mut enc, &qos(2.0));
         assert!(
             control.poll(&mut generation).is_none(),
             "streak was reset — no skip staged"
@@ -3200,7 +3247,7 @@ mod qos_tests {
 
         // With skipping applied (simulate via config), recovery restores.
         enc.config.skip_frames = true;
-        let _ = Element::handle_upstream_event(&mut enc, &qos(1.0));
+        let _ = Transform::handle_upstream_event(&mut enc, &qos(1.0));
         let params = control.poll(&mut generation).expect("restore staged");
         assert_eq!(params.skip_frames, Some(false));
     }
@@ -3237,11 +3284,11 @@ mod clip_tests {
             metadata.set_video_dims(W, H, crate::format::PixelFormat::I420);
             metadata.pts = ClockTime::from_millis(i as u64 * 100);
             let buf = Buffer::new(MemoryHandle::with_len(slot, FRAME), metadata);
-            if let Some(out) = enc.process(buf).unwrap() {
+            if let Some(out) = enc.transform(buf).unwrap().into_single() {
                 aus.push(out.as_bytes().to_vec());
             }
         }
-        while let Some(out) = Element::flush(&mut enc).unwrap() {
+        for out in Transform::flush(&mut enc).unwrap() {
             aus.push(out.as_bytes().to_vec());
         }
         aus
@@ -3256,11 +3303,11 @@ mod clip_tests {
             let mut metadata = Metadata::new();
             metadata.pts = ClockTime::from_millis(i as u64 * 100);
             let buf = Buffer::new(MemoryHandle::with_len(slot, au.len()), metadata);
-            if let Some(out) = dec.process(buf).unwrap() {
+            if let Some(out) = dec.transform(buf).unwrap().into_single() {
                 pts.push(out.metadata().pts.nanos() / 1_000_000);
             }
         }
-        while let Some(out) = Element::flush(dec).unwrap() {
+        for out in Transform::flush(dec).unwrap() {
             pts.push(out.metadata().pts.nanos() / 1_000_000);
         }
         pts
@@ -3284,7 +3331,7 @@ mod clip_tests {
         let mut clipped = H264Decoder::new().unwrap();
         let seg = SegmentEvent::new_time(ClockTime::from_millis(350), None);
         assert!(
-            Element::handle_downstream_event(&mut clipped, Event::Segment(seg)).is_some(),
+            Transform::handle_downstream_event(&mut clipped, Event::Segment(seg)).is_some(),
             "segment forwards on"
         );
         let kept = decode_all(&mut clipped, &aus, &arena);

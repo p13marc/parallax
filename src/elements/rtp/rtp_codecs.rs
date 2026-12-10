@@ -31,7 +31,7 @@
 //! ```
 
 use crate::buffer::Buffer;
-use crate::element::{Element, Output, Transform};
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::format::{MediaFormat, RtpEncoding, RtpFormat, VideoCodec};
 use crate::memory::{OutputArena, OutputBudget, defaults};
@@ -162,12 +162,12 @@ impl Default for RtpH264Depay {
     }
 }
 
-impl Element for RtpH264Depay {
+impl Transform for RtpH264Depay {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.stats.packets_in += 1;
 
         // The packet is read where it lies and the NAL unit is written
@@ -182,7 +182,7 @@ impl Element for RtpH264Depay {
             "rtph264depay",
         )? {
             Pushed::Complete => {}
-            Pushed::Partial => return Ok(None),
+            Pushed::Partial => return Ok(Output::none()),
             Pushed::Dropped(reason) => {
                 self.stats.errors += 1;
                 self.dropped += 1;
@@ -193,7 +193,7 @@ impl Element for RtpH264Depay {
                         self.dropped
                     );
                 }
-                return Ok(None);
+                return Ok(Output::none());
             }
         }
 
@@ -209,7 +209,7 @@ impl Element for RtpH264Depay {
             crate::codec::annexb::is_entry_point(output, crate::codec::annexb::NalCodec::H264)
         };
         let Some((slot, len)) = self.assembly.take() else {
-            return Ok(None);
+            return Ok(Output::none());
         };
 
         self.stats.frames_out += 1;
@@ -230,7 +230,7 @@ impl Element for RtpH264Depay {
             metadata.flags.remove(BufferFlags::SYNC_POINT)
         };
 
-        Ok(Some(Buffer::new(handle, metadata)))
+        Ok(Output::single(Buffer::new(handle, metadata)))
     }
 
     /// A flush or a seek abandons any half-reassembled NAL unit.
@@ -586,12 +586,12 @@ impl Default for RtpH265Depay {
     }
 }
 
-impl Element for RtpH265Depay {
+impl Transform for RtpH265Depay {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.stats.packets_in += 1;
 
         // A fragment that is not the last one produces nothing; a packet this
@@ -605,7 +605,7 @@ impl Element for RtpH265Depay {
             "rtph265depay",
         )? {
             Pushed::Complete => {}
-            Pushed::Partial => return Ok(None),
+            Pushed::Partial => return Ok(Output::none()),
             Pushed::Dropped(reason) => {
                 self.stats.errors += 1;
                 self.dropped += 1;
@@ -616,7 +616,7 @@ impl Element for RtpH265Depay {
                         self.dropped
                     );
                 }
-                return Ok(None);
+                return Ok(Output::none());
             }
         }
 
@@ -628,7 +628,7 @@ impl Element for RtpH265Depay {
             crate::codec::annexb::NalCodec::H265,
         );
         let Some((slot, len)) = self.assembly.take() else {
-            return Ok(None);
+            return Ok(Output::none());
         };
 
         self.stats.frames_out += 1;
@@ -644,7 +644,7 @@ impl Element for RtpH265Depay {
             metadata.flags.remove(BufferFlags::SYNC_POINT)
         };
 
-        Ok(Some(Buffer::new(handle, metadata)))
+        Ok(Output::single(Buffer::new(handle, metadata)))
     }
 
     /// A flush or a seek abandons any half-reassembled NAL unit.
@@ -811,19 +811,19 @@ impl Default for RtpVp8Depay {
     }
 }
 
-impl Element for RtpVp8Depay {
+impl Transform for RtpVp8Depay {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let payload = buffer.lend();
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
             Ok(output) => {
                 if output.is_empty() {
-                    return Ok(None);
+                    return Ok(Output::none());
                 }
 
                 self.stats.frames_out += 1;
@@ -849,7 +849,7 @@ impl Element for RtpVp8Depay {
                     None => metadata.flags,
                 };
 
-                Ok(Some(Buffer::new(handle, metadata)))
+                Ok(Output::single(Buffer::new(handle, metadata)))
             }
             Err(e) => {
                 self.stats.errors += 1;
@@ -1011,19 +1011,19 @@ impl Default for RtpVp9Depay {
     }
 }
 
-impl Element for RtpVp9Depay {
+impl Transform for RtpVp9Depay {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let payload = buffer.lend();
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
             Ok(output) => {
                 if output.is_empty() {
-                    return Ok(None);
+                    return Ok(Output::none());
                 }
 
                 self.stats.frames_out += 1;
@@ -1047,7 +1047,7 @@ impl Element for RtpVp9Depay {
                     None => metadata.flags,
                 };
 
-                Ok(Some(Buffer::new(handle, metadata)))
+                Ok(Output::single(Buffer::new(handle, metadata)))
             }
             Err(e) => {
                 self.stats.errors += 1;
@@ -1209,19 +1209,19 @@ impl Default for RtpOpusDepay {
     }
 }
 
-impl Element for RtpOpusDepay {
+impl Transform for RtpOpusDepay {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let payload = buffer.lend();
         self.stats.packets_in += 1;
 
         match self.depacketizer.depacketize(&payload) {
             Ok(output) => {
                 if output.is_empty() {
-                    return Ok(None);
+                    return Ok(Output::none());
                 }
 
                 self.stats.frames_out += 1;
@@ -1235,7 +1235,7 @@ impl Element for RtpOpusDepay {
                 let mut metadata = buffer.metadata().clone();
                 metadata.format = Some(MediaFormat::Audio(crate::format::AudioCodec::Opus));
 
-                Ok(Some(Buffer::new(handle, metadata)))
+                Ok(Output::single(Buffer::new(handle, metadata)))
             }
             Err(e) => {
                 self.stats.errors += 1;
@@ -1605,7 +1605,7 @@ mod tests {
     #[test]
     fn test_h264_depay_creation() {
         let depay = RtpH264Depay::new();
-        assert_eq!(Element::name(&depay), "rtp-h264-depay");
+        assert_eq!(Transform::name(&depay), "rtp-h264-depay");
         assert!(!depay.is_avc);
     }
 
@@ -1626,7 +1626,11 @@ mod tests {
         assert!(rtp.marker);
 
         let mut depay = RtpOpusDepay::new();
-        let depaid = depay.process(paid).unwrap().expect("frame out");
+        let depaid = depay
+            .transform(paid)
+            .unwrap()
+            .into_single()
+            .expect("frame out");
         assert_eq!(depaid.as_bytes(), opus_frame);
     }
 
@@ -1685,8 +1689,9 @@ mod tests {
             let packet = packets.into_iter().next().expect("one packet");
             let mut depay = RtpVp8Depay::new();
             let out = depay
-                .process(marked_buffer(packet.as_bytes()))
+                .transform(marked_buffer(packet.as_bytes()))
                 .unwrap()
+                .into_single()
                 .expect("frame out");
             // Proves the round-trip really carried the frame — without this
             // an unparsed payload would keep the inherited flag and the
@@ -1709,8 +1714,9 @@ mod tests {
             let packet = packets.into_iter().next().expect("one packet");
             let mut depay = RtpVp9Depay::new();
             let out = depay
-                .process(marked_buffer(packet.as_bytes()))
+                .transform(marked_buffer(packet.as_bytes()))
                 .unwrap()
+                .into_single()
                 .expect("frame out");
             // Proves the round-trip really carried the frame — without this
             // an unparsed payload would keep the inherited flag and the
@@ -1739,7 +1745,7 @@ mod tests {
         let nal_data = vec![0x41, 0x01, 0x02, 0x03, 0x04];
         let buffer = create_test_buffer(&nal_data);
 
-        let result = depay.process(buffer).unwrap();
+        let result = depay.transform(buffer).unwrap().into_single();
         assert!(result.is_some());
 
         let output = result.unwrap();
@@ -1759,25 +1765,25 @@ mod tests {
     #[test]
     fn test_h265_depay_creation() {
         let depay = RtpH265Depay::new();
-        assert_eq!(Element::name(&depay), "rtp-h265-depay");
+        assert_eq!(Transform::name(&depay), "rtp-h265-depay");
     }
 
     #[test]
     fn test_vp8_depay_creation() {
         let depay = RtpVp8Depay::new();
-        assert_eq!(Element::name(&depay), "rtp-vp8-depay");
+        assert_eq!(Transform::name(&depay), "rtp-vp8-depay");
     }
 
     #[test]
     fn test_vp9_depay_creation() {
         let depay = RtpVp9Depay::new();
-        assert_eq!(Element::name(&depay), "rtp-vp9-depay");
+        assert_eq!(Transform::name(&depay), "rtp-vp9-depay");
     }
 
     #[test]
     fn test_opus_depay_creation() {
         let depay = RtpOpusDepay::new();
-        assert_eq!(Element::name(&depay), "rtp-opus-depay");
+        assert_eq!(Transform::name(&depay), "rtp-opus-depay");
     }
 
     #[test]
@@ -1788,7 +1794,7 @@ mod tests {
         let opus_data = vec![0xFC, 0x01, 0x02, 0x03, 0x04, 0x05];
         let buffer = create_test_buffer(&opus_data);
 
-        let result = depay.process(buffer).unwrap();
+        let result = depay.transform(buffer).unwrap().into_single();
         assert!(result.is_some());
 
         let output = result.unwrap();
@@ -1804,7 +1810,7 @@ mod tests {
         // Process a valid packet
         let nal_data = vec![0x41, 0x01, 0x02, 0x03];
         let buffer = create_test_buffer(&nal_data);
-        let _ = depay.process(buffer);
+        let _ = depay.transform(buffer);
 
         let stats = depay.stats();
         assert_eq!(stats.packets_in, 1);

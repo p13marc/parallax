@@ -926,7 +926,7 @@ impl std::fmt::Debug for Mp4FileSink {
 // ============================================================================
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::memory::SharedArena;
 use crate::metadata::Metadata;
 use std::io::Cursor;
@@ -1085,8 +1085,8 @@ impl Mp4MuxTransform {
     }
 }
 
-impl Element for Mp4MuxTransform {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for Mp4MuxTransform {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let data = buffer.as_bytes();
 
         let is_keyframe = Self::is_keyframe(data);
@@ -1107,7 +1107,7 @@ impl Element for Mp4MuxTransform {
                     _ => {
                         // Can't initialize yet, skip this frame
                         tracing::debug!("MP4 mux: waiting for keyframe with SPS/PPS...");
-                        return Ok(None);
+                        return Ok(Output::none());
                     }
                 }
             };
@@ -1148,10 +1148,39 @@ impl Element for Mp4MuxTransform {
         }
 
         // Don't output anything during processing - MP4 requires all data for moov
-        Ok(None)
+        Ok(Output::none())
     }
 
-    fn flush(&mut self) -> Result<Option<Buffer>> {
+    fn flush(&mut self) -> Result<Output> {
+        Output::drain(|| self.flush_one())
+    }
+
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        // Accept H.264 encoded video
+        use crate::format::{
+            ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoCodec,
+        };
+
+        ElementMediaCaps::new(vec![FormatMemoryCap::new(
+            FormatCaps::Video(VideoCodec::H264),
+            MemoryCaps::cpu_only(),
+        )])
+    }
+
+    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
+        // Output MP4 as raw bytes (container format)
+        use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps};
+
+        ElementMediaCaps::new(vec![FormatMemoryCap::new(
+            FormatCaps::Bytes,
+            MemoryCaps::cpu_only(),
+        )])
+    }
+}
+
+impl Mp4MuxTransform {
+    /// One buffer of what is still held; `None` when there is no more.
+    fn flush_one(&mut self) -> Result<Option<Buffer>> {
         if self.flushed {
             return Ok(None);
         }
@@ -1192,28 +1221,6 @@ impl Element for Mp4MuxTransform {
             tracing::warn!("MP4 mux: no muxer initialized, no output");
             Ok(None)
         }
-    }
-
-    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
-        // Accept H.264 encoded video
-        use crate::format::{
-            ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoCodec,
-        };
-
-        ElementMediaCaps::new(vec![FormatMemoryCap::new(
-            FormatCaps::Video(VideoCodec::H264),
-            MemoryCaps::cpu_only(),
-        )])
-    }
-
-    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
-        // Output MP4 as raw bytes (container format)
-        use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps};
-
-        ElementMediaCaps::new(vec![FormatMemoryCap::new(
-            FormatCaps::Bytes,
-            MemoryCaps::cpu_only(),
-        )])
     }
 }
 

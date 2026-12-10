@@ -4,7 +4,7 @@
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{ColorInfo, PixelFormat, VideoConvert};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::format::{Caps, PlaneLayout};
 use crate::memory::MemoryType;
@@ -266,7 +266,7 @@ impl Default for VideoConvertElement {
     }
 }
 
-impl Element for VideoConvertElement {
+impl Transform for VideoConvertElement {
     // #189: the no-op arm forwards the input buffer, so unless both formats
     // are pinned unequal the upstream budget must accumulate through here.
     fn passthrough(&self) -> bool {
@@ -280,7 +280,7 @@ impl Element for VideoConvertElement {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let input_data = buffer.as_bytes();
 
         tracing::debug!(
@@ -318,7 +318,7 @@ impl Element for VideoConvertElement {
         // never agreed to read.
         if input_format == self.output_format {
             if buffer.memory_type() == MemoryType::Cpu && !buffer.metadata().has_strided_planes() {
-                return Ok(Some(buffer));
+                return Ok(Output::single(buffer));
             }
             let packed_len = PlaneLayout::packed(input_format, width, height).required_len(
                 input_format,
@@ -337,7 +337,7 @@ impl Element for VideoConvertElement {
                 .map_err(Error::Element)?;
             let mut metadata = buffer.metadata().clone();
             metadata.set_video_dims(width, height, input_format);
-            return Ok(Some(Buffer::new(
+            return Ok(Output::single(Buffer::new(
                 MemoryHandle::with_len(slot, packed_len),
                 metadata,
             )));
@@ -393,11 +393,7 @@ impl Element for VideoConvertElement {
         metadata.set_video_dims(width, height, self.output_format);
         let output = Buffer::new(handle, metadata);
 
-        Ok(Some(output))
-    }
-
-    fn flush(&mut self) -> Result<Option<Buffer>> {
-        Ok(None)
+        Ok(Output::single(output))
     }
 
     fn name(&self) -> &str {
@@ -576,7 +572,11 @@ mod tests {
         let buffer = Buffer::new(MemoryHandle::with_len(slot, tight), metadata);
 
         let mut element = VideoConvertElement::new().with_output_format(PixelFormat::Bgra);
-        let out = element.process(buffer).unwrap().expect("a converted frame");
+        let out = element
+            .transform(buffer)
+            .unwrap()
+            .into_single()
+            .expect("a converted frame");
 
         let reference = VideoConvert::new(PixelFormat::I420, PixelFormat::Bgra, W, H).unwrap();
         let mut want = vec![0u8; reference.output_size()];
@@ -599,8 +599,9 @@ mod tests {
         use crate::format::PixelFormat;
 
         let big = element
-            .process(frame(PixelFormat::Rgb24, 640, 480))
+            .transform(frame(PixelFormat::Rgb24, 640, 480))
             .unwrap()
+            .into_single()
             .expect("640x480 converts");
         assert_eq!(
             big.as_bytes().len(),
@@ -608,8 +609,9 @@ mod tests {
         );
 
         let small = element
-            .process(frame(PixelFormat::Rgb24, 320, 240))
+            .transform(frame(PixelFormat::Rgb24, 320, 240))
             .unwrap()
+            .into_single()
             .expect("320x240 must convert too, not reuse the 640x480 converter");
         assert_eq!(
             small.as_bytes().len(),
@@ -624,11 +626,13 @@ mod tests {
         use crate::format::PixelFormat;
 
         element
-            .process(frame(PixelFormat::Rgb24, 640, 480))
-            .unwrap();
-        let out = element
-            .process(frame(PixelFormat::Rgba, 640, 480))
+            .transform(frame(PixelFormat::Rgb24, 640, 480))
             .unwrap()
+            .into_single();
+        let out = element
+            .transform(frame(PixelFormat::Rgba, 640, 480))
+            .unwrap()
+            .into_single()
             .expect("a format change must rebuild the converter");
         assert_eq!(
             out.as_bytes().len(),
@@ -653,12 +657,14 @@ mod tests {
         use crate::format::PixelFormat;
 
         element
-            .process(frame(PixelFormat::Rgb24, 640, 480))
-            .unwrap();
+            .transform(frame(PixelFormat::Rgb24, 640, 480))
+            .unwrap()
+            .into_single();
         let key = element.converter_key;
         element
-            .process(frame(PixelFormat::Rgb24, 640, 480))
-            .unwrap();
+            .transform(frame(PixelFormat::Rgb24, 640, 480))
+            .unwrap()
+            .into_single();
 
         assert_eq!(element.converter_key, key, "converter must be reused");
         assert_eq!(
@@ -677,8 +683,9 @@ mod tests {
     fn output_describes_what_was_produced() {
         let mut element = rgb_to_i420();
         let out = element
-            .process(frame(crate::format::PixelFormat::Rgb24, 640, 480))
+            .transform(frame(crate::format::PixelFormat::Rgb24, 640, 480))
             .unwrap()
+            .into_single()
             .unwrap();
 
         assert_eq!(
@@ -700,8 +707,9 @@ mod tests {
             .with_size(640, 480);
 
         let out = element
-            .process(frame(crate::format::PixelFormat::Yuyv, 640, 480))
+            .transform(frame(crate::format::PixelFormat::Yuyv, 640, 480))
             .unwrap()
+            .into_single()
             .expect("a YUYV webcam must be able to reach the encoder");
 
         assert_eq!(
@@ -725,7 +733,11 @@ mod tests {
         slot.data_mut()[..size].fill(0x40);
         let buffer = Buffer::new(MemoryHandle::with_len(slot, size), Metadata::new());
 
-        let out = element.process(buffer).unwrap().expect("auto-detected");
+        let out = element
+            .transform(buffer)
+            .unwrap()
+            .into_single()
+            .expect("auto-detected");
         assert_eq!(
             out.as_bytes().len(),
             PixelFormat::Rgb24.buffer_size(640, 480)

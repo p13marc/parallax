@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
-use parallax::element::Element;
+use parallax::element::Transform;
 use parallax::elements::transform::VideoScale;
 use parallax::elements::{
     AppSrc, AppSrcHandle, H264Decoder, H264Encoder, H264EncoderConfig, NullSink,
@@ -144,7 +144,10 @@ fn camera_clip(options: &Options) -> Result<Vec<Vec<u8>>> {
     )?;
     let mut clip = Vec::with_capacity(frames);
     for i in 0..frames {
-        if let Some(unit) = encoder.process(raw_frame(&arena, options.width, options.height, i))? {
+        if let Some(unit) = encoder
+            .transform(raw_frame(&arena, options.width, options.height, i))?
+            .into_single()
+        {
             clip.push(unit.as_bytes().to_vec());
         }
     }

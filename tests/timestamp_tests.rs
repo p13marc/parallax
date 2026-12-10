@@ -2,7 +2,9 @@
 
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
-use parallax::element::{ConsumeContext, Element, ProduceContext, ProduceResult, Sink, Source};
+use parallax::element::{
+    ConsumeContext, Output, ProduceContext, ProduceResult, Sink, Source, Transform,
+};
 use parallax::error::Result;
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
@@ -62,8 +64,8 @@ impl Source for TimestampedSource {
 /// Transform that verifies and passes through PTS.
 struct PtsPassthroughTransform;
 
-impl Element for PtsPassthroughTransform {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for PtsPassthroughTransform {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Verify PTS is set (allow ZERO for first frame)
         let pts = buffer.metadata().pts;
         assert!(pts != ClockTime::NONE, "Expected valid PTS, got {:?}", pts);
@@ -75,7 +77,10 @@ impl Element for PtsPassthroughTransform {
 
         let handle = MemoryHandle::with_len(slot, buffer.len());
         // CRITICAL: Preserve metadata including PTS
-        Ok(Some(Buffer::new(handle, buffer.metadata().clone())))
+        Ok(Output::single(Buffer::new(
+            handle,
+            buffer.metadata().clone(),
+        )))
     }
 
     fn name(&self) -> &str {

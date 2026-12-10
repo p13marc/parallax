@@ -7,7 +7,7 @@
 //! No allocations, no blocking — safe for real-time threads.
 
 use crate::buffer::Buffer;
-use crate::element::{Element, ExecutionHints, LatencyHint, ProcessingHint};
+use crate::element::{ExecutionHints, LatencyHint, Output, ProcessingHint, Transform};
 use crate::error::{Error, Result};
 use crate::format::{MediaFormat, SampleFormat};
 use std::sync::Arc;
@@ -161,14 +161,14 @@ impl crate::control::Controllable for Gain {
     }
 }
 
-impl Element for Gain {
+impl Transform for Gain {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, mut buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
         // Metadata first, before any fast path: erroring only once the
         // factor moves off unity would let a mis-wired pipeline play fine
         // until the user touches the volume — fail on the first buffer
@@ -185,7 +185,7 @@ impl Element for Gain {
 
         // Fast path: unity gain — no work needed
         if (factor - 1.0).abs() < f32::EPSILON {
-            return Ok(Some(buffer));
+            return Ok(Output::single(buffer));
         }
 
         // Fast path: mute. Digital silence is 0 for the signed and float
@@ -196,7 +196,7 @@ impl Element for Gain {
                 _ => 0,
             };
             buffer.as_bytes_mut().fill(silence);
-            return Ok(Some(buffer));
+            return Ok(Output::single(buffer));
         }
 
         // Scale in-place, branched on the stream's actual sample format.
@@ -234,7 +234,7 @@ impl Element for Gain {
             }
         }
 
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -321,7 +321,7 @@ mod tests {
     fn test_gain_unity() {
         let mut gain = Gain::new(1.0);
         let buffer = create_f32_buffer(&[1.0, -0.5, 0.25], 0);
-        let result = gain.process(buffer).unwrap().unwrap();
+        let result = gain.transform(buffer).unwrap().into_single().unwrap();
         let samples = read_f32_samples(&result);
         assert_eq!(samples, vec![1.0, -0.5, 0.25]);
     }
@@ -330,7 +330,7 @@ mod tests {
     fn test_gain_double() {
         let mut gain = Gain::new(2.0);
         let buffer = create_f32_buffer(&[0.5, -0.25, 0.1], 0);
-        let result = gain.process(buffer).unwrap().unwrap();
+        let result = gain.transform(buffer).unwrap().into_single().unwrap();
         let samples = read_f32_samples(&result);
         assert_eq!(samples, vec![1.0, -0.5, 0.2]);
     }
@@ -339,7 +339,7 @@ mod tests {
     fn test_gain_mute() {
         let mut gain = Gain::new(0.0);
         let buffer = create_f32_buffer(&[1.0, -0.5, 0.25], 0);
-        let result = gain.process(buffer).unwrap().unwrap();
+        let result = gain.transform(buffer).unwrap().into_single().unwrap();
         let samples = read_f32_samples(&result);
         assert_eq!(samples, vec![0.0, 0.0, 0.0]);
     }
@@ -350,7 +350,7 @@ mod tests {
         // be exact integer halving.
         let mut gain = Gain::new(0.5);
         let buffer = create_s16_buffer(&[10_000, -10_000, 0, 32_000], 0);
-        let result = gain.process(buffer).unwrap().unwrap();
+        let result = gain.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(read_s16_samples(&result), vec![5_000, -5_000, 0, 16_000]);
     }
 
@@ -358,7 +358,7 @@ mod tests {
     fn s16_gain_clamps_instead_of_wrapping() {
         let mut gain = Gain::new(4.0);
         let buffer = create_s16_buffer(&[20_000, -20_000], 0);
-        let result = gain.process(buffer).unwrap().unwrap();
+        let result = gain.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(read_s16_samples(&result), vec![32_767, -32_768]);
     }
 
@@ -378,7 +378,7 @@ mod tests {
         buffer.as_bytes_mut().copy_from_slice(&[0, 64, 192, 255]);
 
         let mut gain = Gain::new(0.0);
-        let result = gain.process(buffer).unwrap().unwrap();
+        let result = gain.transform(buffer).unwrap().into_single().unwrap();
         // 0x80 is U8 digital silence; a fill(0) would be a full-scale DC
         // offset, i.e. a loud pop.
         assert_eq!(result.as_bytes(), &[0x80; 4]);
@@ -394,7 +394,7 @@ mod tests {
         // Unity too: erroring only once the volume moves would let a
         // mis-wired pipeline play fine until the first keypress.
         let mut gain = Gain::new(1.0);
-        assert!(gain.process(buffer).is_err());
+        assert!(gain.transform(buffer).is_err());
     }
 
     #[test]
@@ -434,16 +434,18 @@ mod tests {
         let volume = gain.control();
 
         let first = gain
-            .process(create_f32_buffer(&[0.5, -0.5], 0))
+            .transform(create_f32_buffer(&[0.5, -0.5], 0))
             .unwrap()
+            .into_single()
             .unwrap();
         assert_eq!(read_f32_samples(&first), vec![0.5, -0.5]);
 
         volume.set_factor(2.0);
 
         let second = gain
-            .process(create_f32_buffer(&[0.5, -0.5], 1))
+            .transform(create_f32_buffer(&[0.5, -0.5], 1))
             .unwrap()
+            .into_single()
             .unwrap();
         assert_eq!(read_f32_samples(&second), vec![1.0, -1.0]);
     }

@@ -12,7 +12,7 @@
 //! silent mis-sizing the in-band convention exists to prevent.
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::format::{AudioFormat, Caps, MediaFormat, SampleFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
@@ -80,7 +80,7 @@ impl Default for AudioDownmix {
     }
 }
 
-impl Element for AudioDownmix {
+impl Transform for AudioDownmix {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
@@ -91,7 +91,7 @@ impl Element for AudioDownmix {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let Some(MediaFormat::AudioRaw(fmt)) = buffer.metadata().format.clone() else {
             return Err(Error::Config(
                 "audiodownmix: buffer carries no AudioRaw format metadata \
@@ -101,7 +101,7 @@ impl Element for AudioDownmix {
         };
         let ch = fmt.channels as usize;
         if ch <= 2 {
-            return Ok(Some(buffer)); // passthrough, zero copy
+            return Ok(Output::single(buffer)); // passthrough, zero copy
         }
         if ch != 6 && ch != 8 {
             return Err(Error::Config(format!(
@@ -171,14 +171,10 @@ impl Element for AudioDownmix {
             fmt.sample_format,
         )));
 
-        Ok(Some(Buffer::new(
+        Ok(Output::single(Buffer::new(
             MemoryHandle::with_len(slot, out_len),
             metadata,
         )))
-    }
-
-    fn flush(&mut self) -> Result<Option<Buffer>> {
-        Ok(None)
     }
 
     fn name(&self) -> &str {
@@ -224,7 +220,7 @@ mod tests {
         let buf = buffer_with_format(&bytes, 48_000, 6, SampleFormat::F32);
 
         let mut dm = AudioDownmix::new();
-        let out = dm.process(buf).unwrap().unwrap();
+        let out = dm.transform(buf).unwrap().into_single().unwrap();
 
         let g = SURROUND_GAIN;
         let norm = 1.0 / (1.0 + 2.0 * g);
@@ -254,7 +250,7 @@ mod tests {
         let buf = buffer_with_format(&bytes, 48_000, 6, SampleFormat::S16);
 
         let mut dm = AudioDownmix::new();
-        let out = dm.process(buf).unwrap().unwrap();
+        let out = dm.transform(buf).unwrap().into_single().unwrap();
         let out_bytes = out.as_bytes();
         assert_eq!(out_bytes.len(), 4);
         let l = i16::from_le_bytes(out_bytes[0..2].try_into().unwrap());
@@ -268,7 +264,7 @@ mod tests {
         let buf = buffer_with_format(&bytes, 44_100, 2, SampleFormat::F32);
 
         let mut dm = AudioDownmix::new();
-        let out = dm.process(buf).unwrap().unwrap();
+        let out = dm.transform(buf).unwrap().into_single().unwrap();
         assert_eq!(out.as_bytes().len(), 16, "bit-exact passthrough");
         let Some(MediaFormat::AudioRaw(f)) = out.metadata().format.clone() else {
             panic!()
@@ -281,13 +277,13 @@ mod tests {
         let arena = SharedArena::new(64, 2).unwrap();
         let slot = arena.acquire().unwrap();
         let buf = Buffer::new(MemoryHandle::with_len(slot, 24), Metadata::new());
-        assert!(AudioDownmix::new().process(buf).is_err());
+        assert!(AudioDownmix::new().transform(buf).is_err());
     }
 
     #[test]
     fn odd_channel_counts_error() {
         let bytes = vec![0u8; 5 * 4];
         let buf = buffer_with_format(&bytes, 48_000, 5, SampleFormat::F32);
-        assert!(AudioDownmix::new().process(buf).is_err());
+        assert!(AudioDownmix::new().transform(buf).is_err());
     }
 }

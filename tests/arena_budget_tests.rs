@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parallax::buffer::{Buffer, MemoryHandle};
-use parallax::element::{ConsumeContext, Element, ProduceContext, ProduceResult, Sink, Source};
+use parallax::element::{
+    ConsumeContext, Output, ProduceContext, ProduceResult, Sink, Source, Transform,
+};
 use parallax::error::Result;
 use parallax::memory::{OutputArena, OutputBudget, SharedArena, defaults};
 use parallax::metadata::Metadata;
@@ -92,12 +94,12 @@ impl ArenaTransform {
     }
 }
 
-impl Element for ArenaTransform {
+impl Transform for ArenaTransform {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let mut slot = self.output.acquire(64, "arenatransform")?;
         slot.data_mut()[..8].copy_from_slice(&[0u8; 8]);
 
@@ -106,7 +108,7 @@ impl Element for ArenaTransform {
                 .store(arena.slot_count(), Ordering::Relaxed);
         }
 
-        Ok(Some(Buffer::new(
+        Ok(Output::single(Buffer::new(
             MemoryHandle::with_len(slot, 8),
             buffer.metadata().clone(),
         )))
@@ -219,9 +221,9 @@ async fn a_full_channel_no_longer_exhausts_the_arena() {
 /// producer's slot travels on through this element's links too.
 struct Forwarder;
 
-impl Element for Forwarder {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        Ok(Some(buffer))
+impl Transform for Forwarder {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        Ok(Output::single(buffer))
     }
 
     fn passthrough(&self) -> bool {
@@ -789,17 +791,17 @@ impl GrowingTransform {
     }
 }
 
-impl Element for GrowingTransform {
+impl Transform for GrowingTransform {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Output grows with the sequence number: buffer N is (N + 1) KiB.
         let want = (buffer.metadata().sequence as usize + 1) * 1024;
         let mut slot = self.output.acquire(want, "growing-transform")?;
         slot.data_mut()[..want].fill(0xAB);
-        Ok(Some(Buffer::new(
+        Ok(Output::single(Buffer::new(
             MemoryHandle::with_len(slot, want),
             buffer.metadata().clone(),
         )))

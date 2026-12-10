@@ -1,7 +1,7 @@
 //! PassThrough element - passes buffers unchanged.
 
 use crate::buffer::Buffer;
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::Result;
 
 /// An element that passes buffers through unchanged.
@@ -15,7 +15,7 @@ use crate::error::Result;
 ///
 /// ```rust
 /// use parallax::elements::PassThrough;
-/// use parallax::element::Element;
+/// use parallax::element::{Output, Transform};
 /// # use parallax::buffer::{Buffer, MemoryHandle};
 /// # use parallax::memory::SharedArena;
 /// # use parallax::metadata::Metadata;
@@ -29,7 +29,7 @@ use crate::error::Result;
 /// # let buffer = Buffer::new(handle, Metadata::from_sequence(42));
 ///
 /// // PassThrough returns the buffer unchanged
-/// let result = passthrough.process(buffer).unwrap();
+/// let result = passthrough.transform(buffer).unwrap().into_single();
 /// assert!(result.is_some());
 /// ```
 pub struct PassThrough {
@@ -56,15 +56,15 @@ impl Default for PassThrough {
     }
 }
 
-impl Element for PassThrough {
+impl Transform for PassThrough {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        Ok(Some(buffer))
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -98,7 +98,7 @@ mod tests {
         let handle = MemoryHandle::new(slot);
         let buffer = Buffer::new(handle, Metadata::from_sequence(42));
 
-        let result = passthrough.process(buffer).unwrap();
+        let result = passthrough.transform(buffer).unwrap().into_single();
         assert!(result.is_some());
 
         let out_buffer = result.unwrap();

@@ -74,6 +74,30 @@ between two RT nodes.
 - **Plugin ABI 18**: `AsyncElementDyn::take_pending()` is a new vtable slot.
   Rebuild plugins.
 
+### Changed (breaking): every element in the tree is a `Transform` (#452)
+
+Every implementation of `Element` in the library, the player, the tests,
+benches and examples — filters, converters, decoders, encoders, payloaders —
+implements `Transform` instead. (The plugin macros and the example plugin
+follow with the trait's removal.)
+In a pipeline nothing changes: `add_filter`, `add_transform` and the parse
+factory take them as before.
+
+For code that drives one by hand:
+
+- `Element::process(&mut e, buf)?` → `Transform::transform(&mut e, buf)?`,
+  which answers an `Output` (`None`, `Single`, `Multiple`), not an
+  `Option<Buffer>`. `Output::into_vec()` or iterating gives the buffers.
+- `flush()` is called **once** and returns everything, where `Element::flush`
+  was called until `Ok(None)`. A `while let Some(b) = e.flush()?` loop becomes
+  `for b in e.flush()?`.
+- An element that still makes one buffer per call keeps doing so: the
+  decoders and encoders that queue (`H264Decoder`, `Dav1dDecoder`,
+  `VpxDecoder`, `EncoderElement`, …) hand on one per `transform` and the rest
+  at `flush`, as before.
+
+`Element` itself, and what served it, goes in the next change.
+
 ### Added: `Transform` and `AsyncTransform` can say everything `Element` could (#452)
 
 Five hooks `Element` had and the transform traits lacked: `set_bus`,

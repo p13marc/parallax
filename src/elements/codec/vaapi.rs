@@ -34,7 +34,7 @@ use cros_codecs::decoder::{BlockingMode, DecodedHandle, DecoderEvent};
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::event::Event;
 use crate::format::{PixelFormat, PlaneLayout};
@@ -620,7 +620,7 @@ impl VaapiDecoder {
     }
 }
 
-impl Element for VaapiDecoder {
+impl Transform for VaapiDecoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
@@ -636,7 +636,7 @@ impl Element for VaapiDecoder {
         MAX_PENDING_INPUT
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // #343: a keyframe flagged `DISCONT` opens a new timeline. Frames
         // still in flight belong to the old one and must not come out under
         // the new segment — same rule, and same keyframe-only condition, as
@@ -670,28 +670,11 @@ impl Element for VaapiDecoder {
         });
         self.eos_drained = false;
         self.pump()?;
-        self.next_output()
+        self.next_output().map(Output::from)
     }
 
-    fn flush(&mut self) -> Result<Option<Buffer>> {
-        // Whatever is still queued has to reach the decoder before the drain,
-        // or the tail of the stream is simply lost.
-        self.pump()?;
-
-        if !self.eos_drained && self.pending_input.is_empty() && self.ready.is_empty() {
-            // Once per cycle: `flush` is called repeatedly until it answers
-            // `None`, and asking the decoder to drain twice restarts it.
-            self.eos_drained = true;
-            if !self.pending_input.is_empty() {
-                tracing::warn!(
-                    "vaapi: {} access units never reached the decoder before the drain",
-                    self.pending_input.len()
-                );
-            }
-            let _ = self.decoder.flush();
-            self.drain_events()?;
-        }
-        self.next_output()
+    fn flush(&mut self) -> Result<Output> {
+        Output::drain(|| self.flush_one())
     }
 
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
@@ -740,6 +723,30 @@ impl Element for VaapiDecoder {
 
     fn execution_hints(&self) -> crate::element::ExecutionHints {
         crate::element::ExecutionHints::cpu_intensive()
+    }
+}
+
+impl VaapiDecoder {
+    /// One buffer of what is still held; `None` when there is no more.
+    fn flush_one(&mut self) -> Result<Option<Buffer>> {
+        // Whatever is still queued has to reach the decoder before the drain,
+        // or the tail of the stream is simply lost.
+        self.pump()?;
+
+        if !self.eos_drained && self.pending_input.is_empty() && self.ready.is_empty() {
+            // Once per cycle: this is called repeatedly, until it answers
+            // `None`, and asking the decoder to drain twice restarts it.
+            self.eos_drained = true;
+            if !self.pending_input.is_empty() {
+                tracing::warn!(
+                    "vaapi: {} access units never reached the decoder before the drain",
+                    self.pending_input.len()
+                );
+            }
+            let _ = self.decoder.flush();
+            self.drain_events()?;
+        }
+        self.next_output()
     }
 }
 

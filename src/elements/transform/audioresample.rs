@@ -4,7 +4,7 @@
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{AudioResample, ResampleQuality, SampleFormat};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::format::Caps;
 use crate::memory::{OutputArena, OutputBudget, defaults};
@@ -128,12 +128,12 @@ impl Default for AudioResampleElement {
     }
 }
 
-impl Element for AudioResampleElement {
+impl Transform for AudioResampleElement {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let input_data = buffer.as_bytes();
 
         tracing::debug!(
@@ -156,7 +156,7 @@ impl Element for AudioResampleElement {
         let written = resampler.resample(input_data, &mut self.output_buffer)?;
 
         if written == 0 {
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         // Create output buffer
@@ -168,15 +168,11 @@ impl Element for AudioResampleElement {
         let handle = MemoryHandle::with_len(slot, written);
         let output = Buffer::new(handle, buffer.metadata().clone());
 
-        Ok(Some(output))
+        Ok(Output::single(output))
     }
 
-    fn flush(&mut self) -> Result<Option<Buffer>> {
-        // Reset resampler state for next stream
-        if let Some(ref mut resampler) = self.resampler {
-            resampler.reset();
-        }
-        Ok(None)
+    fn flush(&mut self) -> Result<Output> {
+        Output::drain(|| self.flush_one())
     }
 
     fn name(&self) -> &str {
@@ -197,6 +193,17 @@ impl Element for AudioResampleElement {
             self.channels as u16,
             convert_sample_format(self.format),
         )
+    }
+}
+
+impl AudioResampleElement {
+    /// One buffer of what is still held; `None` when there is no more.
+    fn flush_one(&mut self) -> Result<Option<Buffer>> {
+        // Reset resampler state for next stream
+        if let Some(ref mut resampler) = self.resampler {
+            resampler.reset();
+        }
+        Ok(None)
     }
 }
 
@@ -239,7 +246,7 @@ mod tests {
         let handle = MemoryHandle::with_len(slot, input_bytes.len());
         let buffer = Buffer::new(handle, Metadata::from_sequence(0));
 
-        let result = element.process(buffer).unwrap().unwrap();
+        let result = element.transform(buffer).unwrap().into_single().unwrap();
 
         // Same rate should pass through unchanged
         assert_eq!(result.len(), input_bytes.len());
@@ -264,7 +271,7 @@ mod tests {
         let handle = MemoryHandle::with_len(slot, input_bytes.len());
         let buffer = Buffer::new(handle, Metadata::from_sequence(0));
 
-        let result = element.process(buffer).unwrap().unwrap();
+        let result = element.transform(buffer).unwrap().into_single().unwrap();
 
         // Expected output: ~441 samples at 44.1kHz for 10ms
         // Allow some variance due to resampling algorithm

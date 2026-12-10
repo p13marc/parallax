@@ -3,7 +3,7 @@
 //! A simple on/off switch for buffer flow through a pipeline.
 
 use crate::buffer::Buffer;
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -125,20 +125,20 @@ impl crate::control::Controllable for Valve {
     }
 }
 
-impl Element for Valve {
+impl Transform for Valve {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         if self.inner.open.load(Ordering::SeqCst) {
             self.inner.passed.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(buffer))
+            Ok(Output::single(buffer))
         } else {
             self.inner.dropped.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
+            Ok(Output::none())
         }
     }
 
@@ -224,7 +224,10 @@ mod tests {
     fn test_valve_pass_when_open() {
         let mut valve = Valve::new();
 
-        let result = valve.process(create_test_buffer(0)).unwrap();
+        let result = valve
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         assert!(result.is_some());
         assert_eq!(valve.stats().passed, 1);
         assert_eq!(valve.stats().dropped, 0);
@@ -234,7 +237,10 @@ mod tests {
     fn test_valve_drop_when_closed() {
         let mut valve = Valve::with_state(false);
 
-        let result = valve.process(create_test_buffer(0)).unwrap();
+        let result = valve
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         assert!(result.is_none());
         assert_eq!(valve.stats().passed, 0);
         assert_eq!(valve.stats().dropped, 1);
@@ -246,7 +252,10 @@ mod tests {
         let control = valve.control();
 
         // Pass when open
-        let result = valve.process(create_test_buffer(0)).unwrap();
+        let result = valve
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
         assert!(result.is_some());
 
         // Close via control
@@ -254,7 +263,10 @@ mod tests {
         assert!(!valve.is_open());
 
         // Drop when closed
-        let result = valve.process(create_test_buffer(1)).unwrap();
+        let result = valve
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
         assert!(result.is_none());
 
         // Re-open via control
@@ -262,7 +274,10 @@ mod tests {
         assert!(valve.is_open());
 
         // Pass again
-        let result = valve.process(create_test_buffer(2)).unwrap();
+        let result = valve
+            .transform(create_test_buffer(2))
+            .unwrap()
+            .into_single();
         assert!(result.is_some());
 
         let stats = valve.stats();

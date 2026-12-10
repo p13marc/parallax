@@ -20,8 +20,8 @@
 //! ```
 
 use crate::element::{
-    AsyncSink, AsyncSource, DynAsyncElement, Element, ElementAdapter, Sink, SinkAdapter, Source,
-    SourceAdapter, Transform, TransformAdapter,
+    AsyncSink, AsyncSource, DynAsyncElement, Sink, SinkAdapter, Source, SourceAdapter, Transform,
+    TransformAdapter,
 };
 use crate::error::Result;
 use crate::memory::SharedArena;
@@ -233,19 +233,19 @@ impl PipelineBuilder<HasSource> {
     }
 
     /// Add an Element (legacy trait that returns `Option<Buffer>`).
-    pub fn then_element<E: Element + 'static>(self, element: E) -> Self {
+    pub fn then_element<E: Transform + 'static>(self, element: E) -> Self {
         let name = self.auto_name_inner::<E>();
         self.then_element_named(name, element)
     }
 
     /// Add an Element with a specific name.
-    pub fn then_element_named<E: Element + 'static>(
+    pub fn then_element_named<E: Transform + 'static>(
         mut self,
         name: impl Into<String>,
         element: E,
     ) -> Self {
         let name = name.into();
-        let adapter = ElementAdapter::new(element);
+        let adapter = TransformAdapter::new(element);
         let node_id = self
             .pipeline
             .add_node(&name, DynAsyncElement::new_box(adapter));
@@ -377,7 +377,7 @@ impl PipelineBuilder<HasSource> {
         // the *node's* src-pad being 1:N, not from anything the element does.
         let junction_name = format!("fanout_{}", self.name_counter);
         self.name_counter += 1;
-        let adapter = ElementAdapter::new(Inspect::new());
+        let adapter = TransformAdapter::new(Inspect::new());
         let junction_id = self
             .pipeline
             .add_node(&junction_name, DynAsyncElement::new_box(adapter));

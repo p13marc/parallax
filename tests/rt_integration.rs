@@ -8,7 +8,7 @@
 //! elements do not allocate during processing.
 
 use parallax::buffer::Buffer;
-use parallax::element::{AsyncElementDyn, Element, ExecutionHints};
+use parallax::element::{AsyncElementDyn, ExecutionHints, Output, Transform};
 use parallax::elements::{Gain, NullSink, NullSource, PassThrough};
 use parallax::error::Result;
 use parallax::pipeline::rt_scheduler::{ActivationRecord, RtConfig, RtScheduler, SchedulingMode};
@@ -83,14 +83,14 @@ impl RtDoubler {
     }
 }
 
-impl Element for RtDoubler {
-    fn process(&mut self, mut buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for RtDoubler {
+    fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
         // Double each byte (wrapping)
         for byte in buffer.as_bytes_mut() {
             *byte = byte.wrapping_mul(2);
         }
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -117,10 +117,10 @@ impl AsyncCounter {
     }
 }
 
-impl Element for AsyncCounter {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+impl Transform for AsyncCounter {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -786,24 +786,25 @@ async fn test_rt_thread_name() {
 
 #[test]
 fn test_sync_element_dispatch_on_rt_safe_element() {
-    use parallax::element::{DynAsyncElement, ElementAdapter};
+    use parallax::element::{DynAsyncElement, TransformAdapter};
 
     let passthrough = PassThrough::new();
-    let mut adapter = DynAsyncElement::new_box(ElementAdapter::new(passthrough));
+    let adapter = DynAsyncElement::new_box(TransformAdapter::new(passthrough));
 
-    // PassThrough is RT-safe, so as_sync_element should return Some
+    // A sync author trait is called inline: that is the call the RT data
+    // thread makes, with no runtime and no boxed future.
     assert!(
-        adapter.as_sync_element().is_some(),
-        "RT-safe element should provide SyncElement interface"
+        adapter.dispatches_inline(),
+        "a sync transform should be dispatched inline"
     );
 }
 
 #[test]
 fn test_sync_element_dispatch_on_non_rt_safe_element() {
-    use parallax::element::{DynAsyncElement, ElementAdapter};
+    use parallax::element::{DynAsyncElement, TransformAdapter};
 
     let counter = AsyncCounter::new("test", Arc::new(AtomicU64::new(0)));
-    let mut adapter = DynAsyncElement::new_box(ElementAdapter::new(counter));
+    let mut adapter = DynAsyncElement::new_box(TransformAdapter::new(counter));
 
     // AsyncCounter is not RT-safe, so as_sync_element should return None
     assert!(
@@ -1188,14 +1189,15 @@ fn test_manual_driver_gated_processing() {
 // Test: RT processing is allocation-free
 // ============================================================================
 
-/// Verify that SyncElement::process_sync() on RT-safe elements does not allocate.
+/// Verify that the inline call the RT data thread makes on an RT-safe
+/// transform (`process_inline`) does not allocate.
 ///
 /// This uses the tracking allocator to count heap allocations during
-/// the sync processing path of PassThrough and Gain elements.
+/// that call for PassThrough, Gain and a test doubler.
 #[test]
 fn test_rt_processing_allocation_free() {
     use parallax::buffer::MemoryHandle;
-    use parallax::element::{DynAsyncElement, ElementAdapter};
+    use parallax::element::{DynAsyncElement, TransformAdapter};
     use parallax::memory::SharedArena;
     use parallax::metadata::Metadata;
 
@@ -1206,16 +1208,14 @@ fn test_rt_processing_allocation_free() {
     // --- Test PassThrough ---
     {
         let passthrough = PassThrough::new();
-        let mut adapter = DynAsyncElement::new_box(ElementAdapter::new(passthrough));
-        let sync_elem = adapter
-            .as_sync_element()
-            .expect("PassThrough should be SyncElement");
+        let mut adapter = DynAsyncElement::new_box(TransformAdapter::new(passthrough));
+        assert!(adapter.dispatches_inline());
 
         // Warm up: first call may do lazy initialization
         let slot = arena.acquire().unwrap();
         let handle = MemoryHandle::with_len(slot, 64);
         let warmup = Buffer::new(handle, Metadata::from_sequence(0));
-        let _ = sync_elem.process_sync(warmup);
+        let _ = adapter.process_inline(Some(warmup));
 
         // Now measure: process 50 buffers and count allocations
         let start = start_alloc_tracking();
@@ -1223,7 +1223,7 @@ fn test_rt_processing_allocation_free() {
             let slot = arena.acquire().unwrap();
             let handle = MemoryHandle::with_len(slot, 64);
             let buffer = Buffer::new(handle, Metadata::from_sequence(i));
-            let result = sync_elem.process_sync(buffer);
+            let result = adapter.process_inline(Some(buffer));
             assert!(result.is_ok());
             drop(result);
         }
@@ -1231,7 +1231,7 @@ fn test_rt_processing_allocation_free() {
 
         assert_eq!(
             allocs, 0,
-            "PassThrough::process_sync() allocated {} times in 50 calls (expected 0)",
+            "PassThrough's inline call allocated {} times in 50 calls (expected 0)",
             allocs
         );
     }
@@ -1254,16 +1254,14 @@ fn test_rt_processing_allocation_free() {
         };
 
         let gain = Gain::new(2.0);
-        let mut adapter = DynAsyncElement::new_box(ElementAdapter::new(gain));
-        let sync_elem = adapter
-            .as_sync_element()
-            .expect("Gain should be SyncElement");
+        let mut adapter = DynAsyncElement::new_box(TransformAdapter::new(gain));
+        assert!(adapter.dispatches_inline());
 
         // Warm up
         let slot = arena.acquire().unwrap();
         let handle = MemoryHandle::with_len(slot, 64);
         let warmup = Buffer::new(handle, audio_meta(0));
-        let _ = sync_elem.process_sync(warmup);
+        let _ = adapter.process_inline(Some(warmup));
 
         // Measure
         let start = start_alloc_tracking();
@@ -1271,7 +1269,7 @@ fn test_rt_processing_allocation_free() {
             let slot = arena.acquire().unwrap();
             let handle = MemoryHandle::with_len(slot, 64);
             let buffer = Buffer::new(handle, audio_meta(i));
-            let result = sync_elem.process_sync(buffer);
+            let result = adapter.process_inline(Some(buffer));
             assert!(result.is_ok());
             drop(result);
         }
@@ -1279,7 +1277,7 @@ fn test_rt_processing_allocation_free() {
 
         assert_eq!(
             allocs, 0,
-            "Gain::process_sync() allocated {} times in 50 calls (expected 0)",
+            "Gain's inline call allocated {} times in 50 calls (expected 0)",
             allocs
         );
     }
@@ -1287,16 +1285,14 @@ fn test_rt_processing_allocation_free() {
     // --- Test RtDoubler (custom RT element) ---
     {
         let doubler = RtDoubler::new("test", Arc::new(AtomicU64::new(0)));
-        let mut adapter = DynAsyncElement::new_box(ElementAdapter::new(doubler));
-        let sync_elem = adapter
-            .as_sync_element()
-            .expect("RtDoubler should be SyncElement");
+        let mut adapter = DynAsyncElement::new_box(TransformAdapter::new(doubler));
+        assert!(adapter.dispatches_inline());
 
         // Warm up
         let slot = arena.acquire().unwrap();
         let handle = MemoryHandle::with_len(slot, 64);
         let warmup = Buffer::new(handle, Metadata::from_sequence(0));
-        let _ = sync_elem.process_sync(warmup);
+        let _ = adapter.process_inline(Some(warmup));
 
         // Measure
         let start = start_alloc_tracking();
@@ -1304,7 +1300,7 @@ fn test_rt_processing_allocation_free() {
             let slot = arena.acquire().unwrap();
             let handle = MemoryHandle::with_len(slot, 64);
             let buffer = Buffer::new(handle, Metadata::from_sequence(i));
-            let result = sync_elem.process_sync(buffer);
+            let result = adapter.process_inline(Some(buffer));
             assert!(result.is_ok());
             drop(result);
         }
@@ -1312,7 +1308,7 @@ fn test_rt_processing_allocation_free() {
 
         assert_eq!(
             allocs, 0,
-            "RtDoubler::process_sync() allocated {} times in 50 calls (expected 0)",
+            "RtDoubler's inline call allocated {} times in 50 calls (expected 0)",
             allocs
         );
     }

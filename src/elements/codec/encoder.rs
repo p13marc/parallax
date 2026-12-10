@@ -15,7 +15,7 @@
 //! ```
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
@@ -151,7 +151,7 @@ impl Rav1eConfig {
 ///     .bitrate(5_000_000);
 ///
 /// let encoder = Rav1eEncoder::new(config)?;
-/// pipeline.add_node("av1enc", DynAsyncElement::new_box(ElementAdapter::new(encoder)));
+/// pipeline.add_node("av1enc", DynAsyncElement::new_box(TransformAdapter::new(encoder)));
 /// ```
 pub struct Rav1eEncoder {
     /// Built on the first frame, from that frame's dimensions.
@@ -471,7 +471,7 @@ impl Rav1eEncoder {
     }
 }
 
-impl Element for Rav1eEncoder {
+impl Transform for Rav1eEncoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
@@ -479,7 +479,7 @@ impl Element for Rav1eEncoder {
     // No admission control on the input: rav1e holds a lookahead window,
     // so a skipped frame is not a skipped *output* — it desynchronises the
     // whole window. The output copy is shed instead.
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let input = buffer.as_bytes();
         let pts = buffer.metadata().pts.nanos();
 
@@ -513,22 +513,29 @@ impl Element for Rav1eEncoder {
         // packet per frame once its lookahead is full, so `ready` holds more
         // than one only after a resize drained the old context — and then
         // it empties at `flush`, in order.
-        self.next_buffer()
+        self.next_buffer().map(Output::from)
     }
 
-    fn flush(&mut self) -> Result<Option<Buffer>> {
+    fn flush(&mut self) -> Result<Output> {
+        Output::drain(|| self.flush_one())
+    }
+
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::cpu_intensive() // Pure Rust, memory-safe, CPU intensive
+    }
+}
+
+impl Rav1eEncoder {
+    /// One buffer of what is still held; `None` when there is no more.
+    fn flush_one(&mut self) -> Result<Option<Buffer>> {
         // rav1e buffers frames for lookahead; without draining here the
-        // tail of the stream is silently lost at EOS. The executor calls
-        // this repeatedly until it returns None.
+        // tail of the stream is silently lost at EOS. `flush` calls this
+        // until it returns None.
         if !self.flushed {
             self.flushed = true;
             self.drain_context()?;
         }
         self.next_buffer()
-    }
-
-    fn execution_hints(&self) -> ExecutionHints {
-        ExecutionHints::cpu_intensive() // Pure Rust, memory-safe, CPU intensive
     }
 }
 
@@ -616,7 +623,7 @@ mod tests {
             MemoryHandle::with_len(arena.acquire().unwrap(), frame_size),
             Metadata::from_sequence(0),
         );
-        let err = encoder.process(bare).unwrap_err();
+        let err = encoder.transform(bare).unwrap_err();
         assert!(
             err.to_string().contains("no video dimensions"),
             "expected a geometry complaint, got: {err}"
@@ -630,8 +637,9 @@ mod tests {
             metadata,
         );
         encoder
-            .process(described)
-            .expect("encode with in-band dims");
+            .transform(described)
+            .expect("encode with in-band dims")
+            .into_single();
         assert_eq!(encoder.dims, Some((W as usize, H as usize)));
     }
 
@@ -670,10 +678,10 @@ mod tests {
     fn encode_all(encoder: &mut Rav1eEncoder, input: Vec<Buffer>) -> (Vec<Buffer>, usize) {
         let mut out = Vec::new();
         for buffer in input {
-            out.extend(encoder.process(buffer).unwrap());
+            out.extend(encoder.transform(buffer).unwrap().into_single());
         }
         let before_flush = out.len();
-        while let Some(buffer) = Element::flush(encoder).unwrap() {
+        for buffer in Transform::flush(encoder).unwrap() {
             out.push(buffer);
         }
         (out, before_flush)
@@ -776,7 +784,7 @@ mod tests {
         let mut waiting = Vec::new();
         let mut left = Vec::new();
         for buffer in input {
-            left.push(encoder.process(buffer).unwrap().is_some());
+            left.push(encoder.transform(buffer).unwrap().into_single().is_some());
             waiting.push(encoder.ready.len());
         }
         let most = |calls: std::ops::Range<usize>| waiting[calls].iter().copied().max().unwrap();

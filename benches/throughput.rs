@@ -21,7 +21,7 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use parallax::buffer::{Buffer, MemoryHandle};
-use parallax::element::Element;
+use parallax::element::Transform;
 use parallax::elements::{NullSink, NullSource, PassThrough};
 use parallax::memory::SharedArena;
 use parallax::memory::{EventFd, IpcChannel, IpcDescriptor, SharedIpcSlotRef};

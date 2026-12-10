@@ -23,7 +23,7 @@
 //! ```
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
@@ -419,7 +419,7 @@ impl Drop for VpxDecoder {
     }
 }
 
-impl Element for VpxDecoder {
+impl Transform for VpxDecoder {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
@@ -459,7 +459,7 @@ impl Element for VpxDecoder {
     // Decoders never skip an input (it may be a reference frame); on arena
     // exhaustion the *output copy* fails after libvpx already consumed the
     // data, and the executor sheds that single frame.
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         if self.pending.len() >= MAX_PENDING_METADATA {
             self.pending.pop_front();
         }
@@ -518,9 +518,9 @@ impl Element for VpxDecoder {
         if let Some(b) = &out
             && self.clip.clips(b.metadata().pts)
         {
-            return Ok(None);
+            return Ok(Output::none());
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     fn handle_downstream_event(
@@ -533,9 +533,7 @@ impl Element for VpxDecoder {
 
     // libvpx (without frame-parallel mode) holds no shown frames back, so
     // there is nothing to drain at EOS.
-    fn flush(&mut self) -> Result<Option<Buffer>> {
-        Ok(None)
-    }
+    // The default `flush` answers nothing, which is what there is.
 
     fn name(&self) -> &str {
         match self.codec {
@@ -591,6 +589,6 @@ mod tests {
         );
 
         let mut dec = VpxDecoder::vp9().unwrap();
-        assert!(dec.process(buf).is_err());
+        assert!(dec.transform(buf).is_err());
     }
 }

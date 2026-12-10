@@ -113,7 +113,7 @@ async fn test_buffer_counting() {
 #[tokio::test]
 async fn test_filter_element() {
     use parallax::buffer::Buffer;
-    use parallax::element::{ConsumeContext, Element, Sink};
+    use parallax::element::{ConsumeContext, Output, Sink, Transform};
     use parallax::error::Result;
 
     /// Filter that only passes every Nth buffer.
@@ -122,13 +122,13 @@ async fn test_filter_element() {
         current: u64,
     }
 
-    impl Element for EveryNth {
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    impl Transform for EveryNth {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
             self.current += 1;
             if self.current.is_multiple_of(self.n) {
-                Ok(Some(buffer))
+                Ok(Output::single(buffer))
             } else {
-                Ok(None) // Filter out
+                Ok(Output::none()) // Filter out
             }
         }
     }
@@ -1291,20 +1291,27 @@ fn test_alignment_strategies() {
 #[tokio::test]
 async fn test_eos_flush_drains_all_held_buffers() {
     use parallax::buffer::Buffer;
-    use parallax::element::{ConsumeContext, Element, Sink};
+    use parallax::element::{ConsumeContext, Output, Sink, Transform};
     use parallax::error::Result;
 
     struct HoldAll {
         held: std::collections::VecDeque<Buffer>,
     }
 
-    impl Element for HoldAll {
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    impl Transform for HoldAll {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
             self.held.push_back(buffer);
-            Ok(None)
+            Ok(Output::none())
         }
 
-        fn flush(&mut self) -> Result<Option<Buffer>> {
+        fn flush(&mut self) -> Result<Output> {
+            Output::drain(|| self.flush_one())
+        }
+    }
+
+    impl HoldAll {
+        /// One buffer of what is still held; `None` when there is no more.
+        fn flush_one(&mut self) -> Result<Option<Buffer>> {
             Ok(self.held.pop_front())
         }
     }

@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::buffer::Buffer;
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::event::{Event, EventResult, SeekType, SegmentFormat};
 use crate::pipeline::bus::{BufferingMode, BusHandle, MessageKind};
@@ -760,14 +760,14 @@ impl Queue2 {
 // Element Implementation
 // ============================================================================
 
-impl Element for Queue2 {
+impl Transform for Queue2 {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Record-and-forward: the push updates stats/percent and posts
         // Buffering bus messages, but element mode never withholds data —
         // honoring the state machine's Hold/Pause needs the seek/flow
@@ -783,7 +783,7 @@ impl Element for Queue2 {
                 self.process_timeshift_push(buffer)?;
             }
         }
-        Ok(self.stream_pop())
+        Ok(self.stream_pop().into())
     }
 
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
@@ -862,15 +862,8 @@ impl Element for Queue2 {
         EventResult::NotHandled
     }
 
-    fn flush(&mut self) -> Result<Option<Buffer>> {
-        // EOS drain: the executor calls this until `None`. (On FlushStart
-        // the output is discarded and handle_downstream_event has already
-        // cleared the ring, so this is naturally empty there.)
-        let buf = self.stream_pop();
-        if buf.is_none() {
-            self.post_download_progress();
-        }
-        Ok(buf)
+    fn flush(&mut self) -> Result<Output> {
+        Output::drain(|| self.flush_one())
     }
 
     fn name(&self) -> &str {
@@ -879,6 +872,20 @@ impl Element for Queue2 {
 
     fn set_bus(&mut self, bus: BusHandle) {
         self.bus = Some(bus);
+    }
+}
+
+impl Queue2 {
+    /// One buffer of what is still held; `None` when there is no more.
+    fn flush_one(&mut self) -> Result<Option<Buffer>> {
+        // EOS drain: `flush` calls this until `None`. (On FlushStart
+        // the output is discarded and handle_downstream_event has already
+        // cleared the ring, so this is naturally empty there.)
+        let buf = self.stream_pop();
+        if buf.is_none() {
+            self.post_download_progress();
+        }
+        Ok(buf)
     }
 }
 
@@ -938,12 +945,15 @@ mod tests {
     }
 
     fn seek_bytes(q: &mut Queue2, target: u64) -> EventResult {
-        Element::handle_upstream_event(q, &Event::Seek(crate::event::SeekEvent::new_bytes(target)))
+        Transform::handle_upstream_event(
+            q,
+            &Event::Seek(crate::event::SeekEvent::new_bytes(target)),
+        )
     }
 
     #[test]
     fn flush_start_clears_the_buffered_contents() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         let mut q = Queue2::stream(1024);
         // Fill the ring through the push half alone (Element::process is
@@ -954,7 +964,7 @@ mod tests {
         assert_eq!(q.ring.len(), 3);
         assert!(q.current_bytes > 0);
 
-        let fwd = Element::handle_downstream_event(&mut q, crate::event::Event::FlushStart);
+        let fwd = Transform::handle_downstream_event(&mut q, crate::event::Event::FlushStart);
         assert!(matches!(fwd, Some(crate::event::Event::FlushStart)));
         assert!(q.ring.is_empty(), "FlushStart must clear the ring");
         assert_eq!(q.current_bytes, 0);
@@ -962,7 +972,7 @@ mod tests {
 
     #[test]
     fn flush_re_enters_buffering_with_honest_stats() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         let mut q = Queue2::stream(200).with_watermarks(10, 90);
         // Fill past the high mark so buffering completes.
@@ -973,26 +983,26 @@ mod tests {
 
         // A flushing seek empties the ring: percent must not stay a stale
         // 100 %, and the state machine re-enters buffering.
-        let _ = Element::handle_downstream_event(&mut q, crate::event::Event::FlushStart);
+        let _ = Transform::handle_downstream_event(&mut q, crate::event::Event::FlushStart);
         assert_eq!(q.buffering_percent(), 0);
         assert!(q.is_buffering(), "empty after flush = buffering again");
     }
 
     #[test]
     fn flush_leaves_download_file_state_intact() {
-        use crate::element::Element;
+        use crate::element::Transform;
 
         let dir = std::env::temp_dir().join(format!("parallax_q2_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dl.tmp");
         let mut q = Queue2::download(&path, Some(1000));
-        q.process(make_buffer(100, 0)).unwrap();
+        q.transform(make_buffer(100, 0)).unwrap().into_single();
         assert_eq!(q.downloaded_ranges().total_bytes(), 100);
         assert_eq!(q.file_write_pos, 100);
 
         // The on-disk state survives a flushing seek — that is what #164's
         // buffering-aware seeking will serve locally.
-        let _ = Element::handle_downstream_event(&mut q, crate::event::Event::FlushStart);
+        let _ = Transform::handle_downstream_event(&mut q, crate::event::Event::FlushStart);
         assert_eq!(q.downloaded_ranges().total_bytes(), 100);
         assert_eq!(q.file_write_pos, 100);
 
@@ -1005,7 +1015,7 @@ mod tests {
         q.is_buffering = false; // Skip initial buffering for test
 
         let buf = make_buffer(100, 0);
-        let result = q.process(buf).unwrap();
+        let result = q.transform(buf).unwrap().into_single();
         assert!(result.is_some());
         assert_eq!(q.stats().buffers_in, 1);
         assert_eq!(q.stats().buffers_out, 1);
@@ -1111,8 +1121,8 @@ mod tests {
         let mut q = Queue2::stream(1024).with_watermarks(0, 90);
         q.is_buffering = false;
 
-        q.process(make_buffer(100, 0)).unwrap();
-        q.process(make_buffer(100, 1)).unwrap();
+        q.transform(make_buffer(100, 0)).unwrap().into_single();
+        q.transform(make_buffer(100, 1)).unwrap().into_single();
 
         let stats = q.stats();
         assert_eq!(stats.buffers_in, 2);
@@ -1124,7 +1134,9 @@ mod tests {
     fn forward_seek_within_threshold_is_absorbed() {
         let (mut q, _temp) = download_queue(Some(10_000));
         // A stamped buffer arms absorption (offset_stamped).
-        q.process(make_buffer_at(100, 0, 0)).unwrap();
+        q.transform(make_buffer_at(100, 0, 0))
+            .unwrap()
+            .into_single();
         assert_eq!(q.stream_pos, 100);
 
         let result = seek_bytes(&mut q, 200);
@@ -1144,7 +1156,9 @@ mod tests {
     #[test]
     fn seeks_the_queue_cannot_absorb_pass_through() {
         let (mut q, _temp) = download_queue(Some(100_000_000));
-        q.process(make_buffer_at(100, 0, 0)).unwrap();
+        q.transform(make_buffer_at(100, 0, 0))
+            .unwrap()
+            .into_single();
 
         // Beyond the forward threshold.
         assert!(matches!(
@@ -1157,7 +1171,7 @@ mod tests {
         // TIME seeks are someone else's job (a demuxer translates them).
         let time_seek = crate::event::SeekEvent::new_time(crate::clock::ClockTime::from_nanos(1));
         assert!(matches!(
-            Element::handle_upstream_event(&mut q, &Event::Seek(time_seek)),
+            Transform::handle_upstream_event(&mut q, &Event::Seek(time_seek)),
             EventResult::NotHandled
         ));
         assert_eq!(q.skip_until, None);
@@ -1166,7 +1180,7 @@ mod tests {
     #[test]
     fn unstamped_input_disables_absorption() {
         let (mut q, _temp) = download_queue(Some(10_000));
-        q.process(make_buffer(100, 0)).unwrap(); // no Metadata.offset
+        q.transform(make_buffer(100, 0)).unwrap().into_single(); // no Metadata.offset
         assert!(
             matches!(seek_bytes(&mut q, 150), EventResult::NotHandled),
             "without true offsets the queue cannot know where 'byte 150' is"
@@ -1184,11 +1198,16 @@ mod tests {
     #[test]
     fn skipped_data_is_recorded_but_not_forwarded() {
         let (mut q, _temp) = download_queue(Some(1000));
-        q.process(make_buffer_at(100, 0, 0)).unwrap();
+        q.transform(make_buffer_at(100, 0, 0))
+            .unwrap()
+            .into_single();
         assert!(seek_bytes(&mut q, 250).is_handled());
 
         // Wholly before the target: recorded, not forwarded.
-        let out = q.process(make_buffer_at(100, 1, 100)).unwrap();
+        let out = q
+            .transform(make_buffer_at(100, 1, 100))
+            .unwrap()
+            .into_single();
         assert!(out.is_none(), "byte 100..200 is before the 250 target");
         assert!(
             q.downloaded_ranges().contains(150),
@@ -1196,7 +1215,10 @@ mod tests {
         );
 
         // Straddler: the tail from the target on is forwarded.
-        let out = q.process(make_buffer_at(100, 2, 200)).unwrap();
+        let out = q
+            .transform(make_buffer_at(100, 2, 200))
+            .unwrap()
+            .into_single();
         let buf = out.expect("byte 200..300 straddles the 250 target");
         assert_eq!(buf.len(), 50, "only the 250..300 tail forwards");
         assert_eq!(q.skip_until, None, "skip disarms once the target arrives");
@@ -1207,17 +1229,17 @@ mod tests {
     fn a_byte_segment_reanchors_an_unstamped_stream() {
         let (mut q, _temp) = download_queue(None);
         // Unstamped contiguous data advances the cursor from zero…
-        q.process(make_buffer(100, 0)).unwrap();
+        q.transform(make_buffer(100, 0)).unwrap().into_single();
         assert_eq!(q.stream_pos, 100);
 
         // …and the post-seek byte Segment re-anchors it (the source's
         // declaration of where the stream now is), carrying the total.
         let seg = crate::event::SegmentEvent::new_bytes(500, Some(2000));
-        let _ = Element::handle_downstream_event(&mut q, Event::Segment(seg));
+        let _ = Transform::handle_downstream_event(&mut q, Event::Segment(seg));
         assert_eq!(q.stream_pos, 500);
         assert_eq!(q.config.total_size, Some(2000));
 
-        q.process(make_buffer(100, 1)).unwrap();
+        q.transform(make_buffer(100, 1)).unwrap().into_single();
         assert!(
             q.downloaded_ranges().contains(550),
             "post-anchor data lands at the anchored offset"
@@ -1227,9 +1249,13 @@ mod tests {
     #[test]
     fn an_offset_gap_leaves_two_honest_ranges_and_a_sparse_file() {
         let (mut q, temp) = download_queue(Some(1000));
-        q.process(make_buffer_at(100, 0, 0)).unwrap();
+        q.transform(make_buffer_at(100, 0, 0))
+            .unwrap()
+            .into_single();
         // The source repositioned (e.g. a far seek handled upstream).
-        q.process(make_buffer_at(100, 1, 600)).unwrap();
+        q.transform(make_buffer_at(100, 1, 600))
+            .unwrap()
+            .into_single();
 
         let ranges = q.downloaded_ranges();
         assert_eq!(ranges.as_slice(), &[(0, 100), (600, 700)]);
@@ -1244,13 +1270,15 @@ mod tests {
     #[test]
     fn flush_start_cancels_an_absorbed_seek() {
         let (mut q, _temp) = download_queue(Some(1000));
-        q.process(make_buffer_at(100, 0, 0)).unwrap();
+        q.transform(make_buffer_at(100, 0, 0))
+            .unwrap()
+            .into_single();
         assert!(seek_bytes(&mut q, 200).is_handled());
         assert!(q.skip_until.is_some());
 
         // A newer seek handled at the source flushes through this queue —
         // the absorbed skip must not eat the post-seek stream.
-        let _ = Element::handle_downstream_event(&mut q, Event::FlushStart);
+        let _ = Transform::handle_downstream_event(&mut q, Event::FlushStart);
         assert_eq!(q.skip_until, None);
         // File state still survives (the long-standing contract).
         assert_eq!(q.downloaded_ranges().total_bytes(), 100);
@@ -1265,8 +1293,12 @@ mod tests {
         assert_eq!(handle.ranges(), vec![]);
         assert_eq!(handle.total(), Some(1000));
 
-        q.process(make_buffer_at(100, 0, 0)).unwrap();
-        q.process(make_buffer_at(100, 1, 600)).unwrap();
+        q.transform(make_buffer_at(100, 0, 0))
+            .unwrap()
+            .into_single();
+        q.transform(make_buffer_at(100, 1, 600))
+            .unwrap()
+            .into_single();
         assert_eq!(handle.ranges(), vec![(0, 100), (600, 700)]);
         assert_eq!(handle.total_bytes(), 200);
         assert!(handle.contains(650));

@@ -4,7 +4,7 @@
 //! a pipeline, useful for testing, simulation, or controlling resource usage.
 
 use crate::buffer::Buffer;
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use std::time::{Duration, Instant};
 
@@ -196,14 +196,14 @@ impl Default for RateLimiter {
     }
 }
 
-impl Element for RateLimiter {
+impl Transform for RateLimiter {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let len = buffer.len();
 
         self.apply_rate_limit(len);
@@ -211,7 +211,7 @@ impl Element for RateLimiter {
         self.total_buffers += 1;
         self.total_bytes += len as u64;
 
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -268,7 +268,7 @@ mod tests {
         let mut limiter = RateLimiter::buffers_per_second(10000.0); // High rate for fast test
         let buffer = create_test_buffer(100);
 
-        let result = limiter.process(buffer).unwrap();
+        let result = limiter.transform(buffer).unwrap().into_single();
         assert!(result.is_some());
         assert_eq!(limiter.total_buffers(), 1);
         assert_eq!(limiter.total_bytes(), 100);
@@ -283,7 +283,7 @@ mod tests {
         // Process 3 buffers
         for _ in 0..3 {
             let buffer = create_test_buffer(10);
-            limiter.process(buffer).unwrap();
+            limiter.transform(buffer).unwrap().into_single();
         }
 
         let elapsed = start.elapsed();
@@ -306,7 +306,7 @@ mod tests {
         // Process 3 buffers
         for _ in 0..3 {
             let buffer = create_test_buffer(10);
-            limiter.process(buffer).unwrap();
+            limiter.transform(buffer).unwrap().into_single();
         }
 
         let elapsed = start.elapsed();
@@ -338,7 +338,7 @@ mod tests {
         // Process 3 buffers
         for _ in 0..3 {
             let buffer = create_test_buffer(10);
-            limiter.process(buffer).unwrap();
+            limiter.transform(buffer).unwrap().into_single();
         }
 
         // Total delay should be at least 40ms (2 waits)

@@ -5,7 +5,7 @@
 
 use parallax::buffer::Buffer;
 use parallax::clock::ClockTime;
-use parallax::element::{ConsumeContext, Element, Sink};
+use parallax::element::{ConsumeContext, Output, Sink, Transform};
 use parallax::elements::{NullSink, NullSource};
 use parallax::error::Result;
 use parallax::pipeline::bus::MessageKind;
@@ -14,9 +14,9 @@ use parallax::pipeline::{Executor, LatencyRange, Pipeline};
 /// Passthrough that declares a fixed latency.
 struct Latent(u64);
 
-impl Element for Latent {
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        Ok(Some(buffer))
+impl Transform for Latent {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {

@@ -2,7 +2,7 @@
 
 use super::{ElementFactory, Props};
 use crate::element::{
-    AsyncSinkAdapter, DynAsyncElement, ElementAdapter, SinkAdapter, SourceAdapter,
+    AsyncSinkAdapter, DynAsyncElement, SinkAdapter, SourceAdapter, TransformAdapter,
 };
 use crate::elements::{
     ConsoleFormat, ConsoleSink, DataSrc, FdSink, FdSrc, FileSink, FileSrc, Identity, Inspect,
@@ -40,21 +40,21 @@ fn create_nullsink(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 }
 
 fn create_passthrough(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         PassThrough::new(),
     )))
 }
 
 fn create_identity(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         Identity::new(),
     )))
 }
 
 fn create_inspect(_props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    Ok(DynAsyncElement::new_box(
-        ElementAdapter::new(Inspect::new()),
-    ))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
+        Inspect::new(),
+    )))
 }
 
 fn create_filesrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
@@ -149,7 +149,7 @@ fn create_testsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 
 fn create_valve(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let open = props.get_bool("open")?.unwrap_or(true);
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(
         Valve::with_state(open),
     )))
 }
@@ -166,5 +166,5 @@ fn create_queue2(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     ) {
         q = q.with_watermarks(low, high);
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(q)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(q)))
 }

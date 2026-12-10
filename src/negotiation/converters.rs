@@ -15,7 +15,7 @@
 //! ([`ConverterRegistry::plan`] returns `None`). A partial chain is never
 //! emitted: it would leave a running pipeline quietly producing wrong frames.
 
-use crate::element::Element;
+use crate::element::Transform;
 use crate::format::{FormatCaps, FormatMemoryCap, MediaFormat};
 use crate::memory::MemoryType;
 use std::collections::HashMap;
@@ -43,14 +43,14 @@ pub struct ConversionRequest {
 ///
 /// Receives the [`ConversionRequest`] describing the link it is bridging.
 pub type ConverterFactory =
-    Arc<dyn Fn(&ConversionRequest) -> Box<dyn Element + Send> + Send + Sync>;
+    Arc<dyn Fn(&ConversionRequest) -> Box<dyn Transform + Send> + Send + Sync>;
 
 /// Trait for converter elements.
 ///
 /// Converters transform buffers between formats or memory types.
-/// This trait extends [`Element`] to provide both processing capability
+/// This trait extends [`Transform`] to provide both processing capability
 /// and format/memory metadata for negotiation.
-pub trait ConverterElement: Element + Send {
+pub trait ConverterElement: Transform + Send {
     /// Get the name of this converter.
     fn converter_name(&self) -> &str;
 
@@ -564,6 +564,7 @@ impl std::fmt::Debug for ConverterRegistry {
 mod tests {
     use super::*;
     use crate::buffer::Buffer;
+    use crate::element::Output;
     use crate::error::Result;
     use crate::format::{CapsValue, MemoryCaps, PixelFormat, VideoFormatCaps};
 
@@ -571,9 +572,9 @@ mod tests {
         name: String,
     }
 
-    impl Element for DummyConverter {
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-            Ok(Some(buffer))
+    impl Transform for DummyConverter {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::single(buffer))
         }
 
         fn name(&self) -> &str {
@@ -585,7 +586,7 @@ mod tests {
         Arc::new(move |_req: &ConversionRequest| {
             Box::new(DummyConverter {
                 name: name.to_string(),
-            }) as Box<dyn Element + Send>
+            }) as Box<dyn Transform + Send>
         })
     }
 

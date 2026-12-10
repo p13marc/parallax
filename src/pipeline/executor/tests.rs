@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::buffer::MemoryHandle;
+use crate::element::Transform;
 
 mod segment_tracker {
     use super::super::SegmentTracker;
@@ -424,9 +425,9 @@ fn hold_snapshot_reads_the_elements_before_start() {
         }
     }
     struct Forwarder;
-    impl crate::element::Element for Forwarder {
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-            Ok(Some(buffer))
+    impl Transform for Forwarder {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::single(buffer))
         }
         fn passthrough(&self) -> bool {
             true
@@ -466,9 +467,9 @@ fn a_passthrough_chain_accumulates_every_hop() {
     // links. The decoder's arena must cover every channel in the chain,
     // and the buffer each forwarder holds while it waits to send (#360).
     struct Forwarder;
-    impl crate::element::Element for Forwarder {
-        fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-            Ok(Some(buffer))
+    impl Transform for Forwarder {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::single(buffer))
         }
         fn passthrough(&self) -> bool {
             true

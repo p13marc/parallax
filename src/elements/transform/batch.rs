@@ -3,7 +3,7 @@
 //! Combine multiple buffers into one, or split one into many.
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use std::collections::VecDeque;
@@ -208,12 +208,12 @@ impl Batch {
     }
 }
 
-impl Element for Batch {
+impl Transform for Batch {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.buffers_received.fetch_add(1, Ordering::Relaxed);
 
         if self.batch_start.is_none() {
@@ -224,9 +224,9 @@ impl Element for Batch {
         self.pending.push(buffer);
 
         if self.should_flush() {
-            self.create_batch()
+            self.create_batch().map(Output::from)
         } else {
-            Ok(None)
+            Ok(Output::none())
         }
     }
 
@@ -338,29 +338,29 @@ impl Unbatch {
     }
 }
 
-impl Element for Unbatch {
+impl Transform for Unbatch {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // If we have pending chunks, return the next one
         if let Some(chunk) = self.pending_chunks.pop_front() {
             // Put the new buffer's chunks at the back
             let new_chunks = self.process_all(buffer)?;
             self.pending_chunks.extend(new_chunks);
-            return Ok(Some(chunk));
+            return Ok(Output::single(chunk));
         }
 
         // Process the buffer and return first chunk
         let mut chunks = self.process_all(buffer)?;
         if chunks.is_empty() {
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         let first = chunks.remove(0);
         self.pending_chunks.extend(chunks);
-        Ok(Some(first))
+        Ok(Output::single(first))
     }
 
     fn name(&self) -> &str {
@@ -408,19 +408,22 @@ mod tests {
         // First two don't produce output
         assert!(
             batch
-                .process(create_test_buffer(&[1], 0))
+                .transform(create_test_buffer(&[1], 0))
                 .unwrap()
                 .is_none()
         );
         assert!(
             batch
-                .process(create_test_buffer(&[2], 1))
+                .transform(create_test_buffer(&[2], 1))
                 .unwrap()
                 .is_none()
         );
 
         // Third produces batch
-        let result = batch.process(create_test_buffer(&[3], 2)).unwrap();
+        let result = batch
+            .transform(create_test_buffer(&[3], 2))
+            .unwrap()
+            .into_single();
         assert!(result.is_some());
         let buf = result.unwrap();
         assert_eq!(buf.as_bytes(), &[1, 2, 3]);
@@ -433,19 +436,22 @@ mod tests {
         // Small buffers accumulate
         assert!(
             batch
-                .process(create_test_buffer(&[1, 2], 0))
+                .transform(create_test_buffer(&[1, 2], 0))
                 .unwrap()
                 .is_none()
         );
         assert!(
             batch
-                .process(create_test_buffer(&[3, 4], 1))
+                .transform(create_test_buffer(&[3, 4], 1))
                 .unwrap()
                 .is_none()
         );
 
         // This one triggers flush
-        let result = batch.process(create_test_buffer(&[5], 2)).unwrap();
+        let result = batch
+            .transform(create_test_buffer(&[5], 2))
+            .unwrap()
+            .into_single();
         assert!(result.is_some());
         assert_eq!(result.unwrap().as_bytes(), &[1, 2, 3, 4, 5]);
     }
@@ -454,8 +460,14 @@ mod tests {
     fn test_batch_flush() {
         let mut batch = Batch::by_count(10);
 
-        batch.process(create_test_buffer(&[1, 2], 0)).unwrap();
-        batch.process(create_test_buffer(&[3, 4], 1)).unwrap();
+        batch
+            .transform(create_test_buffer(&[1, 2], 0))
+            .unwrap()
+            .into_single();
+        batch
+            .transform(create_test_buffer(&[3, 4], 1))
+            .unwrap()
+            .into_single();
 
         assert_eq!(batch.pending_count(), 2);
 
@@ -469,10 +481,22 @@ mod tests {
     fn test_batch_stats() {
         let mut batch = Batch::by_count(2);
 
-        batch.process(create_test_buffer(&[1], 0)).unwrap();
-        batch.process(create_test_buffer(&[2], 1)).unwrap();
-        batch.process(create_test_buffer(&[3], 2)).unwrap();
-        batch.process(create_test_buffer(&[4], 3)).unwrap();
+        batch
+            .transform(create_test_buffer(&[1], 0))
+            .unwrap()
+            .into_single();
+        batch
+            .transform(create_test_buffer(&[2], 1))
+            .unwrap()
+            .into_single();
+        batch
+            .transform(create_test_buffer(&[3], 2))
+            .unwrap()
+            .into_single();
+        batch
+            .transform(create_test_buffer(&[4], 3))
+            .unwrap()
+            .into_single();
 
         let stats = batch.stats();
         assert_eq!(stats.buffers_received, 4);
@@ -483,8 +507,14 @@ mod tests {
     fn test_batch_with_limits() {
         let mut batch = Batch::with_limits(10, 3); // 10 count OR 3 bytes
 
-        batch.process(create_test_buffer(&[1, 2], 0)).unwrap();
-        let result = batch.process(create_test_buffer(&[3], 1)).unwrap();
+        batch
+            .transform(create_test_buffer(&[1, 2], 0))
+            .unwrap()
+            .into_single();
+        let result = batch
+            .transform(create_test_buffer(&[3], 1))
+            .unwrap()
+            .into_single();
 
         // Size limit triggers before count
         assert!(result.is_some());
@@ -523,12 +553,12 @@ mod tests {
 
         // First call returns first chunk
         let buf = create_test_buffer(&[1, 2, 3, 4], 0);
-        let chunk1 = unbatch.process(buf).unwrap().unwrap();
+        let chunk1 = unbatch.transform(buf).unwrap().into_single().unwrap();
         assert_eq!(chunk1.as_bytes(), &[1, 2]);
 
         // Subsequent calls return pending chunks before processing new input
         let buf2 = create_test_buffer(&[5, 6], 1);
-        let chunk2 = unbatch.process(buf2).unwrap().unwrap();
+        let chunk2 = unbatch.transform(buf2).unwrap().into_single().unwrap();
         assert_eq!(chunk2.as_bytes(), &[3, 4]); // Still from first buffer
     }
 
@@ -553,7 +583,10 @@ mod tests {
         // Create individual buffers and batch them
         let mut batch = Batch::by_count(10); // Set high so we use flush
         for (i, chunk) in original_data.chunks(4).enumerate() {
-            batch.process(create_test_buffer(chunk, i as u64)).unwrap();
+            batch
+                .transform(create_test_buffer(chunk, i as u64))
+                .unwrap()
+                .into_single();
         }
         // Flush remaining to get the batch
         let batched = batch.flush().unwrap().unwrap();

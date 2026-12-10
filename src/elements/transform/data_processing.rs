@@ -9,7 +9,7 @@
 //! - [`BufferConcat`]: Concatenate buffer contents
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
@@ -90,19 +90,19 @@ impl Default for DuplicateFilter {
     }
 }
 
-impl Element for DuplicateFilter {
+impl Transform for DuplicateFilter {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let hash = Self::hash_buffer(buffer.as_bytes());
 
         if self.seen.contains(&hash) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         // Clear if at capacity
@@ -112,7 +112,7 @@ impl Element for DuplicateFilter {
 
         self.seen.insert(hash);
         self.passed.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -236,14 +236,14 @@ impl Default for RangeFilter {
     }
 }
 
-impl Element for RangeFilter {
+impl Transform for RangeFilter {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let size = buffer.len();
         let seq = buffer.metadata().sequence;
 
@@ -252,13 +252,13 @@ impl Element for RangeFilter {
             && size < min
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            return Ok(Output::none());
         }
         if let Some(max) = self.max_size
             && size > max
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         // Check sequence constraints
@@ -266,17 +266,17 @@ impl Element for RangeFilter {
             && seq < min
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            return Ok(Output::none());
         }
         if let Some(max) = self.max_sequence
             && seq > max
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         self.passed.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -352,14 +352,14 @@ impl RegexFilter {
     }
 }
 
-impl Element for RegexFilter {
+impl Transform for RegexFilter {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let data = buffer.as_bytes();
 
         // Try to interpret as UTF-8, fallback to lossy
@@ -370,10 +370,10 @@ impl Element for RegexFilter {
 
         if pass {
             self.passed.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(buffer))
+            Ok(Output::single(buffer))
         } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
+            Ok(Output::none())
         }
     }
 
@@ -455,14 +455,14 @@ impl MetadataExtract {
     }
 }
 
-impl Element for MetadataExtract {
+impl Transform for MetadataExtract {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let extracted = ExtractedMetadata {
             metadata: buffer.metadata().clone(),
             size: buffer.len(),
@@ -472,7 +472,7 @@ impl Element for MetadataExtract {
         let _ = self.sender.send(extracted);
         self.count.fetch_add(1, Ordering::Relaxed);
 
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -610,7 +610,7 @@ impl BufferSplit {
     }
 }
 
-impl Element for BufferSplit {
+impl Transform for BufferSplit {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
@@ -621,12 +621,12 @@ impl Element for BufferSplit {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // If we have pending outputs, return them first
         if !self.pending.is_empty() {
             let part = self.pending.remove(0);
             if part.is_empty() {
-                return Ok(None);
+                return Ok(Output::none());
             }
 
             let mut slot = self.output.acquire(part.len(), "buffersplit")?;
@@ -639,7 +639,7 @@ impl Element for BufferSplit {
             self.sequence_offset += 1;
 
             self.output_count.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(Buffer::new(handle, meta)));
+            return Ok(Output::single(Buffer::new(handle, meta)));
         }
 
         self.input_count.fetch_add(1, Ordering::Relaxed);
@@ -650,12 +650,12 @@ impl Element for BufferSplit {
 
         // Return first part
         if self.pending.is_empty() {
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         let part = self.pending.remove(0);
         if part.is_empty() && self.pending.is_empty() {
-            return Ok(None);
+            return Ok(Output::none());
         }
 
         let alloc_size = part.len().max(1);
@@ -671,7 +671,7 @@ impl Element for BufferSplit {
         self.sequence_offset += 1;
 
         self.output_count.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(Buffer::new(handle, meta)))
+        Ok(Output::single(Buffer::new(handle, meta)))
     }
 
     fn name(&self) -> &str {
@@ -793,12 +793,12 @@ impl BufferJoin {
     }
 }
 
-impl Element for BufferJoin {
+impl Transform for BufferJoin {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.input_count.fetch_add(1, Ordering::Relaxed);
 
         let data = buffer.as_bytes().to_vec();
@@ -809,10 +809,10 @@ impl Element for BufferJoin {
         if let Some(max) = self.max_count
             && self.pending.len() >= max
         {
-            return self.flush();
+            return self.flush().map(Output::from);
         }
 
-        Ok(None)
+        Ok(Output::none())
     }
 
     fn name(&self) -> &str {
@@ -930,12 +930,12 @@ impl Default for BufferConcat {
     }
 }
 
-impl Element for BufferConcat {
+impl Transform for BufferConcat {
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.input_count.fetch_add(1, Ordering::Relaxed);
 
         let data = buffer.as_bytes();
@@ -949,7 +949,7 @@ impl Element for BufferConcat {
             let result = self.flush();
             self.pending.extend_from_slice(data);
             self.pending_count = 1;
-            return result;
+            return result.map(Output::from);
         }
 
         self.pending.extend_from_slice(data);
@@ -959,16 +959,16 @@ impl Element for BufferConcat {
         if let Some(max) = self.max_count
             && self.pending_count >= max
         {
-            return self.flush();
+            return self.flush().map(Output::from);
         }
 
         if let Some(max) = self.max_size
             && self.pending.len() >= max
         {
-            return self.flush();
+            return self.flush().map(Output::from);
         }
 
-        Ok(None)
+        Ok(Output::none())
     }
 
     fn name(&self) -> &str {
@@ -1017,8 +1017,8 @@ mod tests {
         let buf1 = make_buffer(b"hello", 0);
         let buf2 = make_buffer(b"world", 1);
 
-        assert!(filter.process(buf1).unwrap().is_some());
-        assert!(filter.process(buf2).unwrap().is_some());
+        assert!(filter.transform(buf1).unwrap().into_single().is_some());
+        assert!(filter.transform(buf2).unwrap().into_single().is_some());
 
         let stats = filter.stats();
         assert_eq!(stats.passed, 2);
@@ -1032,8 +1032,8 @@ mod tests {
         let buf1 = make_buffer(b"hello", 0);
         let buf2 = make_buffer(b"hello", 1); // Same content
 
-        assert!(filter.process(buf1).unwrap().is_some());
-        assert!(filter.process(buf2).unwrap().is_none());
+        assert!(filter.transform(buf1).unwrap().into_single().is_some());
+        assert!(filter.transform(buf2).unwrap().is_none());
 
         let stats = filter.stats();
         assert_eq!(stats.passed, 1);
@@ -1050,9 +1050,9 @@ mod tests {
         let ok = make_buffer(b"abcd", 1);
         let large = make_buffer(b"abcdefgh", 2);
 
-        assert!(filter.process(small).unwrap().is_none());
-        assert!(filter.process(ok).unwrap().is_some());
-        assert!(filter.process(large).unwrap().is_none());
+        assert!(filter.transform(small).unwrap().is_none());
+        assert!(filter.transform(ok).unwrap().into_single().is_some());
+        assert!(filter.transform(large).unwrap().is_none());
     }
 
     #[test]
@@ -1063,9 +1063,9 @@ mod tests {
         let in_range = make_buffer(b"x", 7);
         let after = make_buffer(b"x", 15);
 
-        assert!(filter.process(before).unwrap().is_none());
-        assert!(filter.process(in_range).unwrap().is_some());
-        assert!(filter.process(after).unwrap().is_none());
+        assert!(filter.transform(before).unwrap().is_none());
+        assert!(filter.transform(in_range).unwrap().into_single().is_some());
+        assert!(filter.transform(after).unwrap().is_none());
     }
 
     // RegexFilter tests
@@ -1077,8 +1077,8 @@ mod tests {
         let matching = make_buffer(b"hello world", 0);
         let not_matching = make_buffer(b"goodbye world", 1);
 
-        assert!(filter.process(matching).unwrap().is_some());
-        assert!(filter.process(not_matching).unwrap().is_none());
+        assert!(filter.transform(matching).unwrap().into_single().is_some());
+        assert!(filter.transform(not_matching).unwrap().is_none());
     }
 
     #[test]
@@ -1088,8 +1088,8 @@ mod tests {
         let has_error = make_buffer(b"error occurred", 0);
         let no_error = make_buffer(b"all good", 1);
 
-        assert!(filter.process(has_error).unwrap().is_none());
-        assert!(filter.process(no_error).unwrap().is_some());
+        assert!(filter.transform(has_error).unwrap().is_none());
+        assert!(filter.transform(no_error).unwrap().into_single().is_some());
     }
 
     // BufferSplit tests
@@ -1125,9 +1125,13 @@ mod tests {
     fn test_buffer_join_with_count() {
         let mut joiner = BufferJoin::new(b",").with_count(3);
 
-        assert!(joiner.process(make_buffer(b"a", 0)).unwrap().is_none());
-        assert!(joiner.process(make_buffer(b"b", 1)).unwrap().is_none());
-        let result = joiner.process(make_buffer(b"c", 2)).unwrap().unwrap();
+        assert!(joiner.transform(make_buffer(b"a", 0)).unwrap().is_none());
+        assert!(joiner.transform(make_buffer(b"b", 1)).unwrap().is_none());
+        let result = joiner
+            .transform(make_buffer(b"c", 2))
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         assert_eq!(result.as_bytes(), b"a,b,c");
     }
@@ -1136,8 +1140,14 @@ mod tests {
     fn test_buffer_join_flush() {
         let mut joiner = BufferJoin::new(b"-");
 
-        joiner.process(make_buffer(b"x", 0)).unwrap();
-        joiner.process(make_buffer(b"y", 1)).unwrap();
+        joiner
+            .transform(make_buffer(b"x", 0))
+            .unwrap()
+            .into_single();
+        joiner
+            .transform(make_buffer(b"y", 1))
+            .unwrap()
+            .into_single();
 
         let result = joiner.flush().unwrap().unwrap();
         assert_eq!(result.as_bytes(), b"x-y");
@@ -1149,8 +1159,17 @@ mod tests {
     fn test_buffer_concat_by_count() {
         let mut concat = BufferConcat::new().with_max_count(2);
 
-        assert!(concat.process(make_buffer(b"hello", 0)).unwrap().is_none());
-        let result = concat.process(make_buffer(b"world", 1)).unwrap().unwrap();
+        assert!(
+            concat
+                .transform(make_buffer(b"hello", 0))
+                .unwrap()
+                .is_none()
+        );
+        let result = concat
+            .transform(make_buffer(b"world", 1))
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         assert_eq!(result.as_bytes(), b"helloworld");
     }
@@ -1159,10 +1178,20 @@ mod tests {
     fn test_buffer_concat_by_size() {
         let mut concat = BufferConcat::new().with_max_size(10);
 
-        concat.process(make_buffer(b"hello", 0)).unwrap();
-        concat.process(make_buffer(b"wor", 1)).unwrap();
+        concat
+            .transform(make_buffer(b"hello", 0))
+            .unwrap()
+            .into_single();
+        concat
+            .transform(make_buffer(b"wor", 1))
+            .unwrap()
+            .into_single();
         // Next one would exceed, so flush happens
-        let result = concat.process(make_buffer(b"12345", 2)).unwrap().unwrap();
+        let result = concat
+            .transform(make_buffer(b"12345", 2))
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         assert_eq!(result.as_bytes(), b"hellowor");
     }
@@ -1171,8 +1200,14 @@ mod tests {
     fn test_buffer_concat_flush() {
         let mut concat = BufferConcat::new();
 
-        concat.process(make_buffer(b"abc", 0)).unwrap();
-        concat.process(make_buffer(b"def", 1)).unwrap();
+        concat
+            .transform(make_buffer(b"abc", 0))
+            .unwrap()
+            .into_single();
+        concat
+            .transform(make_buffer(b"def", 1))
+            .unwrap()
+            .into_single();
 
         let result = concat.flush().unwrap().unwrap();
         assert_eq!(result.as_bytes(), b"abcdef");

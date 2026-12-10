@@ -4,7 +4,7 @@
 
 use crate::buffer::Buffer;
 use crate::clock::ClockTime;
-use crate::element::{Element, ExecutionHints};
+use crate::element::{ExecutionHints, Output, Transform};
 use crate::error::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -72,17 +72,17 @@ impl Default for SequenceNumber {
     }
 }
 
-impl Element for SequenceNumber {
+impl Transform for SequenceNumber {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, mut buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
         let seq = self.counter.fetch_add(self.increment, Ordering::SeqCst);
         buffer.metadata_mut().sequence = seq;
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -187,14 +187,14 @@ impl Timestamper {
     }
 }
 
-impl Element for Timestamper {
+impl Transform for Timestamper {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, mut buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
 
         match self.mode {
@@ -220,7 +220,7 @@ impl Element for Timestamper {
             }
         }
 
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -301,14 +301,14 @@ impl Default for MetadataInject {
     }
 }
 
-impl Element for MetadataInject {
+impl Transform for MetadataInject {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, mut buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
 
         let meta = buffer.metadata_mut();
@@ -323,7 +323,7 @@ impl Element for MetadataInject {
             meta.offset = Some(off);
         }
 
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -639,14 +639,14 @@ impl Default for TimestampDebug {
     }
 }
 
-impl Element for TimestampDebug {
+impl Transform for TimestampDebug {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         // Update stats and check for warnings
         let warning = self.update_stats(&buffer);
 
@@ -663,7 +663,7 @@ impl Element for TimestampDebug {
         }
 
         // Pass through unchanged
-        Ok(Some(buffer))
+        Ok(Output::single(buffer))
     }
 
     fn name(&self) -> &str {
@@ -697,9 +697,21 @@ mod tests {
     fn test_sequence_number_basic() {
         let mut seq = SequenceNumber::new();
 
-        let buf1 = seq.process(create_test_buffer(999)).unwrap().unwrap();
-        let buf2 = seq.process(create_test_buffer(888)).unwrap().unwrap();
-        let buf3 = seq.process(create_test_buffer(777)).unwrap().unwrap();
+        let buf1 = seq
+            .transform(create_test_buffer(999))
+            .unwrap()
+            .into_single()
+            .unwrap();
+        let buf2 = seq
+            .transform(create_test_buffer(888))
+            .unwrap()
+            .into_single()
+            .unwrap();
+        let buf3 = seq
+            .transform(create_test_buffer(777))
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         assert_eq!(buf1.metadata().sequence, 0);
         assert_eq!(buf2.metadata().sequence, 1);
@@ -710,7 +722,11 @@ mod tests {
     fn test_sequence_number_starting_at() {
         let mut seq = SequenceNumber::starting_at(100);
 
-        let buf = seq.process(create_test_buffer(0)).unwrap().unwrap();
+        let buf = seq
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single()
+            .unwrap();
         assert_eq!(buf.metadata().sequence, 100);
     }
 
@@ -718,8 +734,16 @@ mod tests {
     fn test_sequence_number_increment() {
         let mut seq = SequenceNumber::starting_at(0).with_increment(10);
 
-        let buf1 = seq.process(create_test_buffer(0)).unwrap().unwrap();
-        let buf2 = seq.process(create_test_buffer(0)).unwrap().unwrap();
+        let buf1 = seq
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single()
+            .unwrap();
+        let buf2 = seq
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         assert_eq!(buf1.metadata().sequence, 0);
         assert_eq!(buf2.metadata().sequence, 10);
@@ -729,8 +753,8 @@ mod tests {
     fn test_sequence_number_reset() {
         let mut seq = SequenceNumber::new();
 
-        seq.process(create_test_buffer(0)).unwrap();
-        seq.process(create_test_buffer(0)).unwrap();
+        seq.transform(create_test_buffer(0)).unwrap().into_single();
+        seq.transform(create_test_buffer(0)).unwrap().into_single();
         assert_eq!(seq.current(), 2);
 
         seq.reset(50);
@@ -747,7 +771,7 @@ mod tests {
         // Default pts is ZERO
         assert_eq!(buffer.metadata().pts, crate::clock::ClockTime::ZERO);
 
-        let result = ts.process(buffer).unwrap().unwrap();
+        let result = ts.transform(buffer).unwrap().into_single().unwrap();
         // After timestamping, pts should be non-zero (system time since epoch)
         assert!(result.metadata().pts.nanos() > 0);
         assert!(result.metadata().dts.nanos() > 0);
@@ -759,7 +783,11 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(10));
 
-        let result = ts.process(create_test_buffer(0)).unwrap().unwrap();
+        let result = ts
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single()
+            .unwrap();
         let pts = result.metadata().pts;
 
         // Should be at least 10ms
@@ -771,7 +799,7 @@ mod tests {
         let mut ts = Timestamper::new(TimestampMode::Preserve);
 
         let buffer = create_test_buffer(0);
-        let result = ts.process(buffer).unwrap().unwrap();
+        let result = ts.transform(buffer).unwrap().into_single().unwrap();
 
         // Should remain at default (ZERO, which is_none() == false, but value is 0)
         assert_eq!(result.metadata().pts, crate::clock::ClockTime::default());
@@ -781,8 +809,8 @@ mod tests {
     fn test_timestamper_buffer_count() {
         let mut ts = Timestamper::new(TimestampMode::SystemTime);
 
-        ts.process(create_test_buffer(0)).unwrap();
-        ts.process(create_test_buffer(1)).unwrap();
+        ts.transform(create_test_buffer(0)).unwrap().into_single();
+        ts.transform(create_test_buffer(1)).unwrap().into_single();
 
         assert_eq!(ts.buffer_count(), 2);
     }
@@ -796,7 +824,7 @@ mod tests {
         let buffer = create_test_buffer(0);
         assert_eq!(buffer.metadata().stream_id, 0); // Default is 0
 
-        let result = inject.process(buffer).unwrap().unwrap();
+        let result = inject.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.metadata().stream_id, 42);
     }
 
@@ -804,7 +832,11 @@ mod tests {
     fn test_metadata_inject_duration() {
         let mut inject = MetadataInject::new().with_duration(crate::clock::ClockTime::from_secs(5));
 
-        let result = inject.process(create_test_buffer(0)).unwrap().unwrap();
+        let result = inject
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single()
+            .unwrap();
         assert_eq!(
             result.metadata().duration,
             crate::clock::ClockTime::from_secs(5)
@@ -815,7 +847,11 @@ mod tests {
     fn test_metadata_inject_offset() {
         let mut inject = MetadataInject::new().with_offset(1000);
 
-        let result = inject.process(create_test_buffer(0)).unwrap().unwrap();
+        let result = inject
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single()
+            .unwrap();
         assert_eq!(result.metadata().offset, Some(1000));
     }
 
@@ -826,7 +862,11 @@ mod tests {
             .with_duration(crate::clock::ClockTime::from_millis(100))
             .with_offset(0);
 
-        let result = inject.process(create_test_buffer(0)).unwrap().unwrap();
+        let result = inject
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single()
+            .unwrap();
         assert_eq!(result.metadata().stream_id, 1);
         assert_eq!(
             result.metadata().duration,
@@ -839,8 +879,14 @@ mod tests {
     fn test_metadata_inject_count() {
         let mut inject = MetadataInject::new();
 
-        inject.process(create_test_buffer(0)).unwrap();
-        inject.process(create_test_buffer(1)).unwrap();
+        inject
+            .transform(create_test_buffer(0))
+            .unwrap()
+            .into_single();
+        inject
+            .transform(create_test_buffer(1))
+            .unwrap()
+            .into_single();
 
         assert_eq!(inject.buffer_count(), 2);
     }
@@ -861,7 +907,7 @@ mod tests {
         let mut debug = TimestampDebug::silent(); // Silent to avoid noise in tests
 
         let buf = create_timestamped_buffer(0, 1_000_000_000); // 1 second
-        let result = debug.process(buf).unwrap();
+        let result = debug.transform(buf).unwrap().into_single();
 
         assert!(result.is_some()); // Should pass through
         assert_eq!(debug.stats().buffer_count, 1);
@@ -872,14 +918,17 @@ mod tests {
         let mut debug = TimestampDebug::silent();
 
         debug
-            .process(create_timestamped_buffer(0, 100_000_000))
-            .unwrap(); // 100ms
+            .transform(create_timestamped_buffer(0, 100_000_000))
+            .unwrap()
+            .into_single(); // 100ms
         debug
-            .process(create_timestamped_buffer(1, 200_000_000))
-            .unwrap(); // 200ms
+            .transform(create_timestamped_buffer(1, 200_000_000))
+            .unwrap()
+            .into_single(); // 200ms
         debug
-            .process(create_timestamped_buffer(2, 150_000_000))
-            .unwrap(); // 150ms
+            .transform(create_timestamped_buffer(2, 150_000_000))
+            .unwrap()
+            .into_single(); // 150ms
 
         let stats = debug.stats();
         assert_eq!(stats.buffer_count, 3);
@@ -893,11 +942,13 @@ mod tests {
         let mut debug = TimestampDebug::silent();
 
         debug
-            .process(create_timestamped_buffer(0, 200_000_000))
-            .unwrap(); // 200ms
+            .transform(create_timestamped_buffer(0, 200_000_000))
+            .unwrap()
+            .into_single(); // 200ms
         debug
-            .process(create_timestamped_buffer(1, 100_000_000))
-            .unwrap(); // 100ms (backwards!)
+            .transform(create_timestamped_buffer(1, 100_000_000))
+            .unwrap()
+            .into_single(); // 100ms (backwards!)
 
         let stats = debug.stats();
         assert_eq!(stats.backwards_pts_count, 1);
@@ -915,7 +966,7 @@ mod tests {
         meta.pts = ClockTime::NONE;
         let buf = Buffer::new(handle, meta);
 
-        debug.process(buf).unwrap();
+        debug.transform(buf).unwrap().into_single();
 
         assert_eq!(debug.stats().missing_pts_count, 1);
     }
@@ -925,16 +976,22 @@ mod tests {
         let mut debug = TimestampDebug::silent();
 
         // 33ms intervals (30fps)
-        debug.process(create_timestamped_buffer(0, 0)).unwrap();
         debug
-            .process(create_timestamped_buffer(1, 33_000_000))
-            .unwrap();
+            .transform(create_timestamped_buffer(0, 0))
+            .unwrap()
+            .into_single();
         debug
-            .process(create_timestamped_buffer(2, 66_000_000))
-            .unwrap();
+            .transform(create_timestamped_buffer(1, 33_000_000))
+            .unwrap()
+            .into_single();
         debug
-            .process(create_timestamped_buffer(3, 99_000_000))
-            .unwrap();
+            .transform(create_timestamped_buffer(2, 66_000_000))
+            .unwrap()
+            .into_single();
+        debug
+            .transform(create_timestamped_buffer(3, 99_000_000))
+            .unwrap()
+            .into_single();
 
         let stats = debug.stats();
         // Average should be around 33ms
@@ -947,11 +1004,13 @@ mod tests {
         let mut debug = TimestampDebug::silent();
 
         debug
-            .process(create_timestamped_buffer(0, 100_000_000))
-            .unwrap();
+            .transform(create_timestamped_buffer(0, 100_000_000))
+            .unwrap()
+            .into_single();
         debug
-            .process(create_timestamped_buffer(1, 200_000_000))
-            .unwrap();
+            .transform(create_timestamped_buffer(1, 200_000_000))
+            .unwrap()
+            .into_single();
 
         assert_eq!(debug.stats().buffer_count, 2);
 

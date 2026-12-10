@@ -351,7 +351,7 @@ fn a_silent_track_is_left_out_at_the_end() {
 mod dash {
     use super::*;
     use parallax::converters::PixelFormat;
-    use parallax::element::{Element, Snk};
+    use parallax::element::{Snk, Transform};
     use parallax::elements::VideoTestSrc;
     use parallax::elements::codec::{H264Decoder, H264Encoder, H264EncoderConfig};
     use parallax::elements::streaming::{
@@ -445,12 +445,12 @@ mod dash {
             let mut decoder = H264Decoder::new().unwrap();
             let mut pictures = 0;
             for (_, sample) in &samples {
-                if let Some(picture) = decoder.process(sample.clone()).unwrap() {
+                if let Some(picture) = decoder.transform(sample.clone()).unwrap().into_single() {
                     assert_eq!(picture.metadata().video_dims(), Some((160, 120)));
                     pictures += 1;
                 }
             }
-            while let Some(picture) = decoder.flush().unwrap() {
+            for picture in decoder.flush().unwrap() {
                 assert_eq!(picture.metadata().video_dims(), Some((160, 120)));
                 pictures += 1;
             }

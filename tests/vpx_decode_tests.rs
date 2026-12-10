@@ -3,7 +3,7 @@
 
 #![cfg(all(feature = "vpx", feature = "mkv-demux"))]
 
-use parallax::element::{Demuxer, DemuxerProduce, Element};
+use parallax::element::{Demuxer, DemuxerProduce, Transform};
 use parallax::elements::demux::MkvDemux;
 use parallax::elements::{VpxCodec, VpxDecoder};
 use std::io::Cursor;
@@ -22,7 +22,7 @@ fn decode_fixture(webm: &[u8], codec: VpxCodec) -> Vec<(u64, (u32, u32), usize)>
             DemuxerProduce::Routed(routed) => {
                 for (_, buf) in routed {
                     let pts_ms = buf.metadata().pts.nanos() / 1_000_000;
-                    if let Some(out) = dec.process(buf).unwrap() {
+                    if let Some(out) = dec.transform(buf).unwrap().into_single() {
                         let dims = out.metadata().video_dims().map(|d| (d.0, d.1)).unwrap();
                         frames.push((pts_ms, dims, out.as_bytes().len()));
                     }
@@ -74,7 +74,7 @@ fn wrong_codec_errors() {
         match demux.produce().unwrap() {
             DemuxerProduce::Routed(routed) => {
                 for (_, buf) in routed {
-                    if dec.process(buf).is_err() {
+                    if dec.transform(buf).is_err() {
                         saw_error = true;
                     }
                 }
@@ -106,7 +106,7 @@ fn decode_buffers(webm: &[u8], codec: VpxCodec, external: bool) -> Vec<parallax:
         match demux.produce().unwrap() {
             DemuxerProduce::Routed(routed) => {
                 for (_, buf) in routed {
-                    if let Some(frame) = dec.process(buf).unwrap() {
+                    if let Some(frame) = dec.transform(buf).unwrap().into_single() {
                         out.push(frame);
                     }
                 }
@@ -217,7 +217,7 @@ fn frames_held_past_decode_are_not_overwritten_by_later_ones() {
 /// decoder silently falls back from on every frame.
 #[test]
 fn vp8_declares_cpu_only_because_libvpx_cannot_do_better() {
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::memory::MemoryType;
 
     let vp8 = VpxDecoder::vp8().unwrap();
@@ -291,7 +291,7 @@ fn releasing_each_frame_promptly_keeps_the_pool_small() {
         match demux.produce().unwrap() {
             DemuxerProduce::Routed(routed) => {
                 for (_, buf) in routed {
-                    if let Some(frame) = dec.process(buf).unwrap() {
+                    if let Some(frame) = dec.transform(buf).unwrap().into_single() {
                         assert_eq!(frame.memory_type(), MemoryType::External);
                         decoded += 1;
                         drop(frame); // the consumer is done with it

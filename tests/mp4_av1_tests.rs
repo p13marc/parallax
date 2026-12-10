@@ -96,7 +96,7 @@ fn opus_track_decodes() {
 #[cfg(feature = "av1-decode")]
 #[test]
 fn av1_track_decodes() {
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::Dav1dDecoder;
 
     let mut demux = open();
@@ -105,11 +105,11 @@ fn av1_track_decodes() {
 
     let mut out = Vec::new();
     while let Some(sample) = demux.read_sample(video_id).unwrap() {
-        if let Some(buf) = dec.process(sample.buffer).unwrap() {
+        if let Some(buf) = dec.transform(sample.buffer).unwrap().into_single() {
             out.push(buf);
         }
     }
-    while let Some(buf) = dec.flush().unwrap() {
+    for buf in dec.flush().unwrap() {
         out.push(buf);
     }
 
@@ -133,7 +133,7 @@ fn av1_track_decodes() {
 #[cfg(feature = "av1-decode")]
 #[test]
 fn dav1d_external_emission_matches_packed_path() {
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::Dav1dDecoder;
     use parallax::memory::MemoryType;
 
@@ -146,11 +146,11 @@ fn dav1d_external_emission_matches_packed_path() {
         }
         let mut out = Vec::new();
         while let Some(sample) = demux.read_sample(video_id).unwrap() {
-            if let Some(buf) = dec.process(sample.buffer).unwrap() {
+            if let Some(buf) = dec.transform(sample.buffer).unwrap().into_single() {
                 out.push(buf);
             }
         }
-        while let Some(buf) = dec.flush().unwrap() {
+        for buf in dec.flush().unwrap() {
             out.push(buf);
         }
         out
@@ -194,7 +194,7 @@ fn dav1d_external_emission_matches_packed_path() {
 #[cfg(feature = "av1-decode")]
 #[test]
 fn dav1d_releases_zero_copy_input_buffers() {
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::Dav1dDecoder;
 
     let mut demux = open();
@@ -204,9 +204,9 @@ fn dav1d_releases_zero_copy_input_buffers() {
     let mut held = Vec::new();
     while let Some(sample) = demux.read_sample(video_id).unwrap() {
         held.push(sample.buffer.clone());
-        let _ = dec.process(sample.buffer).unwrap();
+        let _ = dec.transform(sample.buffer).unwrap().into_single();
     }
-    while dec.flush().unwrap().is_some() {}
+    dec.flush().unwrap();
     drop(dec);
 
     for (i, buf) in held.iter().enumerate() {

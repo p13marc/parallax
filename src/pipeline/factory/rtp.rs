@@ -4,9 +4,7 @@ use super::ElementFactory;
 #[cfg(feature = "rtp")]
 use super::Props;
 #[cfg(feature = "rtp")]
-use crate::element::{
-    DynAsyncElement, ElementAdapter, SinkAdapter, SourceAdapter, TransformAdapter,
-};
+use crate::element::{DynAsyncElement, SinkAdapter, SourceAdapter, TransformAdapter};
 #[cfg(feature = "rtp")]
 use crate::error::Result;
 
@@ -92,17 +90,17 @@ fn depay(props: &Props, kind: Depay) -> Result<Box<DynAsyncElement<'static>>> {
     };
 
     Ok(match kind {
-        Depay::H264 => DynAsyncElement::new_box(ElementAdapter::new(RtpH264Depay::new())),
+        Depay::H264 => DynAsyncElement::new_box(TransformAdapter::new(RtpH264Depay::new())),
         Depay::H265 => {
             let mut d = RtpH265Depay::new();
             if let Some(donl) = props.get_bool("donl")? {
                 d = d.with_donl(donl);
             }
-            DynAsyncElement::new_box(ElementAdapter::new(d))
+            DynAsyncElement::new_box(TransformAdapter::new(d))
         }
-        Depay::Vp8 => DynAsyncElement::new_box(ElementAdapter::new(RtpVp8Depay::new())),
-        Depay::Vp9 => DynAsyncElement::new_box(ElementAdapter::new(RtpVp9Depay::new())),
-        Depay::Opus => DynAsyncElement::new_box(ElementAdapter::new(RtpOpusDepay::new())),
+        Depay::Vp8 => DynAsyncElement::new_box(TransformAdapter::new(RtpVp8Depay::new())),
+        Depay::Vp9 => DynAsyncElement::new_box(TransformAdapter::new(RtpVp9Depay::new())),
+        Depay::Opus => DynAsyncElement::new_box(TransformAdapter::new(RtpOpusDepay::new())),
     })
 }
 
@@ -159,7 +157,7 @@ fn create_rtpjitterbuffer(props: &Props) -> Result<Box<DynAsyncElement<'static>>
     if let Some(drop) = props.get_bool("drop-late")? {
         jb = jb.with_drop_late(drop);
     }
-    Ok(DynAsyncElement::new_box(ElementAdapter::new(jb)))
+    Ok(DynAsyncElement::new_box(TransformAdapter::new(jb)))
 }
 
 // ============================================================================

@@ -291,6 +291,25 @@ impl Output {
             _ => None,
         }
     }
+
+    /// Collect a one-buffer-at-a-time producer into one `Output`: `next` is
+    /// called until it answers `Ok(None)`.
+    ///
+    /// For a [`Transform::flush`], which is called once and returns
+    /// everything still held, written over state that gives up one buffer at
+    /// a time — a decoder's reorder queue, an encoder's lookahead:
+    ///
+    /// ```rust,ignore
+    /// fn flush(&mut self) -> Result<Output> {
+    ///     Output::drain(|| self.next_held_frame())
+    /// }
+    /// ```
+    ///
+    /// A producer that never answers `None` is cut off after 4096 buffers,
+    /// with an error in the log, rather than looping at end of stream.
+    pub fn drain(next: impl FnMut() -> Result<Option<Buffer>>) -> Result<Self> {
+        drain_flush(next)
+    }
 }
 
 // Ergonomic conversions
@@ -1502,6 +1521,74 @@ impl<T: Element> Transform for T {
 
     fn passthrough(&self) -> bool {
         Element::passthrough(self)
+    }
+}
+
+/// A transform whose type is not known where it is used — what a converter
+/// factory returns — is a transform.
+impl Transform for Box<dyn Transform + Send> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        (**self).transform(buffer)
+    }
+
+    fn flush(&mut self) -> Result<Output> {
+        (**self).flush()
+    }
+
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn input_caps(&self) -> Caps {
+        (**self).input_caps()
+    }
+
+    fn output_caps(&self) -> Caps {
+        (**self).output_caps()
+    }
+
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        (**self).input_media_caps()
+    }
+
+    fn output_media_caps(&self) -> ElementMediaCaps {
+        (**self).output_media_caps()
+    }
+
+    fn execution_hints(&self) -> ExecutionHints {
+        (**self).execution_hints()
+    }
+
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        (**self).handle_downstream_event(event)
+    }
+
+    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+        (**self).handle_upstream_event(event)
+    }
+
+    fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
+        (**self).set_output_budget(budget);
+    }
+
+    fn set_bus(&mut self, bus: crate::pipeline::bus::BusHandle) {
+        (**self).set_bus(bus);
+    }
+
+    fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
+        (**self).set_negotiated_memory(memory);
+    }
+
+    fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+        (**self).latency()
+    }
+
+    fn retained_buffers(&self) -> usize {
+        (**self).retained_buffers()
+    }
+
+    fn passthrough(&self) -> bool {
+        (**self).passthrough()
     }
 }
 
@@ -5004,8 +5091,8 @@ mod tests {
         assert!(!SendAsyncElementDyn::passthrough(&adapter));
     }
 
-    #[tokio::test]
-    async fn an_async_transform_that_overrides_no_hook_declares_nothing() {
+    #[test]
+    fn an_async_transform_that_overrides_no_hook_declares_nothing() {
         struct PlainAsync;
         impl AsyncTransform for PlainAsync {
             async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
@@ -5016,6 +5103,51 @@ mod tests {
         assert_eq!(SendAsyncElementDyn::latency(&adapter), None);
         assert_eq!(SendAsyncElementDyn::retained_buffers(&adapter), 0);
         assert!(!SendAsyncElementDyn::passthrough(&adapter));
+    }
+
+    /// A boxed transform is the transform: the forwarding impl leaves no
+    /// method of the trait to its default. Asked through the adapter, as the
+    /// executor would.
+    #[test]
+    fn a_boxed_transform_declares_what_the_transform_inside_does() {
+        struct Says;
+        impl Transform for Says {
+            fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+                Ok(Output::single(buffer))
+            }
+            fn name(&self) -> &str {
+                "says"
+            }
+            fn execution_hints(&self) -> ExecutionHints {
+                ExecutionHints::rt_safe()
+            }
+            fn retained_buffers(&self) -> usize {
+                5
+            }
+            fn passthrough(&self) -> bool {
+                true
+            }
+            fn latency(&self) -> Option<crate::pipeline::seek::LatencyRange> {
+                Some(Hooked::latency_range())
+            }
+            fn handle_downstream_event(&mut self, _event: Event) -> Option<Event> {
+                None
+            }
+        }
+
+        let boxed: Box<dyn Transform + Send> = Box::new(Says);
+        assert_eq!(boxed.name(), "says");
+        let mut adapter = TransformAdapter::new(boxed);
+        assert!(SendAsyncElementDyn::execution_hints(&adapter).is_rt_safe());
+        assert_eq!(SendAsyncElementDyn::retained_buffers(&adapter), 5);
+        assert!(SendAsyncElementDyn::passthrough(&adapter));
+        assert_eq!(
+            SendAsyncElementDyn::latency(&adapter),
+            Some(Hooked::latency_range())
+        );
+        assert!(
+            SendAsyncElementDyn::handle_downstream_event(&mut adapter, Event::FlushStart).is_none()
+        );
     }
 
     /// An `Element` handed to `add_transform` goes through the blanket

@@ -52,7 +52,7 @@ fn create_video_buffer(
 #[cfg(feature = "image-png")]
 mod png_tests {
     use super::*;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::codec::{PngDecoder, PngEncoder};
 
     /// Create a simple 2x2 RGB test image
@@ -95,7 +95,11 @@ mod png_tests {
             height,
             parallax::format::PixelFormat::Rgb24,
         );
-        let encoded = encoder.process(input_buffer).unwrap().unwrap();
+        let encoded = encoder
+            .transform(input_buffer)
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         // Verify PNG signature
         let encoded_data = encoded.as_bytes();
@@ -108,7 +112,7 @@ mod png_tests {
 
         // Decode the PNG
         let mut decoder = PngDecoder::new();
-        let decoded = decoder.process(encoded).unwrap().unwrap();
+        let decoded = decoder.transform(encoded).unwrap().into_single().unwrap();
 
         // Verify the decoded image matches original
         let decoded_data = decoded.as_bytes();
@@ -130,11 +134,15 @@ mod png_tests {
             height,
             parallax::format::PixelFormat::Gray8,
         );
-        let encoded = encoder.process(input_buffer).unwrap().unwrap();
+        let encoded = encoder
+            .transform(input_buffer)
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         // Decode the PNG
         let mut decoder = PngDecoder::new();
-        let decoded = decoder.process(encoded).unwrap().unwrap();
+        let decoded = decoder.transform(encoded).unwrap().into_single().unwrap();
 
         // Verify the decoded image matches original
         assert_eq!(decoded.as_bytes().len(), raw_image.len());
@@ -163,11 +171,15 @@ mod png_tests {
             height,
             parallax::format::PixelFormat::Rgba,
         );
-        let encoded = encoder.process(input_buffer).unwrap().unwrap();
+        let encoded = encoder
+            .transform(input_buffer)
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         // Decode the PNG
         let mut decoder = PngDecoder::new();
-        let decoded = decoder.process(encoded).unwrap().unwrap();
+        let decoded = decoder.transform(encoded).unwrap().into_single().unwrap();
 
         assert_eq!(decoded.as_bytes().len(), raw_image.len());
         assert_eq!(decoded.as_bytes(), raw_image.as_slice());
@@ -189,7 +201,11 @@ mod png_tests {
             height,
             parallax::format::PixelFormat::Rgb24,
         );
-        let encoded = encoder.process(input_buffer).unwrap().unwrap();
+        let encoded = encoder
+            .transform(input_buffer)
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         // PNG should provide some compression for this pattern
         let compressed_size = encoded.as_bytes().len();
@@ -210,7 +226,7 @@ mod png_tests {
         let invalid_buffer = create_test_buffer(b"not a valid png file");
 
         // Should return an error for invalid PNG data
-        let result = decoder.process(invalid_buffer);
+        let result = decoder.transform(invalid_buffer);
         assert!(result.is_err(), "Should fail on invalid PNG data");
     }
 
@@ -238,8 +254,12 @@ mod png_tests {
                 height,
                 parallax::format::PixelFormat::Rgb24,
             );
-            let encoded = encoder.process(input_buffer).unwrap().unwrap();
-            let decoded = decoder.process(encoded).unwrap().unwrap();
+            let encoded = encoder
+                .transform(input_buffer)
+                .unwrap()
+                .into_single()
+                .unwrap();
+            let decoded = decoder.transform(encoded).unwrap().into_single().unwrap();
 
             assert_eq!(
                 decoded.as_bytes(),
@@ -258,7 +278,7 @@ mod png_tests {
 #[cfg(feature = "image-jpeg")]
 mod jpeg_tests {
     use super::*;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::codec::JpegDecoder;
 
     #[test]
@@ -272,7 +292,7 @@ mod jpeg_tests {
         let mut decoder = JpegDecoder::new();
         let input = create_test_buffer(b"not a jpeg file");
 
-        let result = decoder.process(input);
+        let result = decoder.transform(input);
         assert!(result.is_err(), "Should fail on invalid JPEG");
     }
 
@@ -282,7 +302,7 @@ mod jpeg_tests {
         // Just a JPEG marker, truncated
         let input = create_test_buffer(&[0xFF, 0xD8, 0xFF, 0xE0]);
 
-        let result = decoder.process(input);
+        let result = decoder.transform(input);
         assert!(result.is_err(), "Should fail on truncated JPEG");
     }
 
@@ -291,7 +311,7 @@ mod jpeg_tests {
         let mut decoder = JpegDecoder::new();
         let input = create_test_buffer(&[0u8; 10]);
 
-        let result = decoder.process(input);
+        let result = decoder.transform(input);
         assert!(result.is_err(), "Should fail on empty/invalid data");
     }
 }
@@ -369,7 +389,7 @@ mod audio_tests {
 #[cfg(feature = "av1-encode")]
 mod av1_encode_tests {
     use super::*;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::codec::{Rav1eConfig, Rav1eEncoder};
 
     fn create_yuv420_frame(width: usize, height: usize) -> Vec<u8> {
@@ -418,7 +438,7 @@ mod av1_encode_tests {
         let input = create_video_buffer(&frame_data, 0, 0, parallax::format::PixelFormat::I420);
 
         assert!(
-            encoder.process(input).is_err(),
+            encoder.transform(input).is_err(),
             "Should fail with zero dimensions"
         );
     }
@@ -431,7 +451,7 @@ mod av1_encode_tests {
 
         let frame_data = create_yuv420_frame(64, 64);
         let err = encoder
-            .process(create_test_buffer(&frame_data))
+            .transform(create_test_buffer(&frame_data))
             .expect_err("a frame without dimensions must be rejected");
         assert!(
             err.to_string().contains("no video dimensions"),
@@ -458,7 +478,7 @@ mod av1_encode_tests {
         );
 
         // First frame may not produce immediate output (encoder buffering)
-        let result = encoder.process(input);
+        let result = encoder.transform(input);
         assert!(result.is_ok(), "Should process frame without error");
     }
 }
@@ -470,7 +490,7 @@ mod av1_encode_tests {
 #[cfg(feature = "image-png")]
 mod integration_tests {
     use super::*;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::codec::{PngDecoder, PngEncoder};
 
     #[test]
@@ -499,10 +519,10 @@ mod integration_tests {
             height,
             parallax::format::PixelFormat::Rgb24,
         );
-        let encoded = encoder.process(input).unwrap().unwrap();
+        let encoded = encoder.transform(input).unwrap().into_single().unwrap();
 
         // Process through decoder
-        let decoded = decoder.process(encoded).unwrap().unwrap();
+        let decoded = decoder.transform(encoded).unwrap().into_single().unwrap();
 
         // Verify round-trip
         assert_eq!(decoded.as_bytes(), raw_data.as_slice());
@@ -531,8 +551,8 @@ mod integration_tests {
                 height,
                 parallax::format::PixelFormat::Rgb24,
             );
-            let encoded = encoder.process(input).unwrap().unwrap();
-            let decoded = decoder.process(encoded).unwrap().unwrap();
+            let encoded = encoder.transform(input).unwrap().into_single().unwrap();
+            let decoded = decoder.transform(encoded).unwrap().into_single().unwrap();
 
             assert_eq!(
                 decoded.as_bytes(),
@@ -562,7 +582,7 @@ mod integration_tests {
 #[cfg(feature = "image-jpeg")]
 mod geometry_in_metadata {
     use super::*;
-    use parallax::element::Element;
+    use parallax::element::Transform;
     use parallax::elements::codec::{JpegDecoder, JpegEncoder};
     use parallax::elements::transform::VideoScale;
     use parallax::format::PixelFormat;
@@ -601,11 +621,15 @@ mod geometry_in_metadata {
             SRC_H,
             PixelFormat::Rgb24,
         );
-        let jpeg = jpeg_encoder.process(source).unwrap().unwrap();
+        let jpeg = jpeg_encoder
+            .transform(source)
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         // Decode -> the decoder stamps 32x16 Rgb24.
         let mut decoder = JpegDecoder::new();
-        let decoded = decoder.process(jpeg).unwrap().unwrap();
+        let decoded = decoder.transform(jpeg).unwrap().into_single().unwrap();
         assert_eq!(decoded.metadata().video_dims(), Some((SRC_W, SRC_H)));
         assert_eq!(
             decoded.metadata().video_pixel_format(),
@@ -616,7 +640,7 @@ mod geometry_in_metadata {
         // Scale to half size, in RGB, with no colourspace round-trip.
         let mut scaler = VideoScale::new();
         scaler.control().set_target(SRC_W / 2, SRC_H / 2);
-        let scaled = scaler.process(decoded).unwrap().unwrap();
+        let scaled = scaler.transform(decoded).unwrap().into_single().unwrap();
 
         assert_eq!(scaled.metadata().video_dims(), Some((16, 8)));
         assert_eq!(
@@ -629,10 +653,14 @@ mod geometry_in_metadata {
         // Re-encode. The encoder takes 16x8 from the buffer — it was never told a
         // size, so it cannot be encoding a stale one.
         let mut preview_encoder = JpegEncoder::new().with_quality(75);
-        let preview = preview_encoder.process(scaled).unwrap().unwrap();
+        let preview = preview_encoder
+            .transform(scaled)
+            .unwrap()
+            .into_single()
+            .unwrap();
 
         let mut check = JpegDecoder::new();
-        let final_frame = check.process(preview).unwrap().unwrap();
+        let final_frame = check.transform(preview).unwrap().into_single().unwrap();
         assert_eq!(
             final_frame.metadata().video_dims(),
             Some((16, 8)),
@@ -660,8 +688,8 @@ mod geometry_in_metadata {
 
         for (w, h) in [(32u32, 16u32), (16, 8), (48, 24)] {
             let raw = create_video_buffer(&rgb_gradient(w, h), w, h, PixelFormat::Rgb24);
-            let jpeg = encoder.process(raw).unwrap().unwrap();
-            let decoded = decoder.process(jpeg).unwrap().unwrap();
+            let jpeg = encoder.transform(raw).unwrap().into_single().unwrap();
+            let decoded = decoder.transform(jpeg).unwrap().into_single().unwrap();
 
             assert_eq!(
                 decoded.metadata().video_dims(),
@@ -678,7 +706,7 @@ mod geometry_in_metadata {
     fn an_image_encoder_rejects_yuv_input() {
         let yuv = create_video_buffer(&vec![128u8; 16 * 16 * 3 / 2], 16, 16, PixelFormat::I420);
 
-        let err = JpegEncoder::new().process(yuv).unwrap_err().to_string();
+        let err = JpegEncoder::new().transform(yuv).unwrap_err().to_string();
         assert!(
             err.contains("I420"),
             "the error must name the format: {err}"
@@ -695,7 +723,7 @@ mod geometry_in_metadata {
     fn an_image_encoder_without_geometry_errors() {
         let bare = create_test_buffer(&[0u8; 768]);
 
-        let err = JpegEncoder::new().process(bare).unwrap_err().to_string();
+        let err = JpegEncoder::new().transform(bare).unwrap_err().to_string();
         assert!(
             err.contains("no video dimensions"),
             "unhelpful error: {err}"

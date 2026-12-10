@@ -3,7 +3,7 @@
 //! Elements for slicing, trimming, and manipulating buffer contents.
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::Element;
+use crate::element::{Output, Transform};
 use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,7 +68,7 @@ impl BufferTrim {
     }
 }
 
-impl Element for BufferTrim {
+impl Transform for BufferTrim {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
@@ -79,11 +79,11 @@ impl Element for BufferTrim {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
 
         if buffer.len() <= self.max_size {
-            return Ok(Some(buffer));
+            return Ok(Output::single(buffer));
         }
 
         // Need to trim - create a new buffer with truncated data
@@ -101,7 +101,7 @@ impl Element for BufferTrim {
         let handle = MemoryHandle::with_len(slot, self.max_size);
         let new_buffer = Buffer::new(handle, buffer.metadata().clone());
 
-        Ok(Some(new_buffer))
+        Ok(Output::single(new_buffer))
     }
 
     fn name(&self) -> &str {
@@ -201,7 +201,7 @@ impl BufferSlice {
     }
 }
 
-impl Element for BufferSlice {
+impl Transform for BufferSlice {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
@@ -212,7 +212,7 @@ impl Element for BufferSlice {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
 
         let buf_len = buffer.len();
@@ -220,19 +220,22 @@ impl Element for BufferSlice {
         // Handle offset beyond buffer length
         if self.offset >= buf_len {
             if self.skip_short {
-                return Ok(None);
+                return Ok(Output::none());
             }
             // Return empty buffer (allocate minimum 1 byte)
             let slot = self.output.acquire(0, "bufferslice")?;
             let handle = MemoryHandle::with_len(slot, 0);
-            return Ok(Some(Buffer::new(handle, buffer.metadata().clone())));
+            return Ok(Output::single(Buffer::new(
+                handle,
+                buffer.metadata().clone(),
+            )));
         }
 
         let available = buf_len - self.offset;
         let slice_len = match self.length {
             Some(len) => {
                 if self.skip_short && available < len {
-                    return Ok(None);
+                    return Ok(Output::none());
                 }
                 len.min(available)
             }
@@ -242,7 +245,10 @@ impl Element for BufferSlice {
         if slice_len == 0 {
             let slot = self.output.acquire(0, "bufferslice")?;
             let handle = MemoryHandle::with_len(slot, 0);
-            return Ok(Some(Buffer::new(handle, buffer.metadata().clone())));
+            return Ok(Output::single(Buffer::new(
+                handle,
+                buffer.metadata().clone(),
+            )));
         }
 
         let mut slot = self.output.acquire(slice_len, "bufferslice")?;
@@ -259,7 +265,7 @@ impl Element for BufferSlice {
             metadata.offset = Some(off + self.offset as u64);
         }
 
-        Ok(Some(Buffer::new(handle, metadata)))
+        Ok(Output::single(Buffer::new(handle, metadata)))
     }
 
     fn name(&self) -> &str {
@@ -326,7 +332,7 @@ impl BufferPad {
     }
 }
 
-impl Element for BufferPad {
+impl Transform for BufferPad {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
@@ -337,11 +343,11 @@ impl Element for BufferPad {
         self.output.set_budget(budget);
     }
 
-    fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
 
         if buffer.len() >= self.min_size {
-            return Ok(Some(buffer));
+            return Ok(Output::single(buffer));
         }
 
         self.padded_count.fetch_add(1, Ordering::Relaxed);
@@ -359,7 +365,10 @@ impl Element for BufferPad {
         }
 
         let handle = MemoryHandle::with_len(slot, self.min_size);
-        Ok(Some(Buffer::new(handle, buffer.metadata().clone())))
+        Ok(Output::single(Buffer::new(
+            handle,
+            buffer.metadata().clone(),
+        )))
     }
 
     fn name(&self) -> &str {
@@ -405,7 +414,7 @@ mod tests {
         let mut trim = BufferTrim::new(100);
         let buffer = create_test_buffer(&[1, 2, 3, 4, 5], 0);
 
-        let result = trim.process(buffer).unwrap().unwrap();
+        let result = trim.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.len(), 5);
         assert_eq!(result.as_bytes(), &[1, 2, 3, 4, 5]);
     }
@@ -415,7 +424,7 @@ mod tests {
         let mut trim = BufferTrim::new(3);
         let buffer = create_test_buffer(&[1, 2, 3, 4, 5], 0);
 
-        let result = trim.process(buffer).unwrap().unwrap();
+        let result = trim.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(result.as_bytes(), &[1, 2, 3]);
     }
@@ -424,9 +433,15 @@ mod tests {
     fn test_buffer_trim_stats() {
         let mut trim = BufferTrim::new(2);
 
-        trim.process(create_test_buffer(&[1, 2, 3, 4], 0)).unwrap();
-        trim.process(create_test_buffer(&[1], 1)).unwrap();
-        trim.process(create_test_buffer(&[1, 2, 3], 2)).unwrap();
+        trim.transform(create_test_buffer(&[1, 2, 3, 4], 0))
+            .unwrap()
+            .into_single();
+        trim.transform(create_test_buffer(&[1], 1))
+            .unwrap()
+            .into_single();
+        trim.transform(create_test_buffer(&[1, 2, 3], 2))
+            .unwrap()
+            .into_single();
 
         let stats = trim.stats();
         assert_eq!(stats.buffer_count, 3);
@@ -441,7 +456,7 @@ mod tests {
         let mut slice = BufferSlice::new(1, 3);
         let buffer = create_test_buffer(&[1, 2, 3, 4, 5], 0);
 
-        let result = slice.process(buffer).unwrap().unwrap();
+        let result = slice.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(result.as_bytes(), &[2, 3, 4]);
     }
@@ -451,7 +466,7 @@ mod tests {
         let mut slice = BufferSlice::from_offset(2);
         let buffer = create_test_buffer(&[1, 2, 3, 4, 5], 0);
 
-        let result = slice.process(buffer).unwrap().unwrap();
+        let result = slice.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(result.as_bytes(), &[3, 4, 5]);
     }
@@ -461,7 +476,7 @@ mod tests {
         let mut slice = BufferSlice::new(3, 10);
         let buffer = create_test_buffer(&[1, 2, 3, 4, 5], 0);
 
-        let result = slice.process(buffer).unwrap().unwrap();
+        let result = slice.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.len(), 2); // Only 2 bytes available
         assert_eq!(result.as_bytes(), &[4, 5]);
     }
@@ -471,7 +486,7 @@ mod tests {
         let mut slice = BufferSlice::new(0, 10).skip_short(true);
         let buffer = create_test_buffer(&[1, 2, 3], 0);
 
-        let result = slice.process(buffer).unwrap();
+        let result = slice.transform(buffer).unwrap().into_single();
         assert!(result.is_none());
     }
 
@@ -480,7 +495,7 @@ mod tests {
         let mut slice = BufferSlice::new(100, 5);
         let buffer = create_test_buffer(&[1, 2, 3], 0);
 
-        let result = slice.process(buffer).unwrap().unwrap();
+        let result = slice.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.len(), 0);
     }
 
@@ -491,7 +506,7 @@ mod tests {
         let mut pad = BufferPad::with_zeros(3);
         let buffer = create_test_buffer(&[1, 2, 3, 4, 5], 0);
 
-        let result = pad.process(buffer).unwrap().unwrap();
+        let result = pad.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.len(), 5);
         assert_eq!(result.as_bytes(), &[1, 2, 3, 4, 5]);
     }
@@ -501,7 +516,7 @@ mod tests {
         let mut pad = BufferPad::with_zeros(5);
         let buffer = create_test_buffer(&[1, 2, 3], 0);
 
-        let result = pad.process(buffer).unwrap().unwrap();
+        let result = pad.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.len(), 5);
         assert_eq!(result.as_bytes(), &[1, 2, 3, 0, 0]);
     }
@@ -511,7 +526,7 @@ mod tests {
         let mut pad = BufferPad::new(5, 0xFF);
         let buffer = create_test_buffer(&[1, 2], 0);
 
-        let result = pad.process(buffer).unwrap().unwrap();
+        let result = pad.transform(buffer).unwrap().into_single().unwrap();
         assert_eq!(result.as_bytes(), &[1, 2, 0xFF, 0xFF, 0xFF]);
     }
 
@@ -519,8 +534,12 @@ mod tests {
     fn test_buffer_pad_stats() {
         let mut pad = BufferPad::with_zeros(3);
 
-        pad.process(create_test_buffer(&[1, 2], 0)).unwrap();
-        pad.process(create_test_buffer(&[1, 2, 3, 4], 1)).unwrap();
+        pad.transform(create_test_buffer(&[1, 2], 0))
+            .unwrap()
+            .into_single();
+        pad.transform(create_test_buffer(&[1, 2, 3, 4], 1))
+            .unwrap()
+            .into_single();
 
         let stats = pad.stats();
         assert_eq!(stats.buffer_count, 2);
