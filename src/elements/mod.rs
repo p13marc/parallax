@@ -104,7 +104,8 @@ pub use network::{UnixMode, UnixSink, UnixSrc};
 #[cfg(feature = "http")]
 pub use network::{
     BodyChunk, HttpCacheSrc, HttpCacheSrcBuilder, HttpClient, HttpClientBuilder, HttpMethod,
-    HttpRequest, HttpResponse, HttpSink, HttpSinkStats, HttpSrc, HttpSrcBuilder, redact_url,
+    HttpReader, HttpReaderBuilder, HttpRequest, HttpResponse, HttpSink, HttpSinkStats, HttpSrc,
+    HttpSrcBuilder, redact_url,
 };
 
 #[cfg(feature = "websocket")]

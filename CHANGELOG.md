@@ -10,6 +10,20 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: `HttpReader` — a file on a web server as `Read + Seek` (#327)
+
+`elements::HttpReader` (feature `http`) reads a remote file the way the
+file demuxers read a local one, so `Mp4Demux::new(BufReader::new(reader),
+len)` and `MkvDemux::new(..)` work on an address. A thread of its own
+downloads into a sparse cache file; a read far from the download moves it
+with a `Range` request, a read of what was already fetched costs nothing,
+and the download stays 32 MiB in front of the reader. `open` and `read`
+block (declared to a multi-threaded tokio runtime with `block_in_place`).
+
+- A dropped or silent connection is resumed where it stopped.
+- A server without `Range` is read front to back; one that does not state
+  the file's length is refused at `open`.
+
 ### Changed: a pad negotiates with its own formats (#481)
 
 Every pad of a demuxer or a muxer used to negotiate with the node's one

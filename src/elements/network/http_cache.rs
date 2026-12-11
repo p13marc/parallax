@@ -259,7 +259,7 @@ impl HttpCacheSrc {
 
 /// An unlinked temp file: reachable only through the returned handle, so the
 /// kernel reclaims it when the element drops (Linux-only crate).
-fn scratch_file() -> Result<File> {
+pub(super) fn scratch_file() -> Result<File> {
     use std::sync::atomic::AtomicU64;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(

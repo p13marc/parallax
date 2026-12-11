@@ -22,6 +22,8 @@ pub(crate) mod http;
 mod http_cache;
 #[cfg(feature = "http")]
 pub(crate) mod http_client;
+#[cfg(feature = "http")]
+mod http_reader;
 
 #[cfg(feature = "websocket")]
 mod websocket;
@@ -56,6 +58,8 @@ pub use http_cache::{HttpCacheSrc, HttpCacheSrcBuilder};
 pub use http_client::{
     BodyChunk, HttpClient, HttpClientBuilder, HttpRequest, HttpResponse, redact_url,
 };
+#[cfg(feature = "http")]
+pub use http_reader::{HttpReader, HttpReaderBuilder};
 
 // WebSocket (feature-gated)
 #[cfg(feature = "websocket")]
