@@ -81,10 +81,31 @@ pub enum Mp4Codec {
     /// E-AC-3 / Dolby Digital Plus (`ec-3` sample entry, recovered by the
     /// stsd scan).
     Eac3,
-    /// TTML/TTXT subtitles.
+    /// 3GPP timed text (`tx3g`, what ffmpeg calls `mov_text`).
     Ttxt,
     /// Unknown codec.
     Unknown,
+}
+
+/// What one step through a track's samples came to.
+enum Step<U> {
+    Sample(Mp4Sample<U>),
+    /// A text sample with no text: nothing to hand on, and not the end.
+    Empty,
+    End,
+}
+
+/// The text of a `tx3g` sample (3GPP TS 26.245): a 16-bit length, that many
+/// bytes of UTF-8, then style boxes this tree does not read. `None` for an
+/// empty sample and for UTF-16, which a byte-order mark announces.
+pub fn tx3g_text(sample: &[u8]) -> Option<&[u8]> {
+    let (prefix, rest) = sample.split_first_chunk::<2>()?;
+    let len = usize::from(u16::from_be_bytes(*prefix)).min(rest.len());
+    let text = &rest[..len];
+    if text.is_empty() || text.starts_with(&[0xFE, 0xFF]) || text.starts_with(&[0xFF, 0xFE]) {
+        return None;
+    }
+    Some(text)
 }
 
 impl Mp4Codec {
@@ -95,6 +116,12 @@ impl Mp4Codec {
         self.video_codec()
             .map(crate::format::MediaFormat::Video)
             .or_else(|| self.audio_codec().map(crate::format::MediaFormat::Audio))
+            // A `tx3g` sample leaves this reader as its text alone.
+            .or_else(|| {
+                (*self == Mp4Codec::Ttxt).then_some(crate::format::MediaFormat::Text(
+                    crate::format::TextCodec::Utf8,
+                ))
+            })
     }
 
     /// The pipeline's video codec for this track, if it is video (#238).
@@ -1088,6 +1115,14 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
             .map(|t| t.id)
     }
 
+    /// The text subtitle tracks (`tx3g`), in file order.
+    pub fn subtitle_track_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.tracks
+            .iter()
+            .filter(|t| t.track_type == Mp4TrackType::Subtitle && t.codec == Mp4Codec::Ttxt)
+            .map(|t| t.id)
+    }
+
     /// Get track information by ID.
     pub fn track(&self, track_id: u32) -> Option<&Mp4Track> {
         self.tracks.iter().find(|t| t.id == track_id)
@@ -1274,6 +1309,18 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
     ///
     /// Returns an error if the track doesn't exist or sample reading fails.
     pub fn read_sample(&mut self, track_id: u32) -> Result<Option<Mp4Sample<S::Unit>>> {
+        loop {
+            match self.read_next(track_id)? {
+                Step::Sample(sample) => return Ok(Some(sample)),
+                Step::End => return Ok(None),
+                // A text sample with nothing in it: the next one.
+                Step::Empty => {}
+            }
+        }
+    }
+
+    /// One step through `track_id`'s samples.
+    fn read_next(&mut self, track_id: u32) -> Result<Step<S::Unit>> {
         // Plain-Copy per-track state only — cloning the whole Mp4Track
         // re-allocated its config Vecs on every sample (#144).
         let (sample_count, timescale, codec, track_type, adts_fields) = {
@@ -1292,7 +1339,7 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         let sample_index = *self.sample_indices.get(&track_id).unwrap_or(&1);
 
         if sample_index > sample_count {
-            return Ok(None); // No more samples
+            return Ok(Step::End); // No more samples
         }
 
         // Where the sample is and what it is, and then its bytes into the
@@ -1311,9 +1358,19 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                     .get(&track_id)
                     .ok_or_else(|| Error::Config(format!("Track {} not found", track_id)))?;
                 let Some(at) = cursor.locate(tables, sample_index)? else {
-                    return Ok(None);
+                    return Ok(Step::End);
                 };
-                let handle = self.slot_from_file(track_id, &at, adts)?;
+                let handle = if codec == Mp4Codec::Ttxt {
+                    match self.text_from_file(track_id, &at)? {
+                        Some(handle) => handle,
+                        None => {
+                            self.sample_indices.insert(track_id, sample_index + 1);
+                            return Ok(Step::Empty);
+                        }
+                    }
+                } else {
+                    self.slot_from_file(track_id, &at, adts)?
+                };
                 (
                     SampleFacts {
                         start_time: at.start_time,
@@ -1332,9 +1389,20 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                     .read_sample(track_id, sample_index)
                     .map_err(|e| Error::Config(format!("Failed to read sample: {}", e)))?;
                 let Some(sample) = sample else {
-                    return Ok(None);
+                    return Ok(Step::End);
                 };
-                let handle = self.slot_from_bytes(track_id, &sample.bytes, sample.is_sync, adts)?;
+                let bytes: &[u8] = if codec == Mp4Codec::Ttxt {
+                    match tx3g_text(&sample.bytes) {
+                        Some(text) => text,
+                        None => {
+                            self.sample_indices.insert(track_id, sample_index + 1);
+                            return Ok(Step::Empty);
+                        }
+                    }
+                } else {
+                    &sample.bytes
+                };
+                let handle = self.slot_from_bytes(track_id, bytes, sample.is_sync, adts)?;
                 (
                     SampleFacts {
                         start_time: sample.start_time,
@@ -1379,7 +1447,7 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         // Advance to next sample
         self.sample_indices.insert(track_id, sample_index + 1);
 
-        Ok(Some(Mp4Sample {
+        Ok(Step::Sample(Mp4Sample {
             buffer,
             track_id,
             pts_ns,
@@ -1388,6 +1456,47 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
             is_keyframe: sample.is_sync,
             sample_index,
         }))
+    }
+
+    /// A `tx3g` sample still in the file, as the text it carries: read
+    /// without its length prefix and without the style boxes after it.
+    /// `None` for a sample with no text — how the format clears the screen,
+    /// which a cue's own duration already does here.
+    fn text_from_file(
+        &mut self,
+        track_id: u32,
+        at: &self::samples::Located,
+    ) -> Result<Option<(S::Run, usize)>> {
+        let failed = |e: std::io::Error| Error::Config(format!("Failed to read sample: {e}"));
+        if at
+            .offset
+            .checked_add(u64::from(at.size))
+            .is_none_or(|end| end > self.file_len)
+        {
+            return Err(Error::Config(format!(
+                "MP4 track {track_id}: a text sample of {} bytes at {} lies outside the file \
+                 ({} bytes)",
+                at.size, at.offset, self.file_len
+            )));
+        }
+        if at.size < 2 {
+            return Ok(None);
+        }
+        let mut prefix = [0u8; 2];
+        self.file.read_at(at.offset, &mut prefix).map_err(failed)?;
+        let len = usize::from(u16::from_be_bytes(prefix)).min(at.size as usize - 2);
+        if len == 0 {
+            return Ok(None);
+        }
+        let mut slot = self.store.acquire(len)?.ok_or(Error::PoolExhausted)?;
+        let out = &mut S::bytes(&mut slot)[..len];
+        self.file.read_at(at.offset + 2, out).map_err(failed)?;
+        // UTF-16 is allowed by the format (a byte-order mark says so) and
+        // written by nothing in use; it is not text this tree can show.
+        if out.starts_with(&[0xFE, 0xFF]) || out.starts_with(&[0xFF, 0xFE]) {
+            return Ok(None);
+        }
+        Ok(Some((self.store.seal(slot, len), len)))
     }
 
     /// A sample's bytes, held in memory, as the buffer they leave in: a
@@ -1575,6 +1684,11 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                 }
             } else if let Some(codec) = track.codec.audio_codec() {
                 metadata.format = Some(crate::format::MediaFormat::Audio(codec));
+            } else if track.codec == Mp4Codec::Ttxt {
+                // One cue per buffer, its times the sample's (#327).
+                metadata.format = Some(crate::format::MediaFormat::Text(
+                    crate::format::TextCodec::Utf8,
+                ));
             }
         }
 
@@ -1612,6 +1726,23 @@ impl<R: Read + Seek, S: UnitStore> std::fmt::Debug for Mp4Demux<R, S> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_tx3g_sample_is_its_text() {
+        // Length, text, then a style box that is not text.
+        let mut sample = vec![0x00, 0x05];
+        sample.extend_from_slice(b"Hello");
+        sample.extend_from_slice(&[0, 0, 0, 12, b's', b't', b'y', b'l', 0, 0, 0, 0]);
+        assert_eq!(tx3g_text(&sample), Some(&b"Hello"[..]));
+        // An empty sample clears the screen; it is not a cue.
+        assert_eq!(tx3g_text(&[0x00, 0x00]), None);
+        assert_eq!(tx3g_text(&[]), None);
+        assert_eq!(tx3g_text(&[0x00]), None);
+        // A length that runs past the sample takes what is there.
+        assert_eq!(tx3g_text(&[0x00, 0x09, b'a', b'b']), Some(&b"ab"[..]));
+        // UTF-16, announced by its byte-order mark, is not shown.
+        assert_eq!(tx3g_text(&[0x00, 0x04, 0xFE, 0xFF, 0x00, b'a']), None);
+    }
     use super::*;
 
     use super::samples::FILES;

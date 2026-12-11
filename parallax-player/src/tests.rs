@@ -1706,3 +1706,41 @@ fn every_place_that_names_the_release_agrees() {
     let help = Args::try_parse_from(["parallax-player", "--version"]).unwrap_err();
     assert!(help.to_string().contains(ours), "--version prints {ours}");
 }
+
+/// #327: an MP4's `tx3g` track is offered, and choosing it puts its cues on
+/// screen — the same branch a Matroska text track goes down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mp4_text_track_is_offered_and_shown() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_h264_aac_tx3g.mp4");
+    let probed = engine::probe(&path).expect("the fixture probes");
+    let subtitle = probed
+        .description
+        .tracks
+        .iter()
+        .find(|track| track.kind == engine::TrackKind::Subtitle)
+        .expect("the text track is offered")
+        .id;
+
+    let options = Options {
+        hwdec: engine::HwDec::Off,
+        audio: false,
+        sync: false,
+        subtitle_track: Some(subtitle),
+        ..Options::default()
+    };
+    let engine = Engine::build(probed, &options).expect("the pipeline builds");
+
+    // Unpaced, the file is through in moments; the cues stay in the track.
+    let mut shown = Vec::new();
+    for _ in 0..400 {
+        shown = engine.cues.active(ClockTime::from_millis(500));
+        if !shown.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(shown.len(), 1, "one cue is on screen at half a second");
+    assert_eq!(shown[0].text, "First line");
+    engine.teardown().await;
+}

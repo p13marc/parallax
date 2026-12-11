@@ -560,8 +560,13 @@ fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescrip
                 let kind = match track.track_type {
                     Mp4TrackType::Video => TrackKind::Video,
                     Mp4TrackType::Audio => TrackKind::Audio,
-                    Mp4TrackType::Subtitle => TrackKind::Subtitle,
-                    Mp4TrackType::Unknown => return None,
+                    // Only what can be shown is offered: `tx3g` text.
+                    Mp4TrackType::Subtitle
+                        if demux.subtitle_track_ids().any(|id| id == track.id) =>
+                    {
+                        TrackKind::Subtitle
+                    }
+                    Mp4TrackType::Subtitle | Mp4TrackType::Unknown => return None,
                 };
                 Some(TrackChoice {
                     id: track.id as u64,
@@ -933,12 +938,20 @@ impl Engine {
                 // every audio buffer is dropped into an unlinked pad. Note
                 // `drop_audio()`, not `with_tracks(v, None)`: the latter means
                 // "the container's default audio track", not "no audio".
-                let s = if audio.is_some() {
+                let selected = if audio.is_some() {
                     selected
                 } else {
                     selected.drop_audio()
-                }
-                .with_loop(opts.looping);
+                };
+                // `tx3g` text (#327), on the same pad name MKV uses.
+                let selected = match opts.subtitle_track {
+                    Some(id) => {
+                        subtitle_routed = true;
+                        selected.with_subtitle_track(Some(id as u32))?
+                    }
+                    None => selected,
+                };
+                let s = selected.with_loop(opts.looping);
                 looping = Some(s.control());
                 pipeline.add_demuxer("demux", s)
             }
@@ -949,10 +962,6 @@ impl Engine {
                 } else {
                     selected.video_only()
                 };
-                // Subtitles are MKV-only for now: MP4's tx3g is reachable
-                // (`read_sample` is track-type agnostic) but rare outside
-                // Apple exports, and there is no fixture here to prove it
-                // against (#279).
                 let selected = match opts.subtitle_track {
                     Some(id) => {
                         subtitle_routed = true;

@@ -162,9 +162,10 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
     /// and *the usual* audio, and getting it wrong leaves an unlinked pad
     /// dropping every audio buffer it is handed.
     pub fn drop_audio(mut self) -> Self {
-        self.tracks.retain(|(_, pad)| pad.0 == 0);
-        self.outputs.retain(|(pad, _)| pad.0 == 0);
-        self.pending.truncate(self.tracks.len());
+        self.tracks.retain(|(_, pad)| pad.0 != 1);
+        self.outputs.retain(|(pad, _)| pad.0 != 1);
+        self.pending = (0..self.tracks.len()).map(|_| None).collect();
+        self.primed = false;
         self
     }
 
@@ -187,8 +188,10 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             None => self.demux.audio_track_id(),
         };
 
-        self.outputs.clear();
-        self.tracks.clear();
+        // The picture and the sound are chosen again; a subtitle track that
+        // was routed stays routed.
+        self.outputs.retain(|(pad, _)| pad.0 == 2);
+        self.tracks.retain(|(_, pad)| pad.0 == 2);
         if let Some(id) = video {
             self.outputs.push((PadId(0), track_caps(&self.demux, id)));
             self.tracks.push((id, PadId(0)));
@@ -196,6 +199,33 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
         if let Some(id) = audio {
             self.outputs.push((PadId(1), track_caps(&self.demux, id)));
             self.tracks.push((id, PadId(1)));
+        }
+        self.pending = (0..self.tracks.len()).map(|_| None).collect();
+        self.primed = false;
+        Ok(self)
+    }
+
+    /// Route a text subtitle track to the `"subtitle"` pad (#327), or stop
+    /// routing one.
+    ///
+    /// Off unless asked for, as in [`MkvDemux`](super::MkvDemux): nothing
+    /// decodes a cue nobody is showing. The track has to be `tx3g`; each
+    /// buffer on the pad is one cue's UTF-8 text, with the cue's time and
+    /// duration.
+    pub fn with_subtitle_track(mut self, subtitle: Option<u32>) -> Result<Self> {
+        use crate::element::PadId;
+        const PAD: PadId = PadId(2);
+        self.tracks.retain(|(_, pad)| *pad != PAD);
+        self.outputs.retain(|(pad, _)| *pad != PAD);
+        if let Some(id) = subtitle {
+            let id = self.require_track(id, Mp4TrackType::Subtitle)?;
+            if !self.demux.subtitle_track_ids().any(|text| text == id) {
+                return Err(Error::Config(format!(
+                    "MP4 track {id} is a subtitle track this demuxer cannot read as text"
+                )));
+            }
+            self.outputs.push((PAD, track_caps(&self.demux, id)));
+            self.tracks.push((id, PAD));
         }
         self.pending = (0..self.tracks.len()).map(|_| None).collect();
         self.primed = false;

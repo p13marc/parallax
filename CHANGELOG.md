@@ -10,6 +10,21 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: MP4 `tx3g` subtitles (#327)
+
+An MP4's text subtitle track (`tx3g`, ffmpeg's `mov_text`) is read:
+`Mp4DemuxSource::with_subtitle_track(Some(id))` routes it to the
+`"subtitle"` pad, one cue's UTF-8 text per buffer with the sample's time
+and duration, declared `Text(Utf8)` — the pad and the format `MkvDemux`
+uses, so the player offers it in ⚙ → Subtitles and shows it the same way.
+
+- `Mp4Demux::subtitle_track_ids()`, `parallax_media::mp4::tx3g_text`.
+- The length prefix and the style boxes are dropped (no styling); the
+  empty samples the format uses to clear the screen are skipped; UTF-16
+  text is not shown.
+- `Mp4DemuxSource::with_tracks` and `drop_audio` keep a subtitle track that
+  was routed.
+
 ### Added: MKV rotation (#327)
 
 A Matroska file that says its picture is turned — the track's `Projection`
