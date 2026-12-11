@@ -1569,8 +1569,8 @@ async fn test_a_sink_on_the_rt_thread_gets_its_finish() {
 }
 
 /// #480: a data thread with no input bridge — its source is on it — runs
-/// until the run stops it, and a clean stop is not an abort: the sink there
-/// is told `Eos`, and after an `abort()` it is told `Aborted`.
+/// until its source ends or the run stops it, and a clean stop is not an
+/// abort: the sink there is told `Eos`, and after an `abort()` `Aborted`.
 #[tokio::test]
 async fn test_a_fully_rt_sink_is_told_how_the_run_was_stopped() {
     use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
@@ -1637,6 +1637,9 @@ async fn test_a_fully_rt_sink_is_told_how_the_run_was_stopped() {
             if abort {
                 handle.abort_and_wait().await;
             } else {
+                // The source never ends by itself: a cooperative stop ends
+                // it, and what is in flight still reaches the sink.
+                handle.stop();
                 let _ = handle.wait().await;
             }
         };
@@ -1654,4 +1657,203 @@ async fn test_a_fully_rt_sink_is_told_how_the_run_was_stopped() {
     let cut = goodbyes(true).await;
     assert_eq!(cut.len(), 1, "{cut:?}");
     assert!(matches!(cut[0], EndReason::Aborted), "{cut:?}");
+}
+
+/// #486: a graph that is real-time from end to end reaches its own end of stream:
+/// the source on the data thread says it is over, what is in flight arrives,
+/// the sink gets its goodbye and the run ends — with nothing to stop it from
+/// outside. It used to run until stopped: the thread could not tell a
+/// source's end from a cycle with nothing to give.
+#[tokio::test]
+async fn test_a_fully_rt_graph_reaches_its_own_end_of_stream() {
+    use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
+    use parallax::pipeline::EndReason;
+    use std::sync::Mutex;
+
+    struct Counted(parallax::memory::SharedArena, u64);
+    impl Source for Counted {
+        fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+            if self.1 == 0 {
+                return Ok(ProduceResult::Eos);
+            }
+            self.0.reclaim();
+            let Some(mut slot) = self.0.acquire() else {
+                return Ok(ProduceResult::WouldBlock);
+            };
+            self.1 -= 1;
+            slot.data_mut()[..8].fill(7);
+            Ok(ProduceResult::OwnBuffer(Buffer::new(
+                parallax::buffer::MemoryHandle::with_len(slot, 8),
+                parallax::metadata::Metadata::default(),
+            )))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    struct RtSink(Arc<AtomicU64>, Arc<Mutex<Vec<EndReason>>>);
+    impl Sink for RtSink {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn finish(&mut self, reason: EndReason) -> Result<()> {
+            self.1.lock().unwrap().push(reason);
+            Ok(())
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    let seen = Arc::new(AtomicU64::new(0));
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        Counted(parallax::memory::SharedArena::new(64, 16).unwrap(), 300),
+    );
+    let through = Arc::new(AtomicU64::new(0));
+    let pt = pipeline.add_transform("pt", RtDoubler::new("pt", through.clone()));
+    let sink = pipeline.add_sink("sink", RtSink(seen.clone(), said.clone()));
+    pipeline.link(src, pt).unwrap();
+    pipeline.link(pt, sink).unwrap();
+
+    let config = ExecutorConfig::default().with_scheduling(SchedulingMode::RealTime);
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+    let ended = handle.ended();
+    tokio::time::timeout(std::time::Duration::from_secs(20), handle.wait())
+        .await
+        .expect("the run ends by itself")
+        .unwrap();
+
+    // Exact, because nothing here is slow: a source on the RT thread drops
+    // what it makes when the slot after it is still full, and each cycle
+    // settles the transform's and the sink's before the source runs again.
+    assert_eq!(seen.load(Ordering::Relaxed), 300, "every buffer arrived");
+    assert_eq!(
+        through.load(Ordering::Relaxed),
+        300,
+        "through the RT transform"
+    );
+    let said = said.lock().unwrap().clone();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(matches!(said[0], EndReason::Eos), "{said:?}");
+    assert!(matches!(ended.await, EndReason::Eos));
+}
+
+/// #486: `wait()` waits for a thread with sources for as long as its stream
+/// lasts, so something has to end a source that never ends by itself when
+/// what it feeds has gone. A sink in a task that asks to quit
+/// (`Error::Shutdown`) winds the run down — the same stop flag `stop()`
+/// raises — and the source on the RT thread ends with it.
+#[tokio::test]
+async fn test_a_sink_that_quits_ends_an_endless_rt_source() {
+    use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
+    use parallax::error::Error;
+
+    struct Endless(parallax::memory::SharedArena);
+    impl Source for Endless {
+        fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+            self.0.reclaim();
+            let Some(mut slot) = self.0.acquire() else {
+                return Ok(ProduceResult::WouldBlock);
+            };
+            slot.data_mut()[..8].fill(7);
+            Ok(ProduceResult::OwnBuffer(Buffer::new(
+                parallax::buffer::MemoryHandle::with_len(slot, 8),
+                parallax::metadata::Metadata::default(),
+            )))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    /// Runs in a task (no RT hint), and has had enough after ten buffers.
+    struct Quits(u32);
+    impl Sink for Quits {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            self.0 += 1;
+            if self.0 >= 10 {
+                return Err(Error::Shutdown);
+            }
+            Ok(())
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        Endless(parallax::memory::SharedArena::new(64, 16).unwrap()),
+    );
+    let sink = pipeline.add_sink("sink", Quits(0));
+    pipeline.link(src, sink).unwrap();
+
+    let config = ExecutorConfig::default().with_scheduling(SchedulingMode::Hybrid);
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), handle.wait())
+        .await
+        .expect("the run ends when the sink quits")
+        .unwrap();
+}
+
+/// The same from the RT thread itself: a sink there that asks to quit ends
+/// the thread — its endless source with it — and winds the run down, so
+/// `wait()` returns although no source ever said it was over.
+#[tokio::test]
+async fn test_an_rt_sink_that_quits_ends_the_run() {
+    use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
+    use parallax::error::Error;
+    use parallax::pipeline::EndReason;
+
+    struct Endless(parallax::memory::SharedArena);
+    impl Source for Endless {
+        fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+            self.0.reclaim();
+            let Some(mut slot) = self.0.acquire() else {
+                return Ok(ProduceResult::WouldBlock);
+            };
+            slot.data_mut()[..8].fill(7);
+            Ok(ProduceResult::OwnBuffer(Buffer::new(
+                parallax::buffer::MemoryHandle::with_len(slot, 8),
+                parallax::metadata::Metadata::default(),
+            )))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    struct Quits(u32);
+    impl Sink for Quits {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            self.0 += 1;
+            if self.0 >= 10 {
+                return Err(Error::Shutdown);
+            }
+            Ok(())
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        Endless(parallax::memory::SharedArena::new(64, 16).unwrap()),
+    );
+    let sink = pipeline.add_sink("sink", Quits(0));
+    pipeline.link(src, sink).unwrap();
+
+    let config = ExecutorConfig::default().with_scheduling(SchedulingMode::RealTime);
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+    let ended = handle.ended();
+    tokio::time::timeout(std::time::Duration::from_secs(20), handle.wait())
+        .await
+        .expect("the run ends when the RT sink quits")
+        .unwrap();
+    assert!(matches!(ended.await, EndReason::Eos));
 }

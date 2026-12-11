@@ -686,6 +686,13 @@ pub struct DataThreadHandle {
     stop_signal: Arc<std::sync::atomic::AtomicBool>,
     /// See [`ends_on_its_own`](Self::ends_on_its_own).
     ends_on_its_own: bool,
+    /// See [`has_sources`](Self::has_sources).
+    has_sources: bool,
+    /// See [`feeds_tasks`](Self::feeds_tasks).
+    feeds_tasks: bool,
+    /// Closed when the thread is gone: it holds the sender for as long as
+    /// it lives, however it comes to stop.
+    exited: tokio::sync::watch::Receiver<()>,
 }
 
 impl DataThreadHandle {
@@ -694,11 +701,33 @@ impl DataThreadHandle {
         self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 
+    /// Resolves when the thread has stopped — by reaching the end of its
+    /// stream, by being told to, or by panicking. A wait, not a poll: a
+    /// live source on the thread can run for hours.
+    pub async fn exited(&self) {
+        let mut exited = self.exited.clone();
+        // Nothing is ever sent; the sender going away is the news.
+        while exited.changed().await.is_ok() {}
+    }
+
     /// Whether the thread ends by itself when the stream does: it has input
-    /// bridges, and stops once every one of them is over and empty. A thread
-    /// with none (its sources are its own) runs until it is told to stop.
+    /// bridges or sources of its own, and stops once every bridge is over
+    /// and empty and every source has ended.
     pub fn ends_on_its_own(&self) -> bool {
         self.ends_on_its_own
+    }
+
+    /// Whether a source runs on this thread. Such a thread is the stream,
+    /// not the tail of one: the run waits for it as it waits for a source's
+    /// task, for as long as it takes.
+    pub fn has_sources(&self) -> bool {
+        self.has_sources
+    }
+
+    /// Whether anything this thread makes leaves it for a task. Once the
+    /// tasks have all ended, such a thread is producing for nobody.
+    pub fn feeds_tasks(&self) -> bool {
+        self.feeds_tasks
     }
 
     /// Signal the thread to stop.
@@ -798,6 +827,9 @@ struct RtNodes {
     failed: Option<(NodeId, Error)>,
     /// An element answered `Error::Shutdown`: the thread ends cleanly.
     quit: bool,
+    /// The sources that have said the stream is over. A source is not
+    /// called again once it has.
+    ended: std::collections::HashSet<NodeId>,
 }
 
 /// What the data thread tells the run, and asks of it (#480). The thread is
@@ -814,6 +846,9 @@ pub struct RtReport {
     pub finish_timeout: std::time::Duration,
     /// The nodes' names in the pipeline: what a failure is attributed to.
     pub names: HashMap<NodeId, String>,
+    /// The run's cooperative stop: once raised, a source on this thread is
+    /// over, as a source in a task is — what is in flight still arrives.
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RtReport {
@@ -825,6 +860,7 @@ impl RtReport {
             outcome: Box::new(|| None),
             finish_timeout: std::time::Duration::from_secs(2),
             names: HashMap::new(),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -942,6 +978,16 @@ impl RtNodes {
         }
     }
 
+    /// Whether every source on this thread has ended (true with none).
+    fn sources_over(&self) -> bool {
+        self.sources.iter().all(|s| self.ended.contains(s))
+    }
+
+    /// The run was asked to stop: the sources here are over.
+    fn stop_sources(&mut self) {
+        self.ended.extend(self.sources.iter().copied());
+    }
+
     /// Whether the thread has to stop: an element failed, or asked to quit.
     fn over(&self) -> bool {
         self.failed.is_some() || self.quit
@@ -986,6 +1032,27 @@ impl RtNodes {
         let Some(element) = self.elements.get_mut(&node) else {
             return Ok(None);
         };
+        if self.sources.contains(&node) {
+            // Through the source's own entry: `process` folds the end of
+            // the stream into "nothing this time", and a thread whose
+            // sources are its own would never learn that it is over.
+            if self.ended.contains(&node) {
+                return Ok(None);
+            }
+            let produced = if element.dispatches_inline() {
+                element.process_source_inline()
+            } else {
+                block_on(&mut self.fallback, element.process_source())?
+            };
+            return Ok(match produced? {
+                crate::element::SourceResult::Buffer(buffer) => Some(buffer),
+                crate::element::SourceResult::WouldBlock => None,
+                crate::element::SourceResult::Eos => {
+                    self.ended.insert(node);
+                    None
+                }
+            });
+        }
         if element.dispatches_inline() {
             // A sync author trait: its inline body is the RT path (#175) —
             // no runtime, no boxed future.
@@ -1172,12 +1239,25 @@ pub fn spawn_data_thread(
 ) -> Result<DataThreadHandle> {
     let stop_signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_signal_clone = stop_signal.clone();
-    let ends_on_its_own = !input_bridges.is_empty();
+    // The sources on this thread, named once: the thread ends its stream
+    // by this set, and the handle tells `wait()` how to wait by it.
+    let sources: std::collections::HashSet<NodeId> = elements
+        .iter()
+        .filter(|(_, e)| e.element_type() == crate::element::ElementType::Source)
+        .map(|(&id, _)| id)
+        .collect();
+    let has_sources = !sources.is_empty();
+    let feeds_tasks = !output_bridges.is_empty();
+    let ends_on_its_own = !input_bridges.is_empty() || has_sources;
+
+    let (alive, exited) = tokio::sync::watch::channel(());
 
     let thread_name = name.clone();
     let handle = std::thread::Builder::new()
         .name(name.clone())
         .spawn(move || {
+            // Dropped when this closure is left, by any road.
+            let _alive = alive;
             // Set RT priority if configured
             #[cfg(target_os = "linux")]
             if let Some(priority) = config.rt_priority
@@ -1192,17 +1272,15 @@ pub fn spawn_data_thread(
                 // Sized once: the cycle must not grow a map.
                 slots: HashMap::with_capacity(elements.len()),
                 held: HashMap::with_capacity(elements.len()),
-                sources: elements
-                    .iter()
-                    .filter(|(_, e)| e.element_type() == crate::element::ElementType::Source)
-                    .map(|(&id, _)| id)
-                    .collect(),
+                sources,
                 dead: std::collections::HashSet::new(),
                 lost: 0,
                 source_drops: 0,
                 fallback: None,
                 failed: None,
                 quit: false,
+                // Sized now: the insert at a source's end is on the RT path.
+                ended: std::collections::HashSet::with_capacity(elements.len()),
                 elements,
                 output_bridges,
                 downstream_map,
@@ -1246,15 +1324,20 @@ pub fn spawn_data_thread(
                     }
                 }
 
-                // Check if all input bridges are done (EOS + drained)
-                let all_inputs_done = if input_bridges.is_empty() {
-                    false // No bridges means we rely on stop_signal
-                } else {
-                    input_bridges.values().all(|b| b.is_done())
-                };
+                // The stream is over for this thread when everything that
+                // feeds it is: every input bridge at its end and empty, and
+                // every source of its own ended — by itself, or because the
+                // run was asked to stop. A thread fed by neither runs until
+                // it is told to stop.
+                if report.stop.load(std::sync::atomic::Ordering::Acquire) {
+                    nodes.stop_sources();
+                }
+                let fed = !input_bridges.is_empty() || !nodes.sources.is_empty();
+                let all_inputs_done =
+                    fed && input_bridges.values().all(|b| b.is_done()) && nodes.sources_over();
                 if all_inputs_done {
                     tracing::info!(
-                        "data thread '{}': all input bridges done, signaling EOS on output bridges",
+                        "data thread '{}': its inputs are over, ending its outputs",
                         name
                     );
                     nodes.finish(&processing_order);
@@ -1345,6 +1428,15 @@ pub fn spawn_data_thread(
                     for bridge in nodes.output_bridges.values() {
                         bridge.signal_eos();
                     }
+                    // An element that asked to quit winds the run down, as
+                    // it does from a task (#191): the sources in tasks that
+                    // feed this thread stop, instead of filling a bridge
+                    // it only discards from now on.
+                    if nodes.quit {
+                        report
+                            .stop
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     if ended || nodes.quit {
                         crate::pipeline::EndReason::Eos
                     } else {
@@ -1385,6 +1477,9 @@ pub fn spawn_data_thread(
         name: thread_name,
         stop_signal,
         ends_on_its_own,
+        has_sources,
+        feeds_tasks,
+        exited,
     })
 }
 

@@ -10,6 +10,30 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a fully real-time graph reaches its own end of stream (#486)
+
+A source on the RT data thread could not end the stream: the thread could
+not tell its `Eos` from a cycle with nothing to give, so a graph that was
+real-time from end to end ran until it was stopped from outside — and
+`stop()` did not reach it.
+
+- When every source on the RT thread has ended, the thread delivers what is
+  in flight, flushes its elements, tells its sinks `Eos` and stops; the run
+  ends as `EndReason::Eos`.
+- `stop()` ends a source on the RT thread as it ends one in a task.
+- `PipelineHandle::wait` waits for such a thread as long as its stream
+  lasts. **Behaviour change:** with a source on the RT thread that never
+  ends (a capture), `wait()` now returns after `stop()` or `abort()`, as
+  it always has for a source in a task; it used to return at once.
+- An element on the RT thread that answers `Error::Shutdown` winds the run
+  down, as it does from a task: the sources in tasks stop too.
+- Once every task has ended, a thread whose sources fed them is stopped:
+  it was producing for nobody.
+- **Breaking:** `RtReport` has a new public field, `stop` — a struct
+  literal has to name it.
+- `DataThreadHandle::has_sources`, `feeds_tasks`, and `exited()`, which
+  `wait()` awaits where it used to poll every millisecond.
+
 ## [0.14.0] — 2026-12-11
 
 The architecture round (#446): three layers — core, media, engine — and one

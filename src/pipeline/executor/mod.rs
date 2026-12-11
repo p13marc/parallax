@@ -857,28 +857,57 @@ impl PipelineHandle {
             }
         }
 
-        // The tasks are done; an RT thread fed by them may not be (#480).
-        // What they left in its input bridges is still the stream — with a
-        // sink on that thread, its last buffers and its `finish` — so on a
-        // run that has not failed or been cut, the thread is left to reach
-        // the end of its inputs, which is where it stops by itself. Bounded:
-        // a thread that does not is stopped as before.
-        if !matches!(
-            self.outcome.peek(),
-            Some(EndReason::Error(_) | EndReason::Aborted)
-        ) {
-            let deadline = tokio::time::Instant::now() + RT_TAIL;
-            for handle in &self.rt_handles {
-                while handle.ends_on_its_own() && handle.is_running() {
-                    if tokio::time::Instant::now() >= deadline {
-                        tracing::warn!(
-                            "an RT thread had not reached the end of its inputs {:?} after \
-                             the tasks ended; stopping it",
-                            RT_TAIL
-                        );
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+        // The tasks are done; an RT thread may not be (#480). One with
+        // sources of its own *is* the stream: it is waited for as a
+        // source's task is, until its sources end or the run is stopped.
+        // One only fed by the tasks has what they left in its input bridges
+        // still to do — with a sink on it, its last buffers and its
+        // `finish` — and is given a bounded time to reach the end of them.
+        // A run that failed or was cut waits for neither.
+        let mut outcome = self.outcome.tx.subscribe();
+        // Resolves once the run has failed or been cut.
+        let mut cut_short = async move || {
+            let _ = outcome
+                .wait_for(|slot| matches!(slot, Some(EndReason::Error(_) | EndReason::Aborted)))
+                .await;
+        };
+        // The threads with sources first, each for as long as its stream
+        // lasts; only then does the tail's allowance start — measured from
+        // before them, it would be spent by the time a tail was looked at.
+        //
+        // Every task has ended by now. A thread whose sources feed tasks is
+        // then producing for nobody: its stream is over whatever its
+        // sources say, and it is told so — however the tasks came to end.
+        if self
+            .rt_handles
+            .iter()
+            .any(|h| h.has_sources() && h.feeds_tasks() && h.is_running())
+        {
+            self.shutdown.begin();
+        }
+        // Waited for, not polled: a live source can run for hours.
+        for handle in self.rt_handles.iter().filter(|h| h.has_sources()) {
+            tokio::select! {
+                () = handle.exited() => {}
+                () = cut_short() => break,
+            }
+        }
+        let deadline = tokio::time::Instant::now() + RT_TAIL;
+        for handle in self
+            .rt_handles
+            .iter()
+            .filter(|h| !h.has_sources() && h.ends_on_its_own())
+        {
+            tokio::select! {
+                () = handle.exited() => {}
+                () = cut_short() => break,
+                () = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!(
+                        "an RT thread had not reached the end of its inputs {:?} after \
+                         the tasks ended; stopping it",
+                        RT_TAIL
+                    );
+                    break;
                 }
             }
         }
@@ -1939,6 +1968,7 @@ impl Executor {
                     .iter()
                     .filter_map(|&id| Some((id, pipeline.get_node(id)?.name().to_string())))
                     .collect(),
+                stop: stop.clone(),
             },
         )?;
 
