@@ -1247,6 +1247,7 @@ fn test_manual_driver_gated_processing() {
         output_bridges,
         HashMap::new(), // no downstream RT nodes
         driver_trigger,
+        parallax::pipeline::RtReport::detached(),
     )
     .unwrap();
 
@@ -1457,4 +1458,200 @@ fn test_rt_processing_allocation_free() {
             allocs
         );
     }
+}
+
+/// #480: an element that fails on the RT thread ends the run with its error,
+/// as it would from a task — it used to be a log line, and the run ended as
+/// a clean end of stream.
+#[tokio::test]
+async fn test_an_error_on_the_rt_thread_ends_the_run() {
+    use parallax::pipeline::EndReason;
+
+    /// Passes three buffers, then fails.
+    struct FailsOnTheFourth(u32);
+    impl Transform for FailsOnTheFourth {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            self.0 += 1;
+            if self.0 == 4 {
+                return Err(parallax::error::Error::Element("the fourth buffer".into()));
+            }
+            Ok(Output::from(buffer))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(1000));
+    let bad = pipeline.add_transform("bad", FailsOnTheFourth(0));
+    let sink = pipeline.add_sink("sink", NullSink::new());
+    pipeline.link(src, bad).unwrap();
+    pipeline.link(bad, sink).unwrap();
+
+    let executor = Executor::with_config(ExecutorConfig::hybrid());
+    let handle = executor.start(&mut pipeline).unwrap();
+    let ended = handle.ended();
+    let reason = tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("the run ends");
+    match reason {
+        EndReason::Error(error) => {
+            assert!(
+                error.message().contains("the fourth buffer"),
+                "the element's own error: {error:?}"
+            );
+            assert_eq!(error.node(), Some("bad"), "attributed to the element");
+        }
+        other => panic!("the run ended as {other:?}, not with the element's error"),
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), handle.wait())
+        .await
+        .expect("and winds down");
+}
+
+/// #480: a sink on the RT thread is told how the run ended, once, as a sink
+/// in a task is.
+#[tokio::test]
+async fn test_a_sink_on_the_rt_thread_gets_its_finish() {
+    use parallax::element::{ConsumeContext, Sink};
+    use parallax::pipeline::EndReason;
+    use std::sync::Mutex;
+
+    struct RtSink {
+        seen: Arc<AtomicU64>,
+        goodbyes: Arc<Mutex<Vec<EndReason>>>,
+    }
+    impl Sink for RtSink {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            self.seen.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn finish(&mut self, reason: EndReason) -> Result<()> {
+            self.goodbyes.lock().unwrap().push(reason);
+            Ok(())
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    let seen = Arc::new(AtomicU64::new(0));
+    let goodbyes = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(50));
+    let sink = pipeline.add_sink(
+        "sink",
+        RtSink {
+            seen: seen.clone(),
+            goodbyes: goodbyes.clone(),
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+
+    let executor = Executor::with_config(ExecutorConfig::hybrid());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        executor.run(&mut pipeline),
+    )
+    .await
+    .expect("the pipeline ends")
+    .unwrap();
+
+    let goodbyes = goodbyes.lock().unwrap();
+    assert_eq!(goodbyes.len(), 1, "one goodbye: {goodbyes:?}");
+    assert!(matches!(goodbyes[0], EndReason::Eos), "{goodbyes:?}");
+    assert_eq!(
+        seen.load(Ordering::Relaxed),
+        50,
+        "after every buffer: the tasks ending does not cut the thread's tail"
+    );
+}
+
+/// #480: a data thread with no input bridge — its source is on it — runs
+/// until the run stops it, and a clean stop is not an abort: the sink there
+/// is told `Eos`, and after an `abort()` it is told `Aborted`.
+#[tokio::test]
+async fn test_a_fully_rt_sink_is_told_how_the_run_was_stopped() {
+    use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
+    use parallax::pipeline::EndReason;
+    use std::sync::Mutex;
+
+    /// The data thread hands a source no buffer: it brings its own.
+    struct RtSource(parallax::memory::SharedArena);
+    impl Source for RtSource {
+        fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+            self.0.reclaim();
+            let Some(mut slot) = self.0.acquire() else {
+                return Ok(ProduceResult::WouldBlock);
+            };
+            slot.data_mut()[..8].fill(7);
+            Ok(ProduceResult::OwnBuffer(Buffer::new(
+                parallax::buffer::MemoryHandle::with_len(slot, 8),
+                parallax::metadata::Metadata::default(),
+            )))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    struct RtSink(Arc<AtomicU64>, Arc<Mutex<Vec<EndReason>>>);
+    impl Sink for RtSink {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn finish(&mut self, reason: EndReason) -> Result<()> {
+            self.1.lock().unwrap().push(reason);
+            Ok(())
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    async fn goodbyes(abort: bool) -> Vec<EndReason> {
+        let seen = Arc::new(AtomicU64::new(0));
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source(
+            "src",
+            RtSource(parallax::memory::SharedArena::new(64, 16).unwrap()),
+        );
+        let sink = pipeline.add_sink("sink", RtSink(seen.clone(), said.clone()));
+        pipeline.link(src, sink).unwrap();
+
+        let config = ExecutorConfig::default().with_scheduling(SchedulingMode::RealTime);
+        let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+        // Until the thread has run the sink, so the test is about a live one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while seen.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(
+            seen.load(Ordering::Relaxed) > 0,
+            "the RT thread runs the sink"
+        );
+        let ended = async {
+            if abort {
+                handle.abort_and_wait().await;
+            } else {
+                let _ = handle.wait().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+            .await
+            .expect("the run winds down");
+        let said = said.lock().unwrap();
+        said.clone()
+    }
+
+    let clean = goodbyes(false).await;
+    assert_eq!(clean.len(), 1, "{clean:?}");
+    assert!(matches!(clean[0], EndReason::Eos), "{clean:?}");
+
+    let cut = goodbyes(true).await;
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    assert!(matches!(cut[0], EndReason::Aborted), "{cut:?}");
 }

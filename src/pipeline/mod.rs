@@ -82,7 +82,7 @@ pub use probe::{PadDirection, PadRef, ProbeData, ProbeId, ProbeRegistry, ProbeRe
 pub use rt_bridge::{AsyncRtBridge, BridgeConfig, SharedBridge, shared_bridge};
 pub use rt_scheduler::{
     ActivationRecord, BoundaryDirection, BoundaryEdge, DataThreadHandle, GraphPartition,
-    NodeStatus, RtConfig, RtScheduler, SchedulingMode, spawn_data_thread,
+    NodeStatus, RtConfig, RtReport, RtScheduler, SchedulingMode, spawn_data_thread,
 };
 pub use seek::{DurationQuery, LatencyRange, PositionQuery, SeekTranslation, SeekableQuery};
 pub use sync::{

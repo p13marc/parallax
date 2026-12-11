@@ -684,12 +684,21 @@ pub struct DataThreadHandle {
 
     /// Signal to stop the thread.
     stop_signal: Arc<std::sync::atomic::AtomicBool>,
+    /// See [`ends_on_its_own`](Self::ends_on_its_own).
+    ends_on_its_own: bool,
 }
 
 impl DataThreadHandle {
     /// Check if the thread is still running.
     pub fn is_running(&self) -> bool {
         self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// Whether the thread ends by itself when the stream does: it has input
+    /// bridges, and stops once every one of them is over and empty. A thread
+    /// with none (its sources are its own) runs until it is told to stop.
+    pub fn ends_on_its_own(&self) -> bool {
+        self.ends_on_its_own
     }
 
     /// Signal the thread to stop.
@@ -784,6 +793,40 @@ struct RtNodes {
     source_drops: u64,
     /// The runtime `block_on` runs on, once something needed one.
     fallback: Option<tokio::runtime::Runtime>,
+    /// The error that ends the run: the first one an element gave that was
+    /// neither a shed buffer nor a clean quit (#480).
+    failed: Option<(NodeId, Error)>,
+    /// An element answered `Error::Shutdown`: the thread ends cleanly.
+    quit: bool,
+}
+
+/// What the data thread tells the run, and asks of it (#480). The thread is
+/// not a task: it has no guard on the run's outcome, so the executor hands
+/// it these.
+pub struct RtReport {
+    /// An element failed: the run ends with this error, attributed to the
+    /// element by name.
+    pub fail: Box<dyn Fn(&str, &Error) + Send>,
+    /// How the run ended, if it has: what a sink on this thread is told when
+    /// the thread is stopped from outside.
+    pub outcome: Box<dyn Fn() -> Option<crate::pipeline::EndReason> + Send>,
+    /// The bound on one sink's `finish`.
+    pub finish_timeout: std::time::Duration,
+    /// The nodes' names in the pipeline: what a failure is attributed to.
+    pub names: HashMap<NodeId, String>,
+}
+
+impl RtReport {
+    /// A report that goes nowhere: for a data thread run outside an
+    /// executor, where a failure is only the thread's own result.
+    pub fn detached() -> Self {
+        Self {
+            fail: Box::new(|_, _| {}),
+            outcome: Box::new(|| None),
+            finish_timeout: std::time::Duration::from_secs(2),
+            names: HashMap::new(),
+        }
+    }
 }
 
 impl RtNodes {
@@ -881,6 +924,59 @@ impl RtNodes {
         }
     }
 
+    /// An element's `Err`, by the rule every task follows:
+    /// `PoolExhausted` sheds the buffer, `Shutdown` is a clean quit, and
+    /// anything else ends the run — the first one is the one reported.
+    fn failure(&mut self, node: NodeId, what: &str, error: Error) {
+        match error {
+            Error::PoolExhausted => {
+                tracing::debug!("node {:?}: no output slot, buffer shed", node);
+            }
+            Error::Shutdown => self.quit = true,
+            error => {
+                tracing::error!("node {:?}: {} failed: {}", node, what, error);
+                if self.failed.is_none() {
+                    self.failed = Some((node, error));
+                }
+            }
+        }
+    }
+
+    /// Whether the thread has to stop: an element failed, or asked to quit.
+    fn over(&self) -> bool {
+        self.failed.is_some() || self.quit
+    }
+
+    /// The last act of every sink on this thread (#480): `finish(reason)`,
+    /// as a sink's task awaits it from every exit. Bounded, and an `Err`
+    /// from it changes nothing — the run has already ended.
+    fn goodbye(
+        &mut self,
+        order: &[NodeId],
+        reason: &crate::pipeline::EndReason,
+        limit: std::time::Duration,
+    ) {
+        for &node in order {
+            let Some(element) = self.elements.get_mut(&node) else {
+                continue;
+            };
+            if element.element_type() != crate::element::ElementType::Sink {
+                continue;
+            }
+            let bounded =
+                async { tokio::time::timeout(limit, element.finish(reason.clone())).await };
+            match block_on(&mut self.fallback, bounded) {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) | Err(e) => {
+                    tracing::warn!("node {:?}: finish failed: {}", node, e);
+                }
+                Ok(Err(_)) => {
+                    tracing::warn!("node {:?}: finish did not return within {:?}", node, limit);
+                }
+            }
+        }
+    }
+
     /// Run one node on one input.
     fn run(
         &mut self,
@@ -955,9 +1051,7 @@ impl RtNodes {
             Ok(None) => {
                 // Filtered/dropped — no output to propagate
             }
-            Err(e) => {
-                tracing::error!("node {:?} error: {}", node, e);
-            }
+            Err(e) => self.failure(node, "process", e),
         }
     }
 
@@ -1003,7 +1097,7 @@ impl RtNodes {
         match self.run(node, Some(input)) {
             Ok(Some(buffer)) => self.emit(node, buffer),
             Ok(None) => {}
-            Err(e) => tracing::error!("node {:?} error: {}", node, e),
+            Err(e) => self.failure(node, "process", e),
         }
         self.emit_pending(node);
     }
@@ -1039,7 +1133,7 @@ impl RtNodes {
             let flushed = match block_on(&mut self.fallback, element.flush()) {
                 Ok(Ok(output)) => output,
                 Ok(Err(e)) | Err(e) => {
-                    tracing::error!("node {:?}: flush failed: {}", node, e);
+                    self.failure(node, "flush", e);
                     continue;
                 }
             };
@@ -1074,9 +1168,11 @@ pub fn spawn_data_thread(
     output_bridges: HashMap<NodeId, Arc<AsyncRtBridge>>,
     downstream_map: HashMap<NodeId, Vec<NodeId>>,
     driver_trigger: Arc<EventFd>,
+    report: RtReport,
 ) -> Result<DataThreadHandle> {
     let stop_signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_signal_clone = stop_signal.clone();
+    let ends_on_its_own = !input_bridges.is_empty();
 
     let thread_name = name.clone();
     let handle = std::thread::Builder::new()
@@ -1105,6 +1201,8 @@ pub fn spawn_data_thread(
                 lost: 0,
                 source_drops: 0,
                 fallback: None,
+                failed: None,
+                quit: false,
                 elements,
                 output_bridges,
                 downstream_map,
@@ -1129,8 +1227,11 @@ pub fn spawn_data_thread(
                 }
             }
 
+            // Whether the stream ran to its end on this thread.
+            let mut ended = false;
+
             // Main processing loop
-            while !stop_signal_clone.load(std::sync::atomic::Ordering::Acquire) {
+            while !stop_signal_clone.load(std::sync::atomic::Ordering::Acquire) && !nodes.over() {
                 // Wait for driver signal (start of cycle)
                 match driver_trigger.try_wait() {
                     Ok(true) => {}
@@ -1157,9 +1258,7 @@ pub fn spawn_data_thread(
                         name
                     );
                     nodes.finish(&processing_order);
-                    for bridge in nodes.output_bridges.values() {
-                        bridge.signal_eos();
-                    }
+                    ended = true;
                     break;
                 }
 
@@ -1190,6 +1289,9 @@ pub fn spawn_data_thread(
                             None => input_bridges.get(&node_id).and_then(|b| b.try_pop()),
                         };
                         nodes.step(node_id, input);
+                        if nodes.over() {
+                            break;
+                        }
                     }
 
                     // Mark this node as having data
@@ -1219,9 +1321,58 @@ pub fn spawn_data_thread(
                 nodes.settle(&processing_order);
             }
 
-            // On exit, signal EOS on all output bridges
-            for bridge in nodes.output_bridges.values() {
-                bridge.signal_eos();
+            // How it ended, told to both sides: the run (an element's error
+            // ends it, as it would from a task), the readers of the output
+            // bridges (a failure, not a clean end), and the sinks here.
+            let reason = match nodes.failed.take() {
+                Some((node, error)) => {
+                    let element = match report.names.get(&node) {
+                        Some(name) => name.clone(),
+                        None => nodes
+                            .elements
+                            .get(&node)
+                            .map(|e| e.name().to_string())
+                            .unwrap_or_else(|| format!("{node:?}")),
+                    };
+                    (report.fail)(&element, &error);
+                    let error = crate::pipeline::StreamError::new(element, error.to_string());
+                    for bridge in nodes.output_bridges.values() {
+                        bridge.signal_error(error.clone());
+                    }
+                    crate::pipeline::EndReason::Error(error)
+                }
+                None => {
+                    for bridge in nodes.output_bridges.values() {
+                        bridge.signal_eos();
+                    }
+                    if ended || nodes.quit {
+                        crate::pipeline::EndReason::Eos
+                    } else {
+                        // Stopped from outside: the run knows why. An
+                        // abort and a failure are recorded before the
+                        // thread is told to stop, so a run with nothing
+                        // recorded yet is one whose tasks all ended
+                        // cleanly — its outcome is only declared once
+                        // this thread has been joined.
+                        (report.outcome)().unwrap_or(crate::pipeline::EndReason::Eos)
+                    }
+                }
+            };
+            nodes.goodbye(&processing_order, &reason, report.finish_timeout);
+
+            // A thread that stopped before its inputs were over leaves
+            // producers behind it, and one waiting for room in a bridge
+            // nobody reads waits for good. What they still send is
+            // discarded until they are done or the run stops this thread.
+            if !ended {
+                while !stop_signal_clone.load(std::sync::atomic::Ordering::Acquire)
+                    && !input_bridges.values().all(|b| b.is_done())
+                {
+                    for bridge in input_bridges.values() {
+                        while bridge.try_pop().is_some() {}
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
             }
 
             tracing::info!("data thread '{}' stopped", name);
@@ -1233,6 +1384,7 @@ pub fn spawn_data_thread(
         handle: Some(handle),
         name: thread_name,
         stop_signal,
+        ends_on_its_own,
     })
 }
 

@@ -813,6 +813,10 @@ pub struct PipelineHandle {
     latency: Option<crate::pipeline::seek::LatencyRange>,
 }
 
+/// How long [`PipelineHandle::wait`] lets an RT thread work through what the
+/// tasks left in its input bridges before stopping it.
+const RT_TAIL: Duration = Duration::from_secs(5);
+
 impl PipelineHandle {
     /// Wait for the pipeline to complete.
     pub async fn wait(mut self) -> Result<()> {
@@ -849,6 +853,32 @@ impl PipelineHandle {
                     if first_error.is_none() {
                         first_error = Some(err);
                     }
+                }
+            }
+        }
+
+        // The tasks are done; an RT thread fed by them may not be (#480).
+        // What they left in its input bridges is still the stream — with a
+        // sink on that thread, its last buffers and its `finish` — so on a
+        // run that has not failed or been cut, the thread is left to reach
+        // the end of its inputs, which is where it stops by itself. Bounded:
+        // a thread that does not is stopped as before.
+        if !matches!(
+            self.outcome.peek(),
+            Some(EndReason::Error(_) | EndReason::Aborted)
+        ) {
+            let deadline = tokio::time::Instant::now() + RT_TAIL;
+            for handle in &self.rt_handles {
+                while handle.ends_on_its_own() && handle.is_running() {
+                    if tokio::time::Instant::now() >= deadline {
+                        tracing::warn!(
+                            "an RT thread had not reached the end of its inputs {:?} after \
+                             the tasks ended; stopping it",
+                            RT_TAIL
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             }
         }
@@ -1894,6 +1924,22 @@ impl Executor {
             output_bridges,
             downstream_map,
             driver_trigger.clone(),
+            crate::pipeline::rt_scheduler::RtReport {
+                fail: {
+                    let outcome = outcome.clone();
+                    Box::new(move |node, error| outcome.fail(node, error))
+                },
+                outcome: {
+                    let outcome = outcome.clone();
+                    Box::new(move || outcome.peek())
+                },
+                finish_timeout: self.config.finish_timeout,
+                names: partition
+                    .rt_nodes
+                    .iter()
+                    .filter_map(|&id| Some((id, pipeline.get_node(id)?.name().to_string())))
+                    .collect(),
+            },
         )?;
 
         // Spawn a driver task that triggers the RT thread periodically

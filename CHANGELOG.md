@@ -10,6 +10,25 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: an error on the RT thread ends the run, and a sink there is told how it ended (#480)
+
+The real-time data thread logged an element's error and carried on, so a
+hybrid pipeline whose RT element failed ended as a clean end of stream —
+or did not end.
+
+- An `Err` from an element on the RT thread follows the rule the tasks
+  follow: `PoolExhausted` sheds the buffer, `Shutdown` is a clean quit, and
+  anything else ends the run with that error, attributed to the element.
+  The same for a `flush` that fails there.
+- A sink on the RT thread gets `finish(EndReason)`, once, at every exit of
+  the thread.
+- `PipelineHandle::wait` no longer stops an RT thread the moment the last
+  task ends: the thread first works through what is left in its input
+  bridges. With a sink on the RT thread the last buffers of a stream were
+  being lost.
+- `spawn_data_thread` takes an `RtReport` (use `RtReport::detached()`
+  outside an executor); `DataThreadHandle::ends_on_its_own`.
+
 ### Changed (breaking): one caps declaration per pad (#474)
 
 A pad was described three ways — `Caps` from `input_caps()`/`output_caps()`,
