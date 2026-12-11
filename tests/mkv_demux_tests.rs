@@ -2,6 +2,7 @@
 //!
 //! Fixtures are tiny ffmpeg-generated files checked into `tests/fixtures/`:
 //! - `tiny_h264_aac.mkv` — 2 s, 20 frames @ 10 fps, keyframe every 5, AAC audio
+//! - `tiny_h264_aac_ccw90.mkv` — the first, remuxed with `-display_rotation 90`
 //! - `tiny_vp9_opus.webm` — 1 s VP9 + Opus
 //! - `tiny_vp8_vorbis.webm` — 1 s VP8 + Vorbis
 
@@ -1076,4 +1077,56 @@ fn an_h264_pad_into_a_vp9_decoder_is_refused_at_negotiation() {
         matches!(refused, parallax::error::Error::Negotiation(_)),
         "{refused}"
     );
+}
+
+/// #327: a file whose picture is turned says so in the track's `Projection`
+/// roll, and the frames carry it. The fixture is `tiny_h264_aac.mkv`
+/// remuxed with `ffmpeg -display_rotation 90` (a quarter counter-clockwise,
+/// which the MP4 reader reports as the same `Cw270` for the same matrix).
+#[tokio::test]
+async fn mkv_rotation_reaches_the_frames() {
+    use parallax::format::{DisplayGeometry, Rotation};
+    const TURNED: &[u8] = include_bytes!("fixtures/tiny_h264_aac_ccw90.mkv");
+
+    let demux = open(TURNED);
+    let expected = DisplayGeometry {
+        par: (1, 1),
+        rotation: Rotation::Cw270,
+    };
+    assert_eq!(
+        demux
+            .video_track()
+            .unwrap()
+            .video_info
+            .as_ref()
+            .unwrap()
+            .display,
+        Some(expected)
+    );
+    // The file it was made from says nothing, and gets nothing.
+    assert_eq!(
+        open(H264_AAC_MKV)
+            .video_track()
+            .unwrap()
+            .video_info
+            .as_ref()
+            .unwrap()
+            .display,
+        None
+    );
+
+    let mut pipeline = Pipeline::new();
+    let node = pipeline.add_demuxer("demux", demux.video_only());
+    let sink = AppSink::with_max_buffers(64);
+    let frames = sink.handle();
+    let sink = pipeline.add_async_sink("sink", sink);
+    pipeline.link_pads(node, "video", sink, "sink").unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut seen = 0;
+    while let Pulled::Buffer(buffer) = frames.pull_buffer().await {
+        assert_eq!(buffer.metadata().display_geometry(), Some(expected));
+        seen += 1;
+    }
+    handle.wait().await.unwrap();
+    assert_eq!(seen, 20);
 }

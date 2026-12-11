@@ -34,6 +34,13 @@ const CUE_TIME: u64 = 0xB3;
 const CUE_TRACK_POSITIONS: u64 = 0xB7;
 const CUE_CLUSTER_POSITION: u64 = 0xF1;
 const CLUSTER: u64 = 0x1F43_B675;
+const TRACKS: u64 = 0x1654_AE6B;
+const TRACK_ENTRY: u64 = 0xAE;
+const TRACK_NUMBER: u64 = 0xD7;
+const VIDEO: u64 = 0xE0;
+const PROJECTION: u64 = 0x7670;
+const PROJECTION_TYPE: u64 = 0x7671;
+const PROJECTION_POSE_ROLL: u64 = 0x7675;
 const VOID: u64 = 0xEC;
 const CRC32: u64 = 0xBF;
 
@@ -207,6 +214,142 @@ fn parse_cues<R: Read + Seek>(
     }
     entries.sort_by_key(|e| e.time_ticks);
     Some(entries)
+}
+
+/// Each video track's rotation, by track number — the tracks that state one.
+///
+/// Matroska carries a rotation as `Video > Projection > ProjectionPoseRoll`,
+/// which `matroska-demuxer` does not model, so it is read here, off the raw
+/// file, the way the cues are (#327). Infallible by the same policy: a
+/// surprise answers what was found, and the reader is rewound.
+///
+/// The roll is the angle the picture is turned by, counter-clockwise
+/// positive (it is what ffmpeg writes from a display matrix, and what it
+/// reports back negated as `rotation`); [`Rotation`](crate::format::Rotation)
+/// is clockwise. Only a right angle is a rotation here — see that type.
+pub(crate) fn scan_rotations<R: Read + Seek>(r: &mut R) -> Vec<(u64, crate::format::Rotation)> {
+    let found = scan_rotations_inner(r).unwrap_or_default();
+    let _ = r.seek(SeekFrom::Start(0));
+    found
+}
+
+fn scan_rotations_inner<R: Read + Seek>(r: &mut R) -> Option<Vec<(u64, crate::format::Rotation)>> {
+    let file_len = r.seek(SeekFrom::End(0)).ok()?;
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let (id, size) = read_element_header(r)?;
+    if id != EBML_HEADER {
+        return None;
+    }
+    skip(r, size?)?;
+    let (id, _) = read_element_header(r)?;
+    if id != SEGMENT {
+        return None;
+    }
+    // The track table comes before the first Cluster in every file a muxer
+    // writes in one pass; one that put it after is not walked for.
+    loop {
+        if pos(r)? >= file_len {
+            return None;
+        }
+        let (id, size) = read_element_header(r)?;
+        match id {
+            TRACKS => {
+                let end = pos(r)?.checked_add(size?)?.min(file_len);
+                let mut found = Vec::new();
+                while pos(r)? < end {
+                    let (id, size) = read_element_header(r)?;
+                    let size = size?;
+                    if id == TRACK_ENTRY {
+                        let entry_end = pos(r)?.checked_add(size)?.min(end);
+                        if let Some(entry) = track_rotation(r, entry_end) {
+                            found.push(entry);
+                        }
+                        r.seek(SeekFrom::Start(entry_end)).ok()?;
+                    } else {
+                        skip(r, size)?;
+                    }
+                }
+                return Some(found);
+            }
+            CLUSTER => return None,
+            _ => skip(r, size?)?,
+        }
+    }
+}
+
+/// One TrackEntry: its number and its roll, if it has both.
+fn track_rotation<R: Read + Seek>(r: &mut R, end: u64) -> Option<(u64, crate::format::Rotation)> {
+    let mut number = None;
+    let mut roll = None;
+    while pos(r)? < end {
+        let (id, size) = read_element_header(r)?;
+        let size = size?;
+        let next = pos(r)?.checked_add(size)?;
+        match id {
+            TRACK_NUMBER => number = read_uint(r, size),
+            VIDEO => roll = flat_roll(r, next.min(end)),
+            _ => {}
+        }
+        r.seek(SeekFrom::Start(next)).ok()?;
+    }
+    Some((number?, rotation_of_roll(roll?)?))
+}
+
+/// The roll of the `Projection` under the `Video` element the reader is
+/// inside of, which ends at `end` — if the picture is a flat one.
+///
+/// `ProjectionType` 0 (rectangular, and the default when absent) is an
+/// ordinary picture, and its roll is how to turn it: what ffmpeg writes for
+/// a display matrix. Any other type is a sphere or a mesh, whose roll
+/// orients the *projection*; turning the flat frame by it would be wrong.
+fn flat_roll<R: Read + Seek>(r: &mut R, end: u64) -> Option<f64> {
+    while pos(r)? < end {
+        let (id, size) = read_element_header(r)?;
+        let next = pos(r)?.checked_add(size?)?.min(end);
+        if id != PROJECTION {
+            r.seek(SeekFrom::Start(next)).ok()?;
+            continue;
+        }
+        let mut kind = 0;
+        let mut roll = None;
+        while pos(r)? < next {
+            let (id, size) = read_element_header(r)?;
+            let size = size?;
+            let after = pos(r)?.checked_add(size)?;
+            match id {
+                PROJECTION_TYPE => kind = read_uint(r, size)?,
+                PROJECTION_POSE_ROLL => roll = read_float(r, size),
+                _ => {}
+            }
+            r.seek(SeekFrom::Start(after)).ok()?;
+        }
+        return if kind == 0 { roll } else { None };
+    }
+    None
+}
+
+/// An EBML float: 4 or 8 bytes, big-endian. (Zero bytes is 0.0.)
+fn read_float<R: Read>(r: &mut R, size: u64) -> Option<f64> {
+    match size {
+        0 => Some(0.0),
+        4 => Some(f64::from(f32::from_bits(read_uint(r, 4)? as u32))),
+        8 => Some(f64::from_bits(read_uint(r, 8)?)),
+        _ => None,
+    }
+}
+
+/// A roll in degrees, counter-clockwise positive, as a clockwise right
+/// angle. Anything that is not within half a degree of one is `None`.
+fn rotation_of_roll(roll: f64) -> Option<crate::format::Rotation> {
+    if !roll.is_finite() {
+        return None;
+    }
+    let clockwise = (-roll).rem_euclid(360.0);
+    let quarter = (clockwise / 90.0).round();
+    if (clockwise - quarter * 90.0).abs() > 0.5 {
+        return None;
+    }
+    crate::format::Rotation::from_degrees((quarter as u16 % 4) * 90)
 }
 
 /// One element header: raw ID (marker kept) and size (`None` = unknown).
@@ -464,5 +607,108 @@ mod tests {
             1,
             "small forward seek_relative stays inside the buffer"
         );
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use crate::format::Rotation;
+    use std::io::Cursor;
+
+    #[test]
+    fn a_roll_is_counter_clockwise_and_a_rotation_is_not() {
+        assert_eq!(rotation_of_roll(0.0), Some(Rotation::None));
+        assert_eq!(rotation_of_roll(-90.0), Some(Rotation::Cw90));
+        assert_eq!(rotation_of_roll(90.0), Some(Rotation::Cw270));
+        assert_eq!(rotation_of_roll(180.0), Some(Rotation::Cw180));
+        assert_eq!(rotation_of_roll(-180.0), Some(Rotation::Cw180));
+        assert_eq!(rotation_of_roll(270.0), Some(Rotation::Cw90));
+        // What a float round trip leaves of a right angle is still one.
+        assert_eq!(rotation_of_roll(-89.9999), Some(Rotation::Cw90));
+        assert_eq!(rotation_of_roll(359.9), Some(Rotation::None));
+        // A tilt is not a rotation this tree can apply.
+        assert_eq!(rotation_of_roll(45.0), None);
+        assert_eq!(rotation_of_roll(f64::NAN), None);
+    }
+
+    /// An element: id bytes, a one-byte size, the payload.
+    fn el(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 127);
+        let mut out = id.to_vec();
+        out.push(0x80 | payload.len() as u8);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn file(tracks: &[u8]) -> Vec<u8> {
+        let mut out = el(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        out.extend(el(&[0x18, 0x53, 0x80, 0x67], tracks));
+        out
+    }
+
+    #[test]
+    fn the_roll_is_found_under_video_projection_by_track() {
+        let roll = el(&[0x76, 0x75], &(-90.0f64).to_be_bytes());
+        let projection = el(&[0x76, 0x70], &roll);
+        let mut video = el(&[0xB0], &[0x40]); // PixelWidth, skipped
+        video.extend(projection);
+        let mut entry = el(&[0xD7], &[2]);
+        entry.extend(el(&[0xE0], &video));
+        // A second track with no projection says nothing.
+        let other = el(&[0xD7], &[1]);
+        let mut tracks = el(&[0xAE], &other);
+        tracks.extend(el(&[0xAE], &entry));
+        let data = file(&el(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
+
+        let mut reader = Cursor::new(data);
+        assert_eq!(scan_rotations(&mut reader), vec![(2, Rotation::Cw90)]);
+        assert_eq!(reader.position(), 0, "rewound for the demuxer");
+    }
+
+    /// A 360° picture's roll orients its sphere; the flat frame is not
+    /// turned by it. A type that says "rectangular" is the ordinary case.
+    #[test]
+    fn a_roll_of_a_projection_that_is_not_flat_turns_nothing() {
+        let scan = |kind: Option<u8>, type_first: bool| {
+            let roll = el(&[0x76, 0x75], &90.0f64.to_be_bytes());
+            let kind = kind.map(|k| el(&[0x76, 0x71], &[k])).unwrap_or_default();
+            let inside = if type_first {
+                [kind, roll].concat()
+            } else {
+                [roll, kind].concat()
+            };
+            let mut entry = el(&[0xD7], &[1]);
+            entry.extend(el(&[0xE0], &el(&[0x76, 0x70], &inside)));
+            let data = file(&el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &entry)));
+            scan_rotations(&mut Cursor::new(data))
+        };
+        for type_first in [true, false] {
+            assert_eq!(scan(Some(0), type_first), vec![(1, Rotation::Cw270)]);
+            // Equirectangular, cubemap, mesh.
+            for kind in [1, 2, 3] {
+                assert!(scan(Some(kind), type_first).is_empty(), "type {kind}");
+            }
+        }
+        assert_eq!(scan(None, true), vec![(1, Rotation::Cw270)]);
+    }
+
+    #[test]
+    fn a_four_byte_roll_and_a_broken_file_are_both_taken_in_stride() {
+        let roll = el(&[0x76, 0x75], &180.0f32.to_be_bytes());
+        let video = el(&[0x76, 0x70], &roll);
+        let mut entry = el(&[0xD7], &[1]);
+        entry.extend(el(&[0xE0], &video));
+        let data = file(&el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &entry)));
+        assert_eq!(
+            scan_rotations(&mut Cursor::new(data.clone())),
+            vec![(1, Rotation::Cw180)]
+        );
+
+        // Cut anywhere, it answers something and does not panic.
+        for cut in 0..data.len() {
+            let _ = scan_rotations(&mut Cursor::new(data[..cut].to_vec()));
+        }
+        assert!(scan_rotations(&mut Cursor::new(b"not matroska".to_vec())).is_empty());
     }
 }

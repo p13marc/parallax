@@ -10,6 +10,17 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: MKV rotation (#327)
+
+A Matroska file that says its picture is turned — the track's `Projection`
+roll, which is what ffmpeg writes from a display matrix — is shown turned.
+A roll under a projection that is not flat (a 360° picture) orients its
+sphere and turns nothing.
+`MkvVideoInfo::display` carries the rotation and every video buffer's
+`Metadata.display` with it, as for MP4. The element is read off the raw
+file beside the cues, because the demuxer crate does not model it; a roll
+that is not a right angle is ignored.
+
 ### Added: `HttpReader` — a file on a web server as `Read + Seek` (#327)
 
 `elements::HttpReader` (feature `http`) reads a remote file the way the

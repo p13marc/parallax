@@ -189,11 +189,9 @@ pub struct MkvVideoInfo {
     pub color: Option<crate::format::ColorInfo>,
     /// Pixel aspect ratio derived from `DisplayWidth`/`DisplayHeight` (#266).
     ///
-    /// Rotation is always [`Rotation::None`](crate::format::Rotation::None)
-    /// here: MKV carries it in the `Projection` element, which
-    /// `matroska-demuxer` 0.8.1 does not model at all — not even an element
-    /// id — so reading it would mean a raw EBML parse of our own. Out of
-    /// scope for #266; `docs/formats.md` says so.
+    /// The rotation is the track's `Projection` roll (#327), which
+    /// `matroska-demuxer` does not model: it is read off the raw file
+    /// beside the cues. `None` when the track states neither.
     pub display: Option<crate::format::DisplayGeometry>,
     /// Bits per sample, when the track says (#324): from an AV1 track's
     /// configuration record, else the `Colour` element's `BitsPerChannel`.
@@ -326,6 +324,22 @@ fn colour_of(video: &matroska_demuxer::Video) -> Option<crate::format::ColorInfo
         },
     };
     (!info.is_unspecified()).then_some(info)
+}
+
+/// A track's display geometry from the two things that can state one. A
+/// track that states neither has none — nothing downstream is told
+/// "square and upright" by a file that said nothing.
+fn display_geometry(
+    par: Option<(u32, u32)>,
+    rotation: Option<crate::format::Rotation>,
+) -> Option<crate::format::DisplayGeometry> {
+    if par.is_none() && rotation.is_none() {
+        return None;
+    }
+    Some(crate::format::DisplayGeometry {
+        par: par.unwrap_or((1, 1)),
+        rotation: rotation.unwrap_or_default(),
+    })
 }
 
 impl MkvCodec {
@@ -546,6 +560,7 @@ impl<R: Read + Seek> MkvDemux<R> {
         // (the mp4_extra precedent), then keep a second handle for seeks.
         let mut reader = reader;
         let cues = super::mkv_cues::scan_cues(&mut reader);
+        let rotations = super::mkv_cues::scan_rotations(&mut reader);
         let shared = super::mkv_cues::SharedReader::new(reader);
         let raw = shared.clone();
 
@@ -565,10 +580,13 @@ impl<R: Read + Seek> MkvDemux<R> {
                     .default_duration()
                     .map(|d| 1_000_000_000.0 / d.get() as f64),
                 color: colour_of(v),
-                display: display_par(v).map(|par| crate::format::DisplayGeometry {
-                    par,
-                    rotation: crate::format::Rotation::None,
-                }),
+                display: display_geometry(
+                    display_par(v),
+                    rotations
+                        .iter()
+                        .find(|(track, _)| *track == entry.track_number().get())
+                        .map(|(_, rotation)| *rotation),
+                ),
                 bit_depth: bit_depth_of(&codec, entry.codec_private(), v),
             });
             let audio_info = entry.audio().map(|a| MkvAudioInfo {
