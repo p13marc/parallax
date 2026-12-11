@@ -10,6 +10,37 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-11
+
+The architecture round (#446): three layers — core, media, engine — and one
+of everything. A second wasm-clean crate, **`parallax-pipeline-media`**, is
+published for the first time: the converters, the MPEG-TS and MP4 parsers
+and writers, and KLV, all of which now also run in a browser through
+`parallax-web`. The engine lost what it had two of: one element trait family
+(`Transform`; `Element`, `SyncElement` and the `Simple*` generation are
+gone), one `PixelFormat`, one `SampleFormat`, one caps declaration per pad.
+The real-time thread was brought under the contract the tasks follow: it
+back-pressures between its own nodes, flushes them at the end, ends the run
+on an error and tells its sinks how the run ended.
+
+**This release breaks source and plugins.** Plugin ABI **19 → 21**: rebuild
+every plugin. Each section below marked *breaking* says what replaces what;
+the ones most code meets are `Element` → `Transform`
+(`process` → `transform`, returning `Output`), `SampleFormat::S16` →
+`S16Le` (and the like), and `input_caps()`/`output_caps()` →
+`input_media_caps()`/`output_media_caps()`.
+
+Publish order: `parallax-pipeline-core` 0.14.0, `parallax-pipeline-media`
+0.14.0, `parallax-pipeline-macros` **0.3.0** (its default `element_type` is
+`Transform` now), then `parallax-pipeline` 0.14.0.
+
+Not verified for this release: real ALSA or PipeWire devices in the sample
+formats they newly accept; the browser viewer against a live stream
+(`scripts/web_e2e.py` needs a zenoh router this machine does not have — the
+Node smoke of the wasm module passes); a fully real-time graph running to
+its own end of stream (such a thread still runs until the run stops it).
+Colour conversion and the demux/decode path measure the same as 0.13.0.
+
 ### Fixed: an error on the RT thread ends the run, and a sink there is told how it ended (#480)
 
 The real-time data thread logged an element's error and carried on, so a
@@ -2770,7 +2801,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.13.0...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.14.0...HEAD
+[0.14.0]: https://github.com/p13marc/parallax/releases/tag/0.14.0
 [0.13.0]: https://github.com/p13marc/parallax/releases/tag/0.13.0
 [0.12.1]: https://github.com/p13marc/parallax/releases/tag/0.12.1
 [0.12.0]: https://github.com/p13marc/parallax/releases/tag/0.12.0

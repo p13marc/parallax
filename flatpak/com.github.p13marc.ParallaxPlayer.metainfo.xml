@@ -64,6 +64,15 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.14.0" date="2026-12-11">
+      <description>
+        <p>Maintenance.</p>
+        <ul>
+          <li>The graphics library is updated (wgpu 31)</li>
+          <li>Nothing changes in how the player looks or is used</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.13.0" date="2026-12-10">
       <description>
         <p>Track keys, and fixes.</p>

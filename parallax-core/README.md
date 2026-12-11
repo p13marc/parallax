@@ -5,7 +5,7 @@ operating system: what a stream *is*, without anything that moves one.
 
 ```toml
 [dependencies]
-parallax-pipeline-core = "0.13"   # the library is `parallax_core`
+parallax-pipeline-core = "0.14"   # the library is `parallax_core`
 ```
 
 | Module | Holds |

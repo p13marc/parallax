@@ -2,16 +2,23 @@
 # Published as `parallax-pipeline-media` (the bare `parallax` names are
 # squatted); the lib target keeps the import name `parallax_media`.
 name = "parallax-pipeline-media"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.97"
-description = "The bytes-to-bytes half of Parallax: pixel and sample format conversion, scaling and resampling, with no operating system and no runtime. Builds for wasm32."
+description = "The bytes-to-bytes half of Parallax: pixel and sample conversion, scaling, resampling, MPEG-TS and MP4 parsing and writing, and KLV, with no operating system and no runtime. Builds for wasm32."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/p13marc/parallax"
 documentation = "https://docs.rs/parallax-pipeline-media"
 readme = "README.md"
 keywords = ["streaming", "video", "audio", "wasm", "codec"]
 categories = ["multimedia", "wasm"]
+# The working notes stay in the repository (#309).
+exclude = ["CLAUDE.md"]
+
+# docs.rs builds no features by default, which would leave the containers
+# documented nowhere.
+[package.metadata.docs.rs]
+features = ["simd-colorspace", "mpeg-ts", "mp4"]
 
 [lib]
 name = "parallax_media"
@@ -21,7 +28,7 @@ name = "parallax_media"
 # and do real work on payloads. `just check-wasm` and CI's `web` job build it
 # for `wasm32-unknown-unknown` to hold the line.
 [dependencies]
-parallax-core = { package = "parallax-pipeline-core", version = "0.13.0", path = "../parallax-core" }
+parallax-core = { package = "parallax-pipeline-core", version = "0.14.0", path = "../parallax-core" }
 tracing = "0.1"
 yuv = { version = "0.8", optional = true }
 mpeg2ts-reader = { version = "0.18", optional = true }

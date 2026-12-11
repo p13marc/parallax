@@ -4723,7 +4723,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-iced"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytemuck",
  "iced",
@@ -4735,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-pipeline"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "alsa",
  "ash",
@@ -4812,7 +4812,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-pipeline-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "ciborium",
  "rkyv",
@@ -4834,7 +4834,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-pipeline-media"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "mp4",
  "mpeg2ts-reader",
@@ -4846,7 +4846,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-player"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "ashpd",
