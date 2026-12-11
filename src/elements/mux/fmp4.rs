@@ -24,6 +24,9 @@ pub struct FMp4MuxProfile;
 impl ArenaProfile for FMp4MuxProfile {
     const NAME: &'static str = "fmp4mux";
     const SLOTS: usize = defaults::MIN_OUTPUT_SLOT_COUNT;
+    // No floor: `ArenaStore` grows a slot to the run it is asked for, and a
+    // fragment is as large as what it holds — megabytes for a second of
+    // video. Growth is what sizes the slots, not this.
     const MIN_SLOT_SIZE: usize = 0;
 }
 

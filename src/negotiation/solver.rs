@@ -5,7 +5,7 @@ use super::converters::{
     diff_caps,
 };
 use super::error::NegotiationError;
-use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MediaCaps, MediaFormat};
+use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MediaFormat};
 use crate::memory::MemoryType;
 use std::collections::HashMap;
 
@@ -111,38 +111,19 @@ impl ElementCaps {
         }
     }
 
-    /// Add caps for a sink (input) pad.
-    ///
-    /// The one-entry shorthand: a `MediaCaps` becomes an `ElementMediaCaps`
-    /// with that single entry.
-    pub fn add_sink_pad(&mut self, pad_name: impl Into<String>, caps: MediaCaps) {
-        self.sink_caps
-            .insert(pad_name.into(), ElementMediaCaps::from(caps));
+    /// Declare a sink (input) pad: what it takes, in order of preference.
+    /// One format+memory pair, or a list of them.
+    pub fn add_sink_pad(&mut self, pad_name: impl Into<String>, caps: impl Into<ElementMediaCaps>) {
+        self.sink_caps.insert(pad_name.into(), caps.into());
     }
 
-    /// Add caps for a source (output) pad.
-    ///
-    /// The one-entry shorthand: a `MediaCaps` becomes an `ElementMediaCaps`
-    /// with that single entry.
-    pub fn add_source_pad(&mut self, pad_name: impl Into<String>, caps: MediaCaps) {
-        self.source_caps
-            .insert(pad_name.into(), ElementMediaCaps::from(caps));
-    }
-
-    /// Add multi-format caps for a sink (input) pad.
-    ///
-    /// This allows declaring multiple supported format+memory combinations,
-    /// ordered by preference.
-    pub fn add_sink_pad_multi(&mut self, pad_name: impl Into<String>, caps: ElementMediaCaps) {
-        self.sink_caps.insert(pad_name.into(), caps);
-    }
-
-    /// Add multi-format caps for a source (output) pad.
-    ///
-    /// This allows declaring multiple supported format+memory combinations,
-    /// ordered by preference.
-    pub fn add_source_pad_multi(&mut self, pad_name: impl Into<String>, caps: ElementMediaCaps) {
-        self.source_caps.insert(pad_name.into(), caps);
+    /// Declare a source (output) pad: what it gives, in order of preference.
+    pub fn add_source_pad(
+        &mut self,
+        pad_name: impl Into<String>,
+        caps: impl Into<ElementMediaCaps>,
+    ) {
+        self.source_caps.insert(pad_name.into(), caps.into());
     }
 }
 
@@ -465,14 +446,14 @@ mod tests {
 
         // Source produces 1080p video
         let mut source_caps = ElementCaps::new("source");
-        source_caps.add_source_pad("src", MediaCaps::from(video_1080p()));
+        source_caps.add_source_pad("src", FormatMemoryCap::from(video_1080p()));
         solver.add_element(source_caps);
 
         // Sink accepts any video
         let mut sink_caps = ElementCaps::new("sink");
         sink_caps.add_sink_pad(
             "sink",
-            MediaCaps::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
+            FormatMemoryCap::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
         );
         solver.add_element(sink_caps);
 
@@ -501,7 +482,7 @@ mod tests {
         let mut source_caps = ElementCaps::new("source");
         source_caps.add_source_pad(
             "src",
-            MediaCaps::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
+            FormatMemoryCap::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
         );
         solver.add_element(source_caps);
 
@@ -509,7 +490,7 @@ mod tests {
         let mut sink_caps = ElementCaps::new("sink");
         sink_caps.add_sink_pad(
             "sink",
-            MediaCaps::from_format(FormatCaps::Video(VideoCodec::H264)),
+            FormatMemoryCap::from_format(FormatCaps::Video(VideoCodec::H264)),
         );
         solver.add_element(sink_caps);
 
@@ -537,7 +518,7 @@ mod tests {
         let mut source_caps = ElementCaps::new("source");
         source_caps.add_source_pad(
             "src",
-            MediaCaps::new(
+            FormatMemoryCap::new(
                 FormatCaps::VideoRaw(VideoFormatCaps::any()),
                 MemoryCaps::cpu_only(),
             ),
@@ -548,7 +529,7 @@ mod tests {
         let mut sink_caps = ElementCaps::new("sink");
         sink_caps.add_sink_pad(
             "sink",
-            MediaCaps::new(
+            FormatMemoryCap::new(
                 FormatCaps::VideoRaw(VideoFormatCaps::any()),
                 MemoryCaps::cpu_only(),
             ),
@@ -579,13 +560,13 @@ mod tests {
         let mut source_caps = ElementCaps::new("source");
         source_caps.add_source_pad(
             "src",
-            MediaCaps::new(FormatCaps::VideoRaw(VideoFormatCaps::any()), source_memory),
+            FormatMemoryCap::new(FormatCaps::VideoRaw(VideoFormatCaps::any()), source_memory),
         );
         solver.add_element(source_caps);
         let mut sink_caps = ElementCaps::new("sink");
         sink_caps.add_sink_pad(
             "sink",
-            MediaCaps::new(FormatCaps::VideoRaw(VideoFormatCaps::any()), sink_memory),
+            FormatMemoryCap::new(FormatCaps::VideoRaw(VideoFormatCaps::any()), sink_memory),
         );
         solver.add_element(sink_caps);
         solver.add_link(LinkInfo {
@@ -678,24 +659,24 @@ mod tests {
 
         // source -> filter -> sink
         let mut source_caps = ElementCaps::new("source");
-        source_caps.add_source_pad("src", MediaCaps::from(format.clone()));
+        source_caps.add_source_pad("src", FormatMemoryCap::from(format.clone()));
         solver.add_element(source_caps);
 
         let mut filter_caps = ElementCaps::new("filter");
         filter_caps.add_sink_pad(
             "sink",
-            MediaCaps::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
+            FormatMemoryCap::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
         );
         filter_caps.add_source_pad(
             "src",
-            MediaCaps::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
+            FormatMemoryCap::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
         );
         solver.add_element(filter_caps);
 
         let mut sink_caps = ElementCaps::new("sink");
         sink_caps.add_sink_pad(
             "sink",
-            MediaCaps::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
+            FormatMemoryCap::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
         );
         solver.add_element(sink_caps);
 
@@ -745,14 +726,14 @@ mod tests {
 
         // Source with multiple outputs (like a demuxer)
         let mut demux_caps = ElementCaps::new("demux");
-        demux_caps.add_sink_pad("sink", MediaCaps::any());
+        demux_caps.add_sink_pad("sink", FormatMemoryCap::any());
         demux_caps.add_source_pad(
             "video",
-            MediaCaps::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
+            FormatMemoryCap::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
         );
         demux_caps.add_source_pad(
             "audio",
-            MediaCaps::from_format(FormatCaps::Audio(crate::format::AudioCodec::Aac)),
+            FormatMemoryCap::from_format(FormatCaps::Audio(crate::format::AudioCodec::Aac)),
         );
         solver.add_element(demux_caps);
 
@@ -760,7 +741,7 @@ mod tests {
         let mut video_sink = ElementCaps::new("video_sink");
         video_sink.add_sink_pad(
             "sink",
-            MediaCaps::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
+            FormatMemoryCap::from_format(FormatCaps::VideoRaw(VideoFormatCaps::any())),
         );
         solver.add_element(video_sink);
 
@@ -768,7 +749,7 @@ mod tests {
         let mut audio_sink = ElementCaps::new("audio_sink");
         audio_sink.add_sink_pad(
             "sink",
-            MediaCaps::from_format(FormatCaps::Audio(crate::format::AudioCodec::Aac)),
+            FormatMemoryCap::from_format(FormatCaps::Audio(crate::format::AudioCodec::Aac)),
         );
         solver.add_element(audio_sink);
 
@@ -835,7 +816,7 @@ mod tests {
         ]);
 
         let mut source_caps = ElementCaps::new("camera");
-        source_caps.add_source_pad_multi("src", source_multi_caps);
+        source_caps.add_source_pad("src", source_multi_caps);
         solver.add_element(source_caps);
 
         // Sink only accepts RGB
@@ -846,7 +827,7 @@ mod tests {
         let mut sink_caps = ElementCaps::new("display");
         sink_caps.add_sink_pad(
             "sink",
-            MediaCaps::new(FormatCaps::VideoRaw(rgb_only), MemoryCaps::cpu_only()),
+            FormatMemoryCap::new(FormatCaps::VideoRaw(rgb_only), MemoryCaps::cpu_only()),
         );
         solver.add_element(sink_caps);
 
@@ -899,7 +880,7 @@ mod tests {
         ]);
 
         let mut source_caps = ElementCaps::new("source");
-        source_caps.add_source_pad_multi("src", source_multi_caps);
+        source_caps.add_source_pad("src", source_multi_caps);
         solver.add_element(source_caps);
 
         // Sink accepts both RGB and I420
@@ -909,7 +890,7 @@ mod tests {
         ]);
 
         let mut sink_caps = ElementCaps::new("sink");
-        sink_caps.add_sink_pad_multi("sink", sink_multi_caps);
+        sink_caps.add_sink_pad("sink", sink_multi_caps);
         solver.add_element(sink_caps);
 
         solver.add_link(LinkInfo {
@@ -950,7 +931,7 @@ mod tests {
         )]);
 
         let mut source_caps = ElementCaps::new("camera");
-        source_caps.add_source_pad_multi("src", source_multi_caps);
+        source_caps.add_source_pad("src", source_multi_caps);
         solver.add_element(source_caps);
 
         // Sink only accepts RGBA
@@ -962,7 +943,7 @@ mod tests {
         let mut sink_caps = ElementCaps::new("display");
         sink_caps.add_sink_pad(
             "sink",
-            MediaCaps::new(FormatCaps::VideoRaw(rgba_caps), MemoryCaps::cpu_only()),
+            FormatMemoryCap::new(FormatCaps::VideoRaw(rgba_caps), MemoryCaps::cpu_only()),
         );
         solver.add_element(sink_caps);
 

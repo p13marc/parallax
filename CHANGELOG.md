@@ -10,6 +10,40 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed (breaking): one caps declaration per pad (#474)
+
+A pad was described three ways — `Caps` from `input_caps()`/`output_caps()`,
+`MediaCaps` in the solver, `ElementMediaCaps` from
+`input_media_caps()`/`output_media_caps()` — and only the last was
+negotiated. An element could declare one thing in each and nothing compared
+them. Now there is one.
+
+- **`input_caps()` and `output_caps()` are removed** from `Source`,
+  `AsyncSource`, `Sink`, `AsyncSink`, `Transform`, `AsyncTransform` and
+  `AsyncElementDyn`, and `Node::input_caps()`/`output_caps()` with them.
+  Implement `input_media_caps()`/`output_media_caps()`. An element that
+  returned a `Caps` keeps the same meaning with `.into()`:
+  `fn output_media_caps(&self) -> ElementMediaCaps { Caps::new(f).into() }`.
+- `Demuxer::input_caps` is `Demuxer::input_media_caps`, and
+  `Muxer::output_caps` is `Muxer::output_media_caps`.
+- **`MediaCaps` is removed**: it had the same two fields as
+  `FormatMemoryCap`, which gains its `from_format`, `fixate_format`,
+  `fixate_format_with_defaults` and `fixate_memory`.
+  `ElementMediaCaps::from_media_caps` goes with it (`single`, or `.into()`).
+  `CapsChangedEvent::new_caps` is a `FormatMemoryCap`.
+- `ElementCaps::add_sink_pad`/`add_source_pad` take anything that converts
+  into an `ElementMediaCaps` — one pair or a list — and
+  `add_sink_pad_multi`/`add_source_pad_multi` are removed.
+- `Caps` stays for what it describes well: the formats of a stream that was
+  found (a demuxer's `outputs()`, a muxer's `inputs()`, the pad-added
+  callback, the IPC elements).
+- Two declarations that were being ignored are now read, which can change
+  what `prepare()` accepts: an `AsyncTransform`'s
+  `input_media_caps`/`output_media_caps` (its adapter forwarded only the
+  format-only pair), and the formats given to `IpcSink::with_caps` (stored,
+  and negotiated as any format).
+- Plugin ABI **21**: two vtable slots are gone. Rebuild plugins.
+
 ### Changed: the MPEG-TS and fragmented-MP4 writers are in `parallax-media` (#448)
 
 The second half of #448: the readers moved in 0.13's successor PRs, the

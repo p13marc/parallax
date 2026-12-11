@@ -529,20 +529,13 @@ pub trait Source: Send {
         std::any::type_name::<Self>()
     }
 
-    /// Get the output caps (what formats this source produces).
-    fn output_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the output media caps with format+memory constraints.
+    /// What this source gives: format+memory pairs in order of preference —
+    /// a camera might offer NV12 on DMA-BUF, then YUYV on CPU. This is the
+    /// one caps declaration of the pad (#474).
     ///
-    /// This is the enhanced version of `output_caps()` that allows specifying
-    /// multiple format+memory combinations. For example, a camera might support
-    /// YUYV on CPU and NV12 on DMA-BUF.
-    ///
-    /// Default implementation converts from `output_caps()` assuming CPU memory.
+    /// The default declares nothing: any format, any memory.
     fn output_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.output_caps())
+        ElementMediaCaps::any()
     }
 
     /// Get the preferred buffer size for this source.
@@ -650,16 +643,11 @@ pub trait AsyncSource: Send {
         std::any::type_name::<Self>()
     }
 
-    /// Get the output caps (what formats this source produces).
-    fn output_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the output media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `output_caps()` assuming CPU memory.
+    /// What this element gives: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn output_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.output_caps())
+        ElementMediaCaps::any()
     }
 
     /// Get the preferred buffer size for this source.
@@ -758,16 +746,11 @@ pub trait Sink: Send {
         std::any::type_name::<Self>()
     }
 
-    /// Get the input caps (what formats this sink accepts).
-    fn input_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the input media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `input_caps()` assuming CPU memory.
+    /// What this element takes: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn input_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.input_caps())
+        ElementMediaCaps::any()
     }
 
     /// Get execution hints for automatic scheduling decisions.
@@ -886,16 +869,11 @@ pub trait AsyncSink: Send {
         std::any::type_name::<Self>()
     }
 
-    /// Get the input caps (what formats this sink accepts).
-    fn input_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the input media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `input_caps()` assuming CPU memory.
+    /// What this element takes: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn input_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.input_caps())
+        ElementMediaCaps::any()
     }
 
     /// Get execution hints for automatic scheduling decisions.
@@ -1032,28 +1010,18 @@ pub trait Transform: Send {
         std::any::type_name::<Self>()
     }
 
-    /// Get the input caps (what formats this transform accepts).
-    fn input_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the output caps (what formats this transform produces).
-    fn output_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the input media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `input_caps()` assuming CPU memory.
+    /// What this element takes: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn input_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.input_caps())
+        ElementMediaCaps::any()
     }
 
-    /// Get the output media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `output_caps()` assuming CPU memory.
+    /// What this element gives: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn output_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.output_caps())
+        ElementMediaCaps::any()
     }
 
     /// Get execution hints for automatic scheduling decisions.
@@ -1170,28 +1138,18 @@ pub trait AsyncTransform: Send {
         std::any::type_name::<Self>()
     }
 
-    /// Get the input caps (what formats this transform accepts).
-    fn input_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the output caps (what formats this transform produces).
-    fn output_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the input media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `input_caps()` assuming CPU memory.
+    /// What this element takes: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn input_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.input_caps())
+        ElementMediaCaps::any()
     }
 
-    /// Get the output media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `output_caps()` assuming CPU memory.
+    /// What this element gives: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn output_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.output_caps())
+        ElementMediaCaps::any()
     }
 
     /// Get execution hints for automatic scheduling decisions.
@@ -1304,14 +1262,6 @@ impl Transform for Box<dyn Transform + Send> {
 
     fn name(&self) -> &str {
         (**self).name()
-    }
-
-    fn input_caps(&self) -> Caps {
-        (**self).input_caps()
-    }
-
-    fn output_caps(&self) -> Caps {
-        (**self).output_caps()
     }
 
     fn input_media_caps(&self) -> ElementMediaCaps {
@@ -1634,9 +1584,10 @@ pub trait Demuxer: Send {
     /// Get the current output pads and their formats.
     fn outputs(&self) -> &[(PadId, Caps)];
 
-    /// Get the input caps (what formats this demuxer accepts).
-    fn input_caps(&self) -> Caps {
-        Caps::any()
+    /// What this demuxer takes on its input: format and memory, in order
+    /// of preference.
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        ElementMediaCaps::any()
     }
 
     /// Register a callback for when new pads are added.
@@ -1724,9 +1675,10 @@ pub trait Muxer: Send {
     /// Get the current input pads and their formats.
     fn inputs(&self) -> &[(PadId, Caps)];
 
-    /// Get the output caps (what format this muxer produces).
-    fn output_caps(&self) -> Caps {
-        Caps::any()
+    /// What this muxer gives on its output: format and memory, in order of
+    /// preference.
+    fn output_media_caps(&self) -> ElementMediaCaps {
+        ElementMediaCaps::any()
     }
 
     /// Register a callback for when new input pads are added.
@@ -1891,28 +1843,18 @@ pub trait AsyncElementDyn {
         ))
     }
 
-    /// Get the input caps (for validation).
-    fn input_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the output caps (for validation).
-    fn output_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    /// Get the input media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `input_caps()` assuming CPU memory.
+    /// What this element takes: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn input_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.input_caps())
+        ElementMediaCaps::any()
     }
 
-    /// Get the output media caps with format+memory constraints.
-    ///
-    /// Default implementation converts from `output_caps()` assuming CPU memory.
+    /// What this element gives: format+memory pairs in order of preference.
+    /// The one caps declaration of the pad (#474); the default declares
+    /// nothing — any format, any memory.
     fn output_media_caps(&self) -> ElementMediaCaps {
-        ElementMediaCaps::from(self.output_caps())
+        ElementMediaCaps::any()
     }
 
     /// Get execution hints for automatic scheduling decisions.
@@ -2470,10 +2412,6 @@ impl<S: Source + Send + 'static> SendAsyncElementDyn for SourceAdapter<S> {
         SendAsyncElementDyn::process_inline(self, input)
     }
 
-    fn output_caps(&self) -> Caps {
-        self.inner.output_caps()
-    }
-
     fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
         self.inner.output_media_caps()
     }
@@ -2691,10 +2629,6 @@ impl<S: Sink + Send + 'static> SendAsyncElementDyn for SinkAdapter<S> {
         SendAsyncElementDyn::process_inline(self, input)
     }
 
-    fn input_caps(&self) -> Caps {
-        self.inner.input_caps()
-    }
-
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
         self.inner.input_media_caps()
     }
@@ -2820,14 +2754,6 @@ impl<T: Transform + Send + 'static> SendAsyncElementDyn for TransformAdapter<T> 
 
     async fn process(&mut self, input: Option<Buffer>) -> Result<Option<Buffer>> {
         SendAsyncElementDyn::process_inline(self, input)
-    }
-
-    fn input_caps(&self) -> Caps {
-        self.inner.input_caps()
-    }
-
-    fn output_caps(&self) -> Caps {
-        self.inner.output_caps()
     }
 
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
@@ -2990,10 +2916,6 @@ impl<S: AsyncSource + Send + 'static> SendAsyncElementDyn for AsyncSourceAdapter
         }
     }
 
-    fn output_caps(&self) -> Caps {
-        self.inner.output_caps()
-    }
-
     fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
         self.inner.output_media_caps()
     }
@@ -3151,10 +3073,6 @@ impl<S: AsyncSink + Send + 'static> SendAsyncElementDyn for AsyncSinkAdapter<S> 
         Ok(None)
     }
 
-    fn input_caps(&self) -> Caps {
-        self.inner.input_caps()
-    }
-
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
         self.inner.input_media_caps()
     }
@@ -3269,12 +3187,12 @@ impl<T: AsyncTransform + Send + 'static> SendAsyncElementDyn for AsyncTransformA
         self.pending.pop_front()
     }
 
-    fn input_caps(&self) -> Caps {
-        self.inner.input_caps()
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        self.inner.input_media_caps()
     }
 
-    fn output_caps(&self) -> Caps {
-        self.inner.output_caps()
+    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
+        self.inner.output_media_caps()
     }
 
     fn execution_hints(&self) -> ExecutionHints {
@@ -3476,14 +3394,8 @@ impl<D: Demuxer + Send + 'static> SendAsyncElementDyn for DemuxerAdapter<D> {
         SendAsyncElementDyn::process_demux_inline(self, input)
     }
 
-    fn input_caps(&self) -> Caps {
-        self.inner.input_caps()
-    }
-
-    fn output_caps(&self) -> Caps {
-        // For demuxers, output caps is the union of all output pad caps
-        // For now, return Any - proper per-pad caps are accessed via outputs()
-        Caps::any()
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        self.inner.input_media_caps()
     }
 
     fn execution_hints(&self) -> ExecutionHints {
@@ -3632,14 +3544,8 @@ impl<M: Muxer + Send + 'static> SendAsyncElementDyn for MuxerAdapter<M> {
         drain_flush(|| self.inner.flush())
     }
 
-    fn input_caps(&self) -> Caps {
-        // For muxers, input caps is the union of all input pad caps
-        // For now, return Any - proper per-pad caps are accessed via inputs()
-        Caps::any()
-    }
-
-    fn output_caps(&self) -> Caps {
-        self.inner.output_caps()
+    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
+        self.inner.output_media_caps()
     }
 
     fn execution_hints(&self) -> ExecutionHints {

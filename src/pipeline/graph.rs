@@ -6,7 +6,7 @@ use crate::element::{
     Transform, TransformAdapter,
 };
 use crate::error::{Error, Result};
-use crate::format::{Caps, ElementMediaCaps, MediaFormat};
+use crate::format::{ElementMediaCaps, MediaFormat};
 use crate::memory::{BufferPool, MemoryType};
 use crate::negotiation::{
     ConverterInsertion, ConverterRegistry, ElementCaps, LinkInfo as NegLinkInfo, NegotiationResult,
@@ -182,10 +182,6 @@ pub struct Node {
     element: Option<Box<DynAsyncElement<'static>>>,
     /// Cached element type (so we don't need the element to query it).
     element_type: ElementType,
-    /// Cached input caps (so we don't need the element to query them).
-    input_caps: Caps,
-    /// Cached output caps (so we don't need the element to query them).
-    output_caps: Caps,
     /// Cached input media caps with format+memory constraints.
     input_media_caps: ElementMediaCaps,
     /// Cached output media caps with format+memory constraints.
@@ -208,8 +204,6 @@ impl Node {
     pub fn new(name: impl Into<String>, element: Box<DynAsyncElement<'static>>) -> Self {
         let name = name.into();
         let element_type = element.element_type();
-        let input_caps = element.input_caps();
-        let output_caps = element.output_caps();
         let input_media_caps = element.input_media_caps();
         let output_media_caps = element.output_media_caps();
 
@@ -235,8 +229,6 @@ impl Node {
             name,
             element: Some(element),
             element_type,
-            input_caps,
-            output_caps,
             input_media_caps,
             output_media_caps,
             input_pads,
@@ -276,16 +268,6 @@ impl Node {
     /// Get the element type.
     pub fn element_type(&self) -> ElementType {
         self.element_type
-    }
-
-    /// Get the input caps (formats this element accepts).
-    pub fn input_caps(&self) -> &Caps {
-        &self.input_caps
-    }
-
-    /// Get the output caps (formats this element produces).
-    pub fn output_caps(&self) -> &Caps {
-        &self.output_caps
     }
 
     /// Get the input media caps with format+memory constraints.
@@ -2385,13 +2367,13 @@ impl Pipeline {
         // multiple format+memory combinations
         let input_media_caps = node.input_media_caps();
         if !input_media_caps.is_any() || node.element_type() != ElementType::Source {
-            element_caps.add_sink_pad_multi("sink", input_media_caps.clone());
+            element_caps.add_sink_pad("sink", input_media_caps.clone());
         }
 
         // Add source pad caps (output) - use ElementMediaCaps
         let output_media_caps = node.output_media_caps();
         if !output_media_caps.is_any() || node.element_type() != ElementType::Sink {
-            element_caps.add_source_pad_multi("src", output_media_caps.clone());
+            element_caps.add_source_pad("src", output_media_caps.clone());
         }
 
         // Register every *declared* pad under its real name too, so links
@@ -2401,12 +2383,12 @@ impl Pipeline {
         // element-level caps for now.
         for pad in node.output_pads() {
             if pad.name() != "src" {
-                element_caps.add_source_pad_multi(pad.name(), output_media_caps.clone());
+                element_caps.add_source_pad(pad.name(), output_media_caps.clone());
             }
         }
         for pad in node.input_pads() {
             if pad.name() != "sink" {
-                element_caps.add_sink_pad_multi(pad.name(), input_media_caps.clone());
+                element_caps.add_sink_pad(pad.name(), input_media_caps.clone());
             }
         }
 
@@ -2612,20 +2594,20 @@ impl Pipeline {
         // List nodes
         writeln!(out, "Elements:").unwrap();
         for (id, node) in self.nodes() {
-            let input = node.input_caps();
-            let output = node.output_caps();
+            let describe = |caps: &ElementMediaCaps| {
+                if caps.is_any() {
+                    "any".to_string()
+                } else {
+                    format!(
+                        "{:?}",
+                        caps.iter().map(|cap| &cap.format).collect::<Vec<_>>()
+                    )
+                }
+            };
             let caps_info = format!(
                 "in={}, out={}",
-                if input.is_any() {
-                    "any".to_string()
-                } else {
-                    format!("{:?}", input.formats())
-                },
-                if output.is_any() {
-                    "any".to_string()
-                } else {
-                    format!("{:?}", output.formats())
-                }
+                describe(node.input_media_caps()),
+                describe(node.output_media_caps())
             );
 
             writeln!(
@@ -3446,8 +3428,8 @@ mod tests {
         // Test cached caps
         let node = pipeline.get_node(src).unwrap();
         // TestSource doesn't override caps, so should be Any
-        assert!(node.input_caps().is_any());
-        assert!(node.output_caps().is_any());
+        assert!(node.input_media_caps().is_any());
+        assert!(node.output_media_caps().is_any());
     }
 
     #[test]
@@ -3646,6 +3628,7 @@ mod tests {
     #[test]
     fn link_order_outlives_the_edge_indices() {
         use crate::element::{Muxer, MuxerAdapter, MuxerInput, PadAddedCallback, PadId};
+        use crate::format::Caps;
 
         struct TestMuxer(Vec<(PadId, Caps)>);
         impl Muxer for TestMuxer {

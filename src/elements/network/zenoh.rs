@@ -1252,7 +1252,7 @@ impl AsyncSource for ZenohSrc {
         use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps};
 
         if self.profile != WireProfile::Media {
-            return ElementMediaCaps::from(crate::format::Caps::any());
+            return ElementMediaCaps::any();
         }
 
         let format = match self.shape.codec() {

@@ -737,16 +737,6 @@ impl AsyncSink for AppVideoSink {
         Ok(())
     }
 
-    fn input_caps(&self) -> crate::format::Caps {
-        crate::format::Caps::video_raw_any_resolution(
-            self.acceptance
-                .formats
-                .first()
-                .copied()
-                .unwrap_or(crate::format::PixelFormat::Rgba),
-        )
-    }
-
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
         use crate::format::{
             CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryLayout, VideoFormatCaps,

@@ -17,7 +17,6 @@
 //! - [`VideoFormatCaps`]: Video format with constraints
 //! - [`AudioFormatCaps`]: Audio format with constraints
 //! - [`MemoryCaps`]: Memory type constraints
-//! - [`MediaCaps`]: Combined format + memory caps
 //!
 //! ```rust,ignore
 //! use parallax_core::format::{CapsValue, VideoFormatCaps, PixelFormat, Framerate};
@@ -2370,94 +2369,6 @@ impl Default for MemoryCaps {
 }
 
 // ============================================================================
-// Media Caps - combined format + memory
-// ============================================================================
-
-/// Combined format and memory capabilities.
-///
-/// This is the complete specification for what an element can handle.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MediaCaps {
-    /// Format constraints.
-    pub format: FormatCaps,
-    /// Memory constraints.
-    pub memory: MemoryCaps,
-}
-
-impl MediaCaps {
-    /// Create caps that accept anything.
-    pub fn any() -> Self {
-        Self {
-            format: FormatCaps::Any,
-            memory: MemoryCaps::any(),
-        }
-    }
-
-    /// Create caps with specific format, any memory.
-    pub fn from_format(format: FormatCaps) -> Self {
-        Self {
-            format,
-            memory: MemoryCaps::any(),
-        }
-    }
-
-    /// Create caps with specific format and memory.
-    pub fn new(format: FormatCaps, memory: MemoryCaps) -> Self {
-        Self { format, memory }
-    }
-
-    /// Intersect with another media caps.
-    pub fn intersect(&self, other: &Self) -> Option<Self> {
-        Some(Self {
-            format: self.format.intersect(&other.format)?,
-            memory: self.memory.intersect(&other.memory)?,
-        })
-    }
-
-    /// Fixate format (memory type chosen separately).
-    pub fn fixate_format(&self) -> Option<MediaFormat> {
-        self.format.fixate()
-    }
-
-    /// Fixate format with defaults for unconstrained values.
-    pub fn fixate_format_with_defaults(&self) -> MediaFormat {
-        self.format.fixate_with_defaults()
-    }
-
-    /// Fixate memory type.
-    pub fn fixate_memory(&self) -> Option<MemoryType> {
-        self.memory.fixate()
-    }
-}
-
-impl Default for MediaCaps {
-    fn default() -> Self {
-        Self::any()
-    }
-}
-
-impl From<MediaFormat> for MediaCaps {
-    fn from(format: MediaFormat) -> Self {
-        Self {
-            format: format.into(),
-            memory: MemoryCaps::any(),
-        }
-    }
-}
-
-impl From<Caps> for MediaCaps {
-    fn from(caps: Caps) -> Self {
-        if caps.is_any() {
-            Self::any()
-        } else if let Some(format) = caps.preferred() {
-            Self::from_format(format.clone().into())
-        } else {
-            Self::any()
-        }
-    }
-}
-
-// ============================================================================
 // ElementMediaCaps - format + memory combinations
 // ============================================================================
 
@@ -2503,6 +2414,29 @@ pub struct FormatMemoryCap {
 }
 
 impl FormatMemoryCap {
+    /// A format constraint with any memory.
+    pub fn from_format(format: FormatCaps) -> Self {
+        Self {
+            format,
+            memory: MemoryCaps::any(),
+        }
+    }
+
+    /// The format this fixates to, if it is fully specified.
+    pub fn fixate_format(&self) -> Option<MediaFormat> {
+        self.format.fixate()
+    }
+
+    /// The format this fixates to, with defaults for what is unconstrained.
+    pub fn fixate_format_with_defaults(&self) -> MediaFormat {
+        self.format.fixate_with_defaults()
+    }
+
+    /// The memory type this fixates to.
+    pub fn fixate_memory(&self) -> Option<MemoryType> {
+        self.memory.fixate()
+    }
+
     /// Create a new format+memory capability.
     pub fn new(format: FormatCaps, memory: MemoryCaps) -> Self {
         Self { format, memory }
@@ -2536,21 +2470,9 @@ impl FormatMemoryCap {
     }
 }
 
-impl From<MediaCaps> for FormatMemoryCap {
-    fn from(caps: MediaCaps) -> Self {
-        Self {
-            format: caps.format,
-            memory: caps.memory,
-        }
-    }
-}
-
-impl From<FormatMemoryCap> for MediaCaps {
-    fn from(cap: FormatMemoryCap) -> Self {
-        MediaCaps {
-            format: cap.format,
-            memory: cap.memory,
-        }
+impl From<MediaFormat> for FormatMemoryCap {
+    fn from(format: MediaFormat) -> Self {
+        Self::from_format(format.into())
     }
 }
 
@@ -2648,11 +2570,6 @@ impl ElementMediaCaps {
         Self {
             caps: smallvec::smallvec![cap],
         }
-    }
-
-    /// Create caps from a simple MediaCaps (single format+memory).
-    pub fn from_media_caps(caps: MediaCaps) -> Self {
-        Self::single(caps.into())
     }
 
     /// Check if this accepts any format (no constraints).
@@ -2766,12 +2683,6 @@ impl Default for ElementMediaCaps {
     }
 }
 
-impl From<MediaCaps> for ElementMediaCaps {
-    fn from(caps: MediaCaps) -> Self {
-        Self::single(caps.into())
-    }
-}
-
 impl From<Caps> for ElementMediaCaps {
     fn from(caps: Caps) -> Self {
         Self::from_caps(&caps)
@@ -2785,14 +2696,18 @@ impl From<FormatMemoryCap> for ElementMediaCaps {
 }
 
 // ============================================================================
-// Caps: the format-only view of what a pad takes or gives
+// Caps: the formats of a stream that was found
 // ============================================================================
 
-/// Capabilities: what formats an element accepts/produces.
+/// A list of concrete formats: what a stream that was *found* carries.
 ///
-/// Caps describe the formats an element can handle. They're used for:
-/// - Pipeline validation (ensuring connected elements are compatible)
-/// - Format negotiation (choosing the best format for a connection)
+/// This is not how an element declares a pad — that is
+/// [`ElementMediaCaps`], through `input_media_caps`/`output_media_caps`,
+/// the one declaration negotiation reads (#474). `Caps` is what a demuxer
+/// says of each pad it discovered, what a muxer says of each input it was
+/// given, what a pad-added callback is handed and what an IPC descriptor
+/// carries. It converts into an [`ElementMediaCaps`] with `.into()`: `any`
+/// stays any, a list becomes CPU-pinned entries in the same order.
 ///
 /// # Examples
 ///
@@ -3574,25 +3489,25 @@ mod tests {
     }
 
     // ========================================================================
-    // MediaCaps tests
+    // FormatMemoryCap: one format, one memory
     // ========================================================================
 
     #[test]
-    fn test_media_caps_from_format() {
+    fn a_format_becomes_a_pair_with_any_memory() {
         let format = MediaFormat::Video(VideoCodec::H264);
-        let caps: MediaCaps = format.into();
+        let caps: FormatMemoryCap = format.into();
 
         assert!(matches!(caps.format, FormatCaps::Video(VideoCodec::H264)));
         assert!(caps.memory.types.is_any());
     }
 
     #[test]
-    fn test_media_caps_intersect() {
-        let a = MediaCaps::new(
+    fn pairs_intersect_format_and_memory() {
+        let a = FormatMemoryCap::new(
             FormatCaps::VideoRaw(VideoFormatCaps::any()),
             MemoryCaps::any(),
         );
-        let b = MediaCaps::new(
+        let b = FormatMemoryCap::new(
             FormatCaps::VideoRaw(VideoFormatCaps::fixed(VideoFormat::new(
                 1920,
                 1080,

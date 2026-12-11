@@ -114,8 +114,7 @@ pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::event::{Event, PipelineItem, TagList};
     pub use crate::format::{
-        AudioFormat, Caps, ElementMediaCaps, FormatMemoryCap, MediaCaps, MediaFormat, RtpFormat,
-        VideoFormat,
+        AudioFormat, Caps, ElementMediaCaps, FormatMemoryCap, MediaFormat, RtpFormat, VideoFormat,
     };
     pub use crate::memory::MemoryType;
     pub use crate::metadata::{BufferFlags, Metadata, RtpMeta};

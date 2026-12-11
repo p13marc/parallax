@@ -375,7 +375,7 @@ impl<S: UnitStore> FMp4Writer<S> {
         Err(Error::Element(if self.tracks.is_empty() {
             "fmp4mux: no tracks declared (with_video / with_audio)".into()
         } else {
-            format!("fmp4mux: no track {track}")
+            format!("fmp4mux: no track {track} (an element's pad {track})")
         }))
     }
 

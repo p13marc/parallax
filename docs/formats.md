@@ -54,7 +54,7 @@ MemoryCaps::any()
 
 ### Element capabilities
 
-An element advertises a **preference-ordered list** of format+memory pairs:
+An element advertises a **preference-ordered list** of format+memory pairs. This is the only declaration a pad has: there is no separate format-only one (the `input_caps`/`output_caps` methods and `MediaCaps` were removed in #474).
 
 ```rust
 use parallax::format::{ElementMediaCaps, FormatMemoryCap, MemoryCaps};

@@ -6,7 +6,7 @@ use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{ColorInfo, PixelFormat, VideoConvert};
 use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
-use crate::format::{Caps, PlaneLayout};
+use crate::format::PlaneLayout;
 use crate::memory::MemoryType;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
@@ -398,17 +398,6 @@ impl Transform for VideoConvertElement {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn input_caps(&self) -> Caps {
-        // Accept any raw video format (will convert from input to output format)
-        Caps::video_raw_any()
-    }
-
-    fn output_caps(&self) -> Caps {
-        // Output is always the configured output format
-        // Use 0x0 dimensions since we don't know them until we process the first frame
-        Caps::video_raw_any_resolution(self.output_format)
     }
 
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {

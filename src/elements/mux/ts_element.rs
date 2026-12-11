@@ -529,8 +529,8 @@ impl Muxer for TsMuxElement {
         &self.inputs
     }
 
-    fn output_caps(&self) -> Caps {
-        Caps::new(MediaFormat::MpegTs)
+    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
+        Caps::new(MediaFormat::MpegTs).into()
     }
 
     fn on_pad_added(&mut self, callback: PadAddedCallback) {

@@ -337,11 +337,17 @@ impl AsyncSink for IpcSink {
     /// The descriptor ring speaks arena identity, so only CPU (arena)
     /// buffers can cross (#145) — pinning it here turns a dmabuf link into
     /// a prepare()-time converter insertion instead of a runtime error.
+    ///
+    /// The formats are the ones [`with_caps`](IpcSink::with_caps) gave, if
+    /// it gave any (#474): until then they were stored and read by nothing,
+    /// because negotiation never looked at the format-only declaration.
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
-        crate::format::ElementMediaCaps::new(vec![crate::format::FormatMemoryCap::new(
-            crate::format::FormatCaps::Any,
-            crate::format::MemoryCaps::cpu_only(),
-        )])
+        if self.caps.is_any() {
+            crate::format::ElementMediaCaps::any_cpu()
+        } else {
+            // A list of formats converts to CPU-pinned entries.
+            self.caps.clone().into()
+        }
     }
 
     /// Async because both waits are unbounded: a peer that never connects,
@@ -440,10 +446,6 @@ impl AsyncSink for IpcSink {
             ));
         }
         Ok(())
-    }
-
-    fn input_caps(&self) -> Caps {
-        self.caps.clone()
     }
 
     /// Terminal events move the ring to its terminal state so the peer's
@@ -838,8 +840,8 @@ impl AsyncSource for IpcSrc {
         }
     }
 
-    fn output_caps(&self) -> Caps {
-        self.caps.clone()
+    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
+        self.caps.clone().into()
     }
 }
 
@@ -877,6 +879,20 @@ mod tests {
         let caps = Caps::new(MediaFormat::Video(VideoCodec::H264));
         let sink = IpcSink::new("/tmp/test.sock").with_caps(caps.clone());
         assert_eq!(sink.caps, caps);
+
+        // What was declared is what is negotiated, and only on CPU memory —
+        // with or without a format.
+        use crate::format::{FormatCaps, MemoryCaps};
+        let declared = AsyncSink::input_media_caps(&sink);
+        let only = declared.preferred().expect("one entry");
+        assert_eq!(declared.len(), 1);
+        assert_eq!(only.format, FormatCaps::Video(VideoCodec::H264));
+        assert_eq!(only.memory, MemoryCaps::cpu_only());
+
+        let open = AsyncSink::input_media_caps(&IpcSink::new("/tmp/test.sock"));
+        let only = open.preferred().expect("one entry");
+        assert_eq!(only.format, FormatCaps::Any);
+        assert_eq!(only.memory, MemoryCaps::cpu_only());
     }
 
     #[test]

@@ -18,7 +18,6 @@
 use parallax::element::{ConsumeContext, Sink, Source};
 use parallax::elements::device::{V4l2Config, V4l2Src, enumerate_video_devices};
 use parallax::error::Result;
-use parallax::format::Caps;
 use parallax::memory::MemoryType;
 use parallax::pipeline::Pipeline;
 use std::sync::Arc;
@@ -72,12 +71,6 @@ impl Sink for GpuPreferredSink {
         }
 
         Ok(())
-    }
-
-    fn input_caps(&self) -> Caps {
-        // Accept any video format - the memory type negotiation happens
-        // at a different level (ElementMediaCaps)
-        Caps::any()
     }
 }
 

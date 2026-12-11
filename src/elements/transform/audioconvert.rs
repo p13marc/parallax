@@ -143,12 +143,12 @@ impl Transform for AudioConvertElement {
         &self.name
     }
 
-    fn input_caps(&self) -> Caps {
-        Caps::audio_raw_any()
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        Caps::audio_raw_any().into()
     }
 
-    fn output_caps(&self) -> Caps {
-        Caps::audio_raw_any()
+    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
+        Caps::audio_raw_any().into()
     }
 }
 

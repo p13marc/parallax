@@ -14,7 +14,7 @@
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
-use crate::format::{AudioFormat, Caps, MediaFormat, SampleFormat};
+use crate::format::{AudioFormat, MediaFormat, SampleFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
 /// ITU-R BS.775 fold-down gain for center and surround channels.
@@ -179,17 +179,6 @@ impl Transform for AudioDownmix {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    // True wildcards: the element adapts per buffer from AudioRaw metadata,
-    // and `Caps::audio_raw_any()` is a *concrete* default format that would
-    // fight a sink's pinned rate/sample-format during negotiation.
-    fn input_caps(&self) -> Caps {
-        Caps::any()
-    }
-
-    fn output_caps(&self) -> Caps {
-        Caps::any()
     }
 }
 

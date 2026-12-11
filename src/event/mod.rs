@@ -44,7 +44,7 @@ pub use tags::{TagList, TagMergeMode, TagValue};
 
 use crate::buffer::Buffer;
 use crate::clock::ClockTime;
-use crate::format::MediaCaps;
+use crate::format::FormatMemoryCap;
 
 // ============================================================================
 // Event Enum
@@ -1012,12 +1012,12 @@ impl GapEvent {
 #[derive(Debug, Clone)]
 pub struct CapsChangedEvent {
     /// The new caps.
-    pub new_caps: MediaCaps,
+    pub new_caps: FormatMemoryCap,
 }
 
 impl CapsChangedEvent {
     /// Create a new caps changed event.
-    pub fn new(new_caps: MediaCaps) -> Self {
+    pub fn new(new_caps: FormatMemoryCap) -> Self {
         Self { new_caps }
     }
 }

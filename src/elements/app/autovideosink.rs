@@ -28,7 +28,7 @@ use super::present::{self, DisplayFrame};
 use crate::clock::ClockTime;
 use crate::element::{AsyncSink, ConsumeContext};
 use crate::error::{Error, Result};
-use crate::format::{Caps, PixelFormat};
+use crate::format::PixelFormat;
 use crate::pipeline::{Anchor, Pace, schedule};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -940,11 +940,6 @@ impl AsyncSink for AutoVideoSink {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn input_caps(&self) -> Caps {
-        // AutoVideoSink expects RGBA data (any resolution)
-        Caps::video_raw_any_resolution(PixelFormat::Rgba)
     }
 
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {

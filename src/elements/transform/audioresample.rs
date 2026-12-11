@@ -179,12 +179,12 @@ impl Transform for AudioResampleElement {
         &self.name
     }
 
-    fn input_caps(&self) -> Caps {
-        Caps::audio_raw(self.input_rate, self.channels as u16, self.format)
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        Caps::audio_raw(self.input_rate, self.channels as u16, self.format).into()
     }
 
-    fn output_caps(&self) -> Caps {
-        Caps::audio_raw(self.output_rate, self.channels as u16, self.format)
+    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
+        Caps::audio_raw(self.output_rate, self.channels as u16, self.format).into()
     }
 }
 
