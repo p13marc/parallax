@@ -1266,21 +1266,22 @@ impl Pipeline {
         // Mirror of `add_demuxer`: register the declared pads under their
         // link names so `link_pads(.., mux, "audio_0")` validates. The default
         // "sink" pad stays — it is what plain `link()` attaches to.
-        let pad_names: Vec<String> = muxer
+        let pads: Vec<(String, crate::format::Caps)> = muxer
             .inputs()
             .iter()
-            .map(|(pad, _)| muxer.pad_name(*pad))
+            .map(|(pad, caps)| (muxer.pad_name(*pad), caps.clone()))
             .collect();
         let id = self.add_node(
             name,
             DynAsyncElement::new_box(crate::element::MuxerAdapter::new(muxer)),
         );
         if let Some(node) = self.get_node_mut(id) {
-            for pad_name in pad_names {
+            for (pad_name, caps) in pads {
                 if pad_name != "sink" {
-                    node.add_input_pad(crate::element::Pad::new(
+                    node.add_input_pad(declared_pad(
                         pad_name,
                         crate::element::PadDirection::Input,
+                        caps,
                     ));
                 }
             }
@@ -1312,21 +1313,22 @@ impl Pipeline {
         // link_pads(demux, "video", ..) validates. The default "src" pad the
         // node constructor adds stays, and nothing is routed to it: a link
         // made on it gets no buffers, and the demuxer task says so.
-        let pad_names: Vec<String> = demuxer
+        let pads: Vec<(String, crate::format::Caps)> = demuxer
             .outputs()
             .iter()
-            .map(|(pad, _)| demuxer.pad_name(*pad))
+            .map(|(pad, caps)| (demuxer.pad_name(*pad), caps.clone()))
             .collect();
         let id = self.add_node(
             name,
             DynAsyncElement::new_box(crate::element::DemuxerAdapter::new(demuxer)),
         );
         if let Some(node) = self.get_node_mut(id) {
-            for pad_name in pad_names {
+            for (pad_name, caps) in pads {
                 if pad_name != "src" {
-                    node.add_output_pad(crate::element::Pad::new(
+                    node.add_output_pad(declared_pad(
                         pad_name,
                         crate::element::PadDirection::Output,
+                        caps,
                     ));
                 }
             }
@@ -2359,10 +2361,6 @@ impl Pipeline {
     fn collect_element_caps(&self, _node_id: NodeId, node: &Node) -> Result<ElementCaps> {
         let mut element_caps = ElementCaps::new(node.name());
 
-        // For now, use default pad names "sink" and "src"
-        // NOTE: Future enhancement - iterate over actual pads from the node
-        // and collect caps per-pad using element.output_caps_for_pad(pad_name)
-
         // Add sink pad caps (input) - use ElementMediaCaps which supports
         // multiple format+memory combinations
         let input_media_caps = node.input_media_caps();
@@ -2376,19 +2374,20 @@ impl Pipeline {
             element_caps.add_source_pad("src", output_media_caps.clone());
         }
 
-        // Register every *declared* pad under its real name too, so links
-        // attached to demuxer routing pads ("video"/"audio", see
-        // `add_demuxer`) negotiate instead of failing the lookup. Per-pad
-        // caps refinement stays future work — each named pad carries the
-        // element-level caps for now.
+        // Every declared pad under its real name, so a link on a demuxer's
+        // "video" or a muxer's "audio_0" negotiates. A pad that was declared
+        // with formats of its own (#481) negotiates with those; the others
+        // carry the element's one declaration.
         for pad in node.output_pads() {
             if pad.name() != "src" {
-                element_caps.add_source_pad(pad.name(), output_media_caps.clone());
+                let caps = pad_caps(pad, output_media_caps);
+                element_caps.add_source_pad(pad.name(), caps);
             }
         }
         for pad in node.input_pads() {
             if pad.name() != "sink" {
-                element_caps.add_sink_pad(pad.name(), input_media_caps.clone());
+                let caps = pad_caps(pad, input_media_caps);
+                element_caps.add_sink_pad(pad.name(), caps);
             }
         }
 
@@ -3189,9 +3188,107 @@ impl DotOptions {
     }
 }
 
+/// A pad of a demuxer or a muxer, with what the element said of it.
+///
+/// `Caps::any()` — the element found a stream and does not say what it is —
+/// leaves the pad undeclared, so it negotiates with the element's own caps.
+///
+/// Callers skip a pad the element names `"src"` or `"sink"`: that is the
+/// node's default pad, which negotiates with the element's one declaration
+/// — an element with a single stream says what it carries there.
+fn declared_pad(
+    name: String,
+    direction: crate::element::PadDirection,
+    caps: crate::format::Caps,
+) -> crate::element::Pad {
+    let pad = crate::element::Pad::new(name, direction);
+    if caps.is_any() {
+        return pad;
+    }
+    // The pad holds the *formats*. A list of found formats says nothing of
+    // memory; that is the element's to say, and is joined to these when the
+    // pad negotiates (`pad_caps`).
+    use crate::format::{ElementMediaCaps, FormatMemoryCap, MemoryCaps};
+    pad.with_caps(ElementMediaCaps::new(caps.formats().iter().map(|format| {
+        FormatMemoryCap::new(format.clone().into(), MemoryCaps::any())
+    })))
+}
+
+/// What `pad` negotiates with: the element's one declaration, unless the
+/// pad has formats of its own (#481) — then those formats, each with the
+/// memory the element declares. The pad narrows what is carried; where it
+/// may live stays the element's word, so a pad never accepts a kind of
+/// memory the element takes for nothing.
+///
+/// The join is every pad format with every memory the element names: an
+/// element that paired memories with formats — this one on dma-buf, that
+/// one on the CPU — would have the pairing widened here. No demuxer or
+/// muxer declares that way, and a pad's found formats could not say which
+/// of the element's entries each belongs to.
+fn pad_caps(
+    pad: &crate::element::Pad,
+    element: &crate::format::ElementMediaCaps,
+) -> crate::format::ElementMediaCaps {
+    use crate::format::{ElementMediaCaps, FormatMemoryCap, MemoryCaps};
+    let Some(own) = pad.caps() else {
+        return element.clone();
+    };
+    // The element's memory, in its order of preference, each once.
+    let mut memories: Vec<&MemoryCaps> = Vec::new();
+    for cap in element.iter() {
+        if !memories.contains(&&cap.memory) {
+            memories.push(&cap.memory);
+        }
+    }
+    if memories.is_empty() {
+        return own.clone();
+    }
+    ElementMediaCaps::new(memories.into_iter().flat_map(|memory| {
+        own.iter()
+            .map(move |cap| FormatMemoryCap::new(cap.format.clone(), memory.clone()))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #481: a declared pad carries its own formats and the element's memory.
+    #[test]
+    fn a_declared_pad_keeps_the_elements_memory() {
+        use crate::element::{Pad, PadDirection};
+        use crate::format::{
+            Caps, ElementMediaCaps, FormatCaps, FormatMemoryCap, MediaFormat, MemoryCaps,
+            VideoCodec,
+        };
+        let h264 = Caps::new(MediaFormat::Video(VideoCodec::H264));
+        let pad = declared_pad("video".into(), PadDirection::Input, h264);
+
+        // An element that takes anything anywhere: the pad's format, any memory.
+        let open = pad_caps(&pad, &ElementMediaCaps::any());
+        assert_eq!(
+            open.capabilities(),
+            [FormatMemoryCap::new(
+                FormatCaps::Video(VideoCodec::H264),
+                MemoryCaps::any()
+            )]
+        );
+        // One that takes CPU bytes only: the pad does not widen that.
+        let cpu = pad_caps(&pad, &ElementMediaCaps::any_cpu());
+        assert_eq!(
+            cpu.capabilities(),
+            [FormatMemoryCap::new(
+                FormatCaps::Video(VideoCodec::H264),
+                MemoryCaps::cpu_only()
+            )]
+        );
+        // An undeclared pad is the element's declaration whole.
+        let plain = Pad::new("data", PadDirection::Input);
+        assert_eq!(
+            pad_caps(&plain, &ElementMediaCaps::any_cpu()),
+            ElementMediaCaps::any_cpu()
+        );
+    }
     use crate::buffer::Buffer;
     use crate::element::{
         ConsumeContext, DynAsyncElement, Output, PadDirection, ProduceContext, ProduceResult, Sink,

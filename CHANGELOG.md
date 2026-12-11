@@ -10,6 +10,30 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed: a pad negotiates with its own formats (#481)
+
+Every pad of a demuxer or a muxer used to negotiate with the node's one
+declaration, and the per-pad `Caps` of `Demuxer::outputs()` /
+`Muxer::inputs()` were read by nothing — so a demuxer's video pad linked to
+an audio decoder passed `prepare()` and failed at the first packet.
+
+- `add_demuxer` and `add_muxer` record each pad's formats (`Pad::with_caps`,
+  `Pad::caps`), and negotiation uses them for that pad. A pad declared
+  `Caps::any()` keeps the element's caps.
+- `MkvDemux` and `Mp4DemuxSource` declare the codec of each routed track
+  (`Mp4Codec::media_format`). The MPEG-TS and fragmented-MP4 demuxers find
+  their streams in the data and still declare `any`.
+- The stream decoders declare the bitstream they take: `H264Decoder`,
+  `Dav1dDecoder`, `VpxDecoder`, `VaapiDecoder` and `AudioDecoderElement`.
+  Unchanged, still taking anything: the JPEG and PNG decoders and
+  `HwDecoderElement` (Vulkan). A pad's formats say nothing of memory: a
+  declared pad negotiates with its formats and the element's memory.
+- **Breaking:** `AudioDecoder` has a required `codec()`. `MkvDemux::route`
+  lost its `caps` argument — the pad carries what the track is. A graph that
+  linked a pad to a consumer of another codec is now refused at `prepare()`.
+- The formats are read when the node is added to the pipeline: select the
+  tracks (`with_tracks`, `with_audio_track`) before `add_demuxer`.
+
 ### Fixed: a fully real-time graph reaches its own end of stream (#486)
 
 A source on the RT data thread could not end the stream: the thread could

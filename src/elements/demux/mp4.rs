@@ -40,6 +40,15 @@ pub type Mp4Sample = parallax_media::mp4::Mp4Sample<Buffer>;
 // Mp4DemuxSource (pipeline Demuxer)
 // ============================================================================
 
+/// What a routed track's pad carries (#481): the track's codec, or nothing
+/// said for a codec parallax has no variant for.
+fn track_caps<R: Read + Seek + Send>(demux: &Mp4Demux<R>, id: u32) -> crate::format::Caps {
+    demux
+        .track(id)
+        .and_then(|track| track.codec.media_format())
+        .map_or_else(crate::format::Caps::any, crate::format::Caps::new)
+}
+
 /// [`Mp4Demux`] as a *source-style* pipeline element with routed A/V pads.
 ///
 /// The demuxer owns its reader (MP4 needs `Seek` over the whole file, so it
@@ -109,15 +118,14 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
     /// audio track.
     pub fn new(demux: Mp4Demux<R>) -> Self {
         use crate::element::PadId;
-        use crate::format::Caps;
         let mut outputs = Vec::new();
         let mut tracks = Vec::new();
         if let Some(id) = demux.video_track_id() {
-            outputs.push((PadId(0), Caps::any()));
+            outputs.push((PadId(0), track_caps(&demux, id)));
             tracks.push((id, PadId(0)));
         }
         if let Some(id) = demux.audio_track_id() {
-            outputs.push((PadId(1), Caps::any()));
+            outputs.push((PadId(1), track_caps(&demux, id)));
             tracks.push((id, PadId(1)));
         }
         let pending = (0..tracks.len()).map(|_| None).collect();
@@ -169,7 +177,6 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
     /// different decoder element, and the graph is fixed at `start()`.
     pub fn with_tracks(mut self, video: Option<u32>, audio: Option<u32>) -> Result<Self> {
         use crate::element::PadId;
-        use crate::format::Caps;
 
         let video = match video {
             Some(id) => Some(self.require_track(id, Mp4TrackType::Video)?),
@@ -183,11 +190,11 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
         self.outputs.clear();
         self.tracks.clear();
         if let Some(id) = video {
-            self.outputs.push((PadId(0), Caps::any()));
+            self.outputs.push((PadId(0), track_caps(&self.demux, id)));
             self.tracks.push((id, PadId(0)));
         }
         if let Some(id) = audio {
-            self.outputs.push((PadId(1), Caps::any()));
+            self.outputs.push((PadId(1), track_caps(&self.demux, id)));
             self.tracks.push((id, PadId(1)));
         }
         self.pending = (0..self.tracks.len()).map(|_| None).collect();

@@ -482,6 +482,11 @@ impl S16Frames {
 /// let remaining = decoder.flush()?;
 /// ```
 pub trait AudioDecoder: Send {
+    /// The bitstream this decodes: what the element around it declares on
+    /// its input (#481), so a pad carrying another codec is refused at
+    /// `prepare()`.
+    fn codec(&self) -> crate::format::AudioCodec;
+
     /// Decode an encoded packet.
     ///
     /// Returns decoded audio samples.

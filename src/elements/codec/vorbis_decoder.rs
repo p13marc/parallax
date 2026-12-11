@@ -103,6 +103,10 @@ impl VorbisDecoder {
 }
 
 impl AudioDecoder for VorbisDecoder {
+    fn codec(&self) -> crate::format::AudioCodec {
+        crate::format::AudioCodec::Vorbis
+    }
+
     fn decode(&mut self, packet: &[u8]) -> Result<AudioSamples> {
         let packet_ref = PacketRef::new(0, Timestamp::ZERO, Duration::ZERO, packet);
         let decoded = self

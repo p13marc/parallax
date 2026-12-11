@@ -2709,6 +2709,9 @@ impl From<FormatMemoryCap> for ElementMediaCaps {
 /// carries. It converts into an [`ElementMediaCaps`] with `.into()`: `any`
 /// stays any, a list becomes CPU-pinned entries in the same order.
 ///
+/// What a demuxer or a muxer says of a pad this way is what that pad
+/// negotiates with (#481); `any` leaves the pad to the element's own caps.
+///
 /// # Examples
 ///
 /// ```rust

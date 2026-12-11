@@ -223,6 +223,10 @@ impl Mp3Decoder {
 }
 
 impl AudioDecoder for Mp3Decoder {
+    fn codec(&self) -> crate::format::AudioCodec {
+        crate::format::AudioCodec::Mp3
+    }
+
     fn decode(&mut self, packet: &[u8]) -> Result<AudioSamples> {
         let mut out = self.take_output();
         let shape = if self.carry.is_empty() {

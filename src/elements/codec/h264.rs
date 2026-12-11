@@ -1601,6 +1601,20 @@ impl std::fmt::Debug for H264Decoder {
 
 /// `Transform` implementation for H264Decoder.
 impl Transform for H264Decoder {
+    // The one bitstream this decodes (#481): a demuxer pad that carries
+    // another codec is refused at `prepare()`, not at the first packet.
+    // What says nothing of its bytes — a file, an application source, a
+    // socket — declares `any`, and still links.
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        use crate::format::{
+            ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoCodec,
+        };
+        ElementMediaCaps::single(FormatMemoryCap::new(
+            FormatCaps::Video(VideoCodec::H264),
+            MemoryCaps::any(),
+        ))
+    }
+
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }

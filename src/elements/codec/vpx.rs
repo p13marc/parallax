@@ -420,6 +420,21 @@ impl Drop for VpxDecoder {
 }
 
 impl Transform for VpxDecoder {
+    // The one bitstream this decodes (#481): a demuxer pad that carries
+    // another codec is refused at `prepare()`, not at the first packet.
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        use crate::format::{
+            ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoCodec,
+        };
+        ElementMediaCaps::single(FormatMemoryCap::new(
+            FormatCaps::Video(match self.codec {
+                VpxCodec::Vp8 => VideoCodec::Vp8,
+                VpxCodec::Vp9 => VideoCodec::Vp9,
+            }),
+            MemoryCaps::any(),
+        ))
+    }
+
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }

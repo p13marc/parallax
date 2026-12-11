@@ -256,6 +256,15 @@ impl<D: AudioDecoder + 'static> Transform for AudioDecoderElement<D> {
         "AudioDecoderElement"
     }
 
+    // The one bitstream the wrapped decoder takes (#481).
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps};
+        ElementMediaCaps::single(FormatMemoryCap::new(
+            FormatCaps::Audio(self.decoder.codec()),
+            MemoryCaps::any(),
+        ))
+    }
+
     fn execution_hints(&self) -> ExecutionHints {
         // Audio decoders typically use native code (libopus, etc.)
         ExecutionHints::cpu_intensive()
@@ -304,6 +313,9 @@ mod tests {
     }
 
     impl AudioDecoder for SpyDecoder {
+        fn codec(&self) -> crate::format::AudioCodec {
+            crate::format::AudioCodec::Opus
+        }
         fn decode(&mut self, _packet: &[u8]) -> Result<AudioSamples> {
             Ok(frame())
         }

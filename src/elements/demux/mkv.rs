@@ -541,7 +541,6 @@ impl<R: Read + Seek> MkvDemux<R> {
     /// zlib compression).
     pub fn new(reader: R) -> Result<Self> {
         use crate::element::PadId;
-        use crate::format::Caps;
 
         // Own cue pre-scan on the raw reader BEFORE the crate consumes it
         // (the mp4_extra precedent), then keep a second handle for seeks.
@@ -643,10 +642,10 @@ impl<R: Read + Seek> MkvDemux<R> {
             .map(|t| t.id);
 
         if let Some(id) = video {
-            this.route(id, PadId(0), Caps::any())?;
+            this.route(id, PadId(0))?;
         }
         if let Some(id) = audio {
-            this.route(id, PadId(1), Caps::any())?;
+            this.route(id, PadId(1))?;
         }
         Ok(this)
     }
@@ -659,12 +658,7 @@ impl<R: Read + Seek> MkvDemux<R> {
     /// [`with_tracks`](Self::with_tracks), which clears the previous pick's
     /// state first — routing over a live pad leaves the old track's
     /// parameter sets behind.
-    pub fn route(
-        &mut self,
-        id: u64,
-        pad: crate::element::PadId,
-        caps: crate::format::Caps,
-    ) -> Result<()> {
+    pub fn route(&mut self, id: u64, pad: crate::element::PadId) -> Result<()> {
         let entry_idx = self
             .file
             .tracks()
@@ -727,6 +721,21 @@ impl<R: Read + Seek> MkvDemux<R> {
         }
 
         self.routed.push((id, pad));
+        // What the pad carries is what the track is (#481): negotiation
+        // refuses a link that takes this pad for another codec. A codec
+        // parallax has no variant for stays undeclared.
+        let caps = track
+            .codec
+            .video_codec()
+            .map(crate::format::MediaFormat::Video)
+            .or_else(|| {
+                track
+                    .codec
+                    .audio_codec()
+                    .map(crate::format::MediaFormat::Audio)
+            })
+            .or_else(|| Self::text_codec(&track.codec_id).map(crate::format::MediaFormat::Text))
+            .map_or_else(crate::format::Caps::any, crate::format::Caps::new);
         self.outputs.push((pad, caps));
         Ok(())
     }
@@ -873,13 +882,13 @@ impl<R: Read + Seek> MkvDemux<R> {
         self.default_duration_ns.clear();
 
         if let Some(id) = video {
-            self.route(id, crate::element::PadId(0), crate::format::Caps::any())?;
+            self.route(id, crate::element::PadId(0))?;
         }
         if let Some(id) = audio {
-            self.route(id, crate::element::PadId(1), crate::format::Caps::any())?;
+            self.route(id, crate::element::PadId(1))?;
         }
         if let Some(id) = subtitle {
-            self.route(id, crate::element::PadId(2), crate::format::Caps::any())?;
+            self.route(id, crate::element::PadId(2))?;
         }
         Ok(self)
     }

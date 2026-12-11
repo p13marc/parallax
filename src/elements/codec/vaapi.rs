@@ -621,6 +621,24 @@ impl VaapiDecoder {
 }
 
 impl Transform for VaapiDecoder {
+    // The one bitstream this decodes (#481).
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        use crate::format::{
+            ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoCodec,
+        };
+        let codec = match self.codec {
+            Codec::H264 => VideoCodec::H264,
+            Codec::H265 => VideoCodec::H265,
+            Codec::Av1 => VideoCodec::Av1,
+            Codec::Vp9 => VideoCodec::Vp9,
+            Codec::Vp8 => VideoCodec::Vp8,
+        };
+        ElementMediaCaps::single(FormatMemoryCap::new(
+            FormatCaps::Video(codec),
+            MemoryCaps::any(),
+        ))
+    }
+
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }

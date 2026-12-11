@@ -88,6 +88,15 @@ pub enum Mp4Codec {
 }
 
 impl Mp4Codec {
+    /// What a track of this codec carries, as a pad declares it (#481).
+    ///
+    /// `None` for a codec parallax has no variant for.
+    pub fn media_format(&self) -> Option<crate::format::MediaFormat> {
+        self.video_codec()
+            .map(crate::format::MediaFormat::Video)
+            .or_else(|| self.audio_codec().map(crate::format::MediaFormat::Audio))
+    }
+
     /// The pipeline's video codec for this track, if it is video (#238).
     ///
     /// `None` for audio, subtitles, and codecs parallax has no variant for —

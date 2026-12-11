@@ -77,6 +77,8 @@ pub struct Pad {
     direction: PadDirection,
     /// The template this pad was created from (if any).
     template: Option<Arc<PadTemplate>>,
+    /// What this pad itself carries, when its element said so pad by pad.
+    caps: Option<crate::format::ElementMediaCaps>,
 }
 
 impl Pad {
@@ -86,6 +88,7 @@ impl Pad {
             name: name.into(),
             direction,
             template: None,
+            caps: None,
         }
     }
 
@@ -95,6 +98,7 @@ impl Pad {
             name: name.into(),
             direction: template.direction,
             template: Some(template),
+            caps: None,
         }
     }
 
@@ -126,6 +130,22 @@ impl Pad {
     /// Check if this is an output pad.
     pub fn is_output(&self) -> bool {
         self.direction == PadDirection::Output
+    }
+
+    /// Say what this pad carries, apart from its element's one declaration.
+    ///
+    /// A demuxer's `"video"` pad carries the track's codec and its `"audio"`
+    /// pad another; a muxer's inputs differ the same way. Negotiation uses a
+    /// pad's own caps where it has them and the element's
+    /// `input_media_caps`/`output_media_caps` where it does not (#481).
+    pub fn with_caps(mut self, caps: impl Into<crate::format::ElementMediaCaps>) -> Self {
+        self.caps = Some(caps.into());
+        self
+    }
+
+    /// What this pad was declared to carry, if it was declared by itself.
+    pub fn caps(&self) -> Option<&crate::format::ElementMediaCaps> {
+        self.caps.as_ref()
     }
 
     /// Get the template this pad was created from.

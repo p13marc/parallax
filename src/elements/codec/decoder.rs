@@ -490,6 +490,18 @@ fn picture_color(picture: &dav1d::Picture) -> crate::format::ColorInfo {
 }
 
 impl Transform for Dav1dDecoder {
+    // The one bitstream this decodes (#481): a demuxer pad that carries
+    // another codec is refused at `prepare()`, not at the first packet.
+    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
+        use crate::format::{
+            ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoCodec,
+        };
+        ElementMediaCaps::single(FormatMemoryCap::new(
+            FormatCaps::Video(VideoCodec::Av1),
+            MemoryCaps::any(),
+        ))
+    }
+
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
     }

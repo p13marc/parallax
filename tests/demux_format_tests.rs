@@ -273,3 +273,24 @@ async fn ts_declares_the_codec_and_finds_its_entry_points() {
         "non-IDR slices must not be flagged as entry points"
     );
 }
+
+/// #481: the MP4 source's pads say what their tracks are.
+#[cfg(feature = "mp4-demux")]
+#[test]
+fn mp4_pads_declare_their_tracks_codecs() {
+    use parallax::element::Demuxer;
+    use parallax::elements::demux::{Mp4Demux, Mp4DemuxSource};
+    use parallax::format::AudioCodec;
+
+    const FILE: &[u8] = include_bytes!("fixtures/tiny_av1_opus.mp4");
+    let demux = Mp4Demux::new(std::io::Cursor::new(FILE.to_vec()), FILE.len() as u64).unwrap();
+    let source = Mp4DemuxSource::new(demux);
+    assert_eq!(
+        source.outputs()[0].1.formats(),
+        [MediaFormat::Video(VideoCodec::Av1)]
+    );
+    assert_eq!(
+        source.outputs()[1].1.formats(),
+        [MediaFormat::Audio(AudioCodec::Opus)]
+    );
+}

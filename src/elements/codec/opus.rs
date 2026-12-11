@@ -338,6 +338,10 @@ impl OpusDecoder {
 }
 
 impl AudioDecoder for OpusDecoder {
+    fn codec(&self) -> crate::format::AudioCodec {
+        crate::format::AudioCodec::Opus
+    }
+
     fn decode(&mut self, packet: &[u8]) -> Result<AudioSamples> {
         // Maximum frame size: 120ms at 48kHz = 5760 samples per channel.
         // The scratch is sized once and reused — a fresh zero-filled Vec

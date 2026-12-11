@@ -265,3 +265,29 @@ fn a_bitmap_subtitle_track_is_refused_rather_than_shown_as_garbage() {
     assert_eq!(MkvDemux::<Cursor<Vec<u8>>>::text_codec("S_HDMV/PGS"), None);
     assert_eq!(MkvDemux::<Cursor<Vec<u8>>>::text_codec("S_VOBSUB"), None);
 }
+
+/// #481: the subtitle pad declares `Text(Utf8)` now, and what shows cues
+/// still links to it — at negotiation, before a cue is read.
+#[test]
+fn the_declared_subtitle_pad_negotiates_with_the_cue_sink() {
+    use parallax::elements::AppSubtitleSink;
+    use parallax::pipeline::Pipeline;
+
+    let demux = open(fixture(&[(1_000, 2_000, "Hello there")]))
+        .with_subtitle_track(Some(2))
+        .expect("it routes");
+    let declared = demux
+        .outputs()
+        .iter()
+        .find(|(pad, _)| pad.0 == 2)
+        .map(|(_, caps)| caps.formats().to_vec());
+    assert_eq!(declared, Some(vec![MediaFormat::Text(TextCodec::Utf8)]));
+
+    let mut pipeline = Pipeline::new();
+    let node = pipeline.add_demuxer("demux", demux);
+    let cues = pipeline.add_async_sink("cues", AppSubtitleSink::new());
+    pipeline.link_pads(node, "subtitle", cues, "sink").unwrap();
+    pipeline
+        .negotiate()
+        .expect("text into the cue sink negotiates");
+}

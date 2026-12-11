@@ -270,6 +270,10 @@ impl AacDecoder {
 }
 
 impl AudioDecoder for AacDecoder {
+    fn codec(&self) -> crate::format::AudioCodec {
+        crate::format::AudioCodec::Aac
+    }
+
     fn decode(&mut self, packet: &[u8]) -> Result<AudioSamples> {
         // Pack into the recycled Vec with an exact reserve — the flat_map
         // collect this replaces grew by repeated realloc (#143).

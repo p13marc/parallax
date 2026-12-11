@@ -80,6 +80,12 @@ impl Eac3Decoder {
 }
 
 impl AudioDecoder for Eac3Decoder {
+    // `AudioCodec` has no AC-3 variant: `Eac3` is the one name for both
+    // bitstreams, and both demuxers stamp an AC-3 track with it.
+    fn codec(&self) -> crate::format::AudioCodec {
+        crate::format::AudioCodec::Eac3
+    }
+
     fn decode(&mut self, packet: &[u8]) -> Result<AudioSamples> {
         let pkt = Packet::new(
             0,

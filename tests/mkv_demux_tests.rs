@@ -1023,3 +1023,57 @@ async fn mkv_reverse_seek_walks_cue_keyframes_backward() {
 
     handle.wait().await.unwrap();
 }
+
+/// #481: a routed pad says what its track is, and negotiation holds a link
+/// to it — the video pad of an H.264 file does not go into a VP9 decoder.
+#[test]
+fn mkv_pads_declare_their_tracks_codecs() {
+    use parallax::element::Demuxer;
+    use parallax::format::{AudioCodec, MediaFormat, VideoCodec};
+
+    let demux = open(H264_AAC_MKV);
+    let formats: Vec<_> = demux
+        .outputs()
+        .iter()
+        .map(|(pad, caps)| (pad.0, caps.formats().to_vec()))
+        .collect();
+    assert_eq!(
+        formats,
+        vec![
+            (0, vec![MediaFormat::Video(VideoCodec::H264)]),
+            (1, vec![MediaFormat::Audio(AudioCodec::Aac)]),
+        ]
+    );
+
+    let webm = open(VP9_OPUS_WEBM);
+    assert_eq!(
+        webm.outputs()[0].1.formats(),
+        [MediaFormat::Video(VideoCodec::Vp9)]
+    );
+    assert_eq!(
+        webm.outputs()[1].1.formats(),
+        [MediaFormat::Audio(AudioCodec::Opus)]
+    );
+}
+
+#[cfg(feature = "vpx")]
+#[test]
+fn an_h264_pad_into_a_vp9_decoder_is_refused_at_negotiation() {
+    use parallax::elements::codec::VpxDecoder;
+
+    let link = |file: &[u8]| {
+        let mut pipeline = Pipeline::new();
+        let demux = pipeline.add_demuxer("demux", open(file));
+        let dec = pipeline.add_transform("dec", VpxDecoder::vp9().expect("libvpx"));
+        let sink = pipeline.add_async_sink("sink", AppSink::with_max_buffers(4));
+        pipeline.link_pads(demux, "video", dec, "sink").unwrap();
+        pipeline.link(dec, sink).unwrap();
+        pipeline.negotiate()
+    };
+    link(VP9_OPUS_WEBM).expect("VP9 into the VP9 decoder");
+    let refused = link(H264_AAC_MKV).expect_err("H.264 into the VP9 decoder");
+    assert!(
+        matches!(refused, parallax::error::Error::Negotiation(_)),
+        "{refused}"
+    );
+}
