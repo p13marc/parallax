@@ -17,6 +17,9 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// bump is not a compatibility inconvenience — it is undefined behaviour.
 ///
 /// History:
+/// - **22**: `MessageKind` grew `Chapters` (#327) — a plugin element posts
+///   bus messages by value through its context's `BusHandle`, and the new
+///   variant moved the discriminant of every one after it.
 /// - **21**: `AsyncElementDyn::input_caps`/`output_caps` are gone (#474) —
 ///   two vtable slots removed. `input_media_caps`/`output_media_caps` are
 ///   the one caps declaration.
@@ -78,7 +81,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// - **3**: `AsyncElementDyn::process_demux` (demuxer routing).
 /// - **2**: `AsyncElementDyn::set_output_budget` (executor-sized output arenas).
 /// - **1**: initial hand-rolled `#[repr(C)]` descriptor ABI.
-pub const PARALLAX_ABI_VERSION: u32 = 21;
+pub const PARALLAX_ABI_VERSION: u32 = 22;
 
 /// Function pointer type for creating element instances.
 ///
@@ -456,8 +459,9 @@ mod tests {
         // isolation fields (#322). 16: the muxer pad slots (#351). 17:
         // AudioCodec::Flac (#323). 18: take_pending (#463). 19: as_sync_element
         // is gone (#452). 20: SampleFormat's byte-order variants (#462). 21:
-        // input_caps/output_caps are gone (#474).
-        assert_eq!(PARALLAX_ABI_VERSION, 21);
+        // input_caps/output_caps are gone (#474). 22: MessageKind::Chapters
+        // (#327) — bus messages cross by value.
+        assert_eq!(PARALLAX_ABI_VERSION, 22);
     }
 
     #[test]

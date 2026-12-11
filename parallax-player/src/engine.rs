@@ -280,6 +280,8 @@ pub struct SourceDescription {
     pub duration: ClockTime,
     /// Every track the container holds, for the picker (#278).
     pub tracks: Vec<TrackChoice>,
+    /// The file's chapters, in time order (#327). Empty for most files.
+    pub chapters: Vec<parallax::elements::demux::Chapter>,
 }
 
 /// One track a picker can offer.
@@ -553,6 +555,7 @@ fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescrip
         video,
         audio,
         duration: ClockTime::from_nanos(demux.duration_ns()),
+        chapters: demux.chapters().to_vec(),
         tracks: demux
             .tracks()
             .iter()
@@ -622,6 +625,7 @@ fn describe_mkv(path: &Path, demux: &MkvDemux<BufReader<File>>) -> SourceDescrip
             .duration_ns()
             .map(ClockTime::from_nanos)
             .unwrap_or(ClockTime::NONE),
+        chapters: demux.chapters().to_vec(),
         tracks: demux
             .tracks()
             .iter()

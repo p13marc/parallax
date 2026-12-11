@@ -42,6 +42,8 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
         Key::Named(Named::F11) => Some(Message::ToggleFullscreen),
         Key::Named(Named::Home) => Some(Message::JumpTo(Edge::Start)),
         Key::Named(Named::End) => Some(Message::JumpTo(Edge::End)),
+        Key::Named(Named::PageUp) => Some(Message::Chapter(true)),
+        Key::Named(Named::PageDown) => Some(Message::Chapter(false)),
         // Media keys reach the focused window on some desktops; on others
         // the desktop takes them and they arrive over MPRIS (#318), as the
         // same commands.
@@ -121,6 +123,8 @@ impl Hotkey {
                 Named::ArrowDown => "↓".into(),
                 Named::Escape => "Esc".into(),
                 Named::Home => "Home".into(),
+                Named::PageUp => "PgUp".into(),
+                Named::PageDown => "PgDn".into(),
                 Named::End => "End".into(),
                 other => format!("{other:?}"),
             }
@@ -174,6 +178,10 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
             (
                 &[Hotkey::Named(Named::Home), Hotkey::Named(Named::End)],
                 "Start / end",
+            ),
+            (
+                &[Hotkey::Named(Named::PageDown), Hotkey::Named(Named::PageUp)],
+                "Previous / next chapter",
             ),
             (
                 &[Hotkey::Char(","), Hotkey::Char(".")],

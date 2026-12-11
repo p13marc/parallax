@@ -260,11 +260,22 @@ pub fn bottom(player: &Player, alpha: f32) -> Element<'_, Message> {
     if let Some(total) = duration.to_option()
         && let Some((fraction, preview)) = player.previews.showing(total.nanos())
     {
-        bar = bar.push(preview_lane(fraction, preview, duration));
+        let chapters = player.source().map_or(&[][..], |s| &s.chapters[..]);
+        bar = bar.push(preview_lane(fraction, preview, duration, chapters));
     }
 
     bar = bar.push(title_row(player, alpha));
-    bar = bar.push(scrubber(shown, duration, alpha, player.live_badge()));
+    let marks = player
+        .source()
+        .map(|s| crate::chapters::marks(&s.chapters, duration))
+        .unwrap_or_default();
+    bar = bar.push(scrubber(
+        shown,
+        duration,
+        alpha,
+        player.live_badge(),
+        &marks,
+    ));
     bar = bar.push(times(player, shown, duration, alpha));
 
     let bar = container(bar)
@@ -385,6 +396,7 @@ fn scrubber<'a>(
     duration: ClockTime,
     alpha: f32,
     live: Option<String>,
+    marks: &[u16],
 ) -> Element<'a, Message> {
     // A live stream has no bar to draw: there is no length to be a fraction
     // of, and nowhere to drag to. What stands there instead says so, and how
@@ -410,8 +422,15 @@ fn scrubber<'a>(
             // is that measurement, and it costs nothing while the width is
             // not changing.
             // ↑/↓ over the bar are still the volume (#325): see `keys`.
+            // Chapters (#327), drawn under the bar so the bar still takes
+            // every press: a mark is something to aim at, not to click.
+            let bar: Element<'a, Message> = if marks.is_empty() {
+                keys::without_arrows(bar)
+            } else {
+                iced::widget::stack![chapter_marks(marks, alpha), keys::without_arrows(bar)].into()
+            };
             sensor(
-                mouse_area(keys::without_arrows(bar))
+                mouse_area(bar)
                     .on_move(|p| Message::ScrubHover(p.x))
                     .on_exit(Message::ScrubLeave),
             )
@@ -465,6 +484,30 @@ fn times(player: &Player, shown: u64, duration: ClockTime, alpha: f32) -> Elemen
     .into()
 }
 
+/// The chapter marks: short strokes across the rail, each at its share of
+/// the bar's length.
+fn chapter_marks<'a>(marks: &[u16], alpha: f32) -> Element<'a, Message> {
+    /// The knob's radius at rest: the rail's two ends are that far in, so
+    /// the marks are too.
+    const INSET: f32 = 7.0;
+    let mut strokes = row![].height(18).align_y(Alignment::Center);
+    let mut last = 0u16;
+    for &mark in marks {
+        strokes = strokes
+            .push(Space::new().width(Length::FillPortion((mark - last).max(1))))
+            .push(container(Space::new().width(2).height(9)).style(move |_| {
+                container::Style::default().background(style::white(0.75 * alpha))
+            }));
+        last = mark;
+    }
+    let rest = crate::chapters::PORTIONS.saturating_sub(last).max(1);
+    strokes = strokes.push(Space::new().width(Length::FillPortion(rest)));
+    container(strokes)
+        .padding([0.0, INSET])
+        .width(Length::Fill)
+        .into()
+}
+
 /// The preview floating over the point on the bar it was decoded for (#282).
 ///
 /// Positioned with two proportional spacers rather than absolute coordinates:
@@ -475,6 +518,7 @@ fn preview_lane<'a>(
     fraction: f32,
     preview: &thumbnail::Preview,
     duration: ClockTime,
+    chapters: &[parallax::elements::demux::Chapter],
 ) -> Element<'a, Message> {
     /// Enough resolution that the picture tracks the cursor smoothly; the
     /// exact number does not matter, only that the two shares add to it.
@@ -483,16 +527,24 @@ fn preview_lane<'a>(
         .round()
         .clamp(0.0, f32::from(PORTIONS)) as u16;
 
-    let picture = column![
+    let at = ClockTime::from_nanos(preview.pts_ns);
+    let mut picture = column![
         image(preview.handle.clone())
             .width(Length::Fixed(preview.width))
             .height(Length::Fixed(preview.height)),
-        text(timecode(ClockTime::from_nanos(preview.pts_ns), duration))
+        text(timecode(at, duration))
             .size(12)
             .color(style::white(1.0)),
     ]
     .align_x(Alignment::Center)
     .spacing(2);
+    // Which chapter the pointer is over, when the file names them (#327).
+    if let Some(title) = parallax::elements::demux::Chapter::at(chapters, at)
+        .map(|i| chapters[i].title.as_str())
+        .filter(|title| !title.is_empty())
+    {
+        picture = picture.push(text(title.to_owned()).size(12).color(style::white(0.8)));
+    }
 
     row![
         Space::new().width(Length::FillPortion(left.max(1))),

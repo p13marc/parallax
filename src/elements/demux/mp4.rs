@@ -279,6 +279,7 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             "mp4",
             crate::clock::ClockTime::from_nanos(self.demux.duration_ns()),
             reports,
+            self.demux.chapters(),
         );
     }
 

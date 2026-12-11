@@ -453,6 +453,8 @@ pub struct MkvDemux<R: Read + Seek> {
     /// crate's own cue path mis-resolves ffmpeg's CueRelativePosition (see
     /// `mkv_cues`). Empty for cue-less files.
     cues: Vec<super::mkv_cues::CueEntry>,
+    /// The file's chapter list, in time order.
+    chapters: Vec<super::Chapter>,
     tracks: Vec<MkvTrack>,
     /// Nanoseconds per Matroska timestamp tick.
     timestamp_scale: u64,
@@ -618,10 +620,33 @@ impl<R: Read + Seek> MkvDemux<R> {
             });
         }
 
+        let mut chapters: Vec<super::Chapter> = file
+            .chapters()
+            .and_then(|editions| editions.first())
+            .map(|edition| {
+                edition
+                    .chapter_atoms()
+                    .iter()
+                    .map(|atom| super::Chapter {
+                        // `ChapterTimeStart` is nanoseconds, whatever the
+                        // segment's timestamp scale.
+                        start: crate::clock::ClockTime::from_nanos(atom.time_start()),
+                        title: atom
+                            .displays()
+                            .first()
+                            .map(|d| d.string().to_owned())
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        chapters.sort_by_key(|c| c.start);
+
         let mut this = Self {
             file,
             raw,
             cues,
+            chapters,
             tracks,
             timestamp_scale,
             outputs: Vec::new(),
@@ -981,7 +1006,16 @@ impl<R: Read + Seek> MkvDemux<R> {
                 .map(crate::clock::ClockTime::from_nanos)
                 .unwrap_or(crate::clock::ClockTime::NONE),
             reports,
+            &self.chapters,
         );
+    }
+
+    /// The file's chapters, in time order; empty when it names none (#327).
+    ///
+    /// The first edition's top-level chapters: an ordered or alternative
+    /// edition is a different film, and nothing here plays one.
+    pub fn chapters(&self) -> &[super::Chapter] {
+        &self.chapters
     }
 
     /// All tracks in the file, including unrouted subtitle/extra tracks.

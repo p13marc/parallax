@@ -8,6 +8,7 @@
 //!        └─ audio ─▶ decode ─▶ downmix ─▶ gain ─▶ AlsaSink (the clock)
 //! ```
 
+mod chapters;
 mod dialog;
 mod dnd;
 mod engine;
@@ -584,6 +585,8 @@ enum Message {
     SeekFine(i64),
     /// To the start of the file (`Home`) or its end (`End`).
     JumpTo(Edge),
+    /// To the next chapter (`true`) or back a chapter (#327).
+    Chapter(bool),
     /// Step by a number of frames, pausing first.
     StepBy(i32),
     /// Seek to a fraction of the duration — the scrubber.
@@ -1683,6 +1686,10 @@ impl Player {
             Message::JumpTo(edge) => {
                 self.activity();
                 self.jump_to(edge)
+            }
+            Message::Chapter(forward) => {
+                self.activity();
+                self.chapter_step(forward)
             }
             Message::VideoPressed => {
                 self.activity();

@@ -1744,3 +1744,69 @@ async fn an_mp4_text_track_is_offered_and_shown() {
     assert_eq!(shown[0].text, "First line");
     engine.teardown().await;
 }
+
+/// #327: a file's chapters are probed, mark the seek bar, and PgUp/PgDn
+/// step through them to the frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chapters_are_probed_and_stepped_through() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/tiny_h264_aac_chapters.mkv");
+    let probed = engine::probe(&path).expect("the fixture probes");
+    let titles: Vec<&str> = probed
+        .description
+        .chapters
+        .iter()
+        .map(|c| c.title.as_str())
+        .collect();
+    assert_eq!(titles, ["Opening", "The middle", "Ending"]);
+    assert_eq!(
+        chapters::marks(&probed.description.chapters, probed.description.duration),
+        [293, 685],
+        "the second and third chapters; the file runs a little over two seconds"
+    );
+
+    let options = Options {
+        hwdec: engine::HwDec::Off,
+        audio: false,
+        sync: false,
+        ..Options::default()
+    };
+    let mut player = idle_player();
+    player.playlist.extend([Location::File(path)]);
+    player.playlist.select(0);
+    player.engine = Some(Engine::build(probed, &options).expect("the pipeline builds"));
+    player.stage = Stage::Playing;
+    player.track_serial = 1;
+
+    assert!(matches!(
+        shortcut(&Key::Named(Named::PageUp)),
+        Some(Message::Chapter(true))
+    ));
+    assert!(matches!(
+        shortcut(&Key::Named(Named::PageDown)),
+        Some(Message::Chapter(false))
+    ));
+    let _ = player.update(Message::Chapter(true));
+    assert_eq!(player.seek.target(), Some(600_000_000));
+    assert!(player.seek.accurate, "a chapter starts where the file says");
+    assert_eq!(player.osd.as_ref().unwrap().0, "Chapter 2: The middle");
+    // Each press counts from where the last one aimed.
+    let _ = player.update(Message::Chapter(true));
+    assert_eq!(player.seek.target(), Some(1_400_000_000));
+    let _ = player.update(Message::Chapter(true));
+    assert_eq!(
+        player.seek.target(),
+        Some(1_400_000_000),
+        "there is no fourth"
+    );
+    assert_eq!(player.osd.as_ref().unwrap().0, "Last chapter");
+    // Just into the third: back is the second.
+    let _ = player.update(Message::Chapter(false));
+    assert_eq!(player.seek.target(), Some(600_000_000));
+
+    // A file with none says so and aims nowhere.
+    let mut plain = playing_file();
+    let _ = plain.update(Message::Chapter(true));
+    assert_eq!(plain.seek.target(), None);
+    assert_eq!(plain.osd.as_ref().unwrap().0, "No chapters");
+}

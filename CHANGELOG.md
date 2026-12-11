@@ -10,6 +10,29 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a read is told when an `HttpReader`'s download thread is gone
+
+A `read` waiting on a download whose thread had ended — a panic under it —
+waited for ever; it now gets an error. (Its tests also stopped depending on
+how fast a file downloads: one failed in CI when the whole file arrived
+before the read that was meant to find a hole.)
+
+### Added: chapters (#327)
+
+A file's chapter list is read — Matroska's `Chapters` and MP4's `chpl` —
+as one type, `elements::demux::Chapter { start, title }`
+(`parallax_core::track::Chapter`).
+
+- `MkvDemux::chapters()`, `Mp4Demux::chapters()`; `Chapter::at(list,
+  position)` answers which one a position is in.
+- `MessageKind::Chapters`, posted once by either demuxer when the file has
+  chapters. **Breaking** for an exhaustive `match` on `MessageKind`, and
+  for plugins: a plugin element posts bus messages by value, so
+  `PARALLAX_ABI_VERSION` is **22** and plugins must be rebuilt.
+- The player marks them on the seek bar, names the chapter under the seek
+  preview, and steps through them with `PgUp` / `PgDn`.
+- Not read: an MP4 whose only chapter list is a QuickTime chapter track.
+
 ### Added: MP4 `tx3g` subtitles (#327)
 
 An MP4's text subtitle track (`tx3g`, ffmpeg's `mov_text`) is read:

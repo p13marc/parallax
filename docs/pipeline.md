@@ -292,7 +292,7 @@ tokio::select! {
 let mut rx = bus.subscribe();
 ```
 
-`MessageKind` variants: `StateChanged`, `Eos`, `Error`, `Warning`, `Info`, `Tag` (with `TagList`), `DurationChanged`, `StreamCollection`, `Qos`, `LatencyChanged`, `Buffering` (percent + rates + `BufferingMode`), `AsyncStart`/`AsyncDone`, `ClockLost`/`NewClock`, `SeekDone`, and generic `Element`/`Application` structures.
+`MessageKind` variants: `StateChanged`, `Eos`, `Error`, `Warning`, `Info`, `Tag` (with `TagList`), `DurationChanged`, `StreamCollection`, `Chapters` (a file's chapter list, from the MP4 and Matroska demuxers), `Qos`, `LatencyChanged`, `Buffering` (percent + rates + `BufferingMode`), `AsyncStart`/`AsyncDone`, `ClockLost`/`NewClock`, `SeekDone`, and generic `Element`/`Application` structures.
 
 Elements post via their `BusHandle` (`ctx.post_message(...)` in produce/consume contexts, or typed helpers `post_error`, `post_tags`, `post_buffering`, …). See `examples/51_bus_messages.rs`.
 

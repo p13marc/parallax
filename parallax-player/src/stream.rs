@@ -205,6 +205,7 @@ impl Head {
             audio,
             duration,
             tracks: Vec::new(),
+            chapters: Vec::new(),
         }
     }
 }
@@ -532,6 +533,7 @@ async fn head_of(
                 audio,
                 duration,
                 tracks: Vec::new(),
+                chapters: Vec::new(),
             };
             (taken, description)
         }

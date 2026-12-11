@@ -939,7 +939,8 @@ fn test_plugin_abi_version() {
     // 20: SampleFormat grew byte-order and 64-bit variants (#462) — by value
     // 21: AsyncElementDyn::{input_caps, output_caps} removed (#474) — the
     //     media caps are the one declaration
-    assert_eq!(PARALLAX_ABI_VERSION, 21);
+    // 22: MessageKind::Chapters (#327) — a plugin posts bus messages by value
+    assert_eq!(PARALLAX_ABI_VERSION, 22);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.

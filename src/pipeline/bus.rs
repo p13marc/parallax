@@ -115,6 +115,12 @@ pub enum MessageKind {
         /// Available streams.
         streams: Vec<StreamInfo>,
     },
+    /// The file's chapter list (#327), in time order. Posted once, beside
+    /// the stream collection, by a demuxer whose file has one.
+    Chapters {
+        /// The chapters.
+        chapters: Vec<crate::elements::demux::Chapter>,
+    },
 
     // --- Quality ---
     /// Quality-of-service: element is dropping data or running late.
@@ -278,6 +284,9 @@ impl fmt::Display for MessageKind {
             }
             MessageKind::StreamCollection { streams } => {
                 write!(f, "StreamCollection: {} streams", streams.len())
+            }
+            MessageKind::Chapters { chapters } => {
+                write!(f, "Chapters: {}", chapters.len())
             }
             MessageKind::Qos {
                 qos_type,

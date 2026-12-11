@@ -5,7 +5,7 @@
 //! - `Mp4Demux`: MP4/MOV container demultiplexer (requires `mp4-demux` feature)
 //! - `MkvDemux`: Matroska/WebM container demultiplexer (requires `mkv-demux` feature)
 
-pub use parallax_core::track::TrackLabel;
+pub use parallax_core::track::{Chapter, TrackLabel};
 
 /// Fold a [`TrackLabel`] into a [`TagList`](crate::pipeline::tags::TagList).
 ///
@@ -75,6 +75,7 @@ pub(crate) fn post_streams(
     container: &str,
     duration: crate::clock::ClockTime,
     reports: Vec<StreamReport>,
+    chapters: &[Chapter],
 ) {
     use crate::pipeline::bus::MessageKind;
     use crate::pipeline::tags::{TagList, TagValue, tag_keys};
@@ -98,6 +99,12 @@ pub(crate) fn post_streams(
     }
     bus.post_tags(tags);
 
+    // Only a file that has chapters says so (#327).
+    if !chapters.is_empty() {
+        bus.post(MessageKind::Chapters {
+            chapters: chapters.to_vec(),
+        });
+    }
     bus.post(MessageKind::StreamCollection {
         streams: reports.into_iter().map(|r| r.into_stream_info()).collect(),
     });

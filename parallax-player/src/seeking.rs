@@ -36,6 +36,31 @@ impl Player {
         self.restart_if_ended(true)
     }
 
+    /// To the next chapter, or back one (#327): to the frame, since a
+    /// chapter starts where the file says and not at the keyframe before.
+    pub(super) fn chapter_step(&mut self, forward: bool) -> Task<Message> {
+        let Some(chapters) = self.source().map(|s| s.chapters.clone()) else {
+            return Task::none();
+        };
+        if chapters.is_empty() {
+            self.flash("No chapters");
+            return Task::none();
+        }
+        let from = self.seek_origin_ns().max(0) as u64;
+        let Some(index) = crate::chapters::step(&chapters, from, forward) else {
+            self.flash(if forward {
+                "Last chapter"
+            } else {
+                "First chapter"
+            });
+            return Task::none();
+        };
+        self.aim(chapters[index].start.nanos());
+        self.seek.accurate = true;
+        self.flash(crate::chapters::label(&chapters, index));
+        self.restart_if_ended(true)
+    }
+
     /// Where a relative seek counts from: where the last press aimed, not
     /// `position()` — until the seek's Segment lands that still reports the
     /// old position, so a second press would walk from there and undo the

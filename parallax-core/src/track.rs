@@ -67,3 +67,48 @@ impl TrackLabel {
         }
     }
 }
+
+/// A named point in a film (#327): what a container's chapter list holds.
+///
+/// One type across containers, like [`TrackLabel`]. Matroska's `Chapters`
+/// and MP4's `chpl` both come to this; a list is in time order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chapter {
+    /// Where it starts, in stream time.
+    pub start: crate::clock::ClockTime,
+    /// What the file calls it. Empty when the file gave it no name.
+    pub title: String,
+}
+
+impl Chapter {
+    /// The chapter `position` is in: the last one that has started. `None`
+    /// before the first, and for a file with none.
+    pub fn at(chapters: &[Chapter], position: crate::clock::ClockTime) -> Option<usize> {
+        chapters.iter().rposition(|c| c.start <= position)
+    }
+}
+
+#[cfg(test)]
+mod chapter_tests {
+    use super::Chapter;
+    use crate::clock::ClockTime;
+
+    #[test]
+    fn the_chapter_at_a_position_is_the_last_that_has_started() {
+        let list: Vec<Chapter> = [0, 600, 1400]
+            .into_iter()
+            .map(|ms| Chapter {
+                start: ClockTime::from_millis(ms),
+                title: String::new(),
+            })
+            .collect();
+        let at = |ms| Chapter::at(&list, ClockTime::from_millis(ms));
+        assert_eq!(at(0), Some(0));
+        assert_eq!(at(599), Some(0));
+        assert_eq!(at(600), Some(1));
+        assert_eq!(at(5_000), Some(2));
+        assert_eq!(Chapter::at(&[], ClockTime::ZERO), None);
+        // A file whose first chapter starts late has a stretch before it.
+        assert_eq!(Chapter::at(&list[1..], ClockTime::from_millis(100)), None);
+    }
+}

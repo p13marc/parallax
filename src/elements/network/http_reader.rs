@@ -85,6 +85,19 @@ pub struct HttpReaderBuilder {
     url: String,
     headers: Vec<(String, String)>,
     timeout: Option<Duration>,
+    read_ahead: u64,
+}
+
+/// Held by the download thread for as long as it runs. However it ends —
+/// its loop returning, or a panic somewhere under it — a `read` that is
+/// waiting hears of it, rather than waiting on a download nobody is doing.
+struct Running(Arc<Shared>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.state().gone = true;
+        self.0.changed.notify_all();
+    }
 }
 
 struct Shared {
@@ -105,6 +118,8 @@ struct State {
     failed: Option<String>,
     /// The reader is gone.
     closed: bool,
+    /// The download thread is no more.
+    gone: bool,
 }
 
 impl Shared {
@@ -164,6 +179,14 @@ impl HttpReaderBuilder {
         self
     }
 
+    /// How far in front of the reader the download runs before it waits
+    /// ([`READ_AHEAD`] unless a test says otherwise).
+    #[cfg(test)]
+    fn with_read_ahead(mut self, bytes: u64) -> Self {
+        self.read_ahead = bytes;
+        self
+    }
+
     /// Ask for the file and wait for the server's answer. **Blocks.**
     ///
     /// Fails when the server refuses, and when it does not say how long
@@ -176,6 +199,7 @@ impl HttpReaderBuilder {
                 reader_at: 0,
                 failed: None,
                 closed: false,
+                gone: false,
             }),
             changed: Condvar::new(),
             cache: scratch_file()?,
@@ -187,11 +211,13 @@ impl HttpReaderBuilder {
             url,
             headers,
             timeout,
+            read_ahead,
         } = self;
         let shown = redact_url(&url).into_owned();
         std::thread::Builder::new()
             .name("parallax-http-reader".into())
             .spawn(move || {
+                let _running = Running(Arc::clone(&download));
                 // A runtime of its own: the reader blocks its caller, and a
                 // download on the caller's runtime could be the very task
                 // that is blocked.
@@ -230,7 +256,7 @@ impl HttpReaderBuilder {
                     if answer.send(Ok((len, ranged))).is_err() {
                         return;
                     }
-                    download_into(stream, &download, len, ranged, &shown).await;
+                    download_into(stream, &download, len, ranged, read_ahead, &shown).await;
                 });
             })
             .map_err(Error::Io)?;
@@ -255,6 +281,7 @@ async fn download_into(
     shared: &Shared,
     len: u64,
     ranged: bool,
+    read_ahead: u64,
     shown: &str,
 ) {
     // Where the next byte from the connection belongs.
@@ -292,7 +319,7 @@ async fn download_into(
                 // it would be gone for good.
                 let far_ahead = ranged
                     && state.want.is_none()
-                    && at > state.reader_at.saturating_add(READ_AHEAD);
+                    && at > state.reader_at.saturating_add(read_ahead);
                 let idle = stopped || at >= len || far_ahead;
                 if !idle {
                     break;
@@ -372,6 +399,7 @@ impl HttpReader {
             url: url.into(),
             headers: Vec::new(),
             timeout: Some(DEFAULT_TIMEOUT),
+            read_ahead: READ_AHEAD,
         }
     }
 
@@ -426,6 +454,11 @@ impl HttpReader {
                 if let Some(why) = state.failed.take() {
                     state.want = None;
                     return Err(io::Error::other(why));
+                }
+                if state.gone {
+                    return Err(io::Error::other(
+                        "the download thread ended; nothing more of the file will arrive",
+                    ));
                 }
                 state.want = Some(at);
                 self.shared.changed.notify_all();
@@ -535,11 +568,16 @@ mod tests {
     /// the server twice.
     #[test]
     fn reads_out_of_order_are_the_files_bytes() {
-        // Larger than the read-ahead could hide: the end is a real hole.
+        // A window far smaller than the file, so the end is a real hole
+        // however fast the download is: it stops this far in front of the
+        // reader, which has not read anything yet.
         let body = body_of(4 << 20);
         let len = body.len() as u64;
         let server = serve(body.clone(), ServerOpts::default());
-        let mut reader = open(server.url());
+        let mut reader = HttpReader::builder(server.url())
+            .with_read_ahead(64 << 10)
+            .open()
+            .unwrap();
 
         let mut tail = [0u8; 1000];
         reader.seek(SeekFrom::End(-1000)).unwrap();
@@ -711,14 +749,19 @@ mod tests {
     /// the rest of the file with it.
     #[test]
     fn a_download_that_cannot_resume_is_read_to_its_end() {
-        let len = READ_AHEAD as usize + (4 << 20);
+        // A window small enough that the file is many times past it.
+        let window = 64 << 10;
+        let len = 1 << 20;
         let opts = ServerOpts {
             support_range: false,
             advertise_accept_ranges: false,
             ..ServerOpts::default()
         };
         let server = serve(body_of(len), opts);
-        let mut reader = open(server.url());
+        let mut reader = HttpReader::builder(server.url())
+            .with_read_ahead(window)
+            .open()
+            .unwrap();
         assert!(!reader.is_ranged());
         let mut first = [0u8; 1];
         reader.read_exact(&mut first).unwrap();
@@ -735,6 +778,63 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The same window does hold a download that can be picked up again.
+    #[test]
+    fn a_download_that_can_resume_waits_ahead_of_the_reader() {
+        let window = 64 << 10;
+        let len = 1 << 20;
+        let server = serve(body_of(len), ServerOpts::default());
+        let mut reader = HttpReader::builder(server.url())
+            .with_read_ahead(window)
+            .open()
+            .unwrap();
+        assert!(reader.is_ranged());
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let spans = reader.downloaded();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert!(spans[0].1 < len as u64, "it ran to the end: {spans:?}");
+        // And the reader moving on lets it go on.
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest.len(), len - 1);
+    }
+
+    /// A download thread that ended — a panic under it — is an error to the
+    /// read that waits, not a wait without end.
+    #[test]
+    fn a_read_is_told_when_the_download_thread_is_gone() {
+        // A server that sends a thousand bytes and then nothing, cannot
+        // resume, and is never given up on: the rest of the file will not
+        // arrive, whatever the real thread does.
+        let opts = ServerOpts {
+            support_range: false,
+            advertise_accept_ranges: false,
+            stall_after: Some(1000),
+            ..ServerOpts::default()
+        };
+        let server = serve(body_of(100_000), opts);
+        let mut reader = HttpReader::builder(server.url())
+            .with_timeout(None)
+            .open()
+            .unwrap();
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).unwrap();
+        // What the thread's guard does when the thread unwinds.
+        drop(Running(Arc::clone(&reader.shared)));
+        // Cached bytes are still read…
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut first).unwrap();
+        // …and what the cache will never hold is an error, not a wait.
+        reader.seek(SeekFrom::Start(50_000)).unwrap();
+        let mut more = [0u8; 1];
+        let told = reader
+            .read_exact(&mut more)
+            .expect_err("nothing is downloading it");
+        assert!(told.to_string().contains("download thread ended"), "{told}");
     }
 
     /// The reader blocks; inside a multi-threaded runtime it says so, and

@@ -256,7 +256,13 @@ fn scan_rotations_inner<R: Read + Seek>(r: &mut R) -> Option<Vec<(u64, crate::fo
             TRACKS => {
                 let end = pos(r)?.checked_add(size?)?.min(file_len);
                 let mut found = Vec::new();
-                while pos(r)? < end {
+                // What a damaged table held before the damage is still
+                // what those tracks said: a step that fails ends the walk,
+                // not the answer.
+                let step = |r: &mut R, found: &mut Vec<_>| -> Option<bool> {
+                    if pos(r)? >= end {
+                        return Some(false);
+                    }
                     let (id, size) = read_element_header(r)?;
                     let size = size?;
                     if id == TRACK_ENTRY {
@@ -268,7 +274,9 @@ fn scan_rotations_inner<R: Read + Seek>(r: &mut R) -> Option<Vec<(u64, crate::fo
                     } else {
                         skip(r, size)?;
                     }
-                }
+                    Some(true)
+                };
+                while step(r, &mut found) == Some(true) {}
                 return Some(found);
             }
             CLUSTER => return None,
@@ -691,6 +699,23 @@ mod rotation_tests {
             }
         }
         assert_eq!(scan(None, true), vec![(1, Rotation::Cw270)]);
+    }
+
+    /// A table cut short after a whole entry still answers that entry.
+    #[test]
+    fn what_was_read_before_the_damage_is_kept() {
+        let roll = el(&[0x76, 0x75], &180.0f64.to_be_bytes());
+        let mut entry = el(&[0xD7], &[1]);
+        entry.extend(el(&[0xE0], &el(&[0x76, 0x70], &roll)));
+        let mut tracks = el(&[0xAE], &entry);
+        // A second entry whose declared size runs past what is there, in
+        // an unknown-size form the walk cannot step over.
+        tracks.extend([0xAE, 0xFF]);
+        let data = file(&el(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
+        assert_eq!(
+            scan_rotations(&mut Cursor::new(data)),
+            vec![(1, Rotation::Cw180)]
+        );
     }
 
     #[test]

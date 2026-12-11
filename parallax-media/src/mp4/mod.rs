@@ -777,6 +777,8 @@ pub struct Mp4Demux<R: Read + Seek, S: UnitStore = VecStore> {
     /// longer than it is). Kept, so that it is asked for once.
     scratch: Vec<u8>,
     tracks: Vec<Mp4Track>,
+    /// The file's chapter list (`chpl`), in time order.
+    chapters: Vec<crate::track::Chapter>,
     stats: Mp4DemuxStats,
     /// Current sample index per track (track_id -> next sample index).
     sample_indices: std::collections::HashMap<u32, u32>,
@@ -808,6 +810,7 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         // the affected tracks Unknown, as before.
         let mut reader = reader;
         let stsd_extras = self::extra::scan(&mut reader).unwrap_or_default();
+        let chapters = self::extra::scan_chapters(&mut reader);
 
         // mp4-rs takes a sample entry's first child for its configuration
         // and rejects the whole file when it is not (#305). Show it the
@@ -1010,6 +1013,7 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
             cursors,
             scratch: Vec::new(),
             tracks,
+            chapters,
             stats: Mp4DemuxStats::default(),
             sample_indices,
             nal_configs,
@@ -1113,6 +1117,11 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
             .iter()
             .find(|t| t.track_type == Mp4TrackType::Audio)
             .map(|t| t.id)
+    }
+
+    /// The file's chapters, in time order; empty when it names none (#327).
+    pub fn chapters(&self) -> &[crate::track::Chapter] {
+        &self.chapters
     }
 
     /// The text subtitle tracks (`tx3g`), in file order.

@@ -296,6 +296,75 @@ pub(crate) fn scan<R: Read + Seek>(r: &mut R) -> Result<Vec<(u32, StsdExtra)>> {
     Ok(out)
 }
 
+/// The most a chapter list is read: a `chpl` holds at most 255 entries of
+/// at most 255 bytes of title each, so anything larger is not one.
+const CHPL_MAX: u64 = 9 + 255 * (8 + 1 + 255);
+
+/// The file's chapter list (#327): `moov → udta → chpl`, the list Nero
+/// introduced and ffmpeg, MP4Box and HandBrake write. Rewinds the reader.
+///
+/// Tolerant like [`scan`]: a file without one, or with one that cannot be
+/// walked, has no chapters. QuickTime's other way of saying it — a text
+/// track named by a `chap` reference — is not read.
+pub(crate) fn scan_chapters<R: Read + Seek>(r: &mut R) -> Vec<crate::track::Chapter> {
+    let found = (|| -> Result<Vec<crate::track::Chapter>> {
+        let file_end = r.seek(SeekFrom::End(0)).map_err(io_err)?;
+        let Some((moov, moov_end)) = find_child(r, b"moov", 0, file_end)? else {
+            return Ok(Vec::new());
+        };
+        let Some((udta, udta_end)) = find_child(r, b"udta", moov, moov_end)? else {
+            return Ok(Vec::new());
+        };
+        let Some((chpl, chpl_end)) = find_child(r, b"chpl", udta, udta_end)? else {
+            return Ok(Vec::new());
+        };
+        let len = (chpl_end - chpl).min(CHPL_MAX) as usize;
+        Ok(parse_chpl(&read_bytes(r, chpl, len)?))
+    })()
+    .unwrap_or_default();
+    let _ = r.seek(SeekFrom::Start(0));
+    found
+}
+
+/// A `chpl` payload: version and flags, four reserved bytes in version 1,
+/// a one-byte count, then for each chapter its start in 100 ns units, a
+/// one-byte length and that many bytes of title. A list cut short yields
+/// the chapters that were whole.
+pub(crate) fn parse_chpl(payload: &[u8]) -> Vec<crate::track::Chapter> {
+    let mut out = Vec::new();
+    let Some((&version, rest)) = payload.split_first() else {
+        return out;
+    };
+    // Flags, and version 1's reserved word.
+    let skip = if version == 0 { 3 } else { 7 };
+    let Some(rest) = rest.get(skip..) else {
+        return out;
+    };
+    let Some((&count, mut rest)) = rest.split_first() else {
+        return out;
+    };
+    for _ in 0..count {
+        let Some((start, after)) = rest.split_first_chunk::<8>() else {
+            break;
+        };
+        let Some((&len, after)) = after.split_first() else {
+            break;
+        };
+        let Some(title) = after.get(..usize::from(len)) else {
+            break;
+        };
+        out.push(crate::track::Chapter {
+            start: crate::clock::ClockTime::from_nanos(
+                u64::from_be_bytes(*start).saturating_mul(100),
+            ),
+            title: String::from_utf8_lossy(title).into_owned(),
+        });
+        rest = &after[usize::from(len)..];
+    }
+    out.sort_by_key(|c| c.start);
+    out
+}
+
 /// A `trak`'s first sample entry, as `(fourcc, payload_start, end)`.
 ///
 /// trak → mdia → minf → stbl → stsd, then past the stsd fullbox header and
@@ -682,6 +751,43 @@ fn scan_trak<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_chpl_is_its_chapters_in_order() {
+        use crate::clock::ClockTime;
+        // Version 1: flags, a reserved word, the count.
+        let mut chpl = vec![1, 0, 0, 0, 0, 0, 0, 0, 2];
+        chpl.extend_from_slice(&6_000_000u64.to_be_bytes());
+        chpl.push(6);
+        chpl.extend_from_slice(b"Second");
+        chpl.extend_from_slice(&0u64.to_be_bytes());
+        chpl.push(5);
+        chpl.extend_from_slice(b"First");
+        let list = parse_chpl(&chpl);
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            (list[0].start, list[0].title.as_str()),
+            (ClockTime::ZERO, "First")
+        );
+        assert_eq!(
+            (list[1].start, list[1].title.as_str()),
+            (ClockTime::from_millis(600), "Second")
+        );
+
+        // Version 0 has no reserved word.
+        let mut v0 = vec![0, 0, 0, 0, 1];
+        v0.extend_from_slice(&10_000_000u64.to_be_bytes());
+        v0.extend_from_slice(&[1, b'A']);
+        let list = parse_chpl(&v0);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].start, ClockTime::from_secs(1));
+
+        // A list cut short keeps what was whole; nothing panics.
+        for cut in 0..chpl.len() {
+            assert!(parse_chpl(&chpl[..cut]).len() <= 1);
+        }
+        assert!(parse_chpl(&[]).is_empty());
+    }
     use super::*;
     use std::io::Cursor;
 
