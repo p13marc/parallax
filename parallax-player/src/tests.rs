@@ -190,7 +190,7 @@ fn the_key_map_is_the_one_people_already_know() {
         shortcut(&Key::Character(",".into())),
         Some(Message::StepBy(-1))
     ));
-    assert!(shortcut(&Key::Character("z".into())).is_none());
+    assert!(shortcut(&Key::Character("y".into())).is_none());
 }
 
 /// `s` walks the speeds and wraps, so one key reaches every rate (#280).
@@ -2047,4 +2047,57 @@ async fn a_live_stream_has_nothing_to_loop() {
     let mut idle = idle_player();
     let _ = idle.handle(Message::LoopMark);
     assert_eq!(idle.ab, abloop::AbLoop::Off);
+}
+
+/// #327: the picture keys change how the film is shown, go round, and do
+/// nothing with no film open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_picture_keys_turn_zoom_and_reshape() {
+    use parallax::format::Rotation;
+    use parallax::video::fit::{ViewAdjust, Zoom};
+
+    let mut idle = idle_player();
+    for message in [Message::Turn, Message::ToggleZoom, Message::CycleAspect] {
+        let _ = idle.handle(message);
+    }
+    assert_eq!(idle.view, ViewAdjust::default());
+
+    let mut player = playing_file();
+    let _ = player.handle(Message::Turn);
+    assert_eq!(player.view.turn, Rotation::Cw90);
+    for _ in 0..3 {
+        let _ = player.handle(Message::Turn);
+    }
+    assert_eq!(player.view.turn, Rotation::None, "four quarters is upright");
+
+    let _ = player.handle(Message::ToggleZoom);
+    assert_eq!(player.view.zoom, Zoom::Fill);
+    let _ = player.handle(Message::ToggleZoom);
+    assert_eq!(player.view.zoom, Zoom::Fit);
+
+    let mut shapes = Vec::new();
+    for _ in 0..4 {
+        let _ = player.handle(Message::CycleAspect);
+        shapes.push(player.view.aspect);
+    }
+    assert_eq!(
+        shapes,
+        [Some((16, 9)), Some((4, 3)), Some((235, 100)), None],
+        "through the shapes and back to the film's own"
+    );
+
+    // It is remembered for this film and no other.
+    let _ = player.handle(Message::Turn);
+    assert_eq!(
+        player.view_of,
+        player.playlist.current_entry().map(|e| e.location.clone())
+    );
+}
+
+#[test]
+fn the_shapes_go_round() {
+    assert_eq!(next_aspect(None), Some((16, 9)));
+    assert_eq!(next_aspect(Some((235, 100))), None);
+    // A shape that is not on the list — nothing sets one — goes home.
+    assert_eq!(next_aspect(Some((5, 4))), None);
 }

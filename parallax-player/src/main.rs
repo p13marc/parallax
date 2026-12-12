@@ -273,6 +273,21 @@ fn give_up(failures: usize, entries: usize) -> bool {
     entries > 1 && failures >= entries
 }
 
+/// The shapes `x` goes through, after "as the film says".
+const ASPECTS: [(u32, u32); 3] = [(16, 9), (4, 3), (235, 100)];
+
+/// The shape after `current`: through [`ASPECTS`] and back to the film's.
+fn next_aspect(current: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    match current {
+        None => ASPECTS.first().copied(),
+        Some(shape) => ASPECTS
+            .iter()
+            .position(|&s| s == shape)
+            .and_then(|at| ASPECTS.get(at + 1))
+            .copied(),
+    }
+}
+
 /// `Home` or `End`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Edge {
@@ -560,6 +575,12 @@ enum Message {
     CycleRepeat,
     /// The A–B loop key: mark the start, mark the end and loop, let go.
     LoopMark,
+    /// Turn the picture a quarter clockwise.
+    Turn,
+    /// Show the picture whole, or filling the window.
+    ToggleZoom,
+    /// The next shape to show the picture at: as declared, 16:9, 4:3, 2.35:1.
+    CycleAspect,
     /// Show or hide the playlist.
     TogglePlaylist,
     /// Play through this ALSA device from the next build on.
@@ -885,6 +906,10 @@ struct Player {
     ab_of: Option<Location>,
     /// The wrap that is on its way, so it is asked for once.
     ab_wrap: abloop::Wrapper,
+    /// How the viewer turned, reshaped or zoomed the picture (#327), and the
+    /// film that was for: the next one is shown as it declares itself.
+    view: parallax::video::fit::ViewAdjust,
+    view_of: Option<Location>,
     status: String,
     /// What the pipeline has said lately, newest last.
     notices: VecDeque<Notice>,
@@ -976,6 +1001,8 @@ impl Player {
             ab: abloop::AbLoop::Off,
             ab_of: None,
             ab_wrap: abloop::Wrapper::default(),
+            view: Default::default(),
+            view_of: None,
             status: "no file open".into(),
             notices: VecDeque::new(),
             diagnostics: Diagnostics::default(),
@@ -1508,6 +1535,45 @@ impl Player {
                     Some(index) => self.open(index),
                     None => Task::none(),
                 }
+            }
+            Message::Turn | Message::ToggleZoom | Message::CycleAspect if self.engine.is_none() => {
+                Task::none()
+            }
+            Message::Turn => {
+                self.activity();
+                self.adjust_view(|view| {
+                    view.turn = view.turn.then(parallax::format::Rotation::Cw90);
+                });
+                self.flash(match self.view.turn.degrees() {
+                    0 => "Not turned".to_string(),
+                    degrees => format!("Turned {degrees}°"),
+                });
+                Task::none()
+            }
+            Message::ToggleZoom => {
+                use parallax::video::fit::Zoom;
+                self.activity();
+                self.adjust_view(|view| {
+                    view.zoom = match view.zoom {
+                        Zoom::Fit => Zoom::Fill,
+                        Zoom::Fill => Zoom::Fit,
+                    };
+                });
+                self.flash(match self.view.zoom {
+                    Zoom::Fit => "Whole picture",
+                    Zoom::Fill => "Fill the window",
+                });
+                Task::none()
+            }
+            Message::CycleAspect => {
+                self.activity();
+                self.adjust_view(|view| view.aspect = next_aspect(view.aspect));
+                self.flash(match self.view.aspect {
+                    None => "Shape: as the film says".to_string(),
+                    Some((235, 100)) => "Shape: 2.35:1".to_string(),
+                    Some((w, h)) => format!("Shape: {w}:{h}"),
+                });
+                Task::none()
             }
             Message::LoopMark => {
                 self.activity();
@@ -2125,10 +2191,12 @@ impl Player {
 
     fn view(&self) -> Element<'_, Message> {
         let video: Element<'_, Message> = match self.mailbox() {
-            Some(mailbox) => iced::widget::shader(parallax_iced::VideoView::new(mailbox))
-                .width(iced::Fill)
-                .height(iced::Fill)
-                .into(),
+            Some(mailbox) => {
+                iced::widget::shader(parallax_iced::VideoView::new(mailbox).with_adjust(self.view))
+                    .width(iced::Fill)
+                    .height(iced::Fill)
+                    .into()
+            }
             None => center(ui::welcome(self)).into(),
         };
 
@@ -2170,6 +2238,12 @@ impl Player {
             layers = layers.push(ui::subtitles(self));
         }
         layers.push(ui::overlay(self)).into()
+    }
+
+    /// Change how the picture is shown, for the film that is playing.
+    fn adjust_view(&mut self, change: impl FnOnce(&mut parallax::video::fit::ViewAdjust)) {
+        change(&mut self.view);
+        self.view_of = self.playlist.current_entry().map(|e| e.location.clone());
     }
 
     /// The row the keyboard is on in the menu that is open.

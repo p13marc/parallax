@@ -236,6 +236,9 @@ this far — the player will not open it at all.
 | `n` `b` | next / previous file |
 | `r` | repeat off / all / one |
 | `l` | A–B loop: mark the start, mark the end and loop, let go |
+| `t` | turn the picture a quarter clockwise |
+| `z` | the whole picture / fill the window |
+| `x` | the picture's shape: as the film says, 16:9, 4:3, 2.35:1 |
 | media keys | play / pause, stop, next / previous, seek 10 s |
 | `c` | save the frame on screen as a PNG |
 | `d` | write the running graph as GraphViz |

@@ -82,6 +82,7 @@ pub struct VideoView {
     mailbox: Arc<FrameMailbox>,
     max_lateness: Duration,
     srgb_target: bool,
+    adjust: parallax::video::fit::ViewAdjust,
 }
 
 impl VideoView {
@@ -93,7 +94,17 @@ impl VideoView {
             // Iced picks an sRGB surface, so the shader has to hand it linear
             // values or the transfer function is applied twice.
             srgb_target: true,
+            adjust: parallax::video::fit::ViewAdjust::default(),
         }
+    }
+
+    /// Show the picture turned, at another shape or filling the widget —
+    /// what a viewer asks for on top of what the stream declares.
+    ///
+    /// State of the host, not of the widget: pass it on every `view`.
+    pub fn with_adjust(mut self, adjust: parallax::video::fit::ViewAdjust) -> Self {
+        self.adjust = adjust;
+        self
     }
 
     /// How late a frame may be and still be worth drawing.
@@ -213,6 +224,7 @@ impl<Message> shader::Program<Message> for VideoView {
             id: self.mailbox.id(),
             frame: state.current.as_ref().map(|paced| paced.frame.clone()),
             srgb_target: self.srgb_target,
+            adjust: self.adjust,
         }
     }
 }

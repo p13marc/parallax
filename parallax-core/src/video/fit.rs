@@ -66,6 +66,94 @@ pub fn letterbox_rect(
     )
 }
 
+/// Whether the picture is shown whole or fills the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Zoom {
+    /// The whole picture, with bars where the window is another shape.
+    #[default]
+    Fit,
+    /// No bars: the picture covers the window and what does not fit is cut
+    /// off equally on both sides.
+    Fill,
+}
+
+/// What a viewer changed about how a picture is shown, on top of what the
+/// stream declared.
+///
+/// The default changes nothing: [`view_rect`] is then [`display_rect`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ViewAdjust {
+    /// A turn added to the stream's own rotation.
+    pub turn: crate::format::Rotation,
+    /// The shape to show the upright picture at, `(width, height)`, instead
+    /// of the one its pixels and their aspect ratio give — for a file whose
+    /// container has it wrong.
+    pub aspect: Option<(u32, u32)>,
+    /// Whole, or filling the window.
+    pub zoom: Zoom,
+}
+
+impl ViewAdjust {
+    /// The rotation to draw with: the stream's, then the viewer's turn.
+    pub const fn rotation(
+        self,
+        display: crate::format::DisplayGeometry,
+    ) -> crate::format::Rotation {
+        display.rotation.then(self.turn)
+    }
+}
+
+/// Where the picture goes in the window with a viewer's adjustment applied,
+/// as fractions of the window: `[x0, y0, width, height]`.
+///
+/// With [`Zoom::Fit`] this is [`display_rect`] divided by the window, to the
+/// pixel. With [`Zoom::Fill`] the rect is larger than the window on one axis
+/// — a negative origin and an extent past 1 — and the presenter cuts what
+/// falls outside. Zero dimensions answer the whole window.
+pub fn view_rect(
+    src_width: usize,
+    src_height: usize,
+    display: crate::format::DisplayGeometry,
+    adjust: ViewAdjust,
+    dst_width: usize,
+    dst_height: usize,
+) -> [f32; 4] {
+    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let turned = crate::format::DisplayGeometry {
+        par: display.par,
+        rotation: adjust.rotation(display),
+    };
+    let (mut w, h) = turned.display_size(src_width as u32, src_height as u32);
+    if let Some((num, den)) = adjust.aspect
+        && num > 0
+        && den > 0
+    {
+        // The shape is the upright picture's: the height stands and the
+        // width follows it.
+        w = ((u64::from(h) * u64::from(num) + u64::from(den) / 2) / u64::from(den)).max(1) as u32;
+    }
+    let (w, h) = (w.max(1) as usize, h.max(1) as usize);
+    let (dw, dh) = (dst_width as f32, dst_height as f32);
+    match adjust.zoom {
+        Zoom::Fit => {
+            let (x0, y0, ow, oh) = letterbox_rect(w, h, dst_width, dst_height);
+            [
+                x0 as f32 / dw,
+                y0 as f32 / dh,
+                ow as f32 / dw,
+                oh as f32 / dh,
+            ]
+        }
+        Zoom::Fill => {
+            let scale = (dw / w as f32).max(dh / h as f32);
+            let (ow, oh) = (w as f32 * scale / dw, h as f32 * scale / dh);
+            [(1.0 - ow) / 2.0, (1.0 - oh) / 2.0, ow, oh]
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +225,156 @@ mod tests {
             rotation: Rotation::Cw90,
         };
         assert_eq!(g.display_size(720, 480), (480, 853));
+    }
+
+    fn close(a: [f32; 4], b: [f32; 4]) {
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-3, "{a:?} != {b:?}");
+        }
+    }
+
+    #[test]
+    fn an_unadjusted_view_is_the_display_rect() {
+        use crate::format::{DisplayGeometry, Rotation};
+        for (sw, sh, display, dw, dh) in [
+            (1920, 1080, DisplayGeometry::default(), 1280, 800),
+            (
+                720,
+                480,
+                DisplayGeometry {
+                    par: (32, 27),
+                    rotation: Rotation::None,
+                },
+                1920,
+                1080,
+            ),
+            (
+                1920,
+                1080,
+                DisplayGeometry {
+                    par: (1, 1),
+                    rotation: Rotation::Cw90,
+                },
+                1920,
+                1080,
+            ),
+        ] {
+            let (x0, y0, w, h) = display_rect(sw, sh, display, dw, dh);
+            let expected = [
+                x0 as f32 / dw as f32,
+                y0 as f32 / dh as f32,
+                w as f32 / dw as f32,
+                h as f32 / dh as f32,
+            ];
+            assert_eq!(
+                view_rect(sw, sh, display, ViewAdjust::default(), dw, dh),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_adds_to_the_streams_rotation() {
+        use crate::format::{DisplayGeometry, Rotation};
+        let sideways = DisplayGeometry {
+            par: (1, 1),
+            rotation: Rotation::Cw90,
+        };
+        let turn = |turn| ViewAdjust {
+            turn,
+            ..ViewAdjust::default()
+        };
+        assert_eq!(turn(Rotation::Cw90).rotation(sideways), Rotation::Cw180);
+        assert_eq!(turn(Rotation::Cw270).rotation(sideways), Rotation::None);
+        assert_eq!(Rotation::Cw270.then(Rotation::Cw180), Rotation::Cw90);
+
+        // 16:9 turned a quarter in a 16:9 window: pillarboxed, 9:16.
+        let rect = view_rect(
+            1920,
+            1080,
+            DisplayGeometry::default(),
+            turn(Rotation::Cw90),
+            1920,
+            1080,
+        );
+        close(rect, [0.342, 0.0, 0.316, 1.0]);
+    }
+
+    #[test]
+    fn filling_covers_the_window_and_centres_the_overflow() {
+        use crate::format::DisplayGeometry;
+        let fill = ViewAdjust {
+            zoom: Zoom::Fill,
+            ..ViewAdjust::default()
+        };
+        // 4:3 in a 16:9 window: full width, a third taller than the window.
+        let rect = view_rect(640, 480, DisplayGeometry::default(), fill, 1600, 900);
+        close(rect, [0.0, -1.0 / 6.0, 1.0, 4.0 / 3.0]);
+        // The same shape as the window: filling is fitting.
+        let rect = view_rect(1920, 1080, DisplayGeometry::default(), fill, 1280, 720);
+        close(rect, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_forced_shape_replaces_the_one_the_pixels_give() {
+        use crate::format::{DisplayGeometry, Rotation};
+        // 4:3 pixels shown as 16:9 in a 16:9 window: no bars.
+        let wide = ViewAdjust {
+            aspect: Some((16, 9)),
+            ..ViewAdjust::default()
+        };
+        let rect = view_rect(640, 480, DisplayGeometry::default(), wide, 1600, 900);
+        close(rect, [0.0, 0.0, 1.0, 1.0]);
+        // It is the upright picture's shape: a turned frame is still 16:9.
+        let turned = DisplayGeometry {
+            par: (1, 1),
+            rotation: Rotation::Cw90,
+        };
+        let rect = view_rect(480, 640, turned, wide, 1600, 900);
+        close(rect, [0.0, 0.0, 1.0, 1.0]);
+        // A nonsense shape is ignored.
+        let none = ViewAdjust {
+            aspect: Some((0, 9)),
+            ..ViewAdjust::default()
+        };
+        assert_eq!(
+            view_rect(640, 480, DisplayGeometry::default(), none, 1600, 900),
+            view_rect(
+                640,
+                480,
+                DisplayGeometry::default(),
+                ViewAdjust::default(),
+                1600,
+                900
+            )
+        );
+    }
+
+    #[test]
+    fn nothing_to_show_or_nowhere_to_show_it_is_the_whole_window() {
+        use crate::format::DisplayGeometry;
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(
+            view_rect(
+                0,
+                480,
+                DisplayGeometry::default(),
+                ViewAdjust::default(),
+                10,
+                10
+            ),
+            whole
+        );
+        assert_eq!(
+            view_rect(
+                640,
+                480,
+                DisplayGeometry::default(),
+                ViewAdjust::default(),
+                0,
+                10
+            ),
+            whole
+        );
     }
 }

@@ -45,7 +45,14 @@ impl Player {
         // restart, a track change — keeps it; anything else lets it go.
         if self.ab_of.as_ref() != Some(&location) {
             self.ab = abloop::AbLoop::Off;
+            self.ab_wrap = abloop::Wrapper::default();
             self.ab_of = None;
+        }
+        // And so is a turn: the next film is not sideways because this one
+        // was.
+        if self.view_of.as_ref() != Some(&location) {
+            self.view = Default::default();
+            self.view_of = None;
         }
         self.seq += 1;
         let quality = self
@@ -616,6 +623,7 @@ impl Player {
         self.save_position();
         self.status = "no file open".into();
         self.ab = abloop::AbLoop::Off;
+        self.ab_wrap = abloop::Wrapper::default();
         self.ab_of = None;
         self.reset_transport();
         match std::mem::replace(&mut self.stage, Stage::Idle) {

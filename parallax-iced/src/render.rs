@@ -322,6 +322,8 @@ pub struct VideoPrimitive {
     /// Whether the target expects linear values (an sRGB surface encodes for
     /// us, so the shader must undo the gamma it would otherwise double).
     pub srgb_target: bool,
+    /// The viewer's turn, shape and zoom, on top of what the frame declares.
+    pub adjust: video::fit::ViewAdjust,
 }
 
 impl shader::Primitive for VideoPrimitive {
@@ -359,6 +361,7 @@ impl shader::Primitive for VideoPrimitive {
         let fit = fit_rect(
             Size::new(frame.width as f32, frame.height as f32),
             geometry,
+            self.adjust,
             Size::new(bw, bh),
         );
 
@@ -374,7 +377,7 @@ impl shader::Primitive for VideoPrimitive {
                     self.srgb_target,
                     fit,
                     frame.resolved_color(),
-                    geometry.rotation,
+                    self.adjust.rotation(geometry),
                 ),
             );
         }
@@ -397,23 +400,23 @@ impl shader::Primitive for VideoPrimitive {
 /// The integer arithmetic is [`parallax::video::fit::display_rect`], the same
 /// function `AutoVideoSink` uses, so both put the picture in the same place —
 /// including the pixel aspect ratio and rotation the stream declared (#266).
-fn fit_rect(src: Size, display: DisplayGeometry, dst: Size) -> [f32; 4] {
+fn fit_rect(
+    src: Size,
+    display: DisplayGeometry,
+    adjust: video::fit::ViewAdjust,
+    dst: Size,
+) -> [f32; 4] {
     if src.width <= 0.0 || src.height <= 0.0 || dst.width <= 0.0 || dst.height <= 0.0 {
         return [0.0, 0.0, 1.0, 1.0];
     }
-    let (x0, y0, w, h) = video::fit::display_rect(
+    video::fit::view_rect(
         src.width as usize,
         src.height as usize,
         display,
+        adjust,
         dst.width as usize,
         dst.height as usize,
-    );
-    [
-        x0 as f32 / dst.width,
-        y0 as f32 / dst.height,
-        w as f32 / dst.width,
-        h as f32 / dst.height,
-    ]
+    )
 }
 
 #[cfg(test)]
@@ -432,6 +435,7 @@ mod tests {
             fit_rect(
                 Size::new(1920.0, 1080.0),
                 DisplayGeometry::default(),
+                video::fit::ViewAdjust::default(),
                 Size::new(1280.0, 720.0),
             ),
             [0.0, 0.0, 1.0, 1.0],
@@ -444,6 +448,7 @@ mod tests {
         let fit = fit_rect(
             Size::new(1920.0, 1080.0),
             DisplayGeometry::default(),
+            video::fit::ViewAdjust::default(),
             Size::new(1920.0, 1200.0),
         );
         approx(fit, [0.0, 0.05, 1.0, 0.9]);
@@ -454,6 +459,7 @@ mod tests {
         let fit = fit_rect(
             Size::new(1000.0, 1000.0),
             DisplayGeometry::default(),
+            video::fit::ViewAdjust::default(),
             Size::new(2000.0, 1000.0),
         );
         approx(fit, [0.25, 0.0, 0.5, 1.0]);
@@ -467,6 +473,7 @@ mod tests {
             fit_rect(
                 Size::new(0.0, 0.0),
                 DisplayGeometry::default(),
+                video::fit::ViewAdjust::default(),
                 Size::new(100.0, 100.0),
             ),
             [0.0, 0.0, 1.0, 1.0],
@@ -475,6 +482,7 @@ mod tests {
             fit_rect(
                 Size::new(100.0, 100.0),
                 DisplayGeometry::default(),
+                video::fit::ViewAdjust::default(),
                 Size::new(0.0, 0.0),
             ),
             [0.0, 0.0, 1.0, 1.0],

@@ -231,6 +231,7 @@ fn limited_range_lands_on_the_rails_and_grey_is_linearised() {
         id: 1,
         frame: Some(i420(SIZE, SIZE, 16, 128, 128)),
         srgb_target: false,
+        adjust: Default::default(),
     };
     let px = render(&device, &queue, &black, SIZE);
     assert_eq!(at(&px, SIZE, 8, 8), [0, 0, 0, 255], "limited-range black");
@@ -239,6 +240,7 @@ fn limited_range_lands_on_the_rails_and_grey_is_linearised() {
         id: 2,
         frame: Some(i420(SIZE, SIZE, 235, 128, 128)),
         srgb_target: false,
+        adjust: Default::default(),
     };
     let px = render(&device, &queue, &white, SIZE);
     assert_eq!(
@@ -253,6 +255,7 @@ fn limited_range_lands_on_the_rails_and_grey_is_linearised() {
         id: 3,
         frame: Some(i420(SIZE, SIZE, 126, 128, 128)),
         srgb_target: false,
+        adjust: Default::default(),
     };
     let raw = at(&render(&device, &queue, &encoded, SIZE), SIZE, 8, 8)[0];
 
@@ -260,6 +263,7 @@ fn limited_range_lands_on_the_rails_and_grey_is_linearised() {
         id: 4,
         frame: Some(i420(SIZE, SIZE, 126, 128, 128)),
         srgb_target: true,
+        adjust: Default::default(),
     };
     let linearised = at(&render(&device, &queue, &linear, SIZE), SIZE, 8, 8)[0];
 
@@ -290,6 +294,7 @@ fn the_letterbox_bars_are_painted_not_left_behind() {
         id: 5,
         frame: Some(i420(64, 32, 235, 128, 128)),
         srgb_target: false,
+        adjust: Default::default(),
     };
     let px = render(&device, &queue, &wide, SIZE);
 
@@ -306,6 +311,47 @@ fn the_letterbox_bars_are_painted_not_left_behind() {
     );
 }
 
+/// #327: what the viewer asked for sits on top of what the frame declares.
+/// Filling takes the bars away, and a quarter turn swaps which sides they
+/// are on.
+#[test]
+fn a_viewers_zoom_and_turn_move_the_bars() {
+    use parallax::format::Rotation;
+    use parallax::video::fit::{ViewAdjust, Zoom};
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    const SIZE: u32 = 32;
+    let wide = |adjust| VideoPrimitive {
+        id: 9,
+        frame: Some(i420(64, 32, 235, 128, 128)),
+        srgb_target: false,
+        adjust,
+    };
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    // Filling: 2:1 content covers the square, so the rows that were bars
+    // are picture.
+    let fill = ViewAdjust {
+        zoom: Zoom::Fill,
+        ..ViewAdjust::default()
+    };
+    let px = render(&device, &queue, &wide(fill), SIZE);
+    assert_eq!(at(&px, SIZE, 16, 1), WHITE, "no top bar");
+    assert_eq!(at(&px, SIZE, 16, SIZE - 2), WHITE, "no bottom bar");
+
+    // Turned a quarter: 1:2 in the square, so the bars are left and right.
+    let turned = ViewAdjust {
+        turn: Rotation::Cw90,
+        ..ViewAdjust::default()
+    };
+    let px = render(&device, &queue, &wide(turned), SIZE);
+    assert_eq!(at(&px, SIZE, 16, 1), WHITE, "picture to the top edge");
+    assert_eq!(at(&px, SIZE, 1, 16), BLACK, "left bar");
+    assert_eq!(at(&px, SIZE, SIZE - 2, 16), BLACK, "right bar");
+}
+
 /// Before a frame arrives there is nothing to draw, and the widget must leave
 /// the target alone rather than paint over the application's own background.
 #[test]
@@ -319,6 +365,7 @@ fn an_empty_widget_draws_nothing() {
         id: 6,
         frame: None,
         srgb_target: true,
+        adjust: Default::default(),
     };
     let px = render(&device, &queue, &empty, SIZE);
     assert_eq!(
@@ -345,6 +392,7 @@ fn two_videos_keep_their_own_textures() {
             id,
             frame: Some(i420(SIZE, SIZE, y, 128, 128)),
             srgb_target: false,
+            adjust: Default::default(),
         };
         p.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
     }
@@ -353,6 +401,7 @@ fn two_videos_keep_their_own_textures() {
         id: 10,
         frame: Some(i420(SIZE, SIZE, 16, 128, 128)),
         srgb_target: false,
+        adjust: Default::default(),
     };
     first.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
     let debug = format!("{pipeline:?}");
@@ -410,6 +459,7 @@ fn the_shader_renders_the_colour_the_stream_declared() {
                     // Not sRGB: comparing against the reference means comparing
                     // gamma-encoded values, which is what `yuv_to_rgb` returns.
                     srgb_target: false,
+                    adjust: Default::default(),
                 };
                 let got = at(&render(&device, &queue, &primitive, SIZE), SIZE, 8, 8);
                 let want = color::yuv_to_rgb(y, cb, cr, matrix, range);
@@ -440,6 +490,7 @@ fn an_unsignalled_frame_falls_back_to_the_height_heuristic() {
             id: 200 + u64::from(height),
             frame: Some(i420(64, height, 81, 90, 240)),
             srgb_target: false,
+            adjust: Default::default(),
         };
         // Sample the middle of the picture: a 64-wide frame in a square
         // viewport is letterboxed, and the bars are black.
@@ -514,6 +565,7 @@ fn a_rotated_frame_is_drawn_the_way_up_the_container_asked_for() {
             id: 300,
             frame: Some(split(None)),
             srgb_target: false,
+            adjust: Default::default(),
         },
         SIZE,
     );
@@ -531,6 +583,7 @@ fn a_rotated_frame_is_drawn_the_way_up_the_container_asked_for() {
                 rotation: Rotation::Cw90,
             }))),
             srgb_target: false,
+            adjust: Default::default(),
         },
         SIZE,
     );
@@ -548,6 +601,7 @@ fn a_rotated_frame_is_drawn_the_way_up_the_container_asked_for() {
                 rotation: Rotation::Cw180,
             }))),
             srgb_target: false,
+            adjust: Default::default(),
         },
         SIZE,
     );
@@ -571,6 +625,7 @@ fn anamorphic_pixels_stretch_the_picture_not_the_bars() {
         id: 400,
         frame: Some(i420(SIZE, SIZE, 235, 128, 128)),
         srgb_target: false,
+        adjust: Default::default(),
     };
     let px = render(&device, &queue, &square, SIZE);
     assert_eq!(at(&px, SIZE, 1, 32)[0], 255, "square: no bars");
@@ -586,6 +641,7 @@ fn anamorphic_pixels_stretch_the_picture_not_the_bars() {
         id: 401,
         frame: Some(frame),
         srgb_target: false,
+        adjust: Default::default(),
     };
     let px = render(&device, &queue, &wide, SIZE);
     assert_eq!(at(&px, SIZE, 32, 1), [0, 0, 0, 255], "anamorphic: top bar");

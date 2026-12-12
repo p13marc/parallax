@@ -731,6 +731,20 @@ impl Rotation {
         }
     }
 
+    /// This turn and then `other`: the two right angles added.
+    ///
+    /// How a viewer's own turn sits on top of the one the container asked
+    /// for — a phone video stored sideways and turned once more by hand is
+    /// upside down, not sideways the other way.
+    pub const fn then(self, other: Rotation) -> Rotation {
+        match (self as u8 + other as u8) % 4 {
+            0 => Rotation::None,
+            1 => Rotation::Cw90,
+            2 => Rotation::Cw180,
+            _ => Rotation::Cw270,
+        }
+    }
+
     /// Read a clockwise angle in degrees; anything but a right angle is
     /// `None` — see the type docs.
     pub const fn from_degrees(degrees: u16) -> Option<Self> {

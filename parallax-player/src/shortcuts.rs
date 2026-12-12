@@ -32,6 +32,9 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
             "b" => Some(Message::Previous),
             "r" => Some(Message::CycleRepeat),
             "l" => Some(Message::LoopMark),
+            "t" => Some(Message::Turn),
+            "z" => Some(Message::ToggleZoom),
+            "x" => Some(Message::CycleAspect),
             "s" => Some(Message::CycleSpeed),
             "a" => Some(Message::CycleTrack(engine::TrackKind::Audio)),
             "j" => Some(Message::CycleTrack(engine::TrackKind::Subtitle)),
@@ -244,6 +247,12 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
                 "Fullscreen",
             ),
             (&[Hotkey::Named(Named::Escape)], "Close, leave fullscreen"),
+            (&[Hotkey::Char("t")], "Turn the picture a quarter"),
+            (&[Hotkey::Char("z")], "Whole picture / fill the window"),
+            (
+                &[Hotkey::Char("x")],
+                "Shape: as the film says, 16:9, 4:3, 2.35:1",
+            ),
             (
                 &[Hotkey::Char("+"), Hotkey::Char("-")],
                 "Larger / smaller subtitles",

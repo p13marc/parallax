@@ -167,6 +167,18 @@ real-time from end to end ran until it was stopped from outside — and
 - `DataThreadHandle::has_sources`, `feeds_tasks`, and `exited()`, which
   `wait()` awaits where it used to poll every millisecond.
 
+### Added: turn, zoom and shape in the player (#327)
+
+`t` turns the picture a quarter clockwise, `z` switches between the whole
+picture and filling the window, `x` goes through the shapes to show it at
+(as the film says, 16:9, 4:3, 2.35:1). They sit on top of what the stream
+declares and last for the film they were set on.
+
+- `parallax::video::fit::{ViewAdjust, Zoom, view_rect}`: the arithmetic,
+  beside `display_rect` — which it equals when nothing is adjusted.
+- `Rotation::then` adds two turns.
+- `parallax_iced::VideoView::with_adjust`.
+
 ### Added: the player's menus take the keyboard (#325)
 
 With the ⚙ or the ☰ menu open, `↑`/`↓` move through its entries (round the
