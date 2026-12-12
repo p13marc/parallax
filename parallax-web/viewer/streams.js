@@ -8,19 +8,38 @@
 export const MAX_STREAMS = 16;
 
 /**
- * The keys in what a person typed, or what a URL carried: separated by
- * whitespace or commas, each one once, in the order given.
+ * The tiles in what a person typed, or what a URL carried: separated by
+ * whitespace or commas, each one once, in the order given. A picture is on
+ * the wall once: its key given twice with two different things to show
+ * over it is a mistake, and is refused rather than decoded twice.
+ *
+ * A tile is a picture's key, and may name a second key that carries the
+ * metadata to show over it — `<picture key>#<metadata key>`. `#` because a
+ * zenoh key expression cannot hold one, so it cannot be part of either.
+ * The `@media` plane carries pictures and nothing else, so no rule could
+ * derive the second key from the first: it is given.
  *
  * @param {string | string[]} text
- * @returns {string[]}
+ * @returns {{key: string, metadata?: string}[]}
  */
-export function parseKeys(text) {
+export function parseTiles(text) {
   const parts = (Array.isArray(text) ? text : [text]).flatMap((t) => t.split(/[\s,]+/));
-  const keys = [...new Set(parts.filter((k) => k.length > 0))];
-  if (keys.length > MAX_STREAMS) {
-    throw new Error(`${keys.length} streams asked for; this viewer shows at most ${MAX_STREAMS}`);
+  const specs = [...new Set(parts.filter((s) => s.length > 0))];
+  if (specs.length > MAX_STREAMS) {
+    throw new Error(`${specs.length} streams asked for; this viewer shows at most ${MAX_STREAMS}`);
   }
-  return keys;
+  const seen = new Set();
+  return specs.map((spec) => {
+    const [key, metadata, ...more] = spec.split("#");
+    // A picture's own key as its metadata is a typing mistake: every
+    // picture would be read as a packet that cannot be.
+    if (more.length > 0 || key.length === 0 || metadata === "" || metadata === key) {
+      throw new Error(`"${spec}" is not <picture key> or <picture key>#<metadata key>`);
+    }
+    if (seen.has(key)) throw new Error(`${key} is asked for twice, and not with the same metadata key both times`);
+    seen.add(key);
+    return metadata === undefined ? { key } : { key, metadata };
+  });
 }
 
 /**
@@ -130,5 +149,121 @@ export class StreamHealth {
       default:
         return "live";
     }
+  }
+}
+
+/**
+ * What a KLV packet says, as lines to put over a picture: what is flying,
+ * where the sensor is and which way it points, what it is looking at, and
+ * when. Only what the packet states — a line with nothing to say is left
+ * out, and a packet that states none of it is no lines.
+ *
+ * @param info  what `decodeKlv` returned (MISB ST 0601)
+ * @returns {string[]}
+ */
+export function klvLines(info) {
+  const has = (v) => v !== undefined && v !== null;
+  const degrees = (v, digits = 1) => `${v.toFixed(digits)}°`;
+  const position = (lat, lon) => `${lat.toFixed(5)}°, ${lon.toFixed(5)}°`;
+  const lines = [];
+
+  const who = [info.platformDesignation, info.missionId].filter((s) => has(s) && s !== "");
+  if (who.length > 0) lines.push(who.join(" · "));
+
+  if (has(info.sensorLatitude) && has(info.sensorLongitude)) {
+    const altitude = has(info.sensorAltitude) ? ` · ${Math.round(info.sensorAltitude)} m` : "";
+    lines.push(`sensor ${position(info.sensorLatitude, info.sensorLongitude)}${altitude}`);
+  }
+
+  const attitude = [
+    ["heading", info.platformHeading],
+    ["pitch", info.platformPitch],
+    ["roll", info.platformRoll],
+  ].filter(([, v]) => has(v));
+  if (attitude.length > 0) lines.push(attitude.map(([name, v]) => `${name} ${degrees(v)}`).join("  "));
+
+  if (has(info.frameCenterLatitude) && has(info.frameCenterLongitude)) {
+    const range = has(info.slantRange) ? ` · ${(info.slantRange / 1000).toFixed(1)} km away` : "";
+    lines.push(`looking at ${position(info.frameCenterLatitude, info.frameCenterLongitude)}${range}`);
+  }
+
+  if (has(info.timestampUs)) {
+    // The field is 64 bits of microseconds and the packet's checksum is a
+    // 16-bit sum: a time no calendar has is a damaged packet's, and
+    // `toISOString` throws on one.
+    const when = new Date(info.timestampUs / 1000);
+    if (Number.isFinite(when.getTime())) lines.push(when.toISOString().replace("T", " "));
+  }
+  return lines;
+}
+
+/**
+ * The metadata beside one picture: the newest packet that could be read,
+ * and a count of what arrived.
+ *
+ * A packet whose checksum does not match is counted and not shown — a
+ * position that may be wrong is worse over a picture than an old one — and
+ * so is a sample that is not a KLV packet at all. An empty sample is how a
+ * parallax publisher says goodbye; it is neither.
+ */
+export class MetadataTrack {
+  /** @param px  the parallax-web module (`decodeKlv`) */
+  constructor(px, { stallAfterMs = STALL_AFTER_MS } = {}) {
+    this.px = px;
+    this.stallAfterMs = stallAfterMs;
+    this.stats = { packets: 0, shown: 0, damaged: 0, unread: 0 };
+    this.current = [];
+    this.at = undefined;
+    /** Why there will be no metadata, when the subscription was refused. */
+    this.failed = undefined;
+  }
+
+  /** A sample arrived on the metadata key, at `now` (ms, any monotonic clock). */
+  push(payload, now) {
+    if (payload.length === 0) return;
+    this.stats.packets += 1;
+    let info;
+    try {
+      info = this.px.decodeKlv(payload);
+    } catch {
+      this.stats.unread += 1;
+      return;
+    }
+    let lines;
+    try {
+      if (info.checksumOk === false) {
+        this.stats.damaged += 1;
+        return;
+      }
+      lines = klvLines(info);
+    } catch {
+      // A field of a kind the lines were not written for: not shown, and
+      // not an error in whoever delivered the sample.
+      lines = [];
+    } finally {
+      // What `decodeKlv` returns lives in the wasm module's memory, which
+      // no garbage collector reaches: at a packet a frame, not giving it
+      // back is a page that grows for as long as it is open.
+      info.free?.();
+    }
+    // A packet of some other standard, or one that states none of this.
+    if (lines.length === 0) {
+      this.stats.unread += 1;
+      return;
+    }
+    this.stats.shown += 1;
+    this.current = lines;
+    this.at = now;
+  }
+
+  /** What to put over the picture at `now`: the lines, and how old they are
+   * when that is old enough to matter. */
+  lines(now) {
+    // Refused is not the same as not yet arrived, and should not look it.
+    if (this.failed !== undefined) return [`no metadata: ${this.failed}`];
+    if (this.at === undefined) return [];
+    const age = now - this.at;
+    if (age <= this.stallAfterMs) return this.current;
+    return [...this.current, `metadata ${Math.round(age / 1000)} s old`];
   }
 }

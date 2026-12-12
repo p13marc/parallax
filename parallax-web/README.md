@@ -91,6 +91,17 @@ Then give the page the same key. A viewer that joins mid-GOP waits for the
 next keyframe; the publisher asks its encoder for one when its *first* viewer
 arrives, not for later ones.
 
+**Metadata over a picture.** A tile may name a second key: `<picture
+key>#<metadata key>` shows what arrives on the second one over the first.
+Each sample there is one KLV packet (MISB ST 0601) — what a `ZenohSink` on
+the parallax plane publishes when it is fed `KlvEncoder`'s packets — read
+with `decodeKlv` and shown as a few lines: platform and mission, where the
+sensor is and how it is turned, what it looks at, and the packet's time. The
+key is given rather than derived because the `@media` plane carries pictures
+and nothing else, so the metadata lives wherever the deployment put it. A
+packet with a bad checksum is counted and not shown; metadata that has
+stopped arriving is shown with its age. In a link the `#` is `%23`.
+
 ## Checking it
 
 ```sh

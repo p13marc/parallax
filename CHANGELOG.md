@@ -97,6 +97,15 @@ an audio decoder passed `prepare()` and failed at the first packet.
 - The formats are read when the node is added to the pipeline: select the
   tracks (`with_tracks`, `with_audio_track`) before `add_demuxer`.
 
+### Added: the web viewer shows metadata over a picture (#450)
+
+A tile may name a second key — `<picture key>#<metadata key>` — and the
+viewer shows the KLV (MISB ST 0601) published there over the picture:
+platform and mission, sensor position and attitude, what it looks at, the
+packet's time. Damaged packets are counted and not shown; metadata that has
+stopped arriving says how old it is. `streams.js`: `parseTiles` (replaces
+`parseKeys`), `klvLines`, `MetadataTrack`.
+
 ### Fixed: a fully real-time graph reaches its own end of stream (#486)
 
 A source on the RT data thread could not end the stream: the thread could

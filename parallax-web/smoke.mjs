@@ -135,15 +135,49 @@ assert.equal(preview.push(new Uint8Array([0xff, 0xd8]), undefined).pass, true);
 assert.throws(() => new AccessUnitGate(px, "not/a/media/key"), /not an @media key/);
 
 // --- which streams, what to call them, and whether each is alive --------------
-const { MAX_STREAMS, Serial, StreamHealth, parseKeys, tileLabel } = await import("./viewer/streams.js");
+const klvBytesForFree = readFileSync(join(fixtures, "klv", "st0601.klv"));
+const { MAX_STREAMS, MetadataTrack, Serial, StreamHealth, klvLines, parseTiles, tileLabel } =
+  await import("./viewer/streams.js");
 
-assert.deepEqual(parseKeys("  a/b , c/d\n a/b\tc/e "), ["a/b", "c/d", "c/e"]);
-assert.deepEqual(parseKeys(["a/b c/d", "c/d"]), ["a/b", "c/d"]);
-assert.deepEqual(parseKeys(" ,\n"), []);
+const keysOf = (text) => parseTiles(text).map((tile) => tile.key);
+assert.deepEqual(keysOf("  a/b , c/d\n a/b\tc/e "), ["a/b", "c/d", "c/e"]);
+assert.deepEqual(keysOf(["a/b c/d", "c/d"]), ["a/b", "c/d"]);
+assert.deepEqual(parseTiles(" ,\n"), []);
 assert.throws(
-  () => parseKeys(Array.from({ length: MAX_STREAMS + 1 }, (_, i) => `k/${i}`).join(" ")),
+  () => parseTiles(Array.from({ length: MAX_STREAMS + 1 }, (_, i) => `k/${i}`).join(" ")),
   /at most/,
 );
+// A picture, and the key that says where it was taken from.
+assert.deepEqual(parseTiles("a/b#a/klv c/d"), [{ key: "a/b", metadata: "a/klv" }, { key: "c/d" }]);
+// One picture, one tile: the same thing twice is once, two different things
+// over one picture is a mistake.
+assert.deepEqual(parseTiles("a/b#a/klv a/b#a/klv"), [{ key: "a/b", metadata: "a/klv" }]);
+for (const twice of ["a/b a/b#a/klv", "a/b#x a/b#y"]) {
+  assert.throws(() => parseTiles(twice), /asked for twice/, twice);
+}
+// A field of a kind nobody wrote lines for is counted, not thrown.
+const odd = new MetadataTrack({ decodeKlv: () => ({ checksumOk: true, sensorLatitude: "north", sensorLongitude: 1 }) });
+odd.push(new Uint8Array([1]), 0);
+assert.deepEqual(odd.stats, { packets: 1, shown: 0, damaged: 0, unread: 1 });
+// What the decoder returns is wasm memory: given back once a packet, however
+// the packet turned out.
+let freed = 0;
+const counted = (fields) => ({ ...fields, free: () => (freed += 1) });
+const outcomes = [
+  counted({ checksumOk: true, platformHeading: 90 }), // shown
+  counted({ checksumOk: false }), // damaged
+  counted({ checksumOk: true }), // nothing to show
+  counted({ checksumOk: true, sensorLatitude: "north", sensorLongitude: 1 }), // lines throw
+];
+const frees = new MetadataTrack({ decodeKlv: () => outcomes.shift() });
+for (let i = 0; i < 4; i++) frees.push(new Uint8Array([1]), i);
+assert.equal(freed, 4);
+assert.deepEqual(frees.stats, { packets: 4, shown: 1, damaged: 1, unread: 2 });
+// And the real module's object has a `free` to call.
+assert.equal(typeof px.decodeKlv(klvBytesForFree).free, "function");
+for (const wrong of ["a/b#", "#a/klv", "a/b#c#d", "a/b#a/b"]) {
+  assert.throws(() => parseTiles(wrong), /is not <picture key>/, wrong);
+}
 
 const door = "site/v1/hall/@media/gateway/door/video/h264/low";
 const doorHigh = "site/v1/hall/@media/gateway/door/video/h264/high";
@@ -241,6 +275,37 @@ const damagedKlv = Uint8Array.from(klvBytes);
 damagedKlv[damagedKlv.length - 5] ^= 1;
 assert.equal(px.decodeKlv(damagedKlv).checksumOk, false, "damage is reported, not thrown");
 assert.throws(() => px.decodeKlv(new Uint8Array([1, 2, 3])), /16-byte key/);
+
+// What the viewer puts over a picture, from the same packet.
+const lines = klvLines(klv);
+assert.equal(lines[0], "MQ-9 · OVERWATCH");
+assert.equal(lines[1], "sensor 37.23500°, -115.81110° · 1500 m");
+assert.match(lines[2], /roll 12\.5°/);
+assert.equal(lines.at(-1), "2023-11-14 22:13:20.123Z");
+// Only what a packet states: one that states nothing is no lines.
+assert.deepEqual(klvLines({}), []);
+assert.deepEqual(klvLines({ platformHeading: 90 }), ["heading 90.0°"]);
+// A time no calendar has — a damaged packet's — is left out, not thrown.
+assert.deepEqual(klvLines({ platformHeading: 90, timestampUs: 1.8e19 }), ["heading 90.0°"]);
+assert.deepEqual(klvLines({ timestampUs: 1.8e19 }), []);
+const refused = new MetadataTrack(px);
+refused.failed = "the subscription was refused";
+assert.deepEqual(refused.lines(0), ["no metadata: the subscription was refused"]);
+
+const track = new MetadataTrack(px, { stallAfterMs: 1000 });
+assert.deepEqual(track.lines(0), [], "nothing arrived: nothing over the picture");
+track.push(klvBytes, 100);
+assert.deepEqual(track.lines(200), lines);
+// Damage, and bytes that are no packet, are counted and change nothing shown.
+track.push(damagedKlv, 300);
+track.push(new Uint8Array([1, 2, 3]), 300);
+// An empty sample is a publisher's goodbye, not a packet.
+track.push(new Uint8Array(0), 300);
+assert.deepEqual(track.stats, { packets: 3, shown: 1, damaged: 1, unread: 1 });
+assert.deepEqual(track.lines(400), lines);
+// Old metadata is shown as old, not as where the camera is.
+assert.equal(track.lines(5100).at(-1), "metadata 5 s old");
+assert.deepEqual(track.lines(5100).slice(0, -1), lines);
 
 // --- MPEG-TS: a stream that arrives in a container ---------------------------
 const ts = readFileSync(join(fixtures, "tiny_h264_aac.ts"));

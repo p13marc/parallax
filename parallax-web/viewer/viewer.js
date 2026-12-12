@@ -1,6 +1,7 @@
 // A live viewer for parallax `@media` streams: one tile per key.
 //
 //   zenoh-ts ──▶ AccessUnitGate ──▶ WebCodecs VideoDecoder ──▶ canvas
+//   zenoh-ts ──▶ MetadataTrack (KLV, on a second key) ──▶ lines over it
 //
 // Live only: there is no seek, no pause and no sound — the plane carries
 // pictures, and nothing travels upstream across a machine boundary. Each
@@ -14,7 +15,7 @@
 import { Config, SampleKind, Session } from "@eclipse-zenoh/zenoh-ts";
 import init, * as px from "./pkg/parallax_web.js";
 import { AccessUnitGate } from "./gate.js";
-import { Serial, StreamHealth, parseKeys, tileLabel } from "./streams.js";
+import { MetadataTrack, Serial, StreamHealth, parseTiles, tileLabel } from "./streams.js";
 
 // A decoder this far behind is not going to catch up by decoding.
 const MAX_DECODE_QUEUE = 8;
@@ -34,8 +35,13 @@ function close(picture) {
 }
 
 class Tile {
-  constructor(key, label) {
+  /** @param spec  `{key, metadata?}`: the picture's key, and the key its
+   *               metadata is published on, if it has any */
+  constructor(spec, label) {
+    const { key } = spec;
     this.key = key;
+    this.metadataKey = spec.metadata;
+    this.metadata = spec.metadata ? new MetadataTrack(px) : undefined;
     this.gate = new AccessUnitGate(px, key); // throws on a key that names no codec
     if (!this.gate.key.preview && !("VideoDecoder" in window)) {
       throw new Error("this browser has no WebCodecs VideoDecoder");
@@ -49,8 +55,10 @@ class Tile {
     this.subscriptions = [];
 
     this.figure = document.createElement("figure");
-    this.figure.title = key;
+    this.figure.title = spec.metadata ? `${key}\nmetadata: ${spec.metadata}` : key;
     this.canvas = document.createElement("canvas");
+    // The metadata's lines, over the picture's top left corner.
+    this.overlay = document.createElement("pre");
     this.ctx = this.canvas.getContext("2d");
     this.caption = document.createElement("figcaption");
     this.name = document.createElement("b");
@@ -58,7 +66,7 @@ class Tile {
     this.state = document.createElement("span");
     this.counts = document.createElement("small");
     this.caption.append(this.name, this.state, this.counts);
-    this.figure.append(this.canvas, this.caption);
+    this.figure.append(this.canvas, this.overlay, this.caption);
   }
 
   async open(session) {
@@ -69,6 +77,25 @@ class Tile {
     const inOrder = new Serial();
     const handler = (sample) => inOrder.run(() => this.onSample(sample), (e) => this.fail(e));
     this.keep(await session.declareSubscriber(this.key, { handler }));
+
+    // What is said about the picture arrives on a key of its own, from a
+    // publisher of its own: nothing about it can stop the picture, and it is
+    // read as it comes — the newest packet is the one that is true.
+    if (this.metadataKey) {
+      try {
+        this.keep(
+          await session.declareSubscriber(this.metadataKey, {
+            handler: (sample) => {
+              if (this.closed) return;
+              this.metadata.push(sample.payload().toBytes(), performance.now());
+            },
+          }),
+        );
+      } catch (e) {
+        console.warn(`${this.metadataKey}: no metadata subscription`, e);
+        this.metadata.failed = "the subscription was refused";
+      }
+    }
 
     // The publisher's token, on the key it publishes to. `history` so that a
     // publisher already there is heard of; a router that does not carry
@@ -205,8 +232,12 @@ class Tile {
     this.figure.dataset.state = state;
     this.state.textContent = this.failed ?? this.health.describe(now);
     const s = this.gate.stats;
+    const m = this.metadata?.stats;
     this.counts.textContent =
-      `${this.shown} shown · ${s.samples} received · ${s.heldForKeyframe} held · ${s.gaps} gaps`;
+      `${this.shown} shown · ${s.samples} received · ${s.heldForKeyframe} held · ${s.gaps} gaps` +
+      (m ? ` · ${m.shown} metadata` + (m.damaged + m.unread > 0 ? ` (${m.damaged + m.unread} unreadable)` : "") : "");
+    // A tile that is over says nothing about where its camera is now.
+    this.overlay.textContent = this.metadata && !this.failed ? this.metadata.lines(now).join("\n") : "";
   }
 
   close() {
@@ -232,10 +263,11 @@ async function stop() {
 }
 
 async function start() {
-  const keys = parseKeys($("key").value);
-  if (keys.length === 0) throw new Error("no key given");
+  const specs = parseTiles($("key").value);
+  if (specs.length === 0) throw new Error("no key given");
+  const keys = specs.map((spec) => spec.key);
   // Before any connection: a key that names no codec is a typing mistake.
-  const wall = keys.map((key) => new Tile(key, tileLabel(key, keys)));
+  const wall = specs.map((spec) => new Tile(spec, tileLabel(spec.key, keys)));
 
   status("connecting…");
   // `Session.open` waits for a router for as long as it takes; a person
@@ -291,6 +323,7 @@ setInterval(() => {
     state: t.figure.dataset.state,
     shown: t.shown,
     ...t.gate.stats,
+    metadata: t.metadata?.stats,
   }));
 }, 500);
 
