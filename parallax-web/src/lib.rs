@@ -240,6 +240,35 @@ pub fn is_keyframe(codec: &str, access_unit: &[u8]) -> Option<bool> {
     }
 }
 
+/// The WGSL a tile is drawn with under WebGPU (#450): for a frame imported
+/// as an external texture (`external`), or for a picture copied into an
+/// ordinary one. Entry points `vs` and `fs`; a four-vertex triangle strip.
+#[wasm_bindgen(js_name = tileShader)]
+pub fn tile_shader(external: bool) -> String {
+    parallax_core::video::tile_shader(external)
+}
+
+/// The uniform block [`tile_shader`]'s module reads: where the picture goes
+/// in the target (`x`, `y`, `width`, `height`, in pixels — what
+/// [`letterbox`] answers), the target's size, and where to draw the reticle
+/// in the picture's 0..1 space (a negative `mark_x` draws none).
+#[wasm_bindgen(js_name = tileParams)]
+#[allow(clippy::too_many_arguments)]
+pub fn tile_params(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    target_width: f32,
+    target_height: f32,
+    mark_x: f32,
+    mark_y: f32,
+) -> Vec<f32> {
+    let mark = (mark_x >= 0.0).then_some((mark_x, mark_y));
+    parallax_core::video::tile_params([x, y, width, height], (target_width, target_height), mark)
+        .to_vec()
+}
+
 /// Where a `src`-sized picture sits in a `dst`-sized surface, aspect kept.
 ///
 /// `[x, y, width, height]` in surface pixels — the arguments of

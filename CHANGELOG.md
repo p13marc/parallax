@@ -121,6 +121,19 @@ an audio decoder passed `prepare()` and failed at the first packet.
 - The formats are read when the node is added to the pipeline: select the
   tracks (`with_tracks`, `with_audio_track`) before `add_demuxer`.
 
+### Added: the web viewer draws with WebGPU (#450)
+
+Tiles are drawn with WebGPU where the browser has it: a frame is imported
+as an external texture where that exists, copied into a texture where it
+does not, and a tile whose picture the browser's WebGPU will not take draws
+with the 2D canvas as before — its caption says which. The shader is the
+core's (`parallax_core::video::{TILE_WGSL, tile_shader, tile_params}`,
+bound for the browser as `tileShader`/`tileParams`) and the rectangle is
+`letterbox`'s. A tile whose metadata names a frame centre marks the middle
+of its picture. `just web-gpu-check` reads back what it draws. Both shaders
+of the core are now compiled in CI (`tests/shader_validation.rs`, by wgpu's
+WGSL compiler, under `display-gpu`).
+
 ### Added: the web viewer shows metadata over a picture (#450)
 
 A tile may name a second key — `<picture key>#<metadata key>` — and the

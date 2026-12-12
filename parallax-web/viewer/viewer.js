@@ -3,6 +3,10 @@
 //   zenoh-ts ──▶ AccessUnitGate ──▶ WebCodecs VideoDecoder ──▶ canvas
 //   zenoh-ts ──▶ MetadataTrack (KLV, on a second key) ──▶ lines over it
 //
+// The canvas is drawn with WebGPU where the browser has it and will take
+// the picture (`gpu.js`), and with the 2D context otherwise; a tile says
+// which under its picture. `?renderer=2d` asks for 2D everywhere.
+//
 // Live only: there is no seek, no pause and no sound — the plane carries
 // pictures, and nothing travels upstream across a machine boundary. Each
 // tile draws its newest decoded frame on the next animation frame and drops
@@ -15,6 +19,7 @@
 import { Config, SampleKind, Session } from "@eclipse-zenoh/zenoh-ts";
 import init, * as px from "./pkg/parallax_web.js";
 import { AccessUnitGate } from "./gate.js";
+import { PICTURE_CENTRE, openGpu } from "./gpu.js";
 import { MetadataTrack, Serial, StreamHealth, parseTiles, tileLabel } from "./streams.js";
 
 // A decoder this far behind is not going to catch up by decoding.
@@ -25,6 +30,8 @@ const $ = (id) => document.getElementById(id);
 
 let session;
 let tiles = [];
+/** The wall's WebGPU device, when there is one. */
+let gpu;
 
 function status(text) {
   $("status").textContent = text;
@@ -59,7 +66,19 @@ class Tile {
     this.canvas = document.createElement("canvas");
     // The metadata's lines, over the picture's top left corner.
     this.overlay = document.createElement("pre");
-    this.ctx = this.canvas.getContext("2d");
+    this.painter = undefined;
+    if (gpu && !gpu.lost) {
+      try {
+        this.ctx = this.canvas.getContext("webgpu");
+        this.ctx.configure({ device: gpu.device, format: gpu.format, alphaMode: "opaque" });
+        this.painter = gpu.painter();
+      } catch (e) {
+        console.warn(`${key}: no WebGPU canvas`, e);
+        // A canvas that was asked for one kind of context gives no other.
+        this.canvas = document.createElement("canvas");
+      }
+    }
+    if (!this.painter) this.ctx = this.canvas.getContext("2d");
     this.caption = document.createElement("figcaption");
     this.name = document.createElement("b");
     this.name.textContent = label;
@@ -205,25 +224,90 @@ class Tile {
     );
   }
 
-  draw() {
+  /** From here on this tile draws in 2D: on a new canvas, because the old
+   * one belongs to WebGPU for good. */
+  fallBack() {
+    this.painter?.destroy();
+    this.painter = undefined;
+    const canvas = document.createElement("canvas");
+    this.canvas.replaceWith(canvas);
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+  }
+
+  /** How this tile is drawn, for under it: "gpu" with how the picture gets
+   * there once one has, or "2d". */
+  get renderer() {
+    if (!this.painter) return "2d";
+    return this.painter.kind ? `gpu, ${this.painter.kind}` : "gpu";
+  }
+
+  draw(now) {
     if (!this.pending) return;
     const picture = this.pending;
     this.pending = undefined;
     const w = picture.displayWidth ?? picture.width;
     const h = picture.displayHeight ?? picture.height;
     const dpr = window.devicePixelRatio || 1;
-    const cw = Math.round(this.canvas.clientWidth * dpr);
-    const ch = Math.round(this.canvas.clientHeight * dpr);
-    if (this.canvas.width !== cw || this.canvas.height !== ch) {
-      this.canvas.width = cw;
-      this.canvas.height = ch;
+    let cw = Math.round(this.canvas.clientWidth * dpr);
+    let ch = Math.round(this.canvas.clientHeight * dpr);
+    const fit = () => {
+      if (this.canvas.width !== cw || this.canvas.height !== ch) {
+        this.canvas.width = cw;
+        this.canvas.height = ch;
+      }
+    };
+    fit();
+    const rect = px.letterbox(w, h, cw, ch);
+    const mark = this.metadata?.marksCentre(now) ? PICTURE_CENTRE : undefined;
+
+    // A canvas with no size yet has no texture to draw into.
+    if (this.painter && cw > 0 && ch > 0) {
+      let painted = false;
+      try {
+        const view = this.ctx.getCurrentTexture().createView();
+        painted = this.painter.paint(view, [cw, ch], picture, [w, h], rect, mark);
+      } catch (e) {
+        console.warn(`${this.key}: WebGPU draw failed`, e);
+      }
+      if (painted) {
+        // The picture is the GPU's until the commands are sent: `flush`
+        // closes it.
+        this.shown += 1;
+        return;
+      }
+      this.fallBack();
+      cw = Math.round(this.canvas.clientWidth * dpr);
+      ch = Math.round(this.canvas.clientHeight * dpr);
+      fit();
     }
+    if (this.painter) {
+      // Nothing to draw on yet; the next picture will do.
+      close(picture);
+      return;
+    }
+
     const [x, y, dw, dh] = px.letterbox(w, h, cw, ch);
     this.ctx.fillStyle = "black";
     this.ctx.fillRect(0, 0, cw, ch);
     this.ctx.drawImage(picture, x, y, dw, dh);
+    if (mark) this.reticle(x + dw * mark[0], y + dh * mark[1]);
     close(picture);
     this.shown += 1;
+  }
+
+  /** The 2D twin of the shader's reticle: four arms around a point. */
+  reticle(cx, cy) {
+    const gap = 5;
+    const arm = 16;
+    this.ctx.fillStyle = "rgb(255, 217, 26)";
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const x0 = cx + dx * gap;
+      const y0 = cy + dy * gap;
+      const x1 = cx + dx * arm;
+      const y1 = cy + dy * arm;
+      this.ctx.fillRect(Math.min(x0, x1) - (dx ? 0 : 1), Math.min(y0, y1) - (dy ? 0 : 1), dx ? arm - gap : 2, dy ? arm - gap : 2);
+    }
   }
 
   /** The words under the picture. */
@@ -234,7 +318,7 @@ class Tile {
     const s = this.gate.stats;
     const m = this.metadata?.stats;
     this.counts.textContent =
-      `${this.shown} shown · ${s.samples} received · ${s.heldForKeyframe} held · ${s.gaps} gaps` +
+      `${this.renderer} · ${this.shown} shown · ${s.samples} received · ${s.heldForKeyframe} held · ${s.gaps} gaps` +
       (m ? ` · ${m.shown} metadata` + (m.damaged + m.unread > 0 ? ` (${m.damaged + m.unread} unreadable)` : "") : "");
     // A tile that is over says nothing about where its camera is now.
     this.overlay.textContent = this.metadata && !this.failed ? this.metadata.lines(now).join("\n") : "";
@@ -250,6 +334,8 @@ class Tile {
     // The frame waiting for the next repaint belongs to a stream that ended.
     close(this.pending);
     this.pending = undefined;
+    this.painter?.destroy();
+    this.painter = undefined;
   }
 }
 
@@ -310,7 +396,10 @@ $("form").addEventListener("submit", (event) => {
 });
 
 function frame() {
-  for (const tile of tiles) tile.draw();
+  const now = performance.now();
+  for (const tile of tiles) tile.draw(now);
+  // Everything the tiles drew, in one go.
+  gpu?.flush();
   requestAnimationFrame(frame);
 }
 
@@ -322,6 +411,7 @@ setInterval(() => {
     key: t.key,
     state: t.figure.dataset.state,
     shown: t.shown,
+    renderer: t.renderer,
     ...t.gate.stats,
     metadata: t.metadata?.stats,
   }));
@@ -329,11 +419,12 @@ setInterval(() => {
 
 // The bundle lives in `dist/`, the module `just build-web` generated in `pkg/`.
 await init({ module_or_path: new URL("../pkg/parallax_web_bg.wasm", import.meta.url) });
-requestAnimationFrame(frame);
-status("ready");
-
 // `?router=ws://…&key=…&key=…` fills the form in and starts: a link to a wall.
 const query = new URLSearchParams(location.search);
+// Before the first tile: a tile's canvas is WebGPU's or it is not, from birth.
+if (query.get("renderer") !== "2d") gpu = await openGpu(px);
+requestAnimationFrame(frame);
+status(gpu ? "ready (WebGPU)" : "ready");
 if (query.has("router")) $("router").value = query.get("router");
 if (query.has("key")) {
   $("key").value = query.getAll("key").join(" ");

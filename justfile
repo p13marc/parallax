@@ -136,6 +136,12 @@ build-web:
     wasm-bindgen --target web --out-dir parallax-web/viewer/pkg target/wasm32-unknown-unknown/release/parallax_web.wasm
     cd parallax-web/viewer && npm ci --no-audit --no-fund && npm run build
 
+# The viewer's WebGPU painter drawing real pixels, read back: headless
+# Firefox with WebGPU switched on in a throwaway profile, loopback only.
+# Exits 77 without firefox or an adapter.
+web-gpu-check: build-web
+    python3 scripts/web_gpu_check.py
+
 # The viewer decoding a real stream: a private router, a test-pattern
 # publisher and headless Firefox, on loopback. Builds the viewer and the
 # publisher first (that part fails like any build). Without zenohd, its

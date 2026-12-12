@@ -216,6 +216,8 @@ export class MetadataTrack {
     this.at = undefined;
     /** Why there will be no metadata, when the subscription was refused. */
     this.failed = undefined;
+    /** Whether the newest packet says what the middle of the picture is. */
+    this.centred = false;
   }
 
   /** A sample arrived on the metadata key, at `now` (ms, any monotonic clock). */
@@ -230,12 +232,15 @@ export class MetadataTrack {
       return;
     }
     let lines;
+    // Read here, with the lines: the packet is given back below.
+    let centred = false;
     try {
       if (info.checksumOk === false) {
         this.stats.damaged += 1;
         return;
       }
       lines = klvLines(info);
+      centred = info.frameCenterLatitude !== undefined && info.frameCenterLongitude !== undefined;
     } catch {
       // A field of a kind the lines were not written for: not shown, and
       // not an error in whoever delivered the sample.
@@ -254,6 +259,14 @@ export class MetadataTrack {
     this.stats.shown += 1;
     this.current = lines;
     this.at = now;
+    this.centred = centred;
+  }
+
+  /** Whether to mark the middle of the picture at `now`: the newest packet
+   * names the place the sensor is looking at — which is the picture's
+   * centre — and is not old. */
+  marksCentre(now) {
+    return this.centred && this.at !== undefined && now - this.at <= this.stallAfterMs;
   }
 
   /** What to put over the picture at `now`: the lines, and how old they are

@@ -25,6 +25,46 @@ use crate::format::PixelFormat;
 /// [`BINDING_PARAMS`], the [`shader_params`] uniform.
 pub const PRESENT_WGSL: &str = include_str!("present.wgsl");
 
+/// The shader a browser's WebGPU draws a decoded picture with (#450): the
+/// geometry of [`fit`], and no colour maths — the browser hands over RGB.
+///
+/// Without the picture's own binding, which [`tile_shader`] appends: the
+/// two kinds of picture need two types, and a browser refuses a module that
+/// names one it does not have.
+pub const TILE_WGSL: &str = include_str!("tile.wgsl");
+
+/// Size of the uniform block [`TILE_WGSL`] declares, in bytes.
+pub const TILE_PARAMS_SIZE: usize = 32;
+
+/// [`TILE_WGSL`] with the picture bound at `@binding(2)` and the fragment
+/// stage that samples it: an external texture (a frame imported from the
+/// decoder, no copy) or an ordinary one (a picture copied in).
+pub fn tile_shader(external: bool) -> String {
+    let (kind, sample) = if external {
+        ("texture_external", "textureSampleBaseClampToEdge")
+    } else {
+        ("texture_2d<f32>", "textureSample")
+    };
+    format!(
+        "{TILE_WGSL}\n@group(0) @binding(2) var picture: {kind};\n\n@fragment\n\
+         fn fs(corner: Corner) -> @location(0) vec4f {{\n    \
+         return marked({sample}(picture, picture_sampler, corner.uv), corner.uv);\n}}\n"
+    )
+}
+
+/// The uniform block [`TILE_WGSL`] reads, as the eight floats it is.
+///
+/// `rect` is the picture's `(x, y, width, height)` in the target, in pixels
+/// — [`fit::letterbox_rect`]'s answer; `target` the target's size; `mark`
+/// where the reticle goes in the picture's 0..1 space, if it is drawn.
+pub fn tile_params(rect: [f32; 4], target: (f32, f32), mark: Option<(f32, f32)>) -> [f32; 8] {
+    // Off the picture and negative: the shader reads the sign.
+    let (mark_x, mark_y) = mark.unwrap_or((-1.0, -1.0));
+    [
+        rect[0], rect[1], rect[2], rect[3], target.0, target.1, mark_x, mark_y,
+    ]
+}
+
 /// The binding [`PRESENT_WGSL`] declares its sampler at.
 pub const BINDING_SAMPLER: u32 = 0;
 
@@ -115,6 +155,53 @@ pub fn shader_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The block the tile shader declares is the block `tile_params` writes:
+    /// a `vec4f` and two `vec2f`, in that order, 32 bytes.
+    #[test]
+    fn the_tile_shaders_block_is_the_one_written() {
+        let fields: Vec<&str> = TILE_WGSL
+            .split("struct Params {")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .expect("the block is declared")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .collect();
+        assert_eq!(
+            fields,
+            ["rect: vec4f,", "target_size: vec2f,", "mark: vec2f,"]
+        );
+        assert_eq!(TILE_PARAMS_SIZE, 8 * std::mem::size_of::<f32>());
+
+        let block = tile_params([0.0, 16.0, 64.0, 32.0], (64.0, 64.0), Some((0.5, 0.5)));
+        assert_eq!(block, [0.0, 16.0, 64.0, 32.0, 64.0, 64.0, 0.5, 0.5]);
+        // No reticle is a negative x, which is what the shader tests.
+        let plain = tile_params([0.0, 0.0, 1.0, 1.0], (1.0, 1.0), None);
+        assert!(plain[6] < 0.0);
+    }
+
+    /// Each kind of picture gets its own type and its own sampling call,
+    /// and neither module names the other's.
+    #[test]
+    fn the_tile_shader_names_only_the_picture_it_was_asked_for() {
+        let copied = tile_shader(false);
+        assert!(copied.contains("@binding(2) var picture: texture_2d<f32>;"));
+        assert!(copied.contains("textureSample(picture, picture_sampler, corner.uv)"));
+        assert!(!copied.contains("var picture: texture_external"));
+
+        let imported = tile_shader(true);
+        assert!(imported.contains("@binding(2) var picture: texture_external;"));
+        assert!(imported.contains("textureSampleBaseClampToEdge(picture"));
+        assert!(!imported.contains("var picture: texture_2d"));
+
+        for module in [copied, imported] {
+            assert_eq!(module.matches("@vertex").count(), 1);
+            assert_eq!(module.matches("@fragment").count(), 1);
+            assert_eq!(module.matches("@binding(").count(), 3);
+        }
+    }
 
     /// The binding numbers are written twice — in the shader and here, for
     /// the presenters — and a presenter built on a number the shader does

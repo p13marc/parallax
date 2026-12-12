@@ -294,8 +294,15 @@ assert.deepEqual(refused.lines(0), ["no metadata: the subscription was refused"]
 
 const track = new MetadataTrack(px, { stallAfterMs: 1000 });
 assert.deepEqual(track.lines(0), [], "nothing arrived: nothing over the picture");
+assert.equal(track.marksCentre(0), false);
 track.push(klvBytes, 100);
 assert.deepEqual(track.lines(200), lines);
+// The packet names what the sensor looks at — the picture's centre — so the
+// centre is marked while the packet is fresh, and not after.
+assert.equal(typeof klv.frameCenterLatitude, "number", "the fixture names a frame centre");
+assert.equal(typeof klv.frameCenterLongitude, "number");
+assert.equal(track.marksCentre(200), true);
+assert.equal(track.marksCentre(5100), false);
 // Damage, and bytes that are no packet, are counted and change nothing shown.
 track.push(damagedKlv, 300);
 track.push(new Uint8Array([1, 2, 3]), 300);
@@ -306,6 +313,16 @@ assert.deepEqual(track.lines(400), lines);
 // Old metadata is shown as old, not as where the camera is.
 assert.equal(track.lines(5100).at(-1), "metadata 5 s old");
 assert.deepEqual(track.lines(5100).slice(0, -1), lines);
+
+// --- WebGPU: the shader and its block come from the core ----------------------
+for (const external of [false, true]) {
+  const wgsl = px.tileShader(external);
+  assert.match(wgsl, external ? /var picture: texture_external;/ : /var picture: texture_2d<f32>;/);
+  assert.match(wgsl, /@vertex\s+fn vs\(/);
+  assert.match(wgsl, /@fragment\s+fn fs\(/);
+}
+assert.deepEqual([...px.tileParams(0, 16, 64, 32, 64, 64, 0.5, 0.5)], [0, 16, 64, 32, 64, 64, 0.5, 0.5]);
+assert.ok(px.tileParams(0, 0, 1, 1, 1, 1, -1, -1)[6] < 0, "no reticle is a negative x");
 
 // --- MPEG-TS: a stream that arrives in a container ---------------------------
 const ts = readFileSync(join(fixtures, "tiny_h264_aac.ts"));

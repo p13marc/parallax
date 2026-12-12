@@ -91,6 +91,15 @@ Then give the page the same key. A viewer that joins mid-GOP waits for the
 next keyframe; the publisher asks its encoder for one when its *first* viewer
 arrives, not for later ones.
 
+**WebGPU.** Where the browser has WebGPU the tiles are drawn with it — one
+device, one submission a repaint, the decoder's frame imported without a
+copy where the browser can (`importExternalTexture`), copied once on the
+GPU side where it cannot — and with the 2D canvas otherwise, per tile; the
+caption says which (`gpu, imported`, `gpu, copied`, `2d`). `?renderer=2d`
+asks for 2D everywhere. When a tile's metadata names the place the sensor
+is looking at, the centre of its picture is marked. `just web-gpu-check`
+paints through that code in headless Firefox and reads the pixels back.
+
 **Metadata over a picture.** A tile may name a second key: `<picture
 key>#<metadata key>` shows what arrives on the second one over the first.
 Each sample there is one KLV packet (MISB ST 0601) — what a `ZenohSink` on
