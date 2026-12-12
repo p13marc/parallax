@@ -115,6 +115,10 @@ pub enum Menu {
     Options,
     /// Open, queue, snapshot, statistics and the rest, from ☰.
     Main,
+    /// Minimise, maximise, full screen and close: what a right-click on
+    /// the title band opens where the desktop offers no menu of its own
+    /// (X11 — #325).
+    Window,
 }
 
 /// The speeds `s` cycles through, in that order; the ⚙ menu shows them
@@ -696,6 +700,8 @@ enum Message {
     ToggleMaximize,
     /// The compositor's window menu, as a title bar's right-click offers.
     WindowMenu,
+    /// Take the window off the screen, to the desktop's task list.
+    WindowMinimize,
     /// The window changed size.
     Resized(Size),
     /// The window opened, at this size.
@@ -2082,7 +2088,16 @@ impl Player {
             Message::ToggleMaximize => {
                 iced::window::latest().and_then(iced::window::toggle_maximize)
             }
-            Message::WindowMenu => iced::window::latest().and_then(iced::window::show_system_menu),
+            // The desktop's own menu where there is a way to ask for it.
+            // winit can ask on Wayland only: on X11 the call does nothing,
+            // so the player draws the menu itself (#325).
+            Message::WindowMenu if self.wayland.is_some() => {
+                iced::window::latest().and_then(iced::window::show_system_menu)
+            }
+            Message::WindowMenu => self.handle(Message::OpenMenu(Menu::Window)),
+            Message::WindowMinimize => {
+                iced::window::latest().and_then(|id| iced::window::minimize(id, true))
+            }
             Message::Resized(size) => {
                 self.window_size = size;
                 // Fullscreen is not a size to come back to.
@@ -2286,7 +2301,7 @@ impl Player {
             keyboard::listen()
                 .with((
                     self.location_input.is_some(),
-                    matches!(self.menu, Some(Menu::Options | Menu::Main)),
+                    matches!(self.menu, Some(Menu::Options | Menu::Main | Menu::Window)),
                 ))
                 .filter_map(|((typing, in_menu), event)| match event {
                     keyboard::Event::KeyPressed { key, .. } if typing => {

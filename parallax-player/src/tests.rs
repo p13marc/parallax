@@ -2101,3 +2101,36 @@ fn the_shapes_go_round() {
     // A shape that is not on the list — nothing sets one — goes home.
     assert_eq!(next_aspect(Some((5, 4))), None);
 }
+
+/// #325: a right-click on the title band opens a window menu on X11 too.
+/// winit can ask the desktop for its menu on Wayland only, so where there
+/// is no Wayland display the player draws one — and it works from the
+/// keyboard like the others.
+#[test]
+fn the_title_bands_right_click_opens_a_window_menu_on_x11() {
+    let mut player = idle_player();
+    assert!(player.wayland.is_none(), "no Wayland display: X11");
+    let _ = player.update(Message::WindowMenu);
+    assert_eq!(player.menu, Some(Menu::Window));
+
+    let rows = ui::menu_actions(&player, Menu::Window);
+    let names: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+    assert_eq!(rows.len(), 4, "{names:?}");
+    assert!(names[0].contains("WindowMinimize"), "{names:?}");
+    assert!(names[1].contains("ToggleMaximize"), "{names:?}");
+    assert!(names[2].contains("ToggleFullscreen"), "{names:?}");
+    assert!(names[3].contains("Quit"), "{names:?}");
+
+    // Down and Enter reach a row, as in the other menus.
+    let _ = player.update(Message::MenuMove(1));
+    assert_eq!(player.menu_cursor, Some((Menu::Window, 0)));
+
+    // A second right-click puts it away.
+    let _ = player.update(Message::WindowMenu);
+    assert_eq!(player.menu, None);
+
+    // On Wayland the desktop's own menu is asked for and none is drawn.
+    player.wayland = Some(dnd::Display(1));
+    let _ = player.update(Message::WindowMenu);
+    assert_eq!(player.menu, None);
+}

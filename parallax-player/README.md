@@ -137,7 +137,8 @@ open):
 
 - **top corners** — fullscreen on the left; the main menu (☰) and close on
   the right. The band between them is the title bar: drag to move,
-  double-click to maximise, right-click for the window menu. Thin grips along
+  double-click to maximise, right-click for the window menu (the desktop's
+  on Wayland; on X11, one the player draws). Thin grips along
   the edges resize.
 - **centre** — back 10 s, play / pause, forward 10 s.
 - **bottom** — the title, then previous / next file (once the queue holds

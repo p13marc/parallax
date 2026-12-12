@@ -167,6 +167,13 @@ real-time from end to end ran until it was stopped from outside — and
 - `DataThreadHandle::has_sources`, `feeds_tasks`, and `exited()`, which
   `wait()` awaits where it used to poll every millisecond.
 
+### Fixed: the player's title band has a window menu on X11 (#325)
+
+A right-click on the title band asked the desktop for its window menu,
+which winit can do on Wayland only — on X11 nothing happened. There the
+player now draws the menu itself: Minimize, Maximize / Restore, Full
+Screen, Close, reachable from the keyboard like its other menus.
+
 ### Added: turn, zoom and shape in the player (#327)
 
 `t` turns the picture a quarter clockwise, `z` switches between the whole

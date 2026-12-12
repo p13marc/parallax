@@ -192,6 +192,17 @@ pub fn top(player: &Player, alpha: f32) -> Element<'_, Message> {
     };
 
     let mut strip = column![bar];
+    if player.menu == Some(Menu::Window) {
+        // Under the title band it was asked for on, at its near end.
+        strip = strip.push(
+            row![
+                Space::new().width(Length::Fixed(10.0 + BUTTON + GAP)),
+                menus::window(player),
+                Space::new().width(Length::Fill),
+            ]
+            .padding(iced::Padding::ZERO.top(-4.0)),
+        );
+    }
     if player.menu == Some(Menu::Main) {
         // Under the menu button: its right edge sits one close button (and a
         // gap) in from the strip's padding while windowed.

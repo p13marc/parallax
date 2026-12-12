@@ -56,6 +56,7 @@ pub fn actions(player: &Player, menu: Menu) -> Vec<Message> {
     match menu {
         Menu::Options => drop(options_rows(player, &mut rows)),
         Menu::Main => drop(main_rows(player, &mut rows)),
+        Menu::Window => drop(window_rows(player, &mut rows)),
         Menu::Volume => {}
     }
     rows.actions
@@ -380,6 +381,43 @@ fn item<'a>(
     .padding([7, 10])
     .style(style::menu_row(focused))
     .on_press_maybe(action)
+    .into()
+}
+
+/// What a right-click on the title band opens on X11 (#325): the window
+/// menu a desktop draws on Wayland, and winit cannot ask for here.
+pub fn window(player: &Player) -> Element<'_, Message> {
+    window_rows(player, &mut Rows::new(cursor(player, Menu::Window)))
+}
+
+fn window_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
+    container(
+        column![
+            item(rows, "Minimize", "", Some(Message::WindowMinimize)),
+            item(
+                rows,
+                "Maximize / Restore",
+                "",
+                Some(Message::ToggleMaximize)
+            ),
+            item(
+                rows,
+                if player.fullscreen {
+                    "Leave Full Screen"
+                } else {
+                    "Full Screen"
+                },
+                "F11",
+                Some(Message::ToggleFullscreen)
+            ),
+            separator(),
+            item(rows, "Close", "Q", Some(Message::Quit)),
+        ]
+        .spacing(1),
+    )
+    .padding(6)
+    .width(Length::Fixed(240.0))
+    .style(style::popover)
     .into()
 }
 
