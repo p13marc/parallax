@@ -1893,11 +1893,17 @@ fn the_options_menu_with_no_rows_takes_the_keys_quietly() {
     let mut player = idle_player();
     let _ = player.handle(Message::OpenMenu(Menu::Options));
     let rows = ui::menu_actions(&player, Menu::Options).len();
+    assert_eq!(
+        rows, 0,
+        "with nothing open the ⚙ menu has nothing to choose"
+    );
     let _ = player.handle(Message::MenuMove(1));
     let _ = player.handle(Message::MenuMove(-1));
     let _ = player.handle(Message::MenuEdge(Edge::End));
-    assert_eq!(player.menu_row(), rows.checked_sub(1));
+    assert_eq!(player.menu_row(), None);
+    // Enter with nothing lit chooses nothing, and closes nothing.
     let _ = player.handle(Message::MenuActivate);
+    assert_eq!(player.menu, Some(Menu::Options));
 }
 
 #[test]
@@ -1959,4 +1965,86 @@ async fn the_keyboard_walks_the_options_menu_of_a_stream() {
     assert_eq!(player.menu_row(), Some(off));
     let _ = player.handle(Message::MenuActivate);
     assert_eq!(player.menu, None);
+}
+
+/// #327: the loop key against a real file. Where the film "is" is where
+/// the last seek aimed, so the marks are put down exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_loop_key_marks_loops_and_lets_go() {
+    use abloop::AbLoop;
+    const MS: u64 = 1_000_000;
+    let mut player = playing_file();
+
+    player.seek.pending = Some(200 * MS);
+    let _ = player.handle(Message::LoopMark);
+    assert_eq!(player.ab, AbLoop::From(200 * MS));
+
+    // Too close to the start: refused, said, and the start stays.
+    player.seek.pending = Some(300 * MS);
+    let _ = player.handle(Message::LoopMark);
+    assert_eq!(player.ab, AbLoop::From(200 * MS));
+    assert!(
+        player
+            .notices
+            .iter()
+            .any(|n| n.text.contains("after its start")),
+        "the refusal is said"
+    );
+
+    // Far enough: the loop is on, and playback is sent back to its start —
+    // to the frame.
+    player.seek.pending = Some(1500 * MS);
+    let _ = player.handle(Message::LoopMark);
+    assert_eq!(player.ab, AbLoop::Between(200 * MS, 1500 * MS));
+    assert_eq!(player.seek.pending, Some(200 * MS));
+    assert!(player.seek.accurate);
+
+    let _ = player.handle(Message::LoopMark);
+    assert_eq!(player.ab, AbLoop::Off);
+}
+
+/// The file plays at decode speed here, until the mailbox nobody is
+/// draining fills — a few frames in, which is past this loop's end: a tick
+/// that finds the position there sends it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tick_past_the_loops_end_goes_back_to_its_start() {
+    use abloop::AbLoop;
+    const MS: u64 = 1_000_000;
+    let mut player = playing_file();
+    player.ab = AbLoop::Between(100 * MS, 500 * MS);
+    player.ab_of = player.playlist.current_entry().map(|e| e.location.clone());
+
+    let mut went_back = false;
+    for _ in 0..400 {
+        let _ = player.poll();
+        if player.seek.target() == Some(100 * MS) {
+            went_back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(went_back, "position {:?}", player.position);
+    assert_eq!(
+        player.ab,
+        AbLoop::Between(100 * MS, 500 * MS),
+        "still looping"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_stream_has_nothing_to_loop() {
+    let (mut player, _site) = live_player().await;
+    let _ = player.handle(Message::LoopMark);
+    assert_eq!(player.ab, abloop::AbLoop::Off);
+    assert!(
+        player
+            .notices
+            .iter()
+            .any(|n| n.text.contains("live stream"))
+    );
+
+    // And with nothing open the key does nothing at all.
+    let mut idle = idle_player();
+    let _ = idle.handle(Message::LoopMark);
+    assert_eq!(idle.ab, abloop::AbLoop::Off);
 }

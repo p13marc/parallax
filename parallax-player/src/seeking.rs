@@ -135,6 +135,41 @@ impl Player {
         self.flash("Live");
     }
 
+    /// The A–B loop key (#327).
+    pub(super) fn loop_mark(&mut self) {
+        use abloop::AbLoop;
+        if self.engine.is_none() || self.refuse_live("it has no two points to loop between") {
+            return;
+        }
+        let position = self.seek_origin_ns().max(0) as u64;
+        match self.ab.press(position) {
+            Ok(next) => {
+                self.ab = next;
+                self.ab_of = self.playlist.current_entry().map(|e| e.location.clone());
+                match next {
+                    AbLoop::From(_) => self.flash("Loop: start marked"),
+                    AbLoop::Between(start, _) => {
+                        self.flash("Loop on");
+                        self.loop_back(start);
+                    }
+                    AbLoop::Off => self.flash("Loop off"),
+                }
+            }
+            Err(abloop::TooShort) => self.note(
+                Level::Info,
+                "The loop's end has to come after its start — press again further on",
+            ),
+        }
+    }
+
+    /// Go back to the loop's start: at once, and to the frame — a loop that
+    /// began at the keyframe before its mark would grow by up to a GOP.
+    pub(super) fn loop_back(&mut self, start_ns: u64) {
+        self.seek.pending = Some(start_ns);
+        self.seek.due = Some(Instant::now());
+        self.seek.accurate = true;
+    }
+
     pub(super) fn aim(&mut self, target_ns: u64) {
         self.seek.pending = Some(target_ns);
         self.seek.due = Some(Instant::now() + SEEK_DEBOUNCE);

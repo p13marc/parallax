@@ -41,6 +41,12 @@ impl Player {
         let session = session
             .filter(|(of, _)| *of == location)
             .map(|(_, master)| master);
+        // A loop is two places in one film. The same film opened again — a
+        // restart, a track change — keeps it; anything else lets it go.
+        if self.ab_of.as_ref() != Some(&location) {
+            self.ab = abloop::AbLoop::Off;
+            self.ab_of = None;
+        }
         self.seq += 1;
         let quality = self
             .playlist
@@ -523,6 +529,19 @@ impl Player {
             self.status = format!("{} · {reason:?}", engine.source.summary());
         }
 
+        // The A–B loop (#327): back to the start once the end is reached.
+        // Not while a seek is on its way, and once a wrap — the position
+        // is the old one until a picture from the new place is shown, which
+        // is later than the seek being reported done (`abloop::Wrapper`).
+        if self.seek.target().is_none()
+            && let Some(position) = self.position.to_option()
+            && let Some(start) =
+                self.ab_wrap
+                    .due(self.ab, position.nanos(), Instant::now(), SEEK_SUPERSEDE)
+        {
+            self.loop_back(start);
+        }
+
         self.dispatch_seek();
 
         // The resume seek landed — or never reported back, and the user has
@@ -538,6 +557,11 @@ impl Player {
         if ended && matches!(self.stage, Stage::Playing) {
             if self.live() {
                 return self.live_ended();
+            }
+            // A loop whose end is the end of the file: the file ran out
+            // before any position past the mark was seen.
+            if let Some(start) = self.ab.restart() {
+                return self.restart_at(start, true);
             }
             return self.advance();
         }
@@ -591,6 +615,8 @@ impl Player {
     pub(super) fn stop_playback(&mut self) -> Task<Message> {
         self.save_position();
         self.status = "no file open".into();
+        self.ab = abloop::AbLoop::Off;
+        self.ab_of = None;
         self.reset_transport();
         match std::mem::replace(&mut self.stage, Stage::Idle) {
             Stage::Playing => {

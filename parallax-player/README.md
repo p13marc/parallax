@@ -235,6 +235,7 @@ this far — the player will not open it at all.
 | `p` | playlist |
 | `n` `b` | next / previous file |
 | `r` | repeat off / all / one |
+| `l` | A–B loop: mark the start, mark the end and loop, let go |
 | media keys | play / pause, stop, next / previous, seek 10 s |
 | `c` | save the frame on screen as a PNG |
 | `d` | write the running graph as GraphViz |

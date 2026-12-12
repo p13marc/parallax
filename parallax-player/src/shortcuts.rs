@@ -31,6 +31,7 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
             "n" => Some(Message::Next),
             "b" => Some(Message::Previous),
             "r" => Some(Message::CycleRepeat),
+            "l" => Some(Message::LoopMark),
             "s" => Some(Message::CycleSpeed),
             "a" => Some(Message::CycleTrack(engine::TrackKind::Audio)),
             "j" => Some(Message::CycleTrack(engine::TrackKind::Subtitle)),
@@ -211,6 +212,10 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
             ),
             (&[Hotkey::Char("s")], "Next playback speed"),
             (&[Hotkey::Char("r")], "Repeat: off, all, one"),
+            (
+                &[Hotkey::Char("l")],
+                "Loop between two points: start, end, off",
+            ),
             (
                 &[Hotkey::Char("b"), Hotkey::Char("n")],
                 "Previous / next file",

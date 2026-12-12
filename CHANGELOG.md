@@ -171,11 +171,21 @@ real-time from end to end ran until it was stopped from outside — and
 
 With the ⚙ or the ☰ menu open, `↑`/`↓` move through its entries (round the
 ends), `Home`/`End` go to the first and the last, and `Enter` chooses the
-one that is lit. The arrows no longer change the volume or seek behind an
-open menu; every other key keeps its meaning. Greyed entries are skipped,
+one that is lit. The bare arrows no longer change the volume or seek behind
+an open menu; every other key keeps its meaning, `Shift`+`←`/`→` (the fine
+seek) included. Greyed entries are skipped,
 and the ⚙ list scrolls to follow. The speeds and the subtitle text size are
 not entries — they sit side by side and have keys of their own (`s`, `+`,
 `-`).
+
+### Added: an A–B loop in the player (#327)
+
+`l` marks the start where the film is, a second press marks the end and
+plays between the two over and over, a third lets go. Going back is a seek
+to the frame, not to the keyframe before it. The loop belongs to the film
+it was marked in: it survives a restart or a track change of that film and
+is dropped when another is opened. A live stream has no two points to loop
+between and says so.
 
 ## [0.14.0] — 2026-12-11
 

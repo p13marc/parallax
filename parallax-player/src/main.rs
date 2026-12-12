@@ -8,6 +8,7 @@
 //!        └─ audio ─▶ decode ─▶ downmix ─▶ gain ─▶ AlsaSink (the clock)
 //! ```
 
+mod abloop;
 mod chapters;
 mod dialog;
 mod dnd;
@@ -557,6 +558,8 @@ enum Message {
     Previous,
     /// Step through off / all / one.
     CycleRepeat,
+    /// The A–B loop key: mark the start, mark the end and loop, let go.
+    LoopMark,
     /// Show or hide the playlist.
     TogglePlaylist,
     /// Play through this ALSA device from the next build on.
@@ -876,6 +879,12 @@ struct Player {
     session: Option<(Location, HlsMaster)>,
     /// When a live stream was last sent to its live edge.
     live_jump: Option<Instant>,
+    /// The A–B loop (#327), and what it was marked in: a mark is a position
+    /// in one film and means nothing in the next.
+    ab: abloop::AbLoop,
+    ab_of: Option<Location>,
+    /// The wrap that is on its way, so it is asked for once.
+    ab_wrap: abloop::Wrapper,
     status: String,
     /// What the pipeline has said lately, newest last.
     notices: VecDeque<Notice>,
@@ -964,6 +973,9 @@ impl Player {
             resume_after: None,
             session: None,
             live_jump: None,
+            ab: abloop::AbLoop::Off,
+            ab_of: None,
+            ab_wrap: abloop::Wrapper::default(),
             status: "no file open".into(),
             notices: VecDeque::new(),
             diagnostics: Diagnostics::default(),
@@ -1496,6 +1508,11 @@ impl Player {
                     Some(index) => self.open(index),
                     None => Task::none(),
                 }
+            }
+            Message::LoopMark => {
+                self.activity();
+                self.loop_mark();
+                Task::none()
             }
             Message::CycleRepeat => {
                 self.activity();
