@@ -229,6 +229,7 @@ this far — the player will not open it at all.
 | `j` | the next subtitle track, then off |
 | `s` | playback speed |
 | `Shift+F10` | playback options (⚙) |
+| `↑` `↓` `Home` `End`, `Enter` | in an open ⚙ or ☰ menu: move through its entries, choose one |
 | `?`, `F1` | keyboard shortcuts |
 | `i` | diagnostics |
 | `p` | playlist |

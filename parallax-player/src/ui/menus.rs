@@ -13,7 +13,60 @@ use iced::{Alignment, Element, Length};
 
 use super::{icons, style};
 use crate::engine::TrackKind;
-use crate::{Message, Player, SPEEDS};
+use crate::{Menu, Message, Player, SPEEDS};
+
+/// The scrolling list of the ⚙ menu, so the keyboard's row can be brought
+/// into view.
+pub const OPTIONS_LIST: iced::widget::Id = iced::widget::Id::new("options-menu");
+
+/// The rows of a menu the keyboard can stand on, in the order they are
+/// drawn.
+///
+/// A menu is built through one of these whether it is being drawn or being
+/// asked what a key should do, so the row ↓ lands on is the row that is
+/// lit, and Enter sends what a click on it would.
+pub struct Rows {
+    /// The row the keyboard is on, if it is in the menu at all.
+    cursor: Option<usize>,
+    /// What each row sends when chosen.
+    actions: Vec<Message>,
+}
+
+impl Rows {
+    fn new(cursor: Option<usize>) -> Self {
+        Self {
+            cursor,
+            actions: Vec::new(),
+        }
+    }
+
+    /// Count a row in; answers whether the keyboard is on it.
+    fn row(&mut self, action: Message) -> bool {
+        self.actions.push(action);
+        self.cursor == Some(self.actions.len() - 1)
+    }
+}
+
+/// What each keyboard row of `menu` sends, top to bottom.
+///
+/// Empty for the volume popover: its one control is the level, and ↑/↓
+/// already move it.
+pub fn actions(player: &Player, menu: Menu) -> Vec<Message> {
+    let mut rows = Rows::new(None);
+    match menu {
+        Menu::Options => drop(options_rows(player, &mut rows)),
+        Menu::Main => drop(main_rows(player, &mut rows)),
+        Menu::Volume => {}
+    }
+    rows.actions
+}
+
+/// The row the keyboard is on in `menu`, if it is in that menu.
+fn cursor(player: &Player, menu: Menu) -> Option<usize> {
+    player
+        .menu_cursor
+        .and_then(|(of, row)| (of == menu).then_some(row))
+}
 
 /// The click-away layer under an open menu.
 pub fn backdrop<'a>() -> Element<'a, Message> {
@@ -35,7 +88,7 @@ pub fn volume(player: &Player) -> Element<'_, Message> {
         row![
             button(style::icon(handle, 20.0, iced::Color::WHITE))
                 .padding(8)
-                .style(style::menu_row)
+                .style(style::menu_row(false))
                 .on_press(Message::ToggleMute),
             slider(-40.0..=6.0f32, player.volume_db, Message::VolumeTo)
                 .step(1.0f32)
@@ -73,7 +126,18 @@ fn heading<'a>(label: &'a str) -> Element<'a, Message> {
 ///
 /// Choosing what is already chosen just closes the menu — a no-op rebuild
 /// would be a visible hitch for nothing.
-fn choice<'a>(label: String, selected: bool, message: Message) -> Element<'a, Message> {
+fn choice<'a>(
+    rows: &mut Rows,
+    label: String,
+    selected: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    let action = if selected {
+        Message::CloseMenu
+    } else {
+        Message::FromMenu(Box::new(message))
+    };
+    let focused = rows.row(action.clone());
     let mark: Element<'a, Message> = if selected {
         style::icon(&icons::CHECK, 16.0, style::ACCENT).into()
     } else {
@@ -89,12 +153,8 @@ fn choice<'a>(label: String, selected: bool, message: Message) -> Element<'a, Me
     )
     .width(Length::Fill)
     .padding([6, 8])
-    .style(style::menu_row)
-    .on_press(if selected {
-        Message::CloseMenu
-    } else {
-        Message::FromMenu(Box::new(message))
-    })
+    .style(style::menu_row(focused))
+    .on_press(action)
     .into()
 }
 
@@ -113,6 +173,14 @@ fn separator<'a>() -> Element<'a, Message> {
 
 /// What the ⚙ button opens: speed, language, subtitles, output.
 pub fn options(player: &Player) -> Element<'_, Message> {
+    options_rows(player, &mut Rows::new(cursor(player, Menu::Options)))
+}
+
+/// The ⚙ menu, counting its keyboard rows into `rows`.
+///
+/// The speeds and the text size are not rows: they are side by side, and
+/// each has its own keys (`s`, `+`, `-`).
+fn options_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
     let mut list = column![heading("Playback Speed")].spacing(2);
 
     let mut rates = SPEEDS;
@@ -154,6 +222,7 @@ pub fn options(player: &Player) -> Element<'_, Message> {
         let auto = player.quality_is_auto();
         let playing = qualities.iter().find(|quality| quality.selected);
         list = list.push(choice(
+            rows,
             match playing {
                 Some(quality) if auto => format!("Auto ({})", quality.name),
                 _ => "Auto".into(),
@@ -169,6 +238,7 @@ pub fn options(player: &Player) -> Element<'_, Message> {
                 _ => quality.name.clone(),
             };
             list = list.push(choice(
+                rows,
                 label,
                 !auto && quality.selected,
                 Message::SelectQuality(Some(quality.name.clone())),
@@ -190,6 +260,7 @@ pub fn options(player: &Player) -> Element<'_, Message> {
                     .audio_track
                     .map_or(track.selected, |id| id == track.id);
                 list = list.push(choice(
+                    rows,
                     track.label.clone(),
                     selected,
                     Message::SelectTrack(TrackKind::Audio, track.id),
@@ -210,12 +281,14 @@ pub fn options(player: &Player) -> Element<'_, Message> {
             let entry = player.playlist.current_entry();
             let sidecar = entry.and_then(|e| e.subtitle.as_ref());
             list = list.push(choice(
+                rows,
                 "Off".into(),
                 current.is_none() && sidecar.is_none(),
                 Message::TrackOff(TrackKind::Subtitle),
             ));
             for track in subtitles {
                 list = list.push(choice(
+                    rows,
                     track.label.clone(),
                     current == Some(track.id),
                     Message::SelectTrack(TrackKind::Subtitle, track.id),
@@ -223,16 +296,18 @@ pub fn options(player: &Player) -> Element<'_, Message> {
             }
             for path in entry.map(|e| e.sidecars.as_slice()).unwrap_or_default() {
                 list = list.push(choice(
+                    rows,
                     crate::sidecar::label(path, entry.and_then(|e| e.location.path())),
                     sidecar == Some(path),
                     Message::ShowSidecar(path.clone()),
                 ));
             }
+            let focused = rows.row(Message::LoadSubtitles);
             list = list.push(
                 button(text("Load from File…").size(14))
                     .padding([6, 10])
                     .width(Length::Fill)
-                    .style(style::menu_row)
+                    .style(style::menu_row(focused))
                     .on_press(Message::LoadSubtitles),
             );
             list = list.push(
@@ -267,6 +342,7 @@ pub fn options(player: &Player) -> Element<'_, Message> {
                 device.description.clone()
             };
             list = list.push(choice(
+                rows,
                 label,
                 player.options.audio_device == device.name,
                 Message::AudioDevice(device.name.clone()),
@@ -274,7 +350,7 @@ pub fn options(player: &Player) -> Element<'_, Message> {
         }
     }
 
-    container(scrollable(list).height(Length::Shrink))
+    container(scrollable(list).id(OPTIONS_LIST).height(Length::Shrink))
         .padding(6)
         .width(Length::Fixed(300.0))
         .max_height(440)
@@ -283,7 +359,16 @@ pub fn options(player: &Player) -> Element<'_, Message> {
 }
 
 /// One entry of the main menu, with its key on the right.
-fn item<'a>(label: &'a str, key: &'a str, message: Option<Message>) -> Element<'a, Message> {
+///
+/// An entry that can do nothing now is greyed and is not a keyboard row.
+fn item<'a>(
+    rows: &mut Rows,
+    label: &'a str,
+    key: &'a str,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    let action = message.map(|m| Message::FromMenu(Box::new(m)));
+    let focused = action.clone().is_some_and(|action| rows.row(action));
     button(
         row![
             text(label).size(14).width(Length::Fill),
@@ -293,28 +378,58 @@ fn item<'a>(label: &'a str, key: &'a str, message: Option<Message>) -> Element<'
     )
     .width(Length::Fill)
     .padding([7, 10])
-    .style(style::menu_row)
-    .on_press_maybe(message.map(|m| Message::FromMenu(Box::new(m))))
+    .style(style::menu_row(focused))
+    .on_press_maybe(action)
     .into()
 }
 
 /// What ☰ opens.
 pub fn main(player: &Player) -> Element<'_, Message> {
+    main_rows(player, &mut Rows::new(cursor(player, Menu::Main)))
+}
+
+/// The ☰ menu, counting its keyboard rows into `rows`.
+fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
     let playing = player.engine.is_some();
     container(
         column![
-            item("Open…", "O", Some(Message::OpenDialog)),
-            item("Open Location…", "Ctrl+L", Some(Message::OpenLocation)),
-            item("Queue", "P", Some(Message::TogglePlaylist)),
+            item(rows, "Open…", "O", Some(Message::OpenDialog)),
+            item(
+                rows,
+                "Open Location…",
+                "Ctrl+L",
+                Some(Message::OpenLocation)
+            ),
+            item(rows, "Queue", "P", Some(Message::TogglePlaylist)),
             separator(),
-            item("Take Snapshot", "C", playing.then_some(Message::Snapshot)),
-            item("Show in Files", "", playing.then_some(Message::ShowInFiles)),
+            item(
+                rows,
+                "Take Snapshot",
+                "C",
+                playing.then_some(Message::Snapshot)
+            ),
+            item(
+                rows,
+                "Show in Files",
+                "",
+                playing.then_some(Message::ShowInFiles)
+            ),
             separator(),
-            item("Statistics", "I", Some(Message::ToggleStats)),
-            item("Keyboard Shortcuts", "?", Some(Message::ToggleShortcuts)),
-            item("About Parallax Player", "", Some(Message::ToggleAbout)),
+            item(rows, "Statistics", "I", Some(Message::ToggleStats)),
+            item(
+                rows,
+                "Keyboard Shortcuts",
+                "?",
+                Some(Message::ToggleShortcuts)
+            ),
+            item(
+                rows,
+                "About Parallax Player",
+                "",
+                Some(Message::ToggleAbout)
+            ),
             separator(),
-            item("Quit", "Q", Some(Message::Quit)),
+            item(rows, "Quit", "Q", Some(Message::Quit)),
         ]
         .spacing(1),
     )

@@ -99,23 +99,27 @@ pub fn osd_text_button(alpha: f32) -> impl Fn(&Theme, button::Status) -> button:
 }
 
 /// One row in a popover menu.
-pub fn menu_row(theme: &Theme, status: button::Status) -> button::Style {
-    let _ = theme;
-    let fill = match status {
-        button::Status::Hovered => Some(white(0.08)),
-        button::Status::Pressed => Some(white(0.14)),
-        _ => None,
-    };
-    button::Style {
-        background: fill.map(Background::Color),
-        text_color: if matches!(status, button::Status::Disabled) {
-            white(0.35)
-        } else {
-            Color::WHITE
-        },
-        border: border::rounded(6),
-        shadow: Shadow::default(),
-        snap: true,
+pub fn menu_row(focused: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let fill = match status {
+            button::Status::Pressed => Some(white(0.14)),
+            button::Status::Hovered => Some(white(0.08)),
+            // The row the keyboard is on is lit as the row under the
+            // pointer is: there is one way a menu says "this one".
+            _ if focused => Some(white(0.08)),
+            _ => None,
+        };
+        button::Style {
+            background: fill.map(Background::Color),
+            text_color: if matches!(status, button::Status::Disabled) {
+                white(0.35)
+            } else {
+                Color::WHITE
+            },
+            border: border::rounded(6),
+            shadow: Shadow::default(),
+            snap: true,
+        }
     }
 }
 

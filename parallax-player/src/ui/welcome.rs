@@ -71,7 +71,7 @@ pub fn welcome(player: &Player) -> Element<'_, Message> {
                 .on_press(Message::Open(vec![entry.location.clone()]))
                 .padding([6, 10])
                 .width(Length::Fill)
-                .style(style::menu_row),
+                .style(style::menu_row(false)),
             );
         }
         body = body

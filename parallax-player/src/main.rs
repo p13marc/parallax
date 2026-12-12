@@ -651,6 +651,13 @@ enum Message {
     OpenMenu(Menu),
     /// Close whatever popover is open.
     CloseMenu,
+    /// Move the keyboard's row in the open menu down (or, negative, up),
+    /// round the ends.
+    MenuMove(i32),
+    /// Put the keyboard on the first or the last row of the open menu.
+    MenuEdge(Edge),
+    /// Choose the row the keyboard is on.
+    MenuActivate,
     /// A menu entry was chosen: close the menu, then do this.
     FromMenu(Box<Message>),
     /// The pointer entered or left the bottom bar.
@@ -841,6 +848,9 @@ struct Player {
     now: Instant,
     /// The open popover.
     menu: Option<Menu>,
+    /// The row of a menu the keyboard is on, and which menu that was — so
+    /// a cursor left behind by a menu that closed means nothing in the next.
+    menu_cursor: Option<(Menu, usize)>,
     /// Whether the pointer is over the bottom bar, which holds the chrome up.
     chrome_hovered: bool,
     /// Whether the end label shows what is left rather than the length.
@@ -944,6 +954,7 @@ impl Player {
             chrome_shown: true,
             now: Instant::now(),
             menu: None,
+            menu_cursor: None,
             chrome_hovered: false,
             show_remaining: false,
             drop_hover: false,
@@ -1930,7 +1941,37 @@ impl Player {
                     }
                     self.menu = Some(menu);
                 }
+                self.menu_cursor = None;
                 Task::none()
+            }
+            Message::MenuMove(by) => {
+                self.activity();
+                let on = self.menu_row();
+                self.menu_go(|rows| match on {
+                    Some(row) => (row as i64 + by as i64).rem_euclid(rows as i64) as usize,
+                    // Into the menu from outside it: ↓ starts at the top,
+                    // ↑ at the bottom.
+                    None if by >= 0 => 0,
+                    None => rows - 1,
+                })
+            }
+            Message::MenuEdge(edge) => {
+                self.activity();
+                self.menu_go(|rows| match edge {
+                    Edge::Start => 0,
+                    Edge::End => rows - 1,
+                })
+            }
+            Message::MenuActivate => {
+                self.activity();
+                let chosen = self
+                    .menu
+                    .zip(self.menu_row())
+                    .and_then(|(menu, row)| ui::menu_actions(self, menu).into_iter().nth(row));
+                match chosen {
+                    Some(message) => self.handle(message),
+                    None => Task::none(),
+                }
             }
             Message::CloseMenu => {
                 self.activity();
@@ -2114,14 +2155,54 @@ impl Player {
         layers.push(ui::overlay(self)).into()
     }
 
+    /// The row the keyboard is on in the menu that is open.
+    fn menu_row(&self) -> Option<usize> {
+        let (of, row) = self.menu_cursor?;
+        (Some(of) == self.menu).then_some(row)
+    }
+
+    /// Put the keyboard on the row `pick` chooses out of the open menu's
+    /// rows, and bring that row into view.
+    fn menu_go(&mut self, pick: impl FnOnce(usize) -> usize) -> Task<Message> {
+        let Some(menu) = self.menu else {
+            return Task::none();
+        };
+        let rows = ui::menu_actions(self, menu).len();
+        if rows == 0 {
+            return Task::none();
+        }
+        let row = pick(rows).min(rows - 1);
+        self.menu_cursor = Some((menu, row));
+        if menu != Menu::Options {
+            return Task::none();
+        }
+        // The ⚙ list scrolls. Rows are near enough one height that the
+        // row's place in the list is its place in the scroll.
+        let y = if rows > 1 {
+            row as f32 / (rows - 1) as f32
+        } else {
+            0.0
+        };
+        iced::widget::operation::snap_to(
+            ui::OPTIONS_LIST,
+            iced::widget::scrollable::RelativeOffset { x: 0.0, y },
+        )
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             iced::time::every(TICK).map(|_| Message::Tick),
             keyboard::listen()
-                .with(self.location_input.is_some())
-                .filter_map(|(typing, event)| match event {
+                .with((
+                    self.location_input.is_some(),
+                    matches!(self.menu, Some(Menu::Options | Menu::Main)),
+                ))
+                .filter_map(|((typing, in_menu), event)| match event {
                     keyboard::Event::KeyPressed { key, .. } if typing => {
                         shortcut_while_typing(&key)
+                    }
+                    keyboard::Event::KeyPressed { key, modifiers, .. } if in_menu => {
+                        shortcut_in_menu(&key, modifiers)
                     }
                     keyboard::Event::KeyPressed { key, modifiers, .. } => {
                         shortcut_with(&key, modifiers)

@@ -32,6 +32,7 @@ pub const LOCATION_INPUT: iced::widget::Id = iced::widget::Id::new("open-locatio
 
 pub use chrome::TOP_STRIP;
 pub use menus::speed_label;
+pub use menus::{OPTIONS_LIST, actions as menu_actions};
 pub use welcome::welcome;
 
 /// One hour, in nanoseconds: where a clock grows an hours field.

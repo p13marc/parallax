@@ -154,6 +154,16 @@ real-time from end to end ran until it was stopped from outside — and
 - `DataThreadHandle::has_sources`, `feeds_tasks`, and `exited()`, which
   `wait()` awaits where it used to poll every millisecond.
 
+### Added: the player's menus take the keyboard (#325)
+
+With the ⚙ or the ☰ menu open, `↑`/`↓` move through its entries (round the
+ends), `Home`/`End` go to the first and the last, and `Enter` chooses the
+one that is lit. The arrows no longer change the volume or seek behind an
+open menu; every other key keeps its meaning. Greyed entries are skipped,
+and the ⚙ list scrolls to follow. The speeds and the subtitle text size are
+not entries — they sit side by side and have keys of their own (`s`, `+`,
+`-`).
+
 ## [0.14.0] — 2026-12-11
 
 The architecture round (#446): three layers — core, media, engine — and one

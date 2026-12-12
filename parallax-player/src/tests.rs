@@ -1810,3 +1810,153 @@ async fn chapters_are_probed_and_stepped_through() {
     assert_eq!(plain.seek.target(), None);
     assert_eq!(plain.osd.as_ref().unwrap().0, "No chapters");
 }
+
+/// #325: the keyboard walks a menu. The rows it stands on are the rows that
+/// are drawn — built by the same code — so what Enter sends is what a click
+/// on the lit row would.
+#[test]
+fn the_keyboard_walks_the_main_menu() {
+    let mut player = idle_player();
+    let _ = player.handle(Message::OpenMenu(Menu::Main));
+    assert_eq!(player.menu_row(), None, "a menu opens with no row lit");
+
+    // Nothing is playing: "Take Snapshot" and "Show in Files" are greyed
+    // and are not rows.
+    let rows = ui::menu_actions(&player, Menu::Main);
+    assert_eq!(rows.len(), 7);
+    assert!(
+        rows.iter().all(|row| !matches!(
+            row,
+            Message::FromMenu(inner) if matches!(**inner, Message::Snapshot | Message::ShowInFiles)
+        )),
+        "{rows:?}"
+    );
+
+    // ↓ from outside starts at the top, ↑ at the bottom, and both go round.
+    let _ = player.handle(Message::MenuMove(1));
+    assert_eq!(player.menu_row(), Some(0));
+    let _ = player.handle(Message::MenuMove(-1));
+    assert_eq!(player.menu_row(), Some(6));
+    let _ = player.handle(Message::MenuMove(1));
+    assert_eq!(player.menu_row(), Some(0));
+    let _ = player.handle(Message::MenuEdge(Edge::End));
+    assert_eq!(player.menu_row(), Some(6));
+    let _ = player.handle(Message::MenuEdge(Edge::Start));
+    assert_eq!(player.menu_row(), Some(0));
+
+    // Enter on "Keyboard Shortcuts" does what clicking it does: the menu
+    // closes and the sheet opens.
+    let shortcuts = rows
+        .iter()
+        .position(|row| {
+            matches!(row, Message::FromMenu(inner) if matches!(**inner, Message::ToggleShortcuts))
+        })
+        .expect("the entry is a row");
+    for _ in 0..shortcuts {
+        let _ = player.handle(Message::MenuMove(1));
+    }
+    let _ = player.handle(Message::MenuActivate);
+    assert!(player.show_shortcuts);
+    assert_eq!(player.menu, None);
+}
+
+#[test]
+fn a_cursor_does_not_outlive_its_menu() {
+    let mut player = idle_player();
+    let _ = player.handle(Message::OpenMenu(Menu::Main));
+    let _ = player.handle(Message::MenuMove(1));
+    let _ = player.handle(Message::Escape);
+    assert_eq!(player.menu, None);
+
+    // Enter with no menu chooses nothing.
+    let _ = player.handle(Message::MenuActivate);
+    assert!(!player.show_shortcuts && !player.show_about);
+
+    // Another menu, or the same one again, starts with no row lit.
+    let _ = player.handle(Message::OpenMenu(Menu::Options));
+    assert_eq!(player.menu_row(), None);
+    let _ = player.handle(Message::OpenMenu(Menu::Options));
+    let _ = player.handle(Message::OpenMenu(Menu::Main));
+    assert_eq!(player.menu_row(), None);
+
+    // The volume popover has no rows: its control is the level.
+    assert!(ui::menu_actions(&player, Menu::Volume).is_empty());
+    let _ = player.handle(Message::OpenMenu(Menu::Volume));
+    let _ = player.handle(Message::MenuMove(1));
+    assert_eq!(player.menu_row(), None);
+}
+
+/// With nothing playing the ⚙ menu still has its speeds — which are not
+/// rows — and walking it must not divide by its row count.
+#[test]
+fn the_options_menu_with_no_rows_takes_the_keys_quietly() {
+    let mut player = idle_player();
+    let _ = player.handle(Message::OpenMenu(Menu::Options));
+    let rows = ui::menu_actions(&player, Menu::Options).len();
+    let _ = player.handle(Message::MenuMove(1));
+    let _ = player.handle(Message::MenuMove(-1));
+    let _ = player.handle(Message::MenuEdge(Edge::End));
+    assert_eq!(player.menu_row(), rows.checked_sub(1));
+    let _ = player.handle(Message::MenuActivate);
+}
+
+#[test]
+fn in_a_menu_the_arrows_are_the_menus() {
+    let none = Modifiers::empty();
+    assert!(matches!(
+        shortcut_in_menu(&Key::Named(Named::ArrowDown), none),
+        Some(Message::MenuMove(1))
+    ));
+    assert!(matches!(
+        shortcut_in_menu(&Key::Named(Named::ArrowUp), none),
+        Some(Message::MenuMove(-1))
+    ));
+    assert!(matches!(
+        shortcut_in_menu(&Key::Named(Named::Enter), none),
+        Some(Message::MenuActivate)
+    ));
+    assert!(matches!(
+        shortcut_in_menu(&Key::Named(Named::Home), none),
+        Some(Message::MenuEdge(Edge::Start))
+    ));
+    // No seeking from under a menu.
+    assert!(shortcut_in_menu(&Key::Named(Named::ArrowRight), none).is_none());
+    // Everything else keeps its meaning — Esc closes, `s` changes speed —
+    // and Shift+→ is still the fine seek, which is not a bare arrow.
+    assert!(matches!(
+        shortcut_in_menu(&Key::Named(Named::Escape), none),
+        Some(Message::Escape)
+    ));
+    assert!(matches!(
+        shortcut_in_menu(&Key::Character("s".into()), none),
+        Some(Message::CycleSpeed)
+    ));
+    assert!(matches!(
+        shortcut_in_menu(&Key::Named(Named::ArrowRight), Modifiers::SHIFT),
+        Some(Message::SeekFine(1))
+    ));
+}
+
+/// With something playing the ⚙ menu has rows — at the least "Off" and
+/// "Load from File…" under Subtitles — and Enter on the choice already in
+/// force closes the menu, as a click on it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_keyboard_walks_the_options_menu_of_a_stream() {
+    let (mut player, _site) = live_player().await;
+    let _ = player.handle(Message::OpenMenu(Menu::Options));
+    let rows = ui::menu_actions(&player, Menu::Options);
+    assert!(rows.len() >= 2, "{rows:?}");
+    assert!(matches!(rows.last(), Some(Message::LoadSubtitles)));
+
+    let off = rows
+        .iter()
+        .position(|row| matches!(row, Message::CloseMenu))
+        .expect("no subtitles are showing, so Off is the choice in force");
+    let _ = player.handle(Message::MenuEdge(Edge::Start));
+    for _ in 0..off {
+        let _ = player.handle(Message::MenuMove(1));
+    }
+    assert_eq!(player.menu_row(), Some(off));
+    let _ = player.handle(Message::MenuActivate);
+    assert_eq!(player.menu, None);
+}

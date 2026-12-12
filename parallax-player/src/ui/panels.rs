@@ -67,11 +67,11 @@ pub fn playlist(player: &Player) -> Element<'_, Message> {
                     .on_press(Message::PlayIndex(index))
                     .padding([4, 6])
                     .width(Length::Fill)
-                    .style(style::menu_row),
+                    .style(style::menu_row(false)),
                 button(style::icon(&icons::CLOSE, 14.0, style::white(0.7)))
                     .on_press(Message::Remove(index))
                     .padding(4)
-                    .style(style::menu_row),
+                    .style(style::menu_row(false)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),

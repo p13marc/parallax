@@ -88,6 +88,28 @@ pub(super) fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> 
     }
 }
 
+/// What a key means while the ⚙ or the ☰ menu is open.
+///
+/// The arrows, Home/End and Enter belong to the menu — ↑ must not turn the
+/// sound up behind it — and every other key keeps its meaning, so `s` still
+/// changes speed with the menu showing it.
+pub(super) fn shortcut_in_menu(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    if modifiers.is_empty() {
+        match key {
+            Key::Named(Named::ArrowDown) => return Some(Message::MenuMove(1)),
+            Key::Named(Named::ArrowUp) => return Some(Message::MenuMove(-1)),
+            Key::Named(Named::Home) => return Some(Message::MenuEdge(Edge::Start)),
+            Key::Named(Named::End) => return Some(Message::MenuEdge(Edge::End)),
+            Key::Named(Named::Enter) => return Some(Message::MenuActivate),
+            // Seeking from under a menu would be a surprise; the menu has
+            // no use for sideways.
+            Key::Named(Named::ArrowLeft | Named::ArrowRight) => return None,
+            _ => {}
+        }
+    }
+    shortcut_with(key, modifiers)
+}
+
 /// What a key does while an address is being typed: nothing, except Escape.
 ///
 /// The key map is letters — `q` quits, `f` goes fullscreen — and a text
