@@ -56,13 +56,12 @@ An address plays like a file: on the command line, dropped onto the window
   [Twitch addresses](#twitch-addresses);
 - a **YouTube** video or live broadcast — resolved through yt-dlp, see
   [YouTube addresses](#youtube-addresses);
+- a **film on a web server**: an `http(s)` address of an MP4 or a Matroska/WebM file. It plays as the file does — seeking, tracks, chapters — fetched as it is needed and kept in a temporary file until the film is closed; the seek preview is for local files only.
 - an **HLS playlist** (`….m3u8`), live or on demand, with MPEG-TS segments.
 
-Anything else over HTTP — a plain `.mp4` on a server — is refused with a
-sentence saying so; progressive download needs a seekable network reader the
-engine does not have yet.
+Anything else over HTTP is refused with a sentence saying so.
 
-The graph is the file graph with a different front:
+For a stream, the graph is the file graph with a different front:
 
 ```text
 HlsSrc ─▶ TsDemux ─┬─ video ─▶ decode ─▶ AppVideoSink

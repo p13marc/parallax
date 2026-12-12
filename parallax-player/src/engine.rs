@@ -342,9 +342,35 @@ pub(crate) enum ProbedSource {
 }
 
 /// The MP4 demuxer shape `probe` builds, named so another module can hold one.
-pub(crate) type ThumbMp4 = Mp4Demux<BufReader<File>>;
+pub(crate) type ThumbMp4 = Mp4Demux<BufReader<Media>>;
 /// The Matroska demuxer shape `probe` builds.
-pub(crate) type ThumbMkv = MkvDemux<BufReader<File>>;
+pub(crate) type ThumbMkv = MkvDemux<BufReader<Media>>;
+
+/// Where a container's bytes are read from: a file here, or one on a web
+/// server (#327). One type, so the demuxers and everything that holds one
+/// are the same for both.
+pub(crate) enum Media {
+    File(File),
+    Http(parallax::elements::HttpReader),
+}
+
+impl Read for Media {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buf),
+            Self::Http(remote) => remote.read(buf),
+        }
+    }
+}
+
+impl Seek for Media {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(to),
+            Self::Http(remote) => remote.seek(to),
+        }
+    }
+}
 
 /// An opened, described file, ready to be built into a pipeline.
 ///
@@ -418,58 +444,164 @@ fn dav1d_threads(height: u32, requested: u32) -> u32 {
 
 /// Open a file and describe it. Blocking — an MP4 index parse is not quick.
 pub fn probe(path: &Path) -> anyhow::Result<Probed> {
-    let mut file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let size = file.metadata()?.len();
+    let name = path.display().to_string();
+    match probe_media(Media::File(file), size, &name, path.into())? {
+        Some(probed) => Ok(probed),
+        // A transport stream is read by the stream half, from the path.
+        None => {
+            let (source, mut description) = stream::probe_file(path)?;
+            description.location = path.into();
+            playable(&description)?;
+            Ok(Probed {
+                source: ProbedSource::Ts(Box::new(source)),
+                description,
+            })
+        }
+    }
+}
 
+/// Open a container read from `media`: an MP4 or a Matroska file. `None`
+/// for a transport stream, which is not read this way; an error for
+/// anything else, naming what it is.
+fn probe_media(
+    mut media: Media,
+    size: u64,
+    name: &str,
+    location: Location,
+) -> anyhow::Result<Option<Probed>> {
     // Name what the file actually is before the demuxer's parse error can:
     // "AVI detected" beats "not a readable MP4".
     let mut head = [0u8; 8192];
-    let n = file.read(&mut head)?;
+    let mut n = 0;
+    // A remote reader hands over what has arrived; ask until the head is
+    // whole or the file has ended.
+    while n < head.len() {
+        match media.read(&mut head[n..])? {
+            0 => break,
+            more => n += more,
+        }
+    }
     let media_type = match TypeFindRegistry::with_builtins().detect(&head[..n]) {
         Some(found) => found.media_type,
-        None => bail!(
-            "{}: not a media file this player recognizes",
-            path.display()
-        ),
+        None => bail!("{name}: not a media file this player recognizes"),
     };
-    file.seek(SeekFrom::Start(0))?;
+    media.seek(SeekFrom::Start(0))?;
 
-    let (source, mut description) = match media_type {
+    let (source, description) = match media_type {
         MediaType::Mp4 => {
-            let demux = Mp4Demux::new(BufReader::with_capacity(1 << 20, file), size)
-                .with_context(|| format!("{} is not a readable MP4", path.display()))?;
-            let description = describe_mp4(path, &demux);
+            let demux = Mp4Demux::new(BufReader::with_capacity(1 << 20, media), size)
+                .with_context(|| format!("{name} is not a readable MP4"))?;
+            let description = describe_mp4(location, &demux);
             (ProbedSource::Mp4(Box::new(demux)), description)
         }
         MediaType::Matroska | MediaType::WebM => {
             // 1 MiB: the matroska parser issues many small reads through a
             // mutex'd SharedReader, inline on a tokio worker.
-            let demux = MkvDemux::new(BufReader::with_capacity(1 << 20, file))
-                .with_context(|| format!("{} is not a readable Matroska/WebM", path.display()))?;
-            let description = describe_mkv(path, &demux);
+            let demux = MkvDemux::new(BufReader::with_capacity(1 << 20, media))
+                .with_context(|| format!("{name} is not a readable Matroska/WebM"))?;
+            let description = describe_mkv(location, &demux);
             (ProbedSource::Mkv(Box::new(demux)), description)
         }
-        MediaType::MpegTs => {
-            drop(file);
-            let (source, description) = stream::probe_file(path)?;
-            (ProbedSource::Ts(Box::new(source)), description)
-        }
+        MediaType::MpegTs => return Ok(None),
         other => bail!(
-            "{}: {other:?} detected — only MP4, MKV/WebM and MPEG-TS are supported for now",
-            path.display()
+            "{name}: {other:?} detected — only MP4, MKV/WebM and MPEG-TS are supported for now"
         ),
     };
-    description.location = path.into();
     playable(&description)?;
 
-    Ok(Probed {
+    Ok(Some(Probed {
         source,
         description,
-    })
+    }))
+}
+
+/// What asking an address "are you a file?" came to.
+enum RemoteFile {
+    /// It is one, and this is what probing it gave.
+    Is(anyhow::Result<Probed>),
+    /// It is something else: its first bytes are no MP4 or Matroska file's.
+    IsNot,
+    /// It could not be asked — refused, unreachable, of no stated length,
+    /// cut off inside its head. The stream half is asked next, and if that
+    /// fails too this is part of the answer: it may well have been a file.
+    Unread(String),
+}
+
+/// An address that is a file — an MP4 or a Matroska file on a web server
+/// (#327) — opened as the file it is. **Blocks.**
+fn probe_remote_file(url: &str) -> RemoteFile {
+    let location = Location::Url(url.to_string());
+    let label = location.label();
+    let mut remote = match parallax::elements::HttpReader::open(url) {
+        Ok(remote) => remote,
+        Err(e) => return RemoteFile::Unread(e.to_string()),
+    };
+    let size = remote.len();
+    // Decided as a file on disk is — by what its first bytes are, with the
+    // same detector — so an MP4 that opens with `moov` or `free` is one
+    // here too.
+    let mut head = [0u8; 8192];
+    let mut n = 0;
+    while n < head.len() {
+        match remote.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(more) => n += more,
+            Err(e) => return RemoteFile::Unread(e.to_string()),
+        }
+    }
+    if let Err(e) = remote.seek(SeekFrom::Start(0)) {
+        return RemoteFile::Unread(e.to_string());
+    }
+    let is_a_file = TypeFindRegistry::with_builtins()
+        .detect(&head[..n])
+        .is_some_and(|found| {
+            matches!(
+                found.media_type,
+                MediaType::Mp4 | MediaType::Matroska | MediaType::WebM
+            )
+        });
+    if !is_a_file {
+        return RemoteFile::IsNot;
+    }
+    RemoteFile::Is(
+        probe_media(Media::Http(remote), size, &label, location)
+            .and_then(|probed| probed.context("a file that is no transport stream")),
+    )
 }
 
 /// Open an address and describe what it serves (#350).
 pub async fn probe_url(url: &str, options: &StreamOptions) -> anyhow::Result<Probed> {
+    // A film on a web server is a file, and plays through the demuxers a
+    // file does (#327). Asked first of an address that does not name a
+    // playlist or a service — those are never files, and are not fetched
+    // twice to find that out.
+    if stream::may_be_a_file(url) {
+        let address = url.to_string();
+        let found = tokio::task::spawn_blocking(move || probe_remote_file(&address))
+            .await
+            .context("the probe task panicked")?;
+        match found {
+            RemoteFile::Is(probed) => return probed,
+            RemoteFile::IsNot => {}
+            // Not readable as a file, and then not a stream either: say
+            // both, or a film on a server that states no length is told
+            // only that it is no playlist.
+            RemoteFile::Unread(why) => {
+                return match stream::probe_url(url, options).await {
+                    Ok((source, description)) => {
+                        playable(&description)?;
+                        Ok(Probed {
+                            source: ProbedSource::Ts(Box::new(source)),
+                            description,
+                        })
+                    }
+                    Err(e) => Err(e.context(format!("read as a file, it gave: {why}"))),
+                };
+            }
+        }
+    }
     let (source, description) = stream::probe_url(url, options).await?;
     playable(&description)?;
     Ok(Probed {
@@ -541,7 +673,7 @@ pub(crate) fn mp4_audio_stream(track: &Mp4Track) -> Option<AudioStream> {
     })
 }
 
-fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescription {
+fn describe_mp4(location: Location, demux: &ThumbMp4) -> SourceDescription {
     let video = demux
         .video_track_id()
         .and_then(|id| demux.track(id))
@@ -551,7 +683,7 @@ fn describe_mp4(path: &Path, demux: &Mp4Demux<BufReader<File>>) -> SourceDescrip
         .and_then(|id| demux.track(id))
         .and_then(mp4_audio_stream);
     SourceDescription {
-        location: path.into(),
+        location,
         video,
         audio,
         duration: ClockTime::from_nanos(demux.duration_ns()),
@@ -594,7 +726,7 @@ fn choice_label(label: &parallax::elements::TrackLabel, codec: &str) -> String {
     }
 }
 
-fn describe_mkv(path: &Path, demux: &MkvDemux<BufReader<File>>) -> SourceDescription {
+fn describe_mkv(location: Location, demux: &ThumbMkv) -> SourceDescription {
     let video = demux.video_track().map(|t| {
         let info = t.video_info.as_ref();
         VideoStream {
@@ -615,7 +747,7 @@ fn describe_mkv(path: &Path, demux: &MkvDemux<BufReader<File>>) -> SourceDescrip
         })
     });
     SourceDescription {
-        location: path.into(),
+        location,
         video,
         audio,
         // MKV without a Segment Duration legitimately does not know: that is

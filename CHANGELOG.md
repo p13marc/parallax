@@ -17,6 +17,30 @@ waited for ever; it now gets an error. (Its tests also stopped depending on
 how fast a file downloads: one failed in CI when the whole file arrived
 before the read that was meant to find a hole.)
 
+### Added: the player opens a film on a web server (#327)
+
+An `http(s)` address of an MP4 or a Matroska/WebM file plays through the
+demuxers a local file does — seeking, track choice, subtitles, chapters —
+over `HttpReader`. What the address is comes from its first bytes, not its
+name; a playlist, a twitch.tv or a YouTube address is opened as before.
+No seek preview for a remote film. An address that could not be read as a
+file and is no stream either is told both reasons — a film on a server that
+states no length is not told it is "no MP4".
+
+### Added: `HttpReader` — a file on a web server as `Read + Seek` (#327)
+
+`elements::HttpReader` (feature `http`) reads a remote file the way the
+file demuxers read a local one, so `Mp4Demux::new(BufReader::new(reader),
+len)` and `MkvDemux::new(..)` work on an address. A thread of its own
+downloads into a sparse cache file; a read far from the download moves it
+with a `Range` request, a read of what was already fetched costs nothing,
+and the download stays 32 MiB in front of the reader. `open` and `read`
+block (declared to a multi-threaded tokio runtime with `block_in_place`).
+
+- A dropped or silent connection is resumed where it stopped.
+- A server without `Range` is read front to back; one that does not state
+  the file's length is refused at `open`.
+
 ### Added: chapters (#327)
 
 A file's chapter list is read — Matroska's `Chapters` and MP4's `chpl` —

@@ -478,8 +478,9 @@ async fn open_anew(
             }
             if service.is_none() && !looks_like_a_playlist(url) {
                 bail!(
-                    "{}: only HLS playlists (.m3u8), twitch.tv and YouTube addresses play \
-                     from the network for now ({e})",
+                    "{}: neither an MP4 nor a Matroska file, nor an HLS playlist (.m3u8) — \
+                     those, twitch.tv and YouTube addresses are what plays from the \
+                     network ({e})",
                     location.label()
                 );
             }
@@ -544,6 +545,16 @@ async fn head_of(
         hls: Some(hls),
     };
     Ok((source, description))
+}
+
+/// Whether `url` could be a file on a server: an http(s) address that is
+/// neither a playlist by its name nor a page of a service this player
+/// resolves.
+pub(crate) fn may_be_a_file(url: &str) -> bool {
+    crate::location::foreign_scheme(url).is_none()
+        && !looks_like_a_playlist(url)
+        && twitch::Target::parse(url).is_none()
+        && youtube::Target::parse(url).is_none()
 }
 
 fn looks_like_a_playlist(url: &str) -> bool {
@@ -1008,10 +1019,16 @@ pub(crate) mod fixture {
                             ("404 Not Found", Vec::new())
                         }
                     };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
+                    // A path under `/unsized/` is served without its length,
+                    // as some servers serve a file: the end is the close.
+                    let head = if path.starts_with("/unsized/") {
+                        format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n")
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                    };
                     let _ = socket.write_all(head.as_bytes()).await;
                     let _ = socket.write_all(&body).await;
                 });
@@ -1733,21 +1750,79 @@ pub(crate) mod tests {
         site.lock()
             .unwrap()
             .insert("/film.mp4".into(), b"not a playlist".to_vec());
-        let addr = fixture::serve(site).await;
+        let addr = fixture::serve(site.clone()).await;
         let options = StreamOptions::default();
 
         let film = engine::probe_url(&format!("http://{addr}/film.mp4"), &options)
             .await
             .unwrap_err();
         assert!(
-            format!("{film:#}").contains("only HLS playlists"),
+            format!("{film:#}").contains("neither an MP4 nor a Matroska file, nor an HLS playlist"),
             "{film:#}"
         );
+
+        // A real film that could not be read as a file — its server states
+        // no length — is not told it is no film: the reader's reason is
+        // part of the answer.
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        let film = std::fs::read(fixtures.join("tiny_h264_aac_chapters.mp4")).unwrap();
+        site.lock()
+            .unwrap()
+            .insert("/unsized/film.mp4".into(), film);
+        let unsized_film = engine::probe_url(&format!("http://{addr}/unsized/film.mp4"), &options)
+            .await
+            .unwrap_err();
+        let text = format!("{unsized_film:#}");
+        assert!(text.contains("read as a file, it gave"), "{text}");
+        assert!(text.contains("does not say how long"), "{text}");
 
         let gone = engine::probe_url(&format!("http://{addr}/live/playlist.m3u8"), &options)
             .await
             .unwrap_err();
         assert!(format!("{gone:#}").contains("404"), "{gone:#}");
+    }
+
+    /// #327: an address that is a film — an MP4 or a Matroska file on a
+    /// server — is opened as the file it is: its length, its chapters, and
+    /// every frame, through the demuxers a local file plays through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_on_a_server_plays_as_a_file() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        let site = fixture::site(&[]);
+        for (path, file) in [
+            ("/films/film.mkv", "tiny_h264_aac_chapters.mkv"),
+            ("/films/film.mp4", "tiny_h264_aac_chapters.mp4"),
+            // No extension: what it is comes from its bytes, not its name.
+            ("/films/watch", "tiny_h264_aac.mkv"),
+        ] {
+            let bytes = std::fs::read(fixtures.join(file)).unwrap();
+            site.lock().unwrap().insert(path.into(), bytes);
+        }
+        let addr = fixture::serve(site).await;
+
+        for (path, chapters) in [
+            ("/films/film.mkv", 3),
+            ("/films/film.mp4", 3),
+            ("/films/watch", 0),
+        ] {
+            let url = format!("http://{addr}{path}");
+            let probed = engine::probe_url(&url, &StreamOptions::default())
+                .await
+                .unwrap_or_else(|e| panic!("{path} opens: {e:#}"));
+            assert_eq!(probed.description.chapters.len(), chapters, "{path}");
+            assert!(
+                matches!(probed.description.location, Location::Url(ref at) if *at == url),
+                "{path}"
+            );
+            let engine = Engine::build(probed, &options()).expect("the pipeline builds");
+            assert!(!engine.is_live(), "{path}: a file has an end");
+            assert!(engine.source.duration.to_option().is_some(), "{path}");
+
+            let end = watch(&engine, |_| false).await;
+            assert!(matches!(end, Some(EndReason::Eos)), "{path}: {end:?}");
+            assert_eq!(engine.mailbox.stats().presented, 20, "{path}");
+            engine.teardown().await;
+        }
     }
 
     /// What a service says about where to start outranks the playlist only
