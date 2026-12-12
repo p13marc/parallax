@@ -87,6 +87,8 @@ pub mod macros {
     pub use parallax_macros::{pipeline_element, plugin};
 }
 pub use parallax_core::subtitle;
+#[cfg(feature = "http-server")]
+pub mod server;
 pub mod temporal;
 pub mod typed;
 pub mod video;

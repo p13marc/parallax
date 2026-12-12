@@ -312,6 +312,7 @@ Default features are **empty** — everything below is opt-in.
 | `http` | HTTP client, source/sink (reqwest, rustls + ring) | — |
 | `hls` | HLS client source, live and on demand (`HlsSrc`; implies `http` + `mpeg-ts`) | — |
 | `websocket` | WebSocket source/sink (tungstenite) | — |
+| `http-server` | HTTP/1.1 server service, `parallax::server` (hyper) | — |
 | `zenoh` | Zenoh pub/sub + query elements | — |
 | `zenoh-unstable` | Reliability control + matching listeners (demand signalling) | — |
 | `rtp` | RTP/RTCP elements, payloaders, jitter buffer | — |

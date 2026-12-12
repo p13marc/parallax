@@ -10,6 +10,17 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: an HTTP server service (#210)
+
+`parallax::server::HttpServer` (feature `http-server`): HTTP/1.1 on tokio
+through hyper, with routes (`/path/{param}`) answered by handlers over
+parallax's own `Request` and `Response`. A request body is read whole up to
+a limit (`413` past it), a silent peer is given up on, a panicking handler
+is a `500`, `shutdown()` lets requests in progress finish, and `Cors` writes
+the preflight answer and the response headers a page on another origin
+needs. It is a service, not an element — what the WebRTC egress (#204) will
+be signalled through.
+
 ### Fixed: a read is told when an `HttpReader`'s download thread is gone
 
 A `read` waiting on a download whose thread had ended — a panic under it —

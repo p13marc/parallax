@@ -132,6 +132,11 @@ parallax-macros = { package = "parallax-pipeline-macros", version = "0.3.0", pat
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider", "http2", "stream", "gzip"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = { version = "1", optional = true }
+# The HTTP server service (`src/server/`). All three are already in the lock
+# file through reqwest; this names them so the server can use them directly.
+hyper = { version = "1.6", optional = true, default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.5", optional = true, default-features = false, features = ["tokio"] }
+http-body-util = { version = "0.1", optional = true }
 
 # WebSocket (optional)
 tungstenite = { version = "0.30", optional = true }
@@ -334,6 +339,7 @@ image-png = ["dep:png"]
 simd-colorspace = ["parallax-media/simd-colorspace"]
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]  # HTTP client, source/sink elements
 hls = ["http", "mpeg-ts", "dep:url"]  # HLS client source (HlsSrc); the HLS/DASH sinks need no feature
+http-server = ["dep:hyper", "dep:hyper-util", "dep:http-body-util"]  # HTTP/1.1 server service (`parallax::server`)
 websocket = ["tungstenite"]  # WebSocket source/sink elements
 zenoh = ["dep:zenoh", "dep:ciborium", "dep:serde_json", "parallax-core/cbor"] # Zenoh pub/sub elements
 zenoh-unstable = ["zenoh", "zenoh/unstable"] # reliability control + matching listeners
