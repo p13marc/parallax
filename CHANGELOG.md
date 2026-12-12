@@ -10,6 +10,30 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-12
+
+The round after the architecture one: the player and playback (#325, #327),
+the browser viewer (#450) and the first step toward WebRTC (#210).
+
+- **Player**: a film on a web server plays as the file it is; chapters on
+  the seek bar; MP4 `tx3g` subtitles; a turned Matroska picture shown turned;
+  turn, zoom and shape; an A–B loop; menus from the keyboard; a window menu
+  on X11.
+- **Engine**: `HttpReader` (a remote file as `Read + Seek`), chapters on the
+  bus, per-pad caps in negotiation (#481), a fully real-time graph that
+  reaches its own end of stream (#486), and `parallax::server::HttpServer`
+  (feature `http-server`).
+- **Browser viewer**: KLV metadata over a picture, and WebGPU drawing with a
+  2D fallback per tile.
+
+**Breaking**: the plugin ABI is **22** (`MessageKind::Chapters`, #327) —
+plugins must be rebuilt. A demuxer pad that declares its formats now
+negotiates with them (#481): a link that carried the wrong codec and used to
+fail in the data fails at `prepare()`.
+
+Not in this release: multichannel AAC (the decoder crate does mono and
+stereo), and the WebRTC egress itself.
+
 ### Added: an HTTP server service (#210)
 
 `parallax::server::HttpServer` (feature `http-server`): HTTP/1.1 on tokio
@@ -93,20 +117,6 @@ sphere and turns nothing.
 `Metadata.display` with it, as for MP4. The element is read off the raw
 file beside the cues, because the demuxer crate does not model it; a roll
 that is not a right angle is ignored.
-
-### Added: `HttpReader` — a file on a web server as `Read + Seek` (#327)
-
-`elements::HttpReader` (feature `http`) reads a remote file the way the
-file demuxers read a local one, so `Mp4Demux::new(BufReader::new(reader),
-len)` and `MkvDemux::new(..)` work on an address. A thread of its own
-downloads into a sparse cache file; a read far from the download moves it
-with a `Range` request, a read of what was already fetched costs nothing,
-and the download stays 32 MiB in front of the reader. `open` and `read`
-block (declared to a multi-threaded tokio runtime with `block_in_place`).
-
-- A dropped or silent connection is resumed where it stopped.
-- A server without `Range` is read front to back; one that does not state
-  the file's length is refused at `open`.
 
 ### Changed: a pad negotiates with its own formats (#481)
 
@@ -3008,7 +3018,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.14.0...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.15.0...HEAD
+[0.15.0]: https://github.com/p13marc/parallax/releases/tag/0.15.0
 [0.14.0]: https://github.com/p13marc/parallax/releases/tag/0.14.0
 [0.13.0]: https://github.com/p13marc/parallax/releases/tag/0.13.0
 [0.12.1]: https://github.com/p13marc/parallax/releases/tag/0.12.1

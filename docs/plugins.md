@@ -29,7 +29,7 @@ edition = "2024"
 crate-type = ["cdylib"]  # Important: creates a .so file
 
 [dependencies]
-parallax-pipeline = "0.14"  # lib name is `parallax`: code still writes `use parallax::...`
+parallax-pipeline = "0.15"  # lib name is `parallax`: code still writes `use parallax::...`
 ```
 
 ### 3. Implement Elements

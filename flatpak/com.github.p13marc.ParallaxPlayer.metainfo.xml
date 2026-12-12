@@ -64,6 +64,21 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.15.0" date="2026-12-12">
+      <description>
+        <p>Films from a web server, chapters, and more ways to look at a picture.</p>
+        <ul>
+          <li>Open location plays an MP4 or Matroska file on a web server, with seeking</li>
+          <li>Chapters are marked on the seek bar; Page Up and Page Down move between them</li>
+          <li>Subtitles inside MP4 files are shown</li>
+          <li>A film recorded turned is shown the right way up</li>
+          <li>Turn the picture (t), fill the window (z), choose its shape (x)</li>
+          <li>Loop between two points (l)</li>
+          <li>The menus can be used from the keyboard</li>
+          <li>On X11, a right-click on the title band opens a window menu</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.14.0" date="2026-12-11">
       <description>
         <p>Maintenance.</p>

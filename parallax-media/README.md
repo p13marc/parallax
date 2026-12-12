@@ -5,7 +5,7 @@ into bytes without an operating system under it.
 
 ```toml
 [dependencies]
-parallax-pipeline-media = "0.14"   # the library is `parallax_media`
+parallax-pipeline-media = "0.15"   # the library is `parallax_media`
 ```
 
 | Module | Holds |
