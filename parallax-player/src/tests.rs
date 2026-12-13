@@ -1701,22 +1701,38 @@ fn the_title_is_the_application_until_a_film_plays() {
 
 /// A stream is called what its service calls it (#502) — in the window's
 /// title, the queue and the desktop's media controls — and a reopen that
-/// asked the service nothing keeps the name.
+/// asked the service nothing keeps the name, and the service's chapters
+/// (#503).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_is_called_what_its_service_calls_it() {
+    use parallax::elements::demux::Chapter;
     let mut player = playing_file();
     assert_eq!(player.title(), "tiny_h264_aac — Parallax Player");
+    let chapter = |secs, title: &str| Chapter {
+        start: ClockTime::from_secs(secs),
+        title: title.into(),
+    };
 
     let about = engine::About {
         title: Some("Big Buck Bunny 60fps 4K".into()),
         by: Some("Blender".into()),
+        chapters: vec![chapter(0, "Intro"), chapter(1, "The bunny")],
         ..engine::About::default()
     };
-    let mut fresh = about.clone();
+    let plain = player.source().unwrap().clone();
+    assert!(plain.chapters.is_empty(), "the fixture has none of its own");
+    let mut fresh = engine::SourceDescription {
+        about: about.clone(),
+        ..plain.clone()
+    };
     let entry = player.playlist.current_entry_mut().unwrap();
     entry.settle_about(&mut fresh);
     assert_eq!(entry.label(), "Big Buck Bunny 60fps 4K — Blender");
-    player.engine.as_mut().unwrap().source.about = fresh;
+    assert_eq!(
+        fresh.chapters, about.chapters,
+        "the service's chapters are the source's"
+    );
+    player.engine.as_mut().unwrap().source = fresh;
 
     assert_eq!(
         player.title(),
@@ -1734,13 +1750,35 @@ async fn a_stream_is_called_what_its_service_calls_it() {
     player.engine.as_mut().unwrap().source.about.title = about.title.clone();
 
     // Opened again from the same session, the service said nothing.
-    let mut reopened = engine::About::default();
-    player
-        .playlist
-        .current_entry_mut()
-        .unwrap()
-        .settle_about(&mut reopened);
-    assert_eq!(reopened, about);
+    let mut reopened = plain.clone();
+    let entry = player.playlist.current_entry_mut().unwrap();
+    entry.settle_about(&mut reopened);
+    assert_eq!(reopened.about, about);
+    assert_eq!(reopened.chapters, about.chapters);
+
+    // A stream's own chapters outrank the service's.
+    let mut own = engine::SourceDescription {
+        chapters: vec![chapter(5, "Its own")],
+        ..plain
+    };
+    entry.settle_about(&mut own);
+    assert_eq!(own.chapters, [chapter(5, "Its own")]);
+
+    // A fresh answer with chapters and nothing else is an answer: its
+    // chapters are not traded for what the entry kept.
+    let chapters_only = engine::About {
+        chapters: vec![chapter(7, "Only this")],
+        ..engine::About::default()
+    };
+    assert!(!chapters_only.is_empty());
+    let mut fresh = engine::SourceDescription {
+        about: chapters_only.clone(),
+        chapters: Vec::new(),
+        ..own
+    };
+    entry.settle_about(&mut fresh);
+    assert_eq!(fresh.chapters, [chapter(7, "Only this")]);
+    assert_eq!(entry.about, chapters_only, "and the entry keeps it");
 }
 
 #[test]

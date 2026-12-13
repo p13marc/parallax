@@ -106,12 +106,16 @@ impl Entry {
     /// Settle what its service said about it, on opening it: a fresh
     /// answer replaces what the entry kept, and a reopen that asked the
     /// service nothing — a quality change, from the same session — is
-    /// given what the entry kept.
-    pub fn settle_about(&mut self, about: &mut crate::engine::About) {
-        if about.is_empty() {
-            about.clone_from(&self.about);
+    /// given what the entry kept. The service's chapters are the source's
+    /// when the stream carries none of its own (#503).
+    pub fn settle_about(&mut self, source: &mut crate::engine::SourceDescription) {
+        if source.about.is_empty() {
+            source.about.clone_from(&self.about);
         } else {
-            self.about.clone_from(about);
+            self.about.clone_from(&source.about);
+        }
+        if source.chapters.is_empty() {
+            source.chapters.clone_from(&source.about.chapters);
         }
     }
 

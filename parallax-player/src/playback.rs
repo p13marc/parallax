@@ -171,7 +171,7 @@ impl Player {
                     .entry_mut(request.index)
                     .filter(|entry| entry.location == request.location)
                 {
-                    entry.settle_about(&mut engine.source.about);
+                    entry.settle_about(&mut engine.source);
                 }
                 self.status = engine.source.summary();
                 if !engine.has_audio() {

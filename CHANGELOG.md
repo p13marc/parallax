@@ -10,6 +10,14 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: YouTube chapters on the seek bar
+
+- **Player**: a YouTube video's chapters (the ones its uploader wrote, as
+  yt-dlp reads them) are marked on the seek bar, listed and stepped through
+  with PgUp/PgDn, as a file's are (#503). A finished playlist's position is
+  its playlist time, which is the time yt-dlp counts chapters in (checked:
+  678.25 s of segments for a 678 s video). A broadcast has none.
+
 ### Added: a stream is called what its service calls it
 
 The Twitch and YouTube resolvers fetched a stream's title and the player

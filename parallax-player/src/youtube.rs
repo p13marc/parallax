@@ -44,6 +44,8 @@ use std::fmt;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
+use parallax::clock::ClockTime;
+use parallax::elements::demux::Chapter;
 use parallax::elements::redact_url;
 use parallax::elements::streaming::UrlRefresher;
 use percent_encoding::percent_decode_str;
@@ -223,6 +225,10 @@ pub struct Resolved {
     /// has dubbed ones beside it (yt-dlp's `language`). The playlist cannot
     /// say which rendition that is: YouTube marks none of them default.
     pub language: Option<String>,
+    /// The video's chapters, in time order (#503): the ones its uploader
+    /// wrote into the description, as YouTube reads them. None for a
+    /// broadcast.
+    pub chapters: Vec<Chapter>,
 }
 
 impl fmt::Debug for Resolved {
@@ -235,6 +241,7 @@ impl fmt::Debug for Resolved {
             .field("ended", &self.ended)
             .field("expires", &self.expires)
             .field("language", &self.language)
+            .field("chapters", &self.chapters.len())
             .finish()
     }
 }
@@ -393,6 +400,8 @@ fn read_document(stdout: &str) -> Result<Resolved, YoutubeError> {
         ));
     }
 
+    let live = document.get("is_live").and_then(Value::as_bool) == Some(true)
+        || text("live_status") == Some("is_live");
     Ok(Resolved {
         expires: expiry(&playlist_url),
         // `title` has the time appended for a broadcast; `fulltitle` is
@@ -404,15 +413,48 @@ fn read_document(stdout: &str) -> Result<Resolved, YoutubeError> {
         channel: text("channel")
             .or_else(|| text("uploader"))
             .map(str::to_string),
-        live: document.get("is_live").and_then(Value::as_bool) == Some(true)
-            || text("live_status") == Some("is_live"),
+        live,
         ended: text("live_status") == Some("post_live"),
+        // A broadcast's position counts from where it was joined, not from
+        // where its chapters do.
+        chapters: if live {
+            Vec::new()
+        } else {
+            chapters(&document)
+        },
         language: text("language")
             .map(str::trim)
             .filter(|language| !language.is_empty())
             .map(str::to_string),
         playlist_url,
     })
+}
+
+/// yt-dlp's `chapters`: `[{start_time, end_time, title}]`, in seconds
+/// from the start of the video — the time a finished playlist's position
+/// counts in (#346). `null`, absent, or an entry with no usable start is
+/// none.
+fn chapters(document: &Value) -> Vec<Chapter> {
+    let mut chapters: Vec<Chapter> = document
+        .get("chapters")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|chapter| {
+            let start = chapter.get("start_time")?.as_f64()?;
+            (start.is_finite() && start >= 0.0).then(|| Chapter {
+                start: ClockTime::from_nanos((start * 1e9).round() as u64),
+                title: chapter
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            })
+        })
+        .collect();
+    chapters.sort_by_key(|chapter| chapter.start);
+    chapters
 }
 
 /// The `expire/<unix time>` a googlevideo address carries in its path.
@@ -506,8 +548,14 @@ mod tests {
     // `is_live`, `was_live` and `live_status` edited to what yt-dlp's
     // extractor sets for a broadcast that has just ended. What YouTube's
     // playlist looks like in that state has not been observed (#412).
+    //
+    // `chapters.json` is `vod.json` with the id, title, channel, duration,
+    // language and `chapters` of "Making of CHARGE" (pNPPVCPuWG8) as
+    // yt-dlp printed them on 2026-12-13 (#503); the rest, `_version`
+    // included, is still `vod.json`'s.
     const VOD: &str = include_str!("../tests/fixtures/youtube/vod.json");
     const LIVE: &str = include_str!("../tests/fixtures/youtube/live.json");
+    const CHAPTERS: &str = include_str!("../tests/fixtures/youtube/chapters.json");
 
     fn one_line(document: &str) -> String {
         serde_json::from_str::<Value>(document).unwrap().to_string()
@@ -578,6 +626,48 @@ mod tests {
         let live = Target::Live("LofiGirl".into());
         assert_eq!(live.address(), "youtube.com/@LofiGirl/live");
         assert_eq!(Target::parse(&live.url()), Some(live));
+    }
+
+    /// A video's chapters are read in time order, from seconds; a video
+    /// with none, and a broadcast, has none (#503).
+    #[test]
+    fn a_video_brings_its_chapters() {
+        let resolved = read_document(&one_line(CHAPTERS)).unwrap();
+        assert_eq!(resolved.title, "Making of CHARGE - Blender Open Movie");
+        let starts: Vec<u64> = resolved
+            .chapters
+            .iter()
+            .map(|chapter| chapter.start.nanos() / 1_000_000_000)
+            .collect();
+        assert_eq!(starts, [0, 64, 125, 167, 221, 283, 338, 412, 494, 528, 608]);
+        assert_eq!(resolved.chapters[1].title, "Story and World Building");
+
+        assert!(read_document(&one_line(VOD)).unwrap().chapters.is_empty());
+
+        // Out of order, fractional, untitled, unusable: sorted, kept to the
+        // nanosecond, kept untitled, dropped.
+        let mut document: Value = serde_json::from_str(CHAPTERS).unwrap();
+        document["chapters"] = serde_json::json!([
+            {"start_time": 90.5, "title": " Later "},
+            {"start_time": 0, "end_time": 90.5},
+            {"start_time": -1, "title": "Before the start"},
+            {"title": "No start"},
+        ]);
+        let chapters = read_document(&document.to_string()).unwrap().chapters;
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].start, ClockTime::ZERO);
+        assert_eq!(chapters[0].title, "");
+        assert_eq!(chapters[1].start, ClockTime::from_millis(90_500));
+        assert_eq!(chapters[1].title, "Later");
+
+        // A broadcast's position counts from where it was joined.
+        document["is_live"] = Value::Bool(true);
+        assert!(
+            read_document(&document.to_string())
+                .unwrap()
+                .chapters
+                .is_empty()
+        );
     }
 
     #[test]

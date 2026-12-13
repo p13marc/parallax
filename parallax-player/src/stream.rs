@@ -500,6 +500,7 @@ impl Service {
                         category: resolved.about.category,
                         viewers: resolved.about.viewers,
                         started: resolved.about.started,
+                        chapters: Vec::new(),
                     },
                 })
             }
@@ -518,6 +519,7 @@ impl Service {
                     about: About {
                         title: Some(resolved.title).filter(|title| !title.is_empty()),
                         by: resolved.channel.filter(|channel| !channel.is_empty()),
+                        chapters: resolved.chapters,
                         ..About::default()
                     },
                 })

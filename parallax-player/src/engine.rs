@@ -304,6 +304,9 @@ pub struct About {
     pub viewers: Option<u64>,
     /// When the broadcast began: a live Twitch channel.
     pub started: Option<std::time::SystemTime>,
+    /// Chapters the service knows and the stream does not carry: a
+    /// YouTube video's (#503).
+    pub chapters: Vec<parallax::elements::demux::Chapter>,
 }
 
 impl About {
@@ -1517,6 +1520,7 @@ mod tests {
             category: Some("Counter-Strike".into()),
             viewers: Some(73_484),
             started: Some(started),
+            chapters: Vec::new(),
         };
         assert_eq!(
             about

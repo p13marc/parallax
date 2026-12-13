@@ -233,7 +233,7 @@ this far — the player will not open it at all.
 | `←` `→` | seek 10 s; on a live stream `→` goes to the live edge |
 | `Shift+←` `Shift+→` | seek 1 s, to the frame |
 | `Home` `End` | the start / the end (live: `End` is the live edge) |
-| `PgDn` `PgUp` | the previous / next chapter, where the file has them (they are marked on the seek bar) |
+| `PgDn` `PgUp` | the previous / next chapter, where the file or the YouTube video has them (they are marked on the seek bar) |
 | `↑` `↓`, wheel | volume — over the seek bar too |
 | `m` | mute |
 | `f`, `F11`, double-click | fullscreen |
