@@ -232,15 +232,22 @@ pub(super) fn resolve(address: &str, low_latency: bool) -> anyhow::Result<()> {
         let resolver = twitch::Resolver::new(client).low_latency(low_latency);
         let resolved = resolver.resolve(&target).await?;
         // A diagnostic should not hand over an address that is about to
-        // refuse: ask the playlist server too, and say what it says.
-        resolver.check(&target, &resolved.playlist_url).await?;
+        // refuse: ask the playlist server too, and say what it says. Not
+        // for a clip, whose address is a whole file.
+        if !matches!(target, twitch::Target::Clip(_)) {
+            resolver.check(&target, &resolved.playlist_url).await?;
+        }
         anyhow::Ok(resolved)
     })?;
     tracing::info!(
         "{}: {} ({})",
         target.address(),
         resolved.about.name().unwrap_or("untitled"),
-        if resolved.live { "live" } else { "a recording" }
+        match target {
+            twitch::Target::Channel(_) => "live",
+            twitch::Target::Video(_) => "a recording",
+            twitch::Target::Clip(_) => "a clip",
+        }
     );
     for quality in &resolved.restricted_qualities {
         tracing::warn!("{quality} needs a subscription and will not play");

@@ -1075,6 +1075,38 @@ fn a_quality_belongs_to_the_stream_it_was_chosen_for() {
     assert_eq!(asked(&player).as_deref(), Some("480"));
 }
 
+/// A Twitch clip's files are offered as a stream's qualities are (#504),
+/// and choosing one asks for it: a clip is resolved anew when it is
+/// reopened, so the entry's choice is all the next probe needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clips_qualities_are_in_the_menu_and_a_choice_asks_for_it() {
+    let mut player = playing_file();
+    assert!(player.qualities().is_empty(), "a file comes in one quality");
+    let offered = vec![
+        engine::Quality {
+            name: "1080p60".into(),
+            height: Some(1080),
+            playing: true,
+        },
+        engine::Quality {
+            name: "360p30".into(),
+            height: Some(360),
+            playing: false,
+        },
+    ];
+    player.engine.as_mut().unwrap().source.about.qualities = offered.clone();
+    assert_eq!(player.qualities(), offered);
+    assert!(player.quality_is_auto());
+
+    let _ = player.update(Message::SelectQuality(Some("360p30".into())));
+    match &player.stage {
+        Stage::TearingDown {
+            next: Some(request),
+        } => assert_eq!(request.quality.as_deref(), Some("360p30")),
+        other => panic!("not rebuilding: {other:?}"),
+    }
+}
+
 /// A language chosen from the menu is the stream's it was chosen on, and
 /// the viewer's languages go with every request.
 #[test]

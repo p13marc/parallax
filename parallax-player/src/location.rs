@@ -185,6 +185,7 @@ impl Location {
             return Some(match target {
                 twitch::Target::Channel(login) => format!("twitch:{login}"),
                 twitch::Target::Video(id) => format!("twitch-video:{id}"),
+                twitch::Target::Clip(slug) => format!("twitch-clip:{slug}"),
             });
         }
         youtube::Target::parse(url).map(|target| match target {
@@ -569,6 +570,13 @@ mod tests {
         assert!(video.is_a_recording());
         assert!(url("https://twitch.tv/videos/123").is_a_recording());
         assert!(!url("https://twitch.tv/somebody").is_a_recording());
+        // A clip (#504) by either of its addresses; too short to resume.
+        let clip = url("https://clips.twitch.tv/Some-Clip_1");
+        assert!(clip.same_as(&url("https://www.twitch.tv/pgl/clip/Some-Clip_1")));
+        assert!(!clip.same_as(&url("https://clips.twitch.tv/some-clip_1")));
+        assert!(!clip.is_a_recording());
+        assert_eq!(clip.label(), "clips.twitch.tv/Some-Clip_1");
+        assert_eq!(Location::parse("clips.twitch.tv/Some-Clip_1"), clip);
         assert!(!url("https://youtube.com/@lofigirl/live").is_a_recording());
         assert!(!url("https://example.org/a.m3u8").is_a_recording());
         assert!(!Location::from("/films/a.mkv").is_a_recording());

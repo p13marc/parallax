@@ -19,7 +19,9 @@
 //!    server already knows, and that hash has changed under it more than
 //!    once.
 //! 2. The playlist itself is `https://usher.ttvnw.net/api/channel/hls/
-//!    <login>.m3u8?sig=…&token=…` (`/vod/<id>.m3u8` for a recording). That
+//!    <login>.m3u8?sig=…&token=…` (`/vod/<id>.m3u8` for a recording; a
+//!    clip is no playlist but an MP4 file per quality, signed the same way,
+//!    #504). That
 //!    URL is what [`resolve`](Resolver::resolve) returns, and `HlsSrc`
 //!    fetches it: resolving does not fetch the playlist, so opening a
 //!    stream does not start two viewing sessions. (`--resolve` is the one
@@ -53,8 +55,8 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use parallax::elements::HttpClient;
-use parallax::elements::streaming::UrlRefresher;
 use parallax::elements::streaming::m3u8::parse_date_time;
+use parallax::elements::streaming::{UrlRefresher, VariantSelect};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 
@@ -74,12 +76,14 @@ pub enum Target {
     Channel(String),
     /// A recording, by id.
     Video(String),
+    /// A clip, by its slug (#504): an MP4 file, not a stream.
+    Clip(String),
 }
 
 impl Target {
     /// Read a `twitch.tv` address. `None` for anything else — including the
-    /// parts of twitch.tv that are not a stream (the directory, settings,
-    /// clips).
+    /// parts of twitch.tv that are not a stream or a clip (the directory,
+    /// settings).
     ///
     /// Accepts what people paste: with or without the scheme, `www.`, `m.`
     /// or `go.`, a trailing slash, a query string.
@@ -107,13 +111,29 @@ impl Target {
                     _ => None,
                 });
         }
+        if host == "clips.twitch.tv" {
+            // clips.twitch.tv/<slug>
+            return match (parts.next(), parts.next()) {
+                (Some(slug), None) => clip(slug),
+                _ => None,
+            };
+        }
         if !matches!(
             host.as_str(),
             "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" | "go.twitch.tv"
         ) {
             return None;
         }
-        match (parts.next()?, parts.next(), parts.next()) {
+        let segments = (parts.next()?, parts.next(), parts.next());
+        // No address of Twitch's has a fourth segment: one that does is
+        // not one of these, whatever its first three say.
+        if parts.next().is_some() {
+            return None;
+        }
+        match segments {
+            // twitch.tv/<login>/clip/<slug>, and the mobile site's
+            // m.twitch.tv/clip/<slug>
+            (_, Some("clip"), Some(slug)) | ("clip", Some(slug), None) => clip(slug),
             // twitch.tv/videos/<id>
             ("videos", Some(id), None) => video(id),
             // twitch.tv/<login>/video/<id>, and the older /v/<id>
@@ -131,6 +151,7 @@ impl Target {
         match self {
             Target::Channel(login) => format!("twitch.tv/{login}"),
             Target::Video(id) => format!("twitch.tv/videos/{id}"),
+            Target::Clip(slug) => format!("clips.twitch.tv/{slug}"),
         }
     }
 }
@@ -171,6 +192,17 @@ fn channel(login: &str) -> Option<Target> {
     ok.then(|| Target::Channel(login.to_ascii_lowercase()))
 }
 
+/// A clip's slug is words and a suffix — `HomelyIgnorantCheeseDatSheffy-
+/// ZX6janH_sOWEtThP` — of `[A-Za-z0-9_-]`, kept as it is: it is
+/// case-sensitive, and checked for the reason a login is.
+fn clip(slug: &str) -> Option<Target> {
+    let ok = (1..=100).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    ok.then(|| Target::Clip(slug.to_string()))
+}
+
 /// A video id is digits (an old `v` prefix is tolerated).
 fn video(id: &str) -> Option<Target> {
     let id = id.strip_prefix('v').unwrap_or(id);
@@ -187,6 +219,8 @@ pub enum TwitchError {
     Offline(String),
     /// There is no recording with that id (or it has expired).
     NoSuchVideo(String),
+    /// There is no clip with that slug (or it was deleted).
+    NoSuchClip(String),
     /// Not available in this region; the service's own reason.
     GeoBlocked(String),
     /// Needs a subscription or an account, and this player has neither.
@@ -211,6 +245,9 @@ impl fmt::Display for TwitchError {
             Self::Offline(login) => write!(f, "{login} is not live right now"),
             Self::NoSuchVideo(id) => {
                 write!(f, "Twitch has no video {id} — it may have expired")
+            }
+            Self::NoSuchClip(slug) => {
+                write!(f, "Twitch has no clip {slug} — it may have been deleted")
             }
             Self::GeoBlocked(reason) => {
                 write!(
@@ -245,7 +282,8 @@ impl std::error::Error for TwitchError {}
 /// A playlist to hand to `HlsSrc`, and what is known about it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Resolved {
-    /// The master playlist. Carries the token: do not log it whole.
+    /// The master playlist — for a clip, its best file. Carries the token:
+    /// do not log it whole.
     pub playlist_url: String,
     /// What Twitch says about it: title, channel, category.
     pub about: Broadcast,
@@ -256,6 +294,57 @@ pub struct Resolved {
     pub expires: Option<SystemTime>,
     /// Qualities the playlist lists that need a subscription to watch.
     pub restricted_qualities: Vec<String>,
+    /// A clip's files, best first, each signed (#504). Empty for a stream.
+    pub clip_qualities: Vec<ClipQuality>,
+}
+
+/// One of a clip's files (#504).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClipQuality {
+    /// The picture's height: `1080`.
+    pub height: u32,
+    /// Frames per second, rounded: Twitch says `60.0058…`.
+    pub frame_rate: Option<u32>,
+    /// The file, signed. Carries the token: do not log it whole.
+    pub url: String,
+}
+
+impl ClipQuality {
+    /// What it is called, as a stream's variant is: `720p60`.
+    pub fn name(&self) -> String {
+        match self.frame_rate {
+            Some(rate) => format!("{}p{rate}", self.height),
+            None => format!("{}p", self.height),
+        }
+    }
+}
+
+impl fmt::Debug for ClipQuality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+/// The file of a clip that `select` asks for — chosen as a stream's
+/// variant is, by the same words: the best, the lowest, the best no taller
+/// than a height, or one by name (`720p60`, or the bare `720` Twitch calls
+/// it). A clip states no bandwidth, so a bandwidth is the best. `None`
+/// only for a name the clip has no file by.
+pub fn pick_clip_quality<'a>(
+    qualities: &'a [ClipQuality],
+    select: &VariantSelect,
+) -> Option<&'a ClipQuality> {
+    match select {
+        VariantSelect::Best | VariantSelect::MaxBandwidth(_) => qualities.first(),
+        VariantSelect::Lowest => qualities.last(),
+        VariantSelect::MaxHeight(height) => qualities
+            .iter()
+            .find(|quality| quality.height <= *height)
+            .or(qualities.last()),
+        VariantSelect::Named(name) => qualities.iter().find(|quality| {
+            quality.name().eq_ignore_ascii_case(name) || quality.height.to_string() == *name
+        }),
+    }
 }
 
 impl fmt::Debug for Resolved {
@@ -268,6 +357,7 @@ impl fmt::Debug for Resolved {
             .field("live", &self.live)
             .field("expires", &self.expires)
             .field("restricted_qualities", &self.restricted_qualities)
+            .field("clip_qualities", &self.clip_qualities)
             .finish()
     }
 }
@@ -364,12 +454,23 @@ impl Resolver {
             .await
             .map_err(|e| TwitchError::Network(e.to_string()))?;
         let token = read_token_response(target, status, &body)?;
+        let clip_qualities = signed_files(&token);
+        let playlist_url = match target {
+            Target::Clip(slug) => clip_qualities
+                .first()
+                .map(|best| best.url.clone())
+                .ok_or_else(|| TwitchError::Unexpected(format!("no file for clip {slug}")))?,
+            Target::Channel(_) | Target::Video(_) => {
+                playlist_url(&self.usher, target, &token, nonce(), self.low_latency)
+            }
+        };
         Ok(Resolved {
-            playlist_url: playlist_url(&self.usher, target, &token, nonce(), self.low_latency),
+            playlist_url,
             about: token.about,
             live: matches!(target, Target::Channel(_)),
             expires: token.expires,
             restricted_qualities: token.restricted_qualities,
+            clip_qualities,
         })
     }
 
@@ -440,6 +541,12 @@ fn token_request(target: &Target) -> String {
             "{{ video(id: \"{id}\") {{ title owner {{ displayName }} game {{ displayName }} }} \
              videoPlaybackAccessToken(id: \"{id}\", {PLAYER}) {{ value signature }} }}"
         ),
+        // A clip's token is a field of the clip, beside its files.
+        Target::Clip(slug) => format!(
+            "{{ clip(slug: \"{slug}\") {{ title broadcaster {{ displayName }} \
+             game {{ displayName }} videoQualities {{ quality frameRate sourceURL }} \
+             playbackAccessToken({PLAYER}) {{ value signature }} }} }}"
+        ),
     };
     serde_json::json!({ "query": query }).to_string()
 }
@@ -452,6 +559,8 @@ struct Token {
     about: Broadcast,
     expires: Option<SystemTime>,
     restricted_qualities: Vec<String>,
+    /// A clip's files, best first, not yet signed.
+    files: Vec<ClipQuality>,
 }
 
 /// Read the answer to [`token_request`].
@@ -529,6 +638,20 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
             };
             (id, &data["videoPlaybackAccessToken"], about)
         }
+        Target::Clip(slug) => {
+            let clip = &data["clip"];
+            if clip.is_null() {
+                return Err(TwitchError::NoSuchClip(slug.clone()));
+            }
+            let about = Broadcast {
+                title: text(&clip["title"]),
+                channel: text(&clip["broadcaster"]["displayName"]).unwrap_or_default(),
+                category: text(&clip["game"]["displayName"]),
+                viewers: None,
+                started: None,
+            };
+            (slug, &clip["playbackAccessToken"], about)
+        }
     };
     let (Some(value), Some(signature)) = (token["value"].as_str(), token["signature"].as_str())
     else {
@@ -561,6 +684,7 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
         expires: claims["expires"]
             .as_u64()
             .map(|at| SystemTime::UNIX_EPOCH + Duration::from_secs(at)),
+        files: clip_files(&data["clip"]["videoQualities"]),
         restricted_qualities: claims["chansub"]["restricted_bitrates"]
             .as_array()
             .map(|list| {
@@ -571,6 +695,51 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
             })
             .unwrap_or_default(),
     })
+}
+
+/// A clip's `videoQualities`, best first: tallest, then fastest. A file
+/// that is not https, or states no height, is not offered.
+fn clip_files(list: &Value) -> Vec<ClipQuality> {
+    let mut files: Vec<ClipQuality> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|quality| {
+            let url = quality["sourceURL"].as_str()?;
+            if !url.starts_with("https://") {
+                return None;
+            }
+            Some(ClipQuality {
+                height: quality["quality"].as_str()?.parse().ok()?,
+                frame_rate: quality["frameRate"]
+                    .as_f64()
+                    .filter(|rate| rate.is_finite() && *rate > 0.0)
+                    .map(|rate| rate.round() as u32),
+                url: url.to_string(),
+            })
+        })
+        .collect();
+    files.sort_by_key(|file| std::cmp::Reverse((file.height, file.frame_rate)));
+    files
+}
+
+/// A clip's files with the token on, as the web player fetches them.
+fn signed_files(token: &Token) -> Vec<ClipQuality> {
+    let escape = |text: &str| utf8_percent_encode(text, NON_ALPHANUMERIC).to_string();
+    token
+        .files
+        .iter()
+        .map(|file| ClipQuality {
+            url: format!(
+                "{}{}sig={}&token={}",
+                file.url,
+                if file.url.contains('?') { '&' } else { '?' },
+                escape(&token.signature),
+                escape(&token.value),
+            ),
+            ..file.clone()
+        })
+        .collect()
 }
 
 /// The playlist URL a token unlocks.
@@ -584,6 +753,8 @@ fn playlist_url(
     let path = match target {
         Target::Channel(login) => format!("api/channel/hls/{login}.m3u8"),
         Target::Video(id) => format!("vod/{id}.m3u8"),
+        // Never asked: a clip is files, which `signed_files` signs.
+        Target::Clip(slug) => format!("clip/{slug}"),
     };
     let escape = |text: &str| utf8_percent_encode(text, NON_ALPHANUMERIC).to_string();
     // Only a live channel has segments still to come.
@@ -611,6 +782,7 @@ fn playlist_error(target: &Target, status: u16, body: &str) -> TwitchError {
         // "Can not find channel": there is no stream to make a playlist of.
         (404, Target::Channel(login)) => TwitchError::Offline(login.clone()),
         (404, Target::Video(id)) => TwitchError::NoSuchVideo(id.clone()),
+        (404, Target::Clip(slug)) => TwitchError::NoSuchClip(slug.clone()),
         (403, _) if code.starts_with("nauth_") => TwitchError::TokenRejected,
         (403, _) if code.contains("geoblock") => TwitchError::GeoBlocked(said.to_string()),
         (403, _)
@@ -749,6 +921,25 @@ mod tests {
             video("2945038398")
         );
 
+        // A clip (#504): its slug is case-sensitive, and kept so.
+        let clip = |slug: &str| Some(Target::Clip(slug.into()));
+        let slug = "HomelyIgnorantCheeseDatSheffy-ZX6janH_sOWEtThP";
+        for address in [
+            format!("https://clips.twitch.tv/{slug}"),
+            format!("clips.twitch.tv/{slug}?tt_medium=x"),
+            format!("https://www.twitch.tv/pgl/clip/{slug}"),
+            format!("twitch.tv/pgl/clip/{slug}?filter=clips&range=7d"),
+            format!("https://m.twitch.tv/clip/{slug}"),
+            format!("https://www.twitch.tv/pgl/clip/{slug}/"),
+            format!("https://clips.twitch.tv/{slug}/"),
+        ] {
+            assert_eq!(Target::parse(&address), clip(slug), "{address}");
+        }
+        assert_eq!(
+            Target::Clip(slug.into()).address(),
+            format!("clips.twitch.tv/{slug}")
+        );
+
         // Not a stream, not Twitch, or not something to put in a query.
         for other in [
             "https://www.twitch.tv/",
@@ -756,8 +947,13 @@ mod tests {
             "https://www.twitch.tv/directory/game/Chess",
             "https://www.twitch.tv/videos",
             "https://www.twitch.tv/videos/abc",
-            "https://www.twitch.tv/pgl/clip/SomeClipName",
-            "https://clips.twitch.tv/SomeClipName",
+            "https://www.twitch.tv/pgl/clip",
+            "https://clips.twitch.tv/",
+            "https://clips.twitch.tv/Some/Thing",
+            "https://www.twitch.tv/pgl/clip/HomelyIgnorantCheese/more",
+            "https://www.twitch.tv/pgl/video/2945038398/more",
+            "https://clips.twitch.tv/a\")%20{%20evil",
+            "https://www.twitch.tv/pgl/clip/has%20space",
             "https://www.twitch.tv/pgl/about",
             "https://nottwitch.tv/pgl",
             "https://twitch.tv.example.com/pgl",
@@ -791,6 +987,133 @@ mod tests {
         let query = body["query"].as_str().unwrap();
         assert!(query.contains(r#"video(id: "2945038398")"#), "{query}");
         assert!(query.contains(r#"videoPlaybackAccessToken(id: "2945038398""#));
+
+        let body: Value =
+            serde_json::from_str(&token_request(&Target::Clip("Some-Clip_1".into()))).unwrap();
+        let query = body["query"].as_str().unwrap();
+        assert!(query.contains(r#"clip(slug: "Some-Clip_1")"#), "{query}");
+        assert!(query.contains("videoQualities { quality frameRate sourceURL }"));
+        assert!(query.contains(r#"playbackAccessToken(params: {platform: "web""#));
+    }
+
+    /// A clip's answer (#504), recorded on 2026-12-13 for `pgl`'s clip
+    /// "device noscope collateral" and scrubbed as the others are: the
+    /// device and user ids and the signature are placeholders, and the
+    /// file addresses keep their shape with a placeholder id.
+    fn clip_response() -> String {
+        let claims = json!({
+            "authorization": {"forbidden": false, "reason": ""},
+            "clip_slug": "HomelyIgnorantCheeseDatSheffy-ZX6janH_sOWEtThP",
+            "device_id": "0000000000000000",
+            "expires": 1797235249,
+            "user_id": null,
+            "version": 3
+        });
+        let file = |height: u32| {
+            format!(
+                "https://d1ndex63qxojbr.cloudfront.net/nauth/00000000-0000-0000-0000-000000000000/landscape/h264/{height}/index.mp4"
+            )
+        };
+        json!({
+            "data": {"clip": {
+                "title": "device noscope collateral",
+                "broadcaster": {"displayName": "PGL"},
+                "game": {"displayName": "Counter-Strike"},
+                // Twitch's order, and its frame rates, as they came.
+                "videoQualities": [
+                    {"quality": "1080", "frameRate": 60, "sourceURL": file(1080)},
+                    {"quality": "720", "frameRate": 60.00586700439453, "sourceURL": file(720)},
+                    {"quality": "480", "frameRate": 30.002933502197266, "sourceURL": file(480)},
+                    {"quality": "360", "frameRate": 30.002933502197266, "sourceURL": file(360)}
+                ],
+                "playbackAccessToken": {"value": claims.to_string(), "signature": SIGNATURE}
+            }},
+            "extensions": {"durationMilliseconds": 80, "requestID": "01M9QMDVN6MR0X5BAWZXEJA52E"}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_clip_resolves_to_its_files_signed() {
+        let target = Target::Clip("HomelyIgnorantCheeseDatSheffy-ZX6janH_sOWEtThP".into());
+        let token = read_token_response(&target, 200, &clip_response()).expect("a token");
+        assert_eq!(
+            token.about.title.as_deref(),
+            Some("device noscope collateral")
+        );
+        assert_eq!(token.about.channel, "PGL");
+        assert_eq!(token.about.category.as_deref(), Some("Counter-Strike"));
+
+        let files = signed_files(&token);
+        let names: Vec<String> = files.iter().map(ClipQuality::name).collect();
+        assert_eq!(names, ["1080p60", "720p60", "480p30", "360p30"]);
+        let best = &files[0];
+        let (path, query) = best.url.split_once('?').unwrap();
+        assert!(path.ends_with("/h264/1080/index.mp4"), "{path}");
+        assert!(
+            query.starts_with(&format!("sig={SIGNATURE}&token=%7B")),
+            "{query}"
+        );
+        // The token is the credential, and stays out of what is printed.
+        assert_eq!(format!("{best:?}"), "1080p60");
+    }
+
+    #[test]
+    fn a_deleted_clip_says_so() {
+        let target = Target::Clip("Gone-abc".into());
+        assert_eq!(
+            read_token_response(&target, 200, r#"{"data":{"clip":null}}"#),
+            Err(TwitchError::NoSuchClip("Gone-abc".into()))
+        );
+        assert!(
+            TwitchError::NoSuchClip("Gone-abc".into())
+                .to_string()
+                .contains("no clip Gone-abc")
+        );
+    }
+
+    #[test]
+    fn a_clips_file_is_chosen_by_the_words_a_variant_is() {
+        let file = |height, frame_rate| ClipQuality {
+            height,
+            frame_rate,
+            url: String::new(),
+        };
+        // Best first, as `clip_files` leaves them.
+        let files = [
+            file(1080, Some(60)),
+            file(720, Some(60)),
+            file(720, Some(30)),
+            file(360, None),
+        ];
+        let pick = |text: &str| {
+            let select: VariantSelect = text.parse().unwrap();
+            pick_clip_quality(&files, &select).map(ClipQuality::name)
+        };
+        assert_eq!(pick("best").as_deref(), Some("1080p60"));
+        assert_eq!(pick("lowest").as_deref(), Some("360p"));
+        assert_eq!(pick("720").as_deref(), Some("720p60"));
+        assert_eq!(pick("480p").as_deref(), Some("360p"));
+        assert_eq!(pick("100").as_deref(), Some("360p"), "else the smallest");
+        assert_eq!(
+            pick("3000k").as_deref(),
+            Some("1080p60"),
+            "no bandwidth to go by"
+        );
+        assert_eq!(pick("720p30").as_deref(), Some("720p30"));
+        assert_eq!(pick("900p99"), None);
+
+        // Twitch's list, sorted: tallest, then fastest; a file that is not
+        // https, or names no height, is not offered.
+        let listed = json!([
+            {"quality": "720", "frameRate": 30.0, "sourceURL": "https://a/720-30.mp4"},
+            {"quality": "1080", "frameRate": 60.0, "sourceURL": "https://a/1080.mp4"},
+            {"quality": "720", "frameRate": 60.0, "sourceURL": "https://a/720-60.mp4"},
+            {"quality": "480", "frameRate": 30.0, "sourceURL": "http://a/480.mp4"},
+            {"quality": "source", "frameRate": 30.0, "sourceURL": "https://a/x.mp4"}
+        ]);
+        let names: Vec<String> = clip_files(&listed).iter().map(ClipQuality::name).collect();
+        assert_eq!(names, ["1080p60", "720p60", "720p30"]);
     }
 
     #[test]
@@ -1088,6 +1411,12 @@ mod tests {
             live: true,
             expires: None,
             restricted_qualities: Vec::new(),
+            clip_qualities: vec![ClipQuality {
+                height: 720,
+                frame_rate: Some(60),
+                url: "https://example.cloudfront.net/x/720/index.mp4?sig=SECRET&token=SECRET"
+                    .into(),
+            }],
         };
         let shown = format!("{resolved:?}");
         assert!(

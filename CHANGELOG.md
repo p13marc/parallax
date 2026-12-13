@@ -10,6 +10,18 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: Twitch clips
+
+- **Player**: `clips.twitch.tv/<slug>` and `twitch.tv/<channel>/clip/<slug>`
+  play (#504). A clip is an MP4 file per quality at an address Twitch signs:
+  one GraphQL request asks for its files and their token (and its title,
+  channel and category), and the file plays through the remote-file path a
+  film on a web server takes (#327), under the clip's own address — the
+  signed one carries the token and is shown nowhere. The best quality,
+  unless `--quality` names another by the words a stream's variant is
+  chosen by (`720`, `480p30`, `lowest`); the ⚙ menu lists the clip's
+  files as it lists a stream's qualities. A deleted clip says so.
+
 ### Added: a YouTube or Twitch video resumes where it was left
 
 - **Player**: a YouTube video or a Twitch recording opened by its page is

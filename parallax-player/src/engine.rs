@@ -307,6 +307,22 @@ pub struct About {
     /// Chapters the service knows and the stream does not carry: a
     /// YouTube video's (#503).
     pub chapters: Vec<parallax::elements::demux::Chapter>,
+    /// The qualities the service offers when the stream itself lists none:
+    /// a Twitch clip's files (#504). Choosing one asks the service again.
+    pub qualities: Vec<Quality>,
+}
+
+/// A quality the options menu offers: a stream's variant, or a file a
+/// service offers in several (a Twitch clip). Never an address — a clip's
+/// carry a token — only what it is called and how tall it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Quality {
+    /// What it is called, and what choosing it asks for: `720p60`.
+    pub name: String,
+    /// The picture's height, when known.
+    pub height: Option<u32>,
+    /// Whether it is the one playing.
+    pub playing: bool,
 }
 
 impl About {
@@ -616,9 +632,10 @@ enum RemoteFile {
 }
 
 /// An address that is a file — an MP4 or a Matroska file on a web server
-/// (#327) — opened as the file it is. **Blocks.**
-fn probe_remote_file(url: &str) -> RemoteFile {
-    let location = Location::Url(url.to_string());
+/// (#327) — opened as the file it is, and described as `location`: the
+/// address itself, or the page that named it (a Twitch clip, #504).
+/// **Blocks.**
+fn probe_remote_file(url: &str, location: Location) -> RemoteFile {
     let label = location.label();
     let mut remote = match parallax::elements::HttpReader::open(url) {
         Ok(remote) => remote,
@@ -659,13 +676,31 @@ fn probe_remote_file(url: &str) -> RemoteFile {
 
 /// Open an address and describe what it serves (#350).
 pub async fn probe_url(url: &str, options: &StreamOptions) -> anyhow::Result<Probed> {
+    // A Twitch clip is a file at an address Twitch signs: asked for that
+    // first, then opened as any film on a server is, under the clip's own
+    // address — the signed one carries a token.
+    if let Some((file, about)) = stream::resolve_clip(url, options).await? {
+        let location = Location::Url(url.to_string());
+        let label = location.label();
+        let found = tokio::task::spawn_blocking(move || probe_remote_file(&file, location))
+            .await
+            .context("the probe task panicked")?;
+        let mut probed = match found {
+            RemoteFile::Is(probed) => (*probed)?,
+            RemoteFile::IsNot => bail!("{label}: Twitch's file for this clip is no MP4"),
+            RemoteFile::Unread(why) => bail!("{label}: {why}"),
+        };
+        probed.description.about = about;
+        return Ok(probed);
+    }
     // A film on a web server is a file, and plays through the demuxers a
     // file does (#327). Asked first of an address that does not name a
     // playlist or a service — those are never files, and are not fetched
     // twice to find that out.
     if stream::may_be_a_file(url) {
         let address = url.to_string();
-        let found = tokio::task::spawn_blocking(move || probe_remote_file(&address))
+        let location = Location::Url(url.to_string());
+        let found = tokio::task::spawn_blocking(move || probe_remote_file(&address, location))
             .await
             .context("the probe task panicked")?;
         match found {
@@ -1510,6 +1545,35 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_h264_aac.mkv")
     }
 
+    /// A Twitch clip's file is signed (#504): whatever goes wrong reading
+    /// it — a server that answers 404, one that is not there — what the
+    /// player is told carries no signature and no token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signed_files_failure_names_no_token() {
+        use crate::stream::fixture;
+        let served = fixture::serve(fixture::site(&[])).await;
+        let gone = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        for base in [format!("http://{served}"), format!("http://{gone}")] {
+            let url = format!(
+                "{base}/AT-cm%7C123.mp4?sig=SIGNATURE&token=%7B%22clip_uri%22%3A%22TOKEN%22%7D"
+            );
+            let location = Location::Url("https://clips.twitch.tv/Slug".into());
+            let found = tokio::task::spawn_blocking(move || probe_remote_file(&url, location))
+                .await
+                .unwrap();
+            let RemoteFile::Unread(why) = found else {
+                panic!("{base}: read as something");
+            };
+            assert!(
+                !why.contains("SIGNATURE") && !why.contains("TOKEN") && !why.contains("sig="),
+                "{why}"
+            );
+        }
+    }
+
     #[test]
     fn a_broadcast_says_what_is_on_and_since_when() {
         use std::time::{Duration, SystemTime};
@@ -1520,7 +1584,7 @@ mod tests {
             category: Some("Counter-Strike".into()),
             viewers: Some(73_484),
             started: Some(started),
-            chapters: Vec::new(),
+            ..About::default()
         };
         assert_eq!(
             about

@@ -1378,13 +1378,26 @@ impl Player {
         true
     }
 
-    /// The qualities a network stream offers, for the options menu. Empty
-    /// for a file, and for a stream that is a single playlist.
-    fn qualities(&self) -> &[parallax::elements::streaming::HlsVariantInfo] {
-        self.engine
-            .as_ref()
-            .and_then(|e| e.hls.as_ref())
-            .map_or(&[], |hls| hls.variants())
+    /// The qualities what is playing comes in, for the options menu: a
+    /// network stream's variants, or the files a service offers (a Twitch
+    /// clip's, #504). Empty for a file, and for a stream that is a single
+    /// playlist.
+    fn qualities(&self) -> Vec<engine::Quality> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Vec::new();
+        };
+        match engine.hls.as_ref() {
+            Some(hls) => hls
+                .variants()
+                .iter()
+                .map(|variant| engine::Quality {
+                    name: variant.name.clone(),
+                    height: variant.resolution.map(|(_, height)| height),
+                    playing: variant.selected,
+                })
+                .collect(),
+            None => engine.source.about.qualities.clone(),
+        }
     }
 
     /// The audio renditions a network stream offers — its languages, for

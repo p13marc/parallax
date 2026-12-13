@@ -44,7 +44,7 @@ use parallax::pipeline::bus::{Bus, MessageKind};
 use parallax::pipeline::seek::DurationQuery;
 
 use crate::engine::{
-    About, AudioCodecKind, AudioStream, SourceDescription, VideoCodecKind, VideoStream,
+    About, AudioCodecKind, AudioStream, Quality, SourceDescription, VideoCodecKind, VideoStream,
 };
 use crate::location::Location;
 use crate::{twitch, youtube};
@@ -438,6 +438,59 @@ pub(crate) async fn probe_through(
     Ok((source, description))
 }
 
+/// A Twitch clip's address (#504), resolved: the file to play — the
+/// quality `options` asks for — and what Twitch says about it. `None` for
+/// any other address. A clip is an MP4 file, not a stream, so it is
+/// played as a film on a web server is (#327); this is the one step
+/// before that.
+pub(crate) async fn resolve_clip(
+    url: &str,
+    options: &StreamOptions,
+) -> anyhow::Result<Option<(String, About)>> {
+    let Some(target @ twitch::Target::Clip(_)) = twitch::Target::parse(url) else {
+        return Ok(None);
+    };
+    let resolved = twitch::Resolver::new(HttpClient::shared()?)
+        .resolve(&target)
+        .await?;
+    let Some(file) = twitch::pick_clip_quality(&resolved.clip_qualities, &options.variant()) else {
+        let offered: Vec<String> = resolved.clip_qualities.iter().map(|q| q.name()).collect();
+        bail!(
+            "{}: no quality called {:?} — the clip has {}",
+            target.address(),
+            options.quality.as_deref().unwrap_or_default(),
+            offered.join(", ")
+        );
+    };
+    tracing::info!(
+        "{}: {} ({})",
+        target.address(),
+        resolved.about.name().unwrap_or("untitled"),
+        file.name()
+    );
+    let about = About {
+        title: resolved.about.title,
+        by: Some(resolved.about.channel).filter(|name| !name.is_empty()),
+        category: resolved.about.category,
+        qualities: clip_qualities(&resolved.clip_qualities, file),
+        ..About::default()
+    };
+    Ok(Some((file.url.clone(), about)))
+}
+
+/// A clip's files as the options menu offers them (#504): by name and
+/// height, the one chosen marked, the signed addresses left behind.
+fn clip_qualities(files: &[twitch::ClipQuality], chosen: &twitch::ClipQuality) -> Vec<Quality> {
+    files
+        .iter()
+        .map(|file| Quality {
+            name: file.name(),
+            height: Some(file.height),
+            playing: file == chosen,
+        })
+        .collect()
+}
+
 /// A page that names a stream without being its playlist: the service is
 /// asked for the playlist first.
 pub(crate) enum Service {
@@ -500,7 +553,7 @@ impl Service {
                         category: resolved.about.category,
                         viewers: resolved.about.viewers,
                         started: resolved.about.started,
-                        chapters: Vec::new(),
+                        ..About::default()
                     },
                 })
             }
@@ -1199,10 +1252,38 @@ pub(crate) mod fixture {
 pub(crate) mod tests {
     use super::fixture::{self, FPS};
     use super::*;
+
     use crate::engine::{self, Engine, HwDec, Options};
     use parallax::elements::EndReason;
     use parallax::pipeline::bus::MessageKind;
     use parallax_iced::DEFAULT_MAX_LATENESS;
+
+    /// A clip's files as the options menu offers them (#504): every one,
+    /// by name and height, the one chosen marked — and none of the signed
+    /// addresses, which carry a token.
+    #[test]
+    fn a_clips_qualities_are_offered_without_their_addresses() {
+        let file = |height, frame_rate| twitch::ClipQuality {
+            height,
+            frame_rate,
+            url: format!("https://clips.example/{height}.mp4?sig=SECRET&token=SECRET"),
+        };
+        let files = [file(1080, Some(60)), file(720, Some(30)), file(360, None)];
+        let offered = clip_qualities(&files, &files[1]);
+        let seen: Vec<_> = offered
+            .iter()
+            .map(|quality| (quality.name.as_str(), quality.height, quality.playing))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("1080p60", Some(1080), false),
+                ("720p30", Some(720), true),
+                ("360p", Some(360), false),
+            ]
+        );
+        assert!(!format!("{offered:?}").contains("SECRET"));
+    }
 
     /// No sound card and no GPU in a test, and no pacing: frames are taken
     /// as they come, so a run is as fast as the decoder.

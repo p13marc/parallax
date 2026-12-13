@@ -52,8 +52,8 @@ An address plays like a file: on the command line, dropped onto the window
 (a link dragged out of a browser), or typed into **Open Location…**
 (`Ctrl+L`, or the ☰ menu). What it can be:
 
-- a **twitch.tv** channel or video — resolved to its playlist first, see
-  [Twitch addresses](#twitch-addresses);
+- a **twitch.tv** channel, video or clip — resolved to its playlist (a
+  clip: its file) first, see [Twitch addresses](#twitch-addresses);
 - a **YouTube** video or live broadcast — resolved through yt-dlp, see
   [YouTube addresses](#youtube-addresses);
 - a **film on a web server**: an `http(s)` address of an MP4 or a Matroska/WebM file. It plays as the file does — seeking, tracks, chapters — fetched as it is needed and kept in a temporary file until the film is closed; the seek preview is for local files only.
@@ -309,6 +309,11 @@ unlocks. When it will not play, the reason is said in words — there is no
 such channel, it is not live, it is not shown in your region, it is for
 subscribers (the player does not sign in), or Twitch now wants a browser
 integrity check for the request.
+
+A clip — `clips.twitch.tv/<slug>` or `twitch.tv/<channel>/clip/<slug>` — is
+no stream but an MP4 file per quality, signed by the same kind of token: one
+request finds them, and the clip plays as a film on a web server does, the
+best quality unless `--quality` names another (`720`, `480p30`, `lowest`).
 
 ```bash
 parallax-player --resolve https://twitch.tv/somechannel   # the playlist URL, or why not

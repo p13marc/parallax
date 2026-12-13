@@ -212,16 +212,16 @@ fn options_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message>
         );
     }
 
-    // A network stream's qualities (#350). Choosing one rebuilds the
-    // pipeline, as choosing a track does: another quality can be another
-    // codec.
+    // A network stream's qualities (#350), or a clip's files (#504).
+    // Choosing one rebuilds the pipeline, as choosing a track does: another
+    // quality can be another codec.
     let qualities = player.qualities();
     if qualities.len() >= 2 {
         list = list.push(separator()).push(heading("Quality"));
         // "Auto" is the best there is, and is where a choice is undone. It
         // names what it turned out to be while it is the one in force.
         let auto = player.quality_is_auto();
-        let playing = qualities.iter().find(|quality| quality.selected);
+        let playing = qualities.iter().find(|quality| quality.playing);
         list = list.push(choice(
             rows,
             match playing {
@@ -231,9 +231,9 @@ fn options_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message>
             auto,
             Message::SelectQuality(None),
         ));
-        for quality in qualities {
-            let label = match quality.resolution {
-                Some((_, height)) if !quality.name.contains(&height.to_string()) => {
+        for quality in &qualities {
+            let label = match quality.height {
+                Some(height) if !quality.name.contains(&height.to_string()) => {
                     format!("{} ({height}p)", quality.name)
                 }
                 _ => quality.name.clone(),
@@ -241,7 +241,7 @@ fn options_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message>
             list = list.push(choice(
                 rows,
                 label,
-                !auto && quality.selected,
+                !auto && quality.playing,
                 Message::SelectQuality(Some(quality.name.clone())),
             ));
         }
