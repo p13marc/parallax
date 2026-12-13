@@ -266,6 +266,9 @@ pub fn stats(player: &Player) -> Element<'_, Message> {
         // Which decoder actually won, which is the question `--hwdec auto`
         // leaves open.
         lines = lines.push(line(format!("decode: {}", engine.decoder)));
+        if let Some(on) = engine.source.about.broadcast(std::time::SystemTime::now()) {
+            lines = lines.push(line(format!("broadcast: {on}")));
+        }
     }
 
     let diagnostics = &player.diagnostics;

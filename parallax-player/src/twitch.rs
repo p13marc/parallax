@@ -54,6 +54,7 @@ use std::time::{Duration, SystemTime};
 
 use parallax::elements::HttpClient;
 use parallax::elements::streaming::UrlRefresher;
+use parallax::elements::streaming::m3u8::parse_date_time;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 
@@ -246,8 +247,8 @@ impl std::error::Error for TwitchError {}
 pub struct Resolved {
     /// The master playlist. Carries the token: do not log it whole.
     pub playlist_url: String,
-    /// The channel's display name, or the recording's title.
-    pub title: String,
+    /// What Twitch says about it: title, channel, category.
+    pub about: Broadcast,
     /// Live, or a recording.
     pub live: bool,
     /// When the token stops being accepted. A session that outlives it
@@ -263,11 +264,39 @@ impl fmt::Debug for Resolved {
         let shown = self.playlist_url.split('?').next().unwrap_or_default();
         f.debug_struct("Resolved")
             .field("playlist_url", &format_args!("{shown}?…"))
-            .field("title", &self.title)
+            .field("about", &self.about)
             .field("live", &self.live)
             .field("expires", &self.expires)
             .field("restricted_qualities", &self.restricted_qualities)
             .finish()
+    }
+}
+
+/// What Twitch says about a broadcast or a recording, beside the token:
+/// asked in the same request, so knowing it costs nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Broadcast {
+    /// The broadcast's or the recording's title. `None` when the streamer
+    /// gave it none.
+    pub title: Option<String>,
+    /// The channel's display name.
+    pub channel: String,
+    /// What is being streamed: Twitch's category, which its API calls the
+    /// game.
+    pub category: Option<String>,
+    /// How many are watching: a live channel, as the token was issued.
+    pub viewers: Option<u64>,
+    /// When the broadcast began: a live channel.
+    pub started: Option<SystemTime>,
+}
+
+impl Broadcast {
+    /// What to call it: the title, or else the channel. `None` when Twitch
+    /// gave neither.
+    pub fn name(&self) -> Option<&str> {
+        self.title
+            .as_deref()
+            .or(Some(self.channel.as_str()).filter(|channel| !channel.is_empty()))
     }
 }
 
@@ -305,7 +334,11 @@ impl Resolver {
 
     /// Point it at other servers: the tests' own.
     #[cfg(test)]
-    fn with_endpoints(mut self, gql: impl Into<String>, usher: impl Into<String>) -> Self {
+    pub(crate) fn with_endpoints(
+        mut self,
+        gql: impl Into<String>,
+        usher: impl Into<String>,
+    ) -> Self {
         self.gql = gql.into();
         self.usher = usher.into();
         self
@@ -333,7 +366,7 @@ impl Resolver {
         let token = read_token_response(target, status, &body)?;
         Ok(Resolved {
             playlist_url: playlist_url(&self.usher, target, &token, nonce(), self.low_latency),
-            title: token.title,
+            about: token.about,
             live: matches!(target, Target::Channel(_)),
             expires: token.expires,
             restricted_qualities: token.restricted_qualities,
@@ -398,12 +431,13 @@ fn nonce() -> u32 {
 fn token_request(target: &Target) -> String {
     let query = match target {
         Target::Channel(login) => format!(
-            "{{ user(login: \"{login}\") {{ displayName stream {{ id }} }} \
+            "{{ user(login: \"{login}\") {{ displayName stream {{ id title viewersCount \
+             createdAt game {{ displayName }} }} }} \
              streamPlaybackAccessToken(channelName: \"{login}\", {PLAYER}) \
              {{ value signature }} }}"
         ),
         Target::Video(id) => format!(
-            "{{ video(id: \"{id}\") {{ title owner {{ displayName }} }} \
+            "{{ video(id: \"{id}\") {{ title owner {{ displayName }} game {{ displayName }} }} \
              videoPlaybackAccessToken(id: \"{id}\", {PLAYER}) {{ value signature }} }}"
         ),
     };
@@ -415,7 +449,7 @@ fn token_request(target: &Target) -> String {
 struct Token {
     value: String,
     signature: String,
-    title: String,
+    about: Broadcast,
     expires: Option<SystemTime>,
     restricted_qualities: Vec<String>,
 }
@@ -449,7 +483,15 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
         )));
     };
 
-    let (subject, token, title) = match target {
+    // Text the streamer typed: kept as it is, but an empty or blank one is
+    // no title.
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+    };
+    let (subject, token, about) = match target {
         Target::Channel(login) => {
             let user = &data["user"];
             if user.is_null() {
@@ -457,24 +499,35 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
             }
             // Asked before the token is looked at: a channel that is off
             // air is still given one, and it unlocks nothing.
-            if user["stream"].is_null() {
+            let stream = &user["stream"];
+            if stream.is_null() {
                 return Err(TwitchError::Offline(login.clone()));
             }
-            let title = user["displayName"].as_str().unwrap_or(login).to_string();
-            (login, &data["streamPlaybackAccessToken"], title)
+            let about = Broadcast {
+                title: text(&stream["title"]),
+                channel: text(&user["displayName"]).unwrap_or_else(|| login.clone()),
+                category: text(&stream["game"]["displayName"]),
+                viewers: stream["viewersCount"].as_u64(),
+                started: stream["createdAt"]
+                    .as_str()
+                    .and_then(parse_date_time)
+                    .map(|ns| SystemTime::UNIX_EPOCH + Duration::from_nanos(ns)),
+            };
+            (login, &data["streamPlaybackAccessToken"], about)
         }
         Target::Video(id) => {
             let video = &data["video"];
             if video.is_null() {
                 return Err(TwitchError::NoSuchVideo(id.clone()));
             }
-            let title = video["title"]
-                .as_str()
-                .filter(|title| !title.is_empty())
-                .or(video["owner"]["displayName"].as_str())
-                .unwrap_or(id)
-                .to_string();
-            (id, &data["videoPlaybackAccessToken"], title)
+            let about = Broadcast {
+                title: text(&video["title"]),
+                channel: text(&video["owner"]["displayName"]).unwrap_or_default(),
+                category: text(&video["game"]["displayName"]),
+                viewers: None,
+                started: None,
+            };
+            (id, &data["videoPlaybackAccessToken"], about)
         }
     };
     let (Some(value), Some(signature)) = (token["value"].as_str(), token["signature"].as_str())
@@ -504,7 +557,7 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
     Ok(Token {
         value: value.to_string(),
         signature: signature.to_string(),
-        title,
+        about,
         expires: claims["expires"]
             .as_u64()
             .map(|at| SystemTime::UNIX_EPOCH + Duration::from_secs(at)),
@@ -580,12 +633,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // The responses below are Twitch's own, recorded on 2026-11-30 and then
-    // scrubbed: the viewer's address, the device and user ids and the
-    // signatures are placeholders, and nothing else was changed. Where a
-    // response could not be provoked from here — a geo-block, an integrity
-    // challenge — the test says it is built from the shape streamlink and
-    // yt-dlp parse, not recorded.
+    // The responses below are Twitch's own, recorded on 2026-11-30 (the
+    // broadcast's title, category, viewers and start on 2026-12-13, when
+    // the query first asked for them) and then scrubbed: the viewer's
+    // address, the device and user ids and the signatures are
+    // placeholders, and nothing else was changed. Where a response could
+    // not be provoked from here — a geo-block, an integrity challenge —
+    // the test says it is built from the shape streamlink and yt-dlp
+    // parse, not recorded.
 
     fn channel_target() -> Target {
         Target::Channel("pgl".into())
@@ -633,7 +688,16 @@ mod tests {
     fn live_response(claims: &Value) -> String {
         json!({
             "data": {
-                "user": {"displayName": "PGL", "stream": {"id": "316363208808"}},
+                "user": {
+                    "displayName": "PGL",
+                    "stream": {
+                        "id": "316468360170",
+                        "title": "Natus Vincere vs. FURIA - PGL Major Singapore 2026 - Grand Final",
+                        "viewersCount": 73484,
+                        "createdAt": "2026-12-13T05:24:47Z",
+                        "game": {"displayName": "Counter-Strike"}
+                    }
+                },
                 "streamPlaybackAccessToken": {"value": claims.to_string(), "signature": SIGNATURE}
             },
             "extensions": {"durationMilliseconds": 32, "requestID": "01M8P2R4H9M0JR9M89RF4P5AA1"}
@@ -719,6 +783,8 @@ mod tests {
         assert!(query.contains(r#"streamPlaybackAccessToken(channelName: "pgl""#));
         assert!(query.contains(r#"playerType: "site""#));
         assert!(query.contains("value signature"));
+        // What is on: asked in the same request, which costs nothing.
+        assert!(query.contains("stream { id title viewersCount createdAt game { displayName } }"));
 
         let body: Value =
             serde_json::from_str(&token_request(&Target::Video("2945038398".into()))).unwrap();
@@ -728,11 +794,37 @@ mod tests {
     }
 
     #[test]
+    fn a_broadcast_with_no_title_is_named_by_its_channel() {
+        let body = live_response(&live_claims()).replace(
+            "Natus Vincere vs. FURIA - PGL Major Singapore 2026 - Grand Final",
+            "  ",
+        );
+        let token = read_token_response(&channel_target(), 200, &body).expect("a token");
+        assert_eq!(token.about.title, None);
+        assert_eq!(token.about.name(), Some("PGL"));
+        // A recording with neither has no name, not an empty one.
+        let nameless = Broadcast::default();
+        assert_eq!(nameless.name(), None);
+    }
+
+    #[test]
     fn a_live_channel_resolves_to_its_playlist() {
         let token = read_token_response(&channel_target(), 200, &live_response(&live_claims()))
             .expect("a token");
         assert_eq!(token.signature, SIGNATURE);
-        assert_eq!(token.title, "PGL");
+        assert_eq!(
+            token.about,
+            Broadcast {
+                title: Some(
+                    "Natus Vincere vs. FURIA - PGL Major Singapore 2026 - Grand Final".into()
+                ),
+                channel: "PGL".into(),
+                category: Some("Counter-Strike".into()),
+                viewers: Some(73484),
+                // 2026-12-13T05:24:47Z
+                started: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_139_487)),
+            }
+        );
         assert_eq!(
             token.expires,
             Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1796038625))
@@ -821,16 +913,23 @@ mod tests {
         });
         let body = json!({
             "data": {
-                "video": {"title": "[A] PGL Major Singapore 2026 - Stage 2 - Day 2", "owner": {"displayName": "PGL"}},
+                "video": {
+                    "title": "[A] PGL Major Singapore 2026 - Stage 2 - Day 2",
+                    "owner": {"displayName": "PGL"},
+                    "game": {"displayName": "Counter-Strike"}
+                },
                 "videoPlaybackAccessToken": {"value": claims.to_string(), "signature": SIGNATURE}
             }
         })
         .to_string();
         let token = read_token_response(&video, 200, &body).unwrap();
         assert_eq!(
-            token.title,
-            "[A] PGL Major Singapore 2026 - Stage 2 - Day 2"
+            token.about.title.as_deref(),
+            Some("[A] PGL Major Singapore 2026 - Stage 2 - Day 2")
         );
+        assert_eq!(token.about.channel, "PGL");
+        assert_eq!(token.about.category.as_deref(), Some("Counter-Strike"));
+        assert_eq!(token.about.viewers, None);
         let url = playlist_url(USHER, &video, &token, 1, true);
         assert!(
             url.starts_with("https://usher.ttvnw.net/vod/2945038398.m3u8?"),
@@ -985,7 +1084,7 @@ mod tests {
         let resolved = Resolved {
             playlist_url:
                 "https://usher.ttvnw.net/api/channel/hls/pgl.m3u8?sig=SECRET&token=SECRET".into(),
-            title: "PGL".into(),
+            about: Broadcast::default(),
             live: true,
             expires: None,
             restricted_qualities: Vec::new(),
@@ -1068,7 +1167,7 @@ mod tests {
             .with_endpoints(format!("http://{}/gql", api.addr), "http://usher.invalid");
 
         let resolved = resolver.resolve(&channel_target()).await.expect("resolved");
-        assert_eq!(resolved.title, "PGL");
+        assert_eq!(resolved.about.channel, "PGL");
         assert!(resolved.live);
         assert!(resolved.expires.is_some());
         assert!(

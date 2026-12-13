@@ -13,7 +13,15 @@ impl Player {
             .map(|d| (d.nanos() / 1000) as i64);
         let track = self.engine.as_ref().map(|engine| mpris::Track {
             id: self.track_serial,
-            title: self.media_title(),
+            // The channel is the artist, so the title is the title alone —
+            // and an untitled broadcast is its address, not the channel
+            // twice.
+            title: match (&engine.source.about.title, &engine.source.about.by) {
+                (Some(title), _) => title.clone(),
+                (None, Some(_)) => engine.source.location.label(),
+                (None, None) => self.media_title(),
+            },
+            artist: engine.source.about.by.clone(),
             url: remote_url(&engine.source.location),
             length_us,
         });

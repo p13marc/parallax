@@ -26,7 +26,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
-use zbus::{ObjectPath, OwnedVariant, Str};
+use zbus::{ObjectPath, OwnedVariant, Str, Variant};
 
 use crate::playlist::Repeat;
 
@@ -114,6 +114,8 @@ pub struct Track {
     pub id: u64,
     /// What to call it.
     pub title: String,
+    /// Whose it is: a stream's channel (#502).
+    pub artist: Option<String>,
     /// Where it is, as a URI.
     pub url: Option<String>,
     /// How long, in microseconds; `None` for a stream with no end.
@@ -454,6 +456,12 @@ fn metadata(track: Option<&Track>) -> HashMap<String, OwnedVariant> {
         "xesam:title".to_owned(),
         OwnedVariant::from(Str::from(track.title.clone())),
     );
+    // A list, by the specification: a song can have several.
+    if let Some(artist) = &track.artist
+        && let Ok(artists) = OwnedVariant::try_from(Variant::from(vec![artist.clone()]))
+    {
+        map.insert("xesam:artist".to_owned(), artists);
+    }
     if let Some(url) = &track.url {
         map.insert(
             "xesam:url".to_owned(),
@@ -650,6 +658,7 @@ mod tests {
         let track = Track {
             id: 7,
             title: "a film".into(),
+            artist: None,
             url: Some("file:///tmp/a%20film.mkv".into()),
             length_us: Some(90_000_000),
         };
@@ -658,6 +667,13 @@ mod tests {
         assert_eq!(id.as_str(), track_path(7));
         let title: &str = map["xesam:title"].downcast_ref().unwrap();
         assert_eq!(title, "a film");
+        assert!(!map.contains_key("xesam:artist"));
+        let by = metadata(Some(&Track {
+            artist: Some("Blender".into()),
+            ..track.clone()
+        }));
+        let artists: Vec<String> = by["xesam:artist"].clone().try_into().unwrap();
+        assert_eq!(artists, ["Blender"]);
         let length: i64 = map["mpris:length"].downcast_ref().unwrap();
         assert_eq!(length, 90_000_000);
 
@@ -723,6 +739,7 @@ mod tests {
             track: Some(Track {
                 id: 3,
                 title: "a film".into(),
+                artist: None,
                 url: None,
                 length_us: Some(60_000_000),
             }),

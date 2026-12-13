@@ -132,9 +132,13 @@ same name.
 
 Recently played remembers the address that was opened — `twitch.tv/somebody`,
 `youtube.com/watch?v=…` — never the playlist it resolved to, whose token is
-good for minutes (Twitch) or hours and one machine (YouTube). What is shown
-and logged of any other address is its host and file name: a query, a
-password or a path can each carry a credential.
+good for minutes (Twitch) or hours and one machine (YouTube). A Twitch or
+YouTube stream is shown as its service names it — "Title — Channel" in the
+window's title, the queue and Recently Played; the title, with the channel
+as the artist, in the desktop's media controls — and a live Twitch
+channel's statistics panel says what is on, since when and to how many.
+What is shown and logged of any other address is its host and file name: a
+query, a password or a path can each carry a credential.
 
 `--headless` takes an address too, which is how `just play-twitch <channel>`
 and `just play-youtube <address>` check the whole path without a display.

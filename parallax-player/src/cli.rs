@@ -239,7 +239,7 @@ pub(super) fn resolve(address: &str, low_latency: bool) -> anyhow::Result<()> {
     tracing::info!(
         "{}: {} ({})",
         target.address(),
-        resolved.title,
+        resolved.about.name().unwrap_or("untitled"),
         if resolved.live { "live" } else { "a recording" }
     );
     for quality in &resolved.restricted_qualities {

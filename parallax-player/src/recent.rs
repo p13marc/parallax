@@ -2,7 +2,10 @@
 //!
 //! A list under `$XDG_STATE_HOME`, newest first, one file per line: the path,
 //! or — for a file left part-way through — the position in milliseconds, a
-//! tab, then the path. Parallax is Linux-only by design principle, so
+//! tab, then the path. An address the service gave a title (#502) is
+//! followed by a tab and the title, the position field then present even
+//! when empty: an address holds no tab, so the title is never mistaken for
+//! part of it. Parallax is Linux-only by design principle, so
 //! resolving that by hand costs five lines and no dependency, and the result
 //! is a file that `cat` explains.
 
@@ -31,35 +34,70 @@ pub struct Entry {
     pub location: Location,
     /// Where it was left, when that is worth offering to resume.
     pub position_ms: Option<u64>,
+    /// What the service called it, for an address (#502): a file's name
+    /// is its title.
+    pub title: Option<String>,
 }
 
 impl Entry {
+    /// What the start page lists it as.
+    pub fn name(&self) -> String {
+        self.title.clone().unwrap_or_else(|| self.location.label())
+    }
+
     fn line(&self) -> String {
-        match self.position_ms {
-            Some(ms) => format!("{ms}\t{}\n", self.location),
-            None => format!("{}\n", self.location),
+        let position = self.position_ms.map(|ms| ms.to_string());
+        match (&self.title, &self.location) {
+            (Some(title), Location::Url(_)) => format!(
+                "{}\t{}\t{}\n",
+                position.unwrap_or_default(),
+                self.location,
+                // One line, whatever the service's text holds.
+                title.replace(['\t', '\n', '\r'], " ")
+            ),
+            _ => match position {
+                Some(ms) => format!("{ms}\t{}\n", self.location),
+                None => format!("{}\n", self.location),
+            },
         }
     }
 
-    /// A line read back. A line with no numeric field before a tab is a bare
-    /// path — which is also what every line of the older, path-only format
-    /// is, so a list written before positions existed still loads.
+    /// A line read back. A line with no numeric (or, before an address,
+    /// empty) field before a tab is a bare path — which is also what every
+    /// line of the older, path-only format is, so a list written before
+    /// positions existed still loads.
     fn parse(line: &str) -> Option<Self> {
         if line.trim().is_empty() {
             return None;
         }
-        if let Some((ms, path)) = line.split_once('\t')
-            && let Ok(ms) = ms.parse::<u64>()
-            && !path.is_empty()
-        {
-            return Some(Self {
-                location: stored(path),
-                position_ms: Some(ms),
-            });
+        if let Some((ms, rest)) = line.split_once('\t') {
+            let position_ms = ms.parse::<u64>().ok();
+            let titled = rest
+                .split_once('\t')
+                .filter(|(address, _)| crate::location::is_address(address));
+            if let Some((address, title)) = titled
+                && (position_ms.is_some() || ms.is_empty())
+            {
+                return Some(Self {
+                    location: stored(address),
+                    position_ms,
+                    title: Some(title.to_string()).filter(|title| !title.is_empty()),
+                });
+            }
+            if let Some(ms) = position_ms
+                && !rest.is_empty()
+            {
+                return Some(Self {
+                    location: stored(rest),
+                    position_ms: Some(ms),
+                    title: None,
+                });
+            }
         }
         Some(Self {
             location: stored(line),
             position_ms: None,
+            title: None,
         })
     }
 }
@@ -139,9 +177,14 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()>
 }
 
 /// Record that a file was opened, moving it to the front. Where it was left
-/// is kept: opening a file is not the same as finishing it.
-pub fn remember(location: &Location) {
-    save(&promote(&load(), location));
+/// is kept: opening a file is not the same as finishing it. So is its
+/// title, unless `title` gives a new one.
+pub fn remember(location: &Location, title: Option<&str>) {
+    let mut entries = promote(&load(), location);
+    if let Some(title) = title {
+        entries[0].title = Some(title.to_string());
+    }
+    save(&entries);
 }
 
 /// Record where a file was left — or, with `None`, that there is nothing to
@@ -193,6 +236,7 @@ fn promote(existing: &[Entry], location: &Location) -> Vec<Entry> {
     out.push(kept.unwrap_or_else(|| Entry {
         location: location.clone(),
         position_ms: None,
+        title: None,
     }));
     out.extend(
         existing
@@ -212,6 +256,7 @@ mod tests {
         Entry {
             location: Location::File(PathBuf::from(path)),
             position_ms,
+            title: None,
         }
     }
 
@@ -293,6 +338,7 @@ mod tests {
         let stream = Entry {
             location: Location::Url("https://twitch.tv/somebody".into()),
             position_ms: None,
+            title: None,
         };
         assert_eq!(stream.line(), "https://twitch.tv/somebody\n");
         assert_eq!(
@@ -309,6 +355,7 @@ mod tests {
         let entry_for = Entry {
             location: shouting.clone(),
             position_ms: None,
+            title: None,
         };
         assert_eq!(Entry::parse(entry_for.line().trim_end()), Some(entry_for));
         assert!(matches!(shouting, Location::Url(_)));
@@ -317,6 +364,60 @@ mod tests {
             Entry::parse("twitch.tv/somebody"),
             Some(entry("twitch.tv/somebody", None))
         );
+    }
+
+    /// An address keeps the title its service gave it (#502), with or
+    /// without a position, and the title is one line whatever it held.
+    #[test]
+    fn an_address_keeps_its_title() {
+        let titled = |position_ms, title: &str| Entry {
+            location: Location::Url("https://www.youtube.com/watch?v=aqz-KE-bpKQ".into()),
+            position_ms,
+            title: Some(title.into()),
+        };
+        for original in [
+            titled(None, "Big Buck Bunny 60fps 4K"),
+            titled(Some(61_000), "A title\twith a tab"),
+        ] {
+            let line = original.line();
+            assert_eq!(line.matches('\t').count(), 2, "{line:?}");
+            let back = Entry::parse(line.trim_end_matches('\n')).unwrap();
+            assert_eq!(back.location, original.location);
+            assert_eq!(back.position_ms, original.position_ms);
+            assert_eq!(
+                back.title.as_deref(),
+                Some(
+                    original
+                        .title
+                        .as_deref()
+                        .unwrap()
+                        .replace('\t', " ")
+                        .as_str()
+                )
+            );
+            assert_eq!(back.name(), back.title.clone().unwrap());
+        }
+        assert_eq!(
+            titled(None, "x").line(),
+            "\thttps://www.youtube.com/watch?v=aqz-KE-bpKQ\tx\n"
+        );
+        // A file is named by its name: a title is never written for one,
+        // and a path with tabs in it is still one path.
+        let file = Entry {
+            title: Some("ignored".into()),
+            ..entry("/films/a.mkv", Some(5_000))
+        };
+        assert_eq!(file.line(), "5000\t/films/a.mkv\n");
+        assert_eq!(
+            Entry::parse("\todd\tname.mp4"),
+            Some(entry("\todd\tname.mp4", None))
+        );
+        // Untitled, an address is listed as its label.
+        let plain = Entry {
+            title: None,
+            ..titled(None, "")
+        };
+        assert_eq!(plain.name(), "youtube.com/watch?v=aqz-KE-bpKQ");
     }
 
     #[test]

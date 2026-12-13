@@ -47,7 +47,7 @@ pub fn welcome(player: &Player) -> Element<'_, Message> {
         .spacing(2)
         .width(Length::Fixed(360.0));
         for entry in player.recent.iter().take(SHOWN) {
-            let name = entry.location.label();
+            let name = entry.name();
             // Where it was left, when it was left part-way: the same point
             // the resume prompt will offer.
             let left_at = entry

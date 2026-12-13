@@ -1699,6 +1699,50 @@ fn the_title_is_the_application_until_a_film_plays() {
     assert_eq!(idle_player().title(), "Parallax Player");
 }
 
+/// A stream is called what its service calls it (#502) — in the window's
+/// title, the queue and the desktop's media controls — and a reopen that
+/// asked the service nothing keeps the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_is_called_what_its_service_calls_it() {
+    let mut player = playing_file();
+    assert_eq!(player.title(), "tiny_h264_aac — Parallax Player");
+
+    let about = engine::About {
+        title: Some("Big Buck Bunny 60fps 4K".into()),
+        by: Some("Blender".into()),
+        ..engine::About::default()
+    };
+    let mut fresh = about.clone();
+    let entry = player.playlist.current_entry_mut().unwrap();
+    entry.settle_about(&mut fresh);
+    assert_eq!(entry.label(), "Big Buck Bunny 60fps 4K — Blender");
+    player.engine.as_mut().unwrap().source.about = fresh;
+
+    assert_eq!(
+        player.title(),
+        "Big Buck Bunny 60fps 4K — Blender — Parallax Player"
+    );
+    // The media controls have a field for the channel.
+    let track = player.remote_state().track.expect("a track");
+    assert_eq!(track.title, "Big Buck Bunny 60fps 4K");
+    assert_eq!(track.artist.as_deref(), Some("Blender"));
+    // Untitled, it is not the channel twice.
+    player.engine.as_mut().unwrap().source.about.title = None;
+    let track = player.remote_state().track.expect("a track");
+    assert_eq!(track.title, "tiny_h264_aac.mkv");
+    assert_eq!(track.artist.as_deref(), Some("Blender"));
+    player.engine.as_mut().unwrap().source.about.title = about.title.clone();
+
+    // Opened again from the same session, the service said nothing.
+    let mut reopened = engine::About::default();
+    player
+        .playlist
+        .current_entry_mut()
+        .unwrap()
+        .settle_about(&mut reopened);
+    assert_eq!(reopened, about);
+}
+
 #[test]
 fn remembered_settings_apply_and_the_command_line_wins() {
     let saved = settings::Settings {

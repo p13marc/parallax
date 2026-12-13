@@ -163,7 +163,16 @@ impl Player {
         // right position so a short file cannot end before the first sync.
         self.options.looping = self.playlist.loops_current();
         match Engine::build(probed, &self.options) {
-            Ok(engine) => {
+            Ok(mut engine) => {
+                // By index, and only if the entry is still the one asked
+                // for: the list can change while a probe is out.
+                if let Some(entry) = self
+                    .playlist
+                    .entry_mut(request.index)
+                    .filter(|entry| entry.location == request.location)
+                {
+                    entry.settle_about(&mut engine.source.about);
+                }
                 self.status = engine.source.summary();
                 if !engine.has_audio() {
                     self.status.push_str(" · video only");
@@ -185,7 +194,8 @@ impl Player {
                     None => self.previews.close(),
                 }
                 let left_at = recent::position_of(&self.recent, &request.location);
-                recent::remember(&request.location);
+                let title = self.engine.as_ref().and_then(|e| e.source.about.name());
+                recent::remember(&request.location, title.as_deref());
                 self.recent = recent::load();
                 // Subtitle files beside the film are offered in the menu, not
                 // shown: the film may well carry its own (#316).

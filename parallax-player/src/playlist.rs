@@ -69,6 +69,10 @@ pub struct Entry {
     /// change must not change the language). The entry's, for the reason
     /// its quality is.
     pub audio: Option<String>,
+    /// What its service said about it when it was last opened (#502) —
+    /// kept here because a reopen from the same session asks the service
+    /// nothing.
+    pub about: crate::engine::About,
 }
 
 impl Entry {
@@ -80,6 +84,7 @@ impl Entry {
             subtitle: None,
             quality: None,
             audio: None,
+            about: crate::engine::About::default(),
         }
     }
 
@@ -98,9 +103,22 @@ impl Entry {
         self.subtitle = Some(sidecar);
     }
 
-    /// What to show for it — the file name, not the whole path.
+    /// Settle what its service said about it, on opening it: a fresh
+    /// answer replaces what the entry kept, and a reopen that asked the
+    /// service nothing — a quality change, from the same session — is
+    /// given what the entry kept.
+    pub fn settle_about(&mut self, about: &mut crate::engine::About) {
+        if about.is_empty() {
+            about.clone_from(&self.about);
+        } else {
+            self.about.clone_from(about);
+        }
+    }
+
+    /// What to show for it — the title its service gave it, else the file
+    /// name, not the whole path.
     pub fn label(&self) -> String {
-        self.location.label()
+        self.about.name().unwrap_or_else(|| self.location.label())
     }
 }
 

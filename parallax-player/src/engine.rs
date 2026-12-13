@@ -282,6 +282,83 @@ pub struct SourceDescription {
     pub tracks: Vec<TrackChoice>,
     /// The file's chapters, in time order (#327). Empty for most files.
     pub chapters: Vec<parallax::elements::demux::Chapter>,
+    /// What the service it came from says about it (#502). Empty for a
+    /// file, and for a playlist opened by its own address.
+    pub about: About,
+}
+
+/// What a service says about a stream — its title, whose it is — that the
+/// stream itself does not carry.
+///
+/// Text from the service, to be shown as it is: never parsed, never put
+/// in a log beside a whole address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct About {
+    /// The video's or the broadcast's title.
+    pub title: Option<String>,
+    /// Whose it is: the channel.
+    pub by: Option<String>,
+    /// What is being streamed: Twitch's category ("game").
+    pub category: Option<String>,
+    /// How many were watching when it was opened: a live Twitch channel.
+    pub viewers: Option<u64>,
+    /// When the broadcast began: a live Twitch channel.
+    pub started: Option<std::time::SystemTime>,
+}
+
+impl About {
+    /// Whether the service said anything at all.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What to call it where a person reads it — the window, the queue,
+    /// Recently Played: "Title — Channel" when the service named both (a
+    /// broadcast's title is often no name on its own), else whichever it
+    /// named.
+    pub fn name(&self) -> Option<String> {
+        match (&self.title, &self.by) {
+            (Some(title), Some(by)) if title != by => Some(format!("{title} — {by}")),
+            (Some(title), _) => Some(title.clone()),
+            (None, by) => by.clone(),
+        }
+    }
+
+    /// What is on, for the statistics panel: the category, how long the
+    /// broadcast has been going at `now`, how many were watching. `None`
+    /// when the service said none of it.
+    pub fn broadcast(&self, now: std::time::SystemTime) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(category) = &self.category {
+            parts.push(category.clone());
+        }
+        if let Some(started) = self.started
+            && let Ok(since) = now.duration_since(started)
+        {
+            let minutes = since.as_secs() / 60;
+            parts.push(match minutes / 60 {
+                0 => format!("live for {minutes} min"),
+                hours => format!("live for {hours} h {:02} min", minutes % 60),
+            });
+        }
+        if let Some(viewers) = self.viewers {
+            parts.push(format!("{} watching when opened", thousands(viewers)));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+/// `73484` as `73,484`.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// One track a picker can offer.
@@ -520,7 +597,7 @@ fn probe_media(
 /// What asking an address "are you a file?" came to.
 enum RemoteFile {
     /// It is one, and this is what probing it gave.
-    Is(anyhow::Result<Probed>),
+    Is(Box<anyhow::Result<Probed>>),
     /// It is something else: its first bytes are no MP4 or Matroska file's.
     IsNot,
     /// It could not be asked — refused, unreachable, of no stated length,
@@ -565,10 +642,10 @@ fn probe_remote_file(url: &str) -> RemoteFile {
     if !is_a_file {
         return RemoteFile::IsNot;
     }
-    RemoteFile::Is(
+    RemoteFile::Is(Box::new(
         probe_media(Media::Http(remote), size, &label, location)
             .and_then(|probed| probed.context("a file that is no transport stream")),
-    )
+    ))
 }
 
 /// Open an address and describe what it serves (#350).
@@ -583,7 +660,7 @@ pub async fn probe_url(url: &str, options: &StreamOptions) -> anyhow::Result<Pro
             .await
             .context("the probe task panicked")?;
         match found {
-            RemoteFile::Is(probed) => return probed,
+            RemoteFile::Is(probed) => return *probed,
             RemoteFile::IsNot => {}
             // Not readable as a file, and then not a stream either: say
             // both, or a film on a server that states no length is told
@@ -688,6 +765,7 @@ fn describe_mp4(location: Location, demux: &ThumbMp4) -> SourceDescription {
         audio,
         duration: ClockTime::from_nanos(demux.duration_ns()),
         chapters: demux.chapters().to_vec(),
+        about: About::default(),
         tracks: demux
             .tracks()
             .iter()
@@ -758,6 +836,7 @@ fn describe_mkv(location: Location, demux: &ThumbMkv) -> SourceDescription {
             .map(ClockTime::from_nanos)
             .unwrap_or(ClockTime::NONE),
         chapters: demux.chapters().to_vec(),
+        about: About::default(),
         tracks: demux
             .tracks()
             .iter()
@@ -1426,6 +1505,65 @@ mod tests {
     /// The 2 s H.264/AAC fixture: 20 frames at 10 fps, keyframe every 5.
     fn fixture() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_h264_aac.mkv")
+    }
+
+    #[test]
+    fn a_broadcast_says_what_is_on_and_since_when() {
+        use std::time::{Duration, SystemTime};
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_139_487);
+        let about = About {
+            title: Some("Grand Final".into()),
+            by: Some("PGL".into()),
+            category: Some("Counter-Strike".into()),
+            viewers: Some(73_484),
+            started: Some(started),
+        };
+        assert_eq!(
+            about
+                .broadcast(started + Duration::from_secs(3 * 3600 + 7 * 60 + 59))
+                .as_deref(),
+            Some("Counter-Strike · live for 3 h 07 min · 73,484 watching when opened")
+        );
+        let young = About {
+            category: None,
+            viewers: Some(999),
+            ..about.clone()
+        };
+        assert_eq!(
+            young
+                .broadcast(started + Duration::from_secs(125))
+                .as_deref(),
+            Some("live for 2 min · 999 watching when opened")
+        );
+        // A clock behind the service's says nothing about how long.
+        assert_eq!(
+            young.broadcast(started - Duration::from_secs(5)).as_deref(),
+            Some("999 watching when opened")
+        );
+        // A video says none of it.
+        let video = About {
+            title: Some("A film".into()),
+            by: Some("Blender".into()),
+            ..About::default()
+        };
+        assert_eq!(video.broadcast(started), None);
+        assert!(!video.is_empty() && About::default().is_empty());
+
+        // Named by title and channel, or whichever there is.
+        assert_eq!(video.name().as_deref(), Some("A film — Blender"));
+        let untitled = About {
+            title: None,
+            ..video.clone()
+        };
+        assert_eq!(untitled.name().as_deref(), Some("Blender"));
+        let same = About {
+            title: Some("Blender".into()),
+            ..video.clone()
+        };
+        assert_eq!(same.name().as_deref(), Some("Blender"));
+        assert_eq!(About::default().name(), None);
+        assert_eq!(thousands(1_234_567), "1,234,567");
+        assert_eq!(thousands(12), "12");
     }
 
     #[test]

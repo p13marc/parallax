@@ -1179,6 +1179,9 @@ impl Player {
 
     /// What the bottom bar calls the file: its name, without the extension.
     fn media_title(&self) -> String {
+        if let Some(name) = self.source().and_then(|source| source.about.name()) {
+            return name;
+        }
         self.source()
             .map(|source| match &source.location {
                 location::Location::File(path) => path

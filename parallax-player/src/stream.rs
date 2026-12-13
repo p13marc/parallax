@@ -43,7 +43,9 @@ use parallax::metadata::Metadata;
 use parallax::pipeline::bus::{Bus, MessageKind};
 use parallax::pipeline::seek::DurationQuery;
 
-use crate::engine::{AudioCodecKind, AudioStream, SourceDescription, VideoCodecKind, VideoStream};
+use crate::engine::{
+    About, AudioCodecKind, AudioStream, SourceDescription, VideoCodecKind, VideoStream,
+};
 use crate::location::Location;
 use crate::{twitch, youtube};
 
@@ -206,6 +208,7 @@ impl Head {
             duration,
             tracks: Vec::new(),
             chapters: Vec::new(),
+            about: About::default(),
         }
     }
 }
@@ -378,8 +381,20 @@ pub(crate) async fn probe_url(
              addresses. Open it from a folder it is mounted in"
         );
     }
-    let location = Location::Url(url.to_string());
     let client = HttpClient::shared()?;
+    let service = Service::of(url, client.clone(), options);
+    probe_through(url, client, options, service).await
+}
+
+/// [`probe_url`] past choosing the service: what a test enters with a
+/// service pointed at servers of its own.
+async fn probe_through(
+    url: &str,
+    client: HttpClient,
+    options: &StreamOptions,
+    service: Option<Service>,
+) -> anyhow::Result<(TsSource, SourceDescription)> {
+    let location = Location::Url(url.to_string());
     let mut config = HlsSrcConfig::default()
         .with_client(client.clone())
         .with_variant(options.variant())
@@ -394,7 +409,6 @@ pub(crate) async fn probe_url(
         // nothing will play it.
         .with_audio(options.audio_select(None));
 
-    let service = Service::of(url, client, options);
     if let Some(service) = &service {
         config = service.configure(config);
     }
@@ -413,11 +427,15 @@ pub(crate) async fn probe_url(
         },
         None => None,
     };
-    let src = match again {
-        Some(src) => src,
+    // Opened again from the session, the service was not asked, and has
+    // said nothing: the player keeps what it said the first time.
+    let (src, about) = match again {
+        Some(src) => (src, About::default()),
         None => open_anew(url, &location, config, options, service.as_ref()).await?,
     };
-    head_of(src, location).await
+    let (source, mut description) = head_of(src, location).await?;
+    description.about = about;
+    Ok((source, description))
 }
 
 /// A page that names a stream without being its playlist: the service is
@@ -476,6 +494,13 @@ impl Service {
                     url: resolved.playlist_url,
                     from_start: false,
                     language: None,
+                    about: About {
+                        title: resolved.about.title,
+                        by: Some(resolved.about.channel).filter(|name| !name.is_empty()),
+                        category: resolved.about.category,
+                        viewers: resolved.about.viewers,
+                        started: resolved.about.started,
+                    },
                 })
             }
             Self::YouTube(target, resolver) => {
@@ -490,6 +515,11 @@ impl Service {
                     from_start: resolved.plays_from_start(),
                     language: resolved.language,
                     url: resolved.playlist_url,
+                    about: About {
+                        title: Some(resolved.title).filter(|title| !title.is_empty()),
+                        by: resolved.channel.filter(|channel| !channel.is_empty()),
+                        ..About::default()
+                    },
                 })
             }
         }
@@ -514,6 +544,8 @@ struct Opening {
     /// The language the stream was made in, which the playlist may not
     /// say: see [`StreamOptions::audio_select`].
     language: Option<String>,
+    /// Its title and whose it is (#502).
+    about: About,
 }
 
 impl Opening {
@@ -531,7 +563,7 @@ async fn open_anew(
     config: HlsSrcConfig,
     options: &StreamOptions,
     service: Option<&Service>,
-) -> anyhow::Result<HlsSrc> {
+) -> anyhow::Result<(HlsSrc, About)> {
     let resolved = match service {
         Some(service) => Some(service.resolve().await?),
         None => None,
@@ -549,7 +581,10 @@ async fn open_anew(
     let config = config.with_audio(options.audio_select(original));
 
     match HlsSrc::open(address, config).await {
-        Ok(src) => Ok(src),
+        Ok(src) => Ok((
+            src,
+            resolved.map(|opening| opening.about).unwrap_or_default(),
+        )),
         Err(e) => {
             // The service said this would play and the playlist server
             // says otherwise: ask it why, in its own terms.
@@ -615,6 +650,7 @@ async fn head_of(
                 duration,
                 tracks: Vec::new(),
                 chapters: Vec::new(),
+                about: About::default(),
             };
             (taken, description)
         }
@@ -1087,9 +1123,34 @@ pub(crate) mod fixture {
                             _ => return,
                         }
                     }
-                    let text = String::from_utf8_lossy(&request);
+                    // A request with a body (a POST, as the Twitch resolver
+                    // sends) is read whole before it is answered: closing
+                    // on unread bytes resets the connection under the reply.
+                    let head_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let text = String::from_utf8_lossy(&request[..head_end]).into_owned();
+                    let length = text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while request.len() < head_end + length {
+                        match socket.read(&mut buffer).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buffer[..n]),
+                            _ => return,
+                        }
+                    }
                     let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    let body = site.lock().unwrap().get(&path).cloned();
+                    // Served by its whole path, else without its query: an
+                    // address a resolver signs is still the same file.
+                    let body = {
+                        let site = site.lock().unwrap();
+                        site.get(&path)
+                            .or_else(|| site.get(path.split('?').next().unwrap_or_default()))
+                            .cloned()
+                    };
                     let (status, body) = match body {
                         Some(body) => ("200 OK", body),
                         None => {
@@ -1150,6 +1211,67 @@ pub(crate) mod tests {
             sync: false,
             ..Options::default()
         }
+    }
+
+    /// What the service says reaches the description (#502), the whole way:
+    /// a Twitch resolver pointed at the fixture's server answers for the
+    /// GraphQL API and for usher both, and `probe_through` does the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_twitch_says_reaches_the_description() {
+        let segments = fixture::segments(3).await;
+        let site = fixture::site(&segments);
+        {
+            let mut files = site.lock().unwrap();
+            for (n, segment) in segments.iter().enumerate() {
+                files.insert(format!("/api/channel/hls/seg/{n}.ts"), segment.clone());
+            }
+            files.insert(
+                "/api/channel/hls/pgl.m3u8".into(),
+                fixture::playlist(0, 3, &[], true),
+            );
+            // The recorded answer's shape (`twitch.rs`), cut to what is read.
+            let claims = serde_json::json!({
+                "authorization": {"forbidden": false, "reason": ""},
+                "chansub": {"restricted_bitrates": []},
+                "expires": 1796038625,
+            });
+            let answer = serde_json::json!({"data": {
+                "user": {"displayName": "PGL", "stream": {
+                    "id": "316468360170",
+                    "title": "Grand Final",
+                    "viewersCount": 73484,
+                    "createdAt": "2026-12-13T05:24:47Z",
+                    "game": {"displayName": "Counter-Strike"},
+                }},
+                "streamPlaybackAccessToken": {"value": claims.to_string(), "signature": "0123"},
+            }});
+            files.insert("/gql".into(), answer.to_string().into_bytes());
+        }
+        let addr = fixture::serve(site).await;
+        let client = HttpClient::shared().unwrap();
+        let resolver = twitch::Resolver::new(client.clone())
+            .with_endpoints(format!("http://{addr}/gql"), format!("http://{addr}"));
+        let service = Service::Twitch(twitch::Target::Channel("pgl".into()), resolver);
+
+        let (_, description) = probe_through(
+            "https://twitch.tv/pgl",
+            client,
+            &StreamOptions::default(),
+            Some(service),
+        )
+        .await
+        .expect("the stream opens");
+        let about = &description.about;
+        assert_eq!(about.title.as_deref(), Some("Grand Final"));
+        assert_eq!(about.by.as_deref(), Some("PGL"));
+        assert_eq!(about.category.as_deref(), Some("Counter-Strike"));
+        assert_eq!(about.viewers, Some(73484));
+        assert_eq!(about.name().as_deref(), Some("Grand Final — PGL"));
+        // What is shown and remembered is the page, not the playlist.
+        assert_eq!(
+            description.location,
+            Location::Url("https://twitch.tv/pgl".into())
+        );
     }
 
     async fn open(addr: std::net::SocketAddr) -> Engine {
@@ -2064,6 +2186,7 @@ pub(crate) mod tests {
             url: "https://example.org/index.m3u8".into(),
             from_start,
             language: None,
+            about: About::default(),
         };
         assert_eq!(opening(true).start(), Some(HlsStart::Beginning));
         assert_eq!(opening(false).start(), None);

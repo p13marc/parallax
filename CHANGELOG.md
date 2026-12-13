@@ -10,6 +10,23 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: a stream is called what its service calls it
+
+The Twitch and YouTube resolvers fetched a stream's title and the player
+showed `www.youtube.com/watch` (#502).
+
+- **Player**: the window's title, the queue and Recently Played show
+  "Title — Channel" (a broadcast's title is often no name on its own); the
+  desktop's media controls get the title and the channel as `xesam:artist`.
+  A reopen from the same session (a quality change) keeps it.
+- **Twitch**: the token request also asks what is on — the broadcast's
+  title, category, viewers and start — in the same GraphQL document, so it
+  costs no request. A live channel's statistics panel says
+  `broadcast: Counter-Strike · live for 3 h 07 min · 73,484 watching when
+  opened`.
+- The recently-played list keeps an address's title as a third
+  tab-separated field.
+
 ### Added: a stream that runs dry waits instead of stuttering
 
 YouTube serves each request at a fraction of the stream's rate — many 1080p
