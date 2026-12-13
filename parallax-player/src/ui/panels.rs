@@ -444,6 +444,9 @@ pub fn stats(player: &Player) -> Element<'_, Message> {
         if let Some(on) = engine.source.about.broadcast(std::time::SystemTime::now()) {
             lines = lines.push(line(format!("broadcast: {on}")));
         }
+        if let Some(viewing) = &engine.source.about.viewing {
+            lines = lines.push(line(format!("twitch: {viewing}")));
+        }
     }
 
     let diagnostics = &player.diagnostics;

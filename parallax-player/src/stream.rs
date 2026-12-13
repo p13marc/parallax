@@ -534,6 +534,29 @@ fn clip_qualities(files: &[twitch::ClipQuality], chosen: &twitch::ClipQuality) -
         .collect()
 }
 
+/// What to tell the viewer about the qualities Twitch keeps for the
+/// channel's subscribers (#508), which its playlist then does not offer:
+/// a guest that signing in as a subscriber gets them, a signed-in viewer
+/// that their account is not one. Nothing when there are none.
+fn held_back(qualities: &[String], signed_in: bool) -> Option<String> {
+    if qualities.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = qualities.iter().map(|q| twitch::quality_name(q)).collect();
+    let (names, verb, them) = match names.as_slice() {
+        [one] => (one.to_string(), "is", "it"),
+        _ => (names.join(", "), "are", "them"),
+    };
+    Some(if signed_in {
+        format!("{names} {verb} for the channel's subscribers, and your account is not one")
+    } else {
+        format!(
+            "{names} {verb} for the channel's subscribers; sign in to Twitch under Accounts as \
+             one to be offered {them}"
+        )
+    })
+}
+
 /// A page that names a stream without being its playlist: the service is
 /// asked for the playlist first.
 pub(crate) enum Service {
@@ -595,10 +618,7 @@ impl Service {
         match self {
             Self::Twitch(target, resolver) => {
                 let resolved = resolver.resolve(target).await?;
-                for quality in &resolved.restricted_qualities {
-                    tracing::info!("{quality} needs a subscription and will not be offered");
-                }
-                let notices = resolved
+                let mut notices: Vec<String> = resolved
                     .played_as_guest
                     .iter()
                     .map(|why| match why {
@@ -617,6 +637,10 @@ impl Service {
                         ),
                     })
                     .collect();
+                notices.extend(held_back(
+                    &resolved.restricted_qualities,
+                    resolved.viewing.as_ref().is_some_and(|it| it.signed_in),
+                ));
                 Ok(Opening {
                     url: resolved.playlist_url,
                     from_start: false,
@@ -628,6 +652,7 @@ impl Service {
                         category: resolved.about.category,
                         viewers: resolved.about.viewers,
                         started: resolved.about.started,
+                        viewing: resolved.viewing.as_ref().map(twitch::Viewing::describe),
                         ..About::default()
                     },
                 })
@@ -1398,6 +1423,140 @@ pub(crate) mod tests {
             sync: false,
             ..Options::default()
         }
+    }
+
+    /// How Twitch sees the viewer, the whole way (#508): recorded answers,
+    /// as a guest, signed in without a subscription, and signed in as a
+    /// subscriber, through `Resolver::resolve` and `probe_through`. A
+    /// subscriber is granted what the channel keeps back (`restricted_bitrates`
+    /// empty) and shown no advertisements, and is told nothing; the others
+    /// are told what is kept back, each in their own words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subscription_is_seen_and_what_it_withholds_is_said() {
+        let segments = fixture::segments(3).await;
+        let site = fixture::site(&segments);
+        {
+            let mut files = site.lock().unwrap();
+            for (n, segment) in segments.iter().enumerate() {
+                files.insert(format!("/api/channel/hls/seg/{n}.ts"), segment.clone());
+            }
+            files.insert(
+                "/api/channel/hls/pgl.m3u8".into(),
+                fixture::playlist(0, 3, &[], true),
+            );
+            // The recorded token's claims (`twitch.rs`), cut to what is read.
+            let answer = |claims: serde_json::Value| {
+                serde_json::json!({"data": {
+                    "user": {"displayName": "PGL", "stream": {
+                        "id": "316468360170",
+                        "title": "Grand Final",
+                        "viewersCount": 73484,
+                        "createdAt": "2026-12-13T05:24:47Z",
+                        "game": {"displayName": "Counter-Strike"},
+                    }},
+                    "streamPlaybackAccessToken": {
+                        "value": claims.to_string(),
+                        "signature": "0123",
+                    },
+                }})
+                .to_string()
+                .into_bytes()
+            };
+            let claims = |user: Option<u64>, subscriber: bool, kept: &[&str]| {
+                serde_json::json!({
+                    "authorization": {"forbidden": false, "reason": ""},
+                    "chansub": {"restricted_bitrates": kept},
+                    "expires": 1796038625,
+                    "user_id": user,
+                    "subscriber": subscriber,
+                    "turbo": false,
+                    "show_ads": !subscriber,
+                    "hide_ads": subscriber,
+                    "maximum_resolution": "FULL_HD",
+                })
+            };
+            files.insert("/gql".into(), answer(claims(None, false, &["chunked"])));
+            files.insert(
+                "/gql as notasubscriber".into(),
+                answer(claims(Some(1), false, &["chunked"])),
+            );
+            files.insert(
+                "/gql as asubscriber0".into(),
+                answer(claims(Some(1), true, &[])),
+            );
+        }
+        let addr = fixture::serve(site).await;
+        let client = HttpClient::shared().unwrap();
+        let resolver = |token: Option<&str>| {
+            twitch::Resolver::new(client.clone())
+                .with_endpoints(format!("http://{addr}/gql"), format!("http://{addr}"))
+                .with_token(token.and_then(twitch::AuthToken::new))
+        };
+        let pgl = twitch::Target::Channel("pgl".into());
+
+        // What the resolver reads off each token.
+        let guest = resolver(None).resolve(&pgl).await.unwrap();
+        assert!(!guest.viewing.as_ref().unwrap().signed_in && guest.viewing.as_ref().unwrap().ads);
+        assert_eq!(guest.restricted_qualities, ["chunked"]);
+        let refused = resolver(Some("notasubscriber"))
+            .resolve(&pgl)
+            .await
+            .unwrap();
+        assert!(
+            refused.viewing.as_ref().unwrap().signed_in
+                && !refused.viewing.as_ref().unwrap().subscriber
+        );
+        assert_eq!(refused.restricted_qualities, ["chunked"]);
+        let granted = resolver(Some("asubscriber0")).resolve(&pgl).await.unwrap();
+        assert!(
+            granted.viewing.as_ref().unwrap().signed_in
+                && granted.viewing.as_ref().unwrap().subscriber
+        );
+        assert!(
+            !granted.viewing.as_ref().unwrap().ads,
+            "a subscriber is shown none"
+        );
+        assert!(
+            granted.restricted_qualities.is_empty(),
+            "nothing is kept back"
+        );
+
+        // And what the viewer is told, opening the stream.
+        let open = |token: Option<&'static str>| {
+            let client = client.clone();
+            let service = Service::Twitch(pgl.clone(), resolver(token));
+            async move {
+                probe_through(
+                    "https://twitch.tv/pgl",
+                    client,
+                    &StreamOptions::default(),
+                    Some(service),
+                )
+                .await
+                .expect("the stream opens")
+                .1
+            }
+        };
+        let as_guest = open(None).await;
+        assert_eq!(
+            as_guest.notices,
+            [
+                "Source is for the channel's subscribers; sign in to Twitch under Accounts as one \
+              to be offered it"
+            ]
+        );
+        let not_one = open(Some("notasubscriber")).await;
+        assert_eq!(
+            not_one.notices,
+            ["Source is for the channel's subscribers, and your account is not one"]
+        );
+        let one = open(Some("asubscriber0")).await;
+        assert!(one.notices.is_empty(), "{:?}", one.notices);
+        let viewing = one.about.viewing.as_deref().unwrap_or_default();
+        assert!(
+            viewing.starts_with("signed in · subscriber · no advertisements"),
+            "{viewing}"
+        );
     }
 
     /// What the service says reaches the description (#502), the whole way:
@@ -2365,6 +2524,29 @@ pub(crate) mod tests {
         let _ = engine::probe_url(&url, &chosen).await;
         assert!(asked("/live/en.m3u8"), "the rendition chosen was asked for");
         assert!(!asked("/live/ar.m3u8"));
+    }
+
+    /// Qualities kept for subscribers are told to the viewer (#508), in
+    /// words that fit whether they are signed in, with the source by name.
+    #[test]
+    fn qualities_kept_for_subscribers_are_said() {
+        assert_eq!(held_back(&[], false), None);
+        let guest = held_back(&["chunked".into()], false).unwrap();
+        assert!(
+            guest.starts_with("Source is for the channel's subscribers"),
+            "{guest}"
+        );
+        assert!(guest.contains("Accounts"), "{guest}");
+        let signed = held_back(&["chunked".into(), "720p60".into()], true).unwrap();
+        assert_eq!(
+            signed,
+            "Source, 720p60 are for the channel's subscribers, and your account is not one"
+        );
+        assert_eq!(
+            held_back(&["chunked".into(), "720p60".into()], false).unwrap(),
+            "Source, 720p60 are for the channel's subscribers; sign in to Twitch under Accounts \
+             as one to be offered them"
+        );
     }
 
     /// The viewer's languages first, then the one the stream was made in;

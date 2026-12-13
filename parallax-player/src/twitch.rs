@@ -223,9 +223,10 @@ pub enum TwitchError {
     NoSuchClip(String),
     /// Not available in this region; the service's own reason.
     GeoBlocked(String),
-    /// Needs a subscription or an account that the viewer — signed in or
-    /// a guest — does not have.
-    Restricted(String),
+    /// Needs a subscription or an account that the viewer does not have:
+    /// Twitch's reason, and whether they were signed in (#508) — a guest is
+    /// told to sign in, a signed-in viewer that their account may not.
+    Restricted { reason: String, signed_in: bool },
     /// The API wants a browser integrity token for this request.
     IntegrityRequired,
     /// The playlist server did not accept the token: it has expired, or it
@@ -261,10 +262,21 @@ impl fmt::Display for TwitchError {
                     "Twitch does not show this stream in your region ({reason})"
                 )
             }
-            Self::Restricted(reason) => write!(
+            Self::Restricted {
+                reason,
+                signed_in: false,
+            } => write!(
                 f,
                 "This stream is not open to everyone ({reason}). Signed in to Twitch under \
                  Accounts, it plays if your account may watch it"
+            ),
+            Self::Restricted {
+                reason,
+                signed_in: true,
+            } => write!(
+                f,
+                "This stream is not open to everyone ({reason}), and your Twitch account may \
+                 not watch it"
             ),
             Self::IntegrityRequired => f.write_str(
                 "Twitch now asks for a browser integrity check before it hands out this stream, \
@@ -315,6 +327,117 @@ pub struct Resolved {
     /// asked for as a guest (#507): why — `SignInRefused` (with Twitch's
     /// reason) or `IntegrityRequired` — for the viewer to hear.
     pub played_as_guest: Option<TwitchError>,
+    /// How Twitch sees the viewer for this stream (#508). None for a clip:
+    /// its token carries no `show_ads`, `subscriber` or
+    /// `maximum_resolution`, and read as a stream's it would say
+    /// "advertisements" of a file that has none.
+    pub viewing: Option<Viewing>,
+}
+
+/// How Twitch sees the viewer for one stream (#508), as the playback
+/// token's claims say: signed in or a guest, a subscriber, Turbo, shown
+/// advertisements or not, and the tallest picture it allows. Checked
+/// 2026-12-13: a guest's token stops at `FULL_HD` with
+/// `AUTHZ_NOT_LOGGED_IN` holding back `QUAD_HD` and `ULTRA_HD`; the same
+/// stream signed in allows `ULTRA_HD`; advertisements are shown to both,
+/// without Turbo or a subscription.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Viewing {
+    pub signed_in: bool,
+    pub subscriber: bool,
+    pub turbo: bool,
+    pub ads: bool,
+    /// The tallest picture allowed, as a person says it: `1080p`.
+    pub ceiling: Option<String>,
+    /// A taller picture is held back only for not being signed in.
+    pub sign_in_lifts_ceiling: bool,
+}
+
+impl Viewing {
+    fn from_claims(claims: &Value) -> Self {
+        let held_back = &claims["maximum_resolution_reasons"];
+        Self {
+            signed_in: !claims["user_id"].is_null(),
+            subscriber: claims["subscriber"].as_bool() == Some(true),
+            turbo: claims["turbo"].as_bool() == Some(true),
+            ads: claims["show_ads"].as_bool() != Some(false),
+            ceiling: claims["maximum_resolution"].as_str().map(|name| {
+                match name {
+                    "HD" => "720p",
+                    "FULL_HD" => "1080p",
+                    "QUAD_HD" => "1440p",
+                    "ULTRA_HD" => "2160p",
+                    other => other,
+                }
+                .to_string()
+            }),
+            sign_in_lifts_ceiling: held_back.as_object().is_some_and(|reasons| {
+                reasons
+                    .values()
+                    .flat_map(|why| why.as_array().into_iter().flatten())
+                    .any(|why| why.as_str() == Some("AUTHZ_NOT_LOGGED_IN"))
+            }),
+        }
+    }
+
+    /// The statistics panel's line: "as a guest · advertisements · up to
+    /// 1080p, more signed in".
+    pub fn describe(&self) -> String {
+        let mut parts = vec![
+            if self.signed_in {
+                "signed in"
+            } else {
+                "as a guest"
+            }
+            .to_string(),
+        ];
+        if self.subscriber {
+            parts.push("subscriber".into());
+        }
+        if self.turbo {
+            parts.push("Turbo".into());
+        }
+        parts.push(
+            if self.ads {
+                "advertisements"
+            } else {
+                "no advertisements"
+            }
+            .into(),
+        );
+        if let Some(ceiling) = &self.ceiling {
+            parts.push(if self.sign_in_lifts_ceiling {
+                format!("up to {ceiling}, more signed in")
+            } else {
+                format!("up to {ceiling}")
+            });
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Whether the playback token in a signed playlist address is a signed-in
+/// viewer's: its claims, the `token` parameter, name a user.
+fn asked_signed_in(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("token="))
+        .and_then(|token| {
+            percent_encoding::percent_decode_str(token)
+                .decode_utf8()
+                .ok()
+        })
+        .and_then(|token| serde_json::from_str::<Value>(&token).ok())
+        .is_some_and(|claims| !claims["user_id"].is_null())
+}
+
+/// What a quality Twitch holds back is called: its `restricted_bitrates`
+/// name the source `chunked`.
+pub fn quality_name(name: &str) -> &str {
+    if name == "chunked" { "Source" } else { name }
 }
 
 /// One of a clip's files (#504).
@@ -378,6 +501,7 @@ impl fmt::Debug for Resolved {
             .field("restricted_qualities", &self.restricted_qualities)
             .field("clip_qualities", &self.clip_qualities)
             .field("played_as_guest", &self.played_as_guest)
+            .field("viewing", &self.viewing)
             .finish()
     }
 }
@@ -628,6 +752,7 @@ impl Resolver {
             restricted_qualities: token.restricted_qualities,
             clip_qualities,
             played_as_guest,
+            viewing: token.viewing,
         })
     }
 
@@ -651,7 +776,16 @@ impl Resolver {
             return Ok(());
         }
         let body = response.text().await.unwrap_or_default();
-        Err(playlist_error(target, status, &body))
+        Err(match playlist_error(target, status, &body) {
+            // The playlist server says only "subscribers": who asked is the
+            // token's to say — not the resolver's, whose sign-in may have
+            // been refused and the playlist asked for as a guest.
+            TwitchError::Restricted { reason, .. } => TwitchError::Restricted {
+                reason,
+                signed_in: asked_signed_in(url),
+            },
+            other => other,
+        })
     }
 
     /// A hook for `HlsSrcConfig::with_url_refresher`: resolves `target`
@@ -718,6 +852,7 @@ struct Token {
     restricted_qualities: Vec<String>,
     /// A clip's files, best first, not yet signed.
     files: Vec<ClipQuality>,
+    viewing: Option<Viewing>,
 }
 
 /// Read the answer to [`token_request`].
@@ -841,10 +976,16 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
             .as_str()
             .filter(|r| !r.is_empty())
             .unwrap_or("not authorised");
-        return Err(TwitchError::Restricted(reason.to_string()));
+        return Err(TwitchError::Restricted {
+            reason: reason.to_string(),
+            signed_in: !claims["user_id"].is_null(),
+        });
     }
     if claims["private"]["allowed_to_view"].as_bool() == Some(false) {
-        return Err(TwitchError::Restricted("a private stream".into()));
+        return Err(TwitchError::Restricted {
+            reason: "a private stream".into(),
+            signed_in: !claims["user_id"].is_null(),
+        });
     }
 
     Ok(Token {
@@ -855,6 +996,7 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
             .as_u64()
             .map(|at| SystemTime::UNIX_EPOCH + Duration::from_secs(at)),
         files: clip_files(&data["clip"]["videoQualities"]),
+        viewing: (!matches!(target, Target::Clip(_))).then(|| Viewing::from_claims(&claims)),
         restricted_qualities: claims["chansub"]["restricted_bitrates"]
             .as_array()
             .map(|list| {
@@ -961,7 +1103,10 @@ fn playlist_error(target: &Target, status: u16, body: &str) -> TwitchError {
                 "vod_manifest_restricted" | "unauthorized_entitlements"
             ) =>
         {
-            TwitchError::Restricted("subscribers only".into())
+            TwitchError::Restricted {
+                reason: "subscribers only".into(),
+                signed_in: false,
+            }
         }
         _ if !said.is_empty() => TwitchError::Api(format!("{said} (HTTP {status})")),
         _ => TwitchError::Unexpected(format!("the playlist server answered HTTP {status}")),
@@ -1020,8 +1165,80 @@ mod tests {
             "user_ip": "203.0.113.7",
             "version": 3,
             "maximum_resolution": "FULL_HD",
+            // What a guest's token said on 2026-12-13 (#508).
+            "maximum_resolution_reasons": {
+                "QUAD_HD": ["AUTHZ_NOT_LOGGED_IN"],
+                "ULTRA_HD": ["AUTHZ_NOT_LOGGED_IN"],
+            },
             "maximum_video_bitrate_kbps": 12500
         })
+    }
+
+    /// Who asked for a refused playlist is read off its address's token.
+    #[test]
+    fn a_playlist_address_says_whose_token_it_carries() {
+        let address = |claims: &Value| {
+            format!(
+                "https://usher.ttvnw.net/vod/1.m3u8?sig={SIGNATURE}&token={}",
+                utf8_percent_encode(&claims.to_string(), NON_ALPHANUMERIC)
+            )
+        };
+        let mut claims = live_claims();
+        assert!(!asked_signed_in(&address(&claims)));
+        claims["user_id"] = json!(12345);
+        assert!(asked_signed_in(&address(&claims)));
+        assert!(!asked_signed_in("https://usher.ttvnw.net/vod/1.m3u8"));
+        assert!(!asked_signed_in(
+            "https://usher.ttvnw.net/vod/1.m3u8?token=%7B"
+        ));
+    }
+
+    /// How Twitch sees the viewer, from the claims (#508): a guest with
+    /// advertisements, held at 1080p for not being signed in; signed in,
+    /// the same stream to 2160p (both as observed 2026-12-13); a
+    /// subscriber with no advertisements.
+    #[test]
+    fn the_token_says_how_twitch_sees_the_viewer() {
+        let guest = Viewing::from_claims(&live_claims());
+        assert_eq!(
+            guest,
+            Viewing {
+                signed_in: false,
+                subscriber: false,
+                turbo: false,
+                ads: true,
+                ceiling: Some("1080p".into()),
+                sign_in_lifts_ceiling: true,
+            }
+        );
+        assert_eq!(
+            guest.describe(),
+            "as a guest · advertisements · up to 1080p, more signed in"
+        );
+
+        let mut signed = live_claims();
+        signed["user_id"] = json!(12345);
+        signed["maximum_resolution"] = json!("ULTRA_HD");
+        signed["maximum_resolution_reasons"] = json!({});
+        assert_eq!(
+            Viewing::from_claims(&signed).describe(),
+            "signed in · advertisements · up to 2160p"
+        );
+
+        signed["subscriber"] = json!(true);
+        signed["show_ads"] = json!(false);
+        signed["hide_ads"] = json!(true);
+        assert_eq!(
+            Viewing::from_claims(&signed).describe(),
+            "signed in · subscriber · no advertisements · up to 2160p"
+        );
+
+        // A resolution name not known here is shown as Twitch says it.
+        signed["maximum_resolution"] = json!("EIGHT_K");
+        assert_eq!(
+            Viewing::from_claims(&signed).ceiling.as_deref(),
+            Some("EIGHT_K")
+        );
     }
 
     const SIGNATURE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1211,6 +1428,8 @@ mod tests {
             token.about.title.as_deref(),
             Some("device noscope collateral")
         );
+        // Its claims say nothing of ads or a subscription (#508).
+        assert!(token.viewing.is_none());
         assert_eq!(token.about.channel, "PGL");
         assert_eq!(token.about.category.as_deref(), Some("Counter-Strike"));
 
@@ -1461,14 +1680,26 @@ mod tests {
         forbidden["authorization"] = json!({"forbidden": true, "reason": "SUBSCRIBER_ONLY"});
         assert_eq!(
             read_token_response(&channel_target(), 200, &live_response(&forbidden)),
-            Err(TwitchError::Restricted("SUBSCRIBER_ONLY".into()))
+            Err(TwitchError::Restricted {
+                reason: "SUBSCRIBER_ONLY".into(),
+                signed_in: false,
+            })
+        );
+        // Signed in, the same refusal is said as the account's (#508).
+        forbidden["user_id"] = json!(12345);
+        assert_eq!(
+            read_token_response(&channel_target(), 200, &live_response(&forbidden)),
+            Err(TwitchError::Restricted {
+                reason: "SUBSCRIBER_ONLY".into(),
+                signed_in: true,
+            })
         );
 
         let mut private = live_claims();
         private["private"] = json!({"allowed_to_view": false});
         assert!(matches!(
             read_token_response(&channel_target(), 200, &live_response(&private)),
-            Err(TwitchError::Restricted(_))
+            Err(TwitchError::Restricted { .. })
         ));
 
         // A stream that may be watched, with qualities that may not.
@@ -1549,7 +1780,10 @@ mod tests {
         let subscribers = r#"[{"error":"Manifest is restricted","error_code":"vod_manifest_restricted","type":"error"}]"#;
         assert_eq!(
             playlist_error(&Target::Video("1".into()), 403, subscribers),
-            TwitchError::Restricted("subscribers only".into())
+            TwitchError::Restricted {
+                reason: "subscribers only".into(),
+                signed_in: false,
+            }
         );
         assert_eq!(
             playlist_error(&channel_target(), 500, r#"[{"error":"internal"}]"#),
@@ -1569,7 +1803,14 @@ mod tests {
             TwitchError::NoSuchChannel("x".into()),
             TwitchError::NoSuchVideo("1".into()),
             TwitchError::GeoBlocked("r".into()),
-            TwitchError::Restricted("r".into()),
+            TwitchError::Restricted {
+                reason: "r".into(),
+                signed_in: false,
+            },
+            TwitchError::Restricted {
+                reason: "r".into(),
+                signed_in: true,
+            },
             TwitchError::IntegrityRequired,
             TwitchError::TokenRejected,
             TwitchError::Api("m".into()),
@@ -1597,6 +1838,7 @@ mod tests {
                     .into(),
             }],
             played_as_guest: None,
+            viewing: None,
         };
         let shown = format!("{resolved:?}");
         assert!(

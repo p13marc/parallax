@@ -320,6 +320,14 @@ your account allows. The session is in the keyring and nowhere else; the
 settings file only remembers the name. If Twitch stops accepting it, the
 stream plays as a guest and the player says so. **Sign out** forgets it.
 
+What that gets is Twitch's to say, and the player repeats it: the
+statistics panel (`i`) has a `twitch:` line, for example "as a guest ·
+advertisements · up to 1080p, more signed in" or "signed in · subscriber ·
+no advertisements · up to 2160p". A guest is held at 1080p on channels
+that stream higher. Qualities kept for the channel's subscribers are named
+when the stream opens, and a stream or recording only subscribers may watch
+says whether signing in, or another account, is what it needs.
+
 A clip — `clips.twitch.tv/<slug>` or `twitch.tv/<channel>/clip/<slug>` — is
 no stream but an MP4 file per quality, signed by the same kind of token: one
 request finds them, and the clip plays as a film on a web server does, the

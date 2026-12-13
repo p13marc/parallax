@@ -310,6 +310,9 @@ pub struct About {
     /// Chapters the service knows and the stream does not carry: a
     /// YouTube video's (#503).
     pub chapters: Vec<parallax::elements::demux::Chapter>,
+    /// How the service sees the viewer for it (#508): "signed in ·
+    /// advertisements · up to 2160p", for the statistics panel.
+    pub viewing: Option<String>,
     /// The qualities the service offers when the stream itself lists none:
     /// a Twitch clip's files (#504). Choosing one asks the service again.
     pub qualities: Vec<Quality>,

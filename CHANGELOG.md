@@ -10,6 +10,21 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: Twitch says how it sees the viewer
+
+- **Player**: what a Twitch playback token says about the viewer is now
+  shown, not discarded (#508). The statistics panel gains a `twitch:` line
+  ("signed in · advertisements · up to 2160p") and `--resolve` logs it.
+  Qualities kept for the channel's subscribers are a notice when the stream
+  opens, with the source by its name ("Source", not `chunked`). A stream or
+  recording that needs a subscription tells a guest to sign in and a
+  signed-in viewer that their account may not watch it. Who asked is read
+  off the token in the refused address, so a sign-in Twitch refused is not
+  reported as one that was used. Checked live: a guest's token stops at
+  1080p, held back with `AUTHZ_NOT_LOGGED_IN`, and the same stream signed
+  in goes to 2160p. **Breaking (player-internal)**: `TwitchError::Restricted`
+  is now `{ reason, signed_in }`.
+
 ### Added: sign in to Twitch
 
 - **Player**: ☰ → Accounts… → **Sign in** signs in to Twitch as the

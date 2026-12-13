@@ -304,8 +304,14 @@ pub(super) fn resolve(
             twitch::Target::Clip(_) => "a clip",
         }
     );
+    if let Some(viewing) = &resolved.viewing {
+        tracing::info!("{}", viewing.describe());
+    }
     for quality in &resolved.restricted_qualities {
-        tracing::warn!("{quality} needs a subscription and will not play");
+        tracing::warn!(
+            "{} needs a subscription and will not play",
+            twitch::quality_name(quality)
+        );
     }
     println!("{}", resolved.playlist_url);
     Ok(())
