@@ -685,52 +685,6 @@ mod tests {
         assert!(!live.contains_key("mpris:length"));
     }
 
-    /// A `dbus-daemon` of the test's own, on a socket in a fresh directory:
-    /// nothing here can reach the user's session bus, or a player on it.
-    struct PrivateBus {
-        daemon: std::process::Child,
-        address: String,
-        _dir: tempfile::TempDir,
-    }
-
-    impl PrivateBus {
-        fn start() -> Option<Self> {
-            use std::io::BufRead;
-            let dir = tempfile::tempdir().ok()?;
-            let socket = dir.path().join("bus");
-            let mut daemon = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
-                .arg(format!("--address=unix:path={}", socket.display()))
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
-            let mut line = String::new();
-            std::io::BufReader::new(daemon.stdout.take()?)
-                .read_line(&mut line)
-                .ok()?;
-            Some(Self {
-                daemon,
-                address: line.trim().to_owned(),
-                _dir: dir,
-            })
-        }
-
-        async fn connect(&self) -> zbus::Connection {
-            zbus::connection::Builder::address(self.address.as_str())
-                .build()
-                .await
-                .unwrap()
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
-        }
-    }
-
     const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 
     fn playing() -> State {
@@ -761,14 +715,7 @@ mod tests {
         use std::time::Duration;
         use zbus::names::InterfaceName;
 
-        let Some(bus) = PrivateBus::start() else {
-            // CI installs it: there, a skip would be a green test that
-            // exercised nothing.
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "dbus-daemon is missing on CI, and this test needs it"
-            );
-            eprintln!("skipping: no dbus-daemon");
+        let Some(bus) = crate::test_bus::private_bus_or_skip() else {
             return;
         };
         let bridge = serve(bus.connect().await).await.expect("serving");

@@ -7,6 +7,12 @@
 //! (`--cookies`). The player never opens a cookie store itself. Which of the
 //! two is one setting, chosen in the Accounts panel or on the command line.
 //!
+//! Twitch (#507) is signed in to once, from the same choice: its session's
+//! `auth-token` cookie is read out of the browser (or the file), checked
+//! with Twitch, and kept in the desktop's keyring (`secret`), from where
+//! each Twitch address is asked for as the viewer. Only the keyring holds
+//! it; the settings file remembers whose it is.
+//!
 //! A browser is named to yt-dlp with its profile **root as a path**:
 //! `firefox:/home/me/.config/mozilla/firefox`. yt-dlp reads a path as "the
 //! newest cookie store under here", which is what it does by default across
@@ -19,17 +25,23 @@
 //! **Only Firefox in the Flatpak.** Chrome and the browsers built on it
 //! lock their cookies with the desktop's keyring, which yt-dlp opens through
 //! Python's `secretstorage` module (GNOME) or `kwallet-query` (KDE). The
-//! Flatpak has neither, nor the keyring's bus name, so there yt-dlp would
+//! Flatpak bundles neither (it may talk to the keyring, for the player's
+//! own Twitch session, #507 — yt-dlp still cannot), so there yt-dlp would
 //! read none of their cookies and say so only in a line nobody sees: the
 //! panel does not offer them, and says why (a `cookies.txt` still works).
-//! Firefox's store is not encrypted. Whether the Flatpak should reach the
-//! keyring is #319's call. A running browser is no obstacle anywhere:
+//! Firefox's store is not encrypted. Whether the Flatpak should bundle
+//! `secretstorage` is #319's call. A running browser is no obstacle anywhere:
 //! yt-dlp copies the database before reading it (checked 2026-12-13, with
 //! Firefox open: all 840 cookies read).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+use parallax::elements::HttpClient;
+
+use crate::secret::{Attributes, Keyring};
+use crate::{twitch, youtube};
 
 /// Where the session comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,9 +288,194 @@ fn newest_store(name: &str, root: &Path) -> Option<SystemTime> {
         .max()
 }
 
+/// The cookie `name` for `domain` or a subdomain of it in a Netscape
+/// cookie jar — yt-dlp's `--cookies` file, a browser extension's export —
+/// unless it has expired. An `#HttpOnly_` line is a cookie; any other `#`
+/// line is a comment.
+pub fn cookie_in(jar: &str, domain: &str, name: &str, now: SystemTime) -> Option<String> {
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let subdomain = format!(".{domain}");
+    // The last line that says, as a browser would have kept the last.
+    jar.lines()
+        .rev()
+        .filter_map(|line| match line.strip_prefix("#HttpOnly_") {
+            Some(cookie) => Some(cookie),
+            None if line.starts_with('#') => None,
+            None => Some(line),
+        })
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
+            let [host, _, _, _, expires, key, value] = fields[..] else {
+                return None;
+            };
+            let host = host.trim_start_matches('.');
+            let ours = host == domain || format!(".{host}").ends_with(&subdomain);
+            // A session cookie says 0: it has no expiry of its own.
+            let live = expires.parse::<u64>().is_ok_and(|at| at == 0 || at > now);
+            (ours && live && key == name && !value.is_empty()).then(|| value.to_string())
+        })
+        .next()
+}
+
+/// The Twitch session in `sign_in` (#507): its `auth-token` cookie.
+pub async fn twitch_token(sign_in: &SignIn) -> Result<twitch::AuthToken, String> {
+    let cookie = match sign_in {
+        SignIn::Cookies(path) => {
+            let jar = tokio::fs::read_to_string(path)
+                .await
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            cookie_in(&jar, "twitch.tv", "auth-token", SystemTime::now())
+        }
+        SignIn::Browser(spec) => youtube::Resolver::new()
+            .browser_cookie(spec, "twitch.tv", "auth-token")
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    let cookie = cookie.ok_or_else(|| {
+        format!(
+            "{} is not signed in to twitch.tv — sign in there first",
+            sign_in.label()
+        )
+    })?;
+    twitch::AuthToken::new(&cookie)
+        .ok_or_else(|| "Twitch's sign-in cookie is not in a shape this player knows".into())
+}
+
+/// Where the Twitch session is filed in the keyring.
+const TWITCH: Attributes<'static> = &[("application", "parallax-player"), ("service", "twitch")];
+
+/// How long a keyring round trip that may prompt — filing, forgetting —
+/// is given: the prompt has its own limit (`secret::PROMPT_WAIT`), and this
+/// is for a service that takes a call and never answers it.
+const PROMPTED_WAIT: Duration = Duration::from_secs(crate::secret::PROMPT_WAIT.as_secs() + 30);
+
+/// How long reading the session is given. It never prompts, and every
+/// Twitch probe waits on it: a keyring that has not answered by then is
+/// hung, and the stream plays as a guest.
+const READ_WAIT: Duration = Duration::from_secs(10);
+
+/// A keyring round trip, given `wait` — a zbus call has no limit of its own.
+async fn bounded<T>(
+    wait: Duration,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(wait, work).await.unwrap_or_else(|_| {
+        Err(format!(
+            "the keyring did not answer within {} s",
+            wait.as_secs()
+        ))
+    })
+}
+
+/// Sign in to Twitch as `sign_in`'s browser (or file) is (#507): read the
+/// session, ask Twitch whose it is, and keep it. Who, when it worked.
+pub async fn sign_in_to_twitch(sign_in: SignIn) -> Result<twitch::Viewer, String> {
+    let token = twitch_token(&sign_in).await?;
+    let client = HttpClient::shared().map_err(|e| e.to_string())?;
+    let viewer = twitch::Resolver::new(client)
+        .with_token(Some(token.clone()))
+        .viewer()
+        .await
+        .map_err(|e| e.to_string())?;
+    bounded(PROMPTED_WAIT, async {
+        let keyring = Keyring::open()
+            .await
+            .map_err(|e| format!("could not open the keyring: {e}"))?;
+        keyring
+            .set("Parallax Player: Twitch sign-in", TWITCH, token.secret())
+            .await
+            .map_err(|e| format!("could not keep the sign-in in the keyring: {e}"))
+    })
+    .await?;
+    Ok(viewer)
+}
+
+/// The Twitch session the keyring keeps, if any. A probe asks, for every
+/// Twitch address, so this never prompts: a locked keyring is said, with
+/// how to open it — signing in again files the session, which does prompt.
+pub async fn kept_twitch_token() -> Result<Option<twitch::AuthToken>, String> {
+    bounded(READ_WAIT, async {
+        let keyring = Keyring::open().await.map_err(|e| e.to_string())?;
+        let kept = keyring.get(TWITCH).await.map_err(|e| match e {
+            zbus::Error::Failure(why) if why == crate::secret::LOCKED => {
+                format!("{why}; sign in again under Accounts to open it")
+            }
+            e => e.to_string(),
+        })?;
+        match kept {
+            None => Ok(None),
+            Some(kept) => twitch::AuthToken::new(&kept).map(Some).ok_or_else(|| {
+                "what it keeps for Twitch is not a sign-in this player knows; sign in \
+                 again under Accounts"
+                    .into()
+            }),
+        }
+    })
+    .await
+}
+
+/// Forget the Twitch session.
+pub async fn sign_out_of_twitch() -> Result<(), String> {
+    bounded(PROMPTED_WAIT, async {
+        let keyring = Keyring::open().await.map_err(|e| e.to_string())?;
+        keyring.delete(TWITCH).await.map_err(|e| e.to_string())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cookie_is_read_out_of_a_jar() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let jar = [
+            "# Netscape HTTP Cookie File",
+            "# .twitch.tv\tTRUE\t/\tTRUE\t0\tauth-token\tcommented-out",
+            ".youtube.com\tTRUE\t/\tTRUE\t1900000000\tauth-token\tnot-twitch",
+            ".nottwitch.tv\tTRUE\t/\tTRUE\t1900000000\tauth-token\tnot-twitch-either",
+            ".twitch.tv\tTRUE\t/\tTRUE\t1700000000\tauth-token\texpired",
+            "#HttpOnly_.twitch.tv\tTRUE\t/\tTRUE\t1831378451\tauth-token\tabc123\r",
+            ".twitch.tv\tTRUE\t/\tTRUE\t1831378451\tlogin\tsomebody",
+        ]
+        .join("\n");
+        assert_eq!(
+            cookie_in(&jar, "twitch.tv", "auth-token", now).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(cookie_in(&jar, "twitch.tv", "persistent", now), None);
+        let session = "www.twitch.tv\tFALSE\t/\tTRUE\t0\tauth-token\tsess10n\n";
+        assert_eq!(
+            cookie_in(session, "twitch.tv", "auth-token", now).as_deref(),
+            Some("sess10n"),
+            "a subdomain, and no expiry"
+        );
+        assert_eq!(
+            cookie_in("garbage\tline\n", "twitch.tv", "auth-token", now),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_twitch_session_is_read_from_a_cookies_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cookies.txt");
+        std::fs::write(
+            &file,
+            ".twitch.tv\tTRUE\t/\tTRUE\t0\tauth-token\tabcdefghijklmnopqrstuvwxyz0123\n",
+        )
+        .unwrap();
+        let token = twitch_token(&SignIn::Cookies(file.clone())).await.unwrap();
+        assert_eq!(token.secret(), "abcdefghijklmnopqrstuvwxyz0123");
+        assert_eq!(format!("{token:?}"), "AuthToken(…)", "never printed");
+
+        std::fs::write(&file, ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx\n").unwrap();
+        let none = twitch_token(&SignIn::Cookies(file)).await.unwrap_err();
+        assert!(none.contains("not signed in to twitch.tv"), "{none}");
+    }
 
     #[test]
     fn a_browser_is_one_yt_dlp_reads() {

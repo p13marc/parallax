@@ -25,6 +25,9 @@ pub struct Settings {
     pub window: Option<(f32, f32)>,
     /// Whose session the services see, chosen in the Accounts panel.
     pub sign_in: Option<SignIn>,
+    /// Signed in to Twitch, as this name (#507). The session is in the
+    /// keyring, never here.
+    pub twitch: Option<String>,
 }
 
 impl Default for Settings {
@@ -37,6 +40,7 @@ impl Default for Settings {
             repeat: Repeat::Off,
             window: None,
             sign_in: None,
+            twitch: None,
         }
     }
 }
@@ -98,6 +102,7 @@ impl Settings {
                     }
                 }
                 "sign_in" => settings.sign_in = SignIn::parse(value),
+                "twitch" => settings.twitch = one_line(value),
                 _ => {}
             }
         }
@@ -124,8 +129,18 @@ impl Settings {
         if let Some(sign_in) = &self.sign_in {
             text.push_str(&format!("sign_in={}\n", sign_in.render()));
         }
+        if let Some(name) = self.twitch.as_deref().and_then(one_line) {
+            text.push_str(&format!("twitch={name}\n"));
+        }
         text
     }
+}
+
+/// `text` as one line's value: trimmed, and nothing when it is empty or
+/// holds a character that would end the line.
+pub(crate) fn one_line(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty() && !text.chars().any(char::is_control)).then(|| text.to_string())
 }
 
 /// What was remembered, or the defaults.
@@ -167,6 +182,7 @@ mod tests {
             repeat: Repeat::All,
             window: Some((1280.0, 720.0)),
             sign_in: SignIn::browser("firefox:/home/me/.config/mozilla/firefox").ok(),
+            twitch: Some("Somebody".into()),
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
         let settings = Settings {

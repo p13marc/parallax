@@ -1,6 +1,7 @@
 //! The Accounts panel's behaviour (#506): choosing whose session the
-//! services see, and asking whether YouTube sees it. The panel itself is
-//! `ui::panels::accounts`; what a sign-in is, `signin`.
+//! services see, asking whether YouTube sees it, and signing in to and out
+//! of Twitch (#507). The panel itself is `ui::panels::accounts`; what a
+//! sign-in is, `signin`.
 
 use super::*;
 
@@ -20,6 +21,27 @@ pub(super) struct Accounts {
     /// Counts the checks, so the answer to one overtaken by another — the
     /// viewer chose again while yt-dlp was still out — is dropped.
     pub(super) checks: u64,
+    /// What signing in to or out of Twitch is doing.
+    pub(super) twitch: Work,
+    /// Counts the Twitch sign-ins and outs, for the same reason.
+    pub(super) twitch_asks: u64,
+}
+
+/// Signing in to or out of Twitch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum Work {
+    /// Nothing under way.
+    #[default]
+    Idle,
+    /// Under way: reading the browser, asking Twitch, the keyring.
+    Busy,
+    /// It did not work, and this is why.
+    Failed(String),
+    /// Signed out here, but the keyring did not forget the session, and
+    /// this is why: the panel offers to forget it again. Signing out still
+    /// takes effect at once, so a keyring that is gone cannot keep anyone
+    /// signed in.
+    LeftBehind(String),
 }
 
 /// Whether YouTube sees the viewer signed in, as far as is known.
@@ -103,6 +125,67 @@ impl Player {
             },
             move |result| Message::SignInChecked(serial, result),
         )
+    }
+
+    /// Sign in to Twitch as the browser chosen above is: its session is
+    /// read, checked with Twitch, and kept in the keyring.
+    pub(super) fn sign_in_to_twitch(&mut self) -> Task<Message> {
+        self.activity();
+        self.accounts.twitch_asks += 1;
+        let Some(sign_in) = self.stream.sign_in.clone() else {
+            self.accounts.twitch = Work::Failed(
+                "choose the browser you are signed in to twitch.tv with, above".into(),
+            );
+            return Task::none();
+        };
+        self.accounts.twitch = Work::Busy;
+        let serial = self.accounts.twitch_asks;
+        Task::perform(signin::sign_in_to_twitch(sign_in), move |result| {
+            Message::TwitchSignedIn(serial, result)
+        })
+    }
+
+    /// What signing in to Twitch came to, unless it has been overtaken.
+    pub(super) fn twitch_signed_in(&mut self, serial: u64, result: Result<twitch::Viewer, String>) {
+        if serial != self.accounts.twitch_asks {
+            return;
+        }
+        match result {
+            Ok(viewer) => {
+                self.twitch = Some(viewer.display_name);
+                self.stream.twitch = true;
+                self.accounts.twitch = Work::Idle;
+                self.remember_settings(true);
+            }
+            Err(why) => self.accounts.twitch = Work::Failed(why),
+        }
+    }
+
+    /// Sign out of Twitch: from now on as a guest, and the keyring forgets
+    /// the session — or, signed out already, forget what an earlier sign-out
+    /// left in it.
+    pub(super) fn sign_out_of_twitch(&mut self) -> Task<Message> {
+        self.activity();
+        self.accounts.twitch_asks += 1;
+        self.twitch = None;
+        self.stream.twitch = false;
+        self.remember_settings(true);
+        self.accounts.twitch = Work::Busy;
+        let serial = self.accounts.twitch_asks;
+        Task::perform(signin::sign_out_of_twitch(), move |result| {
+            Message::TwitchSignedOut(serial, result)
+        })
+    }
+
+    /// What signing out came to, unless it has been overtaken.
+    pub(super) fn twitch_signed_out(&mut self, serial: u64, result: Result<(), String>) {
+        if serial != self.accounts.twitch_asks {
+            return;
+        }
+        self.accounts.twitch = match result {
+            Ok(()) => Work::Idle,
+            Err(why) => Work::LeftBehind(why),
+        };
     }
 
     /// What a check said, unless another has been asked since.

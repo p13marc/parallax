@@ -307,8 +307,18 @@ Two requests, as the web player makes them: one to Twitch's GraphQL endpoint
 for the channel's state and a playback token, then the playlist the token
 unlocks. When it will not play, the reason is said in words — there is no
 such channel, it is not live, it is not shown in your region, it is for
-subscribers (the player does not sign in), or Twitch now wants a browser
-integrity check for the request.
+subscribers, or Twitch now wants a browser integrity check for the request.
+
+**Signing in** (☰ → Accounts…): with the browser you are signed in to
+twitch.tv with chosen there (see [Signing in](#signing-in) under YouTube),
+**Sign in** reads that browser's Twitch session — its `auth-token` cookie,
+through yt-dlp, into a file in a directory only you can enter under
+`$XDG_RUNTIME_DIR` that is removed at once — asks Twitch whose it is, and
+keeps it in the desktop's keyring (the Secret Service: GNOME Keyring,
+KWallet). From then on a Twitch address is asked for as you, with what
+your account allows. The session is in the keyring and nowhere else; the
+settings file only remembers the name. If Twitch stops accepting it, the
+stream plays as a guest and the player says so. **Sign out** forgets it.
 
 A clip — `clips.twitch.tv/<slug>` or `twitch.tv/<channel>/clip/<slug>` — is
 no stream but an MP4 file per quality, signed by the same kind of token: one

@@ -60,12 +60,15 @@ async fn play(args: Args) -> Result<i32> {
     }
     let options = args.options();
 
-    // A run with no window is still this viewer's: the sign-in the Accounts
-    // panel remembered applies, unless the command line gives one.
-    let remembered = crate::settings::load().sign_in;
-    let probed = engine::probe_location(location, args.stream_options(remembered)).await?;
+    // A run with no window is still this viewer's: the sign-ins the
+    // Accounts panel remembered apply, unless the command line gives one.
+    let stream = args.stream_options(&crate::settings::load());
+    let probed = engine::probe_location(location, stream).await?;
     let engine = Engine::build(probed, &options)?;
     tracing::info!("headless: {}", engine.source.summary());
+    for notice in &engine.source.notices {
+        tracing::warn!("{notice}");
+    }
 
     // The deadline is a hard stop in both hosts, so their numbers compare:
     // the windowed player prints and exits at `--exit-after` with the

@@ -294,6 +294,7 @@ fn request(seq: u64) -> Request {
         audio: None,
         languages: Vec::new(),
         sign_in: None,
+        twitch: false,
         offer: false,
     }
 }
@@ -1233,7 +1234,10 @@ fn addresses_and_files_are_told_apart_when_opened() {
         ]
     );
     assert_eq!(
-        parsed.stream_options(None).quality.as_deref(),
+        parsed
+            .stream_options(&settings::Settings::default())
+            .quality
+            .as_deref(),
         Some("720p60")
     );
 }
@@ -1244,18 +1248,25 @@ fn addresses_and_files_are_told_apart_when_opened() {
 #[test]
 fn the_sign_in_is_the_command_lines_else_the_remembered_one() {
     let remembered = signin::SignIn::browser("firefox:/home/me/.config/mozilla/firefox").ok();
+    let saved = settings::Settings {
+        sign_in: remembered.clone(),
+        twitch: Some("Somebody".into()),
+        ..settings::Settings::default()
+    };
     let plain = Args::try_parse_from(["parallax-player"]).unwrap();
-    assert_eq!(plain.stream_options(remembered.clone()).sign_in, remembered);
+    assert_eq!(plain.stream_options(&saved).sign_in, remembered);
+    assert!(plain.stream_options(&saved).twitch);
+    assert!(!plain.stream_options(&settings::Settings::default()).twitch);
 
     let flagged =
         Args::try_parse_from(["parallax-player", "--cookies-from-browser", "chromium"]).unwrap();
     assert_eq!(
-        flagged.stream_options(remembered.clone()).sign_in,
+        flagged.stream_options(&saved).sign_in,
         signin::SignIn::browser("chromium").ok()
     );
     let file = Args::try_parse_from(["parallax-player", "--cookies", "/tmp/c.txt"]).unwrap();
     assert_eq!(
-        file.stream_options(remembered).sign_in,
+        file.stream_options(&saved).sign_in,
         signin::SignIn::cookies("/tmp/c.txt".into()).ok()
     );
 
@@ -1339,6 +1350,110 @@ fn a_sign_in_chosen_in_the_panel_is_what_streams_are_opened_as() {
         player.accounts.youtube,
         accounts::Check::SignedIn,
         "not asked again"
+    );
+}
+
+/// Twitch (#507): signing in needs a browser chosen; what it found is
+/// remembered and what streams are asked with; an answer overtaken by
+/// another ask is dropped; signing out is at once.
+#[test]
+fn signing_in_to_twitch_is_remembered_and_used() {
+    let mut player = idle_player();
+    let _ = player.update(Message::TwitchSignIn);
+    assert!(
+        matches!(&player.accounts.twitch, accounts::Work::Failed(why) if why.contains("choose")),
+        "{:?}",
+        player.accounts.twitch
+    );
+
+    player.stream.sign_in = signin::SignIn::browser("firefox").ok();
+    let _ = player.update(Message::TwitchSignIn);
+    assert_eq!(player.accounts.twitch, accounts::Work::Busy);
+    let first = player.accounts.twitch_asks;
+    let viewer = twitch::Viewer {
+        login: "somebody".into(),
+        display_name: "Somebody".into(),
+    };
+    // Asked again before the first answer came: the first is stale.
+    let _ = player.update(Message::TwitchSignIn);
+    let _ = player.update(Message::TwitchSignedIn(first, Err("stale".into())));
+    assert_eq!(player.accounts.twitch, accounts::Work::Busy);
+    let _ = player.update(Message::TwitchSignedIn(
+        player.accounts.twitch_asks,
+        Ok(viewer),
+    ));
+    assert_eq!(player.twitch.as_deref(), Some("Somebody"));
+    assert!(player.stream.twitch);
+    assert_eq!(player.settings().twitch.as_deref(), Some("Somebody"));
+    assert_eq!(player.accounts.twitch, accounts::Work::Idle);
+
+    player
+        .playlist
+        .extend([Location::Url("https://twitch.tv/somebody".into())]);
+    let _ = player.update(Message::PlayIndex(0));
+    match &player.stage {
+        Stage::Probing(request) => assert!(request.twitch),
+        other => panic!("not probing: {other:?}"),
+    }
+
+    // Signed out here at once; the keyring would not forget the session,
+    // and that is offered again — then forgotten.
+    let _ = player.update(Message::TwitchSignOut);
+    assert_eq!(player.twitch, None);
+    assert!(!player.stream.twitch);
+    assert_eq!(player.settings().twitch, None);
+    let _ = player.update(Message::TwitchSignedOut(
+        player.accounts.twitch_asks,
+        Err("the keyring did not answer within 150 s".into()),
+    ));
+    assert!(
+        matches!(&player.accounts.twitch, accounts::Work::LeftBehind(why) if why.contains("150 s")),
+        "{:?}",
+        player.accounts.twitch
+    );
+    assert_eq!(player.twitch, None, "still signed out here");
+    let _ = player.update(Message::TwitchSignOut);
+    assert_eq!(player.accounts.twitch, accounts::Work::Busy);
+    let _ = player.update(Message::TwitchSignedOut(
+        player.accounts.twitch_asks,
+        Ok(()),
+    ));
+    assert_eq!(player.accounts.twitch, accounts::Work::Idle);
+}
+
+/// The Twitch line's buttons (#507): signed in, the notices' "sign in again
+/// under Accounts" has a button to press, beside Sign out.
+#[test]
+fn signed_in_to_twitch_the_panel_offers_to_sign_in_again() {
+    let labels = |twitch: Option<&str>, work: accounts::Work, sign_in: Option<signin::SignIn>| {
+        ui::panels::twitch_buttons(&twitch.map(str::to_string), &work, &sign_in)
+            .into_iter()
+            .map(|(label, message)| (label, message.is_some()))
+            .collect::<Vec<_>>()
+    };
+    let firefox = Some(signin::SignIn::Browser("firefox".into()));
+    assert_eq!(
+        labels(Some("Somebody"), accounts::Work::Idle, firefox.clone()),
+        [
+            ("Sign in again".to_string(), true),
+            ("Sign out".to_string(), true)
+        ]
+    );
+    assert_eq!(
+        labels(Some("Somebody"), accounts::Work::Idle, None),
+        [("Sign out".to_string(), true)]
+    );
+    assert_eq!(
+        labels(
+            None,
+            accounts::Work::LeftBehind("x".into()),
+            firefox.clone()
+        ),
+        [("Forget it".to_string(), true)]
+    );
+    assert_eq!(
+        labels(None, accounts::Work::Idle, None),
+        [("Sign in".to_string(), false)]
     );
 }
 
@@ -2089,6 +2204,7 @@ async fn a_stream_is_called_what_its_service_calls_it() {
     assert!(plain.chapters.is_empty(), "the fixture has none of its own");
     let mut fresh = engine::SourceDescription {
         about: about.clone(),
+        notices: Vec::new(),
         ..plain.clone()
     };
     let entry = player.playlist.current_entry_mut().unwrap();
@@ -2157,6 +2273,7 @@ fn remembered_settings_apply_and_the_command_line_wins() {
         repeat: playlist::Repeat::All,
         window: Some((900.0, 600.0)),
         sign_in: signin::SignIn::browser("firefox").ok(),
+        twitch: Some("Somebody".into()),
     };
     let args = Args::try_parse_from(["parallax-player"]).unwrap();
     let (player, _) = Player::boot(args, Some(saved.clone()));

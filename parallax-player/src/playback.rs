@@ -71,6 +71,7 @@ impl Player {
             audio,
             languages: self.stream.languages.clone(),
             sign_in: self.stream.sign_in.clone(),
+            twitch: self.stream.twitch,
             offer,
         };
         self.status = format!("opening {}…", request.location.label());
@@ -180,6 +181,9 @@ impl Player {
                 }
                 if let Some(why) = &engine.audio_problem {
                     self.note(Level::Warning, format!("No sound: {why}"));
+                }
+                for notice in std::mem::take(&mut engine.source.notices) {
+                    self.note(Level::Warning, notice);
                 }
                 self.apply_volume_to(&engine);
                 self.engine = Some(engine);

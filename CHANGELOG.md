@@ -10,6 +10,21 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: sign in to Twitch
+
+- **Player**: ☰ → Accounts… → **Sign in** signs in to Twitch as the
+  browser chosen there is (#507): the session's `auth-token` cookie is read
+  out of the browser through yt-dlp (a jar in a 0700 directory under
+  `$XDG_RUNTIME_DIR`, removed before the read returns, and a `file://`
+  address yt-dlp refuses, so nothing is fetched) or out of the chosen
+  `cookies.txt`, checked with Twitch (`currentUser`), and kept in the
+  desktop's keyring through the Secret Service — over the zbus the player
+  already has, `secret.rs`. Each Twitch address is then asked for with
+  `Authorization: OAuth …`, read from the keyring as it is opened; a
+  session Twitch refuses (401) falls back to a guest's, with a notice. The
+  settings file remembers only the name (`twitch=`). The Flatpak gains
+  `--talk-name=org.freedesktop.secrets`.
+
 ### Added: sign in to YouTube through a browser, chosen in the player
 
 - **Player**: ☰ → **Accounts…** chooses the browser whose YouTube session

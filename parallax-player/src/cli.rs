@@ -194,12 +194,10 @@ impl Args {
             .or_else(|| self.cookies.clone())
     }
 
-    /// What to ask of a stream: the command line's choices, and `remembered`
-    /// as the sign-in when the command line gives none.
-    pub(super) fn stream_options(
-        &self,
-        remembered: Option<signin::SignIn>,
-    ) -> stream::StreamOptions {
+    /// What to ask of a stream: the command line's choices, and the
+    /// sign-ins `saved` remembers — the browser when the command line gives
+    /// none, and whether Twitch is signed in to.
+    pub(super) fn stream_options(&self, saved: &settings::Settings) -> stream::StreamOptions {
         stream::StreamOptions {
             quality: self.quality.clone(),
             low_latency: self.low_latency,
@@ -211,7 +209,8 @@ impl Args {
             } else {
                 self.audio_lang.clone()
             },
-            sign_in: self.sign_in().or(remembered),
+            sign_in: self.sign_in().or_else(|| saved.sign_in.clone()),
+            twitch: saved.twitch.is_some(),
         }
     }
 }
@@ -245,12 +244,13 @@ pub(super) fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilte
 }
 
 /// `--resolve`: a twitch.tv or YouTube address in, its playlist URL out,
-/// asked as `sign_in`.
+/// asked as the viewer `stream` says is signed in.
 pub(super) fn resolve(
     address: &str,
     low_latency: bool,
-    sign_in: Option<signin::SignIn>,
+    stream: &stream::StreamOptions,
 ) -> anyhow::Result<()> {
+    let sign_in = stream.sign_in.clone();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -271,7 +271,20 @@ pub(super) fn resolve(
     };
     let resolved = runtime.block_on(async {
         let client = parallax::elements::HttpClient::shared()?;
-        let resolver = twitch::Resolver::new(client).low_latency(low_latency);
+        // As a probe does: a keyring that cannot be read is said, and Twitch
+        // asked as a guest. A clip is always asked for as a guest, as
+        // playback asks for one.
+        let token = if stream.twitch && !matches!(target, twitch::Target::Clip(_)) {
+            signin::kept_twitch_token().await.unwrap_or_else(|why| {
+                tracing::warn!("could not read the keyring, asking as a guest: {why}");
+                None
+            })
+        } else {
+            None
+        };
+        let resolver = twitch::Resolver::new(client)
+            .low_latency(low_latency)
+            .with_token(token);
         let resolved = resolver.resolve(&target).await?;
         // A diagnostic should not hand over an address that is about to
         // refuse: ask the playlist server too, and say what it says. Not

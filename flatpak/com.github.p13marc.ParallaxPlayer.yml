@@ -36,13 +36,18 @@ finish-args:
   # keeps them in ~/.config/mozilla/firefox. A Flatpak browser's, under
   # ~/.var/app, stays out of reach whatever this says. Chrome and the
   # browsers built on it lock theirs with the desktop's keyring, which the
-  # bundled yt-dlp opens only through Python's secretstorage (absent here)
-  # and the keyring's bus name (not granted), so the panel offers Firefox
-  # alone; whether to grant both is the Flathub work's call (#319).
+  # bundled yt-dlp opens only through Python's secretstorage — absent here,
+  # even with the keyring's bus name granted below for the player's own
+  # Twitch session — so the panel offers Firefox alone; whether to bundle
+  # it is the Flathub work's call (#319).
   - --filesystem=home
   # A startup failure is a desktop notification, not only a line on a stderr
   # nobody reads when the player is launched from the dock (#317).
   - --talk-name=org.freedesktop.Notifications
+  # The desktop's keyring (#507): where the Twitch sign-in's session is kept.
+  # Not the libsecret portal — that hands an app a key to encrypt a file of
+  # its own with, and the session would then live in the sandbox's data.
+  - --talk-name=org.freedesktop.secrets
   # The desktop's media controls (MPRIS, #318): the well-known name, and the
   # per-process names beneath it a second window takes.
   - --own-name=org.mpris.MediaPlayer2.ParallaxPlayer

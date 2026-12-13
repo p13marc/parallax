@@ -22,6 +22,7 @@ mod mpris;
 mod playlist;
 mod rebuffer;
 mod recent;
+mod secret;
 mod settings;
 mod sidecar;
 mod signin;
@@ -196,6 +197,8 @@ struct Request {
     languages: Vec<String>,
     /// Whose session the service is asked as (#506).
     sign_in: Option<signin::SignIn>,
+    /// Signed in to Twitch: ask with the keyring's session (#507).
+    twitch: bool,
     /// Whether to offer to resume where the file was left last time.
     ///
     /// Only when the user chose this file: an auto-advance or a rebuild for
@@ -370,6 +373,7 @@ fn probe(request: Request) -> Task<Message> {
         audio: request.audio.clone(),
         languages: request.languages.clone(),
         sign_in: request.sign_in.clone(),
+        twitch: request.twitch,
     };
     Task::perform(
         async move {
@@ -462,8 +466,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     if let Some(address) = &args.resolve {
-        let sign_in = args.sign_in().or_else(|| settings::load().sign_in);
-        return resolve(address, args.low_latency, sign_in);
+        let stream = args.stream_options(&settings::load());
+        return resolve(address, args.low_latency, &stream);
     }
 
     if args.headless {
@@ -673,6 +677,14 @@ enum Message {
     CheckSignIn,
     /// What check `.0` found: signed in, or why not.
     SignInChecked(u64, Result<(), String>),
+    /// Sign in to Twitch as the chosen browser is (#507).
+    TwitchSignIn,
+    /// Whom sign-in `.0` found, or why it did not work.
+    TwitchSignedIn(u64, Result<twitch::Viewer, String>),
+    /// Sign out of Twitch.
+    TwitchSignOut,
+    /// Whether sign-out `.0` made the keyring forget the session.
+    TwitchSignedOut(u64, Result<(), String>),
     /// Ask the desktop for files to play.
     OpenDialog,
     /// The desktop could not be asked, and why.
@@ -819,6 +831,9 @@ struct Player {
     /// The Accounts panel (#506): open or not, the browsers found, and what
     /// the last check said.
     accounts: accounts::Accounts,
+    /// Whom Twitch sees, by the name the site shows, when signed in to it
+    /// (#507). The session itself is the keyring's.
+    twitch: Option<String>,
     /// The address being typed into "Open Location…", while it is open.
     location_input: Option<String>,
     engine: Option<Engine>,
@@ -994,7 +1009,8 @@ impl Player {
         }
         let player = Self {
             options: args.options(),
-            stream: args.stream_options(saved.sign_in.clone()),
+            stream: args.stream_options(&saved),
+            twitch: saved.twitch.clone(),
             sign_in: saved.sign_in.clone(),
             accounts: accounts::Accounts::default(),
             location_input: None,
@@ -1123,6 +1139,7 @@ impl Player {
             repeat: self.playlist.repeat,
             window: self.windowed_size.map(|s| (s.width, s.height)),
             sign_in: self.sign_in.clone(),
+            twitch: self.twitch.clone(),
         }
     }
 
@@ -1968,6 +1985,16 @@ impl Player {
                 self.sign_in_checked(serial, result);
                 Task::none()
             }
+            Message::TwitchSignIn => self.sign_in_to_twitch(),
+            Message::TwitchSignedIn(serial, result) => {
+                self.twitch_signed_in(serial, result);
+                Task::none()
+            }
+            Message::TwitchSignOut => self.sign_out_of_twitch(),
+            Message::TwitchSignedOut(serial, result) => {
+                self.twitch_signed_out(serial, result);
+                Task::none()
+            }
             Message::SeekBy(secs) => {
                 self.activity();
                 self.seek_relative(secs);
@@ -2593,5 +2620,7 @@ fn controls_visible(playing: bool, paused: bool, idle: Duration) -> bool {
     !playing || paused || idle < CONTROLS_LINGER
 }
 
+#[cfg(test)]
+mod test_bus;
 #[cfg(test)]
 mod tests;

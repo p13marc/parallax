@@ -41,6 +41,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
@@ -299,6 +300,9 @@ pub struct Resolver {
     timeout: Duration,
     /// Whose session yt-dlp brings (#506): `None` is nobody's.
     sign_in: Option<SignIn>,
+    /// Where a cookie jar goes (#507): `$XDG_RUNTIME_DIR` when `None`, which
+    /// is every run but a test's.
+    runtime_dir: Option<PathBuf>,
 }
 
 impl Default for Resolver {
@@ -321,6 +325,7 @@ impl Resolver {
             // several seconds on a good day.
             timeout: Duration::from_secs(60),
             sign_in: None,
+            runtime_dir: None,
         }
     }
 
@@ -335,6 +340,13 @@ impl Resolver {
     #[cfg(test)]
     fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Put cookie jars in `dir`: a test's own, which needs no login session.
+    #[cfg(test)]
+    fn with_runtime_dir(mut self, dir: &Path) -> Self {
+        self.runtime_dir = Some(dir.to_path_buf());
         self
     }
 
@@ -453,6 +465,132 @@ impl Resolver {
                     .map_err(|e| parallax::error::Error::Element(e.to_string()))
             })
         })
+    }
+}
+
+impl Resolver {
+    /// The cookie `name` that the browser `browser` (as
+    /// `--cookies-from-browser` takes it) keeps for `domain` or a subdomain
+    /// of it (#507), read through yt-dlp: it writes the browser's cookies
+    /// to a jar, and is then refused the address it is given —
+    /// `file:///dev/null`, file addresses being off by default — so it asks
+    /// the network nothing. Its configuration is not read: nothing in it
+    /// has a say here. The jar is in a directory only this user may enter,
+    /// under `$XDG_RUNTIME_DIR` (memory, not disk), and is gone before this
+    /// returns, however it returns.
+    pub async fn browser_cookie(
+        &self,
+        browser: &str,
+        domain: &str,
+        name: &str,
+    ) -> Result<Option<String>, YoutubeError> {
+        let scratch = match &self.runtime_dir {
+            Some(dir) => Scratch::in_dir(dir),
+            None => Scratch::new(),
+        }
+        .map_err(|e| YoutubeError::Failed(e.to_string()))?;
+        let jar = scratch.0.join("cookies.txt");
+        let child = tokio::process::Command::new(&self.program)
+            .args([
+                "--ignore-config",
+                "--simulate",
+                "--cookies-from-browser",
+                browser,
+            ])
+            .arg("--cookies")
+            .arg(&jar)
+            .args(["--", "file:///dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    YoutubeError::Missing(self.program.to_string_lossy().into_owned())
+                }
+                _ => YoutubeError::Failed(e.to_string()),
+            })?;
+        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
+            .await
+            .map_err(|_| YoutubeError::TimedOut(self.timeout))?
+            .map_err(|e| YoutubeError::Failed(e.to_string()))?;
+        // It exits refusing the address either way; the jar is the answer.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match tokio::fs::read_to_string(&jar).await {
+            Ok(text) => match crate::signin::cookie_in(&text, domain, name, SystemTime::now()) {
+                Some(cookie) => Ok(Some(cookie)),
+                // yt-dlp writes the jar even when the keyring would not open
+                // and it decrypted nothing: then that is why, not "not
+                // signed in there".
+                None => match keyring_failure(&stderr) {
+                    Some(said) => Err(YoutubeError::Keyring(said)),
+                    None => Ok(None),
+                },
+            },
+            Err(_) => Err(refusal(&stderr, &output.status.to_string())),
+        }
+    }
+}
+
+/// A directory of this process's own under `$XDG_RUNTIME_DIR`, only this
+/// user may enter, removed when dropped. Never anywhere else: the jar yt-dlp
+/// writes into it holds every cookie the browser has, and the runtime
+/// directory is memory, gone at logout — a disk temporary directory is not.
+struct Scratch(PathBuf);
+
+/// What a scratch directory's name starts with; the process id follows.
+const SCRATCH_PREFIX: &str = "parallax-player-cookies-";
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|dir| !dir.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::other(
+                    "$XDG_RUNTIME_DIR is not set, and the browser's cookies are never \
+                     written to disk; use a cookies.txt instead",
+                )
+            })?;
+        Self::in_dir(Path::new(&base))
+    }
+
+    /// One under `base`, after removing those a process that is gone left
+    /// behind — killed while yt-dlp was out, a drop never ran.
+    fn in_dir(base: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        for entry in std::fs::read_dir(base)?.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(SCRATCH_PREFIX))
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|pid| pid.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if !Path::new("/proc").join(pid.to_string()).exists() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let dir = base.join(format!(
+            "{SCRATCH_PREFIX}{}-{}",
+            std::process::id(),
+            since.as_nanos()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!("could not remove {}: {e}", self.0.display());
+        }
     }
 }
 
@@ -1003,6 +1141,61 @@ mod tests {
     /// cookies (2026-12-13): the subscriptions extractor names no id.
     const SIGNED_OUT_SUBSCRIPTIONS: &str = "ERROR: [youtube:subscriptions] Login details are needed to download this content. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies";
 
+    /// The jar's directory (#507): its own, only its user's, gone when
+    /// dropped; and what a killed process left is removed — not what a
+    /// running one holds, nor anything else in the runtime directory.
+    #[test]
+    fn a_scratch_directory_clears_what_the_dead_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        // Above any pid Linux hands out (its limit is 2^22).
+        let dead = base.path().join(format!("{SCRATCH_PREFIX}999999999-1"));
+        let alive = base
+            .path()
+            .join(format!("{SCRATCH_PREFIX}{}-1", std::process::id()));
+        let other = base.path().join("something-else");
+        for dir in [&dead, &alive, &other] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("cookies.txt"), "x").unwrap();
+        }
+        let scratch = Scratch::in_dir(base.path()).unwrap();
+        assert!(!dead.exists(), "a dead process's jar is removed");
+        assert!(alive.exists() && other.exists());
+        let mode = std::fs::metadata(&scratch.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let made = scratch.0.clone();
+        drop(scratch);
+        assert!(!made.exists());
+    }
+
+    /// A browser's cookie, read through the jar yt-dlp writes (#507): there,
+    /// not there, and not there because the keyring would not open — which
+    /// is said as that, not as "not signed in".
+    #[tokio::test]
+    async fn a_browser_cookie_is_read_from_the_jar_yt_dlp_writes() {
+        let runtime = tempfile::tempdir().unwrap();
+        let resolver =
+            Resolver::with_program(&stand_ins().jar_writer).with_runtime_dir(runtime.path());
+        let cookie = |browser: &'static str| {
+            let resolver = &resolver;
+            async move {
+                resolver
+                    .browser_cookie(browser, "twitch.tv", "auth-token")
+                    .await
+            }
+        };
+        assert_eq!(
+            cookie("firefox:signedin").await.unwrap().as_deref(),
+            Some("sess10n")
+        );
+        assert_eq!(cookie("firefox:nobody").await.unwrap(), None);
+        let locked = cookie("chrome:locked").await.unwrap_err();
+        assert!(matches!(locked, YoutubeError::Keyring(_)), "{locked:?}");
+        assert!(locked.to_string().contains("secretstorage"), "{locked}");
+        // However it answered, no jar is left behind.
+        assert_eq!(std::fs::read_dir(runtime.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn the_program_is_yt_dlp_unless_it_is_set() {
         assert_eq!(program_from(None), "yt-dlp");
@@ -1023,6 +1216,9 @@ mod tests {
         /// with and without a sign-in (#506).
         recorder: PathBuf,
         log: PathBuf,
+        /// Writes a cookie jar as yt-dlp does (#507): the browser named
+        /// says what is in it.
+        jar_writer: PathBuf,
     }
 
     /// The stand-ins, written once and together, before any test runs
@@ -1114,11 +1310,32 @@ esac
             )
             .unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let jar_writer = dir.path().join("yt-dlp-jar");
+            std::fs::write(
+                &jar_writer,
+                r#"#!/bin/sh
+[ "$1 $2 $3 $5 $7 $8" = "--ignore-config --simulate --cookies-from-browser --cookies -- file:///dev/null" ] \
+    || { echo "ERROR: asked as: $*" >&2; exit 2; }
+printf '# Netscape HTTP Cookie File\n' > "$6"
+case "$4" in
+    *signedin) printf '.twitch.tv\tTRUE\t/\tTRUE\t0\tauth-token\tsess10n\n' >> "$6" ;;
+    *locked)
+        echo "ERROR: secretstorage not available as the \`secretstorage\` module is not installed. Please install by running \`python3 -m pip install secretstorage\`" >&2
+        echo "WARNING: cannot decrypt v11 cookies: no key found" >&2 ;;
+esac
+echo "ERROR: [generic] file:///dev/null: Unsupported URL" >&2
+exit 1
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&jar_writer, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
             StandIns {
                 _dir: dir,
                 replay: script,
                 recorder,
                 log,
+                jar_writer,
             }
         })
     }

@@ -47,7 +47,7 @@ use crate::engine::{
     About, AudioCodecKind, AudioStream, Quality, SourceDescription, VideoCodecKind, VideoStream,
 };
 use crate::location::Location;
-use crate::signin::SignIn;
+use crate::signin::{self, SignIn};
 use crate::{twitch, youtube};
 
 /// How much of a stream is read to find out what is in it.
@@ -210,6 +210,7 @@ impl Head {
             tracks: Vec::new(),
             chapters: Vec::new(),
             about: About::default(),
+            notices: Vec::new(),
         }
     }
 }
@@ -294,6 +295,9 @@ pub struct StreamOptions {
     /// Whose session a service is asked as (#506): a browser's, or a
     /// `cookies.txt`'s. `None` asks as nobody.
     pub sign_in: Option<SignIn>,
+    /// Signed in to Twitch (#507): a Twitch address is asked for with the
+    /// session the keyring keeps.
+    pub twitch: bool,
 }
 
 impl StreamOptions {
@@ -386,8 +390,42 @@ pub(crate) async fn probe_url(
         );
     }
     let client = HttpClient::shared()?;
-    let service = Service::of(url, client.clone(), options);
-    probe_through(url, client, options, service).await
+    // Signed in to Twitch, its session is asked of the keyring now, for
+    // this address: it lives nowhere else, not even in this process
+    // between streams. Asked on a reopen from the session too, which asks
+    // Twitch nothing — but the refresher it installs does, once the
+    // session's addresses expire. Never for a clip: a clip is public, asked
+    // for as a guest (`engine::probe_url` resolves one before this, and
+    // this keeps it so).
+    let mut notices = Vec::new();
+    let token = match twitch::Target::parse(url) {
+        Some(target) if options.twitch && !matches!(target, twitch::Target::Clip(_)) => {
+            match signin::kept_twitch_token().await {
+                Ok(Some(token)) => Some(token),
+                Ok(None) => {
+                    notices.push(
+                        "The keyring has no Twitch sign-in any more; this plays as a guest. Sign \
+                     in again under Accounts"
+                            .to_string(),
+                    );
+                    None
+                }
+                Err(why) => {
+                    notices.push(format!(
+                        "Could not read the Twitch sign-in from the keyring ({why}); this plays as \
+                     a guest"
+                    ));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let service = Service::of(url, client.clone(), options, token);
+    let (source, mut description) = probe_through(url, client, options, service).await?;
+    notices.append(&mut description.notices);
+    description.notices = notices;
+    Ok((source, description))
 }
 
 /// [`probe_url`] past choosing the service: what a test enters with a
@@ -433,12 +471,13 @@ pub(crate) async fn probe_through(
     };
     // Opened again from the session, the service was not asked, and has
     // said nothing: the player keeps what it said the first time.
-    let (src, about) = match again {
-        Some(src) => (src, About::default()),
+    let (src, about, notices) = match again {
+        Some(src) => (src, About::default(), Vec::new()),
         None => open_anew(url, &location, config, options, service.as_ref()).await?,
     };
     let (source, mut description) = head_of(src, location).await?;
     description.about = about;
+    description.notices = notices;
     Ok((source, description))
 }
 
@@ -504,9 +543,18 @@ pub(crate) enum Service {
 }
 
 impl Service {
-    fn of(url: &str, client: HttpClient, options: &StreamOptions) -> Option<Self> {
+    /// The service `url` is a page of, asked as the viewer: with `token`
+    /// for Twitch (#507), with the sign-in for YouTube (#506).
+    fn of(
+        url: &str,
+        client: HttpClient,
+        options: &StreamOptions,
+        token: Option<twitch::AuthToken>,
+    ) -> Option<Self> {
         if let Some(target) = twitch::Target::parse(url) {
-            let resolver = twitch::Resolver::new(client).low_latency(options.low_latency);
+            let resolver = twitch::Resolver::new(client)
+                .low_latency(options.low_latency)
+                .with_token(token);
             return Some(Self::Twitch(target, resolver));
         }
         youtube::Target::parse(url).map(|target| {
@@ -550,10 +598,30 @@ impl Service {
                 for quality in &resolved.restricted_qualities {
                     tracing::info!("{quality} needs a subscription and will not be offered");
                 }
+                let notices = resolved
+                    .played_as_guest
+                    .iter()
+                    .map(|why| match why {
+                        twitch::TwitchError::SignInRefused(why) => format!(
+                            "Twitch did not accept the sign-in ({why}), so this plays as a \
+                             guest. Sign in to twitch.tv in the browser again, then under \
+                             Accounts"
+                        ),
+                        // Signing in again cannot answer this one.
+                        twitch::TwitchError::IntegrityRequired => "Twitch asks a signed-in \
+                             viewer for a browser integrity check, which only a web browser \
+                             can pass, so this plays as a guest"
+                            .to_string(),
+                        why => format!(
+                            "Twitch would not take the sign-in ({why}), so this plays as a guest"
+                        ),
+                    })
+                    .collect();
                 Ok(Opening {
                     url: resolved.playlist_url,
                     from_start: false,
                     language: None,
+                    notices,
                     about: About {
                         title: resolved.about.title,
                         by: Some(resolved.about.channel).filter(|name| !name.is_empty()),
@@ -576,6 +644,7 @@ impl Service {
                     from_start: resolved.plays_from_start(),
                     language: resolved.language,
                     url: resolved.playlist_url,
+                    notices: Vec::new(),
                     about: About {
                         title: Some(resolved.title).filter(|title| !title.is_empty()),
                         by: resolved.channel.filter(|channel| !channel.is_empty()),
@@ -608,6 +677,8 @@ struct Opening {
     language: Option<String>,
     /// Its title and whose it is (#502).
     about: About,
+    /// What the viewer should hear about the opening (#507).
+    notices: Vec<String>,
 }
 
 impl Opening {
@@ -625,7 +696,7 @@ async fn open_anew(
     config: HlsSrcConfig,
     options: &StreamOptions,
     service: Option<&Service>,
-) -> anyhow::Result<(HlsSrc, About)> {
+) -> anyhow::Result<(HlsSrc, About, Vec<String>)> {
     let resolved = match service {
         Some(service) => Some(service.resolve().await?),
         None => None,
@@ -643,10 +714,12 @@ async fn open_anew(
     let config = config.with_audio(options.audio_select(original));
 
     match HlsSrc::open(address, config).await {
-        Ok(src) => Ok((
-            src,
-            resolved.map(|opening| opening.about).unwrap_or_default(),
-        )),
+        Ok(src) => {
+            let (about, notices) = resolved
+                .map(|opening| (opening.about, opening.notices))
+                .unwrap_or_default();
+            Ok((src, about, notices))
+        }
         Err(e) => {
             // The service said this would play and the playlist server
             // says otherwise: ask it why, in its own terms.
@@ -713,6 +786,7 @@ async fn head_of(
                 tracks: Vec::new(),
                 chapters: Vec::new(),
                 about: About::default(),
+                notices: Vec::new(),
             };
             (taken, description)
         }
@@ -1205,17 +1279,40 @@ pub(crate) mod fixture {
                         }
                     }
                     let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    // Asked as a signed-in viewer (#507), it is first looked
+                    // up as `<path> as <token>`, and as `401 <path> as
+                    // <token>` for a sign-in the server refuses; `401
+                    // <path>` is refused to anyone, guest or not.
+                    let token = text.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("authorization")
+                            .then(|| value.trim().strip_prefix("OAuth ").map(str::to_string))?
+                    });
+                    let (refused, signed) = {
+                        let site = site.lock().unwrap();
+                        let anyone = site.get(&format!("401 {path}")).cloned();
+                        match &token {
+                            Some(token) => (
+                                site.get(&format!("401 {path} as {token}"))
+                                    .cloned()
+                                    .or(anyone),
+                                site.get(&format!("{path} as {token}")).cloned(),
+                            ),
+                            None => (anyone, None),
+                        }
+                    };
                     // Served by its whole path, else without its query: an
                     // address a resolver signs is still the same file.
-                    let body = {
+                    let body = signed.or_else(|| {
                         let site = site.lock().unwrap();
                         site.get(&path)
                             .or_else(|| site.get(path.split('?').next().unwrap_or_default()))
                             .cloned()
-                    };
-                    let (status, body) = match body {
-                        Some(body) => ("200 OK", body),
-                        None => {
+                    });
+                    let (status, body) = match (refused, body) {
+                        (Some(body), _) => ("401 Unauthorized", body),
+                        (None, Some(body)) => ("200 OK", body),
+                        (None, None) => {
                             // What was asked for and is not there is kept, so
                             // a test can say that something was never asked for.
                             site.lock().unwrap().insert(missed(&path), Vec::new());
@@ -1336,6 +1433,26 @@ pub(crate) mod tests {
                 "streamPlaybackAccessToken": {"value": claims.to_string(), "signature": "0123"},
             }});
             files.insert("/gql".into(), answer.to_string().into_bytes());
+            // Signed in (#507), the same answer under the viewer's own
+            // title, so a test can tell whose it got; and a session Twitch
+            // no longer takes, refused as it refuses one.
+            let mut signed = answer.clone();
+            signed["data"]["user"]["stream"]["title"] = "Asked as the viewer".into();
+            files.insert(
+                "/gql as goodtoken0123".into(),
+                signed.to_string().into_bytes(),
+            );
+            files.insert(
+                "401 /gql as expiredtoken".into(),
+                br#"{"error":"Unauthorized","status":401,"message":"The \"Authorization\" token is invalid."}"#
+                    .to_vec(),
+            );
+            // An integrity check asked of signed-in viewers only.
+            files.insert(
+                "401 /gql as wantsintegrity".into(),
+                br#"{"error":"Unauthorized","status":401,"message":"Client-Integrity token is missing"}"#
+                    .to_vec(),
+            );
         }
         let addr = fixture::serve(site).await;
         let client = HttpClient::shared().unwrap();
@@ -1345,7 +1462,7 @@ pub(crate) mod tests {
 
         let (_, description) = probe_through(
             "https://twitch.tv/pgl",
-            client,
+            client.clone(),
             &StreamOptions::default(),
             Some(service),
         )
@@ -1361,6 +1478,164 @@ pub(crate) mod tests {
         assert_eq!(
             description.location,
             Location::Url("https://twitch.tv/pgl".into())
+        );
+        assert!(description.notices.is_empty());
+
+        // Signed in, the request carries the session and the answer is the
+        // viewer's; refused, the stream is asked for again as a guest, and
+        // the viewer is told.
+        let signed_in = |token: &str| {
+            let resolver = twitch::Resolver::new(client.clone())
+                .with_endpoints(format!("http://{addr}/gql"), format!("http://{addr}"))
+                .with_token(twitch::AuthToken::new(token));
+            Some(Service::Twitch(
+                twitch::Target::Channel("pgl".into()),
+                resolver,
+            ))
+        };
+        let options = StreamOptions::default();
+        let (_, description) = probe_through(
+            "https://twitch.tv/pgl",
+            client.clone(),
+            &options,
+            signed_in("goodtoken0123"),
+        )
+        .await
+        .expect("the stream opens");
+        assert_eq!(
+            description.about.title.as_deref(),
+            Some("Asked as the viewer")
+        );
+        assert!(description.notices.is_empty());
+        let (_, description) = probe_through(
+            "https://twitch.tv/pgl",
+            client.clone(),
+            &options,
+            signed_in("expiredtoken"),
+        )
+        .await
+        .expect("the stream opens anyway");
+        assert_eq!(description.about.title.as_deref(), Some("Grand Final"));
+        assert_eq!(description.notices.len(), 1, "{:?}", description.notices);
+        assert!(
+            description.notices[0].contains("did not accept the sign-in"),
+            "{:?}",
+            description.notices
+        );
+        // Asked for an integrity check signed in, it plays as a guest too,
+        // and the notice does not send the viewer to sign in again.
+        let (_, description) = probe_through(
+            "https://twitch.tv/pgl",
+            client.clone(),
+            &options,
+            signed_in("wantsintegrity"),
+        )
+        .await
+        .expect("the stream opens as a guest");
+        assert_eq!(description.about.title.as_deref(), Some("Grand Final"));
+        assert_eq!(description.notices.len(), 1, "{:?}", description.notices);
+        let notice = &description.notices[0];
+        assert!(notice.contains("integrity check"), "{notice}");
+        assert!(!notice.contains("Sign in"), "{notice}");
+    }
+
+    /// Who Twitch sees (#507): the viewer a session belongs to, nobody
+    /// without one, and a session it no longer takes said as that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn twitch_says_whose_session_it_is() {
+        let site = fixture::Site::default();
+        {
+            let mut files = site.lock().unwrap();
+            files.insert(
+                "/gql as goodtoken0123".into(),
+                br#"{"data":{"currentUser":{"login":"somebody","displayName":"Somebody"}}}"#
+                    .to_vec(),
+            );
+            files.insert("/gql".into(), br#"{"data":{"currentUser":null}}"#.to_vec());
+            files.insert(
+                "401 /gql as wantsintegrity".into(),
+                br#"{"error":"Unauthorized","status":401,"message":"Client-Integrity token is missing"}"#
+                    .to_vec(),
+            );
+            // A display name the settings could not keep is the login.
+            files.insert(
+                "/gql as blankname0123".into(),
+                br#"{"data":{"currentUser":{"login":"somebody","displayName":"  \n "}}}"#.to_vec(),
+            );
+            files.insert(
+                "401 /gql as expiredtoken".into(),
+                br#"{"error":"Unauthorized","status":401,"message":"The \"Authorization\" token is invalid."}"#
+                    .to_vec(),
+            );
+        }
+        let addr = fixture::serve(site).await;
+        let resolver = |token: Option<&str>| {
+            twitch::Resolver::new(HttpClient::shared().unwrap())
+                .with_endpoints(format!("http://{addr}/gql"), format!("http://{addr}"))
+                .with_token(token.and_then(twitch::AuthToken::new))
+        };
+        assert_eq!(
+            resolver(Some("goodtoken0123")).viewer().await,
+            Ok(twitch::Viewer {
+                login: "somebody".into(),
+                display_name: "Somebody".into(),
+            })
+        );
+        assert_eq!(
+            resolver(None).viewer().await,
+            Err(twitch::TwitchError::NotSignedIn)
+        );
+        assert_eq!(
+            resolver(Some("wantsintegrity")).viewer().await,
+            Err(twitch::TwitchError::IntegrityRequired)
+        );
+        assert_eq!(
+            resolver(Some("blankname0123"))
+                .viewer()
+                .await
+                .map(|viewer| viewer.display_name),
+            Ok("somebody".into())
+        );
+        assert_eq!(
+            resolver(Some("expiredtoken")).viewer().await,
+            Err(twitch::TwitchError::SignInRefused(
+                "The \"Authorization\" token is invalid.".into()
+            ))
+        );
+    }
+
+    /// A 401 to a guest refused no sign-in (#507): it is Twitch's answer,
+    /// in its words — never "sign in again" to someone who never did.
+    #[tokio::test]
+    async fn a_guest_refused_is_not_told_to_sign_in_again() {
+        let site = fixture::Site::default();
+        site.lock().unwrap().insert(
+            "401 /gql".into(),
+            br#"{"error":"Unauthorized","status":401,"message":"Client-ID is not allowed"}"#
+                .to_vec(),
+        );
+        let addr = fixture::serve(site).await;
+        let resolver = twitch::Resolver::new(HttpClient::shared().unwrap())
+            .with_endpoints(format!("http://{addr}/gql"), format!("http://{addr}"));
+        for target in [
+            twitch::Target::Channel("pgl".into()),
+            twitch::Target::Clip("SomeSlug-abc".into()),
+        ] {
+            assert_eq!(
+                resolver.resolve(&target).await.map(drop),
+                Err(twitch::TwitchError::Api("Client-ID is not allowed".into())),
+                "{target:?}"
+            );
+        }
+        // Signed in, refused, and refused again as a guest: the guest's
+        // refusal is the one said.
+        let signed = resolver.with_token(twitch::AuthToken::new("expiredtoken"));
+        assert_eq!(
+            signed
+                .resolve(&twitch::Target::Channel("pgl".into()))
+                .await
+                .map(drop),
+            Err(twitch::TwitchError::Api("Client-ID is not allowed".into()))
         );
     }
 
@@ -2273,6 +2548,7 @@ pub(crate) mod tests {
     #[test]
     fn an_opening_names_a_start_only_when_the_service_knows_one() {
         let opening = |from_start| Opening {
+            notices: Vec::new(),
             url: "https://example.org/index.m3u8".into(),
             from_start,
             language: None,

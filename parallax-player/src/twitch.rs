@@ -223,13 +223,19 @@ pub enum TwitchError {
     NoSuchClip(String),
     /// Not available in this region; the service's own reason.
     GeoBlocked(String),
-    /// Needs a subscription or an account, and this player has neither.
+    /// Needs a subscription or an account that the viewer — signed in or
+    /// a guest — does not have.
     Restricted(String),
     /// The API wants a browser integrity token for this request.
     IntegrityRequired,
     /// The playlist server did not accept the token: it has expired, or it
     /// was never good.
     TokenRejected,
+    /// The API did not accept the viewer's sign-in (#507): it has expired,
+    /// or they signed out of twitch.tv. Twitch's reason.
+    SignInRefused(String),
+    /// Asked who is signed in, Twitch saw nobody.
+    NotSignedIn,
     /// The API answered with an error of its own.
     Api(String),
     /// The answer was not in the shape this was written against.
@@ -257,7 +263,8 @@ impl fmt::Display for TwitchError {
             }
             Self::Restricted(reason) => write!(
                 f,
-                "This stream is not open to everyone ({reason}), and this player does not sign in"
+                "This stream is not open to everyone ({reason}). Signed in to Twitch under \
+                 Accounts, it plays if your account may watch it"
             ),
             Self::IntegrityRequired => f.write_str(
                 "Twitch now asks for a browser integrity check before it hands out this stream, \
@@ -266,6 +273,14 @@ impl fmt::Display for TwitchError {
             Self::TokenRejected => {
                 f.write_str("Twitch did not accept the playback token — it may have expired")
             }
+            Self::SignInRefused(why) => write!(
+                f,
+                "Twitch did not accept the sign-in ({why}) — sign in to twitch.tv in the \
+                 browser again, then under Accounts"
+            ),
+            Self::NotSignedIn => f.write_str(
+                "The browser is not signed in to Twitch — sign in to twitch.tv in it first",
+            ),
             Self::Api(message) => write!(f, "Twitch answered with an error: {message}"),
             Self::Unexpected(what) => write!(
                 f,
@@ -296,6 +311,10 @@ pub struct Resolved {
     pub restricted_qualities: Vec<String>,
     /// A clip's files, best first, each signed (#504). Empty for a stream.
     pub clip_qualities: Vec<ClipQuality>,
+    /// The resolver had a sign-in and Twitch would not take it, so this was
+    /// asked for as a guest (#507): why — `SignInRefused` (with Twitch's
+    /// reason) or `IntegrityRequired` — for the viewer to hear.
+    pub played_as_guest: Option<TwitchError>,
 }
 
 /// One of a clip's files (#504).
@@ -358,6 +377,7 @@ impl fmt::Debug for Resolved {
             .field("expires", &self.expires)
             .field("restricted_qualities", &self.restricted_qualities)
             .field("clip_qualities", &self.clip_qualities)
+            .field("played_as_guest", &self.played_as_guest)
             .finish()
     }
 }
@@ -390,6 +410,42 @@ impl Broadcast {
     }
 }
 
+/// The viewer's Twitch session (#507): the `auth-token` cookie twitch.tv
+/// sets at sign-in, which its own web player sends as `Authorization:
+/// OAuth <token>`. A credential: `Debug` shows none of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthToken(String);
+
+impl AuthToken {
+    /// `text`, if it could be a token: 1–100 ASCII letters and digits (one
+    /// is 30 lower-case today). Checked because it goes into a header.
+    pub fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        ((1..=100).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .then(|| Self(text.to_string()))
+    }
+
+    /// The token itself, for the keyring.
+    pub fn secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AuthToken(…)")
+    }
+}
+
+/// Who Twitch sees signed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Viewer {
+    /// The name in their address: `twitch.tv/<login>`.
+    pub login: String,
+    /// What they are called on the site.
+    pub display_name: String,
+}
+
 /// Resolves Twitch addresses. Cheap to clone; clones share the HTTP client.
 #[derive(Clone)]
 pub struct Resolver {
@@ -398,6 +454,8 @@ pub struct Resolver {
     usher: String,
     timeout: Duration,
     low_latency: bool,
+    /// The viewer's session (#507), sent with every API request.
+    token: Option<AuthToken>,
 }
 
 impl Resolver {
@@ -409,7 +467,98 @@ impl Resolver {
             usher: USHER.to_string(),
             timeout: Duration::from_secs(10),
             low_latency: false,
+            token: None,
         }
+    }
+
+    /// Ask as the signed-in viewer (#507): the playback token is then
+    /// theirs, with what their account allows — a subscription's
+    /// qualities, Turbo's or a subscription's freedom from advertisements.
+    pub fn with_token(mut self, token: Option<AuthToken>) -> Self {
+        self.token = token;
+        self
+    }
+
+    /// Who Twitch sees with this resolver's sign-in.
+    pub async fn viewer(&self) -> Result<Viewer, TwitchError> {
+        let query = r#"{"query":"{ currentUser { login displayName } }"}"#;
+        let (status, body) = self.ask(query.to_string(), self.token.as_ref()).await?;
+        // Refused, whatever came with it: an edge's error page has no JSON
+        // to say so in.
+        if status == 401 {
+            let why = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|json| json["message"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "HTTP 401".into());
+            // As `read_token_response` reads one: signing in again in the
+            // browser cannot answer an integrity demand.
+            return Err(if why.to_ascii_lowercase().contains("integrity") {
+                TwitchError::IntegrityRequired
+            } else {
+                TwitchError::SignInRefused(why)
+            });
+        }
+        let json: Value = serde_json::from_str(&body)
+            .map_err(|_| TwitchError::Unexpected(format!("HTTP {status}, and not JSON")))?;
+        if let Some(message) = json.pointer("/errors/0/message").and_then(Value::as_str) {
+            return Err(TwitchError::Api(message.to_string()));
+        }
+        // A server's failure answers no question about the viewer: "not
+        // signed in" would send them to their browser for nothing.
+        if !(200..300).contains(&status) {
+            return Err(TwitchError::Unexpected(format!("HTTP {status}")));
+        }
+        let user = &json["data"]["currentUser"];
+        if user.is_null() {
+            return Err(TwitchError::NotSignedIn);
+        }
+        // One line of text, by the rule the settings keep a name by: a name
+        // they would drop shows as signed in now and signed out after a
+        // restart.
+        let one_line = crate::settings::one_line;
+        let login = user["login"]
+            .as_str()
+            .and_then(one_line)
+            .ok_or_else(|| TwitchError::Unexpected("a viewer with no login".into()))?;
+        let display_name = user["displayName"]
+            .as_str()
+            .and_then(one_line)
+            .unwrap_or_else(|| login.clone());
+        Ok(Viewer {
+            login,
+            display_name,
+        })
+    }
+
+    /// POST `body` to the API, as `token` if there is one; the status and
+    /// what came back.
+    async fn ask(
+        &self,
+        body: String,
+        token: Option<&AuthToken>,
+    ) -> Result<(u16, String), TwitchError> {
+        let mut request = self
+            .client
+            .post(&self.gql)
+            .header("Client-ID", CLIENT_ID)
+            .header("Content-Type", "text/plain;charset=UTF-8");
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("OAuth {}", token.0));
+        }
+        let response = request
+            .body(body)
+            .timeout(Some(self.timeout))
+            // A refusal comes with a body that says why; read it.
+            .accept_any_status()
+            .send()
+            .await
+            .map_err(|e| TwitchError::Network(e.to_string()))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| TwitchError::Network(e.to_string()))?;
+        Ok((status, body))
     }
 
     /// Ask for the low-latency playlist (#347): `fast_bread=true`, which is
@@ -434,26 +583,33 @@ impl Resolver {
         self
     }
 
-    /// Ask for a playback token and build the playlist URL it unlocks.
+    /// Ask for a playback token and build the playlist URL it unlocks —
+    /// as the viewer when signed in, and as a guest when Twitch will not
+    /// take the sign-in (said in [`Resolved::played_as_guest`]): an expired
+    /// session, or an integrity check asked of signed-in viewers only, is no
+    /// reason not to play what anyone may watch.
     pub async fn resolve(&self, target: &Target) -> Result<Resolved, TwitchError> {
-        let response = self
-            .client
-            .post(&self.gql)
-            .header("Client-ID", CLIENT_ID)
-            .header("Content-Type", "text/plain;charset=UTF-8")
-            .body(token_request(target))
-            .timeout(Some(self.timeout))
-            // A refusal comes with a body that says why; read it.
-            .accept_any_status()
-            .send()
-            .await
-            .map_err(|e| TwitchError::Network(e.to_string()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| TwitchError::Network(e.to_string()))?;
-        let token = read_token_response(target, status, &body)?;
+        // Asked as a guest, a 401 refused no sign-in, and must not tell the
+        // viewer to sign in again: it is Twitch's answer, in its words.
+        let as_guest = |answer: Result<Token, TwitchError>| match answer {
+            Err(TwitchError::SignInRefused(why)) => Err(TwitchError::Api(why)),
+            answer => answer,
+        };
+        let (status, body) = self.ask(token_request(target), self.token.as_ref()).await?;
+        let (token, played_as_guest) = match read_token_response(target, status, &body) {
+            Err(why @ (TwitchError::SignInRefused(_) | TwitchError::IntegrityRequired))
+                if self.token.is_some() =>
+            {
+                tracing::warn!("Twitch would not take the sign-in ({why}); asking as a guest");
+                let (status, body) = self.ask(token_request(target), None).await?;
+                (
+                    as_guest(read_token_response(target, status, &body))?,
+                    Some(why),
+                )
+            }
+            answer if self.token.is_none() => (as_guest(answer)?, None),
+            answer => (answer?, None),
+        };
         let clip_qualities = signed_files(&token);
         let playlist_url = match target {
             Target::Clip(slug) => clip_qualities
@@ -471,6 +627,7 @@ impl Resolver {
             expires: token.expires,
             restricted_qualities: token.restricted_qualities,
             clip_qualities,
+            played_as_guest,
         })
     }
 
@@ -565,7 +722,13 @@ struct Token {
 
 /// Read the answer to [`token_request`].
 fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token, TwitchError> {
+    // A 401 is a refused sign-in whatever came with it — an edge's error
+    // page has no JSON to say so in — unless it says it wants integrity.
+    let refused = || TwitchError::SignInRefused(format!("HTTP {status}"));
     let Ok(json) = serde_json::from_str::<Value>(body) else {
+        if status == 401 {
+            return Err(refused());
+        }
         return Err(TwitchError::Unexpected(format!(
             "HTTP {status}, and not JSON"
         )));
@@ -580,9 +743,16 @@ fn read_token_response(target: &Target, status: u16, body: &str) -> Result<Token
     if let Some(message) = message {
         return Err(if message.to_ascii_lowercase().contains("integrity") {
             TwitchError::IntegrityRequired
+        } else if status == 401 {
+            // `{"error":"Unauthorized","status":401,"message":"The
+            // \"Authorization\" token is invalid."}` (checked 2026-12-13).
+            TwitchError::SignInRefused(message.to_string())
         } else {
             TwitchError::Api(message.to_string())
         });
+    }
+    if status == 401 {
+        return Err(refused());
     }
     // `{"data": null}` is the API answering nothing at all, not a channel
     // that does not exist: indexing a null says "null" to every question.
@@ -1331,6 +1501,15 @@ mod tests {
             read_token_response(&channel_target(), 401, gateway),
             Err(TwitchError::IntegrityRequired)
         );
+        // A 401 that says nothing, or not in JSON, is a refused sign-in all
+        // the same: `resolve` asks again as a guest on it.
+        for body in ["<html>401 Unauthorized</html>", "{}", ""] {
+            assert_eq!(
+                read_token_response(&channel_target(), 401, body),
+                Err(TwitchError::SignInRefused("HTTP 401".into())),
+                "{body:?}"
+            );
+        }
 
         // And the shapes nobody planned for say so, rather than panicking
         // or calling it something it is not.
@@ -1417,6 +1596,7 @@ mod tests {
                 url: "https://example.cloudfront.net/x/720/index.mp4?sig=SECRET&token=SECRET"
                     .into(),
             }],
+            played_as_guest: None,
         };
         let shown = format!("{resolved:?}");
         assert!(

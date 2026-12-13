@@ -8,7 +8,7 @@ use iced::{Alignment, Element, Font, Length, font};
 use parallax::clock::ClockTime;
 
 use super::{icons, style, timecode};
-use crate::accounts::Check;
+use crate::accounts::{Check, Work};
 use crate::signin::SignIn;
 use crate::{Level, Message, Notice, Player, SHORTCUTS};
 
@@ -303,12 +303,14 @@ pub fn accounts(player: &Player) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center),
         line(
-            "YouTube opens as you are signed in to it in a browser: yt-dlp reads that \
-             browser's cookies each time it opens a video. The player keeps no password."
+            "The player keeps no password: it borrows the session of a browser you are \
+             signed in with. YouTube asks for it through yt-dlp when a video needs it; \
+             Twitch is signed in to once, and the desktop's keyring keeps its session."
                 .into()
         ),
         choices,
         status_row,
+        twitch_row(player),
     ]
     .spacing(8);
     if player.accounts.sandboxed {
@@ -330,6 +332,64 @@ pub fn accounts(player: &Player) -> Element<'_, Message> {
         .width(Length::Fill)
         .style(style::panel)
         .into()
+}
+
+/// The Accounts panel's Twitch line (#507): whom Twitch sees, and the
+/// button that changes it.
+fn twitch_row(player: &Player) -> Element<'_, Message> {
+    let line = |s: String| text(s).size(13).color(style::white(0.85));
+    let work = &player.accounts.twitch;
+    let status = match (&player.twitch, work) {
+        (_, Work::Busy) => "Twitch: asking…".to_string(),
+        (Some(name), Work::Failed(why)) => format!("Twitch: signed in as {name} — {why}"),
+        (Some(name), _) => format!("Twitch: signed in as {name}"),
+        (None, Work::Failed(why)) => format!("Twitch: {why}"),
+        (_, Work::LeftBehind(why)) => {
+            format!("Twitch: signed out here, but the keyring still keeps the session ({why})")
+        }
+        (None, Work::Idle) => {
+            "Twitch: as a guest — advertisements, and no subscriber-only streams".to_string()
+        }
+    };
+    let mut line = row![line(status).width(Length::Fill)];
+    for (label, message) in twitch_buttons(&player.twitch, work, &player.stream.sign_in) {
+        line = line.push(
+            button(text(label).size(13))
+                .on_press_maybe(message.filter(|_| *work != Work::Busy))
+                .padding([4, 10])
+                .style(style::flat),
+        );
+    }
+    line.spacing(8).align_y(Alignment::Center).into()
+}
+
+/// The Twitch line's buttons, and what each asks (none: it cannot be
+/// pressed). Signed in, "Sign in again" replaces a session Twitch stopped
+/// taking with the browser's — what the notices send the viewer here for.
+pub(crate) fn twitch_buttons(
+    twitch: &Option<String>,
+    work: &Work,
+    sign_in: &Option<SignIn>,
+) -> Vec<(String, Option<Message>)> {
+    match (twitch, sign_in) {
+        (Some(_), sign_in) => {
+            let again = sign_in
+                .as_ref()
+                .map(|_| ("Sign in again".to_string(), Some(Message::TwitchSignIn)));
+            again
+                .into_iter()
+                .chain([("Sign out".to_string(), Some(Message::TwitchSignOut))])
+                .collect()
+        }
+        (None, _) if matches!(work, Work::LeftBehind(_)) => {
+            vec![("Forget it".to_string(), Some(Message::TwitchSignOut))]
+        }
+        (None, Some(sign_in)) => vec![(
+            format!("Sign in with {}", sign_in.label()),
+            Some(Message::TwitchSignIn),
+        )],
+        (None, None) => vec![("Sign in".to_string(), None)],
+    }
 }
 
 /// What the pipeline is actually doing. Toggled with `i`, or the main menu.

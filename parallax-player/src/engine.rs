@@ -285,6 +285,9 @@ pub struct SourceDescription {
     /// What the service it came from says about it (#502). Empty for a
     /// file, and for a playlist opened by its own address.
     pub about: About,
+    /// What opening it had to say to the viewer, once: that a sign-in was
+    /// refused and it plays as a guest (#507). Shown when it opens.
+    pub notices: Vec<String>,
 }
 
 /// What a service says about a stream — its title, whose it is — that the
@@ -804,6 +807,7 @@ fn describe_mp4(location: Location, demux: &ThumbMp4) -> SourceDescription {
         duration: ClockTime::from_nanos(demux.duration_ns()),
         chapters: demux.chapters().to_vec(),
         about: About::default(),
+        notices: Vec::new(),
         tracks: demux
             .tracks()
             .iter()
@@ -875,6 +879,7 @@ fn describe_mkv(location: Location, demux: &ThumbMkv) -> SourceDescription {
             .unwrap_or(ClockTime::NONE),
         chapters: demux.chapters().to_vec(),
         about: About::default(),
+        notices: Vec::new(),
         tracks: demux
             .tracks()
             .iter()

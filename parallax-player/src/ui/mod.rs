@@ -15,7 +15,7 @@ mod chrome;
 pub mod icons;
 mod keys;
 mod menus;
-mod panels;
+pub(crate) mod panels;
 pub mod style;
 mod welcome;
 
