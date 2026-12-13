@@ -24,21 +24,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The pinned toolchain. Must equal `rust-toolchain.toml`'s channel —
-  # `tests/toolchain_pin.rs` fails if it does not. Repeated here only because
-  # `dtolnay/rust-toolchain` requires an explicit `toolchain:` input and will
-  # not read the file.
-  #
-  # Not `@stable`: that is a moving target, and when it moved to 1.98 on
-  # 2026-08-18 it turned seven jobs red on new clippy lints with no code
-  # change. Bumping Rust is now a pull request that runs the whole matrix.
-  #
-  # 1.100 since the 0.11.0 release round (#310), ahead of the fleet's shared
-  # rustc (myserver#33): this repo's sccache entries stop being shared with the
-  # rest of the cluster until the fleet catches up — a cache cost, not a
-  # correctness one. `tests/toolchain_pin.rs` keeps this, `rust-toolchain.toml`
-  # and publish-crates.yml naming the same version.
-  RUST_VERSION: "1.100"
   # `zenoh-unstable` is in here rather than appended per-job because the
   # matching-listener demand signal (#234) lives behind it: with it only on the
   # clippy and doc jobs, a test covering that code compiled and never ran.
@@ -112,6 +97,7 @@ jobs:
       workspace_members: ${{ steps.classify.outputs.workspace_members }}
       web: ${{ steps.classify.outputs.web }}
       deny: ${{ steps.classify.outputs.deny }}
+      image: ${{ steps.images.outputs.image }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
         with:
@@ -126,21 +112,117 @@ jobs:
           else
             python3 scripts/ci_changes.py >> "$GITHUB_OUTPUT"
           fi
+      # Whether the registry holds the images the jobs below name: `image`
+      # builds them when it does not. A registry that cannot be asked is
+      # taken to have them (`images_missing`): a job's pull says if not,
+      # where a guess the other way would rebuild a tag that may exist.
+      - id: images
+        run: python3 scripts/ci_changes.py --images-missing http://10.10.0.30:3000 >> "$GITHUB_OUTPUT"
+
+  # The images every other job runs in (`.forgejo/images/`): the apt
+  # packages, the toolchains and the tools the jobs used to install on every
+  # run, a third to a half of each. Their tag is a hash of that directory,
+  # so a change there is a new image, and the self-test in `audits` fails
+  # until the jobs name it (`scripts/ci_changes.py --retag`). This builds and
+  # pushes them when the registry lacks the tag — the first run after such a
+  # change, which is the pull request's own, so a new image is tested before
+  # it merges; otherwise `changes` finds them and this is skipped.
+  #
+  # Pushed to the forge's internal address, as the fleet's image releases
+  # are, and pulled by the runner as git.marcpardo.eu. The automatic token
+  # cannot push packages: `REGISTRY_TOKEN` is a write:package token. It
+  # reaches what any branch of this repository runs, as CARGO_REGISTRY_TOKEN
+  # does — whoever may push a branch may read it, and Forgejo cannot scope a
+  # token to one package — while a fork's pull request gets no secrets. The
+  # fetch and the push are plain HTTP because 10.10.0.30:3000 is the one
+  # address the runner's zone may reach inside the service network: no hop
+  # between them leaves the host. The fetch's token goes in git's
+  # environment, not in its arguments or the address.
+  #
+  # It builds only the flavours the registry answers 404 for, asked again
+  # here and once more before each push, so it does not replace a tag it
+  # can see: what a run pulled under a tag is what later runs pull. Two
+  # runs racing to build one new tag can still both push, and the later
+  # wins; their packages differ by what the archive changed in between.
+  #
+  # A failed image job does not skip the jobs that wait for it: they run,
+  # and fail at their pull — a skipped job would report success.
+  #
+  # vfs keeps a whole copy of the filesystem per layer: 12 GB at the peak
+  # of the Ubuntu build, 4.7 GB for Fedora, measured in this image. It goes
+  # to the job container's own /var/lib/containers, which is part of the
+  # container's filesystem, which rootless podman keeps in the runner's
+  # graphroot — on the cache disk since 2026-08-15 (myserver
+  # docs/vms/vm-runner.md), not the 50 GB root disk. Each image's storage
+  # is removed once it is pushed, so the two never coexist.
+  image:
+    needs: changes
+    if: always() && needs.changes.outputs.image != 'false'
+    runs-on: ubuntu-24.04
+    container:
+      # Daemonless build and push; no node inside, so no JavaScript actions.
+      image: quay.io/buildah/stable:v1.43.2
+    env:
+      REGISTRY: 10.10.0.30:3000
+      BUILDAH_ISOLATION: chroot
+      STORAGE_DRIVER: vfs
+    steps:
+      - name: build and push the CI images
+        env:
+          GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$REGISTRY_TOKEN" ]; then
+            echo "::error::no REGISTRY_TOKEN secret: the CI images need a write:package token to be pushed (a fork's pull request gets no secrets, so a change to .forgejo/images/ comes from a branch of this repository)"
+            exit 1
+          fi
+          # Both are in the pinned buildah image today; a later one without
+          # them should cost a minute, not every run's jobs.
+          command -v git > /dev/null && command -v python3 > /dev/null || dnf install -y -q git-core python3
+          git init --quiet src && cd src
+          GIT_CONFIG_VALUE_0="Authorization: basic $(printf 'forgejo:%s' "$GIT_TOKEN" | base64 -w0)" \
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            git fetch --quiet --depth 1 "http://${REGISTRY}/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout --quiet FETCH_HEAD
+          tag="$(python3 scripts/ci_changes.py --image-tag)"
+          missing="$(python3 scripts/ci_changes.py --missing-images "http://$REGISTRY")"
+          if [ -z "$missing" ]; then
+            echo "the registry has every image now: nothing to build"
+            exit 0
+          fi
+          printf '%s' "$REGISTRY_TOKEN" | buildah login --tls-verify=false -u marcpardo --password-stdin "$REGISTRY"
+          for flavour in $missing; do
+            file=".forgejo/images/$flavour.Containerfile"
+            image="$REGISTRY/marcpardo/parallax-ci:$flavour-$tag"
+            buildah build --quiet --file "$file" --tag "$image" \
+              --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label org.opencontainers.image.revision="$GITHUB_SHA" \
+              .forgejo/images
+            # Another run may have pushed this tag while this one built it.
+            still="$(python3 scripts/ci_changes.py --missing-images "http://$REGISTRY")"
+            if printf '%s\n' "$still" | grep -qx "$flavour"; then
+              buildah push --quiet --tls-verify=false "$image"
+              echo "pushed $image"
+            else
+              echo "$image appeared while this run built it: keeping that one"
+            fi
+            buildah rmi --all --force > /dev/null
+          done
 
   # What every change runs, whatever it touches: formatting, the classifier's
   # agreement with this file, and the tests that read the repository rather
   # than run the code — `no_second_paths` greps every crate's source (the
   # player's too, whose changes skip `test`), `readme_features` the README,
-  # `toolchain_pin` the workflows, `crate_versions` the manifests. No apt:
-  # the root crate's default build links no system library.
+  # `toolchain_pin` the workflows, `crate_versions` the manifests.
   audits:
+    needs: image
+    if: always() && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: audits
@@ -150,21 +232,16 @@ jobs:
       - run: cargo test --test no_second_paths --test readme_features --test toolchain_pin --test crate_versions
 
   test:
-    needs: changes
-    if: always() && needs.changes.outputs.test != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.test != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libudev-dev libclang-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       - run: cargo nextest run
       - run: cargo test --doc
       # #176: the job's three feature combos build into one container
@@ -184,24 +261,17 @@ jobs:
   # the workspace does — and because the `cargo tree -d` assertion below is
   # the only thing standing between us and two wgpu majors in one binary.
   iced:
-    needs: changes
-    if: always() && needs.changes.outputs.iced != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.iced != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      # weston + mesa-vulkan-drivers (lavapipe): the real widget under a real
-      # compositor, and render tests that run instead of skipping. The
-      # validators check the desktop file and metainfo the Flatpak ships (#320).
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libxkbcommon-dev libwayland-dev libx11-dev fonts-dejavu-core libasound2-dev libva-dev libdav1d-dev libopus-dev libvpx-dev libudev-dev libclang-dev pkg-config weston mesa-vulkan-drivers desktop-file-utils appstream dbus libvulkan1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: iced
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@nextest
       - run: cargo clippy -p parallax-iced --all-targets -- -D warnings
       - run: cargo clippy -p parallax-player --all-targets -- -D warnings
       # Lavapipe is installed, so a missing adapter is a broken job, not a
@@ -252,27 +322,21 @@ jobs:
   #   alsa        libasound2-dev
   #   v4l2-m2m    v4l2r, bindgen against kernel headers, hence libclang-dev
   feature-gates:
-    needs: changes
-    if: always() && needs.changes.outputs.feature_gates != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.feature_gates != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libclang-dev libasound2-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: feature-gates
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       # `eac3,audio-flac,audio-mp3,cli,macros` are pure Rust and were compiled
       # by nothing at all (#255) — `cli` gates `src/bin/parallax_launch.rs` and
       # `tests/launch_cli.rs`, a binary and its whole test suite that had never
-      # been built here. No new apt packages; they cost only build time.
+      # been built here. No system libraries; they cost only build time.
       # `zenoh` is here for `cli`'s sake, not its own: `tests/launch_cli.rs` is
       # `required-features = ["cli"]` and its three async-constructor tests —
       # the acceptance shape for #222 — are additionally `cfg(feature =
@@ -285,26 +349,17 @@ jobs:
       - run: cargo clippy --all-targets --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac,http,http-server -- -D warnings
 
   libcamera:
-    needs: changes
-    if: always() && needs.changes.outputs.libcamera != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.libcamera != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: fedora:44
+      image: git.marcpardo.eu/marcpardo/parallax-ci:fedora-211847a379b8
     steps:
-      # no node in fedora:44 → install it first so JS actions work
-      - run: dnf install -y nodejs git gcc gcc-c++ clang-devel libcamera-devel systemd-devel pipewire-devel pkgconf-pkg-config tar xz zstd
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: libcamera
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       # `libcamera,hotplug` rather than `libcamera` alone: the device monitor
       # (a `hotplug` module) carries ten `cfg(feature = "libcamera")` blocks
       # that no other combination compiles (#320).
@@ -330,37 +385,28 @@ jobs:
   # `$MEDIA_FEATURES` is reused rather than spelled out so this job and the
   # recipe cannot drift apart the way the recipe drifted from CI.
   codec-libs:
-    needs: changes
-    if: always() && needs.changes.outputs.codec_libs != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.codec_libs != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libopus-dev libdav1d-dev libvpx-dev nasm libclang-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: codec-libs
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       - run: cargo nextest run --features "$MEDIA_FEATURES,vpx,av1-decode,av1-encode,opus,h264"
       - run: cargo clippy --all-targets --features "$MEDIA_FEATURES,vpx,av1-decode,av1-encode,opus,h264" -- -D warnings
 
   clippy:
-    needs: changes
-    if: always() && needs.changes.outputs.clippy != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.clippy != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libudev-dev libclang-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
@@ -371,17 +417,13 @@ jobs:
   # Feature gates no other job compiles. `display` builds here; `pipewire` and
   # `screen-capture` build in the libcamera fedora job (#170).
   display-check:
-    needs: changes
-    if: always() && needs.changes.outputs.display_check != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.display_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      # Without `components`, the toolchain has no clippy and the job fails
-      # with "'cargo-clippy' is not installed", not with a lint.
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: display
@@ -391,9 +433,6 @@ jobs:
       # only to run. And the combined build is not a superset in practice — a
       # module that loses its cfg gate compiles here and breaks the
       # `display`-alone build below, which has happened.
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       # The tests run headless — the display elements' unit tests are pure
       # geometry and colour maths (letterbox rects, plane strides, dma-buf
       # plane validation) and need no window or driver. Clippy alone left 38
@@ -403,26 +442,21 @@ jobs:
       - run: cargo clippy --all-targets --features display -- -D warnings
 
   msrv:
-    needs: changes
-    if: always() && needs.changes.outputs.msrv != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.msrv != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     # Outranks `rust-toolchain.toml` (rustup: RUSTUP_TOOLCHAIN > directory
     # override > default), which is the only reason this job still tests the
-    # MSRV rather than re-testing the pin.
+    # MSRV rather than re-testing the pin. The image carries both toolchains
+    # (`rust.sh`'s RUST and MSRV); `Cargo.toml`'s `rust-version` is the
+    # contract this enforces, and `tests/toolchain_pin.rs` holds the three to
+    # each other.
     env:
       RUSTUP_TOOLCHAIN: "1.97"
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libudev-dev libclang-dev pkg-config
-      # `rust-toolchain.toml` pins the *development* toolchain and rustup
-      # applies it to every cargo invocation in the repo — including this one,
-      # which would quietly turn the MSRV job into a second copy of the others.
-      # `RUSTUP_TOOLCHAIN` outranks the file, so this is what keeps the job
-      # honest. The number here is the MSRV; `Cargo.toml`'s `rust-version` is
-      # the contract it enforces.
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: "1.97"
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: msrv
@@ -436,23 +470,17 @@ jobs:
   # VA-API decode (#193). Runner has no GPU, so this proves the build and runs
   # the green-skip tests; real decode is validated on hardware locally.
   vaapi-check:
-    needs: changes
-    if: always() && needs.changes.outputs.vaapi_check != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.vaapi_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libva-dev libclang-dev libvpx-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: vaapi
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       - run: cargo nextest run --features vaapi,mkv-demux,mp4-demux,vpx,h264
       - run: cargo clippy --all-targets --features vaapi,mkv-demux,mp4-demux,vpx,h264 -- -D warnings
 
@@ -467,16 +495,13 @@ jobs:
   # Do not fold this into display-check: what is being checked is the *union*,
   # and a job that builds half of it proves nothing about the other half.
   feature-union:
-    needs: changes
-    if: always() && needs.changes.outputs.feature_union != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.feature_union != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libudev-dev libclang-dev libdav1d-dev libopus-dev libvpx-dev libasound2-dev libva-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: feature-union
@@ -495,22 +520,17 @@ jobs:
   # A job of its own rather than a line in `feature-gates`: zenoh is a large
   # dependency tree, and the matrix has been retuned for OOM twice (#203).
   zenoh-degraded:
-    needs: changes
-    if: always() && needs.changes.outputs.zenoh_degraded != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.zenoh_degraded != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: zenoh-degraded
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       - run: cargo nextest run --features zenoh
       - run: cargo clippy --all-targets --features zenoh -- -D warnings
 
@@ -519,37 +539,30 @@ jobs:
   # arms are what a bare `cargo build` ships, so both families need running:
   # untested, they rot silently (#196) — or diverge (#265).
   simd-check:
-    needs: changes
-    if: always() && needs.changes.outputs.simd_check != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.simd_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: simd
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       - run: cargo nextest run --features simd-colorspace
       - run: cargo clippy --all-targets --features simd-colorspace -- -D warnings
 
   docs:
-    needs: changes
-    if: always() && needs.changes.outputs.docs != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.docs != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libudev-dev libclang-dev pkg-config
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
@@ -560,21 +573,17 @@ jobs:
   # un-compiled). image-jpeg is needed to compile elements::codec at all.
   # cargo check, not clippy: vulkan-video lint debt is tracked in #3.
   vulkan-check:
-    needs: changes
-    if: always() && needs.changes.outputs.vulkan_check != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.vulkan_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: vulkan
           cache-targets: false
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-nextest
       # Most of what `vulkan-video` gates is CPU-only and testable without a
       # GPU: slice-header parsing, POC computation, reference marking, the std
       # struct marshalling. `tests/vulkan_decode_tests.rs` green-skips when no
@@ -588,15 +597,13 @@ jobs:
   # were never compiled by CI at all (#255). Checking them explicitly closes
   # that without widening the default set. The player has its own job below.
   workspace-members:
-    needs: changes
-    if: always() && needs.changes.outputs.workspace_members != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.workspace_members != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: workspace-members
@@ -610,16 +617,13 @@ jobs:
   # directly either (the core's code is *compiled* by all of them, through the
   # engine, but its own unit tests and doctests run only here).
   web:
-    needs: changes
-    if: always() && needs.changes.outputs.web != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.web != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
-          targets: wasm32-unknown-unknown
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: web
@@ -663,15 +667,8 @@ jobs:
                grep -qE '^(parallax-core/|parallax-media/|parallax-web/|Cargo\.lock$|\.forgejo/workflows/ci\.yml$)'; then
             echo "web=true" >> "$GITHUB_OUTPUT"
           fi
-      - if: steps.touched.outputs.web == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io nodejs npm
-      # A prebuilt binary, not `cargo install`: building the CLI from source is
-      # minutes of a shared runner. The version is the one the crate pins —
-      # the next step fails, naming both, if they ever differ.
-      - if: steps.touched.outputs.web == 'true'
-        uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: wasm-bindgen-cli@0.2.130
+      # The CLI is the image's (`.forgejo/images/rust.sh`); this fails, naming
+      # both, if it is not the version the crate pins.
       - if: steps.touched.outputs.web == 'true'
         name: the CLI is the version parallax-web pins
         run: |
@@ -680,7 +677,7 @@ jobs:
           # "pins wasm-bindgen , CI installed x" explains nothing.
           [ -n "$want" ] || { echo "no \`wasm-bindgen = \"=x.y.z\"\` line in parallax-web/Cargo.toml"; exit 1; }
           have="$(wasm-bindgen --version | awk '{print $2}')"
-          [ "$want" = "$have" ] || { echo "parallax-web pins wasm-bindgen $want, CI installed $have"; exit 1; }
+          [ "$want" = "$have" ] || { echo "parallax-web pins wasm-bindgen $want, the CI image has $have"; exit 1; }
       - if: steps.touched.outputs.web == 'true'
         run: cargo build -p parallax-web --target wasm32-unknown-unknown --release
       - if: steps.touched.outputs.web == 'true'
@@ -698,16 +695,11 @@ jobs:
         working-directory: parallax-web/viewer
 
   deny:
-    needs: changes
-    if: always() && needs.changes.outputs.deny != 'false'
+    needs: [changes, image]
+    if: always() && needs.changes.outputs.deny != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
+    container:
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
-      - uses: https://github.com/dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12-08
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      # the docker cargo-deny action cannot see deny.toml -> install directly
-      - uses: https://github.com/taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-deny
       - run: cargo deny check

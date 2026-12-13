@@ -10,9 +10,11 @@
 # remembering to. Upgrading Rust becomes a one-line pull request that runs the
 # full matrix — which is exactly how you want to meet forty new lints.
 #
-# CI cannot read this file (`dtolnay/rust-toolchain` requires an explicit
-# `toolchain:` input), so `.forgejo/workflows/ci.yml` repeats the version in
-# its `RUST_VERSION` env. `tests/toolchain_pin.rs` fails if the two drift.
+# CI runs in images built with this toolchain installed, and the version is
+# repeated in `.forgejo/images/rust.sh`, which builds them (a new version
+# there is a new image), and in `publish-crates.yml`, whose
+# `dtolnay/rust-toolchain` will not read this file. `tests/toolchain_pin.rs`
+# fails if they drift.
 #
 # The MSRV is a *separate* number — `Cargo.toml`'s `rust-version`, enforced by
 # the `msrv` CI job, which overrides this file with `RUSTUP_TOOLCHAIN`. This

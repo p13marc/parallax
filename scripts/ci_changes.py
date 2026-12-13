@@ -48,6 +48,8 @@ rule. What the audit tests read needs neither: `README.md` is compiled by
 which a path filter on the trigger used to skip.
 """
 import argparse
+import hashlib
+import json
 import pathlib
 import re
 import subprocess
@@ -289,6 +291,110 @@ def read_by_source(files=None):
     return known
 
 
+IMAGES = ROOT / ".forgejo/images"
+IMAGE_REPO = "git.marcpardo.eu/marcpardo/parallax-ci"
+IMAGE_REF = re.compile(r"^      image: " + re.escape(IMAGE_REPO) + r":([a-z]+)-([0-9a-f]+)\s*$", re.M)
+
+
+def image_tag():
+    """A hash of everything the CI images are built from: a change there is
+    a new tag, so a new image, never a rebuilt one under an old name. The
+    files git tracks, as CI's checkout has them — an editor's backup in a
+    developer's tree would otherwise make a tag CI never computes."""
+    digest = hashlib.sha256()
+    prefix = IMAGES.relative_to(ROOT).as_posix() + "/"
+    for relative in sorted(p for p in tracked() if p.startswith(prefix)):
+        digest.update(relative.encode() + b"\0" + (ROOT / relative).read_bytes() + b"\0")
+    return digest.hexdigest()[:12]
+
+
+class StaleTag(Exception):
+    """ci.yml names a tag the files under .forgejo/images/ no longer hash to."""
+
+
+def missing_images(registry):
+    """The flavours whose image, as ci.yml names it, the registry answers
+    404 for. Anything else it answers (a timeout, a 401, a 5xx) raises: only
+    a definite "no such tag" is a reason to build one."""
+    import urllib.error
+    import urllib.request
+
+    repository = IMAGE_REPO.split("/", 1)[1]
+    named = sorted(set(IMAGE_REF.findall((ROOT / ".forgejo/workflows/ci.yml").read_text())))
+    # The image job builds `image_tag()`: checking another would build
+    # nothing, or push a tag no job pulls.
+    tag = image_tag()
+    stale = sorted({written for _, written in named if written != tag})
+    if stale:
+        raise StaleTag(f"ci.yml names parallax-ci:*-{', '.join(stale)}, but .forgejo/images/ "
+                       f"hashes to {tag}: run `python3 scripts/ci_changes.py --retag`")
+    with urllib.request.urlopen(f"{registry}/v2/token?scope=repository:{repository}:pull", timeout=20) as answer:
+        token = json.load(answer)["token"]
+    missing = []
+    for flavour, tag in named:
+        request = urllib.request.Request(
+            f"{registry}/v2/{repository}/manifests/{flavour}-{tag}", method="HEAD",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": ", ".join([
+                    "application/vnd.oci.image.index.v1+json",
+                    "application/vnd.oci.image.manifest.v1+json",
+                    "application/vnd.docker.distribution.manifest.v2+json",
+                    "application/vnd.docker.distribution.manifest.list.v2+json",
+                ]),
+            })
+        try:
+            urllib.request.urlopen(request, timeout=20).close()
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            print(f"ci_changes: the registry has no parallax-ci:{flavour}-{tag}", file=sys.stderr)
+            missing.append(flavour)
+    return missing
+
+
+def images_missing(registry):
+    """Whether the image job has a tag to build. A registry that cannot say
+    is taken to have them: the jobs' pulls then fail, loudly, where a guess
+    the other way would rebuild — and replace — a tag that may well exist."""
+    try:
+        missing = missing_images(registry)
+    except StaleTag as error:
+        # The image job then fails saying so (`--missing-images`), and
+        # `audits` with it.
+        print(f"::error::ci_changes: {error}", file=sys.stderr)
+        return True
+    except (OSError, ValueError, KeyError) as error:
+        print(f"::warning::ci_changes: cannot ask {registry} for the CI images ({error}): "
+              "taking them to be there; a job's pull will say if they are not", file=sys.stderr)
+        return False
+    if not missing:
+        print("ci_changes: the registry has every CI image ci.yml names", file=sys.stderr)
+    return bool(missing)
+
+
+def retag():
+    """Point ci.yml's jobs at the images `.forgejo/images/` builds now."""
+    workflow = ROOT / ".forgejo/workflows/ci.yml"
+    tag = image_tag()
+    text, count = IMAGE_REF.subn(lambda m: f"      image: {IMAGE_REPO}:{m.group(1)}-{tag}", workflow.read_text())
+    workflow.write_text(text)
+    print(f"ci_changes: {count} jobs now name parallax-ci:*-{tag}")
+
+
+def job_blocks(text):
+    """Each job of ci.yml: name -> its lines, from its name to the next."""
+    blocks, name = {}, None
+    for line in text.split("\njobs:\n", 1)[1].splitlines():
+        head = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if head:
+            name = head.group(1)
+            blocks[name] = []
+        elif name and line.strip() and not line.lstrip().startswith("#"):
+            blocks[name].append(line)
+    return blocks
+
+
 def changed(base):
     """The files the commits since the merge base touch, or None."""
     def git(*args):
@@ -386,8 +492,11 @@ def self_test():
     # A job gated on an output nobody sets never runs: `'' != 'false'` is
     # true, so it would run always — and one this script prints but no job
     # reads is a job that was renamed or lost its gate.
-    used = set(re.findall(r"needs\.changes\.outputs\.([A-Za-z_]+)", text))
+    used = set(re.findall(r"needs\.changes\.outputs\.([A-Za-z_]+)", text)) - {"image"}
     declared = set(re.findall(r"^      ([a-z_]+): \$\{\{ steps\.classify\.outputs\.([a-z_]+) \}\}", text, re.M))
+    if "      image: ${{ steps.images.outputs.image }}" not in text or "--images-missing" not in text:
+        failed += 1
+        print("FAIL ci.yml: `changes` does not say whether the CI images are built (`--images-missing`)")
     for name in sorted(used):
         if name not in JOBS:
             failed += 1
@@ -432,6 +541,42 @@ def self_test():
         if line.startswith("    if:") and "always()" not in line:
             failed += 1
             print(f"FAIL ci.yml:{number}: a job's gate needs `always() &&`, or a failed `changes` skips it")
+    # Every job but `changes` and `image` runs in a CI image, the one
+    # `.forgejo/images/` builds now, and waits for `image`, which builds it
+    # when the registry lacks it: a job that started first would pull a tag
+    # that is not there yet.
+    tag = image_tag()
+    flavours = {p.name.removesuffix(".Containerfile") for p in IMAGES.glob("*.Containerfile")}
+    for name, block in job_blocks(text).items():
+        if name in ("changes", "image"):
+            continue
+        body = "\n".join(block)
+        refs = IMAGE_REF.findall(body)
+        if not refs:
+            failed += 1
+            print(f"FAIL ci.yml: job `{name}` does not run in a CI image ({IMAGE_REPO})")
+        for flavour, written in refs:
+            if flavour not in flavours:
+                failed += 1
+                print(f"FAIL ci.yml: job `{name}` names parallax-ci:{flavour}-…, and .forgejo/images/ has no {flavour}.Containerfile")
+            if written != tag:
+                failed += 1
+                print(f"FAIL ci.yml: job `{name}` names parallax-ci:{flavour}-{written}, but .forgejo/images/ "
+                      f"is {tag} now: run `scripts/ci_changes.py --retag`")
+        needs = re.search(r"^    needs: (.*)$", body, re.M)
+        if not needs or "image" not in re.findall(r"[a-z_-]+", needs.group(1)):
+            failed += 1
+            print(f"FAIL ci.yml: job `{name}` does not wait for `image`")
+        gate = re.search(r"^    if: (.*)$", body, re.M)
+        wanted = "needs.image.result != 'cancelled'"
+        if not gate or wanted not in gate.group(1) or "always()" not in gate.group(1):
+            failed += 1
+            print(f"FAIL ci.yml: job `{name}` needs `always() && … {wanted}`: a failed image job "
+                  "must fail it (at its pull), not skip it — a skip reports success")
+        if re.search(r"\bapt(-get)? install|\b(dnf|microdnf|yum) install|rust-toolchain@|"
+                     r"install-action@", body):
+            failed += 1
+            print(f"FAIL ci.yml: job `{name}` installs what its image carries: add it to .forgejo/images/ instead")
     # A script a gated job runs must send its changes to that job. The
     # generic `scripts/**` rule is for what no job runs.
     job = None
@@ -461,9 +606,34 @@ def main():
     parser.add_argument("--base", help="the pull request's base, e.g. origin/master")
     parser.add_argument("--files", nargs="*", help="classify these paths instead of a diff")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--image-tag", action="store_true", help="print the tag .forgejo/images/ builds")
+    parser.add_argument("--retag", action="store_true", help="point ci.yml's jobs at that tag")
+    parser.add_argument("--missing-images", metavar="REGISTRY",
+                        help="print the flavours whose image the registry lacks, one a line; "
+                             "fail if it cannot say")
+    parser.add_argument("--images-missing", metavar="REGISTRY",
+                        help="print image=true if REGISTRY lacks an image ci.yml names; a registry "
+                             "that cannot say is taken to have them")
     args = parser.parse_args()
     if args.self_test:
         self_test()
+        return
+    if args.image_tag:
+        print(image_tag())
+        return
+    if args.missing_images:
+        try:
+            print("\n".join(missing_images(args.missing_images)))
+        except StaleTag as error:
+            sys.exit(f"ci_changes: {error}")
+        except (OSError, ValueError, KeyError) as error:
+            sys.exit(f"ci_changes: cannot ask {args.missing_images} for the CI images: {error}")
+        return
+    if args.retag:
+        retag()
+        return
+    if args.images_missing:
+        print(f"image={'true' if images_missing(args.images_missing) else 'false'}")
         return
 
     if args.files is not None:

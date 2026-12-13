@@ -1,12 +1,14 @@
-//! The toolchain pin is written down twice; this is what keeps the two honest.
+//! The toolchain pin is written down three times; this is what keeps them
+//! honest.
 //!
 //! `rust-toolchain.toml` is what rustup applies to every `cargo` invocation in
 //! the repo, so it governs what a developer builds and lints with.
-//! `.forgejo/workflows/ci.yml`'s `RUST_VERSION` is what CI installs, and it has
-//! to be spelled out separately because `dtolnay/rust-toolchain` requires an
-//! explicit `toolchain:` input and will not read the file.
+//! `.forgejo/images/rust.sh` is what the CI images are built with — every CI
+//! job runs in one, and none installs a toolchain of its own — and
+//! `publish-crates.yml` spells it out for `dtolnay/rust-toolchain`, which
+//! requires an explicit `toolchain:` input and will not read the file.
 //!
-//! Two sources of truth for one fact is a drift waiting to happen — and the
+//! Several sources of truth for one fact is a drift waiting to happen — and the
 //! drift it invites is exactly the one the pin exists to prevent: CI linting
 //! with a different compiler than anyone can reproduce. So the two are
 //! compared here, in the same spirit as `every_code_is_pinned` and
@@ -17,10 +19,12 @@
 //! is the oldest compiler the crate promises to build on, enforced by the
 //! `msrv` CI job; the pin is what development happens on. They move
 //! independently, and the job overrides the file with `RUSTUP_TOOLCHAIN` so
-//! that stays true.
+//! that stays true. The images carry it beside the pin, and it is held to
+//! `Cargo.toml` here too.
 
 const TOOLCHAIN_TOML: &str = include_str!("../rust-toolchain.toml");
 const CI_YML: &str = include_str!("../.forgejo/workflows/ci.yml");
+const IMAGE_RUST: &str = include_str!("../.forgejo/images/rust.sh");
 const PUBLISH_YML: &str = include_str!("../.forgejo/workflows/publish-crates.yml");
 const CARGO_TOML: &str = include_str!("../Cargo.toml");
 
@@ -38,16 +42,63 @@ fn scalar(haystack: &str, key: &str) -> Option<String> {
 }
 
 #[test]
-fn the_pin_and_ci_name_the_same_toolchain() {
+fn the_pin_and_the_ci_images_name_the_same_toolchain() {
     let pinned = scalar(TOOLCHAIN_TOML, "channel").expect("rust-toolchain.toml has a channel");
-    let ci = scalar(CI_YML, "RUST_VERSION").expect("ci.yml has a RUST_VERSION");
+    let ci = scalar(IMAGE_RUST, "RUST").expect(".forgejo/images/rust.sh sets RUST");
 
     assert_eq!(
         pinned, ci,
-        "rust-toolchain.toml pins {pinned} but CI installs {ci}. \
+        "rust-toolchain.toml pins {pinned} but the CI images carry {ci}. \
          Whichever is right, both have to say it — a developer whose clippy is \
          not CI's clippy cannot reproduce a red build, which is the whole \
-         reason the pin exists."
+         reason the pin exists. (The images set RUSTUP_AUTO_INSTALL=0, so CI \
+         fails rather than download the pin; a new version in rust.sh is a \
+         new image tag: `scripts/ci_changes.py --retag`.)"
+    );
+}
+
+/// The `msrv` job tests the MSRV only if the image has it, and only if the
+/// job asks for that one: `RUSTUP_TOOLCHAIN` is what outranks the pin.
+#[test]
+fn the_ci_images_carry_the_msrv_the_msrv_job_asks_for() {
+    let msrv = scalar(CARGO_TOML, "rust-version").expect("Cargo.toml has a rust-version");
+    let carried = scalar(IMAGE_RUST, "MSRV").expect(".forgejo/images/rust.sh sets MSRV");
+    let asked = scalar(CI_YML, "RUSTUP_TOOLCHAIN").expect("the msrv job sets RUSTUP_TOOLCHAIN");
+
+    assert_eq!(
+        msrv, carried,
+        "Cargo.toml promises Rust {msrv}, the CI images carry {carried}"
+    );
+    assert_eq!(
+        msrv, asked,
+        "Cargo.toml promises Rust {msrv}, the msrv job asks for {asked}"
+    );
+}
+
+/// What `rust-toolchain.toml` lists, the images must have installed: with
+/// auto-install off, a missing component is a job that fails to start.
+#[test]
+fn the_ci_images_install_what_the_pin_asks_for() {
+    let listed =
+        scalar(TOOLCHAIN_TOML, "components").expect("rust-toolchain.toml lists components");
+    let installed = IMAGE_RUST
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("--component "))
+        .expect("rust.sh installs components with `--component a,b`");
+    for component in listed.trim_matches(['[', ']']).split(',') {
+        let component = component.trim().trim_matches('"');
+        assert!(
+            installed.split([',', ' ']).any(|c| c == component),
+            "rust-toolchain.toml lists {component}, which the CI images do not install ({installed})"
+        );
+    }
+    // rust.sh adds a target only when asked (`wasm`, the Ubuntu image's), so a
+    // target the pin names would be missing from some image — and with
+    // RUSTUP_AUTO_INSTALL=0 a job there fails instead of fetching it.
+    assert!(
+        scalar(TOOLCHAIN_TOML, "targets").is_none(),
+        "rust-toolchain.toml lists targets: install them in every CI image (rust.sh's \
+         unconditional rustup-init line), then relax this check"
     );
 }
 
@@ -96,20 +147,23 @@ fn pinned_action(line: &str) -> bool {
         .is_some_and(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The pin only binds CI if every job that installs a toolchain names it.
-/// A single `@stable` left behind is a job that silently goes on drifting —
-/// and one such job is all it takes, since they all lint the same tree.
+/// CI's toolchain is the images'. A job that installed one of its own would
+/// be a second path to the compiler — the one the pin cannot see.
 #[test]
-fn no_ci_job_installs_a_floating_toolchain() {
-    let floating: Vec<&str> = CI_YML
+fn no_ci_job_installs_a_toolchain() {
+    let installing: Vec<&str> = CI_YML
         .lines()
-        .filter(|l| l.contains("rust-toolchain@") && !l.trim_start().starts_with('#'))
-        .filter(|l| !pinned_action(l))
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| {
+            l.contains("rust-toolchain@")
+                || l.contains("rustup toolchain install")
+                || l.contains("rustup-init")
+        })
         .collect();
 
     assert!(
-        floating.is_empty(),
-        "these steps install a moving toolchain instead of the pin: {floating:#?}"
+        installing.is_empty(),
+        "these CI steps install a toolchain; the images carry it (.forgejo/images/rust.sh): {installing:#?}"
     );
 }
 
@@ -125,33 +179,20 @@ fn the_publish_lane_takes_the_action_at_one_commit() {
     assert!(floating.is_empty(), "{floating:#?}");
 }
 
-/// The action ref is only half the line. A commit id pins the
-/// *action*; `toolchain:` picks the *compiler*, and a job that says
-/// `toolchain: stable` floats exactly as badly as `rust-toolchain@stable`
-/// would — while sailing through the check above.
-///
-/// So every `toolchain:` input must name a version this repo has decided on:
-/// the pin (usually through `RUST_VERSION`), or the MSRV, which the `msrv` job
-/// installs deliberately. Anything else — `stable`, `beta`, `nightly` — is the
-/// moving target the pin exists to remove.
+/// The action ref is only half the line. A commit id pins the *action*;
+/// `toolchain:` picks the *compiler*, and `toolchain: stable` floats exactly
+/// as badly as `rust-toolchain@stable` would — while sailing through the
+/// check above. The publish lane's `toolchain:` is held to the pin by
+/// `the_publish_workflow_uses_the_pin`; this keeps it to one such input.
 #[test]
-fn every_ci_toolchain_input_names_a_version_we_chose() {
-    let pinned = scalar(TOOLCHAIN_TOML, "channel").expect("rust-toolchain.toml has a channel");
-    let msrv = scalar(CARGO_TOML, "rust-version").expect("Cargo.toml has a rust-version");
-
-    let floating: Vec<&str> = CI_YML
+fn the_publish_lane_selects_one_toolchain() {
+    let inputs = PUBLISH_YML
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("toolchain:") && !l.starts_with('#'))
-        .filter(|l| {
-            let value = l.trim_start_matches("toolchain:").trim().trim_matches('"');
-            value != "${{ env.RUST_VERSION }}" && value != pinned && value != msrv
-        })
-        .collect();
-
-    assert!(
-        floating.is_empty(),
-        "these steps select a toolchain that is neither the pin ({pinned}) nor \
-         the MSRV ({msrv}): {floating:#?}"
+        .filter(|l| l.starts_with("toolchain:"))
+        .count();
+    assert_eq!(
+        inputs, 1,
+        "publish-crates.yml selects {inputs} toolchains; the pin is one"
     );
 }
