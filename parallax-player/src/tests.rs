@@ -293,6 +293,7 @@ fn request(seq: u64) -> Request {
         no_audio: false,
         audio: None,
         languages: Vec::new(),
+        sign_in: None,
         offer: false,
     }
 }
@@ -1231,7 +1232,131 @@ fn addresses_and_files_are_told_apart_when_opened() {
             Location::File("film.mkv".into()),
         ]
     );
-    assert_eq!(parsed.stream_options().quality.as_deref(), Some("720p60"));
+    assert_eq!(
+        parsed.stream_options(None).quality.as_deref(),
+        Some("720p60")
+    );
+}
+
+/// The sign-in (#506): the command line's for this run, else the one
+/// remembered; a browser yt-dlp does not read, or a cookies path the
+/// settings cannot hold, is refused when parsed.
+#[test]
+fn the_sign_in_is_the_command_lines_else_the_remembered_one() {
+    let remembered = signin::SignIn::browser("firefox:/home/me/.config/mozilla/firefox").ok();
+    let plain = Args::try_parse_from(["parallax-player"]).unwrap();
+    assert_eq!(plain.stream_options(remembered.clone()).sign_in, remembered);
+
+    let flagged =
+        Args::try_parse_from(["parallax-player", "--cookies-from-browser", "chromium"]).unwrap();
+    assert_eq!(
+        flagged.stream_options(remembered.clone()).sign_in,
+        signin::SignIn::browser("chromium").ok()
+    );
+    let file = Args::try_parse_from(["parallax-player", "--cookies", "/tmp/c.txt"]).unwrap();
+    assert_eq!(
+        file.stream_options(remembered).sign_in,
+        signin::SignIn::cookies("/tmp/c.txt".into()).ok()
+    );
+
+    assert!(
+        Args::try_parse_from(["parallax-player", "--cookies-from-browser", "netscape"]).is_err()
+    );
+    // Nor a cookies file the settings could not hold: said at once, not
+    // dropped for the remembered sign-in.
+    assert!(Args::try_parse_from(["parallax-player", "--cookies", "/tmp/a\nb.txt"]).is_err());
+    assert!(
+        Args::try_parse_from([
+            "parallax-player",
+            "--cookies-from-browser",
+            "firefox",
+            "--cookies",
+            "/tmp/c.txt"
+        ])
+        .is_err(),
+        "one or the other"
+    );
+}
+
+/// Choosing in the Accounts panel (#506) is what the next address is
+/// opened as, and what is remembered; an answer to a check that another
+/// has overtaken is dropped.
+#[test]
+fn a_sign_in_chosen_in_the_panel_is_what_streams_are_opened_as() {
+    let mut player = idle_player();
+    let _ = player.update(Message::ToggleAccounts);
+    assert!(player.accounts.open);
+    assert_eq!(
+        player.accounts.youtube,
+        accounts::Check::Unknown,
+        "nothing to check"
+    );
+
+    let firefox = signin::SignIn::browser("firefox:/home/me/.config/mozilla/firefox").ok();
+    let _ = player.update(Message::SignInWith(firefox.clone()));
+    assert_eq!(player.stream.sign_in, firefox);
+    assert_eq!(player.settings().sign_in, firefox, "remembered");
+    assert_eq!(player.accounts.youtube, accounts::Check::Checking);
+
+    // The viewer checks again before the first answer is back: the first
+    // answer is stale.
+    let first = player.accounts.checks;
+    let _ = player.update(Message::CheckSignIn);
+    let _ = player.update(Message::SignInChecked(first, Err("stale".into())));
+    assert_eq!(player.accounts.youtube, accounts::Check::Checking);
+    let _ = player.update(Message::SignInChecked(player.accounts.checks, Ok(())));
+    assert_eq!(player.accounts.youtube, accounts::Check::SignedIn);
+
+    // What a probe is asked with.
+    player
+        .playlist
+        .extend([Location::Url("https://youtu.be/aqz-KE-bpKQ".into())]);
+    let _ = player.update(Message::PlayIndex(0));
+    match &player.stage {
+        Stage::Probing(request) => assert_eq!(request.sign_in, firefox),
+        other => panic!("not probing: {other:?}"),
+    }
+
+    let _ = player.update(Message::SignInWith(None));
+    assert_eq!(player.stream.sign_in, None);
+    assert_eq!(player.accounts.youtube, accounts::Check::Unknown);
+
+    // Escape closes the panel before it does anything else.
+    let _ = player.update(Message::Escape);
+    assert!(!player.accounts.open);
+
+    // A run signed in from the command line, already checked: choosing
+    // that same sign-in in the panel makes it the remembered one, and asks
+    // nothing again.
+    let mut player = idle_player();
+    let cookies = signin::SignIn::cookies("/home/me/cookies.txt".into()).ok();
+    player.stream.sign_in = cookies.clone();
+    player.accounts.youtube = accounts::Check::SignedIn;
+    assert_eq!(player.settings().sign_in, None);
+    let _ = player.update(Message::SignInWith(cookies.clone()));
+    assert_eq!(player.settings().sign_in, cookies, "remembered");
+    assert_eq!(
+        player.accounts.youtube,
+        accounts::Check::SignedIn,
+        "not asked again"
+    );
+}
+
+#[test]
+fn a_failed_check_says_what_to_do() {
+    let refused = youtube::YoutubeError::Refused(
+        "Login details are needed to download this content. Use --cookies-from-browser or \
+         --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ"
+            .into(),
+    );
+    assert!(accounts::why_not_signed_in(&refused).starts_with("not signed in there"));
+    let unreadable = youtube::YoutubeError::Refused(
+        "could not find firefox cookies database in '/home/me/x'".into(),
+    );
+    assert_eq!(
+        accounts::why_not_signed_in(&unreadable),
+        "YouTube: could not find firefox cookies database in '/home/me/x'"
+    );
 }
 
 #[test]
@@ -2031,10 +2156,21 @@ fn remembered_settings_apply_and_the_command_line_wins() {
         subtitle_size: 30.0,
         repeat: playlist::Repeat::All,
         window: Some((900.0, 600.0)),
+        sign_in: signin::SignIn::browser("firefox").ok(),
     };
     let args = Args::try_parse_from(["parallax-player"]).unwrap();
     let (player, _) = Player::boot(args, Some(saved.clone()));
     assert_eq!(player.settings(), saved, "everything remembered comes back");
+    assert_eq!(player.stream.sign_in, saved.sign_in);
+    // A sign-in on the command line is this run's, not remembered over
+    // the one chosen in the panel.
+    let args = Args::try_parse_from(["parallax-player", "--cookies", "/tmp/c.txt"]).unwrap();
+    let (player, _) = Player::boot(args, Some(saved.clone()));
+    assert_eq!(
+        player.stream.sign_in,
+        signin::SignIn::cookies("/tmp/c.txt".into()).ok()
+    );
+    assert_eq!(player.settings().sign_in, saved.sign_in);
 
     let args = Args::try_parse_from(["parallax-player", "--repeat"]).unwrap();
     let (player, _) = Player::boot(args, Some(saved));
@@ -2185,7 +2321,7 @@ fn the_keyboard_walks_the_main_menu() {
     // Nothing is playing: "Take Snapshot" and "Show in Files" are greyed
     // and are not rows.
     let rows = ui::menu_actions(&player, Menu::Main);
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     assert!(
         rows.iter().all(|row| !matches!(
             row,
@@ -2198,11 +2334,11 @@ fn the_keyboard_walks_the_main_menu() {
     let _ = player.handle(Message::MenuMove(1));
     assert_eq!(player.menu_row(), Some(0));
     let _ = player.handle(Message::MenuMove(-1));
-    assert_eq!(player.menu_row(), Some(6));
+    assert_eq!(player.menu_row(), Some(7));
     let _ = player.handle(Message::MenuMove(1));
     assert_eq!(player.menu_row(), Some(0));
     let _ = player.handle(Message::MenuEdge(Edge::End));
-    assert_eq!(player.menu_row(), Some(6));
+    assert_eq!(player.menu_row(), Some(7));
     let _ = player.handle(Message::MenuEdge(Edge::Start));
     assert_eq!(player.menu_row(), Some(0));
 

@@ -47,6 +47,7 @@ use crate::engine::{
     About, AudioCodecKind, AudioStream, Quality, SourceDescription, VideoCodecKind, VideoStream,
 };
 use crate::location::Location;
+use crate::signin::SignIn;
 use crate::{twitch, youtube};
 
 /// How much of a stream is read to find out what is in it.
@@ -290,6 +291,9 @@ pub struct StreamOptions {
     /// The languages the viewer would rather hear, best first:
     /// `--audio-lang`, else the system's ([`system_languages`]).
     pub languages: Vec<String>,
+    /// Whose session a service is asked as (#506): a browser's, or a
+    /// `cookies.txt`'s. `None` asks as nobody.
+    pub sign_in: Option<SignIn>,
 }
 
 impl StreamOptions {
@@ -505,7 +509,10 @@ impl Service {
             let resolver = twitch::Resolver::new(client).low_latency(options.low_latency);
             return Some(Self::Twitch(target, resolver));
         }
-        youtube::Target::parse(url).map(|target| Self::YouTube(target, youtube::Resolver::new()))
+        youtube::Target::parse(url).map(|target| {
+            let resolver = youtube::Resolver::new().with_sign_in(options.sign_in.clone());
+            Self::YouTube(target, resolver)
+        })
     }
 
     /// What the source needs to know about the service: how to get a

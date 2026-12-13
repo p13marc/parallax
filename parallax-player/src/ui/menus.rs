@@ -469,6 +469,7 @@ fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
                 playing.then_some(Message::ShowInFiles)
             ),
             separator(),
+            item(rows, "Accounts…", "", Some(Message::ToggleAccounts)),
             item(rows, "Statistics", "I", Some(Message::ToggleStats)),
             item(
                 rows,

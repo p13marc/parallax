@@ -70,6 +70,7 @@ impl Player {
             no_audio: self.stream.no_audio,
             audio,
             languages: self.stream.languages.clone(),
+            sign_in: self.stream.sign_in.clone(),
             offer,
         };
         self.status = format!("opening {}…", request.location.label());

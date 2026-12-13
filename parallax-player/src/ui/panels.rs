@@ -8,6 +8,8 @@ use iced::{Alignment, Element, Font, Length, font};
 use parallax::clock::ClockTime;
 
 use super::{icons, style, timecode};
+use crate::accounts::Check;
+use crate::signin::SignIn;
 use crate::{Level, Message, Notice, Player, SHORTCUTS};
 
 const BOLD: Font = Font {
@@ -215,6 +217,119 @@ pub fn about<'a>() -> Element<'a, Message> {
     .width(Length::Fill)
     .style(style::panel)
     .into()
+}
+
+/// Whose session the services see (#506), chosen from the browsers found
+/// here or a `cookies.txt`, and whether YouTube sees it signed in.
+pub fn accounts(player: &Player) -> Element<'_, Message> {
+    let line = |s: String| text(s).size(13).color(style::white(0.85));
+    let in_use = player.stream.sign_in.as_ref();
+    let choice = |label: String, sign_in: Option<SignIn>| {
+        let chosen = in_use == sign_in.as_ref();
+        let mark: Element<'_, Message> = if chosen {
+            style::icon(&icons::CHECK, 16.0, style::ACCENT).into()
+        } else {
+            Space::new()
+                .width(Length::Fixed(16.0))
+                .height(Length::Fixed(16.0))
+                .into()
+        };
+        button(
+            row![mark, text(label).size(13)]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::SignInWith(sign_in))
+        .padding([5, 8])
+        .width(Length::Fill)
+        .style(style::menu_row(false))
+    };
+
+    let mut choices = column![choice("Nobody (signed out)".into(), None)].spacing(1);
+    for browser in &player.accounts.browsers {
+        choices = choices.push(choice(browser.label(), Some(browser.clone())));
+    }
+    // A sign-in from the command line, or one remembered from a browser
+    // this panel no longer finds, is still listed: it is what is in use.
+    if let Some(current) = in_use
+        && !player.accounts.browsers.contains(current)
+    {
+        choices = choices.push(choice(current.label(), Some(current.clone())));
+    }
+    choices = choices.push(
+        button(text("A cookies.txt file…").size(13))
+            .on_press(Message::PickCookies)
+            .padding([5, 32])
+            .width(Length::Fill)
+            .style(style::menu_row(false)),
+    );
+
+    let status = match (in_use, &player.accounts.youtube) {
+        (None, _) => "YouTube: signed out — members-only and age-restricted videos will not \
+                      open"
+            .to_string(),
+        (Some(sign_in), Check::Unknown) => format!("YouTube: through {}", sign_in.label()),
+        (Some(sign_in), Check::Checking) => {
+            format!("YouTube: asking whether {} is signed in…", sign_in.label())
+        }
+        (Some(sign_in), Check::SignedIn) => {
+            format!("YouTube: signed in, through {}", sign_in.label())
+        }
+        (Some(sign_in), Check::Failed(why)) => {
+            format!("YouTube, through {}: {why}", sign_in.label())
+        }
+    };
+    let mut status_row = row![line(status).width(Length::Fill)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if in_use.is_some() && player.accounts.youtube != Check::Checking {
+        status_row = status_row.push(
+            button(text("Check again").size(13))
+                .on_press(Message::CheckSignIn)
+                .padding([4, 10])
+                .style(style::flat),
+        );
+    }
+
+    let mut body = column![
+        row![
+            style::icon(&icons::ACCOUNT, 20.0, iced::Color::WHITE),
+            text("Accounts").size(16).font(BOLD).width(Length::Fill),
+            button(style::icon(&icons::CLOSE, 16.0, iced::Color::WHITE))
+                .on_press(Message::ToggleAccounts)
+                .padding(4)
+                .style(style::osd_button(1.0, false)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        line(
+            "YouTube opens as you are signed in to it in a browser: yt-dlp reads that \
+             browser's cookies each time it opens a video. The player keeps no password."
+                .into()
+        ),
+        choices,
+        status_row,
+    ]
+    .spacing(8);
+    if player.accounts.sandboxed {
+        body = body.push(line(
+            "Only Firefox is offered here: Chrome and the browsers built on it lock their \
+             cookies with the desktop's keyring, which the player's Flatpak cannot open. A \
+             cookies.txt exported from one of them works."
+                .into(),
+        ));
+    }
+    if in_use != player.sign_in.as_ref() {
+        body = body.push(line(
+            "This run's sign-in is the command line's; a choice made here is remembered.".into(),
+        ));
+    }
+
+    container(body)
+        .padding(16)
+        .width(Length::Fill)
+        .style(style::panel)
+        .into()
 }
 
 /// What the pipeline is actually doing. Toggled with `i`, or the main menu.

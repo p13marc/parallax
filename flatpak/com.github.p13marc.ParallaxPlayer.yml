@@ -31,7 +31,14 @@ finish-args:
   # Media access. The file dialog goes through the XDG portal (ashpd), but
   # the player also takes plain paths on the command line and writes
   # snapshots (#283) as a PNG *beside the source file*, so it needs real,
-  # writable access to where media lives.
+  # writable access to where media lives. It is also how the bundled yt-dlp
+  # reads the cookies of the browser chosen under Accounts (#506): Firefox
+  # keeps them in ~/.config/mozilla/firefox. A Flatpak browser's, under
+  # ~/.var/app, stays out of reach whatever this says. Chrome and the
+  # browsers built on it lock theirs with the desktop's keyring, which the
+  # bundled yt-dlp opens only through Python's secretstorage (absent here)
+  # and the keyring's bus name (not granted), so the panel offers Firefox
+  # alone; whether to grant both is the Flathub work's call (#319).
   - --filesystem=home
   # A startup failure is a desktop notification, not only a line on a stderr
   # nobody reads when the player is launched from the dock (#317).

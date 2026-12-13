@@ -130,6 +130,29 @@ pub(super) struct Args {
     #[arg(long)]
     pub(super) low_latency: bool,
 
+    /// Open YouTube as signed in to this browser: yt-dlp reads its cookies
+    /// each time it opens a video (#506). `firefox`, `chrome`, `chromium`,
+    /// `brave`, `edge`, `opera`, `vivaldi`, `whale`, with a profile after a
+    /// colon — a name, or a path. This run only: the Accounts panel (☰)
+    /// sets what is remembered.
+    #[arg(
+        long,
+        value_name = "BROWSER[:PROFILE]",
+        conflicts_with = "cookies",
+        value_parser = |text: &str| signin::SignIn::browser(text)
+    )]
+    pub(super) cookies_from_browser: Option<signin::SignIn>,
+
+    /// Open YouTube as signed in by this Netscape `cookies.txt` (#506).
+    /// yt-dlp writes the jar back to it, as it does for anyone who passes
+    /// one. This run only.
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_parser = |text: &str| signin::SignIn::cookies(PathBuf::from(text))
+    )]
+    pub(super) cookies: Option<signin::SignIn>,
+
     /// Print the HLS playlist a twitch.tv or YouTube address resolves to,
     /// and exit.
     ///
@@ -164,7 +187,19 @@ impl Args {
         }
     }
 
-    pub(super) fn stream_options(&self) -> stream::StreamOptions {
+    /// The sign-in the command line gives, if it gives one.
+    pub(super) fn sign_in(&self) -> Option<signin::SignIn> {
+        self.cookies_from_browser
+            .clone()
+            .or_else(|| self.cookies.clone())
+    }
+
+    /// What to ask of a stream: the command line's choices, and `remembered`
+    /// as the sign-in when the command line gives none.
+    pub(super) fn stream_options(
+        &self,
+        remembered: Option<signin::SignIn>,
+    ) -> stream::StreamOptions {
         stream::StreamOptions {
             quality: self.quality.clone(),
             low_latency: self.low_latency,
@@ -176,6 +211,7 @@ impl Args {
             } else {
                 self.audio_lang.clone()
             },
+            sign_in: self.sign_in().or(remembered),
         }
     }
 }
@@ -208,13 +244,19 @@ pub(super) fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilte
     }
 }
 
-/// `--resolve`: a twitch.tv or YouTube address in, its playlist URL out.
-pub(super) fn resolve(address: &str, low_latency: bool) -> anyhow::Result<()> {
+/// `--resolve`: a twitch.tv or YouTube address in, its playlist URL out,
+/// asked as `sign_in`.
+pub(super) fn resolve(
+    address: &str,
+    low_latency: bool,
+    sign_in: Option<signin::SignIn>,
+) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     if let Some(target) = youtube::Target::parse(address) {
-        let resolved = runtime.block_on(youtube::Resolver::new().resolve(&target))?;
+        let resolver = youtube::Resolver::new().with_sign_in(sign_in);
+        let resolved = runtime.block_on(resolver.resolve(&target))?;
         tracing::info!(
             "{}: {} ({})",
             target.address(),

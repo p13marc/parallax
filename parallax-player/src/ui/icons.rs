@@ -63,4 +63,6 @@ icons! {
     SKIP_PREVIOUS => "skip_previous.svg",
     /// About the player.
     INFO => "info.svg",
+    /// The accounts the services see (#506).
+    ACCOUNT => "account_circle.svg",
 }

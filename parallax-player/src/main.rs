@@ -24,6 +24,7 @@ mod rebuffer;
 mod recent;
 mod settings;
 mod sidecar;
+mod signin;
 mod snapshot;
 mod stream;
 mod thumbnail;
@@ -31,6 +32,7 @@ mod twitch;
 mod ui;
 mod youtube;
 
+mod accounts;
 mod cli;
 mod playback;
 mod remote;
@@ -192,6 +194,8 @@ struct Request {
     audio: Option<String>,
     /// The languages to prefer among a stream's audio renditions.
     languages: Vec<String>,
+    /// Whose session the service is asked as (#506).
+    sign_in: Option<signin::SignIn>,
     /// Whether to offer to resume where the file was left last time.
     ///
     /// Only when the user chose this file: an auto-advance or a rebuild for
@@ -365,6 +369,7 @@ fn probe(request: Request) -> Task<Message> {
         no_audio: request.no_audio,
         audio: request.audio.clone(),
         languages: request.languages.clone(),
+        sign_in: request.sign_in.clone(),
     };
     Task::perform(
         async move {
@@ -457,7 +462,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     if let Some(address) = &args.resolve {
-        return resolve(address, args.low_latency);
+        let sign_in = args.sign_in().or_else(|| settings::load().sign_in);
+        return resolve(address, args.low_latency, sign_in);
     }
 
     if args.headless {
@@ -653,6 +659,20 @@ enum Message {
     VideoDoubleClicked,
     /// Show or hide the About sheet.
     ToggleAbout,
+    /// Show or hide the Accounts panel (#506).
+    ToggleAccounts,
+    /// The browsers with a cookie store here, found when the panel opened.
+    BrowsersFound(Vec<signin::SignIn>),
+    /// Sign in through this browser or file; `None` signs out.
+    SignInWith(Option<signin::SignIn>),
+    /// Ask the desktop for a `cookies.txt` to sign in with.
+    PickCookies,
+    /// The `cookies.txt` chosen, or why there is none.
+    CookiesChosen(Result<Vec<PathBuf>, String>),
+    /// Ask again whether YouTube sees the sign-in.
+    CheckSignIn,
+    /// What check `.0` found: signed in, or why not.
+    SignInChecked(u64, Result<(), String>),
     /// Ask the desktop for files to play.
     OpenDialog,
     /// The desktop could not be asked, and why.
@@ -790,8 +810,15 @@ struct ResumeAt {
 
 struct Player {
     options: Options,
-    /// What to ask of a network stream: which quality (#350).
+    /// What to ask of a network stream: which quality (#350), whose
+    /// session (#506).
     stream: stream::StreamOptions,
+    /// The sign-in the Accounts panel chose, which is what is remembered —
+    /// `stream.sign_in` is that, or the command line's for this run.
+    sign_in: Option<signin::SignIn>,
+    /// The Accounts panel (#506): open or not, the browsers found, and what
+    /// the last check said.
+    accounts: accounts::Accounts,
     /// The address being typed into "Open Location…", while it is open.
     location_input: Option<String>,
     engine: Option<Engine>,
@@ -967,7 +994,9 @@ impl Player {
         }
         let player = Self {
             options: args.options(),
-            stream: args.stream_options(),
+            stream: args.stream_options(saved.sign_in.clone()),
+            sign_in: saved.sign_in.clone(),
+            accounts: accounts::Accounts::default(),
             location_input: None,
             engine: None,
             stage: Stage::Idle,
@@ -1093,6 +1122,7 @@ impl Player {
             subtitle_size: self.subtitle_size,
             repeat: self.playlist.repeat,
             window: self.windowed_size.map(|s| (s.width, s.height)),
+            sign_in: self.sign_in.clone(),
         }
     }
 
@@ -1903,6 +1933,39 @@ impl Player {
                 self.show_about = !self.show_about;
                 // One sheet at a time: Escape closes what is on screen.
                 self.show_shortcuts &= !self.show_about;
+                self.accounts.open &= !self.show_about;
+                Task::none()
+            }
+            Message::ToggleAccounts => self.toggle_accounts(),
+            Message::BrowsersFound(browsers) => {
+                self.accounts.browsers = browsers;
+                Task::none()
+            }
+            Message::SignInWith(sign_in) => self.sign_in_with(sign_in),
+            Message::PickCookies => {
+                self.activity();
+                Task::perform(dialog::open_cookies(), Message::CookiesChosen)
+            }
+            Message::CookiesChosen(Ok(paths)) => match paths.into_iter().next() {
+                Some(path) => match signin::SignIn::cookies(path) {
+                    Ok(sign_in) => self.sign_in_with(Some(sign_in)),
+                    Err(why) => {
+                        self.note(Level::Warning, why);
+                        Task::none()
+                    }
+                },
+                None => Task::none(),
+            },
+            Message::CookiesChosen(Err(reason)) => {
+                self.note(Level::Warning, reason);
+                Task::none()
+            }
+            Message::CheckSignIn => {
+                self.activity();
+                self.check_sign_in()
+            }
+            Message::SignInChecked(serial, result) => {
+                self.sign_in_checked(serial, result);
                 Task::none()
             }
             Message::SeekBy(secs) => {
@@ -2017,6 +2080,10 @@ impl Player {
                 }
                 if self.show_about {
                     self.show_about = false;
+                    return Task::none();
+                }
+                if self.accounts.open {
+                    self.accounts.open = false;
                     return Task::none();
                 }
                 if self.fullscreen {
@@ -2208,6 +2275,7 @@ impl Player {
                 self.activity();
                 self.show_shortcuts = !self.show_shortcuts;
                 self.show_about &= !self.show_shortcuts;
+                self.accounts.open &= !self.show_shortcuts;
                 Task::none()
             }
             Message::DropHover(over) => {

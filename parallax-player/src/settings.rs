@@ -1,8 +1,9 @@
 //! What the player remembers between runs (#317).
 //!
 //! Volume, mute, speed, subtitle size, repeat and the window's size all
-//! started from constants every run. They live in a `key=value` file beside
-//! the recent-files list (`$XDG_STATE_HOME/parallax-player/settings`): state
+//! started from constants every run; the sign-in (#506) is chosen once.
+//! They live in a `key=value` file beside the recent-files list
+//! (`$XDG_STATE_HOME/parallax-player/settings`): state
 //! the player keeps by being used, not configuration anyone writes. Unknown
 //! keys and unparsable values are skipped, so a file from another version
 //! never stops the player from starting. Command-line flags win.
@@ -10,6 +11,7 @@
 use std::path::PathBuf;
 
 use crate::playlist::Repeat;
+use crate::signin::SignIn;
 
 /// The remembered state.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +23,8 @@ pub struct Settings {
     pub repeat: Repeat,
     /// The window's size, when it was last a window (not fullscreen).
     pub window: Option<(f32, f32)>,
+    /// Whose session the services see, chosen in the Accounts panel.
+    pub sign_in: Option<SignIn>,
 }
 
 impl Default for Settings {
@@ -32,6 +36,7 @@ impl Default for Settings {
             subtitle_size: 22.0,
             repeat: Repeat::Off,
             window: None,
+            sign_in: None,
         }
     }
 }
@@ -92,6 +97,7 @@ impl Settings {
                         settings.window = Some((w, h));
                     }
                 }
+                "sign_in" => settings.sign_in = SignIn::parse(value),
                 _ => {}
             }
         }
@@ -114,6 +120,9 @@ impl Settings {
         );
         if let Some((w, h)) = self.window {
             text.push_str(&format!("window={}x{}\n", w.round(), h.round()));
+        }
+        if let Some(sign_in) = &self.sign_in {
+            text.push_str(&format!("sign_in={}\n", sign_in.render()));
         }
         text
     }
@@ -157,6 +166,12 @@ mod tests {
             subtitle_size: 34.0,
             repeat: Repeat::All,
             window: Some((1280.0, 720.0)),
+            sign_in: SignIn::browser("firefox:/home/me/.config/mozilla/firefox").ok(),
+        };
+        assert_eq!(Settings::parse(&settings.render()), settings);
+        let settings = Settings {
+            sign_in: SignIn::cookies("/home/me/cookies.txt".into()).ok(),
+            ..settings
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
     }
@@ -172,6 +187,8 @@ mod tests {
         assert_eq!(parsed.repeat, Repeat::One);
         assert_eq!(parsed.window, None, "a window too small to use is ignored");
         assert_eq!(parsed.subtitle_size, 64.0, "clamped, like the control");
+        let parsed = Settings::parse("sign_in=browser:netscape\n");
+        assert_eq!(parsed.sign_in, None, "a browser yt-dlp does not read");
         assert_eq!(Settings::parse(""), Settings::default());
     }
 }

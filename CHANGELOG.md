@@ -10,6 +10,30 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: sign in to YouTube through a browser, chosen in the player
+
+- **Player**: ☰ → **Accounts…** chooses the browser whose YouTube session
+  the player borrows, from the ones with a cookie store in the home
+  directory (a Flatpak or Snap install listed apart), or a `cookies.txt`
+  (#506). It is remembered (`sign_in=` in the settings file), handed to
+  yt-dlp as `--cookies-from-browser <browser>:<profile root>` — a path, so
+  the Flatpak finds Firefox's XDG profile and two installs are told apart —
+  and checked against the subscriptions feed. `--cookies-from-browser` and
+  `--cookies` set it for one run. Before, signing in meant editing
+  yt-dlp's configuration, which the Flatpak's sandbox hides.
+- **Player**: a YouTube video is asked for as nobody first, and again
+  signed in only when YouTube refuses for a reason signing in answers (an
+  age or bot check, a private or members-only video). Signed in, yt-dlp
+  gives up the client that serves HLS without running YouTube's JavaScript;
+  where no runtime is installed, the player says that is what is missing.
+- **Player**: in the Flatpak the Accounts panel offers Firefox only, and
+  says why: Chrome and the browsers built on it lock their cookies with the
+  desktop's keyring, which the sandbox cannot open (a `cookies.txt` still
+  works). Outside it, a keyring yt-dlp cannot open — Python's
+  `secretstorage` or `kwallet-query` missing — is said in yt-dlp's words,
+  not as the "sign in" refusal the cookie-less request then got. A bad
+  `--cookies` path is a usage error.
+
 ### Added: Twitch clips
 
 - **Player**: `clips.twitch.tv/<slug>` and `twitch.tv/<channel>/clip/<slug>`

@@ -87,6 +87,29 @@ pub async fn open_subtitles() -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
+/// Ask for a `cookies.txt` to sign in with (#506).
+pub async fn open_cookies() -> Result<Vec<PathBuf>, String> {
+    let request = OpenFileRequest::default()
+        .title("Sign in with a cookies file")
+        .multiple(false)
+        .modal(true)
+        .filter(FileFilter::new("Netscape cookies").glob("*.txt"))
+        .filter(FileFilter::new("All files").glob("*"));
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("no file dialog available ({e})"))?
+        .response()
+        .map_err(|e| format!("the file dialog was closed ({e})"))?;
+
+    Ok(response
+        .uris()
+        .iter()
+        .filter_map(|uri| path_of(uri.as_str()))
+        .collect())
+}
+
 /// The local path a `file://` URI names.
 ///
 /// Anything else — a `http://` URI from a portal backend that offers remote

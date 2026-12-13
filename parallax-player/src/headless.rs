@@ -60,7 +60,10 @@ async fn play(args: Args) -> Result<i32> {
     }
     let options = args.options();
 
-    let probed = engine::probe_location(location, args.stream_options()).await?;
+    // A run with no window is still this viewer's: the sign-in the Accounts
+    // panel remembered applies, unless the command line gives one.
+    let remembered = crate::settings::load().sign_in;
+    let probed = engine::probe_location(location, args.stream_options(remembered)).await?;
     let engine = Engine::build(probed, &options)?;
     tracing::info!("headless: {}", engine.source.summary());
 

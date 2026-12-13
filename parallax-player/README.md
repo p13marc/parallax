@@ -344,10 +344,30 @@ which yt-dlp's maintainers do full time; this player asks them, as mpv does.
 
 When it will not play, the reason is yt-dlp's, in its words: unavailable,
 private, members-only, age-restricted, not in your region, a premiere not
-started yet. yt-dlp's own configuration file applies, which is where
-`--cookies-from-browser` goes for a video that needs an account. Running
-yt-dlp with no JavaScript runtime (deno) installed still works today, with
-fewer formats; `RUST_LOG=parallax_player=debug` shows its warning.
+started yet. yt-dlp's own configuration file applies. Running yt-dlp with no
+JavaScript runtime (deno) installed still works today, with fewer formats;
+`RUST_LOG=parallax_player=debug` shows its warning.
+
+### Signing in
+
+**☰ → Accounts…** picks the browser you are signed in to YouTube with —
+the ones with a cookie store in your home are listed (Firefox, Chrome,
+Chromium, Brave, Edge, Opera, Vivaldi, Whale; a Flatpak or Snap install
+separately) — or a `cookies.txt` you exported. The choice is remembered,
+and the panel asks YouTube whether it sees you signed in (one entry of your
+subscriptions feed). The player keeps no password and never opens the
+cookie store: yt-dlp reads it on each run (`--cookies-from-browser`). For
+one run, `--cookies-from-browser firefox[:PROFILE]` or `--cookies FILE` on
+the command line wins over the remembered choice.
+
+A video is still asked for as nobody first, and again as you only when
+YouTube refuses for a reason signing in answers — an age check, "confirm
+you're not a bot", a private or members-only video. Signed in, yt-dlp
+cannot use the client that hands out HLS without running YouTube's
+JavaScript, so a video played that way needs a JavaScript runtime for
+yt-dlp: deno, or node with `--js-runtimes node` in yt-dlp's configuration.
+The player says so when that is what is missing. An age-restricted video
+comes without HLS even signed in, and DASH is not played.
 
 ```bash
 parallax-player --resolve youtu.be/aqz-KE-bpKQ   # the playlist URL, or why not
@@ -358,7 +378,7 @@ The URL `--resolve` prints is good for about six hours, from this machine
 only, and has its IP address in its path — keep it to yourself. A session
 that outlives it asks yt-dlp again. H.264 tops out at 1080p60 on YouTube:
 the VP9 variants above it are not offered. Not done: playlists and channel
-pages, DASH, signing in, chat.
+pages, DASH, chat.
 
 ## The machine-readable summary
 

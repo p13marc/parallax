@@ -51,6 +51,8 @@ use parallax::elements::streaming::UrlRefresher;
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
+use crate::signin::SignIn;
+
 /// Where yt-dlp is, when it is not `yt-dlp` on `PATH`.
 pub const PROGRAM_VAR: &str = "PARALLAX_YTDLP";
 
@@ -171,6 +173,14 @@ pub enum YoutubeError {
     Failed(String),
     /// yt-dlp answered in a shape this was not written against.
     Unexpected(String),
+    /// Signed in, YouTube serves the video only to a player that runs its
+    /// JavaScript, and yt-dlp has no runtime to run it with; yt-dlp's own
+    /// reason (#506).
+    NeedsRuntime(String),
+    /// The browser locks its cookies with the desktop's keyring (Chrome and
+    /// the browsers built on it), and yt-dlp could not open it, so it read
+    /// none; what yt-dlp said (#506).
+    Keyring(String),
 }
 
 impl fmt::Display for YoutubeError {
@@ -195,6 +205,19 @@ impl fmt::Display for YoutubeError {
                 f,
                 "yt-dlp answered in a way this player does not understand ({what}) — the \
                  installed version may be too old, or too new"
+            ),
+            Self::NeedsRuntime(why) => write!(
+                f,
+                "YouTube asked to sign in, and signed in it serves this video only to a \
+                 player that runs its JavaScript, which yt-dlp has no runtime for ({why}). \
+                 Install deno, or put --js-runtimes node in yt-dlp's configuration if node is \
+                 installed"
+            ),
+            Self::Keyring(why) => write!(
+                f,
+                "The browser locks its cookies with the desktop's keyring, and yt-dlp could not \
+                 open it, so it read none — install what it names, or export a cookies.txt from \
+                 the browser ({why})"
             ),
         }
     }
@@ -274,6 +297,8 @@ impl Resolved {
 pub struct Resolver {
     program: OsString,
     timeout: Duration,
+    /// Whose session yt-dlp brings (#506): `None` is nobody's.
+    sign_in: Option<SignIn>,
 }
 
 impl Default for Resolver {
@@ -295,7 +320,15 @@ impl Resolver {
             // Solving the player's challenges takes a JavaScript runtime
             // several seconds on a good day.
             timeout: Duration::from_secs(60),
+            sign_in: None,
         }
+    }
+
+    /// Have YouTube see the viewer signed in to a browser, or by a
+    /// `cookies.txt` (#506), when it asks — see [`resolve`](Self::resolve).
+    pub fn with_sign_in(mut self, sign_in: Option<SignIn>) -> Self {
+        self.sign_in = sign_in;
+        self
     }
 
     /// Bound how long yt-dlp may take: the tests' own.
@@ -305,11 +338,52 @@ impl Resolver {
         self
     }
 
-    /// Ask yt-dlp for `target`'s playlist.
+    /// Ask yt-dlp for `target`'s playlist: as nobody, and again as the
+    /// viewer when YouTube refuses for a reason signing in answers.
+    ///
+    /// Not signed in first, on purpose (#506). Asked with cookies, yt-dlp
+    /// gives up the client that hands out a video's HLS without running
+    /// YouTube's JavaScript (`visionos`, 2026-12), for ones that need it;
+    /// with no JavaScript runtime — the Flatpak has none, and yt-dlp enables
+    /// only deno by default — a signed-in answer has no stream at all. So
+    /// the session is brought only where it is wanted: an age check, a bot
+    /// check, a private or members-only video.
     pub async fn resolve(&self, target: &Target) -> Result<Resolved, YoutubeError> {
+        let url = target.url();
+        let args = ["-J", "--no-playlist", "--", url.as_str()];
+        let stdout = match (self.run(None, &args).await, &self.sign_in) {
+            (Err(YoutubeError::Refused(why)), Some(sign_in)) if asks_to_sign_in(&why) => {
+                // Its first sentence: the rest is yt-dlp's links to its FAQ.
+                let why = why
+                    .split_once(". ")
+                    .map_or(why.as_str(), |(first, _)| first);
+                tracing::info!(
+                    "YouTube asks to sign in ({why}); asking again through {}",
+                    sign_in.label()
+                );
+                self.run(Some(sign_in), &args).await?
+            }
+            (answer, _) => answer?,
+        };
+        read_document(&stdout)
+    }
+
+    /// Whether YouTube sees the viewer signed in: the subscriptions feed,
+    /// one entry of it, answers only someone who is. `Ok` when it does;
+    /// otherwise yt-dlp's reason — "Login details are needed…" when the
+    /// browser's session is not signed in to YouTube, or why the browser's
+    /// cookies could not be read.
+    pub async fn check_sign_in(&self) -> Result<(), YoutubeError> {
+        let args = ["-J", "--flat-playlist", "-I", "1:1", "--", ":ytsubs"];
+        self.run(self.sign_in.as_ref(), &args).await.map(drop)
+    }
+
+    /// Run yt-dlp with `args`, as `sign_in` when there is one, and read
+    /// what it printed.
+    async fn run(&self, sign_in: Option<&SignIn>, args: &[&str]) -> Result<String, YoutubeError> {
         let child = tokio::process::Command::new(&self.program)
-            .args(["-J", "--no-playlist", "--"])
-            .arg(target.url())
+            .args(sign_in.into_iter().flat_map(SignIn::args))
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -335,9 +409,33 @@ impl Resolver {
             tracing::debug!("yt-dlp:{}", scrub(warning));
         }
         if !output.status.success() {
-            return Err(refusal(&stderr, &output.status.to_string()));
+            let refused = refusal(&stderr, &output.status.to_string());
+            if sign_in.is_some()
+                && let YoutubeError::Refused(why) = &refused
+            {
+                // Cookies it could not decrypt are skipped with a line on
+                // stderr, and the request then fails as if signed out: when
+                // it asks to sign in even so, the keyring is why. Any other
+                // refusal (removed, another country) is its own, whatever
+                // a few old cookies did.
+                if asks_to_sign_in(why)
+                    && let Some(said) = keyring_failure(&stderr)
+                {
+                    return Err(YoutubeError::Keyring(said));
+                }
+                // Signed in with no JavaScript runtime, the formats are lost
+                // to a challenge it could not solve, and that warning comes
+                // first; the refusal after it is whatever it then is
+                // ("Requested format is not available"). Not keyed on "no
+                // supported JavaScript runtime", which yt-dlp prints on every
+                // run without one — a private video would read as this.
+                if stderr.contains("challenge solving failed") {
+                    return Err(YoutubeError::NeedsRuntime(why.clone()));
+                }
+            }
+            return Err(refused);
         }
-        read_document(&String::from_utf8_lossy(&output.stdout))
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// A hook for `HlsSrcConfig::with_url_refresher`: resolves `target`
@@ -363,6 +461,24 @@ fn program_from(value: Option<OsString>) -> OsString {
     value
         .filter(|program| !program.is_empty())
         .unwrap_or_else(|| OsStr::new("yt-dlp").to_owned())
+}
+
+/// Whether a refusal is one a signed-in viewer might not get. YouTube's
+/// "Sign in to confirm your age", "Sign in to confirm you're not a bot",
+/// "Private video. Sign in if you've been granted access", a members-only
+/// video's "Join this channel…", yt-dlp's "Login details are needed": each
+/// names signing in, the cookies, or the members.
+fn asks_to_sign_in(why: &str) -> bool {
+    let why = why.to_ascii_lowercase();
+    [
+        "sign in",
+        "--cookies",
+        "login details",
+        "members",
+        "join this channel",
+    ]
+    .iter()
+    .any(|words| why.contains(words))
 }
 
 /// What yt-dlp printed, read.
@@ -478,6 +594,30 @@ fn expiry(url: &str) -> Option<SystemTime> {
     segments.find(|segment| *segment == "expire")?;
     let secs = segments.next()?.parse().ok()?;
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// What yt-dlp said when it could not open the keyring a Chromium-family
+/// browser locks its cookies with: `secretstorage` missing (GNOME),
+/// `kwallet-query` missing (KDE), no key in the keyring, or the warning that
+/// follows any of them. Its words, not ours: they name what to install.
+fn keyring_failure(stderr: &str) -> Option<String> {
+    const SAID: &[&str] = &[
+        "secretstorage not available",
+        "kwallet-query command not found",
+        "failed to read from keyring",
+        "cannot decrypt v11 cookies",
+    ];
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| SAID.iter().any(|said| line.contains(said)))
+        .map(|line| {
+            let line = line
+                .strip_prefix("ERROR:")
+                .or_else(|| line.strip_prefix("WARNING:"))
+                .unwrap_or(line);
+            scrub(line.trim())
+        })
 }
 
 /// yt-dlp's reason for failing, from what it wrote on stderr: its last
@@ -840,6 +980,16 @@ mod tests {
                 "{stderr}"
             );
         }
+        // The panel's check signed out, as yt-dlp 2026.11.23 says it: the
+        // panel's advice reads the start of what is left.
+        let YoutubeError::Refused(why) = refusal(SIGNED_OUT_SUBSCRIPTIONS, "exit status: 1") else {
+            panic!("not a refusal");
+        };
+        assert!(why.starts_with("Login details are needed"), "{why}");
+        assert!(
+            crate::accounts::why_not_signed_in(&YoutubeError::Refused(why))
+                .starts_with("not signed in there")
+        );
         assert_eq!(
             refusal(
                 "Traceback (most recent call last):\n  …\nImportError: x\n",
@@ -848,6 +998,10 @@ mod tests {
             YoutubeError::Failed("it exited with exit status: 1: ImportError: x".into())
         );
     }
+
+    /// What yt-dlp printed for `-J --flat-playlist -I 1:1 -- :ytsubs` with no
+    /// cookies (2026-12-13): the subscriptions extractor names no id.
+    const SIGNED_OUT_SUBSCRIPTIONS: &str = "ERROR: [youtube:subscriptions] Login details are needed to download this content. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies";
 
     #[test]
     fn the_program_is_yt_dlp_unless_it_is_set() {
@@ -859,16 +1013,83 @@ mod tests {
         );
     }
 
-    /// A stand-in for yt-dlp: it checks it was asked the way the real one
-    /// is, and the video id says what it answers. Written once, before any
-    /// test runs it — a script still open for writing while another thread
-    /// forks cannot be executed (`ETXTBSY`).
-    fn stand_in() -> &'static Path {
-        static SCRIPT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
-        let (_, script) = SCRIPT.get_or_init(|| {
+    /// The stand-ins for yt-dlp, and where the recording one writes.
+    struct StandIns {
+        _dir: tempfile::TempDir,
+        /// Checks it was asked the way the real one is; the video id says
+        /// what it answers.
+        replay: PathBuf,
+        /// Writes what it was asked to `log`, and answers as YouTube does
+        /// with and without a sign-in (#506).
+        recorder: PathBuf,
+        log: PathBuf,
+    }
+
+    /// The stand-ins, written once and together, before any test runs
+    /// one — a script still open for writing while another thread forks
+    /// cannot be executed (`ETXTBSY`), so no test writes one of its own.
+    fn stand_ins() -> &'static StandIns {
+        static SCRIPTS: OnceLock<StandIns> = OnceLock::new();
+        SCRIPTS.get_or_init(|| {
             use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/youtube");
+            let log = dir.path().join("argv");
+            let vod = fixtures.join("vod.json");
+            let recorder = dir.path().join("yt-dlp-recorder");
+            std::fs::write(
+                &recorder,
+                format!(
+                    r#"#!/bin/sh
+printf '%s\n' "$@" >> '{log}'
+echo --- >> '{log}'
+case "$1" in --cookies*) signed=yes ;; *) signed=no ;; esac
+for last; do :; done
+case "$signed $last" in
+    "no "*agecheck000)
+        echo "ERROR: [youtube] agecheck000: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication." >&2
+        exit 1 ;;
+    "yes "*noruntime00)
+        echo "WARNING: [youtube] noruntime00: n challenge solving failed: Some formats may be missing. Ensure you have a supported JavaScript runtime and challenge solver script distribution installed." >&2
+        echo "ERROR: [youtube] noruntime00: Requested format is not available. Use --list-formats for a list of available formats" >&2
+        exit 1 ;;
+    "yes "*keyring0000)
+        echo "Extracting cookies from chrome" >&2
+        echo "ERROR: secretstorage not available as the \`secretstorage\` module is not installed. Please install by running \`python3 -m pip install secretstorage\`" >&2
+        echo "WARNING: cannot decrypt v11 cookies: no key found" >&2
+        echo "Extracted 12 cookies from chrome (12 could not be decrypted)" >&2
+        echo "ERROR: [youtube] keyring0000: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication." >&2
+        exit 1 ;;
+    "no "*keyring0000)
+        echo "ERROR: [youtube] keyring0000: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication." >&2
+        exit 1 ;;
+    *membersonly)
+        echo "WARNING: [youtube] No supported JavaScript runtime could be found. Only deno is enabled by default" >&2
+        echo "ERROR: [youtube] membersonly: Join this channel to get access to members-only content like this video, and other exclusive perks." >&2
+        exit 1 ;;
+    "yes "*partialkey0)
+        echo "WARNING: cannot decrypt v11 cookies: no key found" >&2
+        echo "Extracted 40 cookies from chrome (3 could not be decrypted)" >&2
+        echo "ERROR: [youtube] partialkey0: Video unavailable. The uploader has not made this video available in your country" >&2
+        exit 1 ;;
+    "no "*partialkey0)
+        echo "ERROR: [youtube] partialkey0: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication." >&2
+        exit 1 ;;
+    "no "*noruntime00)
+        echo "ERROR: [youtube] noruntime00: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication." >&2
+        exit 1 ;;
+    "no "*private0000)
+        echo "ERROR: [youtube] private0000: Video unavailable. This video has been removed by the uploader" >&2
+        exit 1 ;;
+esac
+tr -d '\n' < '{vod}'; echo
+"#,
+                    log = log.display(),
+                    vod = vod.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o755)).unwrap();
             let script = dir.path().join("yt-dlp");
             std::fs::write(
                 &script,
@@ -893,9 +1114,17 @@ esac
             )
             .unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            (dir, script)
-        });
-        script
+            StandIns {
+                _dir: dir,
+                replay: script,
+                recorder,
+                log,
+            }
+        })
+    }
+
+    fn stand_in() -> &'static Path {
+        &stand_ins().replay
     }
 
     #[tokio::test]
@@ -976,5 +1205,161 @@ esac
             Resolver::with_program(stand_in()).refresher(Target::Video("aqz-KE-bpKQ".into()));
         let url = refresh().await.unwrap();
         assert!(url.starts_with("https://manifest.googlevideo.com/"));
+    }
+
+    /// The sign-in (#506) is brought when YouTube asks for it: a video
+    /// anyone may watch is asked for as nobody, one behind an age check
+    /// again as the viewer; the refresher does the same, the check is
+    /// always the viewer's, and with no sign-in yt-dlp is never given one.
+    /// Signed in on a machine with no JavaScript runtime, the failure says
+    /// so.
+    #[tokio::test]
+    async fn a_sign_in_is_brought_when_youtube_asks_for_it() {
+        let StandIns { recorder, log, .. } = stand_ins();
+        let script = recorder;
+        let runs = || -> Vec<Vec<String>> {
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            std::fs::remove_file(log).ok();
+            text.split("---\n")
+                .filter(|run| !run.is_empty())
+                .map(|run| run.lines().map(str::to_string).collect())
+                .collect()
+        };
+        let watch = |id: &str| format!("https://www.youtube.com/watch?v={id}");
+        let asked = |sign_in: &[&str], id: &str| -> Vec<String> {
+            let url = watch(id);
+            [sign_in, &["-J", "--no-playlist", "--", url.as_str()]]
+                .concat()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
+        let signed = [
+            "--cookies-from-browser",
+            "firefox:/home/me/.config/mozilla/firefox",
+        ];
+        let firefox = SignIn::browser(signed[1]).unwrap();
+        let resolver = Resolver::with_program(script).with_sign_in(Some(firefox));
+
+        // Anyone may watch it: asked once, as nobody.
+        resolver
+            .resolve(&Target::Video("aqz-KE-bpKQ".into()))
+            .await
+            .unwrap();
+        assert_eq!(runs(), [asked(&[], "aqz-KE-bpKQ")]);
+
+        // Behind an age check: asked again, as the viewer — by the
+        // refresher too.
+        let gated = Target::Video("agecheck000".into());
+        resolver.resolve(&gated).await.unwrap();
+        resolver.refresher(gated.clone())().await.unwrap();
+        let twice = [asked(&[], "agecheck000"), asked(&signed, "agecheck000")];
+        assert_eq!(runs(), [&twice[..], &twice[..]].concat());
+
+        // A refusal signing in does not answer is not asked again.
+        let gone = resolver.resolve(&Target::Video("private0000".into())).await;
+        assert!(matches!(gone, Err(YoutubeError::Refused(_))), "{gone:?}");
+        assert_eq!(runs(), [asked(&[], "private0000")]);
+
+        // Signed in with no JavaScript runtime: said in words.
+        let error = resolver
+            .resolve(&Target::Video("noruntime00".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, YoutubeError::NeedsRuntime(_)), "{error:?}");
+        assert!(error.to_string().contains("Install deno"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("Requested format is not available")
+        );
+        runs();
+
+        // A browser whose keyring yt-dlp cannot open: the keyring, in its
+        // words, not the age check the request then failed.
+        let error = resolver
+            .resolve(&Target::Video("keyring0000".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, YoutubeError::Keyring(_)), "{error:?}");
+        assert!(error.to_string().contains("secretstorage"), "{error}");
+        assert!(
+            error.to_string().contains("export a cookies.txt"),
+            "{error}"
+        );
+        runs();
+
+        // Signed in and still refused, on a machine with no runtime: the
+        // refusal, not advice to install one.
+        let error = resolver
+            .resolve(&Target::Video("membersonly".into()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, YoutubeError::Refused(why) if why.starts_with("Join this channel")),
+            "{error:?}"
+        );
+        runs();
+
+        // A few cookies it could not decrypt, and a refusal that is not about
+        // signing in: the refusal, not the keyring.
+        let error = resolver
+            .resolve(&Target::Video("partialkey0".into()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, YoutubeError::Refused(why) if why.contains("your country")),
+            "{error:?}"
+        );
+        runs();
+
+        // The check is always the viewer's.
+        resolver.check_sign_in().await.unwrap();
+        assert_eq!(
+            runs(),
+            [[
+                &signed[..],
+                &["-J", "--flat-playlist", "-I", "1:1", "--", ":ytsubs"]
+            ]
+            .concat()]
+        );
+
+        // A cookies file is passed as a file; and no sign-in, no cookies.
+        let file = SignIn::cookies("/home/me/cookies.txt".into()).unwrap();
+        Resolver::with_program(script)
+            .with_sign_in(Some(file))
+            .resolve(&gated)
+            .await
+            .unwrap();
+        assert_eq!(
+            runs(),
+            [
+                asked(&[], "agecheck000"),
+                asked(&["--cookies", "/home/me/cookies.txt"], "agecheck000")
+            ]
+        );
+        let alone = Resolver::with_program(script).resolve(&gated).await;
+        assert!(matches!(alone, Err(YoutubeError::Refused(_))), "{alone:?}");
+        assert_eq!(runs(), [asked(&[], "agecheck000")]);
+    }
+
+    #[test]
+    fn a_refusal_that_signing_in_answers_is_told_apart() {
+        for why in [
+            "Sign in to confirm your age. This video may be inappropriate for some users.",
+            "Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies",
+            "Private video. Sign in if you've been granted access to this video",
+            "Join this channel to get access to members-only content like this video",
+            "Login details are needed to download this content",
+        ] {
+            assert!(asks_to_sign_in(why), "{why}");
+        }
+        for why in [
+            "Video unavailable. This video has been removed by the uploader",
+            "This live event will begin in 3 hours.",
+            "Requested format is not available",
+        ] {
+            assert!(!asks_to_sign_in(why), "{why}");
+        }
     }
 }
