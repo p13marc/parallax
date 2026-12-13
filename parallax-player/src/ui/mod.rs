@@ -128,6 +128,9 @@ fn notices_and_panels(player: &Player) -> Element<'_, Message> {
     if player.accounts.open {
         stack = stack.push(panels::accounts(player));
     }
+    if player.following.open && player.twitch.is_some() {
+        stack = stack.push(panels::following(player));
+    }
     if player.show_stats {
         stack = stack.push(panels::stats(player));
     }

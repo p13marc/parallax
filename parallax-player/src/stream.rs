@@ -534,6 +534,19 @@ fn clip_qualities(files: &[twitch::ClipQuality], chosen: &twitch::ClipQuality) -
         .collect()
 }
 
+impl From<twitch::Broadcast> for About {
+    fn from(broadcast: twitch::Broadcast) -> Self {
+        Self {
+            title: broadcast.title,
+            by: Some(broadcast.channel).filter(|name| !name.is_empty()),
+            category: broadcast.category,
+            viewers: broadcast.viewers,
+            started: broadcast.started,
+            ..Self::default()
+        }
+    }
+}
+
 /// What to tell the viewer about the qualities Twitch keeps for the
 /// channel's subscribers (#508), which its playlist then does not offer:
 /// a guest that signing in as a subscriber gets them, a signed-in viewer
@@ -647,13 +660,8 @@ impl Service {
                     language: None,
                     notices,
                     about: About {
-                        title: resolved.about.title,
-                        by: Some(resolved.about.channel).filter(|name| !name.is_empty()),
-                        category: resolved.about.category,
-                        viewers: resolved.about.viewers,
-                        started: resolved.about.started,
                         viewing: resolved.viewing.as_ref().map(twitch::Viewing::describe),
-                        ..About::default()
+                        ..About::from(resolved.about)
                     },
                 })
             }
@@ -1307,12 +1315,19 @@ pub(crate) mod fixture {
                     // Asked as a signed-in viewer (#507), it is first looked
                     // up as `<path> as <token>`, and as `401 <path> as
                     // <token>` for a sign-in the server refuses; `401
-                    // <path>` is refused to anyone, guest or not.
-                    let token = text.lines().find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("authorization")
-                            .then(|| value.trim().strip_prefix("OAuth ").map(str::to_string))?
-                    });
+                    // <path>` is refused to anyone, guest or not; from a
+                    // device (`X-Device-Id`, #509), as `<path> as <token> on
+                    // a device` before that.
+                    let header = |wanted: &str| {
+                        text.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case(wanted)
+                                .then(|| value.trim().to_string())
+                        })
+                    };
+                    let token = header("authorization")
+                        .and_then(|value| value.strip_prefix("OAuth ").map(str::to_string));
+                    let device = header("x-device-id").is_some();
                     let (refused, signed) = {
                         let site = site.lock().unwrap();
                         let anyone = site.get(&format!("401 {path}")).cloned();
@@ -1321,7 +1336,11 @@ pub(crate) mod fixture {
                                 site.get(&format!("401 {path} as {token}"))
                                     .cloned()
                                     .or(anyone),
-                                site.get(&format!("{path} as {token}")).cloned(),
+                                device
+                                    .then(|| site.get(&format!("{path} as {token} on a device")))
+                                    .flatten()
+                                    .or_else(|| site.get(&format!("{path} as {token}")))
+                                    .cloned(),
                             ),
                             None => (anyone, None),
                         }
@@ -1696,6 +1715,51 @@ pub(crate) mod tests {
         let notice = &description.notices[0];
         assert!(notice.contains("integrity check"), "{notice}");
         assert!(!notice.contains("Sign in"), "{notice}");
+    }
+
+    /// Who of those followed is live (#509): asked with the session and a
+    /// device id, which is what makes the answer the viewer's; nothing is
+    /// asked signed out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_followed_channels_are_asked_as_the_viewer_on_a_device() {
+        let site = fixture::Site::default();
+        {
+            let mut files = site.lock().unwrap();
+            let sections = |id: &str| {
+                serde_json::json!({"data": {"sideNav": {"sections": {"edges": [
+                    {"node": {"id": id, "content": {"edges": [{"node": {
+                        "__typename": "Stream",
+                        "title": "Grand Final",
+                        "viewersCount": 73484,
+                        "createdAt": "2026-12-13T05:24:47Z",
+                        "game": {"displayName": "Counter-Strike"},
+                        "broadcaster": {"login": "pgl", "displayName": "PGL"},
+                    }}]}}},
+                ]}}}})
+                .to_string()
+                .into_bytes()
+            };
+            files.insert(
+                "/gql as goodtoken0123 on a device".into(),
+                sections("provider-side-nav-followed-channels-1"),
+            );
+            // Without a device id, the popular channels: what a guest gets.
+            files.insert("/gql as goodtoken0123".into(), sections(""));
+        }
+        let addr = fixture::serve(site).await;
+        let resolver = |token: Option<&str>| {
+            twitch::Resolver::new(HttpClient::shared().unwrap())
+                .with_endpoints(format!("http://{addr}/gql"), format!("http://{addr}"))
+                .with_token(token.and_then(twitch::AuthToken::new))
+        };
+        let live = resolver(Some("goodtoken0123")).followed().await.unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].login, "pgl");
+        assert_eq!(live[0].about.title.as_deref(), Some("Grand Final"));
+        assert_eq!(
+            resolver(None).followed().await,
+            Err(twitch::TwitchError::NotSignedIn)
+        );
     }
 
     /// Who Twitch sees (#507): the viewer a session belongs to, nobody

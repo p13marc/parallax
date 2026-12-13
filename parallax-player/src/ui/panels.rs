@@ -334,6 +334,47 @@ pub fn accounts(player: &Player) -> Element<'_, Message> {
         .into()
 }
 
+/// The followed Twitch channels that are live (#509), in a panel of their
+/// own: the welcome screen's list, for while something plays.
+pub fn following(player: &Player) -> Element<'_, Message> {
+    let mut list = column![].spacing(2);
+    for channel in &player.following.live {
+        list = list.push(super::welcome::live_channel(channel));
+    }
+    let mut body = column![
+        row![
+            text("Live on Twitch")
+                .size(16)
+                .font(BOLD)
+                .width(Length::Fill),
+            button(style::icon(&icons::CLOSE, 16.0, iced::Color::WHITE))
+                .on_press(Message::ToggleFollowing)
+                .padding(4)
+                .style(style::osd_button(1.0, false)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+    ]
+    .spacing(8);
+    if player.following.live.is_empty() {
+        body = body.push(
+            text(super::welcome::following_empty(&player.following).to_string())
+                .size(13)
+                .color(style::white(0.7)),
+        );
+    } else {
+        body = body.push(list);
+        if let Some(why) = &player.following.problem {
+            body = body.push(text(why.clone()).size(12).color(style::white(0.5)));
+        }
+    }
+    container(body)
+        .padding(16)
+        .width(Length::Fill)
+        .style(style::panel)
+        .into()
+}
+
 /// The Accounts panel's Twitch line (#507): whom Twitch sees, and the
 /// button that changes it.
 fn twitch_row(player: &Player) -> Element<'_, Message> {

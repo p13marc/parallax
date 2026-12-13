@@ -2592,6 +2592,79 @@ fn a_youtube_list_opens_as_its_videos() {
     assert!(at(&queue_its) < at(&Message::ToggleAccounts));
 }
 
+/// The followed Twitch channels that are live (#509): asked for only while
+/// on screen and signed in, again after a minute, the answer to an ask
+/// overtaken by a sign-out dropped; the panel and its row only signed in.
+#[test]
+fn who_is_live_is_asked_for_while_it_is_shown() {
+    let mut player = idle_player();
+    let rows = |player: &Player| format!("{:?}", ui::menu_actions(player, Menu::Main));
+    let asks = |player: &mut Player| {
+        let before = format!("{:?}", player.following);
+        let _ = player.update(Message::Tick);
+        before != format!("{:?}", player.following)
+    };
+    // Signed out: nothing asked, no row, no panel.
+    assert!(!asks(&mut player));
+    assert!(!rows(&player).contains("ToggleFollowing"));
+    let _ = player.update(Message::ToggleFollowing);
+    assert!(player.following.live.is_empty());
+    assert!(!player.following.open, "no panel signed out");
+
+    player.twitch = Some("Somebody".into());
+    assert!(rows(&player).contains("ToggleFollowing"));
+    // The welcome screen is up: asked at the next tick, and once.
+    assert!(asks(&mut player));
+    assert!(player.following.busy());
+    assert!(!asks(&mut player), "one ask at a time");
+
+    let channel = twitch::Followed {
+        login: "pgl".into(),
+        about: twitch::Broadcast {
+            title: Some("Grand Final".into()),
+            channel: "PGL".into(),
+            category: Some("Counter-Strike".into()),
+            viewers: Some(73484),
+            started: None,
+        },
+    };
+    let serial = |player: &Player| player.following.last_ask();
+    let _ = player.update(Message::Following(
+        serial(&player),
+        Ok(vec![channel.clone()]),
+    ));
+    assert_eq!(player.following.live, std::slice::from_ref(&channel));
+    assert!(!player.following.busy());
+    assert!(!asks(&mut player), "not again within the minute");
+
+    // A channel opened from the panel puts the panel away.
+    let _ = player.update(Message::ToggleFollowing);
+    assert!(player.following.open);
+    let _ = player.update(Message::Open(vec![Location::Url(channel.address())]));
+    assert!(!player.following.open);
+
+    // An error keeps what was listed, and says why.
+    player.following = following::Following::default();
+    player.following.live = vec![channel.clone()];
+    assert!(asks(&mut player));
+    let _ = player.update(Message::Following(
+        serial(&player),
+        Err("Twitch: no".into()),
+    ));
+    assert_eq!(player.following.problem.as_deref(), Some("Twitch: no"));
+    assert_eq!(player.following.live, std::slice::from_ref(&channel));
+
+    // Signed out while an ask is out: its answer is dropped.
+    player.following = following::Following::default();
+    assert!(asks(&mut player));
+    let late = serial(&player);
+    let _ = player.update(Message::TwitchSignOut);
+    let _ = player.update(Message::Following(late, Ok(vec![channel])));
+    assert!(player.following.live.is_empty());
+    assert!(!rows(&player).contains("ToggleFollowing"));
+    assert!(!asks(&mut player));
+}
+
 /// #325: the keyboard walks a menu. The rows it stands on are the rows that
 /// are drawn — built by the same code — so what Enter sends is what a click
 /// on the lit row would.

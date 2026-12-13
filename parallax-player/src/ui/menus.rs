@@ -449,7 +449,7 @@ fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
     let playing = player.engine.is_some();
     let open = |list: youtube::List| Message::Open(vec![Location::parse(&list.address())]);
     // Rows are counted for the keyboard in the order they are built (#325),
-    // so what is drawn above the YouTube rows is built before them.
+    // so what is drawn above the service rows is built before them.
     let head = column![
         item(rows, "Open…", "O", Some(Message::OpenDialog)),
         item(
@@ -461,17 +461,18 @@ fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
         item(rows, "Queue", "P", Some(Message::TogglePlaylist)),
     ]
     .spacing(1);
-    // YouTube (#510): the signed-in viewer's feeds; the playlist the video
-    // playing was opened from; the rest of a list.
-    let mut youtube_rows = column![].spacing(1);
+    // The services: YouTube's feeds for a signed-in viewer, the playlist
+    // the video playing was opened from, the rest of a list (#510); who of
+    // those followed on Twitch is live (#509).
+    let mut service_rows = column![].spacing(1);
     if player.stream.sign_in.is_some() {
         for (label, feed) in [
             ("YouTube Subscriptions", youtube::Feed::Subscriptions),
             ("YouTube Watch Later", youtube::Feed::WatchLater),
             ("YouTube History", youtube::Feed::History),
         ] {
-            youtube_rows =
-                youtube_rows.push(item(rows, label, "", Some(open(youtube::List::Feed(feed)))));
+            service_rows =
+                service_rows.push(item(rows, label, "", Some(open(youtube::List::Feed(feed)))));
         }
     }
     let from_a_playlist =
@@ -483,7 +484,7 @@ fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
                 Location::File(_) => false,
             });
     if from_a_playlist {
-        youtube_rows = youtube_rows.push(item(
+        service_rows = service_rows.push(item(
             rows,
             "Queue the Rest of Its Playlist",
             "",
@@ -491,17 +492,26 @@ fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
         ));
     }
     if player.more.is_some() {
-        youtube_rows = youtube_rows.push(item(
+        service_rows = service_rows.push(item(
             rows,
             "Queue More of the List",
             "",
             Some(Message::QueueMore),
         ));
     }
+    // Twitch (#509): who of those followed is live, signed in only.
+    if player.twitch.is_some() {
+        service_rows = service_rows.push(item(
+            rows,
+            "Live on Twitch…",
+            "",
+            Some(Message::ToggleFollowing),
+        ));
+    }
     container(
         column![
             head,
-            youtube_rows,
+            service_rows,
             separator(),
             item(
                 rows,

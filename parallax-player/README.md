@@ -328,6 +328,13 @@ that stream higher. Qualities kept for the channel's subscribers are named
 when the stream opens, and a stream or recording only subscribers may watch
 says whether signing in, or another account, is what it needs.
 
+Signed in, the channels you follow that are live are on the welcome
+screen under **Live on Twitch**, and in **☰ → Live on Twitch…** while
+something plays: name, title, category, how long they have been live, and
+how many are watching. Click one to open it. The list is asked for when it
+comes on screen and every minute while it stays there, never in the
+background. It is the list twitch.tv's own side bar shows.
+
 A clip — `clips.twitch.tv/<slug>` or `twitch.tv/<channel>/clip/<slug>` — is
 no stream but an MP4 file per quality, signed by the same kind of token: one
 request finds them, and the clip plays as a film on a web server does, the

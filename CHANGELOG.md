@@ -10,6 +10,20 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: the followed Twitch channels that are live
+
+- **Player**: signed in to Twitch, the welcome screen lists the followed
+  channels that are live (#509), and **☰ → Live on Twitch…** opens the
+  same list while something plays. Each row shows the title, channel,
+  category, uptime and viewers, and opens the channel when clicked. It is
+  asked for when shown and every minute while shown, never otherwise.
+  The list is twitch.tv's side-bar query (`sideNav`, its followed-channels
+  section), sent inline with the session and an `X-Device-Id`, as the site
+  sends one. `currentUser { followedLiveUsers }` / `follows` answer
+  "service error" to a web session, and Helix's `/streams/followed` wants
+  a scope that session lacks. Not done: opening a live row with Enter,
+  and the optional go-live notification.
+
 ### Added: YouTube playlists and feeds
 
 - **Player**: a YouTube playlist address opens as its videos (#510). Each

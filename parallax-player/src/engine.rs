@@ -353,6 +353,16 @@ impl About {
     /// broadcast has been going at `now`, how many were watching. `None`
     /// when the service said none of it.
     pub fn broadcast(&self, now: std::time::SystemTime) -> Option<String> {
+        self.on_air(now, "watching when opened")
+    }
+
+    /// What is on now, for a list of live channels (#509): as
+    /// [`broadcast`](Self::broadcast), with the viewers counted just now.
+    pub fn live_now(&self, now: std::time::SystemTime) -> Option<String> {
+        self.on_air(now, "watching")
+    }
+
+    fn on_air(&self, now: std::time::SystemTime, watching: &str) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(category) = &self.category {
             parts.push(category.clone());
@@ -367,7 +377,7 @@ impl About {
             });
         }
         if let Some(viewers) = self.viewers {
-            parts.push(format!("{} watching when opened", thousands(viewers)));
+            parts.push(format!("{} {watching}", thousands(viewers)));
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }

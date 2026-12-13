@@ -434,6 +434,114 @@ fn asked_signed_in(url: &str) -> bool {
         .is_some_and(|claims| !claims["user_id"].is_null())
 }
 
+/// The side bar's query (#509), cut to what is read: each section's id, and
+/// a live channel's broadcast. A followed channel that is not live comes as
+/// a `User`, and is not asked about.
+const FOLLOWED_QUERY: &str = r#"{"query":"{ sideNav(input: {recommendationContext: {platform: \"web\"}, followSortOrder: CCV}) { sections { edges { node { id content { edges { node { __typename ... on Stream { title viewersCount createdAt game { displayName } broadcaster { login displayName } } } } } } } } } }"}"#;
+
+/// The side bar's followed-channels section.
+const FOLLOWED_SECTION: &str = "provider-side-nav-followed-channels-1";
+
+/// A device id for one ask, as the site makes one: 32 hex digits, random.
+/// Nothing ties it to this machine, and none is kept.
+fn device_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
+/// A channel the viewer follows, live now (#509).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Followed {
+    /// Its login, checked as an address's is: the channel opens by it.
+    pub login: String,
+    pub about: Broadcast,
+}
+
+impl Followed {
+    /// The channel's address, as it is opened.
+    pub fn address(&self) -> String {
+        format!("https://twitch.tv/{}", self.login)
+    }
+}
+
+/// The side bar's answer, read: the live channels of its followed section.
+/// An answer with no section of the viewer's own — the popular channels a
+/// guest gets — is said, not read as following nobody: it is what a
+/// session or a device id Twitch stopped honouring looks like.
+fn read_followed(status: u16, body: &str) -> Result<Vec<Followed>, TwitchError> {
+    if let Some(refused) = session_refused(status, body) {
+        return Err(refused);
+    }
+    let json: Value = serde_json::from_str(body)
+        .map_err(|_| TwitchError::Unexpected(format!("HTTP {status}, and not JSON")))?;
+    if let Some(message) = json.pointer("/errors/0/message").and_then(Value::as_str) {
+        return Err(TwitchError::Api(message.to_string()));
+    }
+    // A server's failure is not the guest's side bar.
+    if !(200..300).contains(&status) {
+        return Err(TwitchError::Unexpected(format!("HTTP {status}")));
+    }
+    let sections: Vec<&Value> = json
+        .pointer("/data/sideNav/sections/edges")
+        .and_then(Value::as_array)
+        .map(|edges| edges.iter().map(|edge| &edge["node"]).collect())
+        .unwrap_or_default();
+    // The viewer's side bar holds the followed section, offline channels
+    // and all; a guest's does not, and with a device id it holds the
+    // recommended one (checked 2026-12-14), which must not read as "no one
+    // you follow is live".
+    let Some(section) = sections.iter().find(|s| s["id"] == FOLLOWED_SECTION) else {
+        return Err(TwitchError::Unexpected(
+            "Twitch sent no list of the channels you follow, as it answers a guest".into(),
+        ));
+    };
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let mut live: Vec<Followed> = section["content"]["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|edge| &edge["node"])
+        .filter(|node| node["__typename"] == "Stream")
+        .filter_map(|stream| {
+            let broadcaster = &stream["broadcaster"];
+            let Some(Target::Channel(login)) = broadcaster["login"].as_str().and_then(channel)
+            else {
+                return None;
+            };
+            Some(Followed {
+                about: Broadcast {
+                    title: text(&stream["title"]),
+                    channel: text(&broadcaster["displayName"]).unwrap_or_else(|| login.clone()),
+                    category: text(&stream["game"]["displayName"]),
+                    viewers: stream["viewersCount"].as_u64(),
+                    started: stream["createdAt"]
+                        .as_str()
+                        .and_then(parse_date_time)
+                        .map(|ns| SystemTime::UNIX_EPOCH + Duration::from_nanos(ns)),
+                },
+                login,
+            })
+        })
+        .collect();
+    live.sort_by_key(|followed| std::cmp::Reverse(followed.about.viewers));
+    Ok(live)
+}
+
 /// What a quality Twitch holds back is called: its `restricted_bitrates`
 /// name the source `chunked`.
 pub fn quality_name(name: &str) -> &str {
@@ -607,20 +715,8 @@ impl Resolver {
     pub async fn viewer(&self) -> Result<Viewer, TwitchError> {
         let query = r#"{"query":"{ currentUser { login displayName } }"}"#;
         let (status, body) = self.ask(query.to_string(), self.token.as_ref()).await?;
-        // Refused, whatever came with it: an edge's error page has no JSON
-        // to say so in.
-        if status == 401 {
-            let why = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|json| json["message"].as_str().map(str::to_string))
-                .unwrap_or_else(|| "HTTP 401".into());
-            // As `read_token_response` reads one: signing in again in the
-            // browser cannot answer an integrity demand.
-            return Err(if why.to_ascii_lowercase().contains("integrity") {
-                TwitchError::IntegrityRequired
-            } else {
-                TwitchError::SignInRefused(why)
-            });
+        if let Some(refused) = session_refused(status, &body) {
+            return Err(refused);
         }
         let json: Value = serde_json::from_str(&body)
             .map_err(|_| TwitchError::Unexpected(format!("HTTP {status}, and not JSON")))?;
@@ -654,12 +750,44 @@ impl Resolver {
         })
     }
 
+    /// The channels the signed-in viewer follows that are live now (#509),
+    /// most watched first.
+    ///
+    /// The list is the site's own: the side bar's `sideNav` query, sent
+    /// inline like every query here, and its followed-channels section. The
+    /// site sends it by the hash of its text (a persisted query), which
+    /// changes whenever the text does; the text itself is what that hash is
+    /// of. Two things make the answer the viewer's rather than a guest's
+    /// "Popular Channels" (observed 2026-12-13): the session, and an
+    /// `X-Device-Id`, as the site sends one. Without the session the
+    /// followed section is not there; without a device id no section but
+    /// the popular one is. `currentUser { followedLiveUsers }` and `follows`
+    /// answer "service error" to a web session, and Helix's
+    /// `/streams/followed` wants a scope the web session's token lacks.
+    pub async fn followed(&self) -> Result<Vec<Followed>, TwitchError> {
+        let token = self.token.as_ref().ok_or(TwitchError::NotSignedIn)?;
+        let (status, body) = self
+            .ask_as(FOLLOWED_QUERY.to_string(), Some(token), Some(&device_id()))
+            .await?;
+        read_followed(status, &body)
+    }
+
     /// POST `body` to the API, as `token` if there is one; the status and
     /// what came back.
     async fn ask(
         &self,
         body: String,
         token: Option<&AuthToken>,
+    ) -> Result<(u16, String), TwitchError> {
+        self.ask_as(body, token, None).await
+    }
+
+    /// [`ask`](Self::ask), from the device `device` names when it names one.
+    async fn ask_as(
+        &self,
+        body: String,
+        token: Option<&AuthToken>,
+        device: Option<&str>,
     ) -> Result<(u16, String), TwitchError> {
         let mut request = self
             .client
@@ -668,6 +796,9 @@ impl Resolver {
             .header("Content-Type", "text/plain;charset=UTF-8");
         if let Some(token) = token {
             request = request.header("Authorization", format!("OAuth {}", token.0));
+        }
+        if let Some(device) = device {
+            request = request.header("X-Device-Id", device);
         }
         let response = request
             .body(body)
@@ -853,6 +984,26 @@ struct Token {
     /// A clip's files, best first, not yet signed.
     files: Vec<ClipQuality>,
     viewing: Option<Viewing>,
+}
+
+/// A session Twitch refused (#507), as `viewer` and the side bar read one:
+/// a 401 whatever came with it — an edge's error page has no JSON to say so
+/// in — in Twitch's words when it has some. An integrity demand is its own,
+/// as `read_token_response` reads one: signing in again in the browser
+/// cannot answer it.
+fn session_refused(status: u16, body: &str) -> Option<TwitchError> {
+    if status != 401 {
+        return None;
+    }
+    let why = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|json| json["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "HTTP 401".into());
+    Some(if why.to_ascii_lowercase().contains("integrity") {
+        TwitchError::IntegrityRequired
+    } else {
+        TwitchError::SignInRefused(why)
+    })
 }
 
 /// Read the answer to [`token_request`].
@@ -1172,6 +1323,104 @@ mod tests {
             },
             "maximum_video_bitrate_kbps": 12500
         })
+    }
+
+    /// The side bar's answer (#509): its followed section's live channels,
+    /// most watched first; a followed channel that is not live, or with a
+    /// login that is not one, left out; following nobody live is an empty
+    /// list, and a guest's answer an error. The shape is what Twitch
+    /// answered on 2026-12-13, with the viewer's channels replaced.
+    #[test]
+    fn the_side_bar_says_who_is_live() {
+        let section =
+            |id: &str, nodes: Value| json!({"node": {"id": id, "content": {"edges": nodes}}});
+        let stream = |login: &str, name: &str, viewers: u64| {
+            json!({"node": {
+                "__typename": "Stream",
+                "title": format!("{name} live"),
+                "viewersCount": viewers,
+                "createdAt": "2026-12-13T05:24:47Z",
+                "game": {"displayName": "Just Chatting"},
+                "broadcaster": {"login": login, "displayName": name},
+            }})
+        };
+        let answer = |sections: Vec<Value>| {
+            json!({"data": {"sideNav": {"sections": {"edges": sections}}}}).to_string()
+        };
+        let body = answer(vec![
+            section(
+                FOLLOWED_SECTION,
+                json!([
+                    stream("smaller", "Smaller", 120),
+                    {"node": {"__typename": "User", "login": "asleep"}},
+                    stream("bigger", "Bigger", 9000),
+                    stream("not a login", "Odd", 5),
+                ]),
+            ),
+            section(
+                "provider-side-nav-recommended-streams-1",
+                json!([stream("other", "Other", 1)]),
+            ),
+        ]);
+        let live = read_followed(200, &body).unwrap();
+        let logins: Vec<&str> = live.iter().map(|f| f.login.as_str()).collect();
+        assert_eq!(logins, ["bigger", "smaller"]);
+        assert_eq!(live[0].address(), "https://twitch.tv/bigger");
+        assert_eq!(live[0].about.title.as_deref(), Some("Bigger live"));
+        assert_eq!(live[0].about.category.as_deref(), Some("Just Chatting"));
+        assert_eq!(live[0].about.viewers, Some(9000));
+        assert!(live[0].about.started.is_some());
+
+        // Following nobody who is live: the section is all `User`s.
+        let nobody = answer(vec![section(
+            FOLLOWED_SECTION,
+            json!([{"node": {"__typename": "User", "login": "asleep"}}]),
+        )]);
+        assert_eq!(read_followed(200, &nobody), Ok(Vec::new()));
+
+        // What a guest gets is not "following nobody". Asked anonymously on
+        // 2026-12-14: one section with no id, or, with a device id, the
+        // recommended streams alone.
+        for guest in ["", "provider-side-nav-recommended-streams-1"] {
+            let guest = answer(vec![section(
+                guest,
+                json!([stream("popular", "Popular", 50000)]),
+            )]);
+            assert!(matches!(
+                read_followed(200, &guest),
+                Err(TwitchError::Unexpected(_))
+            ));
+        }
+        let refused = r#"{"error":"Unauthorized","status":401,"message":"The \"Authorization\" token is invalid."}"#;
+        assert!(matches!(
+            read_followed(401, refused),
+            Err(TwitchError::SignInRefused(_))
+        ));
+        assert!(matches!(
+            read_followed(200, r#"{"errors":[{"message":"service error"}]}"#),
+            Err(TwitchError::Api(_))
+        ));
+        // A 401 is a refused session whatever its body; a server's failure
+        // is no guest's side bar.
+        assert_eq!(
+            read_followed(401, "<html>Unauthorized</html>"),
+            Err(TwitchError::SignInRefused("HTTP 401".into()))
+        );
+        assert_eq!(
+            read_followed(
+                401,
+                r#"{"error":"Unauthorized","status":401,"message":"Client-Integrity token is missing"}"#
+            ),
+            Err(TwitchError::IntegrityRequired)
+        );
+        assert_eq!(
+            read_followed(503, "{}"),
+            Err(TwitchError::Unexpected("HTTP 503".into()))
+        );
+
+        let id = device_id();
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     /// Who asked for a refused playlist is read off its address's token.

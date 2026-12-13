@@ -416,6 +416,20 @@ pub async fn kept_twitch_token() -> Result<Option<twitch::AuthToken>, String> {
     .await
 }
 
+/// The followed channels that are live (#509), asked as the session the
+/// keyring keeps.
+pub async fn followed() -> Result<Vec<twitch::Followed>, String> {
+    let token = kept_twitch_token()
+        .await?
+        .ok_or("the keyring has no Twitch sign-in: sign in again under ☰ → Accounts")?;
+    let client = HttpClient::shared().map_err(|e| e.to_string())?;
+    twitch::Resolver::new(client)
+        .with_token(Some(token))
+        .followed()
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Forget the Twitch session.
 pub async fn sign_out_of_twitch() -> Result<(), String> {
     bounded(PROMPTED_WAIT, async {

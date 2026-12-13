@@ -70,6 +70,7 @@ impl Player {
         // One sheet at a time: Escape closes what is on screen.
         self.show_about = false;
         self.show_shortcuts = false;
+        self.following.open = false;
         self.accounts.sandboxed = signin::sandboxed();
         // Some twenty directories of the home, read off the interface's
         // thread: a home on a network share can take its time.
@@ -156,6 +157,7 @@ impl Player {
                 self.stream.twitch = true;
                 self.accounts.twitch = Work::Idle;
                 self.remember_settings(true);
+                self.forget_following();
             }
             Err(why) => self.accounts.twitch = Work::Failed(why),
         }
@@ -170,6 +172,7 @@ impl Player {
         self.twitch = None;
         self.stream.twitch = false;
         self.remember_settings(true);
+        self.forget_following();
         self.accounts.twitch = Work::Busy;
         let serial = self.accounts.twitch_asks;
         Task::perform(signin::sign_out_of_twitch(), move |result| {

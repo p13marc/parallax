@@ -15,6 +15,7 @@ mod dnd;
 mod engine;
 mod feeds;
 mod folder;
+mod following;
 mod headless;
 mod inhibit;
 mod instance;
@@ -599,6 +600,10 @@ enum Message {
     /// Queue what comes after the playing video in the playlist its
     /// address says it was opened from (#510: `watch?v=…&list=…`).
     QueueRestOfPlaylist,
+    /// Show or hide the followed Twitch channels that are live (#509).
+    ToggleFollowing,
+    /// What ask `.0` for them found.
+    Following(u64, Result<Vec<twitch::Followed>, String>),
     /// Play the playlist entry at this index.
     PlayIndex(usize),
     /// Drop the playlist entry at this index.
@@ -939,6 +944,8 @@ struct Player {
     /// finish, and an older one must not replace a newer list's rest.
     more: Option<feeds::More>,
     more_listing: u64,
+    /// The followed Twitch channels that are live (#509).
+    following: following::Following,
     /// The newest press on the picture, while it may still become a
     /// double-click; and how many there have been, to tell them apart.
     pending_click: Option<u64>,
@@ -1070,6 +1077,7 @@ impl Player {
             played_listing: 0,
             more: None,
             more_listing: 0,
+            following: following::Following::default(),
             pending_click: None,
             clicks: 0,
             last_activity: Instant::now(),
@@ -1584,6 +1592,9 @@ impl Player {
             Message::Open(items) => {
                 self.activity();
                 self.drop_hover = false;
+                // What was opened is what is wanted on screen: the live
+                // list's panel, a channel opened from it, steps aside.
+                self.following.open = false;
                 self.listings += 1;
                 list(
                     items,
@@ -1971,7 +1982,7 @@ impl Player {
                     dnd::shutdown();
                     return iced::exit();
                 }
-                task
+                Task::batch([task, self.ask_following_if_due()])
             }
             // The subscription's only job is to wake an interface that had
             // nothing queued; the widget reads the mailbox itself.
@@ -2038,11 +2049,17 @@ impl Player {
                 // One sheet at a time: Escape closes what is on screen.
                 self.show_shortcuts &= !self.show_about;
                 self.accounts.open &= !self.show_about;
+                self.following.open &= !self.show_about;
                 Task::none()
             }
             Message::ToggleAccounts => self.toggle_accounts(),
             Message::BrowsersFound(browsers) => {
                 self.accounts.browsers = browsers;
+                Task::none()
+            }
+            Message::ToggleFollowing => self.toggle_following(),
+            Message::Following(serial, answer) => {
+                self.following_answered(serial, answer);
                 Task::none()
             }
             Message::SignInWith(sign_in) => self.sign_in_with(sign_in),
@@ -2198,6 +2215,10 @@ impl Player {
                 }
                 if self.accounts.open {
                     self.accounts.open = false;
+                    return Task::none();
+                }
+                if self.following.open {
+                    self.following.open = false;
                     return Task::none();
                 }
                 if self.fullscreen {
@@ -2390,6 +2411,7 @@ impl Player {
                 self.show_shortcuts = !self.show_shortcuts;
                 self.show_about &= !self.show_shortcuts;
                 self.accounts.open &= !self.show_shortcuts;
+                self.following.open &= !self.show_shortcuts;
                 Task::none()
             }
             Message::DropHover(over) => {
@@ -2565,6 +2587,9 @@ impl Player {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
+            // Always, whatever is on screen: the welcome screen's live list
+            // is asked for from it (#509), as is the saved position. Slowing
+            // it when idle must keep one a minute (`following::EVERY`).
             iced::time::every(TICK).map(|_| Message::Tick),
             keyboard::listen()
                 .with((

@@ -9,7 +9,7 @@ use iced::{Alignment, Element, Font, Length, font};
 use parallax::clock::ClockTime;
 
 use super::{icons, style, timecode};
-use crate::{Message, Player};
+use crate::{Message, Player, following};
 
 const BOLD: Font = Font {
     weight: font::Weight::Bold,
@@ -79,5 +79,66 @@ pub fn welcome(player: &Player) -> Element<'_, Message> {
             .push(container(list).clip(true));
     }
 
+    // Signed in to Twitch, who of those followed is live (#509). Nothing at
+    // all signed out, and nothing while no one is — unless the asking went
+    // wrong, which is said: a locked keyring must not look like no one live.
+    let problem = player.following.problem.as_deref();
+    if player.twitch.is_some() && (!player.following.live.is_empty() || problem.is_some()) {
+        let mut list = column![
+            container(text("Live on Twitch").size(13).color(style::white(0.6)))
+                .padding(iced::Padding::new(0.0).left(8.0).bottom(2.0))
+        ]
+        .spacing(2)
+        .width(Length::Fixed(360.0));
+        for channel in player.following.live.iter().take(SHOWN) {
+            list = list.push(live_channel(channel));
+        }
+        if let Some(why) = problem {
+            list = list.push(
+                container(text(why).size(13).color(style::white(0.5)))
+                    .padding(iced::Padding::new(0.0).left(10.0).top(2.0)),
+            );
+        }
+        body = body
+            .push(Space::new().height(Length::Fixed(16.0)))
+            .push(container(list).clip(true));
+    }
+
     body.into()
+}
+
+/// One live channel: who and what, then what it is and for how long;
+/// opened as its address would be.
+pub fn live_channel(channel: &crate::twitch::Followed) -> Element<'_, Message> {
+    let about = crate::engine::About::from(channel.about.clone());
+    let name = about.name().unwrap_or_else(|| channel.login.clone());
+    let on_air = about
+        .live_now(std::time::SystemTime::now())
+        .unwrap_or_default();
+    button(
+        column![
+            text(name).size(14).wrapping(text::Wrapping::None),
+            text(on_air)
+                .size(12)
+                .color(style::white(0.5))
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(2),
+    )
+    .on_press(Message::Open(vec![crate::location::Location::Url(
+        channel.address(),
+    )]))
+    .padding([6, 10])
+    .width(Length::Fill)
+    .style(style::menu_row(false))
+    .into()
+}
+
+/// What the panel says when it lists no one.
+pub fn following_empty(state: &following::Following) -> &str {
+    match (&state.problem, state.busy()) {
+        (Some(why), _) => why,
+        (None, true) => "Asking Twitch…",
+        (None, false) => "No one you follow is live",
+    }
 }
