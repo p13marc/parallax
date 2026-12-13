@@ -104,13 +104,29 @@ impl Entry {
 
 /// Where the list lives.
 ///
-/// `PARALLAX_PLAYER_STATE_DIR` overrides it, which is how the round-trip test
-/// avoids touching a real home directory.
+/// `PARALLAX_PLAYER_STATE_DIR` overrides it (a manual run that must not touch
+/// the real state does this); a test has [`keep_state_in`] instead.
 fn store() -> Option<PathBuf> {
     state_dir().map(|dir| dir.join("recent"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STATE_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Keep this test's player state — the recents, the settings — in `dir`.
+/// A test that does not call it has none: nothing is read or written, and
+/// never in the home directory of whoever runs the tests. Per thread, so
+/// tests running beside each other keep apart (each runs on its own).
+#[cfg(test)]
+pub(crate) fn keep_state_in(dir: &std::path::Path) {
+    TEST_STATE_DIR.with_borrow_mut(|kept| *kept = Some(dir.to_path_buf()));
+}
+
 /// The player's state directory, shared with `settings` (#317).
+#[cfg(not(test))]
 pub(crate) fn state_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("PARALLAX_PLAYER_STATE_DIR") {
         return Some(PathBuf::from(dir));
@@ -120,6 +136,13 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
         _ => PathBuf::from(std::env::var("HOME").ok()?).join(".local/state"),
     };
     Some(base.join("parallax-player"))
+}
+
+/// A test's state directory: the one it chose with [`keep_state_in`], or
+/// none.
+#[cfg(test)]
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    TEST_STATE_DIR.with_borrow(Clone::clone)
 }
 
 /// A line of the list, read back. Not [`Location::parse`]: that reads what
@@ -191,7 +214,10 @@ pub fn remember(location: &Location, title: Option<&str>) {
 /// resume. A file not in the list is added at the front.
 pub fn set_position(location: &Location, position_ms: Option<u64>) {
     let mut entries = load();
-    match entries.iter_mut().find(|entry| &entry.location == location) {
+    match entries
+        .iter_mut()
+        .find(|entry| entry.location.same_as(location))
+    {
         Some(entry) => entry.position_ms = position_ms,
         None => {
             entries = promote(&entries, location);
@@ -205,7 +231,7 @@ pub fn set_position(location: &Location, position_ms: Option<u64>) {
 pub fn position_of(entries: &[Entry], location: &Location) -> Option<u64> {
     entries
         .iter()
-        .find(|entry| &entry.location == location)
+        .find(|entry| entry.location.same_as(location))
         .and_then(|entry| entry.position_ms)
 }
 
@@ -228,10 +254,17 @@ pub fn worth_resuming(position_ns: u64, duration: ClockTime) -> Option<u64> {
 
 /// `path` at the front, whatever it was before, capped at [`LIMIT`].
 fn promote(existing: &[Entry], location: &Location) -> Vec<Entry> {
+    // Under the address it was opened by this time: one stream however it
+    // was written (#505), shown as it was last given — less any start it
+    // names, which would outrank the saved position on every later open.
+    let location = &location.without_start();
     let kept = existing
         .iter()
-        .find(|entry| &entry.location == location)
-        .cloned();
+        .find(|entry| entry.location.same_as(location))
+        .map(|entry| Entry {
+            location: location.clone(),
+            ..entry.clone()
+        });
     let mut out = Vec::with_capacity(existing.len() + 1);
     out.push(kept.unwrap_or_else(|| Entry {
         location: location.clone(),
@@ -241,7 +274,7 @@ fn promote(existing: &[Entry], location: &Location) -> Vec<Entry> {
     out.extend(
         existing
             .iter()
-            .filter(|other| &other.location != location)
+            .filter(|other| !other.location.same_as(location))
             .cloned(),
     );
     out.truncate(LIMIT);
@@ -265,6 +298,32 @@ mod tests {
             .iter()
             .map(|e| e.location.path().unwrap().to_str().unwrap())
             .collect()
+    }
+
+    /// A video is one entry, and one place to resume, however its address
+    /// was written (#505) — listed under the address it was last opened by,
+    /// less the start that address named.
+    #[test]
+    fn a_video_is_one_entry_whatever_its_address() {
+        let url = |text: &str| Location::Url(text.into());
+        let first = url("https://www.youtube.com/watch?v=aqz-KE-bpKQ");
+        let existing = vec![
+            entry("a.mp4", None),
+            Entry {
+                location: first.clone(),
+                position_ms: Some(212_000),
+                title: Some("Big Buck Bunny".into()),
+            },
+        ];
+        let shared = url("https://youtu.be/aqz-KE-bpKQ?t=5");
+        assert_eq!(position_of(&existing, &shared), Some(212_000));
+
+        let after = promote(&existing, &shared);
+        assert_eq!(after.len(), 2, "not listed twice");
+        assert_eq!(after[0].location, url("https://youtu.be/aqz-KE-bpKQ"));
+        assert_eq!(after[0].position_ms, Some(212_000));
+        assert_eq!(after[0].title.as_deref(), Some("Big Buck Bunny"));
+        assert_eq!(position_of(&after, &first), Some(212_000));
     }
 
     #[test]

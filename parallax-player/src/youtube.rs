@@ -430,11 +430,26 @@ fn read_document(stdout: &str) -> Result<Resolved, YoutubeError> {
     })
 }
 
+/// The latest a chapter may start, in seconds: half of what a `ClockTime`'s
+/// nanoseconds hold (`u64::MAX` ns is some 584 years, and is
+/// `ClockTime::NONE`), so the conversion can neither saturate nor land on
+/// the sentinel.
+const MAX_START_SECONDS: f64 = (u64::MAX / 2) as f64 / 1e9;
+
 /// yt-dlp's `chapters`: `[{start_time, end_time, title}]`, in seconds
 /// from the start of the video — the time a finished playlist's position
 /// counts in (#346). `null`, absent, or an entry with no usable start is
-/// none.
+/// none; so is one that starts after the video ends, or past
+/// [`MAX_START_SECONDS`] — a start that saturated into `u64::MAX` would be
+/// `ClockTime::NONE`, no time at all.
 fn chapters(document: &Value) -> Vec<Chapter> {
+    let last = document
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .map_or(MAX_START_SECONDS, |duration| {
+            duration.min(MAX_START_SECONDS)
+        });
     let mut chapters: Vec<Chapter> = document
         .get("chapters")
         .and_then(Value::as_array)
@@ -442,7 +457,7 @@ fn chapters(document: &Value) -> Vec<Chapter> {
         .flatten()
         .filter_map(|chapter| {
             let start = chapter.get("start_time")?.as_f64()?;
-            (start.is_finite() && start >= 0.0).then(|| Chapter {
+            (start.is_finite() && (0.0..=last).contains(&start)).then(|| Chapter {
                 start: ClockTime::from_nanos((start * 1e9).round() as u64),
                 title: chapter
                     .get("title")
@@ -652,9 +667,18 @@ mod tests {
             {"start_time": 0, "end_time": 90.5},
             {"start_time": -1, "title": "Before the start"},
             {"title": "No start"},
+            {"start_time": 679, "title": "After the end"},
+            {"start_time": 1e300, "title": "Never"},
+            // ~634 years: past `u64::MAX` nanoseconds, under a thousand years.
+            {"start_time": 2e10, "title": "Past a ClockTime"},
         ]);
         let chapters = read_document(&document.to_string()).unwrap().chapters;
         assert_eq!(chapters.len(), 2);
+        // With no duration stated, only what a `ClockTime` cannot hold.
+        document.as_object_mut().unwrap().remove("duration");
+        let unbounded = read_document(&document.to_string()).unwrap().chapters;
+        assert_eq!(unbounded.len(), 3);
+        assert!(unbounded.iter().all(|chapter| chapter.start.is_some()));
         assert_eq!(chapters[0].start, ClockTime::ZERO);
         assert_eq!(chapters[0].title, "");
         assert_eq!(chapters[1].start, ClockTime::from_millis(90_500));

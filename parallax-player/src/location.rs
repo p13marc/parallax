@@ -164,6 +164,150 @@ impl Location {
             }
         }
     }
+
+    /// Whether `other` is this one again (#505): a Twitch or YouTube page
+    /// by what it names — `youtu.be/X`, `watch?v=X&t=30` and `shorts/X` are
+    /// one video — and anything else as it is written.
+    pub fn same_as(&self, other: &Self) -> bool {
+        match (self.service(), other.service()) {
+            (Some(this), Some(that)) => this == that,
+            (None, None) => self == other,
+            _ => false,
+        }
+    }
+
+    /// What a service's page names, as one string per stream.
+    fn service(&self) -> Option<String> {
+        let Self::Url(url) = self else {
+            return None;
+        };
+        if let Some(target) = twitch::Target::parse(url) {
+            return Some(match target {
+                twitch::Target::Channel(login) => format!("twitch:{login}"),
+                twitch::Target::Video(id) => format!("twitch-video:{id}"),
+            });
+        }
+        youtube::Target::parse(url).map(|target| match target {
+            youtube::Target::Video(id) => format!("youtube:{id}"),
+            youtube::Target::Live(handle) => format!("youtube-live:{handle}"),
+        })
+    }
+
+    /// Whether this is a service's page for a recording — a YouTube video,
+    /// a Twitch video — which is somewhere to come back to (#505). A
+    /// channel or a broadcast's page is a live stream, and a playlist's own
+    /// address expires with its token.
+    pub fn is_a_recording(&self) -> bool {
+        let Self::Url(url) = self else {
+            return false;
+        };
+        matches!(twitch::Target::parse(url), Some(twitch::Target::Video(_)))
+            || matches!(youtube::Target::parse(url), Some(youtube::Target::Video(_)))
+    }
+
+    /// Where a recording's address says to start (#505): YouTube's and
+    /// Twitch's `t=` (`90`, `90s`, `1m30s`, `1h02m03s`) or YouTube's
+    /// `start=`, in the query or after `#`. It outranks where the
+    /// recording was left. `None` for anything else, and for zero.
+    pub fn start_at(&self) -> Option<parallax::clock::ClockTime> {
+        let Self::Url(address) = self else {
+            return None;
+        };
+        if !self.is_a_recording() {
+            return None;
+        }
+        let (_, query, fragment) = split_address(address);
+        [query, fragment]
+            .into_iter()
+            .flatten()
+            .flat_map(|part| part.split('&'))
+            .find_map(|pair| match pair.split_once('=')? {
+                (key, value) if is_start(key) => seconds_in(value),
+                _ => None,
+            })
+            // Past half of what a `ClockTime` holds, the nanoseconds would
+            // saturate into `ClockTime::NONE`; no recording is that long.
+            .filter(|seconds| (1..=MAX_START_SECONDS).contains(seconds))
+            .map(parallax::clock::ClockTime::from_secs)
+    }
+
+    /// This location without the start its address names: what is kept in
+    /// the recents, where a start would outrank the saved position on every
+    /// later open (#505). A `t=` is an instruction for one open, not part
+    /// of what the video is.
+    pub fn without_start(&self) -> Self {
+        let Self::Url(address) = self else {
+            return self.clone();
+        };
+        if !self.is_a_recording() {
+            return self.clone();
+        }
+        let keep = |part: &str| {
+            part.split('&')
+                .filter(|pair| !is_start(pair.split_once('=').map_or(*pair, |(key, _)| key)))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        let (base, query, fragment) = split_address(address);
+        let mut out = base.to_string();
+        for (mark, part) in [('?', query), ('#', fragment)] {
+            if let Some(part) = part.map(keep).filter(|part| !part.is_empty()) {
+                out.push(mark);
+                out.push_str(&part);
+            }
+        }
+        Self::Url(out)
+    }
+}
+
+/// The latest start an address may name, in seconds: half of a
+/// `ClockTime`'s nanoseconds (`u64::MAX` ns, some 584 years, is
+/// `ClockTime::NONE`).
+const MAX_START_SECONDS: u64 = u64::MAX / 2 / 1_000_000_000;
+
+/// The keys a start is written under: YouTube's and Twitch's `t`, and
+/// YouTube's `start`.
+fn is_start(key: &str) -> bool {
+    matches!(key, "t" | "start")
+}
+
+/// An address cut at its `?` and its `#`: what comes before, the query and
+/// the fragment.
+fn split_address(address: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (rest, fragment) = match address.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(fragment)),
+        None => (address, None),
+    };
+    match rest.split_once('?') {
+        Some((base, query)) => (base, Some(query), fragment),
+        None => (rest, None, fragment),
+    }
+}
+
+/// `90`, or `1h02m03s` and any part of it, in seconds; `None` for anything
+/// else.
+fn seconds_in(value: &str) -> Option<u64> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse().ok();
+    }
+    let (mut total, mut digits, mut any) = (0u64, String::new(), false);
+    for c in value.chars() {
+        let unit = match c {
+            '0'..='9' => {
+                digits.push(c);
+                continue;
+            }
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            _ => return None,
+        };
+        let n: u64 = digits.parse().ok()?;
+        total = total.checked_add(n.checked_mul(unit)?)?;
+        digits.clear();
+        any = true;
+    }
+    (any && digits.is_empty()).then_some(total)
 }
 
 impl From<PathBuf> for Location {
@@ -321,6 +465,113 @@ mod tests {
         let text = path.to_string_lossy().into_owned();
         assert_eq!(Location::parse(&text), Location::File(path.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where an address says to start (#505).
+    #[test]
+    fn an_address_says_where_to_start() {
+        let at = |address: &str| {
+            Location::Url(address.into())
+                .start_at()
+                .map(|t| t.nanos() / 1_000_000_000)
+        };
+        assert_eq!(at("https://youtu.be/aqz-KE-bpKQ?t=90"), Some(90));
+        assert_eq!(
+            at("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=1m30s"),
+            Some(90)
+        );
+        assert_eq!(
+            at("https://www.youtube.com/watch?v=aqz-KE-bpKQ#t=2m"),
+            Some(120)
+        );
+        assert_eq!(
+            at("https://www.youtube.com/embed/aqz-KE-bpKQ?start=45"),
+            Some(45)
+        );
+        assert_eq!(
+            at("https://www.twitch.tv/videos/2945038398?t=01h02m03s"),
+            Some(3723)
+        );
+        // Nothing, zero, nonsense, and a broadcast, which has no time.
+        assert_eq!(at("https://youtu.be/aqz-KE-bpKQ"), None);
+        assert_eq!(at("https://youtu.be/aqz-KE-bpKQ?t=0"), None);
+        assert_eq!(at("https://youtu.be/aqz-KE-bpKQ?t=1x"), None);
+        assert_eq!(at("https://youtu.be/aqz-KE-bpKQ?t=12m5"), None);
+        assert_eq!(at("https://twitch.tv/somebody?t=90"), None);
+        assert_eq!(Location::File("a.mp4?t=9".into()).start_at(), None);
+        // Past what a `ClockTime` holds: no start, rather than NONE.
+        assert_eq!(at("https://youtu.be/aqz-KE-bpKQ?t=99999999999"), None);
+        assert_eq!(
+            at("https://youtu.be/aqz-KE-bpKQ?t=18446744073709551615"),
+            None
+        );
+    }
+
+    /// What the recents keep: the address less its start, the rest as given.
+    #[test]
+    fn a_start_is_not_part_of_what_is_remembered() {
+        let without = |address: &str| Location::Url(address.into()).without_start().to_string();
+        assert_eq!(
+            without("https://www.twitch.tv/videos/123?t=15s"),
+            "https://www.twitch.tv/videos/123"
+        );
+        assert_eq!(
+            without("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=1m30s&list=PL0123456789"),
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PL0123456789"
+        );
+        assert_eq!(
+            without("https://www.youtube.com/watch?v=aqz-KE-bpKQ#t=2m"),
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+        );
+        assert_eq!(
+            without("https://youtu.be/aqz-KE-bpKQ?start=45&si=x#t=9"),
+            "https://youtu.be/aqz-KE-bpKQ?si=x"
+        );
+        // Not a recording: as it was.
+        assert_eq!(
+            without("https://twitch.tv/somebody?t=90"),
+            "https://twitch.tv/somebody?t=90"
+        );
+        assert_eq!(
+            without("https://example.com/a.m3u8?t=9"),
+            "https://example.com/a.m3u8?t=9"
+        );
+    }
+
+    /// One stream, however its address was written (#505).
+    #[test]
+    fn a_stream_is_known_again_by_what_it_names() {
+        let url = |text: &str| Location::Url(text.into());
+        let video = url("https://www.youtube.com/watch?v=aqz-KE-bpKQ");
+        for again in [
+            "https://youtu.be/aqz-KE-bpKQ",
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30s",
+            "https://m.youtube.com/shorts/aqz-KE-bpKQ",
+        ] {
+            assert!(video.same_as(&url(again)), "{again}");
+        }
+        assert!(!video.same_as(&url("https://youtu.be/aqz-KE-bpKX")));
+        assert!(
+            url("https://twitch.tv/videos/123")
+                .same_as(&url("https://www.twitch.tv/videos/123?t=1h"))
+        );
+        // A channel and its recording, a channel and its namesake on
+        // another service, are different streams.
+        assert!(!url("https://twitch.tv/somebody").same_as(&url("https://twitch.tv/videos/1")));
+        assert!(
+            !url("https://twitch.tv/lofigirl").same_as(&url("https://youtube.com/@lofigirl/live"))
+        );
+        // Anything else is itself, as written.
+        assert!(url("https://example.org/a.m3u8").same_as(&url("https://example.org/a.m3u8")));
+        assert!(!url("https://example.org/a.m3u8").same_as(&url("https://example.org/b.m3u8")));
+        assert!(Location::from("/films/a.mkv").same_as(&Location::from("/films/a.mkv")));
+
+        assert!(video.is_a_recording());
+        assert!(url("https://twitch.tv/videos/123").is_a_recording());
+        assert!(!url("https://twitch.tv/somebody").is_a_recording());
+        assert!(!url("https://youtube.com/@lofigirl/live").is_a_recording());
+        assert!(!url("https://example.org/a.m3u8").is_a_recording());
+        assert!(!Location::from("/films/a.mkv").is_a_recording());
     }
 
     #[test]

@@ -1213,20 +1213,34 @@ impl Player {
         if self.resume_offer.is_some() {
             return;
         }
-        let Some(engine) = &self.engine else {
+        if self.engine.is_none() {
             return;
-        };
+        }
+        if let Some((location, keep)) = self.position_to_save() {
+            recent::set_position(&location, keep);
+        }
+        self.recent = recent::load();
+    }
+
+    /// What [`save_position`](Self::save_position) records: where, and the
+    /// position worth offering (`None`: nothing to resume). `None` for
+    /// what has no position to come back to.
+    ///
+    /// A file, or a finished recording opened from its service's page
+    /// (#505) — seekable in time, like a file. Not a live stream, nor a
+    /// playlist's own address, which expires with its token.
+    fn position_to_save(&self) -> Option<(Location, Option<u64>)> {
+        let engine = self.engine.as_ref()?;
+        let location = &engine.source.location;
+        if location.path().is_none() && !(location.is_a_recording() && !engine.is_live()) {
+            return None;
+        }
         let at = self
             .seek
             .target()
             .or_else(|| self.position.to_option().map(|p| p.nanos()));
         let keep = at.and_then(|at| recent::worth_resuming(at, self.duration()));
-        // Files only: a live stream has no position to come back to, and a
-        // recording's address is remembered when it is opened.
-        if engine.source.location.path().is_some() {
-            recent::set_position(&engine.source.location, keep);
-        }
-        self.recent = recent::load();
+        Some((location.clone(), keep))
     }
 
     /// Start playing after the resume seek, now that it has landed.

@@ -10,6 +10,20 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: a YouTube or Twitch video resumes where it was left
+
+- **Player**: a YouTube video or a Twitch recording opened by its page is
+  remembered where it was left and offers **Resume** on the next open, as
+  a file does (#505); it was files only. Recently Played knows a stream by
+  what its address names (`Location::same_as`), so `youtu.be/X`,
+  `watch?v=X&t=30` and `shorts/X` are one entry and one position. A live
+  stream, and a playlist's own address, are not remembered with a position.
+  An address that names a start — YouTube's or Twitch's `t=` (`90`, `1m30s`,
+  `1h02m03s`), YouTube's `start=` — starts there and offers nothing: what
+  the address says outranks where it was left. `t=` used to be ignored.
+  Recently Played keeps the video without its start, so opened from there
+  it offers **Resume** again; a start past the end is no start.
+
 ### Added: YouTube chapters on the seek bar
 
 - **Player**: a YouTube video's chapters (the ones its uploader wrote, as

@@ -463,6 +463,15 @@ pub struct Probed {
 }
 
 impl Probed {
+    /// An opened transport stream — a `.ts` file, or HLS (#350) — and what
+    /// was found in it.
+    pub(crate) fn stream(source: crate::stream::TsSource, description: SourceDescription) -> Self {
+        Self {
+            source: ProbedSource::Ts(Box::new(source)),
+            description,
+        }
+    }
+
     /// Split into the open demuxer and what the probe found.
     ///
     /// The thumbnailer (#282) probes a second time for a second, independent
@@ -534,10 +543,7 @@ pub fn probe(path: &Path) -> anyhow::Result<Probed> {
             let (source, mut description) = stream::probe_file(path)?;
             description.location = path.into();
             playable(&description)?;
-            Ok(Probed {
-                source: ProbedSource::Ts(Box::new(source)),
-                description,
-            })
+            Ok(Probed::stream(source, description))
         }
     }
 }
@@ -672,10 +678,7 @@ pub async fn probe_url(url: &str, options: &StreamOptions) -> anyhow::Result<Pro
                 return match stream::probe_url(url, options).await {
                     Ok((source, description)) => {
                         playable(&description)?;
-                        Ok(Probed {
-                            source: ProbedSource::Ts(Box::new(source)),
-                            description,
-                        })
+                        Ok(Probed::stream(source, description))
                     }
                     Err(e) => Err(e.context(format!("read as a file, it gave: {why}"))),
                 };
@@ -684,10 +687,7 @@ pub async fn probe_url(url: &str, options: &StreamOptions) -> anyhow::Result<Pro
     }
     let (source, description) = stream::probe_url(url, options).await?;
     playable(&description)?;
-    Ok(Probed {
-        source: ProbedSource::Ts(Box::new(source)),
-        description,
-    })
+    Ok(Probed::stream(source, description))
 }
 
 /// Open whatever `location` is. The file half blocks, so it runs on the

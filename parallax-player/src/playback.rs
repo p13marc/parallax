@@ -208,8 +208,22 @@ impl Player {
                         load = self.load_sidecar(shown);
                     }
                 }
+                // A start at or past the end is no place to start.
+                let duration = self.duration();
+                let named_start = request.location.start_at().filter(|start| {
+                    self.engine.as_ref().is_some_and(|e| !e.is_live())
+                        && duration
+                            .to_option()
+                            .is_none_or(|duration| *start < duration)
+                });
                 if let Some(ResumeAt { at, play }) = self.resume_at.take() {
                     self.seek_held(at, play);
+                } else if let Some(start) = named_start {
+                    // The address names where to start (`t=`), and that
+                    // outranks where it was left (#505). It needs nobody to
+                    // answer, so an entry reached by advancing starts there
+                    // too; a rebuild keeps its own place, above.
+                    self.seek_held(start.nanos(), true);
                 } else if request.offer
                     && let Some(at) = left_at
                     && let Some(engine) = &self.engine

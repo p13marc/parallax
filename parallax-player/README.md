@@ -183,7 +183,12 @@ and going backwards keep it in step.
 
 A file left part-way through (more than 10 s in, less than 95 % of the way)
 is remembered, and opening it again offers **Resume** or **Start Again**
-before anything plays. The position lives beside the recent-files list in
+before anything plays. So is a YouTube video or a twitch.tv recording opened
+by its page, under whichever of its addresses it is opened by next —
+`youtu.be/…`, `watch?v=…&t=…` and `shorts/…` are one video; a live stream
+and a playlist's own address are not, having no position to come back to and
+a token that expires. An address that names a start (`t=90`, `t=1m30s`,
+YouTube's `start=`) starts there instead, and asks nothing. The position lives beside the recent-files list in
 `$XDG_STATE_HOME/parallax-player/recent`, and is written every 30 s while a
 film plays, so a crash or a logout does not lose it. Volume, mute, speed,
 subtitle size, repeat and the window's size are remembered in `settings`

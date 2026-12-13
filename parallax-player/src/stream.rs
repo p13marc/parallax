@@ -388,7 +388,7 @@ pub(crate) async fn probe_url(
 
 /// [`probe_url`] past choosing the service: what a test enters with a
 /// service pointed at servers of its own.
-async fn probe_through(
+pub(crate) async fn probe_through(
     url: &str,
     client: HttpClient,
     options: &StreamOptions,
@@ -440,7 +440,7 @@ async fn probe_through(
 
 /// A page that names a stream without being its playlist: the service is
 /// asked for the playlist first.
-enum Service {
+pub(crate) enum Service {
     Twitch(twitch::Target, twitch::Resolver),
     /// Through yt-dlp (#395).
     YouTube(youtube::Target, youtube::Resolver),

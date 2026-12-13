@@ -416,6 +416,36 @@ async fn playing(site: &stream::fixture::Site, path: &str) -> Player {
     player
 }
 
+/// Answer the probe `player` is waiting for: open the Twitch recording at
+/// `address` through a stand-in Twitch at `addr`, as `probe_url` would
+/// through the real one.
+async fn answer_probe(player: &mut Player, address: &str, addr: std::net::SocketAddr) {
+    // Leaving a pipeline tears it down in a task the window runs; here the
+    // engine went with the task, unrun, and what it would end with is said.
+    if matches!(player.stage, Stage::TearingDown { .. }) {
+        let _ = player.update(Message::TornDown);
+    }
+    let Stage::Probing(request) = &player.stage else {
+        panic!("not probing: {:?}", player.stage);
+    };
+    let seq = request.seq;
+    let client = parallax::elements::HttpClient::shared().unwrap();
+    let resolver = twitch::Resolver::new(client.clone())
+        .with_endpoints(format!("http://{addr}/gql"), format!("http://{addr}"));
+    let target = twitch::Target::parse(address).expect("a Twitch address");
+    let service = stream::Service::Twitch(target, resolver);
+    let (source, description) = stream::probe_through(
+        address,
+        client,
+        &stream::StreamOptions::default(),
+        Some(service),
+    )
+    .await
+    .expect("the recording opens");
+    let probed = engine::Probed::stream(source, description);
+    let _ = player.update(Message::Probed(seq, ProbeCell::new(Ok(probed))));
+}
+
 /// A player playing the H.264/AAC fixture file, as a freshly opened file
 /// is: its track serial taken, nothing seeked yet.
 fn playing_file() -> Player {
@@ -1297,6 +1327,151 @@ fn the_keys_other_players_have_are_here_too() {
     ));
 }
 
+/// #505's acceptance: a recording opened through its page, left part-way
+/// and opened again, offers to resume where it was left, and accepting
+/// lands there — held until it does, so nothing of the opening plays. An
+/// address naming a start (`t=`) starts there instead, and offers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_opened_again_resumes_where_it_was_left() {
+    use stream::fixture;
+    let state = tempfile::tempdir().unwrap();
+    recent::keep_state_in(state.path());
+
+    // A finished recording of 20 one-second segments, behind a stand-in
+    // Twitch: the recorded answer's shape (`twitch.rs`), cut to what is read.
+    let segments = fixture::segments(20).await;
+    let site = fixture::Site::default();
+    {
+        let mut files = site.lock().unwrap();
+        for (n, segment) in segments.iter().enumerate() {
+            files.insert(format!("/vod/seg/{n}.ts"), segment.clone());
+        }
+        files.insert("/vod/123.m3u8".into(), fixture::playlist(0, 20, &[], true));
+        let claims = serde_json::json!({
+            "authorization": {"forbidden": false, "reason": ""},
+            "chansub": {"restricted_bitrates": []},
+            "expires": 1796038625,
+            "vod_id": 123,
+        });
+        let answer = serde_json::json!({"data": {
+            "video": {
+                "title": "Stage 2",
+                "owner": {"displayName": "PGL"},
+                "game": {"displayName": "Counter-Strike"},
+            },
+            "videoPlaybackAccessToken": {"value": claims.to_string(), "signature": "0123"},
+        }});
+        files.insert("/gql".into(), answer.to_string().into_bytes());
+    }
+    let addr = fixture::serve(site).await;
+
+    let mut player = idle_player();
+    player.options = Options {
+        hwdec: engine::HwDec::Off,
+        audio: false,
+        sync: false,
+        ..Options::default()
+    };
+    let page = "https://www.twitch.tv/videos/123";
+    player.playlist.extend([Location::Url(page.into())]);
+
+    // Opened the first time: nothing to offer.
+    let _ = player.update(Message::PlayIndex(0));
+    answer_probe(&mut player, page, addr).await;
+    assert!(matches!(player.stage, Stage::Playing));
+    assert_eq!(player.resume_offer, None);
+
+    // Left at 12 s: opening it again is what leaves it, and remembers where.
+    player.position = ClockTime::from_secs(12);
+    let _ = player.update(Message::PlayIndex(0));
+    assert_eq!(
+        recent::position_of(&recent::load(), &Location::Url(page.into())),
+        Some(12_000)
+    );
+    answer_probe(&mut player, page, addr).await;
+    assert_eq!(
+        player.resume_offer,
+        Some(12_000_000_000),
+        "the offer names it"
+    );
+    assert!(player.paused, "held while the viewer decides");
+
+    // Accepted: a seek to 12 s, held until it lands, then playing — and the
+    // first picture after the seek's flush is from there.
+    let landed = player.seeks_landed.0;
+    let _ = player.update(Message::Resume(true));
+    assert!(player.paused, "still held: the seek is on its way");
+    let shown = first_after_the_seek(&mut player, landed).await;
+    assert_eq!(
+        player.seeks_landed.1, 12_000_000,
+        "landed where it was left"
+    );
+    assert_eq!(shown, ClockTime::from_secs(12));
+
+    // The same recording at `t=15`: it starts there, and offers nothing,
+    // though a position is still remembered for it.
+    let at_fifteen = "https://www.twitch.tv/videos/123?t=15s";
+    player.position = ClockTime::from_secs(13);
+    player.playlist.extend([Location::Url(at_fifteen.into())]);
+    let landed = player.seeks_landed.0;
+    let _ = player.update(Message::PlayIndex(1));
+    assert_eq!(
+        recent::position_of(&recent::load(), &Location::Url(at_fifteen.into())),
+        Some(13_000),
+        "one video, however its address is spelt"
+    );
+    answer_probe(&mut player, at_fifteen, addr).await;
+    assert_eq!(player.resume_offer, None, "the address outranks the offer");
+    let shown = first_after_the_seek(&mut player, landed).await;
+    assert_eq!(player.seeks_landed.1, 15_000_000);
+    assert_eq!(shown, ClockTime::from_secs(15));
+    // The recents keep the video, not the start: opened from there, it
+    // offers to resume again.
+    let kept = &recent::load()[0];
+    assert_eq!(kept.location, Location::Url(page.into()));
+
+    // A start past the end of the recording is no start: the offer, as
+    // though the address named none.
+    let past_the_end = "https://www.twitch.tv/videos/123?t=1h";
+    player.position = ClockTime::from_secs(14);
+    player.playlist.extend([Location::Url(past_the_end.into())]);
+    let _ = player.update(Message::PlayIndex(2));
+    answer_probe(&mut player, past_the_end, addr).await;
+    assert_eq!(player.resume_offer, Some(14_000_000_000));
+}
+
+/// Present what the player's pipeline makes until a seek has landed after
+/// `landed` and playing has resumed; then the time of the first picture
+/// after the seek's flush. A test has no widget to drain the mailbox, and
+/// a full one stops the pipeline; what is taken here ignores the clock, so
+/// what the opening made before the flush comes out too, and is skipped by
+/// its generation.
+async fn first_after_the_seek(player: &mut Player, landed: u64) -> ClockTime {
+    let before = player
+        .engine
+        .as_ref()
+        .expect("playing")
+        .mailbox
+        .generation();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < deadline, "the seek never landed");
+        let settled = player.seeks_landed.0 > landed && !player.paused;
+        let engine = player.engine.as_ref().expect("playing");
+        while let Some(paced) = engine
+            .mailbox
+            .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
+        {
+            if paced.generation > before {
+                assert!(settled, "a picture from after the seek while held");
+                return paced.frame.data.metadata().pts;
+            }
+        }
+        let _ = player.update(Message::Tick);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A fine seek lands on the frame; Home and End go to the ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_fine_seek_is_accurate_and_the_ends_are_the_ends() {
@@ -1697,6 +1872,40 @@ fn a_key_leaves_a_readout_of_what_it_changed() {
 #[test]
 fn the_title_is_the_application_until_a_film_plays() {
     assert_eq!(idle_player().title(), "Parallax Player");
+}
+
+/// A YouTube or Twitch recording is somewhere to come back to (#505); a
+/// live stream, or a playlist's own address, is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_from_a_service_is_somewhere_to_come_back_to() {
+    use stream::fixture;
+    let site = fixture::site(&fixture::segments(6).await);
+    // Six segments said to last ten seconds each: a minute to be in.
+    site.lock().unwrap().insert(
+        "/live/video.m3u8".into(),
+        fixture::playlist_of(0, 6, &[], true, 10.0),
+    );
+    let mut player = playing(&site, "/live/video.m3u8").await;
+    let playlist = player.source().unwrap().location.clone();
+    let video = Location::Url("https://www.youtube.com/watch?v=aqz-KE-bpKQ".into());
+    player.engine.as_mut().unwrap().source.location = video.clone();
+    player.position = ClockTime::from_secs(20);
+    assert_eq!(player.position_to_save(), Some((video, Some(20_000))));
+    // Barely started: kept, as having nothing to resume.
+    player.position = ClockTime::from_secs(3);
+    assert!(matches!(player.position_to_save(), Some((_, None))));
+
+    // The playlist's own address expires with its token.
+    player.engine.as_mut().unwrap().source.location = playlist;
+    player.position = ClockTime::from_secs(20);
+    assert_eq!(player.position_to_save(), None);
+
+    // A broadcast has no position to come back to, whatever its address.
+    let (mut live, _site) = live_player().await;
+    live.engine.as_mut().unwrap().source.location =
+        Location::Url("https://www.youtube.com/watch?v=aqz-KE-bpKQ".into());
+    live.position = ClockTime::from_secs(20);
+    assert_eq!(live.position_to_save(), None);
 }
 
 /// A stream is called what its service calls it (#502) — in the window's
