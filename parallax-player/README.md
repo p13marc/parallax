@@ -395,8 +395,23 @@ just play-youtube youtu.be/aqz-KE-bpKQ           # play it headless for 20 s
 The URL `--resolve` prints is good for about six hours, from this machine
 only, and has its IP address in its path — keep it to yourself. A session
 that outlives it asks yt-dlp again. H.264 tops out at 1080p60 on YouTube:
-the VP9 variants above it are not offered. Not done: playlists and channel
-pages, DASH, chat.
+the VP9 variants above it are not offered. Not done: channel pages, DASH,
+chat.
+
+### Playlists and feeds
+
+A playlist's address (`youtube.com/playlist?list=…`) opens as its videos,
+each one an entry in the queue under its title, the first playing. yt-dlp
+lists them without resolving each (`--flat-playlist`), and each is
+resolved when it plays. They come 50 at a time, and **☰ → Queue More of
+the List** queues the next 50. A video opened from a playlist
+(`watch?v=…&list=…`) plays on its own, and **☰ → Queue the Rest of Its
+Playlist** queues the videos that come after it.
+
+Signed in (above), the ☰ menu has your feeds: **YouTube Subscriptions**,
+**YouTube Watch Later** and **YouTube History**. Only the listing is asked
+for as you. Each video is still asked for as nobody first. `--headless`,
+which plays one thing, plays a list's first video.
 
 ## The machine-readable summary
 

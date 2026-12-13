@@ -76,48 +76,17 @@ impl Target {
     /// or `music.`, `youtu.be` links, a query string (`&t=30`, `&list=…`
     /// — a playlist parameter beside a video plays the video).
     pub fn parse(address: &str) -> Option<Self> {
-        let rest = address.trim();
-        let rest = ["https://", "http://"]
-            .iter()
-            .find_map(|scheme| {
-                rest.get(..scheme.len())
-                    .filter(|head| head.eq_ignore_ascii_case(scheme))
-                    .map(|_| &rest[scheme.len()..])
-            })
-            .unwrap_or(rest);
-        let (host, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        let host = host.to_ascii_lowercase();
-        let tail = tail.split('#').next().unwrap_or_default();
-        let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
-        let mut parts = path.split('/').filter(|part| !part.is_empty());
-
-        if matches!(host.as_str(), "youtu.be" | "www.youtu.be") {
-            return match (parts.next(), parts.next()) {
-                (Some(id), None) => video(id),
+        let page = Page::of(address)?;
+        if page.short {
+            return match page.parts.as_slice() {
+                [id] => video(id),
                 _ => None,
             };
         }
-        if !matches!(
-            host.as_str(),
-            "youtube.com"
-                | "www.youtube.com"
-                | "m.youtube.com"
-                | "music.youtube.com"
-                | "www.youtube-nocookie.com"
-        ) {
-            return None;
-        }
-        match (parts.next()?, parts.next(), parts.next()) {
-            ("watch", None, None) => {
-                query
-                    .split('&')
-                    .find_map(|pair| match pair.split_once('=')? {
-                        ("v", id) => video(id),
-                        _ => None,
-                    })
-            }
-            ("live" | "shorts" | "embed" | "v", Some(id), None) => video(id),
-            (handle, Some("live"), None) => handle.strip_prefix('@').and_then(live),
+        match page.parts.as_slice() {
+            ["watch"] => page.params("v").find_map(video),
+            ["live" | "shorts" | "embed" | "v", id] => video(id),
+            [handle, "live"] => handle.strip_prefix('@').and_then(live),
             _ => None,
         }
     }
@@ -131,10 +100,194 @@ impl Target {
         }
     }
 
-    /// The address yt-dlp is given.
-    fn url(&self) -> String {
+    /// The address yt-dlp is given, and the one a listed video is queued
+    /// under (#510).
+    pub fn url(&self) -> String {
         format!("https://www.{}", self.address())
     }
+}
+
+/// A YouTube address taken apart: whether it is a `youtu.be` link, its
+/// path's parts, and its query. `None` for any other host.
+struct Page<'a> {
+    short: bool,
+    parts: Vec<&'a str>,
+    query: &'a str,
+}
+
+impl<'a> Page<'a> {
+    fn of(address: &'a str) -> Option<Self> {
+        let rest = address.trim();
+        let rest = ["https://", "http://"]
+            .iter()
+            .find_map(|scheme| {
+                rest.get(..scheme.len())
+                    .filter(|head| head.eq_ignore_ascii_case(scheme))
+                    .map(|_| &rest[scheme.len()..])
+            })
+            .unwrap_or(rest);
+        let (host, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host.to_ascii_lowercase();
+        let tail = tail.split('#').next().unwrap_or_default();
+        let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+        let short = matches!(host.as_str(), "youtu.be" | "www.youtu.be");
+        let known = matches!(
+            host.as_str(),
+            "youtube.com"
+                | "www.youtube.com"
+                | "m.youtube.com"
+                | "music.youtube.com"
+                | "www.youtube-nocookie.com"
+        );
+        (short || known).then(|| Self {
+            short,
+            parts: path.split('/').filter(|part| !part.is_empty()).collect(),
+            query,
+        })
+    }
+
+    /// The first value the query gives `name`.
+    fn param(&self, name: &str) -> Option<&'a str> {
+        self.params(name).next()
+    }
+
+    /// Every value the query gives `name`, in order.
+    fn params(&self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .filter(move |(key, _)| *key == name)
+            .map(|(_, value)| value)
+    }
+}
+
+/// Further into a list than any list goes: what a pasted address says
+/// beyond it is not believed, and `-I first:last` is reckoned well clear
+/// of overflowing.
+pub const FURTHEST: usize = 1 << 24;
+
+/// A list of videos (#510): a playlist anyone may open, or one of the
+/// signed-in viewer's own feeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum List {
+    /// `youtube.com/playlist?list=…`, by its id.
+    Playlist(String),
+    Feed(Feed),
+}
+
+/// The signed-in viewer's feeds, as yt-dlp names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feed {
+    /// The newest videos of the channels subscribed to: `:ytsubs`.
+    Subscriptions,
+    /// `:ytwatchlater` — the playlist YouTube calls `WL`.
+    WatchLater,
+    /// What was watched: `:ythis`.
+    History,
+}
+
+impl List {
+    /// Read the address of a list: a playlist, or a feed's page. `None`
+    /// for anything else — a video opened from a playlist included, which
+    /// is [`of_video`](Self::of_video)'s.
+    pub fn parse(address: &str) -> Option<Self> {
+        let page = Page::of(address)?;
+        if page.short {
+            return None;
+        }
+        match page.parts.as_slice() {
+            ["playlist"] => page.param("list").and_then(list),
+            ["feed", "subscriptions"] => Some(Self::Feed(Feed::Subscriptions)),
+            ["feed", "history"] => Some(Self::Feed(Feed::History)),
+            _ => None,
+        }
+    }
+
+    /// The playlist a video's address says it was opened from:
+    /// `watch?v=…&list=…`. The video plays on its own; this is the rest.
+    pub fn of_video(address: &str) -> Option<Self> {
+        Target::parse(address)?;
+        Page::of(address)?.param("list").and_then(list)
+    }
+
+    /// Where in that playlist the video stands, counted from 1, when its
+    /// address says: `index=`, which YouTube adds to a video reached from
+    /// its playlist.
+    pub fn index_of_video(address: &str) -> Option<usize> {
+        Page::of(address)?
+            .param("index")?
+            .parse()
+            .ok()
+            .filter(|at| (1..=FURTHEST).contains(at))
+    }
+
+    /// The address a person would recognise, and the one it is opened by.
+    pub fn address(&self) -> String {
+        match self {
+            Self::Playlist(id) => format!("youtube.com/playlist?list={id}"),
+            Self::Feed(Feed::Subscriptions) => "youtube.com/feed/subscriptions".into(),
+            Self::Feed(Feed::WatchLater) => "youtube.com/playlist?list=WL".into(),
+            Self::Feed(Feed::History) => "youtube.com/feed/history".into(),
+        }
+    }
+
+    /// What it is called where a person reads it, when it states no title.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Playlist(_) => "the playlist",
+            Self::Feed(Feed::Subscriptions) => "Subscriptions",
+            Self::Feed(Feed::WatchLater) => "Watch later",
+            Self::Feed(Feed::History) => "History",
+        }
+    }
+
+    /// Whether only a signed-in viewer has it: a feed is somebody's.
+    pub fn needs_sign_in(&self) -> bool {
+        matches!(self, Self::Feed(_))
+    }
+
+    /// What yt-dlp is given.
+    fn url(&self) -> String {
+        match self {
+            Self::Playlist(_) => format!("https://www.{}", self.address()),
+            Self::Feed(Feed::Subscriptions) => ":ytsubs".into(),
+            Self::Feed(Feed::WatchLater) => ":ytwatchlater".into(),
+            Self::Feed(Feed::History) => ":ythis".into(),
+        }
+    }
+}
+
+/// A list id is 2–64 of `[A-Za-z0-9_-]` (`WL`, a 34-character `PL…`, a
+/// 41-character album's `OLAK5uy_…`). Checked for the reason a video id
+/// is: only the id goes into what yt-dlp is given.
+fn list(id: &str) -> Option<List> {
+    let ok = (2..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    match id {
+        _ if !ok => None,
+        "WL" => Some(List::Feed(Feed::WatchLater)),
+        _ => Some(List::Playlist(id.to_string())),
+    }
+}
+
+/// Some of a list's videos, as yt-dlp lists them without resolving each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// The list's own title: the playlist's, or the feed's.
+    pub title: Option<String>,
+    pub videos: Vec<Listing>,
+    /// Where the next videos start (counted from 1), if there may be more.
+    pub next: Option<usize>,
+}
+
+/// One video of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub target: Target,
+    pub title: Option<String>,
+    pub channel: Option<String>,
 }
 
 /// A video id is eleven of `[A-Za-z0-9_-]`. Checked so that only an id
@@ -172,6 +325,8 @@ pub enum YoutubeError {
     TimedOut(Duration),
     /// yt-dlp could not be run.
     Failed(String),
+    /// A feed, and no browser to be signed in through (#510).
+    NeedsSignIn,
     /// yt-dlp answered in a shape this was not written against.
     Unexpected(String),
     /// Signed in, YouTube serves the video only to a player that runs its
@@ -206,6 +361,10 @@ impl fmt::Display for YoutubeError {
                 f,
                 "yt-dlp answered in a way this player does not understand ({what}) — the \
                  installed version may be too old, or too new"
+            ),
+            Self::NeedsSignIn => f.write_str(
+                "Your YouTube feeds are yours only signed in: choose the browser you are \
+                 signed in to YouTube with under ☰ → Accounts",
             ),
             Self::NeedsRuntime(why) => write!(
                 f,
@@ -363,7 +522,37 @@ impl Resolver {
     pub async fn resolve(&self, target: &Target) -> Result<Resolved, YoutubeError> {
         let url = target.url();
         let args = ["-J", "--no-playlist", "--", url.as_str()];
-        let stdout = match (self.run(None, &args).await, &self.sign_in) {
+        read_document(&self.run_as_nobody_first(&args).await?)
+    }
+
+    /// Some of `list`'s videos: at most `count`, from the `first` (counted
+    /// from 1). `yt-dlp -J --flat-playlist` lists them without resolving
+    /// each — each is resolved when it is played, as nobody first like any
+    /// video. A feed is asked for signed in; a playlist as nobody first,
+    /// like a video, since most are anyone's.
+    pub async fn list(
+        &self,
+        list: &List,
+        first: usize,
+        count: usize,
+    ) -> Result<Listed, YoutubeError> {
+        let (first, count) = (first.clamp(1, FURTHEST), count.clamp(1, FURTHEST));
+        let range = format!("{first}:{}", first + count - 1);
+        let url = list.url();
+        let args = ["-J", "--flat-playlist", "-I", &range, "--", &url];
+        let stdout = if list.needs_sign_in() {
+            let sign_in = self.sign_in.as_ref().ok_or(YoutubeError::NeedsSignIn)?;
+            self.run(Some(sign_in), &args).await?
+        } else {
+            self.run_as_nobody_first(&args).await?
+        };
+        read_listing(&stdout, first, count)
+    }
+
+    /// Run yt-dlp with `args` as nobody, and again signed in when the
+    /// refusal is one signing in may answer and there is a sign-in.
+    async fn run_as_nobody_first(&self, args: &[&str]) -> Result<String, YoutubeError> {
+        match (self.run(None, args).await, &self.sign_in) {
             (Err(YoutubeError::Refused(why)), Some(sign_in)) if asks_to_sign_in(&why) => {
                 // Its first sentence: the rest is yt-dlp's links to its FAQ.
                 let why = why
@@ -373,11 +562,10 @@ impl Resolver {
                     "YouTube asks to sign in ({why}); asking again through {}",
                     sign_in.label()
                 );
-                self.run(Some(sign_in), &args).await?
+                self.run(Some(sign_in), args).await
             }
-            (answer, _) => answer?,
-        };
-        read_document(&stdout)
+            (answer, _) => answer,
+        }
     }
 
     /// Whether YouTube sees the viewer signed in: the subscriptions feed,
@@ -619,18 +807,62 @@ fn asks_to_sign_in(why: &str) -> bool {
     .any(|words| why.contains(words))
 }
 
-/// What yt-dlp printed, read.
-fn read_document(stdout: &str) -> Result<Resolved, YoutubeError> {
-    // One line of JSON. A `--print` in the user's configuration could put
-    // more beside it; the document is the line that is an object.
+/// The JSON document in what yt-dlp printed: one line of it. A `--print`
+/// in the user's configuration could put more beside it; the document is
+/// the line that is an object.
+fn document_in(stdout: &str) -> Result<Value, YoutubeError> {
     let line = stdout
         .lines()
         .rev()
         .map(str::trim)
         .find(|line| line.starts_with('{'))
         .ok_or_else(|| YoutubeError::Unexpected("no JSON document".into()))?;
-    let document: Value = serde_json::from_str(line)
-        .map_err(|e| YoutubeError::Unexpected(format!("not JSON: {e}")))?;
+    serde_json::from_str(line).map_err(|e| YoutubeError::Unexpected(format!("not JSON: {e}")))
+}
+
+/// What `yt-dlp -J --flat-playlist -I first:…` printed, read (#510). An
+/// entry whose id is not a video's — a channel, another playlist — is not
+/// listed. There may be more when the list's count says so, or, for a
+/// feed, which states none, when a whole `count` came back.
+fn read_listing(stdout: &str, first: usize, count: usize) -> Result<Listed, YoutubeError> {
+    let document = document_in(stdout)?;
+    let entries = document
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| YoutubeError::Unexpected("no entries".into()))?;
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let videos = entries
+        .iter()
+        .filter_map(|entry| {
+            let target = video(entry.get("id")?.as_str()?)?;
+            Some(Listing {
+                target,
+                title: text(entry, "title"),
+                channel: text(entry, "channel").or_else(|| text(entry, "uploader")),
+            })
+        })
+        .collect();
+    let next = first + count;
+    let more = match document.get("playlist_count").and_then(Value::as_u64) {
+        Some(total) => (next - 1) < total as usize,
+        None => entries.len() >= count,
+    };
+    Ok(Listed {
+        title: text(&document, "title"),
+        videos,
+        next: more.then_some(next),
+    })
+}
+
+/// What yt-dlp printed, read.
+fn read_document(stdout: &str) -> Result<Resolved, YoutubeError> {
+    let document = document_in(stdout)?;
 
     let text = |key: &str| document.get(key).and_then(Value::as_str);
     let formats = document
@@ -849,6 +1081,11 @@ mod tests {
     const VOD: &str = include_str!("../tests/fixtures/youtube/vod.json");
     const LIVE: &str = include_str!("../tests/fixtures/youtube/live.json");
     const CHAPTERS: &str = include_str!("../tests/fixtures/youtube/chapters.json");
+    // `playlist.json` is `yt-dlp -J --flat-playlist -I 1:3` of the public
+    // "Blender Conference 2024" playlist, signed out, on 2026-12-13 (#510),
+    // cut to the fields of the document and of each entry this reads or
+    // could, thumbnails and timestamps left out.
+    const PLAYLIST: &str = include_str!("../tests/fixtures/youtube/playlist.json");
 
     fn one_line(document: &str) -> String {
         serde_json::from_str::<Value>(document).unwrap().to_string()
@@ -865,6 +1102,8 @@ mod tests {
             "https://www.youtube.com/watch?app=desktop&v=aqz-KE-bpKQ&t=30s",
             "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PL0123456789",
             "https://www.youtube.com/watch?v=aqz-KE-bpKQ#comments",
+            // The first `v` that is an id, as before #510's shared reader.
+            "https://www.youtube.com/watch?v=bad&v=aqz-KE-bpKQ",
             "https://youtu.be/aqz-KE-bpKQ",
             "youtu.be/aqz-KE-bpKQ?si=share-tracker",
             "https://www.youtube.com/live/aqz-KE-bpKQ?feature=share",
@@ -909,6 +1148,169 @@ mod tests {
         ] {
             assert_eq!(Target::parse(address), None, "{address}");
         }
+    }
+
+    /// Lists (#510): a playlist by its id, the feeds by their pages, the
+    /// playlist a video was opened from; nothing that is not one.
+    #[test]
+    fn the_addresses_of_lists_are_read() {
+        let playlist = |id: &str| Some(List::Playlist(id.into()));
+        for (address, list) in [
+            (
+                "https://www.youtube.com/playlist?list=PLa1F2ddGya_-Ymw4YlOjqrdQxiRMJql5x",
+                playlist("PLa1F2ddGya_-Ymw4YlOjqrdQxiRMJql5x"),
+            ),
+            (
+                "youtube.com/playlist?list=OLAK5uy_abc&si=x",
+                playlist("OLAK5uy_abc"),
+            ),
+            (
+                "m.youtube.com/playlist?list=WL",
+                Some(List::Feed(Feed::WatchLater)),
+            ),
+            (
+                "https://www.youtube.com/feed/subscriptions",
+                Some(List::Feed(Feed::Subscriptions)),
+            ),
+            ("youtube.com/feed/history/", Some(List::Feed(Feed::History))),
+            // Not lists: a video, a feed with no list, an id with more in it.
+            ("youtube.com/watch?v=aqz-KE-bpKQ&list=PLx1", None),
+            ("youtube.com/feed/trending", None),
+            ("youtube.com/playlist?list=PL;rm", None),
+            ("youtube.com/playlist", None),
+            ("youtu.be/playlist?list=PLx1", None),
+            ("example.com/playlist?list=PLx1", None),
+        ] {
+            assert_eq!(List::parse(address), list, "{address}");
+        }
+        assert_eq!(
+            List::of_video("https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PLx1&index=3"),
+            playlist("PLx1")
+        );
+        assert_eq!(
+            List::of_video("youtu.be/aqz-KE-bpKQ?list=WL"),
+            Some(List::Feed(Feed::WatchLater))
+        );
+        assert_eq!(List::of_video("youtube.com/watch?v=aqz-KE-bpKQ"), None);
+        assert_eq!(List::of_video("youtube.com/playlist?list=PLx1"), None);
+
+        // Each is opened again by the address it is shown under.
+        for list in [
+            List::Playlist("PLx1".into()),
+            List::Feed(Feed::Subscriptions),
+            List::Feed(Feed::WatchLater),
+            List::Feed(Feed::History),
+        ] {
+            assert_eq!(List::parse(&list.address()), Some(list.clone()), "{list:?}");
+        }
+    }
+
+    /// A flat listing: the videos, their titles and channels, and whether
+    /// there are more — by the count when the list states one, else by a
+    /// whole page having come back.
+    #[test]
+    fn a_flat_listing_is_read() {
+        let listed = read_listing(&one_line(PLAYLIST), 1, 3).unwrap();
+        assert_eq!(listed.title.as_deref(), Some("Blender Conference 2024"));
+        assert_eq!(listed.videos.len(), 3);
+        assert_eq!(
+            listed.videos[0],
+            Listing {
+                target: Target::Video("VZ5022VaMmA".into()),
+                title: Some("Keynote — Blender Conference 2024".into()),
+                channel: Some("Blender".into()),
+            }
+        );
+        // 87 in the playlist: more after the third.
+        assert_eq!(listed.next, Some(4));
+        assert_eq!(read_listing(&one_line(PLAYLIST), 85, 3).unwrap().next, None);
+
+        // A feed states no count.
+        let mut feed: Value = serde_json::from_str(PLAYLIST).unwrap();
+        feed.as_object_mut().unwrap().remove("playlist_count");
+        let feed = feed.to_string();
+        assert_eq!(read_listing(&feed, 1, 3).unwrap().next, Some(4));
+        assert_eq!(read_listing(&feed, 1, 50).unwrap().next, None);
+
+        // What is not a video is not listed.
+        let mut odd: Value = serde_json::from_str(PLAYLIST).unwrap();
+        odd["entries"][1]["id"] = "UCSMOQeBJ2RAnuFungnQOxLg".into();
+        assert_eq!(
+            read_listing(&odd.to_string(), 1, 3).unwrap().videos.len(),
+            2
+        );
+    }
+
+    /// How a list is asked for: a playlist as nobody, with its range; a
+    /// feed signed in, and not at all without a sign-in.
+    #[tokio::test]
+    async fn a_list_is_asked_for_as_who_may_have_it() {
+        let StandIns {
+            lister, list_log, ..
+        } = stand_ins();
+        let runs = || -> Vec<String> {
+            let text = std::fs::read_to_string(list_log).unwrap_or_default();
+            std::fs::remove_file(list_log).ok();
+            text.split("---\n")
+                .filter(|run| !run.is_empty())
+                .map(|run| run.lines().collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        let signed = "firefox:/home/me/.config/mozilla/firefox";
+        let nobody = Resolver::with_program(lister);
+        let viewer = nobody
+            .clone()
+            .with_sign_in(Some(SignIn::browser(signed).unwrap()));
+
+        let listed = viewer
+            .list(
+                &List::Playlist("PLa1F2ddGya_-Ymw4YlOjqrdQxiRMJql5x".into()),
+                51,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.videos.len(), 3);
+        assert_eq!(
+            runs(),
+            ["-J --flat-playlist -I 51:100 -- \
+              https://www.youtube.com/playlist?list=PLa1F2ddGya_-Ymw4YlOjqrdQxiRMJql5x"]
+        );
+
+        viewer
+            .list(&List::Feed(Feed::Subscriptions), 1, 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            runs(),
+            [format!(
+                "--cookies-from-browser {signed} -J --flat-playlist -I 1:50 -- :ytsubs"
+            )]
+        );
+
+        assert_eq!(
+            nobody.list(&List::Feed(Feed::WatchLater), 1, 50).await,
+            Err(YoutubeError::NeedsSignIn)
+        );
+        assert!(
+            runs().is_empty(),
+            "nothing is run for a feed without a sign-in"
+        );
+
+        // A range off the end of every list is kept to `FURTHEST`, not
+        // overflowed.
+        viewer
+            .list(&List::Playlist("PLx1".into()), usize::MAX, usize::MAX)
+            .await
+            .ok();
+        assert_eq!(
+            runs(),
+            [format!(
+                "-J --flat-playlist -I {FURTHEST}:{} -- \
+                 https://www.youtube.com/playlist?list=PLx1",
+                2 * FURTHEST - 1
+            )]
+        );
     }
 
     #[test]
@@ -1219,6 +1621,10 @@ mod tests {
         /// Writes a cookie jar as yt-dlp does (#507): the browser named
         /// says what is in it.
         jar_writer: PathBuf,
+        /// Writes what it was asked to `list_log`, and answers a list's
+        /// flat listing (#510) with the recorded playlist.
+        lister: PathBuf,
+        list_log: PathBuf,
     }
 
     /// The stand-ins, written once and together, before any test runs
@@ -1330,12 +1736,37 @@ exit 1
             .unwrap();
             std::fs::set_permissions(&jar_writer, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
+            let list_log = dir.path().join("list-argv");
+            let lister = dir.path().join("yt-dlp-lister");
+            std::fs::write(
+                &lister,
+                format!(
+                    r#"#!/bin/sh
+printf '%s\n' "$@" >> '{log}'
+echo --- >> '{log}'
+case "$1" in --cookies*) signed=yes ;; *) signed=no ;; esac
+for last; do :; done
+case "$signed $last" in
+    "no :yt"*)
+        echo "ERROR: [youtube:tab] ytsubs: Login details are needed to download this content. Use --cookies-from-browser or --cookies for the authentication." >&2
+        exit 1 ;;
+esac
+tr -d '\n' < '{playlist}'; echo
+"#,
+                    log = list_log.display(),
+                    playlist = fixtures.join("playlist.json").display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&lister, std::fs::Permissions::from_mode(0o755)).unwrap();
             StandIns {
                 _dir: dir,
                 replay: script,
                 recorder,
                 log,
                 jar_writer,
+                lister,
+                list_log,
             }
         })
     }

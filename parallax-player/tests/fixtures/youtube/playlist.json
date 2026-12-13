@@ -1,0 +1,65 @@
+{
+ "id": "PLa1F2ddGya_-Ymw4YlOjqrdQxiRMJql5x",
+ "title": "Blender Conference 2024",
+ "availability": "public",
+ "playlist_count": 87,
+ "channel": "Blender",
+ "channel_id": "UCSMOQeBJ2RAnuFungnQOxLg",
+ "uploader": "Blender",
+ "uploader_id": "@BlenderOfficial",
+ "_type": "playlist",
+ "entries": [
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "VZ5022VaMmA",
+   "url": "https://www.youtube.com/watch?v=VZ5022VaMmA",
+   "title": "Keynote — Blender Conference 2024",
+   "duration": 1792,
+   "channel": "Blender",
+   "channel_id": "UCSMOQeBJ2RAnuFungnQOxLg",
+   "uploader": "Blender",
+   "uploader_id": "@BlenderOfficial",
+   "live_status": null,
+   "availability": null
+  },
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "o_a-mslVsA0",
+   "url": "https://www.youtube.com/watch?v=o_a-mslVsA0",
+   "title": "Virtual Crafting: Photorealism for Design & Marketing — Blender Conference 2024",
+   "duration": 1536,
+   "channel": "Blender",
+   "channel_id": "UCSMOQeBJ2RAnuFungnQOxLg",
+   "uploader": "Blender",
+   "uploader_id": "@BlenderOfficial",
+   "live_status": null,
+   "availability": null
+  },
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "sLoO_8j0yKA",
+   "url": "https://www.youtube.com/watch?v=sLoO_8j0yKA",
+   "title": "Building a Career around Blender — Blender Conference 2024",
+   "duration": 1126,
+   "channel": "Blender",
+   "channel_id": "UCSMOQeBJ2RAnuFungnQOxLg",
+   "uploader": "Blender",
+   "uploader_id": "@BlenderOfficial",
+   "live_status": null,
+   "availability": null
+  }
+ ],
+ "extractor_key": "YoutubeTab",
+ "extractor": "youtube:tab",
+ "webpage_url": "https://www.youtube.com/playlist?list=PLa1F2ddGya_-Ymw4YlOjqrdQxiRMJql5x",
+ "original_url": "https://www.youtube.com/playlist?list=PLa1F2ddGya_-Ymw4YlOjqrdQxiRMJql5x",
+ "_version": {
+  "version": "2026.11.23",
+  "current_git_head": null,
+  "release_git_head": "696c0673e9e06bf50514a11e6796644771ce330e",
+  "repository": "yt-dlp/yt-dlp"
+ }
+}

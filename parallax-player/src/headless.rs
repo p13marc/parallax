@@ -63,6 +63,8 @@ async fn play(args: Args) -> Result<i32> {
     // A run with no window is still this viewer's: the sign-ins the
     // Accounts panel remembered apply, unless the command line gives one.
     let stream = args.stream_options(&crate::settings::load());
+    // A list plays its first video: this host plays one thing (#510).
+    let location = crate::feeds::first_of(location, stream.sign_in.clone()).await?;
     let probed = engine::probe_location(location, stream).await?;
     let engine = Engine::build(probed, &options)?;
     tracing::info!("headless: {}", engine.source.summary());

@@ -10,6 +10,22 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: YouTube playlists and feeds
+
+- **Player**: a YouTube playlist address opens as its videos (#510). Each
+  becomes an entry with its title, and the first plays. The listing is
+  `yt-dlp -J --flat-playlist -I first:last`, 50 at a time, with **☰ →
+  Queue More of the List** for the next 50, and each video is resolved
+  when it plays. Lists expand where folders do, on the way into the
+  playlist, so the dialog, drops, the address line, the command line,
+  MPRIS and another instance all open them. Signed in, ☰ gains **YouTube
+  Subscriptions / Watch Later / History** (`:ytsubs`, `:ytwatchlater`,
+  `:ythis`, asked for signed in; a playlist is asked for as nobody first,
+  like a video). A video opened from a playlist offers **☰ → Queue the
+  Rest of Its Playlist**: what comes after it, from its `index=`.
+  `--headless` plays a list's first video. `youtube::Target`'s address
+  reading is shared with the new `youtube::List` (`Page`).
+
 ### Added: Twitch says how it sees the viewer
 
 - **Player**: what a Twitch playback token says about the viewer is now

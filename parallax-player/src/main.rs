@@ -13,6 +13,7 @@ mod chapters;
 mod dialog;
 mod dnd;
 mod engine;
+mod feeds;
 mod folder;
 mod headless;
 mod inhibit;
@@ -347,12 +348,19 @@ impl ProbeCell {
 /// List the folders among what was opened on a blocking thread, then go on
 /// with `then` (#325). `seq` orders the answers, which come back in the
 /// order they finish.
-fn list(items: Vec<Location>, then: Then, seq: u64) -> Task<Message> {
+fn list(
+    items: Vec<Location>,
+    then: Then,
+    seq: u64,
+    sign_in: Option<signin::SignIn>,
+) -> Task<Message> {
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || folder::expand(items))
+            let mut listed = tokio::task::spawn_blocking(move || folder::expand(items))
                 .await
-                .map_err(|e| format!("listing what was opened failed: {e}"))
+                .map_err(|e| format!("listing what was opened failed: {e}"))?;
+            feeds::expand(&mut listed, sign_in).await;
+            Ok(listed)
         },
         move |listed| Message::Listed(then, seq, listed),
     )
@@ -586,6 +594,11 @@ enum Message {
     /// What `Open` or `Enqueue` was given, its folders listed on a blocking
     /// thread (#325), with the number `list` was given.
     Listed(Then, u64, Result<folder::Listed, String>),
+    /// Queue the next page of the last YouTube list opened (#510).
+    QueueMore,
+    /// Queue what comes after the playing video in the playlist its
+    /// address says it was opened from (#510: `watch?v=…&list=…`).
+    QueueRestOfPlaylist,
     /// Play the playlist entry at this index.
     PlayIndex(usize),
     /// Drop the playlist entry at this index.
@@ -921,6 +934,11 @@ struct Player {
     /// newest of them that has played (#325).
     listings: u64,
     played_listing: u64,
+    /// The rest of the last YouTube list opened, when it has more (#510),
+    /// and the listing that said so: answers come back in the order they
+    /// finish, and an older one must not replace a newer list's rest.
+    more: Option<feeds::More>,
+    more_listing: u64,
     /// The newest press on the picture, while it may still become a
     /// double-click; and how many there have been, to tell them apart.
     pending_click: Option<u64>,
@@ -1050,6 +1068,8 @@ impl Player {
             show_about: false,
             listings: 0,
             played_listing: 0,
+            more: None,
+            more_listing: 0,
             pending_click: None,
             clicks: 0,
             last_activity: Instant::now(),
@@ -1554,16 +1574,26 @@ impl Player {
                 // A drop ends the drag: no separate "left" event follows it.
                 self.drop_hover = false;
                 self.listings += 1;
-                list(items, Then::Queue, self.listings)
+                list(
+                    items,
+                    Then::Queue,
+                    self.listings,
+                    self.stream.sign_in.clone(),
+                )
             }
             Message::Open(items) => {
                 self.activity();
                 self.drop_hover = false;
                 self.listings += 1;
-                list(items, Then::Play, self.listings)
+                list(
+                    items,
+                    Then::Play,
+                    self.listings,
+                    self.stream.sign_in.clone(),
+                )
             }
             Message::Listed(then, seq, listed) => {
-                let listed = match listed {
+                let mut listed = match listed {
                     Ok(listed) => listed,
                     Err(why) => {
                         self.note(Level::Warning, why);
@@ -1573,16 +1603,73 @@ impl Player {
                 for dir in &listed.empty {
                     self.note(Level::Warning, format!("no videos in {}", dir.display()));
                 }
+                for list in &listed.empty_lists {
+                    self.note(Level::Warning, format!("no videos in {list}"));
+                }
+                for why in &listed.refused {
+                    self.note(Level::Warning, why.clone());
+                }
+                // The menu offers the rest of the last list opened: a listing
+                // that expanded one says what that is, none included, and
+                // so does one that hands the rest back. Files alone leave
+                // it be.
+                if (!listed.lists.is_empty() || listed.more.is_some()) && seq >= self.more_listing {
+                    self.more = listed.more.take();
+                    self.more_listing = seq;
+                }
+                let (about, lists) = (
+                    std::mem::take(&mut listed.about),
+                    std::mem::take(&mut listed.lists),
+                );
+                let videos = about.len();
                 // A slow folder opened first can be listed after a file
                 // opened next. What was opened last is what plays; the one
                 // it overtook is queued, not lost.
-                match then {
+                let opened = match then {
                     Then::Play if seq > self.played_listing => {
                         self.played_listing = seq;
                         self.play_now(listed.items)
                     }
                     Then::Play | Then::Queue => self.enqueue(listed.items),
+                };
+                // What a list said of its videos, for the queue to show
+                // before each is opened; a fresh answer replaces it then.
+                self.playlist.describe(about);
+                if !lists.is_empty() && videos > 0 {
+                    self.note(
+                        Level::Info,
+                        format!("{videos} videos from {}", lists.join(", ")),
+                    );
                 }
+                opened
+            }
+            Message::QueueMore => {
+                self.activity();
+                let Some(more) = self.more.take() else {
+                    return Task::none();
+                };
+                self.listings += 1;
+                let seq = self.listings;
+                Task::perform(
+                    feeds::more(more, self.stream.sign_in.clone()),
+                    move |listed| Message::Listed(Then::Queue, seq, Ok(listed)),
+                )
+            }
+            Message::QueueRestOfPlaylist => {
+                self.activity();
+                let Some(Location::Url(address)) = self
+                    .playlist
+                    .current_entry()
+                    .map(|entry| entry.location.clone())
+                else {
+                    return Task::none();
+                };
+                self.listings += 1;
+                let seq = self.listings;
+                Task::perform(
+                    feeds::rest_of(address, self.stream.sign_in.clone()),
+                    move |listed| Message::Listed(Then::Queue, seq, Ok(listed)),
+                )
             }
             Message::SidecarLoaded(path, parsed) => {
                 match parsed {

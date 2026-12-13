@@ -21,11 +21,22 @@ pub fn is_video(path: &Path) -> bool {
 }
 
 /// What was opened, with each folder in it replaced by the videos in it,
-/// and the folders that held none.
+/// and the folders that held none — and, since #510, each YouTube list by
+/// its videos (`feeds::expand`).
 #[derive(Debug, Clone, Default)]
 pub struct Listed {
     pub items: Vec<Location>,
     pub empty: Vec<PathBuf>,
+    /// What a list said of its videos: their titles, before they play.
+    pub about: Vec<(Location, crate::engine::About)>,
+    /// The lists expanded, by title, and those with no videos.
+    pub lists: Vec<String>,
+    pub empty_lists: Vec<String>,
+    /// The lists that could not be listed, and why.
+    pub refused: Vec<String>,
+    /// The rest of the last list expanded, when it has more; or the rest
+    /// a failed `feeds::more` hands back.
+    pub more: Option<crate::feeds::More>,
 }
 
 /// Expand the folders among `items` (#325). This touches the filesystem — a

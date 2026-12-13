@@ -1812,7 +1812,7 @@ fn the_last_thing_opened_is_what_plays() {
     let listed = |name: &str| {
         Ok(folder::Listed {
             items: vec![name.into()],
-            empty: Vec::new(),
+            ..folder::Listed::default()
         })
     };
     let _ = player.update(Message::Listed(Then::Play, 2, listed("quick.mkv")));
@@ -2424,6 +2424,172 @@ async fn chapters_are_probed_and_stepped_through() {
     let _ = plain.update(Message::Chapter(true));
     assert_eq!(plain.seek.target(), None);
     assert_eq!(plain.osd.as_ref().unwrap().0, "No chapters");
+}
+
+fn player_listed(seq: u64, listed: folder::Listed) -> Message {
+    Message::Listed(Then::Queue, seq, Ok(listed))
+}
+
+/// A YouTube list opened (#510) is its videos: queued with the titles the
+/// list gave them, the first played, the rest of the list a menu row away;
+/// signed in, the feeds are rows of their own; a video opened from a
+/// playlist offers the playlist.
+#[test]
+fn a_youtube_list_opens_as_its_videos() {
+    let mut player = idle_player();
+    let rows = |player: &Player| -> Vec<Message> {
+        ui::menu_actions(player, Menu::Main)
+            .into_iter()
+            .filter_map(|row| match row {
+                Message::FromMenu(inner) => Some(*inner),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(
+        !rows(&player)
+            .iter()
+            .any(|row| matches!(row, Message::QueueMore))
+    );
+
+    let watch = |id: &str| Location::Url(format!("https://www.youtube.com/watch?v={id}"));
+    let titled = |id: &str, title: &str| {
+        (
+            watch(id),
+            engine::About {
+                title: Some(title.into()),
+                by: Some("Blender".into()),
+                ..engine::About::default()
+            },
+        )
+    };
+    let more = feeds::More {
+        list: youtube::List::Playlist("PLa1F2ddGya_-Ymw4YlOjqrdQxiRMJql5x".into()),
+        title: "Blender Conference 2024".into(),
+        next: 51,
+    };
+    let listed = folder::Listed {
+        items: vec![watch("VZ5022VaMmA"), watch("o_a-mslVsA0")],
+        about: vec![
+            titled("VZ5022VaMmA", "Keynote"),
+            titled("o_a-mslVsA0", "Virtual Crafting"),
+        ],
+        lists: vec!["Blender Conference 2024".into()],
+        more: Some(more.clone()),
+        ..folder::Listed::default()
+    };
+    let _ = player.update(Message::Listed(Then::Play, 1, Ok(listed)));
+    let labels: Vec<String> = player
+        .playlist
+        .entries()
+        .iter()
+        .map(|e| e.label())
+        .collect();
+    assert_eq!(labels, ["Keynote — Blender", "Virtual Crafting — Blender"]);
+    assert!(matches!(player.stage, Stage::Probing(_)), "the first plays");
+    assert_eq!(player.more, Some(more.clone()));
+
+    // The rest of the list is a row, and queues the next page once.
+    assert!(
+        rows(&player)
+            .iter()
+            .any(|row| matches!(row, Message::QueueMore))
+    );
+    let _ = player.update(Message::QueueMore);
+    assert_eq!(player.more, None);
+    assert!(
+        !rows(&player)
+            .iter()
+            .any(|row| matches!(row, Message::QueueMore))
+    );
+
+    // A list that could not be listed is said.
+    let refused = folder::Listed {
+        refused: vec!["youtube.com/playlist?list=WL: sign in".into()],
+        ..folder::Listed::default()
+    };
+    let _ = player.update(Message::Listed(Then::Queue, 2, Ok(refused)));
+    assert_eq!(player.playlist.len(), 2);
+
+    // A next page that could not be had hands the rest back, for the row to
+    // offer again (`feeds::more`).
+    let failed = folder::Listed {
+        refused: vec!["Blender Conference 2024: timed out".into()],
+        more: Some(more.clone()),
+        ..folder::Listed::default()
+    };
+    let _ = player.update(Message::Listed(Then::Queue, 3, Ok(failed)));
+    assert_eq!(player.more, Some(more.clone()), "the rest is not lost");
+    // Files alone leave the row be.
+    let files = folder::Listed {
+        items: vec![Location::File("/films/a.mkv".into())],
+        ..folder::Listed::default()
+    };
+    let _ = player.update(Message::Listed(Then::Queue, 4, Ok(files)));
+    assert_eq!(player.more, Some(more.clone()));
+    // A newer list that has no more takes the row away: it is the last
+    // list's, and that one is whole.
+    let short = folder::Listed {
+        items: vec![watch("dQw4w9WgXcQ")],
+        lists: vec!["A short list".into()],
+        ..folder::Listed::default()
+    };
+    let _ = player.update(Message::Listed(Then::Queue, 5, Ok(short)));
+    assert_eq!(player.more, None, "an older list's rest is not offered");
+    // Answers come back in the order they finish: one asked for before
+    // the newest list does not replace that list's rest.
+    let newer = feeds::More {
+        title: "The newer list".into(),
+        ..more.clone()
+    };
+    let with_more = |seq, more: &feeds::More| {
+        player_listed(
+            seq,
+            folder::Listed {
+                lists: vec![more.title.clone()],
+                more: Some(more.clone()),
+                ..folder::Listed::default()
+            },
+        )
+    };
+    let _ = player.update(with_more(7, &newer));
+    let _ = player.update(with_more(6, &more));
+    assert_eq!(player.more, Some(newer), "the late answer is older");
+
+    // Signed in, the feeds; and nothing of the sort before.
+    let feed = |address: &str| Message::Open(vec![Location::parse(address)]);
+    let has = |player: &Player, wanted: &Message| {
+        rows(player)
+            .iter()
+            .any(|row| format!("{row:?}") == format!("{wanted:?}"))
+    };
+    let subscriptions = feed("youtube.com/feed/subscriptions");
+    assert!(!has(&player, &subscriptions));
+    player.stream.sign_in = signin::SignIn::browser("firefox").ok();
+    assert!(has(&player, &subscriptions));
+    assert!(has(&player, &feed("youtube.com/playlist?list=WL")));
+    assert!(has(&player, &feed("youtube.com/feed/history")));
+
+    // A video opened from a playlist offers the playlist.
+    let queue_its = Message::QueueRestOfPlaylist;
+    assert!(!has(&player, &queue_its));
+    let from_a_playlist = player.playlist.len();
+    player.playlist.extend([Location::Url(
+        "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PLx1".into(),
+    )]);
+    let _ = player.update(Message::PlayIndex(from_a_playlist));
+    assert!(has(&player, &queue_its));
+
+    // The keyboard walks the rows in the order they are drawn (#325):
+    // the YouTube rows after Queue, before Accounts.
+    let order: Vec<String> = rows(&player).iter().map(|row| format!("{row:?}")).collect();
+    let at = |wanted: &Message| {
+        let wanted = format!("{wanted:?}");
+        order.iter().position(|row| *row == wanted).unwrap()
+    };
+    assert_eq!(at(&Message::OpenDialog), 0);
+    assert_eq!(at(&subscriptions), at(&Message::TogglePlaylist) + 1);
+    assert!(at(&queue_its) < at(&Message::ToggleAccounts));
 }
 
 /// #325: the keyboard walks a menu. The rows it stands on are the rows that

@@ -106,7 +106,9 @@ impl Location {
         {
             return location;
         }
-        if (twitch::Target::parse(text).is_some() || youtube::Target::parse(text).is_some())
+        if (twitch::Target::parse(text).is_some()
+            || youtube::Target::parse(text).is_some()
+            || youtube::List::parse(text).is_some())
             && !Path::new(text).exists()
         {
             return Self::Url(format!("https://{text}"));
@@ -426,6 +428,11 @@ mod tests {
         assert_eq!(
             Location::parse("youtu.be/aqz-KE-bpKQ"),
             url("https://youtu.be/aqz-KE-bpKQ")
+        );
+        // A list's address too (#510), as the menu's feeds are opened.
+        assert_eq!(
+            Location::parse("youtube.com/feed/subscriptions"),
+            url("https://youtube.com/feed/subscriptions")
         );
         assert_eq!(
             Location::parse("youtube.com/watch?v=aqz-KE-bpKQ"),

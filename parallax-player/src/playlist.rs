@@ -172,6 +172,24 @@ impl Playlist {
         (self.entries.len() > first).then_some(first)
     }
 
+    /// Give entries what a list said of them (#510), by location, where
+    /// nothing has been said yet.
+    pub fn describe(&mut self, about: Vec<(Location, crate::engine::About)>) {
+        if about.is_empty() {
+            return;
+        }
+        // One walk over the queue, however long it has grown.
+        let about: std::collections::HashMap<Location, crate::engine::About> =
+            about.into_iter().collect();
+        for entry in &mut self.entries {
+            if entry.about.is_empty()
+                && let Some(said) = about.get(&entry.location)
+            {
+                entry.about = said.clone();
+            }
+        }
+    }
+
     /// The entry at `index`.
     pub fn entry_mut(&mut self, index: usize) -> Option<&mut Entry> {
         self.entries.get_mut(index)

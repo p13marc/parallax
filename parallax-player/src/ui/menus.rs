@@ -13,6 +13,8 @@ use iced::{Alignment, Element, Length};
 
 use super::{icons, style};
 use crate::engine::TrackKind;
+use crate::location::Location;
+use crate::youtube;
 use crate::{Menu, Message, Player, SPEEDS};
 
 /// The scrolling list of the ⚙ menu, so the keyboard's row can be brought
@@ -445,16 +447,61 @@ pub fn main(player: &Player) -> Element<'_, Message> {
 /// The ☰ menu, counting its keyboard rows into `rows`.
 fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
     let playing = player.engine.is_some();
+    let open = |list: youtube::List| Message::Open(vec![Location::parse(&list.address())]);
+    // Rows are counted for the keyboard in the order they are built (#325),
+    // so what is drawn above the YouTube rows is built before them.
+    let head = column![
+        item(rows, "Open…", "O", Some(Message::OpenDialog)),
+        item(
+            rows,
+            "Open Location…",
+            "Ctrl+L",
+            Some(Message::OpenLocation)
+        ),
+        item(rows, "Queue", "P", Some(Message::TogglePlaylist)),
+    ]
+    .spacing(1);
+    // YouTube (#510): the signed-in viewer's feeds; the playlist the video
+    // playing was opened from; the rest of a list.
+    let mut youtube_rows = column![].spacing(1);
+    if player.stream.sign_in.is_some() {
+        for (label, feed) in [
+            ("YouTube Subscriptions", youtube::Feed::Subscriptions),
+            ("YouTube Watch Later", youtube::Feed::WatchLater),
+            ("YouTube History", youtube::Feed::History),
+        ] {
+            youtube_rows =
+                youtube_rows.push(item(rows, label, "", Some(open(youtube::List::Feed(feed)))));
+        }
+    }
+    let from_a_playlist =
+        player
+            .playlist
+            .current_entry()
+            .is_some_and(|entry| match &entry.location {
+                Location::Url(address) => youtube::List::of_video(address).is_some(),
+                Location::File(_) => false,
+            });
+    if from_a_playlist {
+        youtube_rows = youtube_rows.push(item(
+            rows,
+            "Queue the Rest of Its Playlist",
+            "",
+            Some(Message::QueueRestOfPlaylist),
+        ));
+    }
+    if player.more.is_some() {
+        youtube_rows = youtube_rows.push(item(
+            rows,
+            "Queue More of the List",
+            "",
+            Some(Message::QueueMore),
+        ));
+    }
     container(
         column![
-            item(rows, "Open…", "O", Some(Message::OpenDialog)),
-            item(
-                rows,
-                "Open Location…",
-                "Ctrl+L",
-                Some(Message::OpenLocation)
-            ),
-            item(rows, "Queue", "P", Some(Message::TogglePlaylist)),
+            head,
+            youtube_rows,
             separator(),
             item(
                 rows,
