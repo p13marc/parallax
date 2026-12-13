@@ -256,6 +256,13 @@ pub(crate) fn probe_file(path: &Path) -> anyhow::Result<(TsSource, SourceDescrip
     Ok((source, description))
 }
 
+/// Segments downloaded at once ahead of the one playing. YouTube caps the
+/// throughput of each request — measured 2026-12, at 1–2 Mb/s for most
+/// segments of a 4.7 Mb/s 1080p stream — so one at a time plays at 0.8× real
+/// time and four at once at 1.9×. What runs dry even so waits
+/// ([`crate::rebuffer`]).
+const SEGMENTS_AHEAD: usize = 4;
+
 /// What to ask of a network stream.
 #[derive(Debug, Clone, Default)]
 pub struct StreamOptions {
@@ -381,6 +388,7 @@ pub(crate) async fn probe_url(
         // back of the window.
         .with_rejoin(HlsRejoin::LiveEdge)
         .with_low_latency(options.low_latency)
+        .with_segments_ahead(SEGMENTS_AHEAD)
         // A separate audio rendition is played: the graph behind the source
         // is `TsDemuxElement`, which reads the second stream (#360). Unless
         // nothing will play it.

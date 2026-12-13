@@ -20,6 +20,7 @@ mod instance;
 mod location;
 mod mpris;
 mod playlist;
+mod rebuffer;
 mod recent;
 mod settings;
 mod sidecar;
@@ -420,19 +421,20 @@ fn stats_line(position: ClockTime, dropped: u64, stats: &parallax::video::FrameS
 ///
 /// Its own line rather than more fields on `stats:` — that one is parsed,
 /// and a file has none of this to report.
-fn stream_line(hls: &parallax::elements::HlsSrcHandle) -> String {
+fn stream_line(hls: &parallax::elements::HlsSrcHandle, waits: &rebuffer::Rebuffer) -> String {
     let latency = match hls.live_latency() {
         Some(behind) => behind.as_millis().to_string(),
         None => "-".into(),
     };
     format!(
-        "stream: live={} segments={} prefetched={} skipped={} retried={} reloads={} latency_ms={latency}",
+        "stream: live={} segments={} prefetched={} skipped={} retried={} reloads={} latency_ms={latency} {}",
         hls.is_live(),
         hls.segments_fetched(),
         hls.segments_prefetched(),
         hls.segments_skipped(),
         hls.segments_retried(),
         hls.reloads(),
+        waits.summary(),
     )
 }
 
@@ -829,6 +831,10 @@ struct Player {
     ended: bool,
     /// The transient readout a key press leaves, and when (#317).
     osd: Option<(String, Instant)>,
+    /// A stream that ran dry, paused until it has enough to go on.
+    rebuffer: rebuffer::Rebuffer,
+    /// What is said meanwhile, where the readout goes.
+    buffering: Option<String>,
     /// Whether this player remembers its settings; off in the tests.
     persist: bool,
     /// The settings as last observed, saved and changed — saving waits until
@@ -976,6 +982,8 @@ impl Player {
             resume_at: None,
             ended: false,
             osd: None,
+            rebuffer: rebuffer::Rebuffer::default(),
+            buffering: None,
             persist,
             settings_seen: saved.clone(),
             settings_saved: saved.clone(),
@@ -1050,9 +1058,14 @@ impl Player {
     }
 
     /// The readout on screen now, if one is.
+    /// The readout: a key press's while it is fresh, else a wait for the
+    /// stream's.
     pub fn osd_label(&self) -> Option<&str> {
-        let (label, at) = self.osd.as_ref()?;
-        (self.now.saturating_duration_since(*at) < OSD_FOR).then_some(label.as_str())
+        self.osd
+            .as_ref()
+            .filter(|(_, at)| self.now.saturating_duration_since(*at) < OSD_FOR)
+            .map(|(label, _)| label.as_str())
+            .or(self.buffering.as_deref())
     }
 
     fn flash(&mut self, label: impl Into<String>) {

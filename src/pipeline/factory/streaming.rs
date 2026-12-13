@@ -62,6 +62,9 @@ async fn create_hlssrc(props: Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(edge) = props.get_usize("live-edge")? {
         config = config.with_live_edge(edge);
     }
+    if let Some(segments) = props.get_usize("segments-ahead")? {
+        config = config.with_segments_ahead(segments);
+    }
     if let Some(t) = props.get_ms("timeout-ms")? {
         config = config.with_timeout(t);
     }

@@ -110,6 +110,11 @@ so rather than offering controls that do nothing:
   else the language it was made in. The ⚙ menu lists its **languages** and
   `a` goes round them; a choice is that stream's, and stays across a
   quality change;
+- a stream that **runs dry** — YouTube serves each request at a fraction of
+  what a 1080p video needs, so the player downloads four segments at once,
+  and even so the first ones can come slowly — pauses with "Buffering… n %"
+  until there is enough to go on, rather than stuttering with holes in the
+  sound. A live stream is never held back;
 - a stream that **ends** — the broadcast stops — is "The stream has ended",
   not an error, and is not started again by a repeat mode;
 - a lost connection is retried, with the reason shown as it happens.
@@ -343,7 +348,7 @@ pages, DASH, signing in, chat.
 
 ## The machine-readable summary
 
-`--exit-after` (in either mode) prints exactly one line to stdout:
+`--exit-after` (in either mode) prints this line to stdout:
 
 ```text
 stats: position_ns=1900000000 dropped=0 presented=20 queued=0 late=0 full=0 stale=0 clipped=0
@@ -353,8 +358,10 @@ stats: position_ns=1900000000 dropped=0 presented=20 queued=0 late=0 full=0 stal
 `scripts/decode_matrix.py` parses that pair. Everything after is frame
 accounting — `late` is past the lateness budget, `stale` is superseded by a
 seek, `full` is this host failing to drain fast enough, `clipped` is
-out-of-segment pre-roll after an accurate seek. Logs go to stderr, so stdout
-carries the line and nothing else.
+out-of-segment pre-roll after an accurate seek. A network stream adds a
+second line, `stream: …`, its download counters and the waits for a stream
+that ran dry (`waits=2 waited_ms=4120`). Logs go to stderr, so stdout carries
+these lines and nothing else.
 
 `--headless` runs the same pipeline with this process as the host: it drains
 the frame mailbox at the same due times, with the same lateness budget, that

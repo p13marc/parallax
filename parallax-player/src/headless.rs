@@ -20,6 +20,7 @@ use parallax::elements::EndReason;
 use parallax_iced::DEFAULT_MAX_LATENESS;
 
 use crate::engine::{self, Engine};
+use crate::rebuffer::Rebuffer;
 use crate::{Args, stats_line};
 
 /// How often the null host looks for a frame.
@@ -72,6 +73,10 @@ async fn play(args: Args) -> Result<i32> {
         .exit_after
         .map(|s| Instant::now() + Duration::from_secs(s));
     let mut interrupted = false;
+    // A stream that runs dry waits here as it would in the window, so the
+    // numbers of a measured run are the numbers of a watched one.
+    let mut rebuffer = Rebuffer::default();
+    let mut looked = Instant::now();
 
     let end = loop {
         // `clock()` is `None` until the first buffer — an element only sees
@@ -88,6 +93,14 @@ async fn play(args: Args) -> Result<i32> {
         // are already superseded, and showing them in sequence would play the
         // video fast.
         while engine.mailbox.take_due(now, DEFAULT_MAX_LATENESS).is_some() {}
+
+        // As often as the window's tick.
+        if let Some(hls) = &engine.hls
+            && looked.elapsed() >= crate::TICK
+        {
+            looked = Instant::now();
+            rebuffer.tick(hls, engine.handle(), engine.position(), 1.0);
+        }
 
         if let Some(reason) = engine.mailbox.end_reason()
             && !engine.mailbox.has_frame()
@@ -113,7 +126,7 @@ async fn play(args: Args) -> Result<i32> {
         stats_line(engine.position(), engine.dropped(), &engine.mailbox.stats())
     );
     if let Some(hls) = &engine.hls {
-        println!("{}", crate::stream_line(hls));
+        println!("{}", crate::stream_line(hls, &rebuffer));
     }
     engine.teardown().await;
 

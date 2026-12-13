@@ -295,7 +295,7 @@ impl Player {
         let dropped = self.engine.as_ref().map(|e| e.dropped()).unwrap_or(0);
         println!("{}", stats_line(self.position, dropped, &stats));
         if let Some(hls) = self.engine.as_ref().and_then(|engine| engine.hls.as_ref()) {
-            println!("{}", stream_line(hls));
+            println!("{}", stream_line(hls, &self.rebuffer));
         }
     }
 
@@ -404,6 +404,8 @@ impl Player {
         self.live_jump = None;
         self.resume_offer = None;
         self.resume_after = None;
+        self.rebuffer = rebuffer::Rebuffer::default();
+        self.buffering = None;
         // The bar that reported the hover is about to be unmounted, and an
         // unmounted widget sends no `on_exit`.
         self.chrome_hovered = false;
@@ -562,6 +564,8 @@ impl Player {
             self.release_resume();
         }
 
+        self.watch_the_stream();
+
         if ended && matches!(self.stage, Stage::Playing) {
             if self.live() {
                 return self.live_ended();
@@ -574,6 +578,36 @@ impl Player {
             return self.advance();
         }
         Task::none()
+    }
+
+    /// Wait for a stream that has run dry rather than stutter through it
+    /// ([`rebuffer`]), and say so.
+    ///
+    /// Only while the viewer means it to play: their pause is theirs (and
+    /// ends a wait without resuming), and while a seek lands, or the opening
+    /// seek holds the pipeline, the pipeline's pause is someone else's.
+    fn watch_the_stream(&mut self) {
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        let Some(hls) = &engine.hls else {
+            return;
+        };
+        if self.paused || self.ended {
+            self.rebuffer.forget();
+            self.buffering = None;
+            return;
+        }
+        let settled = matches!(self.stage, Stage::Playing)
+            && self.seek.target().is_none()
+            && self.resume_after.is_none()
+            && self.repause_from.is_none();
+        if settled {
+            self.buffering = self
+                .rebuffer
+                .tick(hls, engine.handle(), self.position, self.speed)
+                .map(|progress| format!("Buffering… {progress} %"));
+        }
     }
 
     /// Rebuild the current file, resuming where it was.

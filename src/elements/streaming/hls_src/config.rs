@@ -190,6 +190,7 @@ pub struct HlsSrcConfig {
     pub(super) start: HlsStart,
     pub(super) rejoin: HlsRejoin,
     pub(super) live_edge: usize,
+    pub(super) segments_ahead: usize,
     pub(super) low_latency: bool,
     pub(super) timeout: Duration,
     pub(super) stream_timeout: Option<Duration>,
@@ -210,6 +211,7 @@ impl std::fmt::Debug for HlsSrcConfig {
             .field("start", &self.start)
             .field("rejoin", &self.rejoin)
             .field("live_edge", &self.live_edge)
+            .field("segments_ahead", &self.segments_ahead)
             .field("low_latency", &self.low_latency)
             .field("timeout", &self.timeout)
             .field("stream_timeout", &self.stream_timeout)
@@ -230,6 +232,7 @@ impl Default for HlsSrcConfig {
             start: HlsStart::Auto,
             rejoin: HlsRejoin::Oldest,
             live_edge: 3,
+            segments_ahead: 1,
             low_latency: false,
             timeout: Duration::from_secs(10),
             stream_timeout: None,
@@ -309,6 +312,22 @@ impl HlsSrcConfig {
     /// which start at the beginning.
     pub fn with_live_edge(mut self, segments: usize) -> Self {
         self.live_edge = segments.max(1);
+        self
+    }
+
+    /// How many segments to download ahead of the one being fed to the
+    /// pipeline, at once. Default 1; at least 1.
+    ///
+    /// Each is a request of its own, running at the network's pace, so the
+    /// memory this costs is up to this many segments. An origin that caps
+    /// each request's throughput below the stream's bit rate needs more
+    /// than one: YouTube serves many 1080p segments at 1–2 Mb/s each, a
+    /// third of what the stream needs — one at a time it plays at 0.8×
+    /// real time, four at once at 1.9×. It is also as much as a paused
+    /// source holds: [`HlsSrcHandle::buffered`] is `full` once these and
+    /// the segment being fed are whole.
+    pub fn with_segments_ahead(mut self, segments: usize) -> Self {
+        self.segments_ahead = segments.max(1);
         self
     }
 

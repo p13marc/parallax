@@ -101,7 +101,7 @@ pub use dash::{DashAdaptationSet, DashConfig, DashRepresentation, DashSink, Dash
 pub use hls::{HlsConfig, HlsSink, HlsStats, HlsVariant};
 #[cfg(feature = "hls")]
 pub use hls_src::{
-    AudioSelect, HlsMaster, HlsRejoin, HlsRenditionInfo, HlsSrc, HlsSrcConfig, HlsSrcHandle,
-    HlsStart, HlsVariantInfo, UrlRefresher, VariantSelect,
+    AudioSelect, HlsBuffer, HlsMaster, HlsRejoin, HlsRenditionInfo, HlsSrc, HlsSrcConfig,
+    HlsSrcHandle, HlsStart, HlsVariantInfo, UrlRefresher, VariantSelect,
 };
 pub use segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter};

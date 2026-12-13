@@ -369,8 +369,8 @@ pub use device::{AlsaDeviceInfo, AlsaFormat, AlsaSink, AlsaSrc};
 // Streaming protocols
 #[cfg(feature = "hls")]
 pub use streaming::{
-    AudioSelect, HlsMaster, HlsRejoin, HlsRenditionInfo, HlsSrc, HlsSrcConfig, HlsSrcHandle,
-    HlsStart, HlsVariantInfo, UrlRefresher, VariantSelect,
+    AudioSelect, HlsBuffer, HlsMaster, HlsRejoin, HlsRenditionInfo, HlsSrc, HlsSrcConfig,
+    HlsSrcHandle, HlsStart, HlsVariantInfo, UrlRefresher, VariantSelect,
 };
 pub use streaming::{
     DashAdaptationSet, DashConfig, DashRepresentation, DashSink, DashStats, HlsConfig, HlsSink,

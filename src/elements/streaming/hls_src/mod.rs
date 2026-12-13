@@ -133,8 +133,9 @@ pub use handle::*;
 use order::*;
 use playlist::*;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -331,8 +332,12 @@ impl Launch {
         // stream. Counted in chunks, and a chunk is whatever the network
         // delivered at once, so it is kept small.
         let (tx, items) = mpsc::channel(4);
-        // One download queued behind the one being forwarded: see `fetch`.
-        let (downloads_tx, downloads) = mpsc::channel(1);
+        // Downloads queued behind the one being forwarded, each under way:
+        // `segments_ahead` (see `fetch`).
+        let (downloads_tx, downloads) = mpsc::channel(self.config.segments_ahead);
+        // What the task this lane belonged to had started is not ahead of
+        // anything the new one will play.
+        let generation = counters.restart(self.config.segments_ahead + 1);
         let follower = Follower {
             loader: self.loader.clone(),
             config: self.config.clone(),
@@ -346,6 +351,7 @@ impl Launch {
             to_edge: start == Start::LiveEdge,
             pending_discont: false,
             counters: counters.clone(),
+            generation,
             tx: tx.clone(),
             downloads: downloads_tx,
             loaded_at: Instant::now(),
@@ -514,6 +520,7 @@ impl HlsSrc {
             live,
             container: playlist.container(),
             renditions: Arc::new(renditions),
+            audio_counters: audio.as_ref().map(|audio| audio.counters.clone()),
         };
         let collection = stream_collection(&handle.variants);
 

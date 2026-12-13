@@ -7,16 +7,17 @@ use super::*;
 ///
 /// The **follower** owns the playlist. It starts each segment's download as
 /// the playlist lists it and hands the download — already running — to the
-/// forwarder, through a queue that holds one. The **forwarder** streams each
-/// download's bytes to the source, in order, at whatever pace the pipeline
-/// takes them.
+/// forwarder, through a queue that holds
+/// [`segments_ahead`](HlsSrcConfig::with_segments_ahead) (one by default).
+/// The **forwarder** streams each download's bytes to the source, in order,
+/// at whatever pace the pipeline takes them.
 ///
-/// So while the pipeline is still being fed one segment the next is already
-/// arriving: its request does not wait behind the first one's last byte, and
-/// a segment that is going to fail fails a segment early. It is bounded at
-/// that — one being forwarded, one ahead — because a download does not slow
-/// down for the pipeline, and "ahead" with no limit is the whole stream in
-/// memory.
+/// So while the pipeline is still being fed one segment the next are already
+/// arriving: their requests do not wait behind the first one's last byte,
+/// and a segment that is going to fail fails early. It is bounded at that —
+/// one being forwarded, the queue's worth ahead — because a download does
+/// not slow down for the pipeline, and "ahead" with no limit is the whole
+/// stream in memory.
 ///
 /// Joined, not spawned apart: aborting the one task that runs both, which is
 /// what dropping the source does, drops every download with it. With an
@@ -54,6 +55,8 @@ pub(super) struct Download {
     /// The body as it arrives. Unbounded, which means bounded by the
     /// segment: the download runs at the network's pace, not the pipeline's.
     pub(super) parts: mpsc::UnboundedReceiver<Part>,
+    /// How much of it has arrived and been handed on, for the buffer level.
+    pub(super) pending: Arc<Pending>,
     pub(super) _task: Option<AbortOnDrop>,
 }
 
@@ -97,10 +100,22 @@ pub(super) struct SegmentJob {
     pub(super) counters: Arc<HlsCounters>,
     /// What to call the segment in a message.
     pub(super) what: String,
+    pub(super) pending: Arc<Pending>,
+}
+
+/// Marks a download over when the job ends, whichever way it does —
+/// returned, or aborted with the task.
+struct MarkDone(Arc<Pending>);
+
+impl Drop for MarkDone {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Release);
+    }
 }
 
 impl SegmentJob {
     pub(super) async fn run(self, parts: mpsc::UnboundedSender<Part>) {
+        let _done = MarkDone(self.pending.clone());
         let what = &self.what;
         let mut attempt = 0;
         let mut response = loop {
@@ -149,6 +164,11 @@ impl SegmentJob {
             Some((len, _)) => (0, Some(len)),
             None => (0, None),
         };
+        // What the segment will come to, for the buffer level: a range is
+        // its length, a whole answer what it says it is.
+        if let Some(size) = left.or_else(|| response.content_length()) {
+            self.pending.expected.store(size, Ordering::Relaxed);
+        }
         if skip > MAX_RANGE_SKIP {
             // Reading up to each segment from the top of the file is the
             // file downloaded once per segment.
@@ -181,6 +201,9 @@ impl SegmentJob {
                         continue;
                     }
                     forwarded |= !bytes.is_empty();
+                    self.pending
+                        .received
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     Part::Data(bytes)
                 }
                 // The body ended before the range began: the resource is
@@ -314,14 +337,27 @@ impl Forwarder {
                 }
             }
             match part {
-                Part::Data(bytes) => self.tx.send(Item::Data(bytes)).await.map_err(|_| Gone)?,
+                Part::Data(bytes) => {
+                    let len = bytes.len() as u64;
+                    self.tx.send(Item::Data(bytes)).await.map_err(|_| Gone)?;
+                    let forwarded =
+                        download.pending.forwarded.fetch_add(len, Ordering::Relaxed) + len;
+                    let size = download.pending.expected.load(Ordering::Relaxed);
+                    if size > 0 {
+                        let fraction = forwarded as f64 / size as f64;
+                        self.counters.handed_on(&download.place, fraction);
+                    }
+                }
                 Part::Done => {
+                    self.counters.handed_on(&download.place, 1.0);
+                    self.counters.retired(&download.pending);
                     if self.ends {
                         self.tx.send(Item::Done).await.map_err(|_| Gone)?;
                     }
                     return Ok(Ok(()));
                 }
                 Part::Failed(reason) => {
+                    self.counters.retired(&download.pending);
                     // A segment that never began was never announced, and
                     // has nothing to end.
                     if begun && self.ends {
@@ -349,6 +385,9 @@ pub(super) struct Follower {
     /// The next segment started is not continuous with the last.
     pub(super) pending_discont: bool,
     pub(super) counters: Arc<HlsCounters>,
+    /// The fetch task's generation, which its segments are counted under
+    /// ([`HlsCounters::restart`]).
+    pub(super) generation: u64,
     /// For bus messages; the media goes through `downloads`.
     pub(super) tx: mpsc::Sender<Item>,
     pub(super) downloads: mpsc::Sender<Step>,
@@ -455,6 +494,7 @@ impl Follower {
                 place.send(Step::Segment(download));
             }
             if self.playlist.end_list {
+                self.counters.all_started(self.generation);
                 return Ok(Item::End);
             }
             if let Some(end) = self.reload().await? {
@@ -581,11 +621,14 @@ impl Follower {
     pub(super) fn failed(&mut self, segment: &Segment, reason: String) -> Download {
         let (tx, parts) = mpsc::unbounded_channel();
         let _ = tx.send(Part::Failed(reason));
+        let pending = self.counters.started(self.generation, segment.duration);
+        pending.done.store(true, Ordering::Release);
         Download {
             place: self.place(segment),
             discont: segment.discontinuity || std::mem::take(&mut self.pending_discont),
             init: None,
             parts,
+            pending,
             _task: None,
         }
     }
@@ -597,6 +640,7 @@ impl Follower {
                 .fetch_add(1, Ordering::Relaxed);
         }
         let (tx, parts) = mpsc::unbounded_channel();
+        let pending = self.counters.started(self.generation, segment.duration);
         let task = match join(&self.media_url, &segment.uri) {
             Ok(url) => {
                 let job = SegmentJob {
@@ -607,11 +651,13 @@ impl Follower {
                     retries: self.config.segment_retries,
                     timeout: self.config.timeout,
                     counters: self.counters.clone(),
+                    pending: pending.clone(),
                 };
                 Some(AbortOnDrop(tokio::spawn(job.run(tx))))
             }
             Err(e) => {
                 let _ = tx.send(Part::Failed(e.to_string()));
+                pending.done.store(true, Ordering::Release);
                 None
             }
         };
@@ -620,6 +666,7 @@ impl Follower {
             discont: segment.discontinuity || std::mem::take(&mut self.pending_discont),
             init,
             parts,
+            pending,
             _task: task,
         }
     }

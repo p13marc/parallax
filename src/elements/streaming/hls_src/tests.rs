@@ -1972,6 +1972,195 @@ async fn one_segment_is_downloaded_ahead_and_no_more() {
     assert!(played.bytes == segments.concat(), "in order, nothing lost");
 }
 
+/// Asked to, the source downloads several segments at once — an origin
+/// that caps each request's throughput is outrun by asking for more than
+/// one — and no more than it was asked to. What it holds is what
+/// `buffered` reports: full once every place is taken by a whole
+/// download, complete once the presentation's last segment is in.
+#[tokio::test]
+async fn segments_ahead_download_at_once_and_the_buffer_says_how_much() {
+    let segments: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i; 4 << 20]).collect();
+    let origin = Arc::new(Mutex::new(Origin {
+        segments: segments.clone(),
+        published: 6,
+        ended: true,
+        extinf: Some(2.0),
+        ..Default::default()
+    }));
+    let server = serve_origin(origin.clone());
+    let mut src = open(&server, config().with_segments_ahead(3)).await;
+    let handle = src.control();
+
+    // Nothing is read: the one being fed and three behind it, whole.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle.buffered().full {
+        assert!(Instant::now() < deadline, "{:?}", handle.buffered());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(segment_requests(&origin), [0, 1, 2, 3], "four at most");
+    let buffered = handle.buffered();
+    assert!(!buffered.complete, "{buffered:?}");
+    let emitted = buffered.emitted_to.expect("a finished playlist has a time");
+    assert!(
+        emitted < Duration::from_secs(1),
+        "a few chunks: {buffered:?}"
+    );
+    // Four segments of two seconds, less the few chunks of the first
+    // that are already in the hand-off.
+    assert!(
+        buffered.ahead > Duration::from_secs(7) && buffered.ahead <= Duration::from_secs(8),
+        "{buffered:?}"
+    );
+
+    let mut played = Played::default();
+    play(&mut src, &mut played, |_| false).await;
+    assert!(played.ended);
+    assert!(played.bytes == segments.concat(), "in order, nothing lost");
+    assert_eq!(
+        handle.buffered(),
+        HlsBuffer {
+            ahead: Duration::ZERO,
+            runway: Duration::ZERO,
+            full: false,
+            complete: true,
+            // All twelve seconds.
+            emitted_to: Some(Duration::from_secs(12)),
+        }
+    );
+}
+
+/// The buffer level of a lane, worked by hand: five-second segments of
+/// 100 bytes, so a byte is 50 ms.
+mod measure {
+    use super::super::handle::{Snapshot, measure};
+
+    fn segment(received: u64, size: u64, forwarded: u64, elapsed: f64) -> Snapshot {
+        Snapshot {
+            duration: 5.0,
+            received,
+            size,
+            forwarded,
+            done: size != 0 && received == size,
+            elapsed,
+        }
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn whole_downloads_last_as_long_as_they_play() {
+        let level = measure(
+            &[segment(100, 100, 40, 9.0), segment(100, 100, 0, 9.0)],
+            3,
+            false,
+        );
+        assert!(
+            close(level.ahead, 8.0) && close(level.runway, 8.0),
+            "{level:?}"
+        );
+        assert!(!level.full && !level.complete, "two of three places");
+        let level = measure(&[segment(100, 100, 0, 9.0); 3], 3, true);
+        assert!(level.full && level.complete, "{level:?}");
+    }
+
+    /// One second in hand, arriving at half real time: forwarding catches
+    /// up after two seconds, short of the segment's end.
+    #[test]
+    fn a_slow_download_runs_out_where_forwarding_meets_it() {
+        let level = measure(&[segment(30, 100, 10, 3.0)], 2, false);
+        assert!(close(level.ahead, 1.0), "{level:?}");
+        assert!(close(level.runway, 2.0), "{level:?}");
+    }
+
+    /// A download faster than real time never runs out: everything held
+    /// lasts, the segment arriving and the whole one behind it.
+    #[test]
+    fn a_fast_download_lasts_to_the_end_of_what_is_held() {
+        let level = measure(
+            &[segment(60, 100, 10, 1.0), segment(100, 100, 0, 1.0)],
+            2,
+            false,
+        );
+        assert!(
+            close(level.ahead, 2.5),
+            "only up to the segment arriving: {level:?}"
+        );
+        assert!(close(level.runway, 4.5 + 5.0), "{level:?}");
+    }
+
+    /// Forwarding reaches the second segment after the five seconds of the
+    /// first, by when a quarter-pace download has added more of it: it
+    /// runs out three seconds into the second segment, not one.
+    #[test]
+    fn a_segment_behind_has_until_forwarding_reaches_it() {
+        let level = measure(
+            &[segment(100, 100, 0, 9.0), segment(20, 100, 0, 4.0)],
+            3,
+            false,
+        );
+        assert!(close(level.ahead, 6.0), "{level:?}");
+        assert!(close(level.runway, 8.0), "{level:?}");
+    }
+
+    /// A download of no known length, and one too young to have a pace,
+    /// count for no more than is in hand.
+    #[test]
+    fn what_cannot_be_measured_is_not_counted_on() {
+        let level = measure(
+            &[segment(100, 100, 0, 9.0), segment(50, 0, 0, 9.0)],
+            3,
+            false,
+        );
+        assert!(close(level.runway, 5.0), "{level:?}");
+        let level = measure(&[segment(20, 100, 0, 0.1)], 3, false);
+        assert!(close(level.runway, 1.0), "{level:?}");
+    }
+}
+
+/// A segment still arriving ends the count: what lies behind it cannot be
+/// played before it, however much of that is in. It counts for what has
+/// arrived of it, against the length its answer declared.
+#[tokio::test]
+async fn a_segment_still_arriving_ends_the_buffer() {
+    let segments: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 4 << 20]).collect();
+    let origin = Arc::new(Mutex::new(Origin {
+        segments,
+        published: 4,
+        ended: true,
+        extinf: Some(4.0),
+        // A quarter of segment 1, and then nothing.
+        stalling: vec![(1, 1 << 20)],
+        ..Default::default()
+    }));
+    let server = serve_origin(origin.clone());
+    let src = open(
+        &server,
+        config()
+            .with_segments_ahead(3)
+            .with_timeout(Duration::from_secs(30)),
+    )
+    .await;
+    let handle = src.control();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while segment_requests(&origin) != [0, 1, 2, 3] || handle.bytes() < (13 << 20) {
+        assert!(Instant::now() < deadline, "{:?}", segment_requests(&origin));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let buffered = handle.buffered();
+    assert!(!buffered.full && !buffered.complete, "{buffered:?}");
+    // Segment 0 (less what is in the hand-off) and a quarter of segment
+    // 1; segments 2 and 3, though whole, are not counted.
+    assert!(
+        buffered.ahead > Duration::from_secs(4) && buffered.ahead <= Duration::from_secs(5),
+        "{buffered:?}"
+    );
+    drop(src);
+}
+
 /// Stopping a live pipeline: `stop()` ends the run promptly — the
 /// source is never stuck in a wait the executor cannot see past — and
 /// the downloading stops with it.

@@ -10,6 +10,24 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added: a stream that runs dry waits instead of stuttering
+
+YouTube serves each request at a fraction of the stream's rate — many 1080p
+segments at 1–2 Mb/s against the 4.7 a video needs — so a source that
+downloads one segment ahead runs dry, and a player whose sound clock keeps
+going plays a slide show with holes in the sound until it catches up.
+
+- `HlsSrcConfig::with_segments_ahead(n)` (`hlssrc segments-ahead=n`):
+  downloads `n` segments at once ahead of the one being fed, default 1.
+- `HlsSrcHandle::buffered()` → `HlsBuffer { ahead, runway, full, complete,
+  emitted_to }`: what is downloaded, how long it lasts at the pace the
+  downloads are arriving, and how far into the presentation the source's
+  output reaches.
+- **Player**: a stream downloads four segments at once, and one that runs
+  dry — about to, or already behind the clock — pauses with
+  "Buffering… n %" until eight seconds are in hand or the source holds all
+  it will. The `stream:` summary line ends in `waits=… waited_ms=…`.
+
 ### Fixed: a YouTube video with dubbed sound plays in the viewer's language
 
 YouTube's playlist for a video with dubbed tracks marks no audio rendition
