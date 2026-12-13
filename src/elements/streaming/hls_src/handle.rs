@@ -60,15 +60,18 @@ pub struct HlsVariantInfo {
     pub selected: bool,
 }
 
-/// The audio rendition a source plays beside its variant (#360).
+/// An audio rendition of the variant's `AUDIO` group (#360): one a source
+/// could play beside its variant, and whether it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HlsRenditionInfo {
-    /// `NAME`.
+    /// `NAME` — what to ask for with [`AudioSelect::Named`](super::AudioSelect::Named).
     pub name: String,
     /// `LANGUAGE`.
     pub language: Option<String>,
     /// `GROUP-ID`: the variant's `AUDIO` group.
     pub group: String,
+    /// The one being played.
+    pub selected: bool,
 }
 
 /// Counters and gauges of a running [`HlsSrc`].
@@ -110,7 +113,7 @@ pub struct HlsSrcHandle {
     pub(super) master: Option<HlsMaster>,
     pub(super) live: bool,
     pub(super) container: Container,
-    pub(super) audio: Option<HlsRenditionInfo>,
+    pub(super) renditions: Arc<Vec<HlsRenditionInfo>>,
 }
 
 impl std::fmt::Debug for HlsSrcHandle {
@@ -146,11 +149,18 @@ impl HlsSrcHandle {
         self.live
     }
 
+    /// The audio renditions of the variant's group, in playlist order, with
+    /// the one being played marked — a language menu. Empty when the
+    /// variant's sound is in its own segments.
+    pub fn audio_renditions(&self) -> &[HlsRenditionInfo] {
+        &self.renditions
+    }
+
     /// The audio rendition played beside the variant, if there is one
     /// (#360). When there is, the source's buffers are two streams, and
     /// only `TsDemuxElement` reads them.
     pub fn audio(&self) -> Option<&HlsRenditionInfo> {
-        self.audio.as_ref()
+        self.renditions.iter().find(|r| r.selected)
     }
 
     /// What the bytes this source emits are: see [`HlsSrc::container`].

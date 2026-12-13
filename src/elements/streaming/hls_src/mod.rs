@@ -415,14 +415,20 @@ impl HlsSrc {
             .clone()
             .unwrap_or_else(|| name_from_url("hlssrc", url));
 
-        let (media_url, playlist, variants, notice, master, rendition) = match first {
-            Opened::Media(url, playlist) => (url, playlist, Vec::new(), None, None, None),
+        let (media_url, playlist, variants, notice, master, rendition, group) = match first {
+            Opened::Media(url, playlist) => {
+                (url, playlist, Vec::new(), None, None, None, Vec::new())
+            }
             Opened::Master(master) => {
                 let listed = &master.playlist;
                 let (chosen, variants) = choose(listed, &config)?;
                 let (rendition, notice) =
                     audio_rendition(listed, &listed.variants[chosen], &config.audio);
                 let rendition = rendition.cloned();
+                let group: Vec<Rendition> = audio_group(listed, &listed.variants[chosen])
+                    .into_iter()
+                    .cloned()
+                    .collect();
                 let media_url = join(&master.url, &listed.variants[chosen].uri)?;
                 let (media_url, media) = loader.playlist(&media_url).await?;
                 match media {
@@ -433,6 +439,7 @@ impl HlsSrc {
                         notice,
                         Some(master),
                         rendition,
+                        group,
                     ),
                     Playlist::Master(_) => {
                         return Err(Error::Element(format!(
@@ -464,15 +471,17 @@ impl HlsSrc {
 
         let mut notices: Vec<String> = notice.into_iter().collect();
         let mut audio = None;
-        let mut audio_info = None;
+        let mut playing = None;
         if let (Some(rendition), Some(master)) = (rendition, &master) {
             match open_rendition(&loader, master, &rendition, &playlist).await {
                 Ok((media_url, audio_playlist)) => {
-                    audio_info = Some(HlsRenditionInfo {
-                        name: rendition.name.clone(),
-                        language: rendition.language.clone(),
-                        group: rendition.group_id.clone(),
-                    });
+                    tracing::debug!(
+                        "hlssrc: audio rendition {:?} ({}), of {} offered",
+                        rendition.name,
+                        rendition.language.as_deref().unwrap_or("no language"),
+                        group.len()
+                    );
+                    playing = Some(rendition.clone());
                     audio = Some(AudioLaunch {
                         media_url,
                         playlist: audio_playlist,
@@ -487,6 +496,15 @@ impl HlsSrc {
             }
         }
         let notice = (!notices.is_empty()).then(|| notices.join("; "));
+        let renditions = group
+            .iter()
+            .map(|r| HlsRenditionInfo {
+                name: r.name.clone(),
+                language: r.language.clone(),
+                group: r.group_id.clone(),
+                selected: playing.as_ref() == Some(r),
+            })
+            .collect();
 
         let counters = Arc::new(HlsCounters::new());
         let handle = HlsSrcHandle {
@@ -495,7 +513,7 @@ impl HlsSrc {
             master,
             live,
             container: playlist.container(),
-            audio: audio_info,
+            renditions: Arc::new(renditions),
         };
         let collection = stream_collection(&handle.variants);
 

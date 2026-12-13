@@ -24,9 +24,10 @@ pub(super) fn register(f: &mut ElementFactory) {
 /// applications that build the rest of the graph themselves.
 ///
 /// `audio` picks a separate audio rendition (#360), read by `AudioSelect`'s
-/// `FromStr`: `off` (the default, as programmatically), `auto`, a language
-/// (`en`) or a rendition's name. Off by default because a rendition's bytes
-/// come out beside the variant's as a second stream that only
+/// `FromStr`: `off` (the default, as programmatically), `auto`, languages
+/// best first (`en`, or `fr,en`) or a rendition's name. Off by default
+/// because a rendition's bytes come out beside the variant's as a second
+/// stream that only
 /// `TsDemuxElement` reads, and written down by `filesink` they would be
 /// interleaved into the transport stream.
 #[cfg(feature = "hls")]

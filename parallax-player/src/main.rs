@@ -186,6 +186,11 @@ struct Request {
     session: Option<HlsMaster>,
     /// `--no-audio`: a stream's separate audio rendition is not fetched.
     no_audio: bool,
+    /// For a network stream, the audio rendition to play, by name: the
+    /// entry's own choice, if it has one.
+    audio: Option<String>,
+    /// The languages to prefer among a stream's audio renditions.
+    languages: Vec<String>,
     /// Whether to offer to resume where the file was left last time.
     ///
     /// Only when the user chose this file: an auto-advance or a rebuild for
@@ -357,6 +362,8 @@ fn probe(request: Request) -> Task<Message> {
         low_latency: request.low_latency,
         session: request.session.clone(),
         no_audio: request.no_audio,
+        audio: request.audio.clone(),
+        languages: request.languages.clone(),
     };
     Task::perform(
         async move {
@@ -597,6 +604,9 @@ enum Message {
     /// Play a network stream at this quality, by the name its menu gives
     /// it — or, with `None`, at the best there is ("Auto").
     SelectQuality(Option<String>),
+    /// Play a network stream's sound from this audio rendition, by the
+    /// name its menu gives it — another language, most often.
+    SelectAudio(String),
     /// "Open Location…": show (or put away) the line an address is typed in.
     OpenLocation,
     /// The address being typed.
@@ -1347,6 +1357,16 @@ impl Player {
             .map_or(&[], |hls| hls.variants())
     }
 
+    /// The audio renditions a network stream offers — its languages, for
+    /// the options menu — with the one playing marked. Empty for a file,
+    /// and for a stream whose sound is in its own segments.
+    fn audio_renditions(&self) -> &[parallax::elements::streaming::HlsRenditionInfo] {
+        self.engine
+            .as_ref()
+            .and_then(|e| e.hls.as_ref())
+            .map_or(&[], |hls| hls.audio_renditions())
+    }
+
     /// Whether the stream is playing at "the best there is" rather than at
     /// a quality somebody picked: nothing was chosen, or Auto was.
     fn quality_is_auto(&self) -> bool {
@@ -1612,6 +1632,18 @@ impl Player {
                 }
                 self.reopen_current()
             }
+            Message::SelectAudio(name) => {
+                self.activity();
+                self.menu = None;
+                // Another rendition is another lane of downloads beside the
+                // picture: a rebuild, as a quality change is, and the
+                // entry's choice for the same reason — a rendition's name
+                // is one stream's own word for it.
+                if let Some(entry) = self.playlist.current_entry_mut() {
+                    entry.audio = Some(name);
+                }
+                self.reopen_current()
+            }
             Message::OpenLocation => {
                 self.activity();
                 self.menu = None;
@@ -1658,6 +1690,17 @@ impl Player {
             }
             Message::CycleTrack(kind) => {
                 self.activity();
+                // A stream's languages are its audio renditions, not tracks
+                // of its transport stream: `a` goes round those, as the
+                // menu offers them.
+                let renditions = self.audio_renditions();
+                if kind == engine::TrackKind::Audio && renditions.len() >= 2 {
+                    let playing = renditions.iter().position(|r| r.selected);
+                    let next = playing.map_or(0, |i| (i + 1) % renditions.len());
+                    let name = renditions[next].name.clone();
+                    self.note(Level::Info, format!("Audio: {name}"));
+                    return self.handle(Message::SelectAudio(name));
+                }
                 let Some(source) = self.source() else {
                     return Task::none();
                 };

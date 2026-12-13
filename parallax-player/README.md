@@ -104,6 +104,12 @@ so rather than offering controls that do nothing:
   starts from Auto, or from `--quality` if the command line gave one. The
   rebuild stays in the viewing session the stream was opened in, so on
   twitch.tv a quality change does not bring the opening advertisement back;
+- a stream whose sound comes in several languages — a YouTube video with
+  dubbed tracks — plays in yours: the first of `--audio-lang` (or, without
+  it, of the system's languages, `LANGUAGE` then `LANG`) that it offers,
+  else the language it was made in. The ⚙ menu lists its **languages** and
+  `a` goes round them; a choice is that stream's, and stays across a
+  quality change;
 - a stream that **ends** — the broadcast stops — is "The stream has ended",
   not an error, and is not started again by a repeat mode;
 - a lost connection is retried, with the reason shown as it happens.
@@ -226,7 +232,7 @@ this far — the player will not open it at all.
 | `o` | open files |
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
-| `a` | the next audio track |
+| `a` | the next audio track (a stream's next language) |
 | `j` | the next subtitle track, then off |
 | `s` | playback speed |
 | `Shift+F10` | playback options (⚙) |
@@ -272,6 +278,7 @@ therefore the video, at wall rate.
 | `--exit-after N` | quit after N seconds, printing the summary |
 | `--new-window` | a separate player, rather than handing the files to the running one |
 | `--quality NAME` | for a network stream: `best` (default), `lowest`, a height (`720`), or a variant's name (`720p60`) |
+| `--audio-lang LANG[,LANG…]` | for a stream with sound in several languages (a dubbed YouTube video): the ones to prefer, best first — `fr`, `pt-BR,en`. Default: the system's; when none is offered, the original |
 | `--low-latency` | for a live stream: play segments as they are made — on twitch.tv about three seconds behind the broadcast instead of seven. Nothing is held in reserve, so a hesitant network shows |
 | `--resolve URL` | print the HLS playlist a twitch.tv or YouTube address resolves to, and exit |
 

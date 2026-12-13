@@ -63,6 +63,12 @@ pub struct Entry {
     /// channel's name for one of its variants, and means nothing — or
     /// something else — on the next address opened.
     pub quality: Option<String>,
+    /// The audio rendition chosen for it, by `NAME`, when it is a network
+    /// stream whose sound comes in several languages — from the menu, or
+    /// the one that was playing when it was opened again (a quality
+    /// change must not change the language). The entry's, for the reason
+    /// its quality is.
+    pub audio: Option<String>,
 }
 
 impl Entry {
@@ -73,6 +79,7 @@ impl Entry {
             sidecars: Vec::new(),
             subtitle: None,
             quality: None,
+            audio: None,
         }
     }
 

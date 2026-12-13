@@ -110,12 +110,24 @@ pub enum HlsRejoin {
 /// there is nothing to fetch whatever is chosen.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AudioSelect {
-    /// The group's `DEFAULT=YES` rendition, or else its first.
+    /// The group's `DEFAULT=YES` rendition, else its first `AUTOSELECT=YES`
+    /// one, else the first that has a playlist of its own.
+    ///
+    /// Note that a group may name no default: YouTube's, when a video has
+    /// dubbed tracks, lists every one `DEFAULT=NO,AUTOSELECT=YES` in the
+    /// order of their language codes, the original last — and `Auto` then
+    /// plays the first, an Arabic dub as often as not. A player that knows
+    /// what its viewer speaks says so with [`Languages`](Self::Languages).
     #[default]
     Auto,
-    /// The first rendition in this language (`LANGUAGE`, compared on its
-    /// primary subtag and case-blind: `en` is `en-US`), or else as `Auto`.
-    Language(String),
+    /// The first of these languages that the group offers, in the order
+    /// given — a viewer's preferences, best first. A rendition's
+    /// `LANGUAGE` is compared case-blind, the whole tag first and then its
+    /// primary subtag (`pt-BR` takes `pt-BR` over `pt-PT`, and `en` takes
+    /// `en-US`); among several in one language, the `DEFAULT=YES` one,
+    /// else the `AUTOSELECT=YES` one, else the first. None offered: as
+    /// `Auto`.
+    Languages(Vec<String>),
     /// The rendition with this `NAME`, or else as `Auto`. Unlike a
     /// variant's, a substitute is offered: the sound in another language
     /// is a better answer than none.
@@ -125,28 +137,39 @@ pub enum AudioSelect {
 }
 
 /// A selection as text — the `hlssrc` factory's `audio=`, a command line:
-/// `auto`, `off` (or `none`), a language tag (`en`, `pt-BR`: two or three
-/// letters, then subtags), or anything else, which is a `NAME`.
+/// `auto`, `off` (or `none`), language tags separated by commas, best
+/// first (`fr`, `pt-BR,en`: each two or three letters, then subtags), or
+/// anything else, which is a `NAME`.
 impl std::str::FromStr for AudioSelect {
     type Err = std::convert::Infallible;
 
     fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
         let text = text.trim();
-        let lower = text.to_ascii_lowercase();
-        let mut subtags = text.split('-');
-        let primary = subtags.next().unwrap_or_default();
-        let language = (2..=3).contains(&primary.len())
-            && primary.chars().all(|c| c.is_ascii_alphabetic())
-            && subtags.all(|t| {
-                (1..=8).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphanumeric())
-            });
-        Ok(match lower.as_str() {
+        let languages: Option<Vec<String>> = text
+            .split(',')
+            .map(str::trim)
+            .map(|tag| is_language_tag(tag).then(|| tag.to_string()))
+            .collect();
+        Ok(match text.to_ascii_lowercase().as_str() {
             "auto" => Self::Auto,
             "off" | "none" => Self::Off,
-            _ if language => Self::Language(text.to_string()),
-            _ => Self::Named(text.to_string()),
+            _ => match languages {
+                Some(languages) => Self::Languages(languages),
+                None => Self::Named(text.to_string()),
+            },
         })
     }
+}
+
+/// Whether `tag` reads as a language tag: two or three letters, then
+/// subtags of one to eight letters or digits (`en`, `pt-BR`, `zh-Hant`).
+fn is_language_tag(tag: &str) -> bool {
+    let mut subtags = tag.split('-');
+    let primary = subtags.next().unwrap_or_default();
+    (2..=3).contains(&primary.len())
+        && primary.chars().all(|c| c.is_ascii_alphabetic())
+        && subtags
+            .all(|t| (1..=8).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// Asked for a new playlist URL when the old one stops being accepted.

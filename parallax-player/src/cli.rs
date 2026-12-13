@@ -107,6 +107,20 @@ pub(super) struct Args {
     #[arg(long, value_name = "NAME")]
     pub(super) quality: Option<String>,
 
+    /// For a network stream whose sound comes in several languages — a
+    /// YouTube video with dubbed tracks — the languages to prefer, best
+    /// first: `fr`, or `pt-BR,en`. Default: the system's (`LANGUAGE`, then
+    /// `LC_ALL`, `LC_MESSAGES`, `LANG`). When the stream offers none of
+    /// them, it plays in the language it was made in, where the service
+    /// says which that is.
+    #[arg(
+        long,
+        value_name = "LANG[,LANG…]",
+        value_delimiter = ',',
+        value_parser = language_tag
+    )]
+    pub(super) audio_lang: Vec<String>,
+
     /// Play a live stream as close to the broadcast as its origin allows.
     ///
     /// On twitch.tv this asks for the low-latency playlist and plays the
@@ -156,7 +170,25 @@ impl Args {
             low_latency: self.low_latency,
             session: None,
             no_audio: self.no_audio,
+            audio: None,
+            languages: if self.audio_lang.is_empty() {
+                stream::system_languages()
+            } else {
+                self.audio_lang.clone()
+            },
         }
+    }
+}
+
+/// One `--audio-lang` item: a language tag, as `HlsSrc` compares them.
+fn language_tag(text: &str) -> Result<String, String> {
+    use parallax::elements::streaming::AudioSelect;
+    match text.trim().parse::<AudioSelect>() {
+        Ok(AudioSelect::Languages(tags)) if tags.len() == 1 => Ok(tags[0].clone()),
+        _ => Err(format!(
+            "{text:?} is not a language tag — two or three letters, then any \
+             region or script: fr, pt-BR, zh-Hant"
+        )),
     }
 }
 

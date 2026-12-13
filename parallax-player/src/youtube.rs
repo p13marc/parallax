@@ -219,6 +219,10 @@ pub struct Resolved {
     /// When the playlist's address stops being accepted. A session that
     /// outlives it needs [`Resolver::refresher`].
     pub expires: Option<SystemTime>,
+    /// The language the video was made in — its original sound, where it
+    /// has dubbed ones beside it (yt-dlp's `language`). The playlist cannot
+    /// say which rendition that is: YouTube marks none of them default.
+    pub language: Option<String>,
 }
 
 impl fmt::Debug for Resolved {
@@ -230,6 +234,7 @@ impl fmt::Debug for Resolved {
             .field("live", &self.live)
             .field("ended", &self.ended)
             .field("expires", &self.expires)
+            .field("language", &self.language)
             .finish()
     }
 }
@@ -402,6 +407,10 @@ fn read_document(stdout: &str) -> Result<Resolved, YoutubeError> {
         live: document.get("is_live").and_then(Value::as_bool) == Some(true)
             || text("live_status") == Some("is_live"),
         ended: text("live_status") == Some("post_live"),
+        language: text("language")
+            .map(str::trim)
+            .filter(|language| !language.is_empty())
+            .map(str::to_string),
         playlist_url,
     })
 }
@@ -591,6 +600,23 @@ mod tests {
             resolved.expires,
             Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_764_979_200))
         );
+        assert_eq!(resolved.language.as_deref(), Some("en"));
+    }
+
+    /// A video with dubbed sound: yt-dlp's `language` is the original's
+    /// (`en-US` beside 23 dubs, observed 2026-12), and an empty or absent
+    /// one is no language.
+    #[test]
+    fn the_language_a_video_was_made_in_is_read() {
+        let with = |language: Value| {
+            let mut document: Value = serde_json::from_str(VOD).unwrap();
+            document["language"] = language;
+            read_document(&document.to_string()).unwrap().language
+        };
+        assert_eq!(with("en-US".into()).as_deref(), Some("en-US"));
+        assert_eq!(with("".into()), None);
+        assert_eq!(with(Value::Null), None);
+        assert_eq!(read_document(&one_line(LIVE)).unwrap().language, None);
     }
 
     #[test]

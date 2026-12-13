@@ -775,7 +775,7 @@ fn an_audio_rendition_is_chosen_from_the_variants_group() {
     };
     assert_eq!(pick(AudioSelect::Auto), (Some("Deutsch".into()), None));
     assert_eq!(
-        pick(AudioSelect::Language("en".into())).0.as_deref(),
+        pick(AudioSelect::Languages(vec!["en".into()])).0.as_deref(),
         Some("English")
     );
     assert_eq!(
@@ -815,14 +815,139 @@ fn an_audio_selection_is_read_from_text() {
     assert_eq!(read("auto"), AudioSelect::Auto);
     assert_eq!(read("OFF"), AudioSelect::Off);
     assert_eq!(read("none"), AudioSelect::Off);
-    assert_eq!(read("en"), AudioSelect::Language("en".into()));
-    assert_eq!(read("pt-BR"), AudioSelect::Language("pt-BR".into()));
-    assert_eq!(read("deu"), AudioSelect::Language("deu".into()));
+    let languages =
+        |tags: &[&str]| AudioSelect::Languages(tags.iter().map(|t| t.to_string()).collect());
+    assert_eq!(read("en"), languages(&["en"]));
+    assert_eq!(read("pt-BR"), languages(&["pt-BR"]));
+    assert_eq!(read("deu"), languages(&["deu"]));
+    // Preferences, best first.
+    assert_eq!(read("fr,en"), languages(&["fr", "en"]));
+    assert_eq!(read(" pt-BR , es "), languages(&["pt-BR", "es"]));
     assert_eq!(read("Default"), AudioSelect::Named("Default".into()));
     assert_eq!(
         read("English (AD)"),
         AudioSelect::Named("English (AD)".into())
     );
+    // A list is languages only when every item is one.
+    assert_eq!(
+        read("English, US"),
+        AudioSelect::Named("English, US".into())
+    );
+    assert_eq!(read("fr,"), AudioSelect::Named("fr,".into()));
+}
+
+/// YouTube's audio group for a video with dubbed tracks, as served
+/// (2026-12, addresses cut): no rendition is `DEFAULT=YES`, every one is
+/// `AUTOSELECT=YES`, in the order of their language codes — the original
+/// last. `Auto` plays an Arabic dub; a viewer's languages are what choose.
+const DUBBED: &str = "#EXTM3U\n\
+    #EXT-X-MEDIA:URI=\"ar.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"ar\",NAME=\"العربية - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+    #EXT-X-MEDIA:URI=\"de.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"de\",NAME=\"Deutsch - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+    #EXT-X-MEDIA:URI=\"fr.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"fr\",NAME=\"Français - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+    #EXT-X-MEDIA:URI=\"pt.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"pt\",NAME=\"Português - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+    #EXT-X-MEDIA:URI=\"zh-Hans.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"zh-Hans\",NAME=\"简体中文 - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+    #EXT-X-MEDIA:URI=\"zh-Hant.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"zh-Hant\",NAME=\"zh-Hant - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+    #EXT-X-MEDIA:URI=\"en.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"American English - original\",DEFAULT=NO,AUTOSELECT=YES\n\
+    #EXT-X-STREAM-INF:BANDWIDTH=813923,CODECS=\"avc1.4D401E,mp4a.40.2\",RESOLUTION=640x360,AUDIO=\"234\"\n\
+    video.m3u8\n";
+
+#[test]
+fn a_viewers_languages_choose_among_renditions_with_no_default() {
+    let Playlist::Master(dubbed) = m3u8::parse(DUBBED).unwrap() else {
+        unreachable!()
+    };
+    let pick = |select: AudioSelect| {
+        let (rendition, notice) = audio_rendition(&dubbed, &dubbed.variants[0], &select);
+        (rendition.map(|r| r.name.clone()), notice)
+    };
+    let prefer = |tags: &[&str]| {
+        pick(AudioSelect::Languages(
+            tags.iter().map(|t| t.to_string()).collect(),
+        ))
+    };
+
+    // What used to play.
+    assert_eq!(
+        pick(AudioSelect::Auto).0.as_deref(),
+        Some("العربية - dubbed")
+    );
+
+    assert_eq!(prefer(&["fr"]), (Some("Français - dubbed".into()), None));
+    // In the order given: the first offered wins, wherever it is listed.
+    assert_eq!(
+        prefer(&["sv", "pt", "fr"]).0.as_deref(),
+        Some("Português - dubbed")
+    );
+    // A primary subtag finds a regional rendition, and a region finds the
+    // language when that region is not offered: `en-GB` is not `en-US`,
+    // but it is English.
+    assert_eq!(
+        prefer(&["en"]).0.as_deref(),
+        Some("American English - original")
+    );
+    assert_eq!(
+        prefer(&["en-GB"]).0.as_deref(),
+        Some("American English - original")
+    );
+    // The whole tag is tried before the primary subtag, so a script (or a
+    // region) offered as asked for is the one played.
+    assert_eq!(prefer(&["zh-Hant"]).0.as_deref(), Some("zh-Hant - dubbed"));
+    assert_eq!(prefer(&["ZH-HANT"]).0.as_deref(), Some("zh-Hant - dubbed"));
+
+    // Nothing offered in any of them: the default, and a choice there
+    // was is said to have been missed.
+    let (fallback, notice) = prefer(&["sv", "nl"]);
+    assert_eq!(fallback.as_deref(), Some("العربية - dubbed"));
+    let notice = notice.expect("said");
+    assert!(
+        notice.contains("sv,nl") && notice.contains("(fr)"),
+        "{notice}"
+    );
+}
+
+/// Of several renditions in the language asked for, the one the playlist
+/// would rather play — and with one rendition, nothing to say.
+#[test]
+fn a_language_takes_its_default_rendition_and_a_lone_one_quietly() {
+    let parse = |text: &str| {
+        let Playlist::Master(master) = m3u8::parse(text).unwrap() else {
+            unreachable!()
+        };
+        master
+    };
+    let several = parse(
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Português (Portugal)\",LANGUAGE=\"pt-PT\",URI=\"pt.m3u8\"\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English (AD)\",LANGUAGE=\"en\",URI=\"ad.m3u8\"\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",AUTOSELECT=YES,URI=\"en.m3u8\"\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Português (Brasil)\",LANGUAGE=\"pt-BR\",DEFAULT=YES,URI=\"br.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.4D401F,mp4a.40.2\",AUDIO=\"a\"\n\
+         video.m3u8\n",
+    );
+    let pick = |master: &MasterPlaylist, tags: &[&str]| {
+        let select = AudioSelect::Languages(tags.iter().map(|t| t.to_string()).collect());
+        let (rendition, notice) = audio_rendition(master, &master.variants[0], &select);
+        (rendition.map(|r| r.name.clone()), notice)
+    };
+    assert_eq!(pick(&several, &["en"]).0.as_deref(), Some("English"));
+    assert_eq!(
+        pick(&several, &["pt"]).0.as_deref(),
+        Some("Português (Brasil)")
+    );
+    assert_eq!(
+        pick(&several, &["pt-PT"]).0.as_deref(),
+        Some("Português (Portugal)")
+    );
+
+    // YouTube's lone rendition names no language — it may well be in the
+    // one asked for — and there was nothing else to play.
+    let lone = parse(
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:URI=\"a.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.4D401F,mp4a.40.2\",AUDIO=\"234\"\n\
+         video.m3u8\n",
+    );
+    assert_eq!(pick(&lone, &["fr"]), (Some("Default".into()), None));
 }
 
 /// `#EXT-X-DISCONTINUITY` reaches the pipeline as `DISCONT` on the first
@@ -3488,6 +3613,8 @@ mod rendition {
         /// The rendition's first media sequence number: two playlists
         /// need not number their segments alike.
         audio_sequence: u64,
+        /// The multivariant playlist; [`MASTER`] unless a test says.
+        master: String,
         log: Vec<String>,
     }
 
@@ -3501,6 +3628,7 @@ mod rendition {
                 ended: true,
                 no_audio: false,
                 audio_sequence: 0,
+                master: MASTER.to_string(),
                 log: Vec::new(),
             }))
         }
@@ -3534,7 +3662,7 @@ mod rendition {
                     .and_then(|n| n.parse::<usize>().ok())
             };
             match path {
-                "/show/master.m3u8" => Response::ok(MASTER),
+                "/show/master.m3u8" => Response::ok(show.master.clone()),
                 "/show/video.m3u8" => Response::ok(show.playlist("v")),
                 "/show/audio.m3u8" if show.no_audio => Response::not_found(),
                 "/show/audio.m3u8" => Response::ok(show.playlist("a")),
@@ -3696,6 +3824,59 @@ mod rendition {
             assert!(first.discont, "stream {id}");
         }
         assert_eq!(got.iter().filter(|g| g.discont).count(), 2);
+    }
+
+    /// Asked for a language, the source fetches that rendition and no
+    /// other, and its handle lists the group with the one playing marked —
+    /// what a player's language menu is made of.
+    #[tokio::test]
+    async fn the_rendition_in_the_language_asked_for_is_the_one_fetched() {
+        let show = Show::finished(2);
+        show.lock().unwrap().master = "#EXTM3U\n\
+            #EXT-X-MEDIA:URI=\"ar.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"ar\",NAME=\"Arabic - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+            #EXT-X-MEDIA:URI=\"audio.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"fr\",NAME=\"Français - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+            #EXT-X-MEDIA:URI=\"en.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"English - original\",DEFAULT=NO,AUTOSELECT=YES\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=1280x720,AUDIO=\"234\"\n\
+            video.m3u8\n"
+            .to_string();
+        let server = serve_show(show.clone());
+        let config =
+            super::config().with_audio(AudioSelect::Languages(vec!["fr".into(), "en".into()]));
+        let mut src = open_show(&server, config).await;
+
+        let handle = src.control();
+        assert_eq!(
+            handle
+                .audio()
+                .map(|r| (r.name.as_str(), r.language.as_deref())),
+            Some(("Français - dubbed", Some("fr")))
+        );
+        let menu: Vec<(&str, bool)> = handle
+            .audio_renditions()
+            .iter()
+            .map(|r| (r.name.as_str(), r.selected))
+            .collect();
+        assert_eq!(
+            menu,
+            [
+                ("Arabic - dubbed", false),
+                ("Français - dubbed", true),
+                ("English - original", false)
+            ]
+        );
+
+        let (got, warnings) = gather(&mut src).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let show = show.lock().unwrap();
+        assert_eq!(stream(&got, 1), show.audio.concat());
+        assert!(
+            !show
+                .log
+                .iter()
+                .any(|p| p.ends_with("/ar.m3u8") || p.ends_with("/en.m3u8")),
+            "{:?}",
+            show.log
+        );
     }
 
     #[tokio::test]

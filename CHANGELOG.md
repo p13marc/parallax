@@ -10,6 +10,31 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a YouTube video with dubbed sound plays in the viewer's language
+
+YouTube's playlist for a video with dubbed tracks marks no audio rendition
+`DEFAULT=YES`: every one is `AUTOSELECT=YES`, in the order of their language
+codes, the original last. `AudioSelect::Auto` took the first — an Arabic dub,
+whatever the video and whoever watched it.
+
+- **Breaking:** `AudioSelect::Language(String)` is
+  `AudioSelect::Languages(Vec<String>)` — preferences, best first; the first
+  one the group offers wins. A rendition's `LANGUAGE` is matched on the whole
+  tag before its primary subtag (`pt-BR` over `pt-PT`, `zh-Hant` over
+  `zh-Hans`), and among several in one language the `DEFAULT=YES`, else the
+  `AUTOSELECT=YES`, else the first. `FromStr` (and `hlssrc audio=`) reads a
+  comma-separated list: `audio=fr,en`.
+- A language or name that is not offered is reported only when the group
+  offered more than one rendition — with one there was nothing else to play.
+- **Breaking:** `HlsRenditionInfo` has `selected`;
+  `HlsSrcHandle::audio_renditions()` lists the variant's whole audio group
+  with the one playing marked, and `audio()` is the marked one.
+- **Player**: a stream's sound is asked for in the viewer's languages —
+  `--audio-lang fr,en`, else the system's (`LANGUAGE`, `LC_ALL`,
+  `LC_MESSAGES`, `LANG`) — and then in the language the video was made in,
+  which yt-dlp reports. The ⚙ menu lists a stream's languages, `a` goes
+  round them, and a choice is that stream's and survives a quality change.
+
 ## [0.15.0] — 2026-12-12
 
 The round after the architecture one: the player and playback (#325, #327),

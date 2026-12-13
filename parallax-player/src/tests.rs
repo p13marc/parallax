@@ -291,6 +291,8 @@ fn request(seq: u64) -> Request {
         low_latency: false,
         session: None,
         no_audio: false,
+        audio: None,
+        languages: Vec::new(),
         offer: false,
     }
 }
@@ -1041,6 +1043,43 @@ fn a_quality_belongs_to_the_stream_it_was_chosen_for() {
     assert_eq!(asked(&player).as_deref(), Some("best"));
     let _ = player.update(Message::PlayIndex(1));
     assert_eq!(asked(&player).as_deref(), Some("480"));
+}
+
+/// A language chosen from the menu is the stream's it was chosen on, and
+/// the viewer's languages go with every request.
+#[test]
+fn an_audio_rendition_belongs_to_the_stream_it_was_chosen_for() {
+    let asked = |player: &Player| match &player.stage {
+        Stage::Probing(request) => (request.audio.clone(), request.languages.clone()),
+        other => panic!("not probing: {other:?}"),
+    };
+    let streams = || {
+        [
+            Location::Url("https://example.com/a/master.m3u8".into()),
+            Location::Url("https://example.com/b/master.m3u8".into()),
+        ]
+    };
+
+    let args = Args::try_parse_from(["parallax-player", "--audio-lang", "fr,pt-BR"]).unwrap();
+    let mut player = Player::boot(args, None).0;
+    open_now(&mut player, Then::Play, streams().into());
+    let french = vec!["fr".to_string(), "pt-BR".to_string()];
+    assert_eq!(asked(&player), (None, french.clone()));
+
+    let _ = player.update(Message::SelectAudio("English - original".into()));
+    assert_eq!(
+        asked(&player),
+        (Some("English - original".into()), french.clone())
+    );
+    // The next stream starts from nothing chosen.
+    let _ = player.update(Message::PlayIndex(1));
+    assert_eq!(asked(&player), (None, french.clone()));
+    // And the first one still has its choice when it is come back to.
+    let _ = player.update(Message::PlayIndex(0));
+    assert_eq!(asked(&player).0.as_deref(), Some("English - original"));
+
+    // What is not a language tag is refused, not silently never matched.
+    assert!(Args::try_parse_from(["parallax-player", "--audio-lang", "french"]).is_err());
 }
 
 /// "Open Location…" takes an address, and while it is being typed the

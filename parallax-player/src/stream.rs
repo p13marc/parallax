@@ -274,9 +274,37 @@ pub struct StreamOptions {
     /// audio rendition is not fetched: downloaded, it is a second lane of
     /// requests for buffers nothing reads (#419).
     pub no_audio: bool,
+    /// The audio rendition to play, by its `NAME`: one chosen from the
+    /// menu, or the one playing when the stream is opened again.
+    pub audio: Option<String>,
+    /// The languages the viewer would rather hear, best first:
+    /// `--audio-lang`, else the system's ([`system_languages`]).
+    pub languages: Vec<String>,
 }
 
 impl StreamOptions {
+    /// Which audio rendition to ask for. `original` is the language the
+    /// stream was made in, when its service says (YouTube does; its
+    /// playlist marks no rendition default when a video has dubbed sound,
+    /// and lists the original last): it comes after the viewer's own
+    /// languages, so that a video with no dub in any of them plays as it
+    /// was made rather than in whatever dub is listed first.
+    fn audio_select(&self, original: Option<&str>) -> AudioSelect {
+        if self.no_audio {
+            return AudioSelect::Off;
+        }
+        if let Some(name) = &self.audio {
+            return AudioSelect::Named(name.clone());
+        }
+        let mut languages = self.languages.clone();
+        languages.extend(original.map(str::to_string));
+        if languages.is_empty() {
+            AudioSelect::Auto
+        } else {
+            AudioSelect::Languages(languages)
+        }
+    }
+
     fn variant(&self) -> VariantSelect {
         match self.quality.as_deref() {
             // What people call "the best one", beside the library's word.
@@ -288,6 +316,44 @@ impl StreamOptions {
             Some(other) => other.parse().unwrap_or_default(),
         }
     }
+}
+
+/// The languages this system's user reads, best first, as language tags
+/// (`fr-FR`): gettext's `LANGUAGE` list, then the locale messages are shown
+/// in (`LC_ALL`, else `LC_MESSAGES`, else `LANG`). None under the `C` or
+/// `POSIX` locale, which says nothing about a language — and makes gettext
+/// ignore `LANGUAGE`, as it does here.
+pub(crate) fn system_languages() -> Vec<String> {
+    languages_of(|name| std::env::var(name).ok())
+}
+
+fn languages_of(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let set = |name: &str| var(name).filter(|value| !value.trim().is_empty());
+    let Some(locale) = set("LC_ALL")
+        .or_else(|| set("LC_MESSAGES"))
+        .or_else(|| set("LANG"))
+    else {
+        return Vec::new();
+    };
+    // `fr_FR.UTF-8@euro` is `fr-FR`; `C.UTF-8` is `C`, no language.
+    let tag = |name: &str| {
+        let name = name.split(['.', '@']).next().unwrap_or_default().trim();
+        let tag = name.replace('_', "-");
+        match tag.parse::<AudioSelect>() {
+            Ok(AudioSelect::Languages(tags)) if tags.len() == 1 => Some(tag),
+            _ => None,
+        }
+    };
+    let Some(locale) = tag(&locale) else {
+        return Vec::new();
+    };
+    let mut languages: Vec<String> = set("LANGUAGE")
+        .map(|list| list.split(':').filter_map(tag).collect())
+        .unwrap_or_default();
+    languages.push(locale);
+    let mut seen = std::collections::HashSet::new();
+    languages.retain(|tag| seen.insert(tag.to_ascii_lowercase()));
+    languages
 }
 
 /// Open an address and read the head of what it serves.
@@ -318,11 +384,7 @@ pub(crate) async fn probe_url(
         // A separate audio rendition is played: the graph behind the source
         // is `TsDemuxElement`, which reads the second stream (#360). Unless
         // nothing will play it.
-        .with_audio(if options.no_audio {
-            AudioSelect::Off
-        } else {
-            AudioSelect::Auto
-        });
+        .with_audio(options.audio_select(None));
 
     let service = Service::of(url, client, options);
     if let Some(service) = &service {
@@ -345,7 +407,7 @@ pub(crate) async fn probe_url(
     };
     let src = match again {
         Some(src) => src,
-        None => open_anew(url, &location, config, service.as_ref()).await?,
+        None => open_anew(url, &location, config, options, service.as_ref()).await?,
     };
     head_of(src, location).await
 }
@@ -405,6 +467,7 @@ impl Service {
                 Ok(Opening {
                     url: resolved.playlist_url,
                     from_start: false,
+                    language: None,
                 })
             }
             Self::YouTube(target, resolver) => {
@@ -417,6 +480,7 @@ impl Service {
                 );
                 Ok(Opening {
                     from_start: resolved.plays_from_start(),
+                    language: resolved.language,
                     url: resolved.playlist_url,
                 })
             }
@@ -439,6 +503,9 @@ struct Opening {
     url: String,
     /// Play from the oldest segment even if the playlist looks live.
     from_start: bool,
+    /// The language the stream was made in, which the playlist may not
+    /// say: see [`StreamOptions::audio_select`].
+    language: Option<String>,
 }
 
 impl Opening {
@@ -454,6 +521,7 @@ async fn open_anew(
     url: &str,
     location: &Location,
     config: HlsSrcConfig,
+    options: &StreamOptions,
     service: Option<&Service>,
 ) -> anyhow::Result<HlsSrc> {
     let resolved = match service {
@@ -467,6 +535,10 @@ async fn open_anew(
         Some(start) => config.with_start(start),
         None => config,
     };
+    let original = resolved
+        .as_ref()
+        .and_then(|opening| opening.language.as_deref());
+    let config = config.with_audio(options.audio_select(original));
 
     match HlsSrc::open(address, config).await {
         Ok(src) => Ok(src),
@@ -1730,6 +1802,157 @@ pub(crate) mod tests {
         assert!(asked(&site));
     }
 
+    /// A video with dubbed sound, as YouTube serves one: no rendition is
+    /// default, the dubs come first in the order of their language codes
+    /// and the original last. The viewer's language is the one fetched —
+    /// and no other is asked for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_plays_in_the_viewers_language() {
+        let seconds = 2;
+        let segments = fixture::segments(seconds).await;
+        let site = fixture::site(&segments);
+        {
+            let mut files = site.lock().unwrap();
+            files.insert(
+                "/live/master.m3u8".into(),
+                "#EXTM3U\n\
+                 #EXT-X-MEDIA:URI=\"ar.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"ar\",NAME=\"Arabic - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+                 #EXT-X-MEDIA:URI=\"fr.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"fr\",NAME=\"Français - dubbed\",DEFAULT=NO,AUTOSELECT=YES\n\
+                 #EXT-X-MEDIA:URI=\"en.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"English - original\",DEFAULT=NO,AUTOSELECT=YES\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=300000,CODECS=\"avc1.42c00d,mp4a.40.2\",RESOLUTION=160x120,AUDIO=\"234\"\n\
+                 video.m3u8\n"
+                    .as_bytes()
+                    .to_vec(),
+            );
+            let video = fixture::playlist(0, seconds as usize, &[], true);
+            let audio = String::from_utf8(video.clone())
+                .unwrap()
+                .replace("seg/", "a/");
+            files.insert("/live/video.m3u8".into(), video);
+            files.insert("/live/fr.m3u8".into(), audio.into_bytes());
+            for (n, segment) in segments.iter().enumerate() {
+                let mut demux = TsDemux::new();
+                let mut frames = demux.push(segment).unwrap();
+                frames.extend(demux.flush());
+                let start = frames.iter().filter_map(|f| f.pts).min().unwrap();
+                files.insert(format!("/live/a/{n}.ts"), fixture::packed_audio(start, 1.0));
+            }
+        }
+        let asked = |path: &str| site.lock().unwrap().contains_key(&fixture::missed(path));
+        let addr = fixture::serve(site.clone()).await;
+        let url = format!("http://{addr}/live/master.m3u8");
+
+        let french = StreamOptions {
+            languages: vec!["sv".into(), "fr-CA".into()],
+            ..Default::default()
+        };
+        let probed = engine::probe_url(&url, &french).await.unwrap();
+        assert!(
+            probed.description.audio.is_some(),
+            "the French dub is heard"
+        );
+        let engine = Engine::build(probed, &options()).unwrap();
+        let hls = engine.hls.clone().expect("a stream");
+        assert_eq!(
+            hls.audio().map(|r| r.name.as_str()),
+            Some("Français - dubbed")
+        );
+        assert_eq!(hls.audio_renditions().len(), 3, "the menu offers all three");
+        engine.teardown().await;
+        assert!(!asked("/live/ar.m3u8") && !asked("/live/en.m3u8"));
+
+        // Chosen by name — from the menu — it is what plays, whatever the
+        // viewer's languages say.
+        let chosen = StreamOptions {
+            audio: Some("English - original".into()),
+            ..french
+        };
+        let _ = engine::probe_url(&url, &chosen).await;
+        assert!(asked("/live/en.m3u8"), "the rendition chosen was asked for");
+        assert!(!asked("/live/ar.m3u8"));
+    }
+
+    /// The viewer's languages first, then the one the stream was made in;
+    /// a rendition chosen by name over both; nothing at all without sound.
+    #[test]
+    fn the_audio_asked_for_is_the_viewers_then_the_original() {
+        let options = StreamOptions {
+            languages: vec!["fr".into(), "de".into()],
+            ..Default::default()
+        };
+        let languages =
+            |tags: &[&str]| AudioSelect::Languages(tags.iter().map(|t| t.to_string()).collect());
+        assert_eq!(
+            options.audio_select(Some("en-US")),
+            languages(&["fr", "de", "en-US"])
+        );
+        assert_eq!(options.audio_select(None), languages(&["fr", "de"]));
+        assert_eq!(
+            StreamOptions::default().audio_select(Some("ja")),
+            languages(&["ja"])
+        );
+        assert_eq!(
+            StreamOptions::default().audio_select(None),
+            AudioSelect::Auto
+        );
+        let chosen = StreamOptions {
+            audio: Some("Deutsch - dubbed".into()),
+            ..options.clone()
+        };
+        assert_eq!(
+            chosen.audio_select(Some("en")),
+            AudioSelect::Named("Deutsch - dubbed".into())
+        );
+        let quiet = StreamOptions {
+            no_audio: true,
+            ..chosen
+        };
+        assert_eq!(quiet.audio_select(Some("en")), AudioSelect::Off);
+    }
+
+    /// What the system says its user reads, as gettext reads it.
+    #[test]
+    fn the_systems_languages_are_read_from_the_locale() {
+        let read = |vars: &[(&str, &str)]| {
+            languages_of(|name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| value.to_string())
+            })
+        };
+        assert_eq!(read(&[("LANG", "fr_FR.UTF-8")]), ["fr-FR"]);
+        assert_eq!(read(&[("LANG", "de_DE@euro")]), ["de-DE"]);
+        assert_eq!(read(&[("LANG", "es")]), ["es"]);
+        // `LC_ALL` over `LC_MESSAGES` over `LANG`; an empty one is unset.
+        assert_eq!(
+            read(&[("LANG", "en_GB.UTF-8"), ("LC_MESSAGES", "it_IT.UTF-8")]),
+            ["it-IT"]
+        );
+        assert_eq!(
+            read(&[
+                ("LANG", "en_GB.UTF-8"),
+                ("LC_MESSAGES", "it_IT"),
+                ("LC_ALL", "pt_BR.UTF-8")
+            ]),
+            ["pt-BR"]
+        );
+        assert_eq!(read(&[("LANG", "en_GB.UTF-8"), ("LC_ALL", "")]), ["en-GB"]);
+        // `LANGUAGE` is a list, best first, ahead of the locale.
+        assert_eq!(
+            read(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "fr_CA:fr:en")]),
+            ["fr-CA", "fr", "en", "en-US"]
+        );
+        assert_eq!(
+            read(&[("LANG", "fr_FR.UTF-8"), ("LANGUAGE", "fr_FR")]),
+            ["fr-FR"]
+        );
+        // The C locale names no language, and gettext then ignores
+        // `LANGUAGE` too.
+        assert!(read(&[("LANG", "C.UTF-8"), ("LANGUAGE", "fr")]).is_empty());
+        assert!(read(&[("LC_ALL", "POSIX")]).is_empty());
+        assert!(read(&[]).is_empty());
+    }
+
     /// A network share that nothing has mounted is refused by name, not
     /// handed to an HTTP client to fail in its own words.
     #[tokio::test]
@@ -1832,6 +2055,7 @@ pub(crate) mod tests {
         let opening = |from_start| Opening {
             url: "https://example.org/index.m3u8".into(),
             from_start,
+            language: None,
         };
         assert_eq!(opening(true).start(), Some(HlsStart::Beginning));
         assert_eq!(opening(false).start(), None);

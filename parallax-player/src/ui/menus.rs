@@ -247,6 +247,22 @@ fn options_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message>
         }
     }
 
+    // A network stream's languages: its audio renditions — a YouTube video
+    // with dubbed sound offers two dozen. Choosing one rebuilds, as a
+    // quality does.
+    let renditions = player.audio_renditions();
+    if renditions.len() >= 2 {
+        list = list.push(separator()).push(heading("Language"));
+        for rendition in renditions {
+            list = list.push(choice(
+                rows,
+                rendition.name.clone(),
+                rendition.selected,
+                Message::SelectAudio(rendition.name.clone()),
+            ));
+        }
+    }
+
     if let Some(source) = player.source() {
         let audio: Vec<_> = source
             .tracks

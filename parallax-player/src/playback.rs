@@ -55,12 +55,11 @@ impl Player {
             self.view_of = None;
         }
         self.seq += 1;
-        let quality = self
-            .playlist
-            .entries()
-            .get(index)
+        let entry = self.playlist.entries().get(index);
+        let quality = entry
             .and_then(|entry| entry.quality.clone())
             .or_else(|| self.stream.quality.clone());
+        let audio = entry.and_then(|entry| entry.audio.clone());
         let request = Request {
             seq: self.seq,
             index,
@@ -69,6 +68,8 @@ impl Player {
             low_latency: self.stream.low_latency,
             session,
             no_audio: self.stream.no_audio,
+            audio,
+            languages: self.stream.languages.clone(),
             offer,
         };
         self.status = format!("opening {}…", request.location.label());
@@ -615,6 +616,22 @@ impl Player {
             .and_then(|hls| hls.master())
             .zip(self.playlist.entries().get(index))
             .map(|(master, entry)| (entry.location.clone(), master));
+        // And the same sound: a quality chosen, a device changed, must not
+        // change the language. Nothing else could promise that — the
+        // viewer's languages may match none of the renditions, and the
+        // language the stream was made in is known only when it is
+        // resolved anew.
+        let playing = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.hls.as_ref())
+            .and_then(|hls| hls.audio())
+            .map(|rendition| rendition.name.clone());
+        if let (Some(name), Some(entry)) = (playing, self.playlist.current_entry_mut())
+            && entry.audio.is_none()
+        {
+            entry.audio = Some(name);
+        }
         self.play(index)
     }
 

@@ -254,36 +254,31 @@ pub(super) fn choose(
 /// [`AudioSelect::Auto`] takes the group's `DEFAULT=YES` rendition, else its
 /// first `AUTOSELECT=YES` one, else the first that has a playlist of its own.
 /// With audio off, a variant whose sound would have come from a rendition is
-/// said to be silent.
+/// said to be silent. A language or a name that is not offered is said only
+/// when the group offered a choice: with one rendition there was nothing
+/// else to play — and a rendition that names no language (YouTube's lone
+/// `"Default"`) may well be in the one asked for.
 pub(super) fn audio_rendition<'a>(
     master: &'a MasterPlaylist,
     variant: &Variant,
     select: &AudioSelect,
 ) -> (Option<&'a Rendition>, Option<String>) {
-    let Some(group) = variant.audio.as_deref() else {
+    let offered = audio_group(master, variant);
+    if offered.is_empty() {
         return (None, None);
-    };
-    let offered: Vec<&Rendition> = master
-        .renditions
-        .iter()
-        .filter(|r| r.media_type == "AUDIO" && r.group_id == group)
-        .collect();
-    let primary = |tag: &str| {
-        tag.split('-')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-    };
+    }
     let asked = match select {
-        AudioSelect::Language(wanted) => offered
-            .iter()
-            .find(|r| r.language.as_deref().map(primary) == Some(primary(wanted)))
-            .map(|r| (*r, ())),
-        AudioSelect::Named(wanted) => offered.iter().find(|r| r.name == *wanted).map(|r| (*r, ())),
+        AudioSelect::Languages(wanted) => wanted.iter().find_map(|tag| in_language(&offered, tag)),
+        AudioSelect::Named(wanted) => offered.iter().find(|r| r.name == *wanted).copied(),
         AudioSelect::Auto | AudioSelect::Off => None,
     };
-    let notice = match (select, &asked) {
-        (AudioSelect::Language(what) | AudioSelect::Named(what), None) if !offered.is_empty() => {
+    let what = match select {
+        AudioSelect::Languages(wanted) => Some(format!("{:?}", wanted.join(","))),
+        AudioSelect::Named(wanted) => Some(format!("{wanted:?}")),
+        AudioSelect::Auto | AudioSelect::Off => None,
+    };
+    let notice = match (what, asked) {
+        (Some(what), None) if offered.len() >= 2 => {
             let names: Vec<String> = offered
                 .iter()
                 .map(|r| match &r.language {
@@ -292,17 +287,14 @@ pub(super) fn audio_rendition<'a>(
                 })
                 .collect();
             Some(format!(
-                "no audio rendition matches {what:?} (offered: {}); playing the default",
+                "no audio rendition matches {what} (offered: {}); playing the default",
                 names.join(", ")
             ))
         }
         _ => None,
     };
     let chosen = asked
-        .map(|(r, ())| r)
-        .or_else(|| offered.iter().find(|r| r.default).copied())
-        .or_else(|| offered.iter().find(|r| r.autoselect).copied())
-        .or_else(|| offered.iter().find(|r| r.uri.is_some()).copied())
+        .or_else(|| most_wanted(&offered))
         .filter(|r| r.uri.is_some());
     if *select == AudioSelect::Off {
         let notice = chosen.map(|r| {
@@ -316,6 +308,59 @@ pub(super) fn audio_rendition<'a>(
         return (None, notice);
     }
     (chosen, notice)
+}
+
+/// The audio renditions of `variant`'s `AUDIO` group, in playlist order;
+/// none when it names no group.
+pub(super) fn audio_group<'a>(master: &'a MasterPlaylist, variant: &Variant) -> Vec<&'a Rendition> {
+    let Some(group) = variant.audio.as_deref() else {
+        return Vec::new();
+    };
+    master
+        .renditions
+        .iter()
+        .filter(|r| r.media_type == "AUDIO" && r.group_id == group)
+        .collect()
+}
+
+/// The rendition of `offered` in the language `tag`: one whose `LANGUAGE`
+/// is the whole tag, else one whose primary subtag is the tag's — and of
+/// several, the one the playlist would rather play.
+fn in_language<'a>(offered: &[&'a Rendition], tag: &str) -> Option<&'a Rendition> {
+    let primary = |tag: &str| {
+        tag.split('-')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let exact: Vec<&Rendition> = offered
+        .iter()
+        .filter(|r| {
+            r.language
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(tag))
+        })
+        .copied()
+        .collect();
+    let close: Vec<&Rendition> = offered
+        .iter()
+        .filter(|r| r.language.as_deref().map(primary) == Some(primary(tag)))
+        .copied()
+        .collect();
+    most_wanted(&exact).or_else(|| most_wanted(&close))
+}
+
+/// Of `among`, the one the playlist would rather play: `DEFAULT=YES`, else
+/// `AUTOSELECT=YES`, else the first with a playlist of its own, else the
+/// first — which, playlist-less, means the variant's own sound.
+fn most_wanted<'a>(among: &[&'a Rendition]) -> Option<&'a Rendition> {
+    among
+        .iter()
+        .find(|r| r.default)
+        .or_else(|| among.iter().find(|r| r.autoselect))
+        .or_else(|| among.iter().find(|r| r.uri.is_some()))
+        .or_else(|| among.first())
+        .copied()
 }
 
 /// Load the media playlist of the audio rendition `rendition`, to be played

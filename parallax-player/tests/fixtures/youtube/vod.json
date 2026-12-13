@@ -8,6 +8,7 @@
  "is_live": false,
  "was_live": false,
  "live_status": "not_live",
+ "language": "en",
  "release_timestamp": null,
  "availability": "public",
  "extractor": "youtube",
