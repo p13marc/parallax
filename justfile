@@ -45,6 +45,11 @@ check-sensor:
     cargo nextest run --features {{sensor_features}}
     cargo clippy --all-targets --features {{sensor_features}},image-codecs -- -D warnings
 
+# Which CI jobs this branch's pull request will run, and which file asked
+# for which: the `changes` job's answer, worked out here.
+ci-plan:
+    python3 scripts/ci_changes.py --base origin/master
+
 # The degraded zenoh build: `zenoh` WITHOUT `zenoh-unstable` (#230). Every
 # other recipe enables both, so this is the only one that asks whether the
 # no-matching-listener path still compiles and passes — `has_viewers()` failing
