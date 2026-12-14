@@ -563,6 +563,7 @@ impl<R: Read + Seek> MkvDemux<R> {
         let mut reader = reader;
         let cues = super::mkv_cues::scan_cues(&mut reader);
         let rotations = super::mkv_cues::scan_rotations(&mut reader);
+        let scanned_chapters = super::mkv_cues::scan_chapters(&mut reader);
         let shared = super::mkv_cues::SharedReader::new(reader);
         let raw = shared.clone();
 
@@ -620,27 +621,34 @@ impl<R: Read + Seek> MkvDemux<R> {
             });
         }
 
-        let mut chapters: Vec<super::Chapter> = file
-            .chapters()
-            .and_then(|editions| editions.first())
-            .map(|edition| {
-                edition
-                    .chapter_atoms()
-                    .iter()
-                    .map(|atom| super::Chapter {
-                        // `ChapterTimeStart` is nanoseconds, whatever the
-                        // segment's timestamp scale.
-                        start: crate::clock::ClockTime::from_nanos(atom.time_start()),
-                        title: atom
-                            .displays()
-                            .first()
-                            .map(|d| d.string().to_owned())
-                            .unwrap_or_default(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        chapters.sort_by_key(|c| c.start);
+        // The scan reads the flags; where it could not find the Chapters
+        // element (a second SeekHead, no SeekHead and chapters after the
+        // clusters), the crate's list — the first edition's top-level
+        // atoms, flags unread — is what this demuxer showed before.
+        let chapters = scanned_chapters.unwrap_or_else(|| {
+            let mut listed: Vec<super::Chapter> = file
+                .chapters()
+                .and_then(|editions| editions.first())
+                .map(|edition| {
+                    edition
+                        .chapter_atoms()
+                        .iter()
+                        .map(|atom| super::Chapter {
+                            // `ChapterTimeStart` is nanoseconds, whatever
+                            // the segment's timestamp scale.
+                            start: crate::clock::ClockTime::from_nanos(atom.time_start()),
+                            title: atom
+                                .displays()
+                                .first()
+                                .map(|d| d.string().to_owned())
+                                .unwrap_or_default(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            listed.sort_by_key(|c| c.start);
+            listed
+        });
 
         let mut this = Self {
             file,
@@ -1012,8 +1020,10 @@ impl<R: Read + Seek> MkvDemux<R> {
 
     /// The file's chapters, in time order; empty when it names none (#327).
     ///
-    /// The first edition's top-level chapters: an ordered or alternative
-    /// edition is a different film, and nothing here plays one.
+    /// The top-level chapters of the edition flagged default, else of the
+    /// first one, leaving out a hidden edition and hidden or disabled
+    /// chapters. Nothing here plays an ordered edition: its chapters are
+    /// listed, not followed.
     pub fn chapters(&self) -> &[super::Chapter] {
         &self.chapters
     }

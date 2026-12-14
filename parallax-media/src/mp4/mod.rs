@@ -43,6 +43,9 @@
 
 mod extra;
 mod samples;
+mod tx3g;
+
+pub use self::tx3g::{Tx3gText, tx3g_payload};
 
 use crate::clock::ClockTime;
 use crate::error::{Error, Result};
@@ -93,19 +96,6 @@ enum Step<U> {
     /// A text sample with no text: nothing to hand on, and not the end.
     Empty,
     End,
-}
-
-/// The text of a `tx3g` sample (3GPP TS 26.245): a 16-bit length, that many
-/// bytes of UTF-8, then style boxes this tree does not read. `None` for an
-/// empty sample and for UTF-16, which a byte-order mark announces.
-pub fn tx3g_text(sample: &[u8]) -> Option<&[u8]> {
-    let (prefix, rest) = sample.split_first_chunk::<2>()?;
-    let len = usize::from(u16::from_be_bytes(*prefix)).min(rest.len());
-    let text = &rest[..len];
-    if text.is_empty() || text.starts_with(&[0xFE, 0xFF]) || text.starts_with(&[0xFF, 0xFE]) {
-        return None;
-    }
-    Some(text)
 }
 
 impl Mp4Codec {
@@ -1400,18 +1390,17 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                 let Some(sample) = sample else {
                     return Ok(Step::End);
                 };
-                let bytes: &[u8] = if codec == Mp4Codec::Ttxt {
-                    match tx3g_text(&sample.bytes) {
-                        Some(text) => text,
+                let handle = if codec == Mp4Codec::Ttxt {
+                    match self.slot_from_text(&sample.bytes)? {
+                        Some(handle) => handle,
                         None => {
                             self.sample_indices.insert(track_id, sample_index + 1);
                             return Ok(Step::Empty);
                         }
                     }
                 } else {
-                    &sample.bytes
+                    self.slot_from_bytes(track_id, &sample.bytes, sample.is_sync, adts)?
                 };
-                let handle = self.slot_from_bytes(track_id, bytes, sample.is_sync, adts)?;
                 (
                     SampleFacts {
                         start_time: sample.start_time,
@@ -1467,8 +1456,9 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         }))
     }
 
-    /// A `tx3g` sample still in the file, as the text it carries: read
-    /// without its length prefix and without the style boxes after it.
+    /// A `tx3g` sample still in the file, as the text it carries, in UTF-8:
+    /// read without its length prefix, its byte-order mark and the style
+    /// boxes after it, UTF-16 converted where it lands ([`Tx3gText`]).
     /// `None` for a sample with no text — how the format clears the screen,
     /// which a cue's own duration already does here.
     fn text_from_file(
@@ -1494,17 +1484,43 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         let mut prefix = [0u8; 2];
         self.file.read_at(at.offset, &mut prefix).map_err(failed)?;
         let len = usize::from(u16::from_be_bytes(prefix)).min(at.size as usize - 2);
-        if len == 0 {
+        let mut head = [0u8; 3];
+        let head = &mut head[..len.min(3)];
+        self.file.read_at(at.offset + 2, head).map_err(failed)?;
+        let Some(text) = Tx3gText::of(head, len) else {
             return Ok(None);
-        }
-        let mut slot = self.store.acquire(len)?.ok_or(Error::PoolExhausted)?;
-        let out = &mut S::bytes(&mut slot)[..len];
-        self.file.read_at(at.offset + 2, out).map_err(failed)?;
-        // UTF-16 is allowed by the format (a byte-order mark says so) and
-        // written by nothing in use; it is not text this tree can show.
-        if out.starts_with(&[0xFE, 0xFF]) || out.starts_with(&[0xFF, 0xFE]) {
+        };
+        let mut slot = self
+            .store
+            .acquire(text.room())?
+            .ok_or(Error::PoolExhausted)?;
+        let out = &mut S::bytes(&mut slot)[..text.room()];
+        self.file
+            .read_at(
+                at.offset + 2 + text.mark() as u64,
+                &mut out[text.at()..text.at() + text.body()],
+            )
+            .map_err(failed)?;
+        let len = text.convert(out);
+        Ok(Some((self.store.seal(slot, len), len)))
+    }
+
+    /// [`text_from_file`](Self::text_from_file) for a sample held in memory.
+    fn slot_from_text(&mut self, sample: &[u8]) -> Result<Option<(S::Run, usize)>> {
+        let Some(payload) = tx3g_payload(sample) else {
             return Ok(None);
-        }
+        };
+        let Some(text) = Tx3gText::of(&payload[..payload.len().min(3)], payload.len()) else {
+            return Ok(None);
+        };
+        let mut slot = self
+            .store
+            .acquire(text.room())?
+            .ok_or(Error::PoolExhausted)?;
+        let out = &mut S::bytes(&mut slot)[..text.room()];
+        out[text.at()..text.at() + text.body()]
+            .copy_from_slice(&payload[text.mark()..text.mark() + text.body()]);
+        let len = text.convert(out);
         Ok(Some((self.store.seal(slot, len), len)))
     }
 
@@ -1735,23 +1751,6 @@ impl<R: Read + Seek, S: UnitStore> std::fmt::Debug for Mp4Demux<R, S> {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn a_tx3g_sample_is_its_text() {
-        // Length, text, then a style box that is not text.
-        let mut sample = vec![0x00, 0x05];
-        sample.extend_from_slice(b"Hello");
-        sample.extend_from_slice(&[0, 0, 0, 12, b's', b't', b'y', b'l', 0, 0, 0, 0]);
-        assert_eq!(tx3g_text(&sample), Some(&b"Hello"[..]));
-        // An empty sample clears the screen; it is not a cue.
-        assert_eq!(tx3g_text(&[0x00, 0x00]), None);
-        assert_eq!(tx3g_text(&[]), None);
-        assert_eq!(tx3g_text(&[0x00]), None);
-        // A length that runs past the sample takes what is there.
-        assert_eq!(tx3g_text(&[0x00, 0x09, b'a', b'b']), Some(&b"ab"[..]));
-        // UTF-16, announced by its byte-order mark, is not shown.
-        assert_eq!(tx3g_text(&[0x00, 0x04, 0xFE, 0xFF, 0x00, b'a']), None);
-    }
     use super::*;
 
     use super::samples::FILES;

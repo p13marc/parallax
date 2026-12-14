@@ -16,6 +16,10 @@
 //! one cluster of intra-cluster skipping — which the seek's per-track skip
 //! performs anyway.
 //!
+//! Two more things the crate does not model are read here the same way:
+//! each video track's rotation ([`scan_rotations`]) and the chapter list with
+//! its edition and display flags ([`scan_chapters`]).
+//!
 //! [`MkvDemux`]: super::MkvDemux
 
 use std::io::{Read, Seek, SeekFrom};
@@ -41,7 +45,21 @@ const VIDEO: u64 = 0xE0;
 const PROJECTION: u64 = 0x7670;
 const PROJECTION_TYPE: u64 = 0x7671;
 const PROJECTION_POSE_ROLL: u64 = 0x7675;
+const CHAPTERS: u64 = 0x1043_A770;
+const EDITION_ENTRY: u64 = 0x45B9;
+const EDITION_FLAG_HIDDEN: u64 = 0x45BD;
+const EDITION_FLAG_DEFAULT: u64 = 0x45DB;
+const CHAPTER_ATOM: u64 = 0xB6;
+const CHAPTER_TIME_START: u64 = 0x91;
+const CHAPTER_FLAG_HIDDEN: u64 = 0x98;
+const CHAPTER_FLAG_ENABLED: u64 = 0x4598;
+const CHAPTER_DISPLAY: u64 = 0x80;
+const CHAP_STRING: u64 = 0x85;
 const VOID: u64 = 0xEC;
+
+/// The most of one chapter title that is read: a title is a line of text,
+/// and a length field is not a reason to allocate.
+const MAX_TITLE: u64 = 4096;
 const CRC32: u64 = 0xBF;
 
 /// One cue: a stream time and the absolute file offset of the Cluster
@@ -99,7 +117,7 @@ fn scan_cues_inner<R: Read + Seek>(r: &mut R) -> Option<Vec<CueEntry>> {
         let (id, size) = read_element_header(r)?;
         match id {
             SEEK_HEAD => {
-                if let Some(offset) = parse_seek_head(r, size?, segment_data_offset)? {
+                if let Some(offset) = parse_seek_head(r, size?, segment_data_offset, CUES)? {
                     cues_offset = Some(offset);
                 }
             }
@@ -122,14 +140,15 @@ fn scan_cues_inner<R: Read + Seek>(r: &mut R) -> Option<Vec<CueEntry>> {
     }
 }
 
-/// SeekHead → the absolute offset of the Cues element, if indexed.
+/// SeekHead → the absolute offset of the `target` element, if indexed.
 fn parse_seek_head<R: Read + Seek>(
     r: &mut R,
     size: u64,
     segment_data_offset: u64,
+    target: u64,
 ) -> Option<Option<u64>> {
     let end = pos(r)? + size;
-    let mut cues = None;
+    let mut found = None;
     while pos(r)? < end {
         let (id, sz) = read_element_header(r)?;
         let sz = sz?;
@@ -147,16 +166,20 @@ fn parse_seek_head<R: Read + Seek>(
                         _ => skip(r, sz)?,
                     }
                 }
-                if target_id == CUES
+                if target_id == target
                     && let Some(p) = position
                 {
-                    cues = Some(segment_data_offset + p);
+                    // A position past what a file can hold is no entry,
+                    // and does not erase one read before it.
+                    if let Some(offset) = segment_data_offset.checked_add(p) {
+                        found = Some(offset);
+                    }
                 }
             }
             _ => skip(r, sz)?,
         }
     }
-    Some(cues)
+    Some(found)
 }
 
 /// Cues → sorted, bounds-checked cue table.
@@ -202,14 +225,14 @@ fn parse_cues<R: Read + Seek>(
                 _ => skip(r, sz)?,
             }
         }
-        if let (Some(time_ticks), Some(p)) = (time, cluster_pos) {
-            let cluster_offset = segment_data_offset + p;
-            if cluster_offset < file_len {
-                entries.push(CueEntry {
-                    time_ticks,
-                    cluster_offset,
-                });
-            }
+        if let (Some(time_ticks), Some(p)) = (time, cluster_pos)
+            && let Some(cluster_offset) = segment_data_offset.checked_add(p)
+            && cluster_offset < file_len
+        {
+            entries.push(CueEntry {
+                time_ticks,
+                cluster_offset,
+            });
         }
     }
     entries.sort_by_key(|e| e.time_ticks);
@@ -332,6 +355,188 @@ fn flat_roll<R: Read + Seek>(r: &mut R, end: u64) -> Option<f64> {
             r.seek(SeekFrom::Start(after)).ok()?;
         }
         return if kind == 0 { roll } else { None };
+    }
+    None
+}
+
+/// The file's chapters, in time order: the top-level atoms of the edition
+/// a player shows (#327).
+///
+/// `matroska-demuxer` reads chapters but none of their flags, so the list is
+/// read here, off the raw file. The edition is the one flagged default
+/// (`EditionFlagDefault`), else the first; an edition flagged hidden is not
+/// offered either way. An atom flagged hidden (`ChapterFlagHidden`) or not
+/// enabled (`ChapterFlagEnabled` 0) is left out. Nested atoms (sub-chapters)
+/// are not part of the list. A title is the first of the atom's displays
+/// that carries a `ChapString`.
+///
+/// The Chapters element is found before the first Cluster, or through the
+/// first SeekHead; one that is neither is not looked for — that would mean
+/// reading the whole file — and the answer is then `None`, which is not
+/// "no chapters": the caller asks `matroska-demuxer`, which follows a
+/// SeekHead's own SeekHead and walks a file that has none, and takes its
+/// unfiltered list (review of #528). Infallible by the policy of the scans
+/// above: a damaged edition ends the walk, the editions read whole before
+/// it are still chosen from, and the reader is rewound.
+pub(crate) fn scan_chapters<R: Read + Seek>(r: &mut R) -> Option<Vec<super::Chapter>> {
+    let found = scan_chapters_inner(r);
+    let _ = r.seek(SeekFrom::Start(0));
+    found
+}
+
+fn scan_chapters_inner<R: Read + Seek>(r: &mut R) -> Option<Vec<super::Chapter>> {
+    let file_len = r.seek(SeekFrom::End(0)).ok()?;
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let (id, size) = read_element_header(r)?;
+    if id != EBML_HEADER {
+        return None;
+    }
+    skip(r, size?)?;
+    let (id, _) = read_element_header(r)?;
+    if id != SEGMENT {
+        return None;
+    }
+    let segment_data_offset = pos(r)?;
+    let mut indexed: Option<u64> = None;
+    loop {
+        if pos(r)? >= file_len {
+            return None;
+        }
+        let (id, size) = read_element_header(r)?;
+        match id {
+            SEEK_HEAD => {
+                if let Some(offset) = parse_seek_head(r, size?, segment_data_offset, CHAPTERS)? {
+                    indexed = Some(offset);
+                }
+            }
+            CHAPTERS => return Some(parse_chapters(r, size?, file_len)),
+            CLUSTER => {
+                let offset = indexed.filter(|&offset| offset < file_len)?;
+                r.seek(SeekFrom::Start(offset)).ok()?;
+                let (id, size) = read_element_header(r)?;
+                if id != CHAPTERS {
+                    return None;
+                }
+                return Some(parse_chapters(r, size?, file_len));
+            }
+            _ => skip(r, size?)?,
+        }
+    }
+}
+
+/// One edition as read: its flags and its top-level chapters.
+struct Edition {
+    default: bool,
+    hidden: bool,
+    chapters: Vec<super::Chapter>,
+}
+
+/// The Chapters element the reader is inside of → the chosen edition's
+/// chapters, in time order.
+fn parse_chapters<R: Read + Seek>(r: &mut R, size: u64, file_len: u64) -> Vec<super::Chapter> {
+    let mut editions = Vec::new();
+    let mut walk = || -> Option<()> {
+        let end = pos(r)?.checked_add(size)?.min(file_len);
+        while pos(r)? < end {
+            let (id, size) = read_element_header(r)?;
+            let next = pos(r)?.checked_add(size?)?.min(end);
+            if id == EDITION_ENTRY {
+                editions.push(edition(r, next)?);
+            }
+            r.seek(SeekFrom::Start(next)).ok()?;
+        }
+        Some(())
+    };
+    let _ = walk();
+    let Some(chosen) = editions
+        .iter()
+        .position(|e| e.default && !e.hidden)
+        .or_else(|| editions.iter().position(|e| !e.hidden))
+    else {
+        return Vec::new();
+    };
+    let mut chapters = editions.swap_remove(chosen).chapters;
+    chapters.sort_by_key(|c| c.start);
+    chapters
+}
+
+/// One EditionEntry, which ends at `end`.
+fn edition<R: Read + Seek>(r: &mut R, end: u64) -> Option<Edition> {
+    let mut edition = Edition {
+        default: false,
+        hidden: false,
+        chapters: Vec::new(),
+    };
+    while pos(r)? < end {
+        let (id, size) = read_element_header(r)?;
+        let size = size?;
+        let next = pos(r)?.checked_add(size)?.min(end);
+        match id {
+            EDITION_FLAG_DEFAULT => edition.default = read_uint(r, size)? == 1,
+            EDITION_FLAG_HIDDEN => edition.hidden = read_uint(r, size)? == 1,
+            CHAPTER_ATOM => {
+                if let Some(chapter) = atom(r, next)? {
+                    edition.chapters.push(chapter);
+                }
+            }
+            _ => {}
+        }
+        r.seek(SeekFrom::Start(next)).ok()?;
+    }
+    Some(edition)
+}
+
+/// One ChapterAtom, which ends at `end`: `Some(None)` for one that is not
+/// shown — hidden, disabled, or with no start.
+fn atom<R: Read + Seek>(r: &mut R, end: u64) -> Option<Option<super::Chapter>> {
+    let mut start = None;
+    let mut hidden = false;
+    let mut enabled = true;
+    let mut title = None;
+    while pos(r)? < end {
+        let (id, size) = read_element_header(r)?;
+        let size = size?;
+        let next = pos(r)?.checked_add(size)?.min(end);
+        match id {
+            CHAPTER_TIME_START => start = Some(read_uint(r, size)?),
+            CHAPTER_FLAG_HIDDEN => hidden = read_uint(r, size)? == 1,
+            CHAPTER_FLAG_ENABLED => enabled = read_uint(r, size)? != 0,
+            CHAPTER_DISPLAY if title.is_none() => title = display_string(r, next),
+            _ => {}
+        }
+        r.seek(SeekFrom::Start(next)).ok()?;
+    }
+    let shown = !hidden && enabled;
+    Some(start.filter(|_| shown).map(|start| super::Chapter {
+        // `ChapterTimeStart` is nanoseconds, whatever the segment's
+        // timestamp scale.
+        start: crate::clock::ClockTime::from_nanos(start),
+        title: title.unwrap_or_default(),
+    }))
+}
+
+/// The `ChapString` of the ChapterDisplay the reader is inside of.
+fn display_string<R: Read + Seek>(r: &mut R, end: u64) -> Option<String> {
+    while pos(r)? < end {
+        let (id, size) = read_element_header(r)?;
+        let size = size?;
+        let next = pos(r)?.checked_add(size)?.min(end);
+        if id == CHAP_STRING {
+            let mut bytes = vec![0; size.min(MAX_TITLE).min(next.saturating_sub(pos(r)?)) as usize];
+            r.read_exact(&mut bytes).ok()?;
+            // A title cut at `MAX_TITLE` can end inside a character: keep
+            // what is whole rather than end it in U+FFFD.
+            if (bytes.len() as u64) < size
+                && let Err(e) = std::str::from_utf8(&bytes)
+                && e.error_len().is_none()
+            {
+                bytes.truncate(e.valid_up_to());
+            }
+            // An EBML string may be padded with zero bytes.
+            let text = String::from_utf8_lossy(&bytes);
+            return Some(text.trim_end_matches('\0').to_owned());
+        }
+        r.seek(SeekFrom::Start(next)).ok()?;
     }
     None
 }
@@ -641,7 +846,7 @@ mod rotation_tests {
     }
 
     /// An element: id bytes, a one-byte size, the payload.
-    fn el(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    pub(super) fn el(id: &[u8], payload: &[u8]) -> Vec<u8> {
         assert!(payload.len() < 127);
         let mut out = id.to_vec();
         out.push(0x80 | payload.len() as u8);
@@ -735,5 +940,179 @@ mod rotation_tests {
             let _ = scan_rotations(&mut Cursor::new(data[..cut].to_vec()));
         }
         assert!(scan_rotations(&mut Cursor::new(b"not matroska".to_vec())).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chapter_tests {
+    use super::rotation_tests::el;
+    use super::*;
+    use std::io::Cursor;
+
+    /// An element of any size: an eight-byte size field.
+    fn big(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.push(0x01);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes()[1..]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A ChapterAtom: start in ms, a title, and the flags given.
+    fn chapter(ms: u64, title: &str, flags: &[(&[u8], u8)]) -> Vec<u8> {
+        let mut atom = el(&[0x73, 0xC4], &[1]); // ChapterUID, skipped
+        atom.extend(el(&[0x91], &(ms * 1_000_000).to_be_bytes()));
+        for (id, value) in flags {
+            atom.extend(el(id, &[*value]));
+        }
+        let mut display = big(&[0x85], title.as_bytes());
+        display.extend(el(&[0x43, 0x7C], b"eng"));
+        atom.extend(big(&[0x80], &display));
+        big(&[0xB6], &atom)
+    }
+
+    fn edition(flags: &[(&[u8], u8)], atoms: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, value) in flags {
+            body.extend(el(id, &[*value]));
+        }
+        for atom in atoms {
+            body.extend_from_slice(atom);
+        }
+        big(&[0x45, 0xB9], &body)
+    }
+
+    fn chapters_of(editions: &[Vec<u8>]) -> Vec<u8> {
+        big(&[0x10, 0x43, 0xA7, 0x70], &editions.concat())
+    }
+
+    /// A file whose segment holds `children`, of any size.
+    fn segment(children: &[u8]) -> Vec<u8> {
+        let mut out = el(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        out.extend(big(&[0x18, 0x53, 0x80, 0x67], children));
+        out
+    }
+
+    fn titles(data: Vec<u8>) -> Vec<(u64, String)> {
+        scan_chapters(&mut Cursor::new(data))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.start.millis(), c.title))
+            .collect()
+    }
+
+    /// A title past `MAX_TITLE` is cut on a character boundary, not into a
+    /// replacement character.
+    #[test]
+    fn a_long_title_is_cut_between_characters() {
+        let title = format!("a{}", "é".repeat(2048)); // 4097 bytes
+        let data = chapters_of(&[edition(&[], &[chapter(0, &title, &[])])]);
+        let got = titles(segment(&data));
+        assert_eq!(got.len(), 1);
+        let cut = &got[0].1;
+        assert!(
+            !cut.contains('\u{FFFD}'),
+            "the cut left a replacement character"
+        );
+        assert_eq!(cut.len(), 4095, "the last whole character before byte 4096");
+        assert!(title.starts_with(cut.as_str()));
+    }
+
+    const DEFAULT: &[u8] = &[0x45, 0xDB];
+    const EDITION_HIDDEN: &[u8] = &[0x45, 0xBD];
+    const HIDDEN: &[u8] = &[0x98];
+    const ENABLED: &[u8] = &[0x45, 0x98];
+
+    #[test]
+    fn the_default_edition_is_read_without_its_hidden_or_disabled_chapters() {
+        let first = edition(&[], &[chapter(0, "Director's cut", &[])]);
+        let default = edition(
+            &[(DEFAULT, 1)],
+            &[
+                chapter(1_400, "Ending", &[]),
+                chapter(0, "Opening", &[]),
+                chapter(300, "Hidden", &[(HIDDEN, 1)]),
+                chapter(500, "Disabled", &[(ENABLED, 0)]),
+                chapter(600, "The middle", &[(HIDDEN, 0), (ENABLED, 1)]),
+            ],
+        );
+        assert_eq!(
+            titles(segment(&chapters_of(&[first, default]))),
+            [(0, "Opening"), (600, "The middle"), (1_400, "Ending")]
+                .map(|(ms, t)| (ms, t.to_string()))
+        );
+    }
+
+    #[test]
+    fn with_no_default_the_first_edition_shown_is_read() {
+        let hidden = edition(
+            &[(DEFAULT, 1), (EDITION_HIDDEN, 1)],
+            &[chapter(0, "Secret", &[])],
+        );
+        let shown = edition(&[], &[chapter(0, "Shown", &[])]);
+        let data = segment(&chapters_of(&[hidden.clone(), shown]));
+        assert_eq!(titles(data), [(0, "Shown".to_string())]);
+
+        // Every edition hidden: nothing to show.
+        let data = segment(&chapters_of(&[hidden]));
+        assert!(titles(data).is_empty());
+    }
+
+    #[test]
+    fn chapters_after_the_clusters_are_found_through_the_seek_head() {
+        let chapters = chapters_of(&[edition(&[], &[chapter(250, "Late", &[])])]);
+        // Segment children: SeekHead → Cluster → Chapters. The SeekHead's
+        // position is relative to the segment's data, and is filled in
+        // once the lengths before the chapters are known.
+        let cluster = el(&[0x1F, 0x43, 0xB6, 0x75], &[0xE7, 0x81, 0x00]);
+        let seek_head = |at: u64| {
+            let mut seek = el(&[0x53, 0xAB], &[0x10, 0x43, 0xA7, 0x70]);
+            seek.extend(el(&[0x53, 0xAC], &at.to_be_bytes()));
+            el(&[0x11, 0x4D, 0x9B, 0x74], &el(&[0x4D, 0xBB], &seek))
+        };
+        let at = (seek_head(0).len() + cluster.len()) as u64;
+        let mut children = seek_head(at);
+        children.extend(&cluster);
+        children.extend(&chapters);
+        let data = segment(&children);
+        assert_eq!(titles(data.clone()), [(250, "Late".to_string())]);
+
+        // Without the SeekHead the walk stops at the Cluster, and says it
+        // found nothing rather than that there is nothing: the demuxer then
+        // asks the crate.
+        assert_eq!(
+            scan_chapters(&mut Cursor::new(segment(&[cluster, chapters].concat()))),
+            None
+        );
+
+        // Cut anywhere, it answers something and does not panic.
+        for cut in 0..data.len() {
+            let _ = scan_chapters(&mut Cursor::new(data[..cut].to_vec()));
+        }
+    }
+
+    #[test]
+    fn a_damaged_edition_leaves_the_ones_read_before_it() {
+        let whole = edition(&[], &[chapter(0, "Whole", &[])]);
+        // A second edition whose size runs past what is there, in an
+        // unknown-size form the walk cannot step over.
+        let mut body = whole;
+        body.extend([0x45, 0xB9, 0xFF]);
+        let data = segment(&big(&[0x10, 0x43, 0xA7, 0x70], &body));
+        assert_eq!(titles(data), [(0, "Whole".to_string())]);
+    }
+
+    #[test]
+    fn the_fixtures_chapters_are_read_and_a_file_without_has_none() {
+        const CHAPTERS_MKV: &[u8] =
+            include_bytes!("../../../tests/fixtures/tiny_h264_aac_chapters.mkv");
+        assert_eq!(
+            titles(CHAPTERS_MKV.to_vec()),
+            [(0, "Opening"), (600, "The middle"), (1_400, "Ending")]
+                .map(|(ms, t)| (ms, t.to_string()))
+        );
+        assert!(
+            titles(include_bytes!("../../../tests/fixtures/tiny_h264_aac.mkv").to_vec()).is_empty()
+        );
     }
 }

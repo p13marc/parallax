@@ -10,6 +10,25 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: the chapters a Matroska file shows, and `tx3g` text behind a byte-order mark (#327)
+
+- **Matroska chapters** come from the edition flagged default
+  (`EditionFlagDefault`), else the first, and never from a hidden edition;
+  chapters flagged hidden (`ChapterFlagHidden`) or not enabled
+  (`ChapterFlagEnabled` 0) are left out. They used to be the first
+  edition's, every atom. `matroska-demuxer` models none of those flags, so
+  the list is read off the raw file beside the cues and rotations. A
+  Chapters element after the first Cluster is found through the SeekHead;
+  where the scan cannot find it (indexed only by a second SeekHead, or a
+  file with no SeekHead), the crate's list is used as before, flags
+  unread.
+- **`tx3g` subtitles**: a UTF-8 byte-order mark in front of a cue is no
+  longer shown as U+FEFF, and UTF-16 text (announced by its mark) is
+  converted to UTF-8 where it lands in the slot instead of being skipped.
+  **Breaking:** `parallax_media::mp4::tx3g_text` is replaced by
+  `tx3g_payload` (the text bytes) and `Tx3gText` (what they are, and how to
+  turn them into UTF-8 in place), which both MP4 readers share.
+
 ### Fixed: an aborted real-time run no longer tells its sinks `Eos` (#514)
 
 `PipelineHandle::abort()` records the outcome, raises the cut and the
