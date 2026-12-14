@@ -1568,48 +1568,54 @@ async fn test_a_sink_on_the_rt_thread_gets_its_finish() {
     );
 }
 
+/// The data thread hands a source no buffer: it brings its own.
+struct RtSource(parallax::memory::SharedArena);
+impl parallax::element::Source for RtSource {
+    fn produce(
+        &mut self,
+        _ctx: &mut parallax::element::ProduceContext,
+    ) -> Result<parallax::element::ProduceResult> {
+        self.0.reclaim();
+        let Some(mut slot) = self.0.acquire() else {
+            return Ok(parallax::element::ProduceResult::WouldBlock);
+        };
+        slot.data_mut()[..8].fill(7);
+        Ok(parallax::element::ProduceResult::OwnBuffer(Buffer::new(
+            parallax::buffer::MemoryHandle::with_len(slot, 8),
+            parallax::metadata::Metadata::default(),
+        )))
+    }
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::rt_safe()
+    }
+}
+
+/// Counts what it consumes and records each goodbye.
+struct RtSink(
+    Arc<AtomicU64>,
+    Arc<std::sync::Mutex<Vec<parallax::pipeline::EndReason>>>,
+);
+impl parallax::element::Sink for RtSink {
+    fn consume(&mut self, _ctx: &parallax::element::ConsumeContext) -> Result<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn finish(&mut self, reason: parallax::pipeline::EndReason) -> Result<()> {
+        self.1.lock().unwrap().push(reason);
+        Ok(())
+    }
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::rt_safe()
+    }
+}
+
 /// #480: a data thread with no input bridge — its source is on it — runs
 /// until its source ends or the run stops it, and a clean stop is not an
 /// abort: the sink there is told `Eos`, and after an `abort()` `Aborted`.
 #[tokio::test]
 async fn test_a_fully_rt_sink_is_told_how_the_run_was_stopped() {
-    use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
     use parallax::pipeline::EndReason;
     use std::sync::Mutex;
-
-    /// The data thread hands a source no buffer: it brings its own.
-    struct RtSource(parallax::memory::SharedArena);
-    impl Source for RtSource {
-        fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
-            self.0.reclaim();
-            let Some(mut slot) = self.0.acquire() else {
-                return Ok(ProduceResult::WouldBlock);
-            };
-            slot.data_mut()[..8].fill(7);
-            Ok(ProduceResult::OwnBuffer(Buffer::new(
-                parallax::buffer::MemoryHandle::with_len(slot, 8),
-                parallax::metadata::Metadata::default(),
-            )))
-        }
-        fn execution_hints(&self) -> ExecutionHints {
-            ExecutionHints::rt_safe()
-        }
-    }
-
-    struct RtSink(Arc<AtomicU64>, Arc<Mutex<Vec<EndReason>>>);
-    impl Sink for RtSink {
-        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-        fn finish(&mut self, reason: EndReason) -> Result<()> {
-            self.1.lock().unwrap().push(reason);
-            Ok(())
-        }
-        fn execution_hints(&self) -> ExecutionHints {
-            ExecutionHints::rt_safe()
-        }
-    }
 
     async fn goodbyes(abort: bool) -> Vec<EndReason> {
         let seen = Arc::new(AtomicU64::new(0));
@@ -1657,6 +1663,98 @@ async fn test_a_fully_rt_sink_is_told_how_the_run_was_stopped() {
     let cut = goodbyes(true).await;
     assert_eq!(cut.len(), 1, "{cut:?}");
     assert!(matches!(cut[0], EndReason::Aborted), "{cut:?}");
+}
+
+/// #514: an abort that a data thread sees as a stop is still an abort.
+///
+/// `abort()` raises the cut and the stop before it tells the thread to stop,
+/// so a tick can land in between. That tick used to read the stop as a
+/// cooperative one: it ended the sources, flushed, and told the sink `Eos` —
+/// a flake in the test above, once in CI. Here the window is held open: the
+/// flags go up, the tick comes, and only then is the thread stopped.
+#[test]
+fn test_an_abort_seen_between_its_flags_and_the_thread_stop_is_an_abort() {
+    use parallax::pipeline::rt_scheduler::spawn_data_thread;
+    use parallax::pipeline::{DriverConfig, EndReason, ManualDriver, RtReport};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    let seen = Arc::new(AtomicU64::new(0));
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        RtSource(parallax::memory::SharedArena::new(64, 16).unwrap()),
+    );
+    let sink = pipeline.add_sink("sink", RtSink(seen.clone(), said.clone()));
+    pipeline.link(src, sink).unwrap();
+    let mut elements = HashMap::new();
+    for id in [src, sink] {
+        let element = pipeline.get_node_mut(id).unwrap().take_element().unwrap();
+        elements.insert(id, element);
+    }
+    let mut activations = HashMap::new();
+    for (id, deps) in [(src, 0), (sink, 1)] {
+        let activation = Arc::new(ActivationRecord::new().unwrap());
+        activation.set_required(deps);
+        activations.insert(id, activation);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let cut = Arc::new(AtomicBool::new(false));
+    let outcome = Arc::new(Mutex::new(None::<EndReason>));
+    let report = RtReport {
+        outcome: {
+            let outcome = outcome.clone();
+            Box::new(move || outcome.lock().unwrap().clone())
+        },
+        stop: stop.clone(),
+        cut: cut.clone(),
+        ..RtReport::detached()
+    };
+    let driver = ManualDriver::new(DriverConfig::default()).unwrap();
+    let handle = spawn_data_thread(
+        "test-abort-window".to_string(),
+        RtConfig::hybrid(),
+        vec![src, sink],
+        activations,
+        elements,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::from([(src, vec![sink])]),
+        driver.eventfd().clone(),
+        report,
+    )
+    .unwrap();
+
+    // A live run first: ticks until the sink has consumed something.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while seen.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+        driver.trigger().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(seen.load(Ordering::Relaxed) > 0, "the thread runs the sink");
+
+    // What `PipelineHandle::cut` does, in its order, then a tick before the
+    // thread's own stop.
+    *outcome.lock().unwrap() = Some(EndReason::Aborted);
+    cut.store(true, Ordering::Release);
+    stop.store(true, Ordering::Release);
+    driver.trigger().unwrap();
+    // The thread ends on that tick, by itself; give it the time to, then
+    // stop it (as `cut` does) in case it has not.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while said.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    handle.signal_stop();
+    let _ = driver.trigger();
+    handle.join().unwrap();
+
+    let said = said.lock().unwrap();
+    assert_eq!(said.len(), 1, "one goodbye: {said:?}");
+    assert!(matches!(said[0], EndReason::Aborted), "{said:?}");
 }
 
 /// #486: a graph that is real-time from end to end reaches its own end of stream:

@@ -10,6 +10,20 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: an aborted real-time run no longer tells its sinks `Eos` (#514)
+
+`PipelineHandle::abort()` records the outcome, raises the cut and the
+cooperative stop, and only then stops the data threads. A driver tick in
+between read the stop as a cooperative one: a fully real-time thread ended
+its sources, delivered and flushed what was in flight, and told its sinks
+`Eos` instead of `Aborted`. It failed CI once, on a change that touched only
+the player. The data thread now reads the cut too (`RtReport::cut`): a stop
+seen with the cut raised ends the thread there, with nothing more delivered
+or flushed, and its sinks hear `Aborted`, as a sink in a task does.
+
+- **Breaking:** `RtReport` has a `cut` field (`RtReport::detached()` sets it
+  false).
+
 ### Added: the followed Twitch channels that are live
 
 - **Player**: signed in to Twitch, the welcome screen lists the followed

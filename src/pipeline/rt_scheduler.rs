@@ -849,6 +849,9 @@ pub struct RtReport {
     /// The run's cooperative stop: once raised, a source on this thread is
     /// over, as a source in a task is — what is in flight still arrives.
     pub stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The run was aborted (#400): raised before `stop`, so a stop seen with
+    /// this up is an abort's, and nothing more is delivered or flushed (#514).
+    pub cut: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RtReport {
@@ -861,6 +864,7 @@ impl RtReport {
             finish_timeout: std::time::Duration::from_secs(2),
             names: HashMap::new(),
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cut: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -1330,6 +1334,15 @@ pub fn spawn_data_thread(
                 // run was asked to stop. A thread fed by neither runs until
                 // it is told to stop.
                 if report.stop.load(std::sync::atomic::Ordering::Acquire) {
+                    // `abort()` raises the cut, then the stop, and only then
+                    // tells this thread to stop — a tick can land in between
+                    // (#514). Read after the stop, the cut is up if the stop
+                    // was an abort's: then this thread delivers nothing more
+                    // and flushes nothing, and the sinks here hear the
+                    // outcome the run recorded, not `Eos`.
+                    if report.cut.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     nodes.stop_sources();
                 }
                 let fed = !input_bridges.is_empty() || !nodes.sources.is_empty();

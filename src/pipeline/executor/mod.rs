@@ -373,7 +373,9 @@ struct Shutdown {
     /// lands only when a task next waits, and a sink with buffers queued
     /// in front of it never waits until they are gone — so a sink checks
     /// this before each one and parks, to be cancelled where it stands.
-    cut: AtomicBool,
+    /// Its own `Arc` because a data thread reads it too (#514): it is how
+    /// that thread tells an abort's stop from a cooperative one.
+    cut: Arc<AtomicBool>,
     unpause: std::sync::OnceLock<UnpauseHooks>,
 }
 
@@ -387,7 +389,7 @@ impl Shutdown {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             stop: Arc::new(AtomicBool::new(false)),
-            cut: AtomicBool::new(false),
+            cut: Arc::new(AtomicBool::new(false)),
             unpause: std::sync::OnceLock::new(),
         })
     }
@@ -1082,7 +1084,9 @@ impl PipelineHandle {
         // for a torn-down run.
         self.outcome.abort();
         // Before any task is cancelled, so none that runs on in between
-        // delivers another buffer (#400).
+        // delivers another buffer (#400). And before `begin()` raises the
+        // stop: a data thread reads the cut only once it has seen the stop,
+        // and relies on this order to tell an abort from a stop (#514).
         self.shutdown.cut.store(true, Ordering::Release);
         // Best effort for live sources: tasks blocked in a synchronous
         // produce() are never re-polled by abort(), so also raise the
@@ -1713,6 +1717,7 @@ impl Executor {
                         clock_info.as_ref(),
                         &events,
                         &stop,
+                        &shutdown.cut,
                         &outcome,
                         &mut runtime,
                     )?
@@ -1815,6 +1820,7 @@ impl Executor {
         clock_info: Option<&(Arc<dyn Clock>, crate::pipeline::SyncHandle)>,
         events: &EventSender,
         stop: &Arc<AtomicBool>,
+        cut: &Arc<AtomicBool>,
         outcome: &Arc<TerminalOutcome>,
         runtime: &mut RuntimeControls,
     ) -> Result<(
@@ -1969,6 +1975,7 @@ impl Executor {
                     .filter_map(|&id| Some((id, pipeline.get_node(id)?.name().to_string())))
                     .collect(),
                 stop: stop.clone(),
+                cut: cut.clone(),
             },
         )?;
 
