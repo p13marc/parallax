@@ -10,6 +10,16 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a frame `H264Decoder` sheds no longer shifts every later frame's time (#563)
+
+The decoder queues each access unit's metadata and stamps a decoded picture
+with the earliest entry. It took that entry only after it had a slot. When
+the arena had none (`PoolExhausted`, an output the executor sheds), the
+entry stayed, and from then on every frame carried the timestamp of the
+frame before it. The lag was permanent and grew by one frame with each
+shed: picture ran ahead of sound. The entry is now claimed first, so a shed
+frame takes it along.
+
 ### Fixed: a playlist's huge `EXTINF` no longer panics whoever asks how much is buffered (#582)
 
 `HlsSrcHandle::buffered()` turned a sum of segment durations into a

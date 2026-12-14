@@ -1462,6 +1462,11 @@ impl H264Decoder {
         }
         *last_dims = Some(dims);
 
+        // The frame's timing is claimed before its slot is asked for: an
+        // output shed for want of one (`PoolExhausted`) takes its entry with
+        // it. Claimed after, the entry stayed, and every later frame took the
+        // timestamp of the one before it — for good, one more each shed (#563).
+        let mut metadata = pending.claim_earliest().unwrap_or_default();
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let total = w * h + 2 * cw * ch;
         let mut slot = output.acquire(total, "h264decoder")?;
@@ -1482,7 +1487,6 @@ impl H264Decoder {
         }
         let handle = crate::buffer::MemoryHandle::with_len(slot, total);
 
-        let mut metadata = pending.claim_earliest().unwrap_or_default();
         metadata.sequence = *frames_out;
         *frames_out += 1;
         metadata.set_video_dims(dims.0, dims.1, crate::format::PixelFormat::I420);
@@ -3089,6 +3093,58 @@ mod tests {
         }
         assert!(produced, "frames come out after the resync");
         assert_eq!(decoder.skipped_aus, 0, "reset on the first success");
+    }
+
+    /// A frame shed for want of a slot takes its timestamp with it (#563):
+    /// the frames after it keep their own, instead of each taking the one
+    /// before it's.
+    #[test]
+    fn a_shed_frame_takes_its_timestamp_with_it() {
+        let (width, height) = (64usize, 64usize);
+        let mut encoder = H264Encoder::new(H264EncoderConfig::new()).unwrap();
+        let aus: Vec<Vec<u8>> = (0..defaults::VIDEO_DECODER_SLOT_COUNT + 12)
+            .map(|i| {
+                let frame = detailed_frame(width, height, i as u8);
+                encoder
+                    .encode_yuv420_at(&frame, width as u32, height as u32)
+                    .unwrap()
+            })
+            .filter(|au| !au.is_empty())
+            .collect();
+        let pts = |i: usize| i as u64 * 40_000_000;
+
+        let mut decoder = H264Decoder::new().unwrap();
+        // Every frame is held until the arena has none left to give.
+        let mut held = Vec::new();
+        // Calls between an access unit going in and its frame coming out.
+        let mut latency = None;
+        let mut shed = false;
+        let mut after = 0;
+        for (i, au) in aus.iter().enumerate() {
+            match decoder.transform(au_buffer(au, pts(i), 40_000_000)) {
+                Ok(out) => {
+                    let Some(frame) = out.into_single() else {
+                        continue;
+                    };
+                    let from = (frame.metadata().pts.nanos() / 40_000_000) as usize;
+                    let lag = *latency.get_or_insert(i - from);
+                    assert_eq!(i - from, lag, "frame {i} carries access unit {from}'s time");
+                    if shed {
+                        after += 1;
+                    } else {
+                        held.push(frame);
+                    }
+                }
+                Err(Error::PoolExhausted) => {
+                    assert!(!shed, "one shed is enough");
+                    shed = true;
+                    held.clear();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(shed, "the arena never ran out: {} frames held", held.len());
+        assert!(after >= 4, "only {after} frames after the shed");
     }
 
     #[test]
