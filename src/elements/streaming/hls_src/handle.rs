@@ -512,17 +512,18 @@ impl HlsSrcHandle {
         // A lane with nothing more to download holds nothing back: unless
         // both are done, the measure is the least of those still
         // downloading.
+        // A sum of a playlist's durations is the server's number: `span`
+        // answers one too large for a `Duration` with zero, where
+        // `from_secs_f64` panicked — in whoever asked, the player's UI (#582).
+        // No lane still downloading (the fold's infinity) is zero too.
         let least = |of: fn(&Level) -> f64| {
-            let least = levels
-                .iter()
-                .filter(|level| complete || !level.complete)
-                .map(of)
-                .fold(f64::INFINITY, f64::min);
-            Duration::from_secs_f64(if least.is_finite() {
-                least.max(0.0)
-            } else {
-                0.0
-            })
+            span(
+                levels
+                    .iter()
+                    .filter(|level| complete || !level.complete)
+                    .map(of)
+                    .fold(f64::INFINITY, f64::min),
+            )
         };
         let emitted_to = std::iter::once(&self.counters)
             .chain(self.audio_counters.as_ref())

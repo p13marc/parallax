@@ -576,6 +576,32 @@ async fn a_playlist_with_nonsense_durations_still_plays() {
     }
 }
 
+/// A finite `EXTINF` too long for a `Duration` is the server's to write,
+/// and asking how much is buffered panicked on it — in whoever asked, the
+/// player's UI (#582). The seconds count only while downloaded and not yet
+/// handed on, so nothing here is read until the buffer is full.
+#[tokio::test]
+async fn a_segment_longer_than_a_duration_does_not_panic_the_buffer_level() {
+    let origin = Arc::new(Mutex::new(Origin {
+        segments: (0..4u8).map(|i| vec![i; 1 << 20]).collect(),
+        published: 4,
+        ended: true,
+        extinf: Some(1e300),
+        ..Default::default()
+    }));
+    let server = serve_origin(origin.clone());
+    let src = open(&server, config().with_segments_ahead(2)).await;
+    let handle = src.control();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle.buffered().full {
+        assert!(Instant::now() < deadline, "{:?}", handle.buffered());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Seconds no `Duration` holds are reported as none, not panicked on.
+    assert_eq!(handle.buffered().ahead, Duration::ZERO);
+}
+
 /// A refusal that a fresh address does not cure is not retried flat
 /// out. The first fresh address is tried at once; from the second
 /// refusal on there is a wait, like any other failure — or a server

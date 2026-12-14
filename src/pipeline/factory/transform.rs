@@ -279,9 +279,9 @@ fn create_delay(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 fn create_throttle(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let throttle = match (props.get_u64("interval-ms")?, props.get_f64("rate")?) {
         (Some(ms), None) => Throttle::from_millis(ms),
-        (None, Some(rate)) if rate > 0.0 => {
-            Throttle::new(std::time::Duration::from_secs_f64(1.0 / rate))
-        }
+        // `Throttle::rate` saturates a rate whose interval no `Duration`
+        // holds; `from_secs_f64(1.0 / rate)` here panicked on one.
+        (None, Some(rate)) if rate > 0.0 => Throttle::rate(rate),
         (None, Some(_)) => {
             return Err(Error::Parse(
                 "throttle: 'rate' must be positive".to_string(),
@@ -344,6 +344,20 @@ mod tests {
                 format.is_convertible() && !format.is_high_bit_depth(),
                 "{name}"
             );
+        }
+    }
+
+    /// A rate whose interval is longer than a `Duration` holds is a very
+    /// slow throttle, not a panic in `parse`.
+    #[test]
+    fn a_vanishing_throttle_rate_parses() {
+        // 1e-20 and 1e-40: the grammar has no exponents.
+        for rate in [
+            format!("0.{}1", "0".repeat(19)),
+            format!("0.{}1", "0".repeat(39)),
+        ] {
+            let line = format!("videotestsrc ! throttle rate={rate} ! nullsink");
+            Pipeline::parse(&line).expect(&line);
         }
     }
 

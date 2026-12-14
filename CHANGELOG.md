@@ -10,6 +10,17 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a playlist's huge `EXTINF` no longer panics whoever asks how much is buffered (#582)
+
+`HlsSrcHandle::buffered()` turned a sum of segment durations into a
+`Duration` with `from_secs_f64`, which panics past `u64::MAX` seconds.
+`#EXTINF:1e300` is a finite, non-negative number the parser accepts. A
+server that wrote it panicked the caller, which is the player's UI. The sum
+now goes through the helper the playlist code already used for this; a
+level too large to hold reads as zero. A parse string could cause the same
+panic: `throttle rate=0.000…01` divided one by the rate in the factory. It
+now goes through `Throttle::rate`, which saturates.
+
 ### Fixed: a film on a server that states no length is not told it is no film (#327)
 
 The player asks a web address for a file first. When the server answers
