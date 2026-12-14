@@ -760,12 +760,11 @@ async fn open_anew(
                 service.explain(&resolved.url).await?;
             }
             if service.is_none() && !looks_like_a_playlist(url) {
-                bail!(
-                    "{}: neither an MP4 nor a Matroska file, nor an HLS playlist (.m3u8) — \
-                     those, twitch.tv and YouTube addresses are what plays from the \
-                     network ({e})",
-                    location.label()
-                );
+                return Err(NoPlaylist {
+                    label: location.label(),
+                    cause: e,
+                }
+                .into());
             }
             Err(e).with_context(|| format!("cannot open {}", location.label()))
         }
@@ -831,6 +830,34 @@ async fn head_of(
     };
     Ok((source, description))
 }
+
+/// An address that names no playlist, asked for as one, was none (#327).
+///
+/// Its own type because whether it may say "neither an MP4 nor a Matroska
+/// file" depends on who asks: after the file half read the first bytes and
+/// found no film it is the whole answer, but after the file half could not
+/// read them at all it is not true of bytes nobody saw — that caller
+/// answers with the reader's reason and takes only [`cause`](Self::cause)
+/// from here.
+#[derive(Debug)]
+pub(crate) struct NoPlaylist {
+    label: String,
+    /// What the playlist reader made of the address.
+    pub(crate) cause: parallax::Error,
+}
+
+impl std::fmt::Display for NoPlaylist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: neither an MP4 nor a Matroska file, nor an HLS playlist (.m3u8) — those, \
+             twitch.tv and YouTube addresses are what plays from the network ({})",
+            self.label, self.cause
+        )
+    }
+}
+
+impl std::error::Error for NoPlaylist {}
 
 /// Whether `url` could be a file on a server: an http(s) address that is
 /// neither a playlist by its name nor a page of a service this player
@@ -2726,8 +2753,8 @@ pub(crate) mod tests {
         );
 
         // A real film that could not be read as a file — its server states
-        // no length — is not told it is no film: the reader's reason is
-        // part of the answer.
+        // no length — is not told it is no film: the reader's reason is the
+        // answer, and what the playlist reader made of it follows.
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
         let film = std::fs::read(fixtures.join("tiny_h264_aac_chapters.mp4")).unwrap();
         site.lock()
@@ -2737,8 +2764,16 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         let text = format!("{unsized_film:#}");
-        assert!(text.contains("read as a file, it gave"), "{text}");
-        assert!(text.contains("does not say how long"), "{text}");
+        let reason = text.find("the server does not say how long the file is");
+        let playlist = text.find("as an HLS playlist");
+        assert!(
+            matches!((reason, playlist), (Some(r), Some(p)) if r < p),
+            "the reader's reason leads, the playlist reader's follows: {text}"
+        );
+        assert!(
+            !text.contains("neither an MP4 nor a Matroska file"),
+            "nobody read its bytes, so nothing may say what it is not: {text}"
+        );
 
         let gone = engine::probe_url(&format!("http://{addr}/live/playlist.m3u8"), &options)
             .await

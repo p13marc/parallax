@@ -10,6 +10,18 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a film on a server that states no length is not told it is no film (#327)
+
+The player asks a web address for a file first. When the server answers
+without a length (or refuses, or does not answer), the address goes on to
+the HLS path, and when that failed too the player said the address was
+"neither an MP4 nor a Matroska file, nor an HLS playlist", after the
+reader's reason. That is wrong for a real MP4 served without
+`Content-Length`: nobody read its bytes. The answer is now the reader's
+reason, followed by what the playlist reader made of the address. The
+"neither … nor" wording stays for an address whose first bytes were read
+and are no film.
+
 ### Fixed: the chapters a Matroska file shows, and `tx3g` text behind a byte-order mark (#327)
 
 - **Matroska chapters** come from the edition flagged default

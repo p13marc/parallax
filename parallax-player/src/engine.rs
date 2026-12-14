@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 
 use parallax::clock::ClockTime;
 use parallax::control::Controllable;
@@ -643,7 +643,7 @@ enum RemoteFile {
     IsNot,
     /// It could not be asked — refused, unreachable, of no stated length,
     /// cut off inside its head. The stream half is asked next, and if that
-    /// fails too this is part of the answer: it may well have been a file.
+    /// fails too this leads the answer: it may well have been a file.
     Unread(String),
 }
 
@@ -722,16 +722,22 @@ pub async fn probe_url(url: &str, options: &StreamOptions) -> anyhow::Result<Pro
         match found {
             RemoteFile::Is(probed) => return *probed,
             RemoteFile::IsNot => {}
-            // Not readable as a file, and then not a stream either: say
-            // both, or a film on a server that states no length is told
-            // only that it is no playlist.
+            // Not readable as a file — refused, unreachable, of no stated
+            // length — and then not a stream either. The reader's reason is
+            // the answer: nobody saw the bytes, so "neither an MP4 nor a
+            // Matroska file" would tell a film served without a length that
+            // it is no film (#327). What the playlist reader made of the
+            // address follows it.
             RemoteFile::Unread(why) => {
                 return match stream::probe_url(url, options).await {
                     Ok((source, description)) => {
                         playable(&description)?;
                         Ok(Probed::stream(source, description))
                     }
-                    Err(e) => Err(e.context(format!("read as a file, it gave: {why}"))),
+                    Err(e) => Err(match e.downcast::<stream::NoPlaylist>() {
+                        Ok(none) => anyhow!("{why} (and as an HLS playlist: {})", none.cause),
+                        Err(e) => e.context(format!("read as a file, it gave: {why}")),
+                    }),
                 };
             }
         }
