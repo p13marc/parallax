@@ -9,7 +9,7 @@
 # built, and the image job never builds a tag the registry has. To take
 # updates, change this directory; the date is there to be changed.
 # Refreshed: 2026-12-13
-FROM docker.io/library/fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+FROM docker.io/library/fedora:46@sha256:78bb31de333664aa76c4bf54306791cd294c0bd4fbcfc4346e2286261de544c4
 
 RUN dnf install -y --setopt=install_weak_deps=False \
       nodejs git gcc gcc-c++ clang-devel libcamera-devel systemd-devel pipewire-devel \
