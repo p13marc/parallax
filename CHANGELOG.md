@@ -10,6 +10,18 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: an MP4 header with a zero timescale no longer panics `Mp4Demux::new` (#550)
+
+The track and movie durations came from the `mp4` crate's `duration()`,
+which divides by the `mdhd`/`mvhd` timescale unchecked and multiplies the
+duration in a `u64`. A file, or an HLS init segment (`FMp4Demux` reads
+every one through `Mp4Demux::new`), with a timescale of zero panicked the
+element. The demuxer now computes both itself. A zero timescale gives a
+duration of zero, which every reader already takes as "not stated". A
+video track's frame rate is computed the way the crate computed it, but
+with the division checked, and it is `None` when there is no duration
+(it was `Some(0.0)`).
+
 ### Fixed: a frame `H264Decoder` sheds no longer shifts every later frame's time (#563)
 
 The decoder queues each access unit's metadata and stamps a decoded picture

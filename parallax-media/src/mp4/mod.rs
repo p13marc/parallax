@@ -486,6 +486,29 @@ fn ctts_offset_of(entries: impl IntoIterator<Item = (u32, i32)>, sample: u32) ->
     0
 }
 
+/// A header's `duration` of `timescale` ticks in nanoseconds — zero, which
+/// every reader takes as "not stated", for a zero timescale.
+///
+/// Not the `mp4` crate's `Mp4Track::duration()`/`Mp4Reader::duration()`:
+/// they divide by the timescale unchecked and multiply the duration in a
+/// `u64`, and both numbers are the file's to choose. A zero `mdhd` panicked
+/// `Mp4Demux::new` — and every HLS init segment `FMp4Demux` reads goes
+/// through it, so a remote server could (#550).
+fn header_duration_ns(duration: u64, timescale: u32) -> u64 {
+    (u128::from(duration) * 1_000_000_000)
+        .checked_div(u128::from(timescale))
+        .map_or(0, |ns| u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
+/// A track's frames per second, as the crate's `Mp4Track::frame_rate()`
+/// reckoned them — whole frames per second of the `mdhd` duration counted
+/// in milliseconds — with its division by the timescale checked. `None`
+/// when there is no duration to divide by.
+fn header_frame_rate(samples: u32, duration: u64, timescale: u32) -> Option<f64> {
+    let millis = header_duration_ns(duration, timescale) / 1_000_000;
+    (millis > 0).then(|| (u64::from(samples) * 1000 / millis) as f64)
+}
+
 /// A sample's `(pts, dts)` in nanoseconds, or `None` for a zero timescale.
 ///
 /// `mp4::Mp4Sample::start_time` is the sample's **decode** time — the crate
@@ -909,7 +932,11 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                 Some(Mp4VideoInfo {
                     width: track.width() as u32,
                     height: track.height() as u32,
-                    frame_rate: Some(track.frame_rate()),
+                    frame_rate: header_frame_rate(
+                        track.sample_count(),
+                        track.trak.mdia.mdhd.duration,
+                        track.timescale(),
+                    ),
                     color: extra.and_then(|e| e.color),
                     display: extra.and_then(|e| e.display),
                     bit_depth: extra
@@ -973,9 +1000,7 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                 None
             };
 
-            // Duration in nanoseconds
-            let duration = track.duration();
-            let duration_ns = duration.as_nanos() as u64;
+            let duration_ns = header_duration_ns(track.trak.mdia.mdhd.duration, track.timescale());
 
             tracks.push(Mp4Track {
                 id: track.track_id(),
@@ -1134,7 +1159,8 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
 
     /// Get total duration of the MP4 file in nanoseconds.
     pub fn duration_ns(&self) -> u64 {
-        self.reader.duration().as_nanos() as u64
+        let mvhd = &self.reader.moov.mvhd;
+        header_duration_ns(mvhd.duration, mvhd.timescale)
     }
 
     /// Reset the read position for a track to the beginning.
@@ -1676,8 +1702,11 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
             metadata.pts = ClockTime::from_nanos(pts);
             metadata.dts = ClockTime::from_nanos(dts);
 
-            metadata.duration =
-                ClockTime::from_nanos((duration as u128 * 1_000_000_000 / timescale) as u64);
+            metadata.duration = ClockTime::from_nanos(
+                (duration as u128 * 1_000_000_000)
+                    .checked_div(timescale)
+                    .unwrap_or(0) as u64,
+            );
         }
 
         if is_sync {
@@ -1896,6 +1925,58 @@ mod tests {
             played += 1;
         }
         assert!(played > 0, "no fixture opens with a short size");
+    }
+
+    /// `file` with the timescale of every `name` box (`mdhd`, `mvhd`) zero.
+    fn zero_timescales(file: &[u8], name: &[u8; 4]) -> Vec<u8> {
+        let mut file = file.to_vec();
+        let mut found = 0;
+        let mut at = 0;
+        while let Some(i) = file[at..].windows(4).position(|w| w == name) {
+            let name_at = at + i;
+            // version(1) flags(3), then two times of 4 bytes (version 0)
+            // or 8 (version 1), then the timescale.
+            let times = if file[name_at + 4] == 1 { 16 } else { 8 };
+            let timescale = name_at + 8 + times;
+            file[timescale..timescale + 4].fill(0);
+            found += 1;
+            at = name_at + 4;
+        }
+        assert!(found > 0, "no {} box", String::from_utf8_lossy(name));
+        file
+    }
+
+    /// A timescale of zero is a header saying nothing about time, not a
+    /// division by zero inside `Mp4Demux::new` (#550).
+    #[test]
+    fn a_zero_timescale_is_no_duration_not_a_panic() {
+        for (name, file) in FILES {
+            let file = zero_timescales(file, b"mdhd");
+            let demux = Mp4Demux::new(std::io::Cursor::new(file.clone()), file.len() as u64)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            for track in demux.tracks() {
+                assert_eq!(track.duration_ns, 0, "{name}: track {}", track.id);
+                if let Some(video) = &track.video_info {
+                    assert_eq!(video.frame_rate, None, "{name}: track {}", track.id);
+                }
+            }
+
+            let file = zero_timescales(&file, b"mvhd");
+            let demux = Mp4Demux::new(std::io::Cursor::new(file.clone()), file.len() as u64)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(demux.duration_ns(), 0, "{name}: unknown");
+        }
+    }
+
+    /// The durations the header states are read as the crate read them.
+    #[test]
+    fn a_header_duration_is_its_ticks_over_its_timescale() {
+        assert_eq!(header_duration_ns(90_000, 90_000), 1_000_000_000);
+        assert_eq!(header_duration_ns(1, 3), 333_333_333);
+        assert_eq!(header_duration_ns(u64::MAX, 1), u64::MAX, "saturates");
+        assert_eq!(header_duration_ns(5, 0), 0);
+        assert_eq!(header_frame_rate(10, 1000, 1000), Some(10.0));
+        assert_eq!(header_frame_rate(10, 0, 1000), None);
     }
 
     /// A table that puts a sample past the end of the file is refused
