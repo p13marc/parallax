@@ -269,6 +269,30 @@ or flushed, and its sinks hear `Aborted`, as a sink in a task does.
   settings file remembers only the name (`twitch=`). The Flatpak gains
   `--talk-name=org.freedesktop.secrets`.
 
+### Fixed: a seek while paused lands when a transform waits on a full link (#531)
+
+A paused sink keeps the first fresh buffer for after `resume()` and stops
+draining its link. A transform parked on that full link reads no inbox until
+it has room, so a seek sent through the sink did not reach the source until
+`resume()`. Every player graph (demuxer → decoder → sink) has this shape.
+While the seek ledger (#391) says a flush is on its way back to a paused
+sink, the sink now discards its kept buffer and every buffer that reaches
+it. Those buffers are from before the seek, and the flush would discard them
+anyway. That frees the links, so each parked task upstream gets room, reads
+its inbox and passes the seek on. A seek that is refused upstream, handled
+there without a flush, or passed on translated into one that does not flush
+settles the ledger, and the sink keeps buffers again; a refusal is posted on
+the bus as a warning naming the seek, as before. Unless a flush comes back,
+what the sink discarded before that answer is lost, because the answering
+node reads the seek only once it has room: the backlog in front of it,
+bounded by the links.
+`a_seek_refused_while_paused_loses_only_the_backlog_in_front_of_the_refusal`
+pins that down: three buffers behind a two-buffer link, then the stream in
+order to its end. Keeping the backlog instead would bring the wedge back. A
+second seek sent before the first one's flush arrives keeps the ledger open
+until its own flush. A non-flushing seek while paused still waits for
+`resume()`, because the data in front of it has to play.
+
 ### Added: sign in to YouTube through a browser, chosen in the player
 
 - **Player**: ☰ → **Accounts…** chooses the browser whose YouTube session

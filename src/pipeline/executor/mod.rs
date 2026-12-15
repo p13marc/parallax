@@ -1230,6 +1230,14 @@ impl PipelineHandle {
     /// [`query_seekable`](Self::query_seekable) first to know in advance.
     /// Watch the bus for [`MessageKind::SeekDone`](crate::pipeline::bus::MessageKind::SeekDone) to learn when the flush
     /// sequence has run.
+    ///
+    /// **While paused**, a seek lands without a resume: the sinks discard
+    /// what they hold until its flush arrives, so that an element parked on
+    /// a full link can read the seek (#531). If no flush comes back,
+    /// because an element on the way refuses the seek or passes it on as
+    /// one that does not flush, what the sinks discarded before that element
+    /// answered is gone. That is at most the backlog in the links in front
+    /// of it, and playback resumes that much further on.
     pub async fn seek(&self, seek: SeekEvent) -> bool {
         self.dispatch_seek(seek)
     }
