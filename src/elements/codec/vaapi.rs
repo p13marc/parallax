@@ -23,7 +23,6 @@
 
 use std::collections::VecDeque;
 
-use cros_codecs::DecodedFormat;
 use cros_codecs::Resolution;
 use cros_codecs::backend::vaapi::decoder::VaapiDecodedHandle;
 use cros_codecs::decoder::stateless::h264::H264;
@@ -39,7 +38,7 @@ use crate::error::{Error, Result};
 use crate::event::Event;
 use crate::format::{PixelFormat, PlaneLayout};
 use crate::gpu::Codec;
-use crate::gpu::vaapi::{VaDisplay, VaFrame, VaFramePool};
+use crate::gpu::vaapi::{VaDisplay, VaFrame, VaFrameFormat, VaFramePool};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 
@@ -208,8 +207,23 @@ pub struct VaapiDecoder {
     refusals: u32,
     /// Whether the end-of-stream drain has already been asked for this cycle.
     eos_drained: bool,
-    /// Geometry of the last emitted frame; a change resets the arena.
-    last_dims: Option<(u32, u32)>,
+    /// Bits per sample the newest VP9 keyframe declared; 8 for the other
+    /// codecs, whose 8-bit profiles are the only ones the crate decodes.
+    ///
+    /// Read from the bitstream because the decoder cannot say: its
+    /// `stream_info` reports `NV12` whatever the stream is. A keyframe that
+    /// changes the depth also changes the decoder's negotiation (profile and
+    /// depth are part of it), so it is the unit in flight when
+    /// `FormatChanged` arrives, and [`resize_pool`](Self::resize_pool) reads
+    /// the depth it left here.
+    stream_depth: u8,
+    /// Whether the display decodes 10-bit VP9 (Profile 2) into P010; false
+    /// for the other codecs. A GPU that decodes VP9 Profile 0 alone still
+    /// opens a VP9 decoder.
+    ten_bit: bool,
+    /// Geometry and format of the last emitted frame; a change resets the
+    /// arena.
+    last_shape: Option<(u32, u32, PixelFormat)>,
     /// What the downstream link negotiated, once the executor has said.
     negotiated: Option<crate::memory::MemoryType>,
     clip: SegmentClip,
@@ -255,6 +269,21 @@ impl VaapiDecoder {
             )
         })?;
         Self::with_display(&display, codec)
+    }
+
+    /// Whether this decoder decodes a stream `bit_depth` bits a sample deep.
+    ///
+    /// Eight always. Ten for VP9 where the GPU decodes Profile 2, into P010
+    /// (#201). A GPU that decodes VP9 Profile 0 alone opens a VP9 decoder all
+    /// the same, and a 10-bit stream then fails at its first keyframe, so a
+    /// caller that knows the stream is deep asks this before choosing the
+    /// GPU over software.
+    pub fn decodes_bit_depth(&self, bit_depth: u8) -> bool {
+        match bit_depth {
+            8 => true,
+            10 => self.ten_bit,
+            _ => false,
+        }
     }
 
     /// Build a decoder on an already-open display.
@@ -335,14 +364,20 @@ impl VaapiDecoder {
         Ok(Self {
             decoder,
             codec,
-            pool: VaFramePool::new(Resolution::from((0, 0)), Resolution::from((0, 0))),
+            pool: VaFramePool::new(
+                Resolution::from((0, 0)),
+                Resolution::from((0, 0)),
+                VaFrameFormat::Nv12,
+            ),
             output: OutputArena::new(defaults::VIDEO_DECODER_SLOT_COUNT),
             pending_meta: InFlight::new(MAX_PENDING_METADATA),
             ready: VecDeque::new(),
             pending_input: VecDeque::new(),
             refusals: 0,
             eos_drained: false,
-            last_dims: None,
+            stream_depth: 8,
+            ten_bit: codec == Codec::Vp9 && display.decodes_ten_bit(codec),
+            last_shape: None,
             negotiated: None,
             clip: SegmentClip::default(),
             frames_out: 0,
@@ -355,31 +390,26 @@ impl VaapiDecoder {
         let Some(info) = self.decoder.stream_info() else {
             return Ok(());
         };
-        // `VaFrame` allocates NV12 and nothing else, so a stream the decoder
-        // wants to render in another format must stop here rather than have
-        // the driver write P010 into buffers sized for 8-bit. The driver now
-        // advertises VP9 Profile2 and HEVC Main10, so this is reachable, not
-        // defensive.
-        if info.format != DecodedFormat::NV12 {
-            return Err(Error::Element(format!(
-                "vaapi: the stream decodes to {:?}, and this element only allocates NV12 \
-                 frames — 10-bit hardware decode is not implemented (falls back to software \
-                 where one exists)",
-                info.format
-            )));
-        }
+        // The frames are ours, so their format is ours to choose — and the
+        // decoder's `info.format` is no guide, since it says `NV12` for every
+        // stream. A 10-bit VP9 keyframe asks for P010 (#201); the driver
+        // renders whatever the surface it is handed holds.
+        let format = VaFrameFormat::for_bit_depth(self.stream_depth)
+            .filter(|_| self.decodes_bit_depth(self.stream_depth))
+            .ok_or_else(|| self.depth_refused())?;
         let coded = info.coded_resolution;
         let visible = info.display_resolution;
-        if self.pool.geometry() != (coded, visible) {
+        if self.pool.geometry() != (coded, visible) || self.pool.format() != format {
             tracing::debug!(
-                "vaapi: stream is {}x{} (coded {}x{}), {} reference frames",
+                "vaapi: stream is {}x{} (coded {}x{}) {:?}, {} reference frames",
                 visible.width,
                 visible.height,
                 coded.width,
                 coded.height,
+                format,
                 info.min_num_frames
             );
-            self.pool.reset(coded, visible);
+            self.pool.reset(coded, visible, format);
             self.output.reset();
         }
         self.pool.reserve(info.min_num_frames + PIPELINE_FRAMES)
@@ -405,18 +435,36 @@ impl VaapiDecoder {
 
     /// Add the one cause a bare driver error will not name itself.
     ///
-    /// This element allocates 8-bit NV12 frames and nothing else, so a 10-bit
-    /// stream (VP9 Profile2, HEVC Main10 — both of which this driver
-    /// advertises) fails inside `decode` with the driver's bare "invalid
-    /// parameter": it was handed surfaces of the wrong format. The decoder's
-    /// own `stream_info` is no help — it reports `NV12` regardless — so the
-    /// bit depth cannot be *detected* here, only offered as the likely cause
-    /// it is.
+    /// This element allocates 4:2:0 frames — NV12, and P010 for a 10-bit VP9
+    /// stream, whose depth it reads from the keyframe itself — so a stream it
+    /// cannot read the shape of (H.264 High 10, VP9's 4:2:2 and 4:4:4
+    /// profiles 1 and 3) fails inside `decode` with the driver's bare
+    /// "invalid parameter": it was handed surfaces of the wrong format. The
+    /// decoder's own `stream_info` is no help — it reports `NV12` regardless
+    /// — so that cause can only be offered as the likely one it is.
     fn explain(&self, e: Error) -> Error {
+        if !self.decodes_bit_depth(self.stream_depth) {
+            return Error::Element(format!("{} ({e})", self.depth_refused()));
+        }
         Error::Element(format!(
-            "{e}. If the stream is 10-bit (VP9 Profile2, HEVC Main10), that is why: \
-             this element allocates 8-bit NV12 frames only"
+            "{e}. If the stream is not 8-bit 4:2:0 (H.264 High 10, VP9 profiles 1 and \
+             3), that is why: this element allocates 4:2:0 frames, 10-bit only for VP9"
         ))
+    }
+
+    /// The error for a stream deeper than this decoder decodes.
+    fn depth_refused(&self) -> Error {
+        Error::Element(if self.stream_depth == 10 && self.codec == Codec::Vp9 {
+            "vaapi: the stream is 10-bit VP9 (Profile 2), which this GPU does not decode \
+             — decode it in software"
+                .to_string()
+        } else {
+            format!(
+                "vaapi: the stream is {}-bit, and this element allocates 8-bit NV12 and \
+                 10-bit P010 frames only — decode it in software",
+                self.stream_depth
+            )
+        })
     }
 
     /// Push queued access units into the decoder until it stops taking them.
@@ -435,8 +483,15 @@ impl VaapiDecoder {
 
             // Borrow-splitting: the allocation closure needs the pool while
             // `decoder` is mutably borrowed, so they must be distinct fields.
-            let (decoder, pool) = (&mut self.decoder, &mut self.pool);
+            let (decoder, pool, depth) =
+                (&mut self.decoder, &mut self.pool, &mut self.stream_depth);
+            let codec = self.codec;
             let outcome = drive_input(&mut self.pending_input, &mut self.refusals, |data, pts| {
+                if codec == Codec::Vp9
+                    && let Some(header) = crate::codec::vpx::Vp9KeyframeHeader::parse(data)
+                {
+                    *depth = header.bit_depth;
+                }
                 let mut alloc = || pool.acquire();
                 decoder.decode(pts, data, &mut alloc)
             })
@@ -474,18 +529,20 @@ impl VaapiDecoder {
         let frame = handle.video_frame();
         let visible = handle.display_resolution();
         let (w, h) = (visible.width, visible.height);
+        let format = frame.format().pixel_format();
 
-        if self.last_dims != Some((w, h)) {
+        // A depth change at the same size changes the slot size too.
+        if self.last_shape != Some((w, h, format)) {
             self.output.reset();
-            self.last_dims = Some((w, h));
+            self.last_shape = Some((w, h, format));
         }
 
-        let packed = PlaneLayout::packed(PixelFormat::Nv12, w, h);
-        let total = packed.required_len(PixelFormat::Nv12, w, h);
+        let packed = PlaneLayout::packed(format, w, h);
+        let total = packed.required_len(format, w, h);
         let mut slot = self.output.acquire(total, "vaapidecoder")?;
 
         let dst = &mut slot.data_mut()[..total];
-        for (plane, out) in packed.resolved(PixelFormat::Nv12, w, h).enumerate() {
+        for (plane, out) in packed.resolved(format, w, h).enumerate() {
             frame.read_plane(
                 plane,
                 &mut dst[out.offset..],
@@ -498,7 +555,7 @@ impl VaapiDecoder {
         let mut metadata = self.claim_meta_for(handle.timestamp());
         metadata.pts = ClockTime::from_nanos(handle.timestamp());
         metadata.sequence = self.frames_out;
-        metadata.set_video_dims(w, h, PixelFormat::Nv12);
+        metadata.set_video_dims(w, h, format);
         self.frames_out += 1;
 
         Ok(Buffer::new(MemoryHandle::with_len(slot, total), metadata))
@@ -525,6 +582,18 @@ impl VaapiDecoder {
         let frame = handle.video_frame();
         let visible = handle.display_resolution();
         let (w, h) = (visible.width, visible.height);
+        // Nothing imports a P010 dma-buf: the presenter draws 8-bit NV12 and
+        // I420, so a link negotiated as `DmaBuf` was negotiated for NV12, and
+        // a 10-bit frame sent down it would be drawn as garbage. A 10-bit
+        // stream needs the readback, onto a link a converter can take.
+        if frame.format() != VaFrameFormat::Nv12 {
+            return Err(Error::Element(format!(
+                "vaapi: the stream is 10-bit ({:?}), and the link downstream takes \
+                 dma-bufs, which nothing imports at that depth — link the decoder to a \
+                 videoconvert, which reads its frames from memory",
+                frame.format()
+            )));
+        }
 
         let fd = frame
             .dmabuf()
@@ -709,20 +778,34 @@ impl Transform for VaapiDecoder {
             CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, MemoryLayout,
             VideoFormatCaps,
         };
-        ElementMediaCaps::new(vec![FormatMemoryCap::new(
+        let raw = |pixel_format| {
             FormatCaps::VideoRaw(VideoFormatCaps {
                 width: CapsValue::Any,
                 height: CapsValue::Any,
-                pixel_format: CapsValue::Fixed(PixelFormat::Nv12),
+                pixel_format: CapsValue::Fixed(pixel_format),
                 framerate: CapsValue::Any,
                 layout: MemoryLayout::NONE,
-            }),
-            // DmaBuf first: the frames already *are* dma-bufs, so a sink
-            // that can import one costs nothing at all, while Cpu costs a
-            // de-tiling copy. A consumer that cannot import simply does not
-            // list DmaBuf and gets the copy.
+            })
+        };
+        // DmaBuf first: the frames already *are* dma-bufs, so a sink that can
+        // import one costs nothing at all, while Cpu costs a de-tiling copy.
+        // A consumer that cannot import simply does not list DmaBuf and gets
+        // the copy.
+        let mut caps = vec![FormatMemoryCap::new(
+            raw(PixelFormat::Nv12),
             MemoryCaps::dmabuf_preferred(),
-        )])
+        )];
+        // A 10-bit VP9 stream decodes to P010 (#201) where the GPU decodes
+        // Profile 2, and leaves through the readback only: nothing imports a
+        // 10-bit dma-buf. No other codec here has a deeper profile the crate
+        // decodes.
+        if self.decodes_bit_depth(10) {
+            caps.push(FormatMemoryCap::new(
+                raw(PixelFormat::P010),
+                MemoryCaps::cpu_only(),
+            ));
+        }
+        ElementMediaCaps::new(caps)
     }
 
     fn name(&self) -> &str {

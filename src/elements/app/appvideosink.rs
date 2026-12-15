@@ -841,16 +841,20 @@ mod tests {
         assert!(!rendered.contains("I420"), "{rendered}");
     }
 
-    /// What the host does not draw is refused by name, not drawn as noise.
+    /// What the host does not draw is refused by name, not drawn as noise:
+    /// the frame's own format decides, so a 10-bit frame on a link negotiated
+    /// for NV12 (a VA-API P010 readback, #201) is refused too.
     #[test]
     fn a_frame_the_host_cannot_draw_is_refused() {
         let sink = AppVideoSink::new();
         for format in [PixelFormat::I420, PixelFormat::Nv12, PixelFormat::Bgra] {
             sink.drawable(format).unwrap();
         }
-        let err = sink.drawable(PixelFormat::I420_10Le).unwrap_err();
-        assert!(err.to_string().contains("I420_10Le"), "{err}");
-        assert!(err.to_string().contains("convert"), "{err}");
+        for format in [PixelFormat::I420_10Le, PixelFormat::P010] {
+            let err = sink.drawable(format).unwrap_err();
+            assert!(err.to_string().contains(&format!("{format:?}")), "{err}");
+            assert!(err.to_string().contains("convert"), "{err}");
+        }
     }
 
     #[test]

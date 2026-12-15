@@ -935,15 +935,18 @@ enum AudioDec {
     Flac(AudioDecoderElement<FlacDecoder>),
 }
 
-/// The hardware decoder for `codec`, if this machine offers one.
+/// The hardware decoder for `codec` at `bit_depth`, if this machine offers
+/// one.
 ///
 /// Every failure is a reason to use software, not a reason to stop: no DRM
 /// node, no driver, or — commonly — a driver built without the codec the
-/// backend needs to initialise.
+/// backend needs to initialise, or without the profile a deep stream needs
+/// (VP9 Profile 2 on a GPU that decodes Profile 0 alone).
 fn hw_decoder(
     mode: HwDec,
     codec: parallax::gpu::Codec,
     label: &str,
+    bit_depth: u8,
     chosen: &mut String,
 ) -> Option<parallax::elements::VaapiDecoder> {
     if mode == HwDec::Off {
@@ -951,6 +954,11 @@ fn hw_decoder(
         return None;
     }
     match parallax::elements::VaapiDecoder::open(codec) {
+        Ok(dec) if !dec.decodes_bit_depth(bit_depth) => {
+            tracing::warn!("{label}: software decode (VA-API does not decode {bit_depth}-bit)");
+            *chosen = format!("{label} · software (VA-API does not decode {bit_depth}-bit)");
+            None
+        }
         Ok(dec) => {
             tracing::info!("{label}: decoding on the GPU video engine");
             *chosen = format!("{label} · VA-API");
@@ -1299,6 +1307,7 @@ impl Engine {
             .as_ref()
             .expect("probe guarantees a video track");
         let height = video.height;
+        let depth = video.bit_depth.unwrap_or(8);
         let mut decoder = String::new();
         let dec = match &video.codec {
             VideoCodecKind::H264 => {
@@ -1306,6 +1315,7 @@ impl Engine {
                     opts.hwdec,
                     parallax::gpu::Codec::H264,
                     "H.264",
+                    depth,
                     &mut decoder,
                 ) {
                     Some(hw) => pipeline.add_transform("decode", hw),
@@ -1313,22 +1323,28 @@ impl Engine {
                 }
             }
             VideoCodecKind::Vp8 => {
-                match hw_decoder(opts.hwdec, parallax::gpu::Codec::Vp8, "VP8", &mut decoder) {
+                match hw_decoder(
+                    opts.hwdec,
+                    parallax::gpu::Codec::Vp8,
+                    "VP8",
+                    depth,
+                    &mut decoder,
+                ) {
                     Some(hw) => pipeline.add_transform("decode", hw),
                     None => pipeline.add_transform("decode", VpxDecoder::vp8()?),
                 }
             }
             VideoCodecKind::Vp9 => {
-                // The VA-API decoder allocates 8-bit NV12 frames and refuses
-                // a deeper stream once it is running (#201), so a VP9 track
-                // known to be deeper is libvpx's, which decodes it.
-                let hw = if video.bit_depth.is_some_and(|bits| bits > 8) {
-                    decoder = "VP9 · software (VA-API decodes 8 bits)".into();
-                    None
-                } else {
-                    hw_decoder(opts.hwdec, parallax::gpu::Codec::Vp9, "VP9", &mut decoder)
-                };
-                match hw {
+                // Either depth, where the GPU decodes it: VA-API decodes a
+                // 10-bit VP9 into P010 (#201), and the conversion below takes
+                // it to 8 bits like libvpx's.
+                match hw_decoder(
+                    opts.hwdec,
+                    parallax::gpu::Codec::Vp9,
+                    "VP9",
+                    depth,
+                    &mut decoder,
+                ) {
                     Some(hw) => pipeline.add_transform("decode", hw),
                     None => pipeline.add_transform("decode", VpxDecoder::vp9()?),
                 }
@@ -1352,9 +1368,11 @@ impl Engine {
         // is all a 10-bit encode can be. An 8-bit picture goes straight on,
         // still in the decoder's own memory. dav1d and libvpx hand the depth
         // on (a VP9 track's comes from its first keyframe when the container
-        // says nothing, and a deep one is never given to VA-API, above);
-        // H.264 decodes 8 bits or refuses, so a container that says 10 about
-        // it buys a copy and nothing else.
+        // says nothing), and so does VA-API for VP9 — as P010, read back from
+        // the GPU because nothing imports a 10-bit dma-buf, which the link to
+        // the converter (memory only) is what decides; H.264 decodes 8 bits
+        // or refuses, so a container that says 10 about it buys a copy and
+        // nothing else.
         let deep = match video.codec {
             VideoCodecKind::Av1 | VideoCodecKind::Vp9 => video.bit_depth.filter(|&bits| bits > 8),
             _ => None,
@@ -1736,15 +1754,18 @@ mod tests {
 
     /// A 10-bit VP9 WebM plays the same way: WebM states the depth nowhere
     /// but in the first keyframe, which the demuxer reads for it. Played
-    /// where libvpx decodes high bit depth (Ubuntu's, so CI's); elsewhere
-    /// the graph is still checked.
+    /// where something decodes it — VA-API on a GPU with VP9 Profile 2
+    /// (#201), else a libvpx built with high bit depth (Ubuntu's, so CI's);
+    /// elsewhere the graph is still checked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_ten_bit_vp9_file_reaches_the_display_as_eight_bit_planes() {
-        let play = parallax::elements::VpxDecoder::decodes_high_bit_depth();
-        reaches_the_display_as_eight_bit_planes("tiny_vp9_10bit.webm", play).await;
+        let software = parallax::elements::VpxDecoder::decodes_high_bit_depth();
+        reaches_the_display_as_eight_bit_planes("tiny_vp9_10bit.webm", software).await;
     }
 
-    async fn reaches_the_display_as_eight_bit_planes(fixture: &str, play: bool) {
+    /// `software` says whether the software decoder can decode the file; a
+    /// graph that chose VA-API plays it regardless.
+    async fn reaches_the_display_as_eight_bit_planes(fixture: &str, software: bool) {
         use parallax::format::PixelFormat;
         use parallax_iced::DEFAULT_MAX_LATENESS;
 
@@ -1756,8 +1777,8 @@ mod tests {
             probed.description.video.as_ref().unwrap().bit_depth,
             Some(10)
         );
-        // Hardware decode allowed: a deep track must still not be handed to
-        // VA-API, which decodes 8 bits.
+        // Hardware decode allowed: where VA-API takes the track, its P010
+        // readback goes through the same conversion as a software decode.
         let options = Options {
             hwdec: HwDec::Auto,
             audio: false,
@@ -1766,8 +1787,7 @@ mod tests {
         };
         let engine = Engine::build(probed, &options).expect("the pipeline builds");
         assert!(engine.decoder.contains("10-bit"), "{}", engine.decoder);
-        assert!(!engine.decoder.contains(" · VA-API"), "{}", engine.decoder);
-        if !play {
+        if !(software || engine.decoder.contains(" · VA-API")) {
             engine.teardown().await;
             return;
         }

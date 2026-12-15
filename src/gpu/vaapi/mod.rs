@@ -39,7 +39,7 @@ use std::sync::Arc;
 use cros_codecs::libva;
 
 mod frame;
-pub use frame::{VaFrame, VaFrameDescriptor, VaFramePool};
+pub use frame::{VaFrame, VaFrameDescriptor, VaFrameFormat, VaFramePool};
 
 use super::Codec;
 
@@ -137,6 +137,42 @@ impl VaDisplay {
                 )
                 .is_ok()
         })
+    }
+
+    /// Whether this display decodes a 10-bit stream of `codec` into 10-bit
+    /// (`YUV420_10`, P010) surfaces.
+    ///
+    /// [`supports_decode`](Self::supports_decode) takes any of a codec's
+    /// profiles, so a GPU that decodes VP9 Profile 0 alone says yes to VP9.
+    /// A 10-bit stream needs a profile of its own (VP9 Profile 2, HEVC
+    /// Main10; AV1 Main carries both depths), asked here by creating the
+    /// 10-bit config, as [`decode_config_works`](Self::decode_config_works)
+    /// does for 8 bits. H.264 and VP8 answer no.
+    pub fn decodes_ten_bit(&self, codec: Codec) -> bool {
+        use libva::VAProfile::*;
+        let profile = match codec {
+            Codec::Vp9 => VAProfileVP9Profile2,
+            Codec::H265 => VAProfileHEVCMain10,
+            Codec::Av1 => VAProfileAV1Profile0,
+            Codec::H264 | Codec::Vp8 => return false,
+        };
+        let vld = libva::VAEntrypoint::VAEntrypointVLD;
+        self.profiles.contains(&profile)
+            && self
+                .display
+                .query_config_entrypoints(profile)
+                .is_ok_and(|e| e.contains(&vld))
+            && self
+                .display
+                .create_config(
+                    vec![libva::VAConfigAttrib {
+                        type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
+                        value: libva::VA_RT_FORMAT_YUV420_10,
+                    }],
+                    profile,
+                    vld,
+                )
+                .is_ok()
     }
 
     /// Whether `cros-codecs` can initialise a decoder backend on this display

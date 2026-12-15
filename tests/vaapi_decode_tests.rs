@@ -11,9 +11,16 @@
 use parallax::element::{Demuxer, DemuxerProduce, Transform};
 use parallax::elements::VaapiDecoder;
 use parallax::elements::demux::MkvDemux;
+use parallax::format::PixelFormat;
 use std::io::Cursor;
 
 const VP9_OPUS_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp9_opus.webm");
+/// Ten frames of one flat colour, 10-bit 4:2:0 lossless (VP9 Profile 2),
+/// 64x64 like `VP9_OPUS_WEBM` (`fixtures/make_vp9_10bit.sh`).
+const VP9_10BIT_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp9_10bit.webm");
+/// Three 196x118 frames of a pattern, 10-bit lossless: every sample is
+/// [`pattern`]'s, so the decode can be checked without a second decoder.
+const VP9_10BIT_PATTERN_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp9_10bit_pattern.webm");
 #[cfg(feature = "h264")]
 const H264_AAC_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_aac.mkv");
 #[cfg(feature = "vpx")]
@@ -26,6 +33,7 @@ const HEVC_MP4: &[u8] = include_bytes!("fixtures/tiny_hevc.mp4");
 struct Frame {
     pts_ms: u64,
     dims: (u32, u32),
+    format: PixelFormat,
     bytes: Vec<u8>,
 }
 
@@ -34,30 +42,40 @@ struct Frame {
 /// The decoder hands over at most one buffer per call, so one that has
 /// several frames ready gives them up across later calls — and whatever is
 /// still held at the end comes out of `flush`, all at once.
-fn drive(mut dec: impl Transform, webm: &[u8]) -> Vec<Frame> {
-    let mut demux = MkvDemux::new(Cursor::new(webm.to_vec()))
-        .expect("fixture parses")
-        .video_only();
+fn drive(dec: impl Transform, webm: &[u8]) -> Vec<Frame> {
+    drive_all(dec, &[webm])
+}
+
+/// [`drive`] over several files fed to one decoder back to back, as one
+/// stream whose format changes at each file's first keyframe.
+fn drive_all(mut dec: impl Transform, files: &[&[u8]]) -> Vec<Frame> {
     let mut frames = Vec::new();
     let push = |out: parallax::buffer::Buffer, frames: &mut Vec<Frame>| {
-        let dims = out.metadata().video_dims().map(|d| (d.0, d.1)).unwrap();
+        let (w, h) = out.metadata().video_dims().unwrap();
+        let format = out.metadata().video_pixel_format().unwrap();
         frames.push(Frame {
             pts_ms: out.metadata().pts.nanos() / 1_000_000,
-            dims,
+            dims: (w, h),
+            format,
             bytes: out.as_bytes().to_vec(),
         });
     };
-    loop {
-        match demux.produce().expect("demux") {
-            DemuxerProduce::Routed(routed) => {
-                for (_, buf) in routed {
-                    if let Some(out) = dec.transform(buf).expect("decode").into_single() {
-                        push(out, &mut frames);
+    for webm in files {
+        let mut demux = MkvDemux::new(Cursor::new(webm.to_vec()))
+            .expect("fixture parses")
+            .video_only();
+        loop {
+            match demux.produce().expect("demux") {
+                DemuxerProduce::Routed(routed) => {
+                    for (_, buf) in routed {
+                        if let Some(out) = dec.transform(buf).expect("decode").into_single() {
+                            push(out, &mut frames);
+                        }
                     }
                 }
+                DemuxerProduce::Eos => break,
+                other => panic!("unexpected {other:?}"),
             }
-            DemuxerProduce::Eos => break,
-            other => panic!("unexpected {other:?}"),
         }
     }
     for out in dec.flush().expect("flush") {
@@ -76,6 +94,17 @@ fn vp9_hw() -> Option<VaapiDecoder> {
             None
         }
     }
+}
+
+/// A VA-API VP9 decoder that decodes 10 bits (Profile 2), or a skip: many
+/// GPUs decode VP9 Profile 0 alone.
+fn vp9_ten_bit_hw() -> Option<VaapiDecoder> {
+    let dec = vp9_hw()?;
+    if !dec.decodes_bit_depth(10) {
+        eprintln!("skipping: this GPU decodes VP9 Profile 0 but not Profile 2");
+        return None;
+    }
+    Some(dec)
 }
 
 #[test]
@@ -153,6 +182,131 @@ fn hardware_decode_is_bit_exact_with_software() {
         VP9_OPUS_WEBM,
     );
     assert_bit_exact(&hw, &sw);
+}
+
+/// The sample `make_vp9_10bit.sh` wrote at `(x, y)` of `plane` (0 luma,
+/// 1 U, 2 V) in frame `n` of `VP9_10BIT_PATTERN_WEBM`.
+fn pattern(n: usize, plane: usize, x: usize, y: usize) -> u16 {
+    let v = match plane {
+        0 => x * 5 + y * 3 + n * 64,
+        1 => x * 11 + y * 2 + n * 32 + 100,
+        _ => x * 3 + y * 13 + n * 16 + 900,
+    };
+    (v % 1024) as u16
+}
+
+/// A 10-bit VP9 stream (Profile 2) decodes on the video engine into P010
+/// frames (#201): the element reads the depth from the keyframe, since the
+/// decoder reports `NV12` for every stream, and hands the driver surfaces
+/// that hold ten bits.
+///
+/// Every sample is checked against the lossless source, at a size off every
+/// grid (coded 200x120, four tiles across a P010 row), so a pitch, a
+/// de-tiling, a crop or a chroma-interleave mistake moves samples and shows.
+/// No software reference is needed, which matters: CI has no GPU, and a
+/// libvpx without high bit depth (this machine's) cannot decode the file.
+#[test]
+fn ten_bit_vp9_decodes_to_p010_on_hardware() {
+    let Some(dec) = vp9_ten_bit_hw() else { return };
+    let frames = drive(dec, VP9_10BIT_PATTERN_WEBM);
+
+    let (w, h) = (196, 118);
+    let (cw, ch) = (w / 2, h / 2);
+    assert_eq!(frames.len(), 3, "all 3 frames decoded");
+    for (n, f) in frames.iter().enumerate() {
+        assert_eq!(f.dims, (w as u32, h as u32));
+        assert_eq!(f.format, PixelFormat::P010, "frame {n}");
+        assert_eq!(f.bytes.len(), (w * h + cw * ch * 2) * 2, "packed P010");
+        // P010 keeps the ten bits at the top of each little-endian u16.
+        let samples: Vec<u16> = f
+            .bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_le_bytes(b))
+            .collect();
+        let (luma, chroma) = samples.split_at(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(
+                    luma[y * w + x],
+                    pattern(n, 0, x, y) << 6,
+                    "frame {n}: Y({x},{y})"
+                );
+            }
+        }
+        for y in 0..ch {
+            for x in 0..cw {
+                let at = (y * cw + x) * 2;
+                assert_eq!(
+                    chroma[at],
+                    pattern(n, 1, x, y) << 6,
+                    "frame {n}: U({x},{y})"
+                );
+                assert_eq!(
+                    chroma[at + 1],
+                    pattern(n, 2, x, y) << 6,
+                    "frame {n}: V({x},{y})"
+                );
+            }
+        }
+    }
+}
+
+/// P010 leaves through the readback only, so the caps offer it to CPU memory
+/// alone, and only where the GPU decodes VP9 Profile 2: a consumer that takes
+/// P010 as a dma-buf never negotiates with the decoder, one that takes it in
+/// CPU memory does exactly when the decoder can produce it, and NV12 is still
+/// offered as a dma-buf.
+#[test]
+fn p010_is_offered_to_cpu_memory_only() {
+    use parallax::format::{
+        CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, MemoryLayout,
+        VideoFormatCaps,
+    };
+    let Some(dec) = vp9_hw() else { return };
+    let wants = |pixel_format, memory| {
+        ElementMediaCaps::new(vec![FormatMemoryCap::new(
+            FormatCaps::VideoRaw(VideoFormatCaps {
+                width: CapsValue::Any,
+                height: CapsValue::Any,
+                pixel_format: CapsValue::Fixed(pixel_format),
+                framerate: CapsValue::Any,
+                layout: MemoryLayout::NONE,
+            }),
+            memory,
+        )])
+    };
+    let caps = dec.output_media_caps();
+    assert!(!caps.intersects(&wants(PixelFormat::P010, MemoryCaps::dmabuf_only())));
+    assert_eq!(
+        caps.intersects(&wants(PixelFormat::P010, MemoryCaps::cpu_only())),
+        dec.decodes_bit_depth(10)
+    );
+    assert!(caps.intersects(&wants(PixelFormat::Nv12, MemoryCaps::dmabuf_only())));
+}
+
+/// The depth may change mid-stream at a keyframe, at the same size: the
+/// frames that follow are allocated, and read back, at the new depth.
+#[test]
+fn the_depth_follows_the_keyframe() {
+    let Some(dec) = vp9_ten_bit_hw() else { return };
+    let frames = drive_all(dec, &[VP9_OPUS_WEBM, VP9_10BIT_WEBM, VP9_OPUS_WEBM]);
+
+    let formats: Vec<PixelFormat> = frames.iter().map(|f| f.format).collect();
+    let expected: Vec<PixelFormat> = [PixelFormat::Nv12; 10]
+        .into_iter()
+        .chain([PixelFormat::P010; 10])
+        .chain([PixelFormat::Nv12; 10])
+        .collect();
+    assert_eq!(formats, expected);
+    for f in &frames {
+        let bytes = match f.format {
+            PixelFormat::P010 => 64 * 64 * 3,
+            _ => 64 * 64 * 3 / 2,
+        };
+        assert_eq!(f.bytes.len(), bytes);
+    }
 }
 
 /// VP8, the third codec this driver decodes.

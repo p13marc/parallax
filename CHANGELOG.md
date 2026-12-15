@@ -311,6 +311,35 @@ or flushed, and its sinks hear `Aborted`, as a sink in a task does.
   its playlist time, which is the time yt-dlp counts chapters in (checked:
   678.25 s of segments for a 678 s video). A broadcast has none.
 
+### Added: 10-bit VP9 decodes on the GPU (#201)
+
+`VaapiDecoder` decodes VP9 Profile 2 at 10 bits into P010 frames. Before,
+it allocated 8-bit NV12 frames whatever the stream, and the driver refused
+a deep stream at its first frame. The decoder library reports `NV12` for
+every stream, so the element reads the depth from each keyframe and
+allocates frames to match (`VaFrameFormat`, chosen per stream in the frame
+pool). A depth change at a keyframe is followed, at the same size too. P010
+is NV12 at two bytes a sample, and the driver tiles it the same way, so the
+readback that de-tiles is unchanged. The frames go out packed through the
+readback (`PixelFormat::P010`), and `VideoConvert` takes them to 8 bits.
+They never go out as a dma-buf: nothing imports a 10-bit one, so the caps
+offer P010 to CPU memory only (and only where the GPU decodes Profile 2),
+and a P010 frame on a link negotiated for NV12 dma-bufs is an error that
+names the fix. Twelve bits is refused by name.
+
+Many GPUs decode VP9 Profile 0 alone, and a VP9 decoder opens on them all
+the same. `VaapiDecoder::decodes_bit_depth` says whether this one decodes a
+stream's depth (`VaDisplay::decodes_ten_bit` is the probe: it creates the
+10-bit config), and a 10-bit keyframe it does not decode is an error that
+says so. The player asks before giving a 10-bit VP9 track to VA-API, keeps
+libvpx otherwise, and converts the P010 to 8 bits for the display as it does
+a software decode. Measured on Comet Lake (iHD): every sample of a 10-bit
+lossless test pattern comes back exact.
+
+`VaFrame::new` and `VaFramePool::{new, reset}` take the format. The frame
+answers the `VideoFrame` trait's plane questions itself; the trait's
+defaults panic on a P010 fourcc.
+
 ### Added: a stream is called what its service calls it
 
 The Twitch and YouTube resolvers fetched a stream's title and the player

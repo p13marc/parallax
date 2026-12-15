@@ -68,8 +68,72 @@ use cros_codecs::{Fourcc, Resolution};
 use crate::error::{Error, Result};
 use crate::memory::I915_FORMAT_MOD_Y_TILED;
 
-/// `DRM_FORMAT_NV12`, as a fourcc.
-const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+/// What a frame holds: 8-bit NV12, or its 10-bit twin P010.
+///
+/// P010 is NV12's shape with two bytes a sample — a luma plane, then
+/// interleaved chroma — each sample's ten bits in the *high* bits of its
+/// little-endian `u16`. The driver renders it Y-tiled exactly as it does
+/// NV12: tiling is in bytes, so the only change is a pitch twice as wide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaFrameFormat {
+    /// 8-bit 4:2:0, two planes.
+    Nv12,
+    /// 10-bit 4:2:0, two planes, two bytes a sample.
+    P010,
+}
+
+impl VaFrameFormat {
+    /// The format for samples of `bit_depth` bits, if a frame can hold them.
+    pub fn for_bit_depth(bit_depth: u8) -> Option<Self> {
+        match bit_depth {
+            8 => Some(Self::Nv12),
+            10 => Some(Self::P010),
+            _ => None,
+        }
+    }
+
+    /// Bytes a sample occupies.
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::Nv12 => 1,
+            Self::P010 => 2,
+        }
+    }
+
+    /// The pipeline's name for what [`VaFrame::read_plane`] hands out.
+    pub fn pixel_format(self) -> crate::format::PixelFormat {
+        match self {
+            Self::Nv12 => crate::format::PixelFormat::Nv12,
+            Self::P010 => crate::format::PixelFormat::P010,
+        }
+    }
+
+    fn fourcc_bytes(self) -> &'static [u8; 4] {
+        match self {
+            Self::Nv12 => b"NV12",
+            Self::P010 => b"P010",
+        }
+    }
+
+    /// The DRM fourcc, which for these two is the same four letters.
+    fn drm_format(self) -> u32 {
+        u32::from_le_bytes(*self.fourcc_bytes())
+    }
+
+    fn va_fourcc(self) -> u32 {
+        match self {
+            Self::Nv12 => libva::VA_FOURCC_NV12,
+            Self::P010 => libva::VA_FOURCC_P010,
+        }
+    }
+
+    fn va_rt_format(self) -> u32 {
+        match self {
+            Self::Nv12 => libva::VA_RT_FORMAT_YUV420,
+            Self::P010 => libva::VA_RT_FORMAT_YUV420_10,
+        }
+    }
+}
 
 /// An Intel Y-tile is 128 bytes wide...
 const TILE_WIDTH: usize = 128;
@@ -79,7 +143,7 @@ const TILE_HEIGHT: usize = 32;
 /// holding all [`TILE_HEIGHT`] of its rows before the next one starts.
 const TILE_COLUMN: usize = 16;
 
-/// A linear NV12 frame in memory this process owns, exposed to VA-API as a
+/// An NV12 or P010 frame in memory this process owns, exposed to VA-API as a
 /// dma-buf.
 ///
 /// Cheap to clone into the pipeline: the payload lives behind an `Arc`, so a
@@ -106,6 +170,7 @@ struct FrameMemory {
     len: usize,
     /// Coded (allocated) geometry, which is what the strides describe.
     coded: Resolution,
+    format: VaFrameFormat,
     /// Byte offset and row pitch of the luma and chroma planes.
     offsets: [usize; 2],
     pitches: [usize; 2],
@@ -148,15 +213,17 @@ pub struct VaFramePool {
     slots: Vec<Arc<FrameMemory>>,
     coded: Resolution,
     visible: Resolution,
+    format: VaFrameFormat,
 }
 
 impl VaFramePool {
-    /// An empty pool for frames of this geometry.
-    pub fn new(coded: Resolution, visible: Resolution) -> Self {
+    /// An empty pool for frames of this geometry and format.
+    pub fn new(coded: Resolution, visible: Resolution, format: VaFrameFormat) -> Self {
         Self {
             slots: Vec::new(),
             coded,
             visible,
+            format,
         }
     }
 
@@ -168,19 +235,20 @@ impl VaFramePool {
     pub fn reserve(&mut self, count: usize) -> Result<()> {
         while self.slots.len() < count {
             self.slots
-                .push(VaFrame::new(self.coded, self.visible)?.inner);
+                .push(VaFrame::new(self.coded, self.visible, self.format)?.inner);
         }
         Ok(())
     }
 
-    /// Drop every slot and re-target the pool at a new geometry.
+    /// Drop every slot and re-target the pool at a new geometry or format.
     ///
     /// In-flight frames keep their own allocation alive, so this is safe
     /// mid-stream — a resolution change simply stops reusing the old ones.
-    pub fn reset(&mut self, coded: Resolution, visible: Resolution) {
+    pub fn reset(&mut self, coded: Resolution, visible: Resolution, format: VaFrameFormat) {
         self.slots.clear();
         self.coded = coded;
         self.visible = visible;
+        self.format = format;
     }
 
     /// A frame nothing else is holding, or `None` when all are in flight.
@@ -218,15 +286,20 @@ impl VaFramePool {
     pub fn geometry(&self) -> (Resolution, Resolution) {
         (self.coded, self.visible)
     }
+
+    /// The format this pool allocates.
+    pub fn format(&self) -> VaFrameFormat {
+        self.format
+    }
 }
 
 impl VaFrame {
-    /// Allocate one NV12 frame at `coded` size, visible at `visible`.
+    /// Allocate one frame of `format` at `coded` size, visible at `visible`.
     ///
     /// The coded size is what the decoder renders into (macroblock-aligned);
     /// the visible size is what the stream actually shows. Keeping both is
     /// what lets the readback crop without a second copy.
-    pub fn new(coded: Resolution, visible: Resolution) -> Result<Self> {
+    pub fn new(coded: Resolution, visible: Resolution, format: VaFrameFormat) -> Result<Self> {
         if coded.width == 0 || coded.height == 0 {
             return Err(Error::Element(format!(
                 "vaapi: refusing to allocate a {}x{} frame — the pool is sized from the \
@@ -239,7 +312,7 @@ impl VaFrame {
         // so a buffer sized from the frame's own width is one the driver
         // writes past. Rows are rounded per plane too — a partial bottom tile
         // is still a whole tile in memory.
-        let pitch = (coded.width as usize).next_multiple_of(TILE_WIDTH);
+        let pitch = (coded.width as usize * format.bytes_per_sample()).next_multiple_of(TILE_WIDTH);
         let luma_rows = (coded.height as usize).next_multiple_of(TILE_HEIGHT);
         let chroma_rows = coded
             .height
@@ -276,6 +349,7 @@ impl VaFrame {
                 ptr: ptr as *mut u8,
                 len,
                 coded,
+                format,
                 offsets: [0, luma],
                 pitches: [pitch, pitch],
                 rows: [luma_rows, chroma_rows],
@@ -363,6 +437,11 @@ impl VaFrame {
         self.inner.coded
     }
 
+    /// What the frame holds.
+    pub fn format(&self) -> VaFrameFormat {
+        self.inner.format
+    }
+
     /// The allocation's DRM format modifier.
     ///
     /// Always [`I915_FORMAT_MOD_Y_TILED`]: whatever this module asks for,
@@ -448,6 +527,7 @@ pub struct VaFrameDescriptor {
     fd: OwnedFd,
     len: usize,
     coded: Resolution,
+    format: VaFrameFormat,
     offsets: [usize; 2],
     pitches: [usize; 2],
 }
@@ -458,7 +538,8 @@ impl libva::ExternalBufferDescriptor for VaFrameDescriptor {
 
     fn va_surface_attribute(&mut self) -> Self::DescriptorAttribute {
         // One object (the whole allocation) carrying one layer of two
-        // planes — the NV12 shape, described to the driver in its own terms.
+        // planes — the NV12/P010 shape, described to the driver in its own
+        // terms.
         let mut objects: [libva::VADRMPRIMESurfaceDescriptorObject; 4] = Default::default();
         objects[0] = libva::VADRMPRIMESurfaceDescriptorObject {
             fd: self.fd.as_raw_fd(),
@@ -468,7 +549,7 @@ impl libva::ExternalBufferDescriptor for VaFrameDescriptor {
 
         let mut layers: [libva::VADRMPRIMESurfaceDescriptorLayer; 4] = Default::default();
         layers[0] = libva::VADRMPRIMESurfaceDescriptorLayer {
-            drm_format: DRM_FORMAT_NV12,
+            drm_format: self.format.drm_format(),
             num_planes: 2,
             object_index: [0; 4],
             offset: [self.offsets[0] as u32, self.offsets[1] as u32, 0, 0],
@@ -476,7 +557,7 @@ impl libva::ExternalBufferDescriptor for VaFrameDescriptor {
         };
 
         libva::VADRMPRIMESurfaceDescriptor {
-            fourcc: libva::VA_FOURCC_NV12,
+            fourcc: self.format.va_fourcc(),
             width: self.coded.width,
             height: self.coded.height,
             num_objects: 1,
@@ -503,7 +584,39 @@ impl VideoFrame for VaFrame {
     type NativeHandle = libva::Surface<VaFrameDescriptor>;
 
     fn fourcc(&self) -> Fourcc {
-        Fourcc::from(b"NV12")
+        Fourcc::from(self.inner.format.fourcc_bytes())
+    }
+
+    // The trait's defaults for the four below go through
+    // `DecodedFormat::from(self.fourcc())`, which has no P010 and answers it
+    // with a `todo!()` panic. No decode path asks them — `validate_frame`
+    // does — but a frame that panics when asked its plane count is one
+    // refactor away from a crash, so both formats answer here.
+
+    fn decoded_format(&self) -> std::result::Result<cros_codecs::DecodedFormat, String> {
+        match self.inner.format {
+            VaFrameFormat::Nv12 => Ok(cros_codecs::DecodedFormat::NV12),
+            VaFrameFormat::P010 => Err("P010 has no cros-codecs DecodedFormat".to_string()),
+        }
+    }
+
+    fn num_planes(&self) -> usize {
+        2
+    }
+
+    fn get_horizontal_subsampling(&self) -> Vec<usize> {
+        vec![1, 2]
+    }
+
+    fn get_vertical_subsampling(&self) -> Vec<usize> {
+        vec![1, 2]
+    }
+
+    /// Bytes a plane spends on one horizontal step of its own grid: one
+    /// sample of luma, one interleaved U+V pair of chroma.
+    fn get_bytes_per_element(&self) -> Vec<usize> {
+        let bytes = self.inner.format.bytes_per_sample();
+        vec![bytes, 2 * bytes]
     }
 
     fn resolution(&self) -> Resolution {
@@ -556,8 +669,8 @@ impl VideoFrame for VaFrame {
 
         let mut surfaces = display
             .create_surfaces(
-                libva::VA_RT_FORMAT_YUV420,
-                Some(libva::VA_FOURCC_NV12),
+                self.inner.format.va_rt_format(),
+                Some(self.inner.format.va_fourcc()),
                 self.inner.coded.width,
                 self.inner.coded.height,
                 Some(libva::UsageHint::USAGE_HINT_DECODER),
@@ -565,6 +678,7 @@ impl VideoFrame for VaFrame {
                     fd,
                     len: self.inner.len,
                     coded: self.inner.coded,
+                    format: self.inner.format,
                     offsets: self.inner.offsets,
                     pitches: self.inner.pitches,
                 }],
@@ -593,7 +707,7 @@ mod tests {
     /// a kernel facility, not a driver one.
     #[test]
     fn a_frame_is_nv12_of_the_coded_size() {
-        let Ok(frame) = VaFrame::new(res(1920, 1088), res(1920, 1080)) else {
+        let Ok(frame) = VaFrame::new(res(1920, 1088), res(1920, 1080), VaFrameFormat::Nv12) else {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
         };
@@ -613,12 +727,42 @@ mod tests {
         frame.validate_frame().expect("a valid NV12 frame");
     }
 
+    /// P010 is NV12's shape at two bytes a sample: the pitch doubles and is
+    /// still rounded to whole tiles, the rows are rounded as before.
+    #[test]
+    fn a_p010_frame_is_twice_as_wide() {
+        let Ok(frame) = VaFrame::new(res(200, 120), res(196, 118), VaFrameFormat::P010) else {
+            eprintln!("skipping: /dev/udmabuf unavailable");
+            return;
+        };
+
+        assert_eq!(frame.format(), VaFrameFormat::P010);
+        assert_eq!(frame.fourcc(), Fourcc::from(b"P010"));
+        // 200 samples are 400 bytes, four tiles' worth; 120 luma rows are
+        // four tiles tall, 60 chroma rows two.
+        assert_eq!(frame.pitches(), [512, 512]);
+        assert_eq!(frame.offsets(), [0, 512 * 128]);
+        assert_eq!(frame.get_plane_size(), vec![512 * 128, 512 * 64]);
+        frame.validate_frame().expect("a valid P010 frame");
+    }
+
+    #[test]
+    fn a_depth_names_its_format() {
+        assert_eq!(VaFrameFormat::for_bit_depth(8), Some(VaFrameFormat::Nv12));
+        assert_eq!(VaFrameFormat::for_bit_depth(10), Some(VaFrameFormat::P010));
+        assert_eq!(VaFrameFormat::for_bit_depth(12), None);
+        assert_eq!(
+            VaFrameFormat::P010.pixel_format(),
+            crate::format::PixelFormat::P010
+        );
+    }
+
     /// The mapping addresses both planes at their declared offsets, and
     /// writes through it are visible — i.e. it really is one shared
     /// allocation, not a copy.
     #[test]
     fn the_mapping_addresses_both_planes() {
-        let Ok(mut frame) = VaFrame::new(res(64, 48), res(64, 48)) else {
+        let Ok(mut frame) = VaFrame::new(res(64, 48), res(64, 48), VaFrameFormat::Nv12) else {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
         };
@@ -653,7 +797,7 @@ mod tests {
     /// still reading.
     #[test]
     fn the_pool_reissues_only_released_slots() {
-        let mut pool = VaFramePool::new(res(64, 48), res(64, 48));
+        let mut pool = VaFramePool::new(res(64, 48), res(64, 48), VaFrameFormat::Nv12);
         if pool.reserve(2).is_err() {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
@@ -680,7 +824,7 @@ mod tests {
     /// must not pull memory out from under a buffer the pipeline holds.
     #[test]
     fn a_reset_does_not_disturb_frames_in_flight() {
-        let mut pool = VaFramePool::new(res(64, 48), res(64, 48));
+        let mut pool = VaFramePool::new(res(64, 48), res(64, 48), VaFrameFormat::Nv12);
         if pool.reserve(1).is_err() {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
@@ -689,7 +833,7 @@ mod tests {
         // SAFETY: exclusive here; just marking the memory.
         unsafe { std::slice::from_raw_parts_mut(held.inner.ptr, 4) }.copy_from_slice(b"live");
 
-        pool.reset(res(128, 96), res(128, 96));
+        pool.reset(res(128, 96), res(128, 96), VaFrameFormat::Nv12);
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.geometry().0, res(128, 96));
 
@@ -709,7 +853,7 @@ mod tests {
             eprintln!("skipping: no VA display");
             return;
         };
-        let Ok(frame) = VaFrame::new(res(1920, 1088), res(1920, 1080)) else {
+        let Ok(frame) = VaFrame::new(res(1920, 1088), res(1920, 1080), VaFrameFormat::Nv12) else {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
         };
@@ -732,7 +876,7 @@ mod tests {
     /// renders Y-tiles regardless of the pitch and height it was given.
     #[test]
     fn awkward_geometry_allocates_whole_tiles() {
-        let Ok(frame) = VaFrame::new(res(16, 18), res(16, 17)) else {
+        let Ok(frame) = VaFrame::new(res(16, 18), res(16, 17), VaFrameFormat::Nv12) else {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
         };
@@ -748,7 +892,7 @@ mod tests {
     /// for 460 of them.
     #[test]
     fn a_non_tile_width_rounds_the_pitch_up() {
-        let Ok(frame) = VaFrame::new(res(460, 320), res(460, 308)) else {
+        let Ok(frame) = VaFrame::new(res(460, 320), res(460, 308), VaFrameFormat::Nv12) else {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
         };
@@ -763,7 +907,11 @@ mod tests {
     fn read_plane_inverts_the_tiling() {
         const W: usize = 256;
         const H: usize = 64;
-        let Ok(frame) = VaFrame::new(res(W as u32, H as u32), res(W as u32, H as u32)) else {
+        let Ok(frame) = VaFrame::new(
+            res(W as u32, H as u32),
+            res(W as u32, H as u32),
+            VaFrameFormat::Nv12,
+        ) else {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
         };
@@ -801,7 +949,7 @@ mod tests {
     /// stops the de-tiler early, and never reads the columns past it.
     #[test]
     fn read_plane_crops_to_the_visible_width() {
-        let Ok(frame) = VaFrame::new(res(256, 64), res(200, 50)) else {
+        let Ok(frame) = VaFrame::new(res(256, 64), res(200, 50), VaFrameFormat::Nv12) else {
             eprintln!("skipping: /dev/udmabuf unavailable");
             return;
         };
