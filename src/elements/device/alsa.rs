@@ -22,23 +22,31 @@
 //! ```
 
 use std::ffi::CString;
+use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use alsa::pcm::{Access, Format, HwParams, PCM, State};
+use alsa::poll::Flags;
 use alsa::{Direction, PollDescriptors, ValueOr};
-use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
+use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
+use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::{Clock, ClockFlags, ClockProvider, ClockTime};
 use crate::element::{
     AsyncSink, AsyncSource, ConsumeContext, ExecutionHints, ProduceContext, ProduceResult,
 };
 use crate::error::Result;
 use crate::format::{
-    AudioFormatCaps, CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps,
-    SampleFormat,
+    AudioFormat, AudioFormatCaps, CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap,
+    MediaFormat, MemoryCaps, SampleFormat,
 };
+use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::metadata::{BufferFlags, Metadata};
+use crate::pipeline::EndReason;
 use crate::pipeline::flow::FlowStateHandle;
 use crate::pipeline::sync::{
     Anchor, Realign, clip_to_segment, frames_at_rate, frames_to_nanos, realign,
@@ -49,8 +57,9 @@ use super::DeviceError;
 /// Check if ALSA is available on this system.
 pub fn is_available() -> bool {
     // Try to open the default device
-    PCM::new("default", Direction::Capture, false).is_ok()
-        || PCM::new("default", Direction::Playback, false).is_ok()
+    // Non-blocking: a blocking open of a busy device waits for it.
+    PCM::new("default", Direction::Capture, true).is_ok()
+        || PCM::new("default", Direction::Playback, true).is_ok()
 }
 
 /// Information about an ALSA device.
@@ -177,12 +186,25 @@ fn alsa_media_caps(format: &AlsaFormat) -> ElementMediaCaps {
 
 /// ALSA audio capture source.
 pub struct AlsaSrc {
-    /// PCM device.
+    /// The PCM's poll descriptors, registered on the first `produce`.
+    /// Declared before `pcm` for the reason `AlsaSink::poll` is.
+    poll: Option<PcmPoll>,
+    /// PCM device, non-blocking (#571).
     pcm: PCM,
     /// Audio format.
     format: AlsaFormat,
     /// Frame size in bytes.
     frame_size: usize,
+    /// Where captured audio goes, a period a slot, sized by the executor's
+    /// budget (#571). It used to read into the adapter's arena through
+    /// `ctx.output()`, which panicked where there was none (`alsasrc` from
+    /// the factory, any `add_async_source`) and whenever downstream held
+    /// every slot.
+    output: OutputArena,
+    /// Where a period goes when downstream holds every slot: read all the
+    /// same, so that the device does not overrun, and dropped. Built the
+    /// first time, then reused.
+    scratch: Vec<u8>,
     /// Flow state handle for downstream backpressure monitoring.
     flow_state: Option<FlowStateHandle>,
     /// Samples dropped due to backpressure.
@@ -190,14 +212,21 @@ pub struct AlsaSrc {
     /// First ALSA timestamp in nanoseconds (for relative PTS calculation).
     /// i64::MIN indicates "not yet set".
     first_timestamp_nanos: AtomicI64,
-    /// Number of frames produced (for calculating PTS from sample count).
-    frames_produced: u64,
+    /// Frames read from the device, handed on or dropped: the sample-count
+    /// timeline PTS falls back to. A dropped period still took its time to
+    /// capture, so it counts.
+    frames_captured: u64,
+    /// A period was dropped since the last buffer handed on: the next one
+    /// says so with `DISCONT`.
+    dropped_since_last: bool,
 }
 
 impl AlsaSrc {
     /// Create a capture source for the given device.
     pub fn new(device: &str, requested: AlsaFormat) -> Result<Self> {
-        let pcm = PCM::new(device, Direction::Capture, false).map_err(|e| {
+        // Non-blocking (#571): `readi` answers `EAGAIN` and `produce`
+        // waits on the reactor, never in the kernel on a tokio worker.
+        let pcm = PCM::new(device, Direction::Capture, true).map_err(|e| {
             if e.errno() == libc::ENOENT {
                 DeviceError::NotFound(device.to_string())
             } else if e.errno() == libc::EACCES {
@@ -240,20 +269,25 @@ impl AlsaSrc {
             format = accept_granted(device, &requested, granted_format(&hwp, &requested))?;
         }
 
-        // Start the capture
+        // Prepared, not started: `produce` starts it (#571), so a source
+        // built well before its pipeline runs does not overrun meanwhile.
         pcm.prepare()
             .map_err(|e| DeviceError::Alsa(e.to_string()))?;
 
         let frame_size = format.format.bytes_per_sample() * format.channels as usize;
 
         Ok(Self {
+            poll: None,
             pcm,
             format,
             frame_size,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
+            scratch: Vec::new(),
             flow_state: None,
             samples_dropped: 0,
             first_timestamp_nanos: AtomicI64::new(i64::MIN),
-            frames_produced: 0,
+            frames_captured: 0,
+            dropped_since_last: false,
         })
     }
 
@@ -277,7 +311,8 @@ impl AlsaSrc {
         self.flow_state = Some(handle);
     }
 
-    /// Get the number of samples dropped due to backpressure.
+    /// How many periods were read and dropped because downstream was
+    /// behind (its flow state said so, or it held every buffer).
     pub fn samples_dropped(&self) -> u64 {
         self.samples_dropped
     }
@@ -286,7 +321,7 @@ impl AlsaSrc {
     ///
     /// Tries to use hardware timestamps from ALSA status. Falls back to
     /// calculating PTS from sample count if hardware timestamps aren't available.
-    fn calculate_pts(&self, frames_read: usize) -> ClockTime {
+    fn calculate_pts(&self) -> ClockTime {
         // Try to get hardware timestamp from ALSA status
         if let Ok(status) = self.pcm.status() {
             let htstamp = status.get_htstamp();
@@ -308,111 +343,133 @@ impl AlsaSrc {
             }
         }
 
-        // Fallback: calculate PTS from sample count
-        // PTS = (frames_produced * 1_000_000_000) / sample_rate
-        let total_frames = self.frames_produced + frames_read as u64;
-        let nanos = total_frames * 1_000_000_000 / self.format.sample_rate as u64;
+        // Fallback: the PTS of this buffer's first frame, from the frames
+        // captured before it.
+        let nanos = self.frames_captured * 1_000_000_000 / self.format.sample_rate as u64;
         ClockTime::from_nanos(nanos)
     }
 
-    /// Get poll descriptors for async waiting.
-    fn poll_descriptors(&self) -> Result<Vec<libc::pollfd>> {
-        let count = PollDescriptors::count(&self.pcm);
+    /// Wait until the device has audio to read (#571).
+    async fn wait_for_audio(&mut self) {
+        let period = period_of(&self.format);
+        let poll = self
+            .poll
+            .get_or_insert_with(|| PcmPoll::new(&self.pcm, period));
+        while poll.fired().await && !poll.ready(&self.pcm, Flags::IN) {}
+    }
 
-        let mut fds = vec![
-            libc::pollfd {
-                fd: 0,
-                events: 0,
-                revents: 0
-            };
-            count
-        ];
-
-        PollDescriptors::fill(&self.pcm, &mut fds).map_err(|e| DeviceError::Alsa(e.to_string()))?;
-
-        Ok(fds)
+    /// Bring the device back after a system suspend (#571); see
+    /// [`resume_once`]. The stream is started again by `produce`.
+    async fn resume(&mut self) -> Result<()> {
+        for _ in 0..RESUME_TRIES {
+            match resume_once(&self.pcm) {
+                Resumed::Yes => return Ok(()),
+                Resumed::NotYet => tokio::time::sleep(RESUME_WAIT).await,
+                Resumed::Never => break,
+            }
+        }
+        self.pcm
+            .prepare()
+            .map_err(|e| DeviceError::Alsa(e.to_string()).into())
     }
 }
 
 impl AsyncSource for AlsaSrc {
-    async fn produce(&mut self, ctx: &mut ProduceContext<'_>) -> Result<ProduceResult> {
-        // Calculate frames that fit in output buffer
-        let max_frames = ctx.output().len() / self.frame_size;
-        if max_frames == 0 {
-            return Ok(ProduceResult::WouldBlock);
+    async fn produce(&mut self, _ctx: &mut ProduceContext<'_>) -> Result<ProduceResult> {
+        // A period a buffer: what the device hands over each time it wakes.
+        let readable = self.format.period_frames as usize * self.frame_size;
+        let mut slot = self.output.try_acquire(readable, "alsasrc")?;
+        if slot.is_none() && self.scratch.len() < readable {
+            self.scratch.resize(readable, 0);
         }
 
-        // Check for downstream backpressure before reading
-        // ALSA is a live source - dropping samples is better than accumulating lag
-        if let Some(ref flow_state) = self.flow_state
-            && !flow_state.should_produce()
-        {
-            // Drop audio samples due to backpressure
-            self.samples_dropped += 1;
-            flow_state.record_drop();
-
-            if self.samples_dropped == 1 || self.samples_dropped.is_multiple_of(100) {
-                tracing::warn!(
-                    "ALSA: dropping audio due to backpressure (total dropped: {})",
-                    self.samples_dropped
-                );
+        let frames_read = loop {
+            // A capture stream runs only once started. Prepared and never
+            // started it never fills, and the wait below never ends (#571):
+            // so the first `produce` starts it, and so does every one after
+            // a recovery re-prepared it.
+            if self.pcm.state() == State::Prepared {
+                self.pcm
+                    .start()
+                    .map_err(|e| DeviceError::Alsa(e.to_string()))?;
             }
-
-            // Still need to drain the ALSA buffer to prevent overrun
-            // Read and discard
-            let io = self.pcm.io_bytes();
-            let mut discard_buf = vec![0u8; max_frames * self.frame_size];
-            let _ = io.readi(&mut discard_buf);
-
-            return Ok(ProduceResult::WouldBlock);
-        }
-
-        // Wait for data using poll
-        let fds = self.poll_descriptors()?;
-        if !fds.is_empty() {
-            // Use AsyncFd to wait
-            let fd = fds[0].fd;
-            // SAFETY: the fd is one of `self.pcm`'s poll descriptors, and the
-            // PCM is borrowed for this whole call — it stays open, on the
-            // same descriptor, past the end of this registration.
-            if let Ok(async_fd) = unsafe { AsyncFd::register(fd) } {
-                let _ = async_fd.readable().await;
-            }
-        }
-
-        // Read available frames. Bytes, not `i16`: the device may well be
-        // configured for S32/F32/U8, and `io_bytes` converts the byte count to
-        // frames through whatever format it actually has (#70).
-        let io = self.pcm.io_bytes();
-
-        let output = ctx.output();
-        // Whole frames only — a partial frame at the tail is not readable.
-        let readable = max_frames * self.frame_size;
-
-        match io.readi(&mut output[..readable]) {
-            Ok(frames_read) => {
-                // Calculate PTS from ALSA timestamp or sample count
-                let pts = self.calculate_pts(frames_read);
-                ctx.set_pts(pts);
-
-                // Update frames produced count
-                self.frames_produced += frames_read as u64;
-
-                let bytes = frames_read * self.frame_size;
-                Ok(ProduceResult::Produced(bytes))
-            }
-            Err(e) => {
-                // Handle underrun
-                if e.errno() == libc::EPIPE {
+            // Bytes, not `i16`: the device may well be configured for
+            // S32/F32/U8, and `io_bytes` converts the byte count to frames
+            // through whatever format it actually has (#70). Scoped: `io`
+            // borrows the !Sync PCM and must not live across an await.
+            let read = {
+                let into = match slot.as_mut() {
+                    Some(slot) => &mut slot.data_mut()[..readable],
+                    None => &mut self.scratch[..readable],
+                };
+                let io = self.pcm.io_bytes();
+                io.readi(into)
+            };
+            match read {
+                Ok(0) => self.wait_for_audio().await,
+                Ok(frames) => break frames,
+                Err(e) if e.errno() == libc::EAGAIN => self.wait_for_audio().await,
+                // An overrun: what the device could not hold is gone. Start
+                // again from now.
+                Err(e) if e.errno() == libc::EPIPE => {
+                    tracing::debug!("alsasrc: overrun, re-preparing the device");
                     self.pcm
                         .prepare()
                         .map_err(|e| DeviceError::Alsa(e.to_string()))?;
-                    Ok(ProduceResult::WouldBlock)
-                } else {
-                    Err(DeviceError::Alsa(e.to_string()).into())
                 }
+                Err(e) if e.errno() == libc::ESTRPIPE => self.resume().await?,
+                Err(e) => return Err(DeviceError::Alsa(e.to_string()).into()),
             }
+        };
+
+        // Downstream is behind: it holds every slot, or its flow state says
+        // so. ALSA is a live source, so dropping samples is better than
+        // accumulating lag, and reading them is what keeps the device from
+        // overrunning meanwhile. Read into a slot or the scratch buffer and
+        // not handed on, so a dropped period costs no allocation (#571).
+        let busy = self
+            .flow_state
+            .as_ref()
+            .is_some_and(|flow_state| !flow_state.should_produce());
+        let Some(slot) = slot.filter(|_| !busy) else {
+            self.samples_dropped += 1;
+            // Captured all the same: what follows is that much later.
+            self.frames_captured += frames_read as u64;
+            self.dropped_since_last = true;
+            if let Some(ref flow_state) = self.flow_state {
+                flow_state.record_drop();
+            }
+            if self.samples_dropped == 1 || self.samples_dropped.is_multiple_of(100) {
+                tracing::warn!(
+                    "ALSA: dropping audio, downstream is behind (total dropped: {})",
+                    self.samples_dropped
+                );
+            }
+            return Ok(ProduceResult::WouldBlock);
+        };
+
+        // Calculate PTS from ALSA timestamp or sample count
+        let mut metadata = Metadata::default();
+        metadata.pts = self.calculate_pts();
+        metadata.duration =
+            ClockTime::from_nanos(frames_to_nanos(frames_read as u64, self.format.sample_rate));
+        // What the bytes are, as every decoder says of its own: a sink with
+        // an open format (`PipeWireSink`) plays them in it.
+        metadata.format = Some(MediaFormat::AudioRaw(AudioFormat {
+            sample_rate: self.format.sample_rate,
+            channels: self.format.channels as u16,
+            sample_format: self.format.format,
+        }));
+        if std::mem::take(&mut self.dropped_since_last) {
+            metadata.flags |= BufferFlags::DISCONT;
         }
+        self.frames_captured += frames_read as u64;
+        let handle = MemoryHandle::with_len(slot, frames_read * self.frame_size);
+        Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
+    }
+
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
     }
 
     fn preferred_buffer_size(&self) -> Option<usize> {
@@ -428,20 +485,182 @@ impl AsyncSource for AlsaSrc {
     }
 }
 
+/// How many times a suspended device is asked to resume, [`RESUME_WAIT`]
+/// apart, before it is re-prepared instead.
+const RESUME_TRIES: u32 = 50;
+
+/// How long a suspended device that is still waking up is given before it
+/// is asked again.
+const RESUME_WAIT: Duration = Duration::from_millis(100);
+
+/// One period of `format`, at least a millisecond.
+fn period_of(format: &AlsaFormat) -> Duration {
+    Duration::from_nanos(frames_to_nanos(
+        u64::from(format.period_frames),
+        format.sample_rate,
+    ))
+    .max(Duration::from_millis(1))
+}
+
+/// What one `snd_pcm_resume` said.
+#[derive(Debug, PartialEq, Eq)]
+enum Resumed {
+    /// The device carries on where it stopped.
+    Yes,
+    /// Still waking up: ask again.
+    NotYet,
+    /// It cannot resume (no driver support, or something else went wrong):
+    /// re-prepare it.
+    Never,
+}
+
+/// Ask a device suspended with the system (`ESTRPIPE`) to resume (#571).
+///
+/// What `snd_pcm_recover` does, minus its sleep: a device still waking up
+/// answers `EAGAIN`, and the caller waits before asking again, on a timer
+/// rather than a worker.
+fn resume_once(pcm: &PCM) -> Resumed {
+    match pcm.resume() {
+        Ok(()) => Resumed::Yes,
+        Err(e) if e.errno() == libc::EAGAIN => Resumed::NotYet,
+        Err(_) => Resumed::Never,
+    }
+}
+
+/// A PCM's poll descriptors on the tokio reactor (#571).
+///
+/// Both elements open their PCM non-blocking, so a read or write that
+/// cannot go ahead answers `EAGAIN` and the task waits here, off the
+/// worker. What a descriptor firing means is the PCM's to say: a plugin
+/// may poll a descriptor of its own for an event of its own (the PipeWire
+/// plugin's is an eventfd that turns readable, for playback too). So each
+/// descriptor is registered for the events ALSA names for it, and
+/// `snd_pcm_poll_descriptors_revents` reads what fired.
+struct PcmPoll {
+    /// One per descriptor, `None` where registering failed.
+    fds: Vec<Option<AsyncFd<RawFd>>>,
+    /// The descriptors as ALSA filled them; `revents` is what the last
+    /// wait saw.
+    polls: Vec<libc::pollfd>,
+    /// The longest a wait lasts before its caller tries again anyway: a
+    /// descriptor that never fires costs a retry a period, not the stream.
+    bound: Duration,
+}
+
+impl PcmPoll {
+    /// Register `pcm`'s descriptors with the current runtime's reactor.
+    ///
+    /// The owner keeps this ahead of its PCM in declaration order, so
+    /// these registrations leave the reactor before the PCM closes the
+    /// descriptors they name.
+    fn new(pcm: &PCM, bound: Duration) -> Self {
+        let polls = PollDescriptors::get(pcm).unwrap_or_else(|e| {
+            tracing::warn!("alsa: no poll descriptors ({e}); waits fall back to a timer");
+            Vec::new()
+        });
+        let fds = polls
+            .iter()
+            .map(|poll| {
+                let interest = match (poll.events & libc::POLLIN, poll.events & libc::POLLOUT) {
+                    (0, 0) => return None,
+                    (0, _) => Interest::WRITABLE,
+                    (_, 0) => Interest::READABLE,
+                    _ => Interest::READABLE | Interest::WRITABLE,
+                };
+                // SAFETY: the descriptor is the PCM's own, open for as long
+                // as the PCM is, and the PCM outlives this registration
+                // (see above).
+                match unsafe { AsyncFd::register_with_interest(poll.fd, interest) } {
+                    Ok(fd) => Some(fd),
+                    Err(e) => {
+                        tracing::warn!("alsa: poll descriptor {} not registered: {e}", poll.fd);
+                        None
+                    }
+                }
+            })
+            .collect();
+        Self { fds, polls, bound }
+    }
+
+    /// Wait until a descriptor fires, or for the bound. True when one
+    /// fired; what it saw is in `polls`, its readiness cleared.
+    async fn fired(&mut self) -> bool {
+        let Self { fds, polls, bound } = self;
+        let fired = std::future::poll_fn(|cx| {
+            let mut any = false;
+            for (fd, poll) in fds.iter().zip(polls.iter_mut()) {
+                poll.revents = 0;
+                let Some(fd) = fd else { continue };
+                if poll.events & libc::POLLIN != 0 {
+                    poll.revents |= seen(fd.poll_read_ready(cx));
+                }
+                if poll.events & libc::POLLOUT != 0 {
+                    poll.revents |= seen(fd.poll_write_ready(cx));
+                }
+                any |= poll.revents != 0;
+            }
+            if any { Poll::Ready(()) } else { Poll::Pending }
+        });
+        tokio::time::timeout(*bound, fired).await.is_ok()
+    }
+
+    /// Whether what fired lets `pcm` go ahead (`want` is `Flags::OUT` for
+    /// playback, `Flags::IN` for capture), or reports an error its next
+    /// read or write will name. A PCM that cannot say is taken to mean
+    /// yes: the caller tries, and `EAGAIN` brings it back.
+    fn ready(&self, pcm: &PCM, want: Flags) -> bool {
+        PollDescriptors::revents(pcm, &self.polls).map_or(true, |got| {
+            got.intersects(want | Flags::ERR | Flags::HUP | Flags::NVAL)
+        })
+    }
+}
+
+/// What a readiness poll saw, as `poll(2)` would say it, the readiness
+/// cleared: what has been seen is not waited for again.
+fn seen(ready: Poll<std::io::Result<AsyncFdReadyGuard<'_, RawFd>>>) -> libc::c_short {
+    match ready {
+        Poll::Pending => 0,
+        Poll::Ready(Err(_)) => libc::POLLERR,
+        Poll::Ready(Ok(mut guard)) => {
+            let ready = guard.ready();
+            guard.clear_ready();
+            revents_of(ready)
+        }
+    }
+}
+
+/// tokio's readiness as `poll(2)` revents.
+fn revents_of(ready: tokio::io::Ready) -> libc::c_short {
+    let mut revents = 0;
+    if ready.is_readable() {
+        revents |= libc::POLLIN;
+    }
+    if ready.is_writable() {
+        revents |= libc::POLLOUT;
+    }
+    if ready.is_error() {
+        revents |= libc::POLLERR;
+    }
+    if ready.is_read_closed() || ready.is_write_closed() {
+        revents |= libc::POLLHUP;
+    }
+    revents
+}
+
 /// ALSA audio playback sink.
 pub struct AlsaSink {
-    /// The PCM's poll fd, registered with the tokio reactor once and kept —
-    /// a fresh `AsyncFd` per buffer cost an allocation plus two epoll_ctl
-    /// syscalls per audio buffer (#142). Lazily built on first consume so
-    /// construction stays runtime-independent.
+    /// The PCM's poll descriptors, registered with the tokio reactor once
+    /// and kept — a fresh `AsyncFd` per buffer cost an allocation plus two
+    /// epoll_ctl syscalls per audio buffer (#142). Built the first time the
+    /// device is full, so construction stays runtime-independent.
     ///
     /// Declared BEFORE `pcm`: fields drop in declaration order, and the
     /// registration has to leave the reactor while the descriptor it names
     /// is still the PCM's. Below it, `snd_pcm_close` ran first and the
     /// `AsyncFd` then deregistered a number the kernel could already have
     /// reissued.
-    poll_fd: Option<AsyncFd<std::os::fd::RawFd>>,
-    /// PCM device.
+    poll: Option<PcmPoll>,
+    /// PCM device, non-blocking (#571).
     pcm: PCM,
     /// Audio format.
     format: AlsaFormat,
@@ -592,7 +811,10 @@ fn accept_granted(device: &str, requested: &AlsaFormat, granted: AlsaFormat) -> 
 impl AlsaSink {
     /// Create a playback sink for the given device.
     pub fn new(device: &str, requested: AlsaFormat) -> Result<Self> {
-        let pcm = PCM::new(device, Direction::Playback, false).map_err(|e| {
+        // Non-blocking (#571): a full device answers `EAGAIN` and
+        // `write_all` waits on the reactor, never in the kernel on a tokio
+        // worker.
+        let pcm = PCM::new(device, Direction::Playback, true).map_err(|e| {
             if e.errno() == libc::ENOENT {
                 DeviceError::NotFound(device.to_string())
             } else if e.errno() == libc::EACCES {
@@ -656,7 +878,7 @@ impl AlsaSink {
             written_frames: 0,
             can_pause,
             dev_paused: false,
-            poll_fd: None,
+            poll: None,
             position,
             segment: None,
             announced_rate: 1.0,
@@ -785,22 +1007,87 @@ impl AlsaSink {
         Ok(all.into_iter().filter(|d| d.is_playback).collect())
     }
 
-    /// Get poll descriptors for async waiting.
-    fn poll_descriptors(&self) -> Result<Vec<libc::pollfd>> {
-        let count = PollDescriptors::count(&self.pcm);
+    /// Wait until the device has room (#571).
+    async fn wait_for_room(&mut self) {
+        // A stream starts with its first write, unless a configuration
+        // asks for more first. Full and never started, it would never
+        // make room.
+        if self.pcm.state() == State::Prepared {
+            let _ = self.pcm.start();
+        }
+        let period = period_of(&self.format);
+        let poll = self
+            .poll
+            .get_or_insert_with(|| PcmPoll::new(&self.pcm, period));
+        while poll.fired().await && !poll.ready(&self.pcm, Flags::OUT) {}
+    }
 
-        let mut fds = vec![
-            libc::pollfd {
-                fd: 0,
-                events: 0,
-                revents: 0
-            };
-            count
-        ];
+    /// Bring the device back after a system suspend (#571); see
+    /// [`resume_once`]. A device that cannot resume starts again.
+    async fn resume(&mut self) -> Result<()> {
+        for _ in 0..RESUME_TRIES {
+            match resume_once(&self.pcm) {
+                Resumed::Yes => return Ok(()),
+                Resumed::NotYet => tokio::time::sleep(RESUME_WAIT).await,
+                Resumed::Never => break,
+            }
+        }
+        self.restart_after_suspend()
+    }
 
-        PollDescriptors::fill(&self.pcm, &mut fds).map_err(|e| DeviceError::Alsa(e.to_string()))?;
+    /// A device that did not resume lost what it held, which is skipped as
+    /// an underrun's is, and is re-prepared.
+    ///
+    /// `discard_queued` prepares the device but cannot fail, as a flush must
+    /// not. Here a device that will not prepare is gone, and the next write
+    /// would answer `ESTRPIPE` again, so the state is checked: an error ends
+    /// the run instead of resuming in five-second rounds for ever.
+    fn restart_after_suspend(&mut self) -> Result<()> {
+        self.discard_queued(true);
+        match self.pcm.state() {
+            State::Prepared => Ok(()),
+            state => Err(DeviceError::Alsa(format!(
+                "the device neither resumed nor re-prepared after a system suspend \
+                 (it is {state:?})"
+            ))
+            .into()),
+        }
+    }
 
-        Ok(fds)
+    /// Wait until the device has played what it holds, so that closing it
+    /// does not cut the end of the stream (#571).
+    ///
+    /// The EOS event used to `snd_pcm_drain`, which blocked the worker for
+    /// up to a device buffer. A non-blocking PCM's drain answers `EAGAIN`
+    /// and leaves the waiting to its caller, and the PipeWire plugin's
+    /// drain blocks whatever the mode, so this sleeps through what
+    /// `snd_pcm_delay` says is still queued instead: at most a device
+    /// buffer and a period, and the executor's `finish_timeout` bounds it
+    /// too.
+    async fn play_out(&mut self) {
+        let rate = self.format.sample_rate;
+        let mut left = Duration::from_nanos(frames_to_nanos(
+            u64::from(self.format.buffer_frames) + u64::from(self.format.period_frames),
+            rate,
+        ));
+        loop {
+            let queued = self.pcm.delay().map_or(0, |d| d.max(0) as u64);
+            match self.pcm.state() {
+                State::Running if queued > 0 => {}
+                // Written but never started: a configuration's start
+                // threshold was not reached. Start it, or it plays nothing.
+                State::Prepared if queued > 0 => {
+                    let _ = self.pcm.start();
+                }
+                _ => return,
+            }
+            let step = Duration::from_nanos(frames_to_nanos(queued, rate)).min(left);
+            if step.is_zero() {
+                return;
+            }
+            tokio::time::sleep(step).await;
+            left -= step;
+        }
     }
 
     /// Create a clock reading this device's playback position.
@@ -837,7 +1124,7 @@ const MAX_INTERPOLATION: Duration = Duration::from_millis(100);
 /// The device's playback position, shared between the sink and its clock.
 ///
 /// `alsa::PCM` holds raw pointers and is `!Sync`, so the clock cannot hold the
-/// handle (that is why [`AlsaSinkClockProvider`] exists at all). Instead the
+/// handle (that is why `AlsaSinkClockProvider` exists at all). Instead the
 /// sink publishes how many frames the device has actually consumed each time it
 /// writes, and the clock reads that — a pair of atomics across the gap rather
 /// than a shared handle.
@@ -981,7 +1268,7 @@ impl AlsaPosition {
     /// The device's playback time as of `at`.
     ///
     /// Between reports this interpolates with elapsed wall time, capped at
-    /// [`MAX_INTERPOLATION`] so a stalled device stops the clock rather than
+    /// `MAX_INTERPOLATION` so a stalled device stops the clock rather than
     /// letting it run away. The result never decreases: an underrun makes the
     /// reported position jump, and a clock that went backwards would send every
     /// PTS-paced sink into an unrecoverable drop loop.
@@ -1132,21 +1419,11 @@ impl AlsaSink {
                 io.writei(&data[written..wanted])
             };
             match write_result {
-                Ok(0) => {
-                    // Device refused data: wait for the next writability
-                    // edge through the persistent registration. Readiness
-                    // is cleared only here — clearing on successful passes
-                    // would wait for a full-to-writable *edge* that a
-                    // never-full buffer never emits.
-                    match &self.poll_fd {
-                        Some(async_fd) => {
-                            if let Ok(mut guard) = async_fd.writable().await {
-                                guard.clear_ready();
-                            }
-                        }
-                        None => break,
-                    }
-                }
+                // The device is full: wait for room, on the reactor. Only
+                // after a refusal — waiting after a write that went
+                // through would wait for a full-to-writable *edge* that a
+                // never-full buffer never emits.
+                Ok(0) => self.wait_for_room().await,
                 Ok(frames_written) => {
                     written += frames_written * self.frame_size;
                     self.written_frames += frames_written as u64;
@@ -1172,17 +1449,12 @@ impl AlsaSink {
                     // instead of the interpolation clamp absorbing a jump.
                     self.discard_queued(true);
                 }
-                Err(e) if e.errno() == libc::EAGAIN => {
-                    // Non-blocking device with a full buffer — same wait as
-                    // the Ok(0) case.
-                    match &self.poll_fd {
-                        Some(async_fd) => {
-                            if let Ok(mut guard) = async_fd.writable().await {
-                                guard.clear_ready();
-                            }
-                        }
-                        None => tokio::task::yield_now().await,
-                    }
+                Err(e) if e.errno() == libc::EAGAIN => self.wait_for_room().await,
+                // The system slept, and the device with it. This used to be
+                // a plain error, and the run ended when the laptop woke.
+                Err(e) if e.errno() == libc::ESTRPIPE => {
+                    tracing::debug!("alsasink: suspended, resuming the device");
+                    self.resume().await?;
                 }
                 Err(e) => return Err(DeviceError::Alsa(e.to_string()).into()),
             }
@@ -1256,19 +1528,6 @@ impl AsyncSink for AlsaSink {
                     self.format.sample_rate,
                 )));
             sync.anchor(self.anchor.generation(), heard_at, running_time);
-        }
-
-        // Register the PCM's poll fd with the tokio reactor once and keep
-        // it — a fresh `AsyncFd` per buffer cost an allocation plus two
-        // epoll_ctl syscalls per audio buffer (#142).
-        if self.poll_fd.is_none()
-            && let Ok(fds) = self.poll_descriptors()
-            && let Some(first) = fds.first()
-        {
-            // SAFETY: the fd is `self.pcm`'s own poll descriptor. The PCM is
-            // never replaced, and `poll_fd` is declared ahead of it, so the
-            // registration is gone before the device closes.
-            self.poll_fd = unsafe { AsyncFd::register(first.fd) }.ok();
         }
 
         // Keep the device's write cursor on the stream's timeline (#265).
@@ -1447,11 +1706,13 @@ impl AsyncSink for AlsaSink {
     ) -> Option<crate::event::Event> {
         match &event {
             crate::event::Event::Eos | crate::event::Event::Error(_) => {
-                // Play out what the device already holds, then release the
-                // clock: this stream ending is not a stall, and other paced
-                // branches (video presenting its buffered tail) still need
-                // time to move.
-                let _ = self.pcm.drain();
+                // Release the clock: this stream ending is not a stall, and
+                // other paced branches (video presenting its buffered tail)
+                // still need time to move. From where the device has got:
+                // it plays what it holds at the wall clock's rate, which is
+                // the rate a released clock runs at, while `finish` waits
+                // for it (#571).
+                self.publish_position();
                 self.position().release(std::time::Instant::now());
             }
             crate::event::Event::FlushStart => {
@@ -1518,6 +1779,18 @@ impl AsyncSink for AlsaSink {
     fn as_clock_provider(&self) -> Option<&dyn ClockProvider> {
         Some(&self.clock_provider)
     }
+
+    /// Play out what the device holds, or, for an abort, drop it: an abort
+    /// cuts (#400).
+    async fn finish(&mut self, reason: EndReason) -> Result<()> {
+        match reason {
+            EndReason::Aborted => {
+                let _ = self.pcm.drop();
+            }
+            EndReason::Eos | EndReason::Error(_) => self.play_out().await,
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1528,6 +1801,159 @@ mod tests {
     fn test_is_available() {
         let available = is_available();
         println!("ALSA available: {}", available);
+    }
+
+    /// A device that did not resume after a system suspend is stopped and
+    /// prepared again, ready for the next write. (`null` resumes, so this
+    /// calls the fallback directly; a suspended device cannot be made here.)
+    #[test]
+    fn a_device_that_did_not_resume_is_prepared_again() {
+        let Ok(mut sink) = AlsaSink::new("null", AlsaFormat::default()) else {
+            eprintln!("skipping: ALSA's null device cannot be opened here");
+            return;
+        };
+        let silence = vec![0u8; 4096];
+        let _ = sink.pcm.io_bytes().writei(&silence);
+        // Started by the write under the usual start threshold; started by
+        // hand if this `null` waits for more.
+        if sink.pcm.state() != State::Running {
+            let _ = sink.pcm.start();
+        }
+        assert_eq!(sink.pcm.state(), State::Running);
+        sink.restart_after_suspend().expect("re-prepared");
+        assert_eq!(sink.pcm.state(), State::Prepared);
+    }
+
+    /// The capture source added as `alsasrc` and `add_async_source` add it,
+    /// with no arena: it used to panic on its first buffer, reading into
+    /// `ctx.output()` (#571). ALSA's `null` device is all software and
+    /// always has audio, so the source outpaces this sink and waits on the
+    /// link.
+    #[tokio::test]
+    async fn capture_needs_no_arena_and_outlives_a_slow_consumer() {
+        use crate::element::AsyncSink;
+        use crate::pipeline::{Executor, Pipeline};
+
+        struct Slow(Arc<AtomicU64>, Arc<std::sync::Mutex<Option<MediaFormat>>>);
+        impl AsyncSink for Slow {
+            async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+                *self.1.lock().unwrap() = ctx.metadata().format.clone();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let Ok(src) = AlsaSrc::new("null", AlsaFormat::default()) else {
+            eprintln!("skipped: no ALSA null device here");
+            return;
+        };
+        let granted = src.format().clone();
+        let consumed = Arc::new(AtomicU64::new(0));
+        let declared = Arc::new(std::sync::Mutex::new(None));
+        let mut pipeline = Pipeline::new();
+        let mic = pipeline.add_async_source("mic", src);
+        let sink = pipeline.add_async_sink("slow", Slow(consumed.clone(), declared.clone()));
+        pipeline.link(mic, sink).unwrap();
+
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        let ended = handle.ended();
+        let enough = async {
+            while consumed.load(Ordering::Relaxed) < 40 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = enough => {}
+            reason = ended => panic!("the run ended first: {reason:?}"),
+            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("40 buffers took over 10 s"),
+        }
+        handle.abort_and_wait().await;
+        // Each buffer says what it is, in the format the device granted.
+        assert_eq!(
+            *declared.lock().unwrap(),
+            Some(MediaFormat::AudioRaw(AudioFormat {
+                sample_rate: granted.sample_rate,
+                channels: granted.channels as u16,
+                sample_format: granted.format,
+            }))
+        );
+    }
+
+    /// Downstream holds every buffer: the next period is read all the same,
+    /// so that the device does not overrun, and dropped (#571). That used to
+    /// be a panic, `ctx.output()` on a context the exhausted arena left
+    /// empty.
+    #[tokio::test]
+    async fn a_period_with_nowhere_to_go_is_read_and_dropped() {
+        let Ok(mut src) = AlsaSrc::new("null", AlsaFormat::default()) else {
+            eprintln!("skipped: no ALSA null device here");
+            return;
+        };
+        src.output.set_slots(1);
+        let mut ctx = ProduceContext::without_buffer();
+        let held = match src.produce(&mut ctx).await.unwrap() {
+            ProduceResult::OwnBuffer(buffer) => buffer,
+            other => panic!("expected a buffer, got {other:?}"),
+        };
+        // What the device granted, not what was asked for.
+        let period = src.format.period_frames as u64;
+        assert_eq!(
+            held.len() as u64,
+            period * src.frame_size as u64,
+            "a period"
+        );
+        assert_eq!(
+            held.metadata().duration,
+            ClockTime::from_nanos(frames_to_nanos(period, src.format.sample_rate))
+        );
+        assert!(!held.metadata().flags.contains(BufferFlags::DISCONT));
+
+        let dropped = src.produce(&mut ctx).await.unwrap();
+        assert!(matches!(dropped, ProduceResult::WouldBlock), "{dropped:?}");
+        assert_eq!(src.samples_dropped(), 1);
+        // The dropped period took its time to capture: the sample-count
+        // timeline counts it, and the next buffer says something is missing.
+        assert_eq!(src.frames_captured, 2 * period);
+
+        drop(held);
+        let again = match src.produce(&mut ctx).await.unwrap() {
+            ProduceResult::OwnBuffer(buffer) => buffer,
+            other => panic!("expected a buffer, got {other:?}"),
+        };
+        assert_eq!(src.samples_dropped(), 1);
+        assert!(again.metadata().flags.contains(BufferFlags::DISCONT));
+    }
+
+    /// What tokio saw reaches `snd_pcm_poll_descriptors_revents` as
+    /// `poll(2)` would have said it (#571).
+    #[test]
+    fn readiness_reads_as_poll_revents() {
+        use tokio::io::Ready;
+        assert_eq!(revents_of(Ready::EMPTY), 0);
+        assert_eq!(revents_of(Ready::READABLE), libc::POLLIN);
+        assert_eq!(revents_of(Ready::WRITABLE), libc::POLLOUT);
+        assert_eq!(revents_of(Ready::ERROR), libc::POLLERR);
+        // A closed descriptor reads as readable too (tokio's rule, and
+        // poll(2)'s for a hung-up pipe), so a waiter is woken to see it.
+        assert_eq!(revents_of(Ready::READ_CLOSED), libc::POLLIN | libc::POLLHUP);
+        assert_eq!(
+            revents_of(Ready::WRITABLE | Ready::ERROR),
+            libc::POLLOUT | libc::POLLERR
+        );
+    }
+
+    /// A wait is bounded by a period, so a descriptor that never fires
+    /// costs a retry, not the stream (#571).
+    #[test]
+    fn a_wait_lasts_a_period_at_most() {
+        let format = AlsaFormat::default();
+        assert_eq!(period_of(&format), Duration::from_nanos(21_333_333));
+        let tiny = AlsaFormat {
+            period_frames: 1,
+            ..AlsaFormat::default()
+        };
+        assert_eq!(period_of(&tiny), Duration::from_millis(1));
     }
 
     // ------------------------------------------------------------------

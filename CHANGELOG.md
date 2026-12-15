@@ -69,6 +69,53 @@ frame before it. The lag was permanent and grew by one frame with each
 shed: picture ran ahead of sound. The entry is now claimed first, so a shed
 frame takes it along.
 
+### Fixed: ALSA waits off the worker, wakes from a suspend, and capture works (#571)
+
+- **`AlsaSink` and `AlsaSrc` blocked their tokio worker.** They opened the
+  PCM in blocking mode, so `writei`/`readi` waited in the kernel on a worker
+  thread: on a current-thread runtime, a 5 ms ticker beside a 2 s playback
+  never ran at all. Both now open it non-blocking. A full or empty device
+  answers `EAGAIN`, and the element waits on the PCM's poll descriptors
+  through the reactor, each registered for the events ALSA names for it, as
+  `snd_pcm_poll_descriptors_revents` reads them (the PipeWire plugin signals
+  playback on an eventfd turning readable). A wait lasts a period at most,
+  so a descriptor that never fires costs a retry, not the stream. Opening a
+  busy device now fails at once with `DeviceError::Busy` instead of waiting
+  for it to be free, and so does `is_available()`.
+- **A system suspend ended the run.** After a laptop sleeps, the device
+  answers `ESTRPIPE`, which was a plain error. Both elements now ask it to
+  resume, every 100 ms for up to 5 s while it is still waking, and
+  re-prepare a device that cannot resume. The sink skips the audio it lost,
+  as after an underrun.
+- **The end of the stream no longer blocks the sink.** The EOS event used to
+  `snd_pcm_drain`, holding the worker for up to a device buffer. The sink now
+  releases the clock from the position the device has reached, and
+  `finish` sleeps until `snd_pcm_delay` says the device has played what it
+  holds; an abort drops it instead (#400). `drain` is not used: in
+  non-blocking mode it leaves the waiting to the caller, and the PipeWire
+  plugin's drain blocks whatever the mode.
+- **`AlsaSrc` panicked without an arena.** It read into `ctx.output()`, which
+  only an arena given at `add_async_source_with_arena` provides, so `alsasrc`
+  from the factory, or any `add_async_source`, panicked on its first buffer,
+  and so did a run where downstream held every slot. It now owns an
+  `OutputArena` sized by the executor's budget, a period per buffer, and
+  returns its own buffers with a duration stamped. When downstream holds
+  every slot, or its flow state says it is behind, the period is still read
+  (into a scratch buffer allocated once) so that the device does not
+  overrun, then dropped. That path used to allocate a `Vec` per call. The
+  capture stream is started by the first `produce`, and again after an
+  overrun or a suspend: prepared and never started, a capture stream does not
+  fill, and the wait for its first period never ended. `samples_dropped()`
+  counts periods dropped for either reason. A dropped period still counts
+  on the sample-count timeline that PTS falls back to when the device gives
+  no timestamp, so what follows keeps its true time. The next buffer handed
+  on is flagged `DISCONT`. That fallback also stamps a buffer with its first
+  sample now, where it used to stamp its last.
+  Each buffer now declares its format (`Metadata.format`, the `AudioRaw` the
+  device granted), as every decoder's does. Neither the old path nor the new
+  one stamped it, so `alsasrc ! pipewiresink` without a pinned format was
+  refused for a buffer that "declares no raw audio format".
+
 ### Fixed: a playlist's huge `EXTINF` no longer panics whoever asks how much is buffered (#582)
 
 `HlsSrcHandle::buffered()` turned a sum of segment durations into a
