@@ -381,6 +381,61 @@ fn a_strided_plane_layout_survives_both_encodings() {
     assert_projections_agree(&packed, "packed i420");
 }
 
+/// A layout is the peer's to write. One that cannot describe its frame —
+/// no planes, more than the descriptor holds, the wrong number for the
+/// format, a stride narrower than a row — panicked the receiver
+/// (`PlaneLayout::from_planes` asserts the count) or sent the converters
+/// past a row (#539). The descriptor refuses it like any field it cannot
+/// read; the attachment drops it, as it drops a colour it cannot read.
+#[test]
+fn a_plane_layout_that_cannot_describe_its_frame_is_refused() {
+    let layout = PlaneLayout::from_planes(&[
+        PlaneDesc {
+            offset: 0,
+            stride: 2048,
+        },
+        PlaneDesc {
+            offset: 2048 * 1088,
+            stride: 1024,
+        },
+        PlaneDesc {
+            offset: 2048 * 1088 + 1024 * 544,
+            stride: 1024,
+        },
+    ]);
+    let mut meta = base();
+    meta.set_video_planes(1920, 1080, PixelFormat::I420, layout);
+
+    type Corrupt = fn(&mut IpcDescriptor);
+    let corrupt: [(&str, Corrupt); 4] = [
+        ("no planes", |d| d.plane_count = 0),
+        ("five planes", |d| d.plane_count = 5),
+        ("two planes of I420", |d| d.plane_count = 2),
+        ("a narrow stride", |d| d.plane_stride[0] = 1919),
+    ];
+    for (what, corrupt) in corrupt {
+        let mut descriptor = IpcDescriptor::encode(0, &slot(), &meta);
+        corrupt(&mut descriptor);
+        let error = descriptor.decode().expect_err(what).to_string();
+        assert!(error.contains("plane"), "{what}: {error}");
+    }
+
+    let wire = WireMetadata::from_metadata(&meta, &[]);
+    for planes in [
+        vec![],
+        vec![(0, 2048); 5],
+        vec![(0, 1919), (0, 1024), (0, 1024)],
+    ] {
+        let mut wire = wire.clone();
+        wire.planes.as_mut().expect("the layout travels").planes = planes.clone();
+        let back = WireMetadata::decode(&wire.encode())
+            .expect("decodes")
+            .to_metadata();
+        assert_eq!(back.planes, None, "{planes:?}");
+        assert_eq!(back.video_dims(), Some((1920, 1080)), "the rest survives");
+    }
+}
+
 /// The sentinels have to survive as sentinels, not as very large numbers.
 #[test]
 fn absent_timestamps_survive_both_encodings() {

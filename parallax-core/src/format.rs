@@ -893,6 +893,64 @@ impl PlaneLayout {
         }
     }
 
+    /// A layout another process or machine sent, checked where
+    /// [`from_planes`](Self::from_planes) trusts its producer (#539).
+    ///
+    /// The count must be one [`MAX_PLANES`] can hold — `from_planes` panics
+    /// on any other, and the count is the peer's to write. With the frame's
+    /// `geometry`, the layout must also have the format's planes, each with
+    /// a stride no narrower than its rows: the converters address a row as
+    /// `stride * row .. + row_bytes`, and the buffer-length gate
+    /// ([`full_span_len`](Self::full_span_len)) cannot see a stride that
+    /// makes rows overlap. Nor may a plane end past `usize`, which that gate
+    /// would wrap. The error says which rule was broken.
+    pub fn received(
+        planes: &[PlaneDesc],
+        geometry: Option<(PixelFormat, u32, u32)>,
+    ) -> Result<Self, String> {
+        if planes.is_empty() || planes.len() > MAX_PLANES {
+            return Err(format!(
+                "{} planes, where 1..={MAX_PLANES} are possible",
+                planes.len()
+            ));
+        }
+        if let Some((format, width, height)) = geometry {
+            let (geom, count) = plane_geometry(format, width, height);
+            if planes.len() != count {
+                return Err(format!(
+                    "{} planes for {format:?}, which has {count}",
+                    planes.len()
+                ));
+            }
+            for (i, (plane, &(rows, row_bytes))) in planes.iter().zip(&geom[..count]).enumerate() {
+                if plane.stride < row_bytes {
+                    return Err(format!(
+                        "plane {i}'s stride of {} bytes is narrower than its rows: \
+                         {row_bytes} bytes of {format:?} at {width}x{height}",
+                        plane.stride
+                    ));
+                }
+                // `full_span_len` and `required_len` add these unchecked; a
+                // plane whose end is past `usize` cannot lie in any buffer.
+                // Wire offsets and strides are `u32`, which a 64-bit `usize`
+                // always holds, but a 32-bit one (wasm) does not.
+                if plane
+                    .stride
+                    .checked_mul(rows)
+                    .and_then(|span| span.checked_add(plane.offset))
+                    .is_none()
+                {
+                    return Err(format!(
+                        "plane {i} at offset {} with a stride of {} bytes over {rows} rows \
+                         ends past any address",
+                        plane.offset, plane.stride
+                    ));
+                }
+            }
+        }
+        Ok(Self::from_planes(planes))
+    }
+
     /// The plane descriptors.
     pub fn planes(&self) -> &[PlaneDesc] {
         &self.planes[..self.count as usize]
@@ -2989,6 +3047,44 @@ impl From<MediaFormat> for Caps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A received layout is checked where a producer's is trusted (#539).
+    #[test]
+    fn a_received_layout_is_refused_when_it_cannot_describe_its_frame() {
+        let plane = |offset, stride| PlaneDesc { offset, stride };
+        let geometry = Some((PixelFormat::I420, 64, 48));
+        let good = [
+            plane(0, 64),
+            plane(64 * 48, 32),
+            plane(64 * 48 + 32 * 24, 32),
+        ];
+        assert_eq!(
+            PlaneLayout::received(&good, geometry),
+            Ok(PlaneLayout::from_planes(&good))
+        );
+        // Padded rows are what a layout is for.
+        let padded = [
+            plane(0, 128),
+            plane(128 * 48, 64),
+            plane(128 * 48 + 64 * 24, 64),
+        ];
+        assert!(PlaneLayout::received(&padded, geometry).is_ok());
+        // Without geometry, only the count can be checked.
+        assert!(PlaneLayout::received(&good[..1], None).is_ok());
+
+        let refused = |planes: &[PlaneDesc], geometry| {
+            PlaneLayout::received(planes, geometry).expect_err("refused")
+        };
+        assert!(refused(&[], None).contains("0 planes"));
+        assert!(refused(&[plane(0, 64); 5], None).contains("5 planes"));
+        assert!(refused(&good[..2], geometry).contains("which has 3"));
+        let narrow = [plane(0, 63), good[1], good[2]];
+        assert!(refused(&narrow, geometry).contains("plane 0's stride of 63"));
+        let endless = [plane(0, usize::MAX), good[1], good[2]];
+        assert!(refused(&endless, geometry).contains("ends past any address"));
+        let far = [good[0], good[1], plane(usize::MAX, 32)];
+        assert!(refused(&far, geometry).contains("plane 2 at offset"));
+    }
 
     /// `SampleFormat::ALL` is every variant, in wire-code order, and the
     /// properties agree with the names.

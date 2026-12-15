@@ -320,8 +320,12 @@ impl WirePlanes {
         }
     }
 
-    /// Rebuild a [`PlaneLayout`].
-    pub fn to_layout(&self) -> PlaneLayout {
+    /// Rebuild a [`PlaneLayout`], checked against the frame's `geometry`:
+    /// the planes are another machine's to write ([`PlaneLayout::received`]).
+    pub fn to_layout(
+        &self,
+        geometry: Option<(crate::format::PixelFormat, u32, u32)>,
+    ) -> Result<PlaneLayout, String> {
         let planes: Vec<PlaneDesc> = self
             .planes
             .iter()
@@ -330,7 +334,7 @@ impl WirePlanes {
                 stride: *stride as usize,
             })
             .collect();
-        PlaneLayout::from_planes(&planes)
+        PlaneLayout::received(&planes, geometry)
     }
 }
 
@@ -448,7 +452,18 @@ impl WireMetadata {
             pt: r.pt,
             marker: r.marker,
         });
-        metadata.planes = self.planes.as_ref().map(WirePlanes::to_layout);
+        // A layout that cannot describe the frame is dropped, as a colour
+        // code with no variant drops the colour: the attachment is a peer's,
+        // and `PlaneLayout::from_planes` panicked on a plane count of zero
+        // (#539). The frame then reads as packed, which a consumer checks
+        // against the payload's length.
+        let geometry = metadata.video_pixel_format().zip(metadata.video_dims());
+        metadata.planes = self.planes.as_ref().and_then(|planes| {
+            planes
+                .to_layout(geometry.map(|(format, (w, h))| (format, w, h)))
+                .inspect_err(|why| tracing::warn!("wire metadata: plane layout dropped: {why}"))
+                .ok()
+        });
         // A code with no variant here drops the whole `ColorInfo` rather than
         // guessing a component: a half-understood colour description is worse
         // than an honest "nothing was said", which consumers already handle.

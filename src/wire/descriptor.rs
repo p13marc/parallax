@@ -390,15 +390,26 @@ impl IpcDescriptor {
         // After the format, because `set_video_planes` would need geometry —
         // this writes the layout directly, and a layout without geometry is
         // exactly what the producer sent.
+        //
+        // The layout is the peer's to write: one it cannot have meant (no
+        // planes, more than the descriptor holds, a stride narrower than a
+        // row) is refused like any other field this side cannot read (#539).
         if self.presence & PRESENCE_PLANES != 0 {
-            let count = (self.plane_count as usize).min(MAX_PLANES);
+            let count = self.plane_count as usize;
+            if count > MAX_PLANES {
+                return Err(bad_wire(format!("plane count {count}")));
+            }
             let planes: Vec<PlaneDesc> = (0..count)
                 .map(|i| PlaneDesc {
                     offset: self.plane_offset[i] as usize,
                     stride: self.plane_stride[i] as usize,
                 })
                 .collect();
-            meta.planes = Some(PlaneLayout::from_planes(&planes));
+            let geometry = meta.video_pixel_format().zip(meta.video_dims());
+            meta.planes = Some(
+                PlaneLayout::received(&planes, geometry.map(|(format, (w, h))| (format, w, h)))
+                    .map_err(|why| bad_wire(format!("plane layout: {why}")))?,
+            );
         }
         Ok((slot, meta))
     }

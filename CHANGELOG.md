@@ -160,6 +160,22 @@ reason, followed by what the playlist reader made of the address. The
 "neither … nor" wording stays for an address whose first bytes were read
 and are no film.
 
+### Fixed: a peer's plane layout can no longer panic the receiver (#539)
+
+The IPC descriptor and the zenoh attachment both rebuilt a received plane
+layout with `PlaneLayout::from_planes`, which asserts 1–4 planes, so a
+sample with a plane count of zero panicked the receiving element. Strides
+were not checked either: a stride narrower than a row passed the
+buffer-length gate and sent the scalar converter arms out of range. A
+received layout now goes through `PlaneLayout::received`, which checks the
+count, and, given the frame's geometry, checks the format's plane count and
+that every stride covers its rows. The IPC descriptor refuses a bad layout
+as it refuses any field it cannot read. The zenoh attachment drops it with
+a warning, as it drops a colour code it cannot read.
+
+**Breaking:** `WirePlanes::to_layout` takes the frame's geometry and
+returns a `Result`.
+
 ### Fixed: the chapters a Matroska file shows, and `tx3g` text behind a byte-order mark (#327)
 
 - **Matroska chapters** come from the edition flagged default
