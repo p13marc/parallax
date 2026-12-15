@@ -195,6 +195,21 @@ returns a `Result`.
   `tx3g_payload` (the text bytes) and `Tx3gText` (what they are, and how to
   turn them into UTF-8 in place), which both MP4 readers share.
 
+### Fixed: `IpcSrc` checks the bytes a peer's slot reference names (#538)
+
+`SharedArena::slot_from_ipc` built a slot reference from the descriptor's
+`data_offset` and `len` without checking them. A peer that sent a range past
+its slot made the receiver read the next slot, or outside the mapping.
+`docs/security.md` said slot lookups were bounds-checked. The range must now
+lie inside the slot the reference names (a slice of it, as a sliced buffer
+sends), with overflow-checked arithmetic, or it is refused before the
+refcount is touched.
+
+**Breaking:** `SharedArena::slot_from_ipc` and `SharedArenaCache::get_slot`
+return `Result`, not `Option`. The error names the refusal: wrong arena, a
+slot the arena lacks, bytes outside the slot, or a slot already released.
+`IpcSrc` used to report every refusal as "already released".
+
 ### Fixed: an aborted real-time run no longer tells its sinks `Eos` (#514)
 
 `PipelineHandle::abort()` records the outcome, raises the cut and the

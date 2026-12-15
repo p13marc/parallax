@@ -1350,31 +1350,66 @@ impl SharedArena {
     /// This is used by client processes to access a slot that was
     /// sent via IPC. The refcount is incremented atomically.
     ///
-    /// Returns `None` if the slot is not live: not Allocated, or released
+    /// The reference is the peer's to write, so every number in it is
+    /// checked before anything is read: the arena, the slot index, and the
+    /// bytes, which must lie inside that slot's own data — a slice of it, as
+    /// [`SharedSlotRef::slice`] makes, and never past it into the next slot
+    /// or off the end of the mapping (#538).
+    ///
+    /// Also refused: a slot that is not live — not Allocated, or released
     /// (refcount already 0). Resurrection from rc=0 is refused — the sender
     /// must keep the slot alive until the receiver maps it, so a released
     /// slot means the ref is stale, and incrementing anyway would race the
     /// owner's reclaim into a double allocation (#177).
-    pub fn slot_from_ipc(&self, ipc_ref: &SharedIpcSlotRef) -> Option<SharedSlotRef> {
+    ///
+    /// The error says which; nothing is incremented when it is one.
+    pub fn slot_from_ipc(&self, ipc_ref: &SharedIpcSlotRef) -> Result<SharedSlotRef> {
         if ipc_ref.arena_id != self.arena_id {
-            return None; // Wrong arena
+            return Err(Error::Memory(format!(
+                "ipc slot ref names arena {}, not this arena ({})",
+                ipc_ref.arena_id, self.arena_id
+            )));
         }
 
-        if ipc_ref.slot_index as usize >= self.slot_count {
-            return None; // Invalid slot index
+        let index = ipc_ref.slot_index as usize;
+        if index >= self.slot_count {
+            return Err(Error::Memory(format!(
+                "ipc slot ref names slot {index} of an arena with {}",
+                self.slot_count
+            )));
         }
 
-        let sh = unsafe { &*self.slot_headers.as_ptr().add(ipc_ref.slot_index as usize) };
+        // The slot's data starts here and is `slot_size` long; the bytes
+        // named must be a range of it.
+        let slot_start = self.data_offset + index * self.slot_stride;
+        let within = ipc_ref
+            .data_offset
+            .checked_sub(slot_start)
+            .and_then(|from| from.checked_add(ipc_ref.len))
+            .is_some_and(|end| end <= self.slot_size);
+        if !within {
+            return Err(Error::Memory(format!(
+                "ipc slot ref names {} bytes at offset {}, outside slot {index} \
+                 ({} bytes at offset {slot_start})",
+                ipc_ref.len, ipc_ref.data_offset, self.slot_size
+            )));
+        }
+
+        let sh = unsafe { &*self.slot_headers.as_ptr().add(index) };
 
         // Atomically: verify (Allocated, rc >= 1) and increment.
         if !sh.try_inc_ref() {
-            return None;
+            return Err(Error::Memory(format!(
+                "ipc slot ref names slot {index}, which was already released"
+            )));
         }
 
-        Some(SharedSlotRef {
+        Ok(SharedSlotRef {
             arena: self.clone(),
             release_queue: self.release_queue,
             slot_header: unsafe { NonNull::new_unchecked(sh as *const _ as *mut _) },
+            // SAFETY: checked above to lie inside the slot, so inside the
+            // mapping (`from_fd` checks every slot fits it).
             data_ptr: unsafe {
                 NonNull::new_unchecked(self.base.as_ptr().add(ipc_ref.data_offset))
             },
@@ -1719,13 +1754,15 @@ impl SharedArenaCache {
         Ok(arena_id)
     }
 
-    /// Get a slot reference from an IPC reference.
+    /// Get a slot reference from an IPC reference, checked as
+    /// [`SharedArena::slot_from_ipc`] checks it.
     ///
     /// This increments the shared refcount.
-    pub fn get_slot(&self, ipc_ref: &SharedIpcSlotRef) -> Option<SharedSlotRef> {
+    pub fn get_slot(&self, ipc_ref: &SharedIpcSlotRef) -> Result<SharedSlotRef> {
         self.arenas
             .get(&ipc_ref.arena_id)
-            .and_then(|arena| arena.slot_from_ipc(ipc_ref))
+            .ok_or_else(|| Error::Memory(format!("unknown arena {}", ipc_ref.arena_id)))?
+            .slot_from_ipc(ipc_ref)
     }
 
     /// Check if an arena is cached.
@@ -2104,10 +2141,67 @@ mod tests {
 
         // Released slot (rc hit 0, sitting in the ring): refused.
         drop(slot);
-        assert!(
-            arena.slot_from_ipc(&ipc_ref).is_none(),
-            "a released slot must not be resurrected"
-        );
+        let error = arena
+            .slot_from_ipc(&ipc_ref)
+            .expect_err("a released slot must not be resurrected");
+        assert!(error.to_string().contains("already released"), "{error}");
+    }
+
+    /// A peer's reference names bytes inside the slot it names, or it is
+    /// refused before anything is read or counted (#538). A slice of the
+    /// slot — what a sliced buffer sends — is inside it.
+    #[test]
+    fn slot_from_ipc_refuses_bytes_outside_their_slot() {
+        let arena = SharedArena::new(4096, 4).unwrap();
+        let slot = arena.acquire().unwrap();
+        let good = slot.ipc_ref();
+        let slice = slot.slice(100, 200).ipc_ref();
+        assert_eq!(arena.slot_from_ipc(&slice).unwrap().len(), 200);
+        assert_eq!(arena.slot_from_ipc(&good).unwrap().len(), 4096);
+
+        let refused = [
+            (
+                "past the slot",
+                SharedIpcSlotRef {
+                    len: good.len + 1,
+                    ..good
+                },
+            ),
+            (
+                "before the slot",
+                SharedIpcSlotRef {
+                    data_offset: good.data_offset - 1,
+                    ..good
+                },
+            ),
+            (
+                "off the mapping",
+                SharedIpcSlotRef {
+                    data_offset: usize::MAX - 8,
+                    len: 16,
+                    ..good
+                },
+            ),
+            (
+                "an overflowing length",
+                SharedIpcSlotRef {
+                    len: usize::MAX,
+                    ..good
+                },
+            ),
+            (
+                "a slot the arena lacks",
+                SharedIpcSlotRef {
+                    slot_index: 4,
+                    ..good
+                },
+            ),
+        ];
+        let held = slot.refcount();
+        for (what, ipc_ref) in refused {
+            assert!(arena.slot_from_ipc(&ipc_ref).is_err(), "{what}");
+        }
+        assert_eq!(slot.refcount(), held, "a refusal counts nothing");
     }
 
     #[test]
@@ -2324,7 +2418,7 @@ mod tests {
                     for _ in 0..100 {
                         let dup_fd = rustix::io::fcntl_dupfd_cloexec(&arena.fd, 0).unwrap();
                         let client = unsafe { SharedArena::from_fd(dup_fd).unwrap() };
-                        if let Some(s) = client.slot_from_ipc(&ipc_ref) {
+                        if let Ok(s) = client.slot_from_ipc(&ipc_ref) {
                             let _ = s.clone();
                             // Both drop here
                         }

@@ -73,7 +73,7 @@ let (fd, _size) = recv_segment_handle(&socket)?;
 let mut cache = SharedArenaCache::new();
 unsafe { cache.map_arena(fd)? };                 // mmap once, cached by arena_id
 
-let slot = cache.get_slot(&ipc_ref).expect("live slot");
+let slot = cache.get_slot(&ipc_ref)?;                // checked: arena, slot, bytes, live
 assert_eq!(&slot.data()[..5], b"hello");
 // slot shares the refcount with process A — drop from either side is correct
 ```

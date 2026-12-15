@@ -154,7 +154,7 @@ fn test_cross_process_refcount_stress() {
                     let client_arena = unsafe { SharedArena::from_fd(dup_fd).unwrap() };
 
                     // Get the slot reference
-                    if let Some(client_slot) = client_arena.slot_from_ipc(&ipc_ref) {
+                    if let Ok(client_slot) = client_arena.slot_from_ipc(&ipc_ref) {
                         // Verify data
                         assert_eq!(&client_slot.data()[0..4], b"TEST");
                         // Clone and verify again
@@ -224,7 +224,7 @@ fn test_arena_cache_concurrent() {
                         (ipc_ref2, 0xBB)
                     };
 
-                    if let Some(slot) = cache.get_slot(&ipc_ref) {
+                    if let Ok(slot) = cache.get_slot(&ipc_ref) {
                         assert_eq!(slot.data()[0], expected);
                     }
                 }

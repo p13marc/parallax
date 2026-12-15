@@ -759,12 +759,9 @@ impl IpcSrc {
             .arena_cache
             .get(&slot_ref.arena_id)
             .ok_or_else(|| Error::Element(format!("unknown arena {}", slot_ref.arena_id)))?;
-        let slot = arena.slot_from_ipc(&slot_ref).ok_or_else(|| {
-            Error::Element(format!(
-                "stale ipc slot ref: seq {} slot {} in arena {} was already released",
-                desc.seq, slot_ref.slot_index, slot_ref.arena_id
-            ))
-        })?;
+        let slot = arena
+            .slot_from_ipc(&slot_ref)
+            .map_err(|e| Error::Element(format!("ipc descriptor seq {}: {e}", desc.seq)))?;
         let buffer = Buffer::new(MemoryHandle::with_len(slot, slot_ref.len), meta);
 
         // Ack AFTER mapping: our slot_from_ipc refcount is what lets the

@@ -28,7 +28,7 @@ Cross-process pipelines share arenas by fd. Anyone holding the arena fd can read
 - Only share arena fds with processes you trust with all of that arena's data.
 - A malicious/buggy peer can corrupt slot contents and metadata for all other mappers, and can disturb refcounts (a peer that increments without decrementing leaks slots; validation prevents *resurrecting* freed slots via `SharedIpcSlotRef`, and refcount overflow is checked).
 - Denial of service by a peer (holding refs forever, flooding the release queue) is possible; the owner's `reclaim()` double-checks state so queue abuse cannot free live slots.
-- Buffers received from other processes are data, not capabilities: `rkyv` deserialization of IPC references is validated (`bytecheck`), and slot lookups are bounds- and state-checked.
+- Buffers received from other processes are data, not capabilities: `rkyv` deserialization of IPC references is validated (`bytecheck`), and slot lookups are bounds- and state-checked: a slot reference names an arena this side mapped, a slot that arena has, bytes inside that slot, and a slot still live, or it is refused before anything is read (#538).
 
 ### Network links
 
