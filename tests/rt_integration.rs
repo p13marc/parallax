@@ -87,7 +87,10 @@ impl Transform for RtDoubler {
     fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
         self.count.fetch_add(1, Ordering::Relaxed);
         // Double each byte (wrapping)
-        for byte in buffer.as_bytes_mut() {
+        for byte in buffer
+            .as_bytes_mut()
+            .expect("nothing else holds this buffer")
+        {
             *byte = byte.wrapping_mul(2);
         }
         Ok(Output::single(buffer))

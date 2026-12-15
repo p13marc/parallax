@@ -292,9 +292,10 @@ mod tests {
         const H: usize = 64;
         let len = W * H * 3 / 2;
         let arena = SharedArena::new(len.next_power_of_two(), 2).expect("arena");
-        let slot = arena.acquire().expect("slot");
+        // Written through the only handle to the slot: bytes are writable
+        // only by the slot's only holder (#541).
+        let mut handle = MemoryHandle::with_len(arena.acquire().expect("slot"), len);
         {
-            let mut handle = MemoryHandle::with_len(slot.clone(), len);
             let bytes = handle.as_mut_slice().expect("writable");
             bytes[..W * H].fill(16); // Y: limited-range black
             bytes[W * H..].fill(128); // U and V: neutral chroma
@@ -303,7 +304,7 @@ mod tests {
         metadata.set_video_dims(W as u32, H as u32, PixelFormat::I420);
         PacedFrame {
             frame: VideoFrame {
-                data: Buffer::new(MemoryHandle::with_len(slot, len), metadata),
+                data: Buffer::new(handle, metadata),
                 width: W as u32,
                 height: H as u32,
                 format: PixelFormat::I420,

@@ -19,7 +19,7 @@ use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::element::{
     ConsumeContext, ExecutionHints, Output, ProduceContext, ProduceResult, Sink, Source, Transform,
 };
-use parallax::error::Result;
+use parallax::error::{Error, Result};
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
 use parallax::pipeline::{Executor, ExecutorConfig, Pipeline};
@@ -54,7 +54,7 @@ impl Source for AudioSource {
         let handle = MemoryHandle::with_len(slot, num_samples * 4);
         let mut buffer = Buffer::new(handle, Metadata::from_sequence(self.count));
 
-        let data = buffer.as_bytes_mut();
+        let data = buffer.as_bytes_mut().expect("a slot just acquired is ours");
         for i in 0..num_samples {
             let sample = (i as f32) / (num_samples as f32); // 0.0 to ~1.0
             let offset = i * 4;
@@ -84,7 +84,14 @@ struct RtGain {
 
 impl Transform for RtGain {
     fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
-        let data = buffer.as_bytes_mut();
+        // In place, so only a buffer nothing else holds: linked to a second
+        // consumer as well, this would be changing samples it reads.
+        // `Gain` copies into a slot of its own then; this example refuses.
+        let Some(data) = buffer.as_bytes_mut() else {
+            return Err(Error::Element(
+                "rt_gain: the buffer is shared and this example changes it in place".into(),
+            ));
+        };
         for sample in data.as_chunks_mut::<4>().0 {
             let val = f32::from_le_bytes(*sample);
             let out = val * self.factor;

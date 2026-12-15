@@ -379,7 +379,19 @@ impl OutputArena {
         if self.grow && self.arena.as_ref().is_some_and(|a| a.slot_size() < len) {
             self.reset();
         }
+        self.build(len, element)?;
+        self.take_slot(len, element)
+    }
 
+    /// Build the arena now, for slots of at least `len` bytes, unless it is
+    /// built already.
+    ///
+    /// [`acquire`](Self::acquire) builds it on first use. An element that
+    /// takes slots on a thread that must not allocate (a real-time one)
+    /// calls this from `set_output_budget` instead: the executor calls that
+    /// before the run, on its own thread, with the budget the arena is
+    /// sized by.
+    pub fn build(&mut self, len: usize, element: &str) -> Result<()> {
         if self.arena.is_none() {
             let slot_size = len.max(self.min_slot_size).max(1);
             // #189: an executor budget is graph-derived truth — link
@@ -406,8 +418,12 @@ impl OutputArena {
                     Error::AllocationFailed(format!("{element}: output arena: {e}"))
                 })?);
         }
+        Ok(())
+    }
 
-        let arena = self.arena.as_mut().expect("built immediately above");
+    /// A slot of the built arena, after reclaiming what downstream released.
+    fn take_slot(&mut self, len: usize, element: &str) -> Result<Option<SharedSlotRef>> {
+        let arena = self.arena.as_mut().expect("built by the caller");
         arena.reclaim();
 
         let Some(slot) = arena.acquire() else {

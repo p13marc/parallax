@@ -92,7 +92,7 @@ A `Buffer` is a `MemoryHandle` (slot reference + offset + length) plus `Metadata
 
 - `Clone` is O(1) — two atomic refcount increments (slot and arena) plus a `Metadata` clone. No data copy, and no syscall.
 - `slice(offset, len)` produces a zero-copy sub-buffer (shares the slot).
-- `as_bytes()` / `as_bytes_mut()` access the data directly in the mapped arena.
+- `as_bytes()` / `as_bytes_mut()` access the data directly in the mapped arena. `as_bytes_mut()` answers `None` unless this buffer is the slot's only holder: a fan-out clone, a slice or a process the slot was sent to all count in its refcount, and writing under them would be a race they read (#541). An element that changes samples in place copies into a slot of its own then, as `Gain` does.
 - `Buffer<()>` is the dynamic form used by pipelines; `Buffer<T>` adds a compile-time type tag (`into_dynamic()` erases it).
 
 ### `Metadata`

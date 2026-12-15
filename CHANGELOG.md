@@ -148,6 +148,26 @@ level too large to hold reads as zero. A parse string could cause the same
 panic: `throttle rate=0.000…01` divided one by the rate in the factory. It
 now goes through `Throttle::rate`, which saturates.
 
+### Fixed: `Gain` no longer changes samples a fan-out sibling is reading (#541)
+
+`Buffer::as_bytes_mut` handed out `&mut [u8]` over a slot without checking
+that the buffer was the slot's only holder. Fan-out clones share one slot,
+so with a source linked to `Gain` and to another consumer, the other
+consumer read samples while `Gain` wrote them. That was a data race
+reachable from safe code, and the sibling heard the gain. Bytes are now
+writable only while this buffer is the slot's only holder. Clones, slices
+and a process the slot was sent to all count in the slot's refcount. When
+the slot is shared, `Gain` scales a copy in a slot of its own; linked
+alone, it still scales in place. Its copy arena is built when the executor
+hands it a budget, before the run, so a fanned-out `Gain` on a real-time
+thread allocates nothing. `OutputArena::build(len, element)` is new for
+that: it builds an arena ahead of its first `acquire`.
+
+**Breaking:** `Buffer::as_bytes_mut` returns `Option<&mut [u8]>`: `None`
+while the slot is shared, read-only DmaBuf or External. It used to panic on
+the last two. `try_as_bytes_mut` is gone; `as_bytes_mut` is the one
+accessor. `MemoryHandle::as_mut_slice` answers `None` while shared too.
+
 ### Fixed: a film on a server that states no length is not told it is no film (#327)
 
 The player asks a web address for a file first. When the server answers

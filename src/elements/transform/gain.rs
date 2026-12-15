@@ -4,12 +4,18 @@
 //! buffer's [`MediaFormat::AudioRaw`] metadata (S16/S32/F32/U8). A buffer
 //! without that metadata is an error — the old behavior silently assumed
 //! f32LE, which corrupted S16 streams into noise (#159).
-//! No allocations, no blocking — safe for real-time threads.
+//! Linked alone it scales in place. Beside another consumer the slot is
+//! shared, and it scales a copy in an arena of its own (#541), built when
+//! the executor hands it a budget, before the run. Either way nothing is
+//! allocated and nothing blocks while it runs, so it is safe on a
+//! real-time thread. The one exception is a buffer larger than
+//! [`COPY_SLOT_SIZE`], which rebuilds the copy arena once.
 
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{ExecutionHints, LatencyHint, Output, ProcessingHint, Transform};
 use crate::error::{Error, Result};
 use crate::format::{MediaFormat, SampleFormat};
+use crate::memory::{OutputArena, OutputBudget, defaults};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -95,7 +101,17 @@ pub struct Gain {
     /// `process` does a single relaxed load, so this stays RT-safe.
     factor: Arc<AtomicU32>,
     name: String,
+    /// Where a buffer whose slot is shared goes to be scaled (#541). Built
+    /// in `set_output_budget`, before the run, so a fanned-out `Gain` on a
+    /// real-time thread only takes slots from it; linked alone, it never
+    /// asks it for one.
+    output: OutputArena,
 }
+
+/// The slot size of the copy arena: 64 KiB, or 8192 stereo `f32` frames.
+/// That is more than any common audio packet (AAC 1024 frames, Opus 20 ms,
+/// FLAC 4096); a larger buffer rebuilds the arena once.
+pub const COPY_SLOT_SIZE: usize = 8 * defaults::AUDIO_SLOT_SIZE;
 
 impl Gain {
     /// Create a new gain element with the given factor.
@@ -108,7 +124,21 @@ impl Gain {
         Self {
             factor: Arc::new(AtomicU32::new(factor.to_bits())),
             name: "gain".to_string(),
+            output: OutputArena::new(defaults::AUDIO_SLOT_COUNT)
+                .with_min_slot_size(COPY_SLOT_SIZE)
+                .grow_to_fit(),
         }
+    }
+
+    /// `buffer`'s bytes and metadata in a slot of this element's own.
+    fn own_copy(&mut self, buffer: &Buffer) -> Result<Buffer> {
+        let bytes = buffer.as_bytes();
+        let mut slot = self.output.acquire(bytes.len(), &self.name)?;
+        slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
+        Ok(Buffer::new(
+            MemoryHandle::with_len(slot, bytes.len()),
+            buffer.metadata().clone(),
+        ))
     }
 
     /// Get a cloneable handle for changing the gain at runtime.
@@ -188,15 +218,28 @@ impl Transform for Gain {
             return Ok(Output::single(buffer));
         }
 
+        // In place when the bytes are this buffer's alone. Linked beside
+        // another consumer (fan-out), the slot is the sibling's too, and
+        // scaling it would be a race the sibling hears (#541): copy it into
+        // a slot of our own first. Read-only memory takes the same path.
+        if buffer.as_bytes_mut().is_none() {
+            buffer = self.own_copy(&buffer)?;
+        }
+        let Some(data) = buffer.as_bytes_mut() else {
+            return Err(Error::Element(format!(
+                "{}: a slot just taken from its own arena is shared",
+                self.name
+            )));
+        };
+
         // Fast path: mute. Digital silence is 0 for the signed and float
         // formats but the midpoint for unsigned 8-bit.
         if factor == 0.0 {
-            buffer.as_bytes_mut().fill(fmt.sample_format.silence_byte());
+            data.fill(fmt.sample_format.silence_byte());
             return Ok(Output::single(buffer));
         }
 
-        // Scale in-place, branched on the stream's actual sample format.
-        let data = buffer.as_bytes_mut();
+        // Scale, branched on the stream's actual sample format.
         // One body per sample type; the byte order picks the codec.
         macro_rules! scale {
             ($n:literal, $from:path, $to:ident, $map:expr) => {
@@ -239,6 +282,16 @@ impl Transform for Gain {
         &self.name
     }
 
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
+        // Now, on the executor's thread, rather than on the first shared
+        // buffer, which may arrive on a real-time one. A failure here is not
+        // the run's end: the first shared buffer tries again, and reports it.
+        if let Err(e) = self.output.build(COPY_SLOT_SIZE, &self.name) {
+            tracing::warn!("{}: copy arena not built before the run: {e}", self.name);
+        }
+    }
+
     fn execution_hints(&self) -> ExecutionHints {
         ExecutionHints {
             rt_safe: true,
@@ -275,7 +328,7 @@ mod tests {
         let byte_len = samples.len() * 4;
         let handle = MemoryHandle::with_len(slot, byte_len);
         let mut buffer = Buffer::new(handle, audio_metadata(seq, SampleFormat::F32Le));
-        let data = buffer.as_bytes_mut();
+        let data = buffer.as_bytes_mut().expect("a fresh slot");
         for (i, &sample) in samples.iter().enumerate() {
             data[i * 4..(i + 1) * 4].copy_from_slice(&sample.to_le_bytes());
         }
@@ -288,7 +341,7 @@ mod tests {
         let byte_len = samples.len() * 2;
         let handle = MemoryHandle::with_len(slot, byte_len);
         let mut buffer = Buffer::new(handle, audio_metadata(seq, SampleFormat::S16Le));
-        let data = buffer.as_bytes_mut();
+        let data = buffer.as_bytes_mut().expect("a fresh slot");
         for (i, &sample) in samples.iter().enumerate() {
             data[i * 2..(i + 1) * 2].copy_from_slice(&sample.to_le_bytes());
         }
@@ -313,6 +366,37 @@ mod tests {
             .iter()
             .map(|chunk| f32::from_le_bytes(*chunk))
             .collect()
+    }
+
+    /// Linked beside another consumer, `Gain` scales a copy: the slot is
+    /// the sibling's too, and the sibling hears no gain (#541). Muting
+    /// takes the same path.
+    #[test]
+    fn a_shared_buffer_is_scaled_in_a_copy_and_the_sibling_keeps_its_samples() {
+        for (factor, scaled) in [(0.5, [500, -1000]), (0.0, [0, 0])] {
+            let mut gain = Gain::new(factor);
+            let buffer = create_s16_buffer(&[1000, -2000], 0);
+            let sibling = buffer.clone();
+            let out = gain.transform(buffer).unwrap().into_single().unwrap();
+            assert_eq!(read_s16_samples(&out), scaled, "×{factor}");
+            assert_eq!(
+                read_s16_samples(&sibling),
+                [1000, -2000],
+                "×{factor}: the sibling's"
+            );
+            assert_ne!(
+                out.as_bytes().as_ptr(),
+                sibling.as_bytes().as_ptr(),
+                "a copy"
+            );
+            assert_eq!(out.metadata().sequence, sibling.metadata().sequence);
+        }
+        // Alone, it still scales in place.
+        let mut gain = Gain::new(0.5);
+        let buffer = create_s16_buffer(&[1000, -2000], 1);
+        let at = buffer.as_bytes().as_ptr();
+        let out = gain.transform(buffer).unwrap().into_single().unwrap();
+        assert_eq!(out.as_bytes().as_ptr(), at, "in place");
     }
 
     #[test]
@@ -362,7 +446,10 @@ mod tests {
                 MemoryHandle::with_len(slot, bytes.len()),
                 audio_metadata(0, format),
             );
-            buffer.as_bytes_mut().copy_from_slice(bytes);
+            buffer
+                .as_bytes_mut()
+                .expect("a fresh slot")
+                .copy_from_slice(bytes);
             buffer
         }
         let half = |bytes: &[u8], format| {
@@ -447,7 +534,10 @@ mod tests {
             SampleFormat::U8,
         )));
         let mut buffer = Buffer::new(handle, metadata);
-        buffer.as_bytes_mut().copy_from_slice(&[0, 64, 192, 255]);
+        buffer
+            .as_bytes_mut()
+            .expect("a fresh slot")
+            .copy_from_slice(&[0, 64, 192, 255]);
 
         let mut gain = Gain::new(0.0);
         let result = gain.transform(buffer).unwrap().into_single().unwrap();
@@ -481,6 +571,17 @@ mod tests {
     fn test_gain_is_rt_safe() {
         let gain = Gain::new(1.0);
         assert!(gain.execution_hints().is_rt_safe());
+    }
+
+    /// The copy arena is built when the budget arrives, before the run, not
+    /// on the first shared buffer, which may come on a real-time thread.
+    #[test]
+    fn the_copy_arena_is_built_before_the_run() {
+        let mut gain = Gain::new(0.5);
+        assert!(!gain.output.is_built());
+        gain.set_output_budget(OutputBudget::new(4, 2));
+        let arena = gain.output.arena().expect("built by the budget");
+        assert!(arena.slot_size() >= COPY_SLOT_SIZE);
     }
 
     #[test]

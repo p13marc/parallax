@@ -187,17 +187,30 @@ impl MemoryHandle {
         unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len()) }
     }
 
-    /// Get this handle's data as a mutable byte slice.
+    /// Get this handle's data as a mutable byte slice — when the bytes are
+    /// this handle's alone to change.
     ///
-    /// `None` for a read-only DmaBuf mapping
+    /// `None` when another holder can see them (#541): a clone of this
+    /// handle (fan-out hands every branch one), a slice of the same slot, or
+    /// a process the slot was sent to — they all count in the slot's
+    /// refcount, which for a CPU slot lives in shared memory. Writing then
+    /// would be a data race reachable from safe code, and the other holders
+    /// would read the change. Also `None` for a read-only DmaBuf mapping
     /// ([`DmaBufSegment::from_fd_readonly`](crate::memory::DmaBufSegment::from_fd_readonly))
-    /// and always for External memory (the producer owns it) — CPU slots
-    /// are always writable.
+    /// and always for External memory (the producer owns it).
+    ///
+    /// `&mut self` is what makes the count final: nothing in this process
+    /// can clone the handle while the slice is alive.
     pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
-        match self {
-            Self::External { .. } => return None,
-            Self::DmaBuf { slot, .. } if slot.segment().is_read_only() => return None,
-            _ => {}
+        let alone = match self {
+            Self::External { .. } => false,
+            Self::DmaBuf { slot, .. } => {
+                !slot.segment().is_read_only() && Arc::get_mut(slot).is_some()
+            }
+            Self::Cpu { slot, .. } => slot.refcount() == 1,
+        };
+        if !alone {
+            return None;
         }
         let len = self.len();
         Some(unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), len) })
@@ -502,27 +515,16 @@ impl<T> Buffer<T> {
         bytes::Bytes::from_owner(Lent(self.memory.clone()))
     }
 
-    /// Get the buffer data as a mutable byte slice.
+    /// Get the buffer data as a mutable byte slice, for in-place
+    /// modification without allocation — when the bytes are this buffer's
+    /// alone to change.
     ///
-    /// This allows in-place modification of buffer data without
-    /// allocation, which is essential for RT-safe processing.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a read-only DmaBuf mapping (#145) or External memory
-    /// (#194) — nothing in-tree produces either into a pipeline whose
-    /// elements mutate in place; the in-place-mutating elements are CPU
-    /// audio paths. Use [`try_as_bytes_mut`](Self::try_as_bytes_mut)
-    /// where the backing is not statically known.
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        self.memory
-            .as_mut_slice()
-            .expect("read-only buffer memory (dmabuf mapping or external) cannot be mutated")
-    }
-
-    /// Get the buffer data as a mutable byte slice, or `None` for a
-    /// read-only DmaBuf mapping (#145) or External memory (#194).
-    pub fn try_as_bytes_mut(&mut self) -> Option<&mut [u8]> {
+    /// `None` when they are shared: a fan-out sibling, a slice or another
+    /// process holds the same slot (#541), or the memory is a read-only
+    /// DmaBuf mapping (#145) or External (#194). An element that changes
+    /// samples in place copies the buffer into a slot of its own then, as
+    /// [`Gain`](crate::elements::Gain) does.
+    pub fn as_bytes_mut(&mut self) -> Option<&mut [u8]> {
         self.memory.as_mut_slice()
     }
 
@@ -648,6 +650,29 @@ mod tests {
         Buffer::new(handle, Metadata::from_sequence(42))
     }
 
+    /// Bytes another holder can see are not writable (#541): a fan-out
+    /// clone, a slice of the same slot, a buffer lent out — each counts in
+    /// the slot's shared refcount. Writable again once alone.
+    #[test]
+    fn a_shared_slot_is_not_writable() {
+        let arena = SharedArena::new(4096, 1).unwrap();
+        let mut buffer = make_test_buffer(&arena, 1000);
+        assert!(buffer.as_bytes_mut().is_some(), "a fresh slot is ours");
+
+        let sibling = buffer.clone();
+        assert!(
+            buffer.as_bytes_mut().is_none(),
+            "a fan-out sibling reads it"
+        );
+        drop(sibling);
+
+        let part = buffer.slice(0, 10);
+        assert!(buffer.as_bytes_mut().is_none(), "a slice aliases it");
+        drop(part);
+
+        assert!(buffer.as_bytes_mut().is_some(), "alone again");
+    }
+
     /// Lent, a buffer's bytes are the bytes in the slot — the same
     /// address, and for a slice of a buffer the slice — and the slot stays
     /// taken until the last piece of the loan is dropped.
@@ -655,7 +680,12 @@ mod tests {
     fn lent_bytes_are_the_slot_and_hold_it() {
         let arena = SharedArena::new(4096, 1).unwrap();
         let mut buffer = make_test_buffer(&arena, 1000);
-        for (i, byte) in buffer.as_bytes_mut().iter_mut().enumerate() {
+        for (i, byte) in buffer
+            .as_bytes_mut()
+            .expect("unshared")
+            .iter_mut()
+            .enumerate()
+        {
             *byte = i as u8;
         }
 
@@ -922,7 +952,7 @@ mod dmabuf_handle_tests {
             MemoryHandle::from_dmabuf_with_len(slot, 16, 512),
             Metadata::from_sequence(0),
         );
-        buf.as_bytes_mut()[..5].copy_from_slice(b"hello");
+        buf.as_bytes_mut().expect("unshared")[..5].copy_from_slice(b"hello");
 
         let lent = buf.lend();
         assert_eq!(lent.len(), 512);
@@ -937,9 +967,19 @@ mod dmabuf_handle_tests {
     #[test]
     fn dmabuf_bytes_are_readable_and_writable() {
         let mut buf = dmabuf_buffer(1024);
-        buf.as_bytes_mut()[..5].copy_from_slice(b"hello");
+        buf.as_bytes_mut().expect("unshared")[..5].copy_from_slice(b"hello");
         assert_eq!(&buf.as_bytes()[..5], b"hello");
-        assert!(buf.try_as_bytes_mut().is_some());
+        assert!(buf.as_bytes_mut().is_some());
+    }
+
+    /// A dmabuf slot shared with a clone is read-only to both (#541).
+    #[test]
+    fn a_shared_dmabuf_slot_is_not_writable() {
+        let mut buf = dmabuf_buffer(1024);
+        let sibling = buf.clone();
+        assert!(buf.as_bytes_mut().is_none());
+        drop(sibling);
+        assert!(buf.as_bytes_mut().is_some(), "alone again");
     }
 
     #[test]
@@ -951,13 +991,13 @@ mod dmabuf_handle_tests {
             MemoryHandle::from_dmabuf(Arc::new(DmaBufSlot::new(segment))),
             Metadata::from_sequence(0),
         );
-        assert!(buf.try_as_bytes_mut().is_none());
+        assert!(buf.as_bytes_mut().is_none());
     }
 
     #[test]
     fn slice_offsets_into_the_mapping() {
         let mut buf = dmabuf_buffer(1024);
-        buf.as_bytes_mut()[100..105].copy_from_slice(b"world");
+        buf.as_bytes_mut().expect("unshared")[100..105].copy_from_slice(b"world");
         let sub = buf.slice(100, 5);
         assert_eq!(sub.as_bytes(), b"world");
         assert_eq!(sub.memory_type(), MemoryType::DmaBuf);
@@ -967,7 +1007,7 @@ mod dmabuf_handle_tests {
     fn copy_to_cpu_copies_exactly_len_bytes() {
         let arena = crate::memory::SharedArena::new(4096, 4).unwrap();
         let mut buf = dmabuf_buffer(4096);
-        buf.as_bytes_mut()[..4].copy_from_slice(b"data");
+        buf.as_bytes_mut().expect("unshared")[..4].copy_from_slice(b"data");
         let sub = buf.slice(0, 4);
         let cpu = sub.copy_to_cpu(&arena).unwrap();
         assert_eq!(cpu.memory_type(), MemoryType::Cpu);
@@ -1010,7 +1050,7 @@ mod external_handle_tests {
     #[test]
     fn external_memory_is_read_only() {
         let mut buf = external_buffer(vec![9u8; 64]);
-        assert!(buf.try_as_bytes_mut().is_none());
+        assert!(buf.as_bytes_mut().is_none());
         assert_eq!(buf.as_bytes()[0], 9, "reads stay infallible");
     }
 
