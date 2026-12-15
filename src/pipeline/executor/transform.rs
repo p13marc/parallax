@@ -29,38 +29,6 @@ pub(super) fn spawn_transform_task(
         let src_pad = crate::pipeline::probe::PadRef::src(node_id);
         let mut count: u64 = 0;
 
-        /// Helper to send output buffer to all downstream channels and bridges.
-        /// Returns whether anything downstream is still listening (#191):
-        /// `false` means every channel receiver is gone (bridges count as
-        /// alive — RT segments do not die this way). The source task has
-        /// always stopped on this signal; transforms used to discard it and
-        /// keep processing into closed channels forever, holding their own
-        /// upstream open.
-        async fn send_output(
-            buffer: Buffer,
-            epoch: u64,
-            outputs: &[OutputBranch],
-            output_bridges: &[Arc<AsyncRtBridge>],
-            tracers: &TracerRegistry,
-        ) -> bool {
-            // Move the buffer into the common single-consumer case instead
-            // of cloning for it and dropping the original (#142) — the
-            // clone was a metadata copy plus six refcount atomics per
-            // buffer per element for nothing.
-            if output_bridges.is_empty() {
-                return broadcast(outputs, buffer, epoch, tracers).await;
-            }
-            let connected = broadcast(outputs, buffer.clone(), epoch, tracers).await;
-            let (last, rest) = output_bridges
-                .split_last()
-                .expect("output_bridges checked non-empty");
-            for bridge in rest {
-                let _ = bridge.push_async(buffer.clone()).await;
-            }
-            let _ = last.push_async(buffer).await;
-            connected || !output_bridges.is_empty()
-        }
-
         /// Helper to send EOS to all downstream channels and bridges.
         async fn send_eos(outputs: &[OutputBranch], output_bridges: &[Arc<AsyncRtBridge>]) {
             broadcast_eos(outputs).await;
@@ -210,14 +178,8 @@ pub(super) fn spawn_transform_task(
                                         _ => {}
                                     }
                                     shed.reset();
-                                    if !send_output(
-                                        out,
-                                        in_epoch,
-                                        &outputs,
-                                        &output_bridges,
-                                        &tracers,
-                                    )
-                                    .await
+                                    if !deliver(out, in_epoch, &outputs, &output_bridges, &tracers)
+                                        .await
                                     {
                                         // #191: nobody downstream is listening;
                                         // exiting drops our input rx so the
@@ -319,7 +281,7 @@ pub(super) fn spawn_transform_task(
                                     buffers.len()
                                 );
                                 for buffer in buffers {
-                                    let _ = send_output(
+                                    let _ = deliver(
                                         buffer,
                                         in_epoch,
                                         &outputs,
@@ -427,9 +389,7 @@ pub(super) fn spawn_transform_task(
                                 }
                                 shed.reset();
                                 let epoch = own_epoch.load(Ordering::Acquire);
-                                if !send_output(out, epoch, &outputs, &output_bridges, &tracers)
-                                    .await
-                                {
+                                if !deliver(out, epoch, &outputs, &output_bridges, &tracers).await {
                                     // #191: see the channel path.
                                     tracing::info!(
                                         "transform '{name}': all downstream receivers gone, \
@@ -474,9 +434,8 @@ pub(super) fn spawn_transform_task(
                             };
                             for buffer in buffers {
                                 let epoch = own_epoch.load(Ordering::Acquire);
-                                let _ =
-                                    send_output(buffer, epoch, &outputs, &output_bridges, &tracers)
-                                        .await;
+                                let _ = deliver(buffer, epoch, &outputs, &output_bridges, &tracers)
+                                    .await;
                             }
                         }
                         Err(e) => {

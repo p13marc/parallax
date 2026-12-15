@@ -712,6 +712,80 @@ async fn test_the_rt_thread_flushes_its_elements_at_the_end() {
     assert_eq!(delivered(9, 3).await, 9);
 }
 
+/// An RT transform that writes every buffer in place, and counts the ones
+/// whose slot was shared, which it may not write (#541).
+struct RtWriter {
+    refused: Arc<AtomicU64>,
+}
+
+impl Transform for RtWriter {
+    fn transform(&mut self, mut buffer: Buffer) -> Result<Output> {
+        match buffer.as_bytes_mut() {
+            Some(bytes) => bytes.iter_mut().for_each(|b| *b = b.wrapping_add(1)),
+            None => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(Output::single(buffer))
+    }
+
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::rt_safe()
+    }
+}
+
+/// What an RT node gives up at the end of the stream reaches the RT reader
+/// after it as that reader's alone: the hand-out kept the buffer until the
+/// reader had run, so the reader found it shared every time.
+#[tokio::test]
+async fn an_rt_reader_may_write_what_is_flushed_to_it() {
+    /// Keeps every buffer until the end of the stream.
+    struct RtHoldAll(Vec<Buffer>);
+    impl Transform for RtHoldAll {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            self.0.push(buffer);
+            Ok(Output::none())
+        }
+        fn flush(&mut self) -> Result<Output> {
+            Ok(Output::from(std::mem::take(&mut self.0)))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    let refused = Arc::new(AtomicU64::new(0));
+    let delivered = Arc::new(AtomicU64::new(0));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(5));
+    let hold = pipeline.add_transform("hold", RtHoldAll(Vec::new()));
+    let rt = pipeline.add_transform(
+        "rt",
+        RtWriter {
+            refused: refused.clone(),
+        },
+    );
+    let sink = pipeline.add_sink("sink", CountingSink::new(delivered.clone()));
+    pipeline.link(src, hold).unwrap();
+    pipeline.link(hold, rt).unwrap();
+    pipeline.link(rt, sink).unwrap();
+
+    let executor = Executor::with_config(ExecutorConfig::hybrid());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        executor.run(&mut pipeline),
+    )
+    .await
+    .expect("the pipeline ends")
+    .unwrap();
+    assert_eq!(delivered.load(Ordering::Relaxed), 5);
+    assert_eq!(
+        refused.load(Ordering::Relaxed),
+        0,
+        "every flushed buffer was the reader's alone"
+    );
+}
+
 /// A sink that fails mid-stream leaves the RT node's output bridge full with
 /// nobody to empty it. The node holds its input back on a full bridge, so
 /// this is the case that must not turn into a hang: the run ends with the

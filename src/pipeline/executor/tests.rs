@@ -517,3 +517,49 @@ fn a_deep_link_outgrows_the_codec_floor() {
         "{slots} slots cannot outlive a 256-deep channel"
     );
 }
+
+/// `deliver` gives the last place the buffer itself, so the consumer behind
+/// a lone bridge holds its slot alone and may write it (#541), however soon
+/// it runs. A source kept its own copy until after the push, and an RT
+/// element behind it sometimes found the slot shared. With two bridges the
+/// two consumers share it, which is what fan-out is.
+#[tokio::test]
+async fn a_buffer_delivered_across_one_bridge_is_its_consumers_alone() {
+    use crate::pipeline::rt_bridge::{AsyncRtBridge, BridgeConfig};
+
+    let arena = SharedArena::new(64, 4).unwrap();
+    let buffer = |seq| {
+        Buffer::new(
+            MemoryHandle::new(arena.acquire().unwrap()),
+            Metadata::from_sequence(seq),
+        )
+    };
+    let bridge = || {
+        Arc::new(
+            AsyncRtBridge::new(BridgeConfig {
+                capacity: 4,
+                name: "test".into(),
+            })
+            .unwrap(),
+        )
+    };
+    let tracers = TracerRegistry::new();
+
+    let one = [bridge()];
+    assert!(deliver(buffer(0), 0, &[], &one, &tracers).await);
+    let mut crossed = one[0].try_pop().expect("the buffer crossed");
+    assert!(
+        crossed.as_bytes_mut().is_some(),
+        "the one consumer holds the slot alone"
+    );
+
+    let two = [bridge(), bridge()];
+    assert!(deliver(buffer(1), 0, &[], &two, &tracers).await);
+    let (mut first, second) = (two[0].try_pop().unwrap(), two[1].try_pop().unwrap());
+    assert!(first.as_bytes_mut().is_none(), "two consumers share it");
+    drop(second);
+    assert!(
+        first.as_bytes_mut().is_some(),
+        "and nothing else holds it once the other lets go"
+    );
+}

@@ -201,11 +201,7 @@ pub(super) fn spawn_source_task(
                     // control drain already bumped the epoch, so this buffer —
                     // produced after the reposition — carries the new one.
                     let epoch = own_epoch.load(Ordering::Acquire);
-                    let connected = broadcast(&outputs, buffer.clone(), epoch, &tracers).await;
-                    for bridge in &output_bridges {
-                        let _ = bridge.push_async(buffer.clone()).await;
-                    }
-                    if !connected && output_bridges.is_empty() {
+                    if !deliver(buffer, epoch, &outputs, &output_bridges, &tracers).await {
                         // Every downstream receiver is gone (a sink failed, or
                         // the pipeline is being torn down). Producing further
                         // buffers would be a busy loop into a closed channel.

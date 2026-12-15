@@ -925,30 +925,17 @@ impl RtNodes {
             .downstream_map
             .get(&node)
             .map_or(&[][..], Vec::as_slice);
-        let total = bridges.len() + readers.len();
-        // Each destination gets a clone but the last, which gets the buffer.
-        let mut buffer = Some(buffer);
-        let mut take = |place: usize| {
-            if place + 1 == total {
-                buffer.take().expect("one buffer per call")
-            } else {
-                buffer.as_ref().expect("one buffer per call").clone()
-            }
-        };
+        let mut out = HandOut::new(buffer, bridges.len() + readers.len());
         let mut drops = 0u64;
-        for (place, bridge) in bridges.iter().enumerate() {
+        for bridge in bridges {
             // A non-source checked the room first, and this thread is the
             // bridge's one producer: only a source's push can be refused.
-            if bridge.try_push(take(place)).is_err() {
+            if bridge.try_push(out.next()).is_err() {
                 drops += 1;
             }
         }
-        for (place, &reader) in readers.iter().enumerate() {
-            if self
-                .slots
-                .insert(reader, take(bridges.len() + place))
-                .is_some()
-            {
+        for &reader in readers {
+            if self.slots.insert(reader, out.next()).is_some() {
                 drops += 1;
             }
         }
@@ -1173,11 +1160,14 @@ impl RtNodes {
         // is not the real-time path.
         let bridges = self.output_bridges.get(&node).cloned().unwrap_or_default();
         let readers = self.downstream_map.get(&node).cloned().unwrap_or_default();
+        // As `place` does: a reader fed here runs before this returns, and
+        // a copy kept until then left it a slot it could not write.
+        let mut out = HandOut::new(buffer, bridges.len() + readers.len());
         for (index, bridge) in bridges.iter().enumerate() {
-            self.emit_across(node, index, bridge, buffer.clone());
+            self.emit_across(node, index, bridge, out.next());
         }
         for reader in readers {
-            self.feed(reader, buffer.clone());
+            self.feed(reader, out.next());
         }
     }
 
@@ -1274,6 +1264,39 @@ impl RtNodes {
                 self.lost,
                 END_OF_STREAM_DRAIN
             );
+        }
+    }
+}
+
+/// One buffer handed to a number of places: a clone to each but the last,
+/// which is given the buffer itself. So a lone consumer holds its slot
+/// alone and may write it (#541), and no clone is made for it.
+struct HandOut {
+    buffer: Option<crate::buffer::Buffer>,
+    left: usize,
+}
+
+impl HandOut {
+    fn new(buffer: crate::buffer::Buffer, places: usize) -> Self {
+        Self {
+            buffer: Some(buffer),
+            left: places,
+        }
+    }
+
+    /// The buffer for the next place.
+    fn next(&mut self) -> crate::buffer::Buffer {
+        self.left = self
+            .left
+            .checked_sub(1)
+            .expect("no more places than were counted");
+        if self.left == 0 {
+            self.buffer.take().expect("one buffer per hand-out")
+        } else {
+            self.buffer
+                .as_ref()
+                .expect("one buffer per hand-out")
+                .clone()
         }
     }
 }

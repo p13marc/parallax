@@ -168,6 +168,19 @@ while the slot is shared, read-only DmaBuf or External. It used to panic on
 the last two. `try_as_bytes_mut` is gone; `as_bytes_mut` is the one
 accessor. `MemoryHandle::as_mut_slice` answers `None` while shared too.
 
+### Fixed: an RT element behind an async source may write the buffer it is given (#541)
+
+An async source pushed a clone of each buffer across the bridge to the
+real-time thread and kept the original until it had moved on. An RT element
+that ran in that window found its slot shared, so since #541 it could not
+write it. `Gain` copied the buffer then, and an element that expected to
+write it failed the run (`rt_integration`'s doubler did so on CI). The source
+now hands its buffer on the way a transform does: a clone to each place but
+the last, which gets the buffer itself. The real-time thread's end of
+stream did the same for what a flush gives up: it fed the RT reader a clone
+and held the buffer until the reader had run, so the reader always found it
+shared. It now hands it out the way a cycle does.
+
 ### Fixed: a film on a server that states no length is not told it is no film (#327)
 
 The player asks a web address for a file first. When the server answers

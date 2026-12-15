@@ -520,6 +520,34 @@ pub(super) async fn broadcast(
     }
 }
 
+/// Hand `buffer` to every place an async node's output goes: each channel
+/// branch and each bridge to the RT thread. The last of them is given the
+/// buffer itself and the others a clone, so a lone consumer costs no clone
+/// (#142) and holds its slot alone, which it may write (#541). A source
+/// used to keep its own copy until after the push: an RT element behind it
+/// found its slot shared whenever it ran first, and could not write it.
+///
+/// Returns whether anything downstream still listens (#191): `false` only
+/// when every channel receiver is gone and there is no bridge — RT segments
+/// do not die this way.
+pub(super) async fn deliver(
+    buffer: Buffer,
+    epoch: u64,
+    outputs: &[OutputBranch],
+    bridges: &[Arc<AsyncRtBridge>],
+    tracers: &TracerRegistry,
+) -> bool {
+    let Some((last, rest)) = bridges.split_last() else {
+        return broadcast(outputs, buffer, epoch, tracers).await;
+    };
+    broadcast(outputs, buffer.clone(), epoch, tracers).await;
+    for bridge in rest {
+        let _ = bridge.push_async(buffer.clone()).await;
+    }
+    let _ = last.push_async(buffer).await;
+    true
+}
+
 /// Send EOS to every branch, **always delivered** and **concurrently**.
 ///
 /// A dropped EOS would leave the branch's sink waiting forever, so the lossy
