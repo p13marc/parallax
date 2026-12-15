@@ -285,7 +285,7 @@ Full catalog with feature flags in **[docs/elements.md](docs/elements.md)**. Sum
 | **Codecs** | H.264 (OpenH264), AV1 encode (rav1e) / decode (dav1d), VP8/VP9 decode (libvpx), Opus, AAC (FDK encode, Symphonia decode), AC-3/E-AC-3, FLAC/MP3/Vorbis (Symphonia), JPEG (zune-jpeg), PNG. Hardware decode via VA-API — H.264, VP8, VP9, with zero-copy dma-buf display |
 | **Devices** | `V4l2Src` (DMA-BUF export), `LibCameraSrc`, `PipeWireSrc`/`PipeWireSink`, `ScreenCaptureSrc` (XDG portal), `AlsaSrc`/`AlsaSink` (provides hardware clock) |
 | **Streaming out** | `HlsSink` (TS segments + M3U8, ABR variants), `DashSink` (fMP4 + MPD, live & VOD, fed by `FMp4Mux`) |
-| **Streaming in** | `HlsSrc` (HLS client: master/media playlists, live window following and rejoining the live edge, discontinuities, variant selection, seeking on a finished presentation, low-latency prefetch, separate audio renditions; MPEG-TS and fragmented-MP4 segments), `m3u8` playlist parser |
+| **Streaming in** | `HlsSrc` (HLS client: master/media playlists, live window following and rejoining the live edge, discontinuities, variant selection, seeking on a finished presentation, low-latency prefetch and LL-HLS parts, separate audio renditions; MPEG-TS and fragmented-MP4 segments), `m3u8` playlist parser |
 | **IPC** | `IpcSrc`/`IpcSink` (zero-copy cross-process over a shm descriptor ring) |
 
 ## Infrastructure at a glance

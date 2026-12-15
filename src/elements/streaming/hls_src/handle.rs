@@ -81,7 +81,9 @@ pub(super) struct HlsCounters {
     pub(super) segments_skipped: AtomicU64,
     pub(super) segments_retried: AtomicU64,
     pub(super) segments_prefetched: AtomicU64,
+    pub(super) parts_started: AtomicU64,
     pub(super) reloads: AtomicU64,
+    pub(super) blocking_reloads: AtomicU64,
     pub(super) discontinuities: AtomicU64,
     /// Sequence number of the segment being emitted; `u64::MAX` before any.
     pub(super) media_sequence: AtomicU64,
@@ -339,6 +341,8 @@ impl HlsCounters {
             segments_skipped: AtomicU64::new(0),
             segments_retried: AtomicU64::new(0),
             segments_prefetched: AtomicU64::new(0),
+            parts_started: AtomicU64::new(0),
+            blocking_reloads: AtomicU64::new(0),
             reloads: AtomicU64::new(0),
             discontinuities: AtomicU64::new(0),
             media_sequence: AtomicU64::new(u64::MAX),
@@ -463,7 +467,8 @@ impl HlsSrcHandle {
         }
     }
 
-    /// Segments whose download completed.
+    /// Segments whose download completed. A segment played by its parts
+    /// is not one ([`parts_started`](Self::parts_started)).
     pub fn segments_fetched(&self) -> u64 {
         self.counters.segments_fetched.load(Ordering::Relaxed)
     }
@@ -478,6 +483,18 @@ impl HlsSrcHandle {
     /// ([`HlsSrcConfig::with_low_latency`]).
     pub fn segments_prefetched(&self) -> u64 {
         self.counters.segments_prefetched.load(Ordering::Relaxed)
+    }
+
+    /// Parts of segments asked for, hinted ones included (LL-HLS,
+    /// [`HlsSrcConfig::with_low_latency`]).
+    pub fn parts_started(&self) -> u64 {
+        self.counters.parts_started.load(Ordering::Relaxed)
+    }
+
+    /// Playlist reloads asked for as blocking requests: held by the server
+    /// until the next part or segment exists (LL-HLS `CAN-BLOCK-RELOAD`).
+    pub fn blocking_reloads(&self) -> u64 {
+        self.counters.blocking_reloads.load(Ordering::Relaxed)
     }
 
     /// Segment requests that had to be made again.

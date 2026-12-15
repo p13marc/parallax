@@ -4290,3 +4290,913 @@ mod rendition {
         );
     }
 }
+
+/// A low-latency origin (LL-HLS, #347): every segment is published a
+/// quarter at a time, as `EXT-X-PART`s, and the part to come next is
+/// named by `EXT-X-PRELOAD-HINT` — a request for it is held until it
+/// exists.
+struct LlOrigin {
+    segments: Vec<Vec<u8>>,
+    /// Parts published, counted from the first part of the first segment.
+    published: usize,
+    /// `CAN-BLOCK-RELOAD=YES`: a playlist request that asks for a part
+    /// (`_HLS_msn`, `_HLS_part`) is held until it is published.
+    blocking: bool,
+    /// Parts are byte ranges of their segment's resource, and the hint is
+    /// open-ended: the rest of the segment, sent as it is published.
+    ranges: bool,
+    ended: bool,
+    /// Open-ended answers still to cut short: each sends what is published
+    /// of its segment past its start, at least a part, then goes silent
+    /// with the connection held, until the client gives up on it.
+    stalls: usize,
+    /// Open-ended answers still to end early: each sends what is published
+    /// of its segment past its start, at least a part, and closes cleanly,
+    /// its `Content-Range` stating the whole segment's length.
+    closes: usize,
+    /// Open-ended answers state no total (`bytes a-b/*`).
+    no_total: bool,
+    /// A request from a segment's end is answered with the whole segment
+    /// (200), as a cache that ignores ranges does, not with a 416.
+    whole_past_end: bool,
+    /// Open-ended requests still to refuse with a 416, as a server that
+    /// does not hold a hinted request answers one for a part it has not
+    /// made yet.
+    refusals: usize,
+    /// A part written without its URI, as `(segment, part)`: a tag the
+    /// client cannot read.
+    unreadable: Option<(usize, usize)>,
+    /// What was asked for, in order: path, and `Range` when sent.
+    log: Vec<String>,
+    /// Media bytes sent, every answer counted.
+    served: usize,
+}
+
+const PARTS: usize = 4;
+
+impl LlOrigin {
+    fn new(count: u64, published: usize) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            segments: segments(count),
+            published,
+            blocking: false,
+            ranges: false,
+            ended: false,
+            stalls: 0,
+            closes: 0,
+            no_total: false,
+            whole_past_end: false,
+            refusals: 0,
+            unreadable: None,
+            log: Vec::new(),
+            served: 0,
+        }))
+    }
+
+    /// Where part `part` of segment `segment` starts and ends in it.
+    fn bounds(&self, segment: usize, part: usize) -> (usize, usize) {
+        let len = self.segments[segment].len();
+        (len * part / PARTS, len * (part + 1) / PARTS)
+    }
+
+    /// How many bytes of `segment` are published.
+    fn available(&self, segment: usize) -> usize {
+        match self.published.saturating_sub(segment * PARTS).min(PARTS) {
+            0 => 0,
+            parts => self.bounds(segment, parts - 1).1,
+        }
+    }
+
+    fn part_line(&self, segment: usize, part: usize) -> String {
+        if self.unreadable == Some((segment, part)) {
+            return "#EXT-X-PART:DURATION=0.250\n".to_string();
+        }
+        let independent = if part == 0 { ",INDEPENDENT=YES" } else { "" };
+        if self.ranges {
+            let (start, end) = self.bounds(segment, part);
+            format!(
+                "#EXT-X-PART:DURATION=0.250,URI=\"seg/{segment}.ts\",BYTERANGE=\"{}@{start}\"{independent}\n",
+                end - start
+            )
+        } else {
+            format!("#EXT-X-PART:DURATION=0.250,URI=\"part/{segment}.{part}.ts\"{independent}\n")
+        }
+    }
+
+    fn playlist(&self) -> String {
+        let mut text = String::from(
+            "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n#EXT-X-PART-INF:PART-TARGET=0.25\n",
+        );
+        let block = if self.blocking {
+            "CAN-BLOCK-RELOAD=YES,"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "#EXT-X-SERVER-CONTROL:{block}PART-HOLD-BACK=0.75\n"
+        ));
+        text.push_str("#EXT-X-MEDIA-SEQUENCE:0\n");
+        let complete = (self.published / PARTS).min(self.segments.len());
+        for segment in 0..complete {
+            for part in 0..PARTS {
+                text.push_str(&self.part_line(segment, part));
+            }
+            text.push_str(&format!("#EXTINF:1.000,\nseg/{segment}.ts\n"));
+        }
+        if self.ended {
+            text.push_str("#EXT-X-ENDLIST\n");
+            return text;
+        }
+        if complete < self.segments.len() {
+            let written = self.published % PARTS;
+            for part in 0..written {
+                text.push_str(&self.part_line(complete, part));
+            }
+            let hint = if self.ranges {
+                let start = self.bounds(complete, written).0;
+                format!("URI=\"seg/{complete}.ts\",BYTERANGE-START={start}")
+            } else {
+                format!("URI=\"part/{complete}.{written}.ts\"")
+            };
+            text.push_str(&format!("#EXT-X-PRELOAD-HINT:TYPE=PART,{hint}\n"));
+        }
+        text
+    }
+}
+
+/// Wait, outside the lock, until `ready` says so — what a server holding a
+/// request does. Gives up after five seconds, as a server would.
+fn hold(origin: &Mutex<LlOrigin>, ready: impl Fn(&LlOrigin) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready(&origin.lock().unwrap()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Serve `origin` at `/live/playlist.m3u8`, `/live/seg/N.ts` (whole, or a
+/// range of it) and `/live/part/N.P.ts`.
+fn serve_ll(origin: Arc<Mutex<LlOrigin>>) -> TestServer {
+    serve_with(move |request: &Request| {
+        let range = match (request.range_start, request.range_end) {
+            (Some(start), Some(end)) => format!(" bytes={start}-{end}"),
+            (Some(start), None) => format!(" bytes={start}-"),
+            _ => String::new(),
+        };
+        origin
+            .lock()
+            .unwrap()
+            .log
+            .push(format!("{}{range}", request.path));
+        let (path, query) = request
+            .path
+            .split_once('?')
+            .unwrap_or((request.path.as_str(), ""));
+        let directive = |name: &str| -> Option<usize> {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+        };
+        if path == "/live/playlist.m3u8" {
+            if let Some(msn) = directive("_HLS_msn") {
+                // The part after the last of a segment is the next
+                // segment's first: the same count either way.
+                let wanted = match directive("_HLS_part") {
+                    Some(part) => msn * PARTS + part + 1,
+                    None => (msn + 1) * PARTS,
+                };
+                hold(&origin, |o| o.ended || o.published >= wanted);
+            }
+            let text = origin.lock().unwrap().playlist();
+            return Response::ok(text).header("Content-Type", "application/vnd.apple.mpegurl");
+        }
+        if let Some(name) = path
+            .strip_prefix("/live/part/")
+            .and_then(|n| n.strip_suffix(".ts"))
+        {
+            let Some((segment, part)) = name
+                .split_once('.')
+                .and_then(|(s, p)| Some((s.parse::<usize>().ok()?, p.parse::<usize>().ok()?)))
+            else {
+                return Response::not_found();
+            };
+            hold(&origin, |o| o.published > segment * PARTS + part);
+            let mut o = origin.lock().unwrap();
+            let (start, end) = o.bounds(segment, part);
+            let body = o.segments[segment][start..end].to_vec();
+            o.served += body.len();
+            return Response::ok(body);
+        }
+        let Some(segment) = path
+            .strip_prefix("/live/seg/")
+            .and_then(|n| n.strip_suffix(".ts"))
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            return Response::not_found();
+        };
+        let len = origin.lock().unwrap().segments[segment].len();
+        match (request.range_start, request.range_end) {
+            (None, _) => {
+                hold(&origin, |o| o.available(segment) == len);
+                let mut o = origin.lock().unwrap();
+                let body = o.segments[segment].clone();
+                o.served += body.len();
+                Response::ok(body)
+            }
+            (Some(start), Some(end)) => {
+                let (start, end) = (start as usize, end as usize + 1);
+                hold(&origin, |o| o.available(segment) >= end);
+                let mut o = origin.lock().unwrap();
+                let body = o.segments[segment][start..end].to_vec();
+                o.served += body.len();
+                Response::status(206, body)
+                    .header("Content-Range", format!("bytes {start}-{}/{len}", end - 1))
+            }
+            (Some(start), None) if origin.lock().unwrap().refusals > 0 => {
+                let mut o = origin.lock().unwrap();
+                o.refusals -= 1;
+                let _ = start;
+                let page = b"<html>416 Range Not Satisfiable</html>".repeat(len / 16);
+                Response::status(416, page).header("Content-Range", format!("bytes */{len}"))
+            }
+            (Some(start), None)
+                if start as usize >= len && origin.lock().unwrap().whole_past_end =>
+            {
+                let mut o = origin.lock().unwrap();
+                let body = o.segments[segment].clone();
+                o.served += body.len();
+                Response::ok(body)
+            }
+            // Past the end: nothing there, and the client is told so, with
+            // an error page as servers send one. Long enough that, read as
+            // a whole answer, it would reach past where the range starts.
+            (Some(start), None) if start as usize >= len => {
+                let page = b"<html>416 Range Not Satisfiable</html>".repeat(len / 16);
+                Response::status(416, page).header("Content-Range", format!("bytes */{len}"))
+            }
+            (Some(start), None) if origin.lock().unwrap().closes > 0 => {
+                let start = start as usize;
+                hold(&origin, |o| o.available(segment) > start);
+                let mut o = origin.lock().unwrap();
+                o.closes -= 1;
+                let available = o.available(segment);
+                let body = o.segments[segment][start..available].to_vec();
+                o.served += body.len();
+                Response::status(206, body).header(
+                    "Content-Range",
+                    format!("bytes {start}-{}/{len}", available - 1),
+                )
+            }
+            (Some(start), None) if origin.lock().unwrap().stalls > 0 => {
+                let start = start as usize;
+                hold(&origin, |o| o.available(segment) > start);
+                let mut o = origin.lock().unwrap();
+                o.stalls -= 1;
+                let sent = o.available(segment) - start;
+                o.served += sent;
+                let mut answer = Response::status(206, o.segments[segment][start..].to_vec())
+                    .header("Content-Range", format!("bytes {start}-{}/{len}", len - 1));
+                answer.stall_after = Some(sent);
+                answer
+            }
+            (Some(start), None) => {
+                // The rest of the segment, sent as it is written.
+                let mut sent = start as usize;
+                let total = if origin.lock().unwrap().no_total {
+                    "*".to_string()
+                } else {
+                    len.to_string()
+                };
+                let origin = origin.clone();
+                Response::status(206, Vec::new())
+                    .header(
+                        "Content-Range",
+                        format!("bytes {start}-{}/{total}", len - 1),
+                    )
+                    .followed_by(move || {
+                        loop {
+                            {
+                                let mut o = origin.lock().unwrap();
+                                let available = o.available(segment);
+                                if sent >= len {
+                                    return None;
+                                }
+                                if available > sent {
+                                    let piece = o.segments[segment][sent..available].to_vec();
+                                    sent = available;
+                                    o.served += piece.len();
+                                    return Some(piece);
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    })
+            }
+        }
+    })
+}
+
+/// How many times `path` was asked for.
+fn asked(origin: &Mutex<LlOrigin>, path: &str) -> usize {
+    origin
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .filter(|entry| entry.as_str() == path)
+        .count()
+}
+
+/// #347: playing parts, a segment is played while it is being written —
+/// the part the origin names next is asked for before it exists — and the
+/// segment it adds up to is never fetched.
+///
+/// Two segments and two parts are out. `PART-HOLD-BACK` is three parts,
+/// which reach back to the last part of segment 1; that part does not
+/// start with a keyframe, so playback joins at segment 1's first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parts_are_played_as_they_are_written_and_their_segment_is_not_fetched() {
+    let origin = LlOrigin::new(6, 2 * PARTS + 2);
+    let server = serve_ll(origin.clone());
+    let mut src = open(&server, config().with_low_latency(true)).await;
+    let stats = src.control();
+    let segments = origin.lock().unwrap().segments.clone();
+
+    let mut played = Played::default();
+    let so_far = segments[1].len() + origin.lock().unwrap().bounds(2, 1).1;
+    play(&mut src, &mut played, |p| p.bytes.len() >= so_far).await;
+    assert_eq!(played.bytes.len(), so_far);
+    assert_eq!(
+        played.bytes,
+        [&segments[1][..], &segments[2][..so_far - segments[1].len()]].concat()
+    );
+    // The hinted part is asked for while it does not exist yet.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while asked(&origin, "/live/part/2.2.ts") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the preload hint was not asked for"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(origin.lock().unwrap().published, 2 * PARTS + 2);
+
+    // The rest is published, and the stream ends.
+    {
+        let mut o = origin.lock().unwrap();
+        o.published = 6 * PARTS;
+        o.ended = true;
+    }
+    play(&mut src, &mut played, |p| p.ended).await;
+    assert_eq!(played.error, None);
+    assert_eq!(played.bytes, segments[1..].concat(), "every byte, once");
+    for segment in 1..6 {
+        for part in 0..PARTS {
+            assert_eq!(
+                asked(&origin, &format!("/live/part/{segment}.{part}.ts")),
+                1
+            );
+        }
+    }
+    let wholes: Vec<String> = origin
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .filter(|p| p.starts_with("/live/seg/"))
+        .cloned()
+        .collect();
+    assert!(wholes.is_empty(), "a segment was fetched whole: {wholes:?}");
+    assert_eq!(stats.parts_started(), 5 * PARTS as u64);
+    assert_eq!(stats.segments_fetched(), 0);
+}
+
+/// #347: a part whose tag cannot be read costs that part, not the
+/// playlist. It is never asked for, and the stream goes on from the part
+/// after it, marked discontinuous there. Every other part is asked for
+/// once, and no segment is fetched whole. The part is in the segment being
+/// written when playback starts, and stays in its place once that segment
+/// is complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_that_cannot_be_read_is_gone_around() {
+    let origin = LlOrigin::new(4, 2 * PARTS + 2);
+    origin.lock().unwrap().unreadable = Some((2, 1));
+    let server = serve_ll(origin.clone());
+    let mut src = open(&server, config().with_low_latency(true)).await;
+    let segments = origin.lock().unwrap().segments.clone();
+    let (start, end) = origin.lock().unwrap().bounds(2, 1);
+
+    let mut played = Played::default();
+    play(&mut src, &mut played, |p| {
+        p.bytes.len() >= segments[1].len() + start
+    })
+    .await;
+    {
+        let mut o = origin.lock().unwrap();
+        o.published = 4 * PARTS;
+        o.ended = true;
+    }
+    play(&mut src, &mut played, |p| p.ended).await;
+    assert_eq!(played.error, None);
+    let expected = [
+        &segments[1][..],
+        &segments[2][..start],
+        &segments[2][end..],
+        &segments[3][..],
+    ]
+    .concat();
+    assert_eq!(played.bytes, expected, "everything but the unreadable part");
+    assert!(
+        played.disconts.contains(&(segments[1].len() + start)),
+        "the stream is discontinuous where the part was: {:?}",
+        played.disconts
+    );
+    for segment in 1..4 {
+        for part in 0..PARTS {
+            let wanted = usize::from((segment, part) != (2, 1));
+            assert_eq!(
+                asked(&origin, &format!("/live/part/{segment}.{part}.ts")),
+                wanted,
+                "part {segment}.{part}"
+            );
+        }
+    }
+    let log = origin.lock().unwrap().log.clone();
+    assert!(
+        !log.iter().any(|p| p.starts_with("/live/seg/")),
+        "a segment was fetched whole: {log:?}"
+    );
+}
+
+/// #347: parts that are byte ranges of their segment, with an open-ended
+/// hint — the rest of the segment, sent as it is written — and a server
+/// that holds a reload until the part it asks for exists.
+///
+/// The hint's answer carries the parts listed after it, and the next
+/// segment's hint starts a new resource: every byte of the stream crosses
+/// the network once. The reloads ask for the part after the last listed,
+/// and are not timed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_ended_hint_and_blocking_reloads_fetch_every_byte_once() {
+    let origin = LlOrigin::new(4, PARTS + 2);
+    {
+        let mut o = origin.lock().unwrap();
+        o.blocking = true;
+        o.ranges = true;
+    }
+    let server = serve_ll(origin.clone());
+    // A reload interval this long would show: the reloads are not timed.
+    let config = config()
+        .with_low_latency(true)
+        .with_reload_interval(Duration::from_secs(30));
+    let mut src = open(&server, config).await;
+    let stats = src.control();
+    let segments = origin.lock().unwrap().segments.clone();
+
+    // The origin goes on publishing, a part every 40 ms, then ends.
+    let publisher = {
+        let origin = origin.clone();
+        std::thread::spawn(move || {
+            for published in PARTS + 3..=4 * PARTS {
+                std::thread::sleep(Duration::from_millis(40));
+                let mut o = origin.lock().unwrap();
+                o.published = published;
+                o.ended = published == 4 * PARTS;
+            }
+        })
+    };
+    let mut played = Played::default();
+    play(&mut src, &mut played, |p| p.ended).await;
+    publisher.join().unwrap();
+    assert_eq!(played.error, None);
+
+    // Joined at segment 0 — three parts back is its last, which is not
+    // independent — and played to the end, every byte once.
+    let all = segments.concat();
+    assert_eq!(played.bytes, all);
+    assert_eq!(
+        origin.lock().unwrap().served,
+        all.len(),
+        "a byte was sent twice"
+    );
+    let log = origin.lock().unwrap().log.clone();
+    let start = origin.lock().unwrap().bounds(1, 2).0;
+    assert!(
+        log.contains(&format!("/live/seg/1.ts bytes={start}-")),
+        "the hint was asked for open-ended: {log:#?}"
+    );
+    // The first reload asks for the part after the two listed of
+    // segment 1, and every reload is a blocking one.
+    let reloads: Vec<&String> = log
+        .iter()
+        .filter(|p| p.starts_with("/live/playlist.m3u8"))
+        .skip(1)
+        .collect();
+    assert_eq!(
+        reloads.first().map(|p| p.as_str()),
+        Some("/live/playlist.m3u8?_HLS_msn=1&_HLS_part=2")
+    );
+    assert!(
+        reloads.iter().all(|p| p.contains("_HLS_msn=")),
+        "{reloads:?}"
+    );
+    assert_eq!(stats.blocking_reloads(), reloads.len() as u64);
+    // A playlist reloaded every 30 s could not have kept up.
+    assert!(reloads.len() >= 3, "{reloads:?}");
+}
+
+/// #347: an open-ended hint whose answer stops short. The parts of its
+/// segment listed after it are passed over as on their way, so the rest is
+/// asked for again from where it stopped: nothing is lost and nothing is
+/// sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hint_that_stops_short_is_asked_for_again_from_where_it_stopped() {
+    let origin = LlOrigin::new(4, PARTS + 2);
+    {
+        let mut o = origin.lock().unwrap();
+        o.blocking = true;
+        o.ranges = true;
+        o.stalls = 1;
+    }
+    let server = serve_ll(origin.clone());
+    let config = config()
+        .with_low_latency(true)
+        .with_reload_interval(Duration::from_secs(30))
+        // How long the stalled answer takes to be given up on.
+        .with_timeout(Duration::from_millis(400))
+        .with_segment_retries(1);
+    let mut src = open(&server, config).await;
+    let stats = src.control();
+    let segments = origin.lock().unwrap().segments.clone();
+
+    let publisher = {
+        let origin = origin.clone();
+        std::thread::spawn(move || {
+            for published in PARTS + 3..=4 * PARTS {
+                std::thread::sleep(Duration::from_millis(40));
+                let mut o = origin.lock().unwrap();
+                o.published = published;
+                o.ended = published == 4 * PARTS;
+            }
+        })
+    };
+    let mut played = Played::default();
+    play(&mut src, &mut played, |p| p.ended).await;
+    publisher.join().unwrap();
+    assert_eq!(played.error, None);
+
+    let all = segments.concat();
+    let o = origin.lock().unwrap();
+    assert!(
+        played.bytes == all,
+        "every byte, in order: played {} of {}: {:#?}",
+        played.bytes.len(),
+        all.len(),
+        o.log
+    );
+    assert_eq!(o.served, all.len(), "a byte was sent twice");
+    // The rest arrived as it would have: nothing was skipped.
+    assert_eq!(played.disconts, Vec::<usize>::new());
+    // The hint (part 2 of segment 1) was asked for open-ended and sent
+    // part 2 before it stalled; the rest was then asked for from there.
+    let hint = o.bounds(1, 2).0;
+    let resumed = o.bounds(1, 3).0;
+    assert!(
+        o.log.contains(&format!("/live/seg/1.ts bytes={hint}-")),
+        "{:#?}",
+        o.log
+    );
+    assert!(
+        o.log.contains(&format!("/live/seg/1.ts bytes={resumed}-")),
+        "the rest was not asked for from where it stopped: {:#?}",
+        o.log
+    );
+    assert_eq!(stats.segments_retried(), 1);
+}
+
+/// The early-end tests' origin and source: blocking reloads, parts that are
+/// byte ranges, and a publisher that adds a part every 40 ms from part 2 of
+/// segment 1 on, to the end of segment 3.
+async fn played_by_ranges(origin: &Arc<Mutex<LlOrigin>>) -> (Played, HlsSrc) {
+    {
+        let mut o = origin.lock().unwrap();
+        o.blocking = true;
+        o.ranges = true;
+    }
+    let server = serve_ll(origin.clone());
+    let config = config()
+        .with_low_latency(true)
+        .with_reload_interval(Duration::from_secs(30))
+        .with_segment_retries(1);
+    let mut src = open(&server, config).await;
+    let publisher = {
+        let origin = origin.clone();
+        std::thread::spawn(move || {
+            for published in PARTS + 3..=4 * PARTS {
+                std::thread::sleep(Duration::from_millis(40));
+                let mut o = origin.lock().unwrap();
+                o.published = published;
+                o.ended = published == 4 * PARTS;
+            }
+        })
+    };
+    let mut played = Played::default();
+    play(&mut src, &mut played, |p| p.ended).await;
+    publisher.join().unwrap();
+    // The server is dropped here, the source with the caller.
+    drop(server);
+    (played, src)
+}
+
+/// #347: an open-ended hint whose answer ends cleanly, early — a proxy that
+/// closed, or a server that sends only the hinted part — while its
+/// `Content-Range` says the resource is longer. That is a cut, not the end:
+/// the rest is asked for from where it ended, as after a stall, so nothing
+/// is lost and nothing is sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_ended_answer_that_ends_early_is_asked_for_the_rest() {
+    let origin = LlOrigin::new(4, PARTS + 2);
+    origin.lock().unwrap().closes = 1;
+    let (played, src) = played_by_ranges(&origin).await;
+    assert_eq!(played.error, None);
+
+    let o = origin.lock().unwrap();
+    let all = o.segments.concat();
+    assert!(
+        played.bytes == all,
+        "every byte, in order: played {} of {}: {:#?}",
+        played.bytes.len(),
+        all.len(),
+        o.log
+    );
+    assert_eq!(o.served, all.len(), "a byte was sent twice");
+    assert_eq!(played.disconts, Vec::<usize>::new());
+    let hint = o.bounds(1, 2).0;
+    let resumed = o.bounds(1, 3).0;
+    assert!(
+        o.log.contains(&format!("/live/seg/1.ts bytes={hint}-")),
+        "{:#?}",
+        o.log
+    );
+    assert!(
+        o.log.contains(&format!("/live/seg/1.ts bytes={resumed}-")),
+        "the rest was not asked for from where it ended: {:#?}",
+        o.log
+    );
+    assert_eq!(src.control().segments_retried(), 1);
+}
+
+/// #347: an open-ended answer that states no total ends cleanly. Whether
+/// that is the end of the resource is not known, so it is asked once more
+/// from where it ended. A 416 to that is the end, and nothing is lost,
+/// sent twice or counted as a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_total_the_end_of_an_open_ended_answer_is_confirmed() {
+    let origin = LlOrigin::new(4, PARTS + 2);
+    origin.lock().unwrap().no_total = true;
+    let (played, src) = played_by_ranges(&origin).await;
+    assert_eq!(played.error, None);
+
+    let o = origin.lock().unwrap();
+    let all = o.segments.concat();
+    assert!(played.bytes == all, "every byte, in order: {:#?}", o.log);
+    assert_eq!(o.served, all.len(), "a byte was sent twice");
+    assert_eq!(played.disconts, Vec::<usize>::new());
+    let end = o.segments[1].len();
+    assert!(
+        o.log.contains(&format!("/live/seg/1.ts bytes={end}-")),
+        "the end was not confirmed: {:#?}",
+        o.log
+    );
+    assert_eq!(src.control().segments_retried(), 0);
+}
+
+/// #347 review: the question whether an answer with no total was the end,
+/// answered with the whole resource, is taken as the end. Read from its top
+/// to skip what was forwarded already, a resource past `MAX_RANGE_SKIP`
+/// failed the segment after every byte of it had been played.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_answered_with_the_whole_resource_is_the_end() {
+    let origin = LlOrigin::new(4, PARTS + 2);
+    {
+        let mut o = origin.lock().unwrap();
+        o.no_total = true;
+        o.whole_past_end = true;
+    }
+    let (played, src) = played_by_ranges(&origin).await;
+    assert_eq!(played.error, None);
+
+    let o = origin.lock().unwrap();
+    let all = o.segments.concat();
+    assert!(played.bytes == all, "every byte, in order: {:#?}", o.log);
+    assert_eq!(played.disconts, Vec::<usize>::new());
+    let end = o.segments[1].len();
+    assert!(
+        o.log.contains(&format!("/live/seg/1.ts bytes={end}-")),
+        "the end was not asked about: {:#?}",
+        o.log
+    );
+    assert!(
+        o.served > all.len(),
+        "the origin answered with a whole segment"
+    );
+    assert_eq!(
+        src.control().bytes(),
+        all.len() as u64,
+        "the whole answer was read to be skipped"
+    );
+    assert_eq!(src.control().segments_retried(), 0);
+}
+
+/// #347 review: a 416 to the first request of an open-ended hint is a
+/// refusal, not the end of the resource. A server that does not hold a
+/// hinted request answers one for a part it has not made; taken as the
+/// end, the parts the hint covers were lost without a word. Retried, the
+/// hint is answered, and every byte plays once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hint_refused_before_its_part_exists_is_asked_again() {
+    let origin = LlOrigin::new(4, PARTS + 2);
+    origin.lock().unwrap().refusals = 1;
+    let (played, src) = played_by_ranges(&origin).await;
+    assert_eq!(played.error, None);
+
+    let o = origin.lock().unwrap();
+    assert_eq!(o.refusals, 0, "the hint was refused once");
+    let all = o.segments.concat();
+    assert!(played.bytes == all, "every byte, in order: {:#?}", o.log);
+    assert_eq!(played.disconts, Vec::<usize>::new());
+    assert_eq!(src.control().segments_retried(), 1);
+}
+
+/// #347: a client that joined by whole segments — from the beginning, here
+/// — plays them up to the edge, and the segment being written by its parts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whole_segments_up_to_the_edge_then_parts() {
+    let origin = LlOrigin::new(5, 3 * PARTS + 2);
+    let server = serve_ll(origin.clone());
+    let config = config()
+        .with_low_latency(true)
+        .with_start(HlsStart::Beginning);
+    let mut src = open(&server, config).await;
+    let segments = origin.lock().unwrap().segments.clone();
+
+    let mut played = Played::default();
+    let so_far = segments[..3].concat().len() + origin.lock().unwrap().bounds(3, 1).1;
+    play(&mut src, &mut played, |p| p.bytes.len() >= so_far).await;
+    {
+        let mut o = origin.lock().unwrap();
+        o.published = 5 * PARTS;
+        o.ended = true;
+    }
+    play(&mut src, &mut played, |p| p.ended).await;
+    assert_eq!(played.error, None);
+    assert_eq!(played.bytes, segments.concat(), "every byte, once");
+    for segment in 0..3 {
+        assert_eq!(asked(&origin, &format!("/live/seg/{segment}.ts")), 1);
+    }
+    for segment in 3..5 {
+        assert_eq!(asked(&origin, &format!("/live/seg/{segment}.ts")), 0);
+        for part in 0..PARTS {
+            assert_eq!(
+                asked(&origin, &format!("/live/part/{segment}.{part}.ts")),
+                1
+            );
+        }
+    }
+}
+
+/// #347: the hinted part turns out to open the next segment — the origin
+/// ended the one being written before it — and is found there by its
+/// address: played once, and the part after it is next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hinted_part_that_opens_the_next_segment_is_not_played_twice() {
+    const HEAD: &str = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n\
+        #EXT-X-PART-INF:PART-TARGET=0.25\n#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=0.5\n\
+        #EXT-X-MEDIA-SEQUENCE:0\n\
+        #EXT-X-PART:DURATION=0.250,URI=\"p/0.ts\",INDEPENDENT=YES\n\
+        #EXT-X-PART:DURATION=0.250,URI=\"p/1.ts\"\n";
+    // Segment 0 being written, its third part named ahead.
+    let before = format!("{HEAD}#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"p/2.ts\"\n");
+    // Segment 0 ended after two parts; the hinted one is segment 1's first.
+    let after = format!(
+        "{HEAD}#EXTINF:0.500,\ns/0.ts\n\
+         #EXT-X-PART:DURATION=0.250,URI=\"p/2.ts\",INDEPENDENT=YES\n\
+         #EXT-X-PART:DURATION=0.250,URI=\"p/3.ts\"\n#EXTINF:0.500,\ns/1.ts\n#EXT-X-ENDLIST\n"
+    );
+    let parts: Vec<Vec<u8>> = (0..4u8).map(|n| vec![n; 1000]).collect();
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let server = {
+        let (log, parts) = (log.clone(), parts.clone());
+        serve_with(move |request: &Request| {
+            let mut log = log.lock().unwrap();
+            log.push(request.path.clone());
+            if request.path.starts_with("/live/playlist.m3u8") {
+                let ended = log.iter().any(|p| p == "/live/p/2.ts");
+                return Response::ok(if ended { after.clone() } else { before.clone() });
+            }
+            match request
+                .path
+                .strip_prefix("/live/p/")
+                .and_then(|n| n.strip_suffix(".ts"))
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                Some(n) if n < parts.len() => Response::ok(parts[n].clone()),
+                _ => Response::not_found(),
+            }
+        })
+    };
+    let mut src = open(&server, config().with_low_latency(true)).await;
+    let mut played = Played::default();
+    play(&mut src, &mut played, |p| p.ended).await;
+    assert_eq!(played.error, None);
+    // Each part is a thousand bytes of its own number.
+    let order: Vec<u8> = played.bytes.chunks(1000).map(|chunk| chunk[0]).collect();
+    assert_eq!(order, [0, 1, 2, 3], "every part, once");
+    assert_eq!(played.bytes, parts.concat());
+    let log = log.lock().unwrap();
+    for n in 0..4 {
+        let path = format!("/live/p/{n}.ts");
+        assert_eq!(log.iter().filter(|p| **p == path).count(), 1, "{log:#?}");
+    }
+    assert!(!log.iter().any(|p| p.starts_with("/live/s/")), "{log:#?}");
+}
+
+/// #347: the delivery directives of a blocking reload go in the query —
+/// beside what an address already carries, a signature say — and come out
+/// of the address the playlist is stored under.
+#[test]
+fn delivery_directives_are_added_and_taken_away() {
+    use super::playlist::{with_directives, without_directives};
+    assert_eq!(
+        with_directives("http://o/live.m3u8", 268, Some(2)),
+        "http://o/live.m3u8?_HLS_msn=268&_HLS_part=2"
+    );
+    assert_eq!(
+        with_directives("http://o/live.m3u8?sig=abc", 268, None),
+        "http://o/live.m3u8?sig=abc&_HLS_msn=268"
+    );
+    // Asked again, the old ones are replaced, not added to.
+    assert_eq!(
+        with_directives(
+            "http://o/live.m3u8?_HLS_msn=1&sig=abc&_HLS_part=0",
+            2,
+            Some(0)
+        ),
+        "http://o/live.m3u8?sig=abc&_HLS_msn=2&_HLS_part=0"
+    );
+    assert_eq!(
+        with_directives("http://o/live.m3u8#t", 3, None),
+        "http://o/live.m3u8?_HLS_msn=3#t"
+    );
+    assert_eq!(
+        without_directives("http://o/live.m3u8?_HLS_msn=268&_HLS_part=2"),
+        "http://o/live.m3u8"
+    );
+    assert_eq!(
+        without_directives("http://o/live.m3u8?a=1&_HLS_msn=268&b=2"),
+        "http://o/live.m3u8?a=1&b=2"
+    );
+    assert_eq!(
+        without_directives("http://o/live.m3u8"),
+        "http://o/live.m3u8"
+    );
+}
+
+/// #347 review: a rendition without parts, beside a variant that starts on
+/// a part of the segment being written (12 here), starts with the audio
+/// segment playing then. Not listed yet, that is the next the rendition
+/// lists. Listed already, it is that one, not one past the end: counted
+/// back from the end of each playlist, the rendition started a segment
+/// late.
+#[test]
+fn a_rendition_without_parts_starts_with_what_plays_beside_the_part() {
+    fn media(text: &str) -> MediaPlaylist {
+        match m3u8::parse(text).unwrap() {
+            Playlist::Media(playlist) => playlist,
+            other => panic!("expected a media playlist, got {other:?}"),
+        }
+    }
+    const HEAD: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-VERSION:9\n\
+                        #EXT-X-MEDIA-SEQUENCE:10\n\
+                        #EXT-X-PROGRAM-DATE-TIME:2026-12-15T00:00:00.000Z\n";
+    let variant = media(&format!(
+        "{HEAD}#EXT-X-PART-INF:PART-TARGET=0.5\n\
+         #EXTINF:2.000,\nv10.ts\n#EXTINF:2.000,\nv11.ts\n\
+         #EXT-X-PART:DURATION=0.5,URI=\"v12.0.ts\",INDEPENDENT=YES\n\
+         #EXT-X-PART:DURATION=0.5,URI=\"v12.1.ts\"\n"
+    ));
+    assert_eq!(variant.end_sequence(), 12);
+    let start = Start::Part(12, 1);
+
+    // Segment 11 is over when 12 begins: 12 is next, and not listed yet.
+    let behind = media(&format!(
+        "{HEAD}#EXTINF:2.000,\na10.ts\n#EXTINF:2.000,\na11.ts\n"
+    ));
+    assert!(behind.part_edge().is_none());
+    assert_eq!(rendition_start(&variant, &behind, start), Start::At(12));
+
+    // Segment 12 is listed: it is the one, not 13.
+    let listed = media(&format!(
+        "{HEAD}#EXTINF:2.000,\na10.ts\n#EXTINF:2.000,\na11.ts\n#EXTINF:2.000,\na12.ts\n"
+    ));
+    assert_eq!(rendition_start(&variant, &listed, start), Start::At(12));
+}

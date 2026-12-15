@@ -349,8 +349,17 @@ impl HlsSrcConfig {
     /// when the network hesitates — and it is the pipeline's to keep the
     /// latency this buys: a deep queue or a late sink gives it back.
     ///
-    /// On a playlist with no hints it changes only where a live stream is
-    /// joined.
+    /// A Low-Latency HLS playlist is played by its parts (`EXT-X-PART`),
+    /// joined `PART-HOLD-BACK` from the end ([`MediaPlaylist::part_edge`]).
+    /// The part its `EXT-X-PRELOAD-HINT` names is asked for before it
+    /// exists, and the segment the parts add up to is never fetched. Where
+    /// the server offers `CAN-BLOCK-RELOAD`, each reload asks for the next
+    /// part (`_HLS_msn`, `_HLS_part`) and is held until it exists, in place
+    /// of the reload timer. A source that joined by whole segments switches
+    /// to parts when it reaches the segment being written.
+    ///
+    /// On a playlist with neither hints nor parts it changes only where a
+    /// live stream is joined.
     ///
     /// [`with_live_edge`]: Self::with_live_edge
     pub fn with_low_latency(mut self, on: bool) -> Self {

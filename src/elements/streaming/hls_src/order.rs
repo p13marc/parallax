@@ -38,23 +38,32 @@ pub(super) struct Place {
     /// Playlist time, seconds: a finished playlist's only, where it is the
     /// same for every rendition.
     pub(super) at: Option<f64>,
-    /// `EXTINF`, seconds.
+    /// `EXTINF`, seconds — or the part's `DURATION`, for a part.
     pub(super) duration: f64,
+    /// A part of the segment (LL-HLS), not the whole of it: what follows
+    /// may be another part of the same one.
+    pub(super) part: bool,
 }
 
 impl Place {
     /// Where the next segment starts, at the earliest: right after this
     /// one, on this timeline. Its length is not known, so it counts as
     /// none.
+    ///
+    /// After a part, the earliest is another part of the same segment, so
+    /// the count stays: counted as the next segment, a lane that has said
+    /// nothing yet would let the other run up to a segment ahead of it.
     pub(super) fn next(&self) -> Place {
         let length = (self.duration.max(0.0) * 1e9) as u64;
+        let step = u64::from(!self.part);
         Place {
             timeline: self.timeline,
-            sequence: self.sequence.saturating_add(1),
-            count: self.count.saturating_add(1),
+            sequence: self.sequence.saturating_add(step),
+            count: self.count.saturating_add(step),
             date: self.date.map(|date| date.saturating_add(length)),
             at: self.at.map(|at| at + self.duration.max(0.0)),
             duration: 0.0,
+            part: false,
         }
     }
 }
@@ -76,6 +85,10 @@ pub(super) struct Positions {
 
 impl Positions {
     /// The count of the segment numbered `sequence`, started now.
+    ///
+    /// Asked again for the segment last counted, it answers the same count:
+    /// the parts of one segment (LL-HLS) are started one by one and share
+    /// their segment's place.
     pub(super) fn of(&mut self, sequence: u64) -> u64 {
         let count = match self.last {
             None => 0,
@@ -166,6 +179,7 @@ mod order_tests {
             date: None,
             at: None,
             duration: 2.0,
+            part: false,
         }
     }
 
@@ -183,6 +197,15 @@ mod order_tests {
         assert!(audio_first(&place(7_481, 1), &place(121, 1)));
         // The other way round, numbers far below.
         assert!(!audio_first(&place(3, 2), &place(122, 1)));
+    }
+
+    #[test]
+    fn the_parts_of_one_segment_share_its_count() {
+        let mut lane = Positions::default();
+        assert_eq!(lane.of(40), 0);
+        assert_eq!(lane.of(40), 0, "its second part");
+        assert_eq!(lane.of(40), 0, "its third part");
+        assert_eq!(lane.of(41), 1);
     }
 
     #[test]

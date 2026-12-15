@@ -203,6 +203,9 @@ impl Drop for HlsSrc {
 enum Start {
     /// At this segment of the playlist in hand.
     At(u64),
+    /// At this part of this segment, listed or being written (LL-HLS):
+    /// what [`MediaPlaylist::part_edge`] says.
+    Part(u64, usize),
     /// At the live edge of a playlist loaded for the purpose: the one in
     /// hand is as old as the source is, and says nothing about where the
     /// broadcast is now.
@@ -249,22 +252,49 @@ enum Role {
 /// the segment playing at the same moment — by date where both playlists
 /// have them, by playlist time on a finished presentation, as far from the
 /// end otherwise. The live edge is each playlist's own.
+///
+/// Where the variant plays parts, so does a rendition that has them, from
+/// its own hold-back. One that has none, beside a variant starting on a
+/// part of the segment being written, starts with the segment playing then:
+/// most often the next it lists, as the variant's is not finished either.
 fn rendition_start(variant: &MediaPlaylist, audio: &MediaPlaylist, start: Start) -> Start {
-    let Start::At(sequence) = start else {
-        return start;
+    let sequence = match start {
+        Start::At(sequence) => sequence,
+        Start::Part(sequence, _) => match audio.part_edge() {
+            Some((at, part)) => return Start::Part(at, part),
+            None => sequence,
+        },
+        Start::LiveEdge => return start,
     };
     let first = Start::At(audio.media_sequence);
-    if let Some(date) = variant.segment(sequence).and_then(|s| s.program_date_time)
+    // The segment being written has a date too: the variant may start on
+    // one of its parts (#347).
+    if let Some(date) = variant
+        .segment_or_in_progress(sequence)
+        .and_then(|s| s.program_date_time)
         && audio.segments.iter().any(|s| s.program_date_time.is_some())
     {
         // The last to start by then; a millisecond's grace for rounding.
         let by = date.saturating_add(1_000_000);
-        return audio
+        return match audio
             .segments
             .iter()
             .rev()
             .find(|s| s.program_date_time.is_some_and(|d| d <= by))
-            .map_or(first, |s| Start::At(s.sequence));
+        {
+            // The last listed, and over by then: what plays then is the
+            // next, which is not listed yet.
+            Some(last)
+                if last.sequence + 1 == audio.end_sequence()
+                    && last.program_date_time.is_some_and(|d| {
+                        d.saturating_add((last.duration * 1e9) as u64) <= date
+                    }) =>
+            {
+                Start::At(audio.end_sequence())
+            }
+            Some(s) => Start::At(s.sequence),
+            None => first,
+        };
     }
     if variant.end_list
         && let Some(at) = variant.start_of(sequence)
@@ -344,10 +374,16 @@ impl Launch {
             media_url: media_url.to_string(),
             playlist: playlist.clone(),
             next_sequence: match start {
-                Start::At(sequence) => sequence,
+                Start::At(sequence) | Start::Part(sequence, _) => sequence,
                 // Decided by the playlist the task loads first.
                 Start::LiveEdge => playlist.media_sequence,
             },
+            part: match start {
+                Start::Part(_, part) => Some(part),
+                _ => None,
+            },
+            last_part: None,
+            streaming: None,
             to_edge: start == Start::LiveEdge,
             pending_discont: false,
             counters: counters.clone(),
@@ -467,12 +503,16 @@ impl HlsSrc {
         // A float-to-integer cast saturates, so a playlist that claims an
         // absurd length gets an absurd duration and nothing worse.
         let duration = (!live).then(|| ClockTime::from_nanos((playlist.duration() * 1e9) as u64));
-        // Live joins `live_edge` segments back from the end (§6.3.3); on
-        // demand — or when told to — starts at the beginning.
+        // Live joins `live_edge` segments back from the end (§6.3.3), or
+        // `PART-HOLD-BACK` from it when playing parts; on demand — or when
+        // told to — starts at the beginning.
         let start = if live && config.start == HlsStart::Auto {
-            live_edge(&playlist, config.live_edge)
+            match playlist.part_edge().filter(|_| config.low_latency) {
+                Some((sequence, part)) => Start::Part(sequence, part),
+                None => Start::At(live_edge(&playlist, config.live_edge)),
+            }
         } else {
-            playlist.media_sequence
+            Start::At(playlist.media_sequence)
         };
 
         let mut notices: Vec<String> = notice.into_iter().collect();
@@ -536,7 +576,7 @@ impl HlsSrc {
             live,
             audio,
         };
-        let (receivers, task) = launch.spawn(Start::At(start), notice);
+        let (receivers, task) = launch.spawn(start, notice);
 
         Ok(Self {
             name,

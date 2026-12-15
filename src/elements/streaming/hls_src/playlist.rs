@@ -9,9 +9,10 @@ pub(super) struct Loader {
     pub(super) client: HttpClient,
     pub(super) headers: Vec<(String, String)>,
     pub(super) timeout: Duration,
-    /// List hinted segments as segments, in every media playlist loaded:
-    /// done here so that the playlist a reload is compared against and the
-    /// one it brings are counted the same way.
+    /// List hinted segments as segments, and a preload hint as the next
+    /// part, in every media playlist loaded: done here so that the playlist
+    /// a reload is compared against and the one it brings are counted the
+    /// same way.
     pub(super) hints: bool,
 }
 
@@ -29,22 +30,46 @@ impl Loader {
     }
 
     pub(super) fn get(&self, url: &str) -> crate::elements::network::http_client::HttpRequest {
+        self.get_within(url, self.timeout)
+    }
+
+    fn get_within(
+        &self,
+        url: &str,
+        timeout: Duration,
+    ) -> crate::elements::network::http_client::HttpRequest {
         self.client
             .get(url)
             .headers(self.headers.iter().cloned())
-            .timeout(Some(self.timeout))
+            .timeout(Some(timeout))
     }
 
     /// Fetch and parse a playlist. Returns the URL it was actually served
-    /// from — after redirects — which is what its relative URIs resolve
-    /// against.
+    /// from — after redirects, and without the delivery directives a
+    /// blocking reload adds — which is what its relative URIs resolve
+    /// against and the next reload asks.
     pub(super) async fn playlist(
         &self,
         url: &str,
     ) -> std::result::Result<(String, Playlist), LoadError> {
+        self.playlist_within(url, self.timeout).await
+    }
+
+    /// [`playlist`](Self::playlist), waiting up to `timeout` for the
+    /// answer: a blocking reload is held by the server until what it asks
+    /// for exists.
+    pub(super) async fn playlist_within(
+        &self,
+        url: &str,
+        timeout: Duration,
+    ) -> std::result::Result<(String, Playlist), LoadError> {
         // Any status is accepted here and judged below, so that "refused"
         // is a number and not a phrase in an error message.
-        let response = self.get(url).accept_any_status().send().await?;
+        let response = self
+            .get_within(url, timeout)
+            .accept_any_status()
+            .send()
+            .await?;
         let status = response.status();
         if !(200..300).contains(&status) {
             return Err(LoadError {
@@ -52,7 +77,7 @@ impl Loader {
                 error: Error::Element(format!("HLS: {} answered {status}", redact(url))),
             });
         }
-        let served_from = response.url().to_string();
+        let served_from = without_directives(response.url());
         let text = tokio::time::timeout(self.timeout, response.text())
             .await
             .map_err(|_| {
@@ -68,8 +93,49 @@ impl Loader {
             && let Playlist::Media(media) = &mut playlist
         {
             media.promote_hints();
+            media.promote_preload_hint();
         }
         Ok((served_from, playlist))
+    }
+}
+
+/// `url` asking for the playlist that holds segment `msn` — and its part
+/// `part`, when given (draft-pantos-hls-rfc8216bis §6.2.5.2): a server
+/// that offers `CAN-BLOCK-RELOAD` holds the request until it does. Only
+/// to be asked of such a server; any directives `url` carried are
+/// replaced.
+pub(super) fn with_directives(url: &str, msn: u64, part: Option<usize>) -> String {
+    let mut url = without_directives(url);
+    let (url_part, fragment) = match url.find('#') {
+        Some(at) => {
+            let fragment = url.split_off(at);
+            (url, fragment)
+        }
+        None => (url, String::new()),
+    };
+    let separator = if url_part.contains('?') { '&' } else { '?' };
+    let mut out = format!("{url_part}{separator}_HLS_msn={msn}");
+    if let Some(part) = part {
+        out.push_str(&format!("&_HLS_part={part}"));
+    }
+    out + &fragment
+}
+
+/// `url` without the delivery directives (`_HLS_…` query parameters) a
+/// blocking reload put in it.
+pub(super) fn without_directives(url: &str) -> String {
+    let (head, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let Some((path, query)) = head.split_once('?') else {
+        return url.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("_HLS_"))
+        .collect();
+    if kept.is_empty() {
+        format!("{path}{fragment}")
+    } else {
+        format!("{path}?{}{fragment}", kept.join("&"))
     }
 }
 

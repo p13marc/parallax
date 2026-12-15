@@ -313,7 +313,7 @@ impl HttpStream {
 }
 
 /// `"bytes 100-199/1000"` → `Some(1000)`; `"bytes 0-99/*"` → `None`.
-fn parse_content_range_total(value: &str) -> Option<u64> {
+pub(crate) fn parse_content_range_total(value: &str) -> Option<u64> {
     value.rsplit_once('/')?.1.trim().parse().ok()
 }
 
@@ -824,6 +824,12 @@ pub(crate) mod testserver {
         pub(crate) path: String,
         /// `Range: bytes=N-`, when present.
         pub(crate) range_start: Option<u64>,
+        /// The last byte of `Range: bytes=N-M`, when it names one.
+        #[cfg_attr(
+            not(feature = "hls"),
+            expect(dead_code, reason = "read by HlsSrc's routes only")
+        )]
+        pub(crate) range_end: Option<u64>,
     }
 
     /// What a handler answers.
@@ -837,6 +843,11 @@ pub(crate) mod testserver {
         /// Send this much of the body, then go silent with the connection
         /// held open.
         pub(crate) stall_after: Option<usize>,
+        /// More of the body, sent after `body` a piece at a time as this
+        /// hands it over, until it answers `None`; the body is then
+        /// delimited by closing the connection. A resource still being
+        /// written, sent as it is.
+        pub(crate) more: Option<Box<dyn FnMut() -> Option<Vec<u8>> + Send>>,
     }
 
     impl Response {
@@ -851,6 +862,7 @@ pub(crate) mod testserver {
                 body: body.into(),
                 length: true,
                 stall_after: None,
+                more: None,
             }
         }
 
@@ -873,6 +885,21 @@ pub(crate) mod testserver {
         )]
         pub(crate) fn stalling_after(mut self, sent: usize) -> Self {
             self.stall_after = Some(sent);
+            self
+        }
+
+        /// Follow the body with what `more` hands over, until it answers
+        /// `None` ([`Response::more`]).
+        #[cfg_attr(
+            not(feature = "hls"),
+            expect(dead_code, reason = "used by HlsSrc's routes only")
+        )]
+        pub(crate) fn followed_by(
+            mut self,
+            more: impl FnMut() -> Option<Vec<u8>> + Send + 'static,
+        ) -> Self {
+            self.length = false;
+            self.more = Some(Box::new(more));
             self
         }
     }
@@ -985,6 +1012,10 @@ pub(crate) mod testserver {
                     let spec = value.strip_prefix("bytes=")?;
                     spec.split_once('-')?.0.parse().ok()
                 }),
+                range_end: header("range").and_then(|value| {
+                    let spec = value.strip_prefix("bytes=")?;
+                    spec.split_once('-')?.1.parse().ok()
+                }),
             };
             if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok())
                 && len > 0
@@ -996,7 +1027,7 @@ pub(crate) mod testserver {
                 bodies.lock().unwrap().push(sent);
             }
 
-            let answer = handler(&request);
+            let mut answer = handler(&request);
             let reason = match answer.status {
                 200 => "OK",
                 206 => "Partial Content",
@@ -1027,7 +1058,22 @@ pub(crate) mod testserver {
             }
 
             response.extend_from_slice(&answer.body);
-            if stream.write_all(&response).is_err() || !answer.length {
+            if stream.write_all(&response).is_err() {
+                return;
+            }
+            if let Some(more) = &mut answer.more {
+                let _ = stream.flush();
+                while let Some(piece) = more() {
+                    if stream
+                        .write_all(&piece)
+                        .and_then(|()| stream.flush())
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            if !answer.length {
                 return;
             }
         }

@@ -338,6 +338,60 @@ and was dropped.
   chosen by (`720`, `480p30`, `lowest`); the ⚙ menu lists the clip's
   files as it lists a stream's qualities. A deleted clip says so.
 
+### Added: `HlsSrc` plays LL-HLS parts, preload hints and blocking reloads (#347)
+
+`HlsSrcConfig::with_low_latency(true)` (`low-latency=true`) now plays a
+Low-Latency HLS playlist by its parts. It joins `PART-HOLD-BACK` from the
+end, or three part targets where none is stated, moved back to a part
+playback can start at (`INDEPENDENT`, or a segment's first). It fetches each
+`EXT-X-PART` as it is listed, and asks for the part that
+`EXT-X-PRELOAD-HINT` names before that part exists; the server answers as
+the part is made. The segment the parts add up to is never fetched, so no
+byte crosses the network twice. That includes parts that are byte ranges of
+their segment, whose open-ended hint is answered with the rest of the
+segment: the parts listed after the hint arrive with it and are not asked
+for again. If that answer stops short, the rest is asked for from the byte
+where it stopped. Stopping short means the connection drops, the answer goes
+silent for the timeout, or it ends cleanly before the total its
+`Content-Range` states. `segment_retries` counts the answers that bring
+nothing. An answer that states no total is asked once more from where it
+ended, and a 416 to that is the end, as is the whole resource sent again by
+a cache that ignores ranges. A 416 to a hint's first request is a refusal
+and is asked again: a server that does not hold hinted requests answers one
+before the part exists. A hinted part that turns out to open the next
+segment is found there by its address. A source that joined by whole
+segments (`start=beginning`, or a playlist that had no parts yet) switches
+to parts when it reaches the segment being written.
+
+On a server that offers `CAN-BLOCK-RELOAD=YES`, the playlist is reloaded
+with `_HLS_msn`/`_HLS_part`, held by the server until the next part exists,
+instead of on a timer. A held reload that brings nothing new falls back to
+the timer, so a server that answers at once is not asked as fast as it
+answers.
+
+- The parser (`parallax_core::m3u8`, re-exported as
+  `elements::streaming::m3u8`) reads `EXT-X-PART`, `EXT-X-PART-INF`,
+  `EXT-X-SERVER-CONTROL` and `EXT-X-PRELOAD-HINT`. New items:
+  `Segment::parts` (`PartialSegment`, `PartRange`),
+  `MediaPlaylist::{part_target, server_control, preload_hints,
+  in_progress}` (`ServerControl`, `PreloadHint`; `in_progress` is the
+  segment being written), and the methods `part_edge`, `next_part`,
+  `promote_preload_hint`, `segment_or_in_progress` and `has_parts`.
+  `Segment` and `MediaPlaylist` gained fields, so a struct literal of
+  either needs `..Default::default()`.
+- A part or a hint whose tag cannot be read costs that part or hint, not
+  the playlist, with a warning. A part without a `URI` or `DURATION`, or
+  with a `BYTERANGE` that cannot be placed, keeps its place as a gap
+  (`PartialSegment::gap`), so the index of every part after it stays right.
+  A bad hint is dropped. `HlsSrc` asks for no gap part, `GAP=YES` ones
+  included, and marks what follows a gap `DISCONT`.
+- `HlsSrcHandle::parts_started()` and `blocking_reloads()` count parts and
+  held reloads. A part is not counted in `segments_fetched()`.
+- Not built: `EXT-X-SKIP` delta updates (`CAN-SKIP-UNTIL` is read but not
+  used) and `EXT-X-RENDITION-REPORT`. The allowance at the edge is the
+  playout delay (`ExecutorConfig::with_playout_delay`, see its entry), which
+  `parallax-player --low-latency` sets for a live stream.
+
 ### Added: a YouTube or Twitch video resumes where it was left
 
 - **Player**: a YouTube video or a Twitch recording opened by its page is

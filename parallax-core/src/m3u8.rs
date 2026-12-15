@@ -173,6 +173,83 @@ pub struct MediaPlaylist {
     /// Vendor tags that precede no segment — after the last one, usually —
     /// as `(name, value)`. This is where `#EXT-X-TWITCH-PREFETCH` lands.
     pub vendor: Vec<(String, String)>,
+    /// `EXT-X-PART-INF`'s `PART-TARGET`, seconds: an upper bound on every
+    /// part, as the target duration is on every segment (LL-HLS).
+    pub part_target: Option<f64>,
+    /// `EXT-X-SERVER-CONTROL`: what the server offers a client.
+    pub server_control: ServerControl,
+    /// `EXT-X-PRELOAD-HINT`s: resources the server names before it has
+    /// them, whose request it holds open until it does.
+    pub preload_hints: Vec<PreloadHint>,
+    /// The segment being written (LL-HLS): the parts listed after the last
+    /// segment, which has no URI yet. Its sequence number is
+    /// [`end_sequence`](Self::end_sequence), and its `duration` the sum of
+    /// its parts so far. `None` when no part follows the last segment.
+    /// Boxed: most playlists have none, and a `Segment` is large.
+    pub in_progress: Option<Box<Segment>>,
+}
+
+/// One `EXT-X-PART` (draft-pantos-hls-rfc8216bis §4.4.4.9): a piece of a
+/// segment, published as soon as it is encoded, so that a client can play
+/// a segment before it is complete.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PartialSegment {
+    /// `URI`, as written.
+    pub uri: String,
+    /// `DURATION`, seconds.
+    pub duration: f64,
+    /// `INDEPENDENT=YES`: it begins with a frame that needs no other, so
+    /// playback may start here.
+    pub independent: bool,
+    /// `BYTERANGE`: the part is a piece of its resource.
+    pub byte_range: Option<PartRange>,
+    /// `GAP=YES`: the server has nothing for it. A part whose tag cannot
+    /// be read is one too: it keeps its place, because parts are counted
+    /// (a blocking reload asks for one by its index), and nothing asks for
+    /// it.
+    pub gap: bool,
+    /// Named by `EXT-X-PRELOAD-HINT`, not listed yet
+    /// ([`MediaPlaylist::promote_preload_hint`]). Its duration is the part
+    /// target, and a request for it is answered when it exists.
+    pub hinted: bool,
+}
+
+/// A piece of a resource: `length` bytes from `offset`, or everything from
+/// `offset` on when the length is not known (a preload hint's
+/// `BYTERANGE-START` with no `BYTERANGE-LENGTH`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartRange {
+    /// The first byte.
+    pub offset: u64,
+    /// How many bytes; `None` for the rest of the resource.
+    pub length: Option<u64>,
+}
+
+/// `EXT-X-SERVER-CONTROL`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ServerControl {
+    /// `CAN-BLOCK-RELOAD=YES`: a reload asking for a segment or part not
+    /// yet published (`_HLS_msn`, `_HLS_part`) is held until it is.
+    pub can_block_reload: bool,
+    /// `PART-HOLD-BACK`, seconds: how far from the end a client playing
+    /// parts should start, at the least.
+    pub part_hold_back: Option<f64>,
+    /// `HOLD-BACK`, seconds: the same, for a client playing segments.
+    pub hold_back: Option<f64>,
+    /// `CAN-SKIP-UNTIL`, seconds: a reload may skip older segments
+    /// (`_HLS_skip`). Read, not used.
+    pub can_skip_until: Option<f64>,
+}
+
+/// One `EXT-X-PRELOAD-HINT`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreloadHint {
+    /// `TYPE`: `PART` or `MAP`.
+    pub kind: String,
+    /// `URI`, as written.
+    pub uri: String,
+    /// `BYTERANGE-START` and `BYTERANGE-LENGTH`.
+    pub byte_range: Option<PartRange>,
 }
 
 /// Why a client that plays plain MPEG-TS cannot play a playlist.
@@ -251,10 +328,21 @@ impl MediaPlaylist {
     /// discontinuities are the presentation's, so a segment of the video
     /// and a segment of the audio with the same number are on the same
     /// timeline — which is what the tag was made for.
+    ///
+    /// The segment being written ([`in_progress`](Self::in_progress)) has
+    /// one too: it follows every listed segment.
     pub fn discontinuity_sequence_of(&self, sequence: u64) -> Option<u64> {
         let index = usize::try_from(sequence.checked_sub(self.media_sequence)?).ok()?;
-        let upto = self.segments.get(..=index)?;
-        let breaks = upto.iter().filter(|s| s.discontinuity).count() as u64;
+        let (upto, own) = match self.segments.get(..=index) {
+            Some(upto) => (upto, false),
+            // The segment being written, and nothing further on.
+            None if sequence == self.end_sequence() => {
+                let writing = self.in_progress.as_deref()?;
+                (&self.segments[..], writing.discontinuity)
+            }
+            None => return None,
+        };
+        let breaks = upto.iter().filter(|s| s.discontinuity).count() as u64 + u64::from(own);
         Some(self.discontinuity_sequence.saturating_add(breaks))
     }
 
@@ -288,10 +376,16 @@ impl MediaPlaylist {
     ///
     /// The hints are consumed, so this can be called twice. A finished
     /// playlist has nothing upcoming, whatever it says.
+    ///
+    /// Nor is anything promoted beside a segment in progress
+    /// ([`in_progress`](Self::in_progress), LL-HLS parts): its parts
+    /// already describe the edge, and it holds the sequence number a hint
+    /// would take, so the two would share it and the segment in progress
+    /// could no longer be reached by it.
     pub fn promote_hints(&mut self) -> usize {
         let hints: Vec<String> = self.prefetch_hints().map(str::to_string).collect();
         self.vendor.retain(|(name, _)| name != TWITCH_PREFETCH);
-        if self.end_list {
+        if self.end_list || self.in_progress.is_some() {
             return 0;
         }
         for uri in &hints {
@@ -338,6 +432,119 @@ impl MediaPlaylist {
     pub fn segment(&self, sequence: u64) -> Option<&Segment> {
         let index = sequence.checked_sub(self.media_sequence)?;
         self.segments.get(usize::try_from(index).ok()?)
+    }
+
+    /// The segment with this sequence number, listed or being written: the
+    /// one whose parts a client playing parts reads.
+    pub fn segment_or_in_progress(&self, sequence: u64) -> Option<&Segment> {
+        self.segment(sequence).or_else(|| {
+            self.in_progress
+                .as_deref()
+                .filter(|_| sequence == self.end_sequence())
+        })
+    }
+
+    /// Whether the playlist lists parts (LL-HLS).
+    pub fn has_parts(&self) -> bool {
+        self.in_progress.is_some() || self.segments.iter().any(|s| !s.parts.is_empty())
+    }
+
+    /// Where the next part to be published will be, as `(sequence number,
+    /// part index)`: after the last part listed, hinted ones aside. What a
+    /// blocking reload asks for (`_HLS_msn`, `_HLS_part`).
+    ///
+    /// The segment being written may turn out to end where it is, and the
+    /// part to belong to the next one; a server that holds the request
+    /// answers it then too.
+    pub fn next_part(&self) -> (u64, usize) {
+        let listed = self.in_progress.as_ref().map_or(0, |writing| {
+            writing.parts.iter().filter(|p| !p.hinted).count()
+        });
+        (self.end_sequence(), listed)
+    }
+
+    /// Where a client playing parts joins a live playlist, as `(sequence
+    /// number, part index)`: `PART-HOLD-BACK` from the end (three part
+    /// targets where the server states none, the draft's minimum
+    /// recommendation), moved back to a part playback can start at — one
+    /// marked `INDEPENDENT`, or the first of a segment. `None` without
+    /// parts, or without a part target to measure the hold-back by.
+    pub fn part_edge(&self) -> Option<(u64, usize)> {
+        let hold_back = self
+            .server_control
+            .part_hold_back
+            .or(self.part_target.map(|target| 3.0 * target))?;
+        let parts: Vec<(u64, usize, &PartialSegment)> = self
+            .segments
+            .iter()
+            .chain(self.in_progress.as_deref())
+            .flat_map(|segment| {
+                segment
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, part)| !part.hinted)
+                    .map(move |(index, part)| (segment.sequence, index, part))
+            })
+            .collect();
+        let mut at = parts.len();
+        let mut behind = 0.0;
+        while at > 0 && behind < hold_back {
+            at -= 1;
+            behind += parts[at].2.duration.max(0.0);
+        }
+        // No hold-back at all: the newest part, not one past it.
+        at = at.min(parts.len().checked_sub(1)?);
+        while at > 0 && !(parts[at].2.independent || parts[at].1 == 0) {
+            at -= 1;
+        }
+        parts.get(at).map(|&(sequence, index, _)| (sequence, index))
+    }
+
+    /// List the `EXT-X-PRELOAD-HINT` of type `PART` as the next part of
+    /// the segment being written, and say whether there was one.
+    ///
+    /// The hint does not say which segment its part belongs to: it is the
+    /// part after the last one listed, which is the segment being written's
+    /// — unless the server ends that segment where it is, and the part
+    /// opens the next. A client that started it finds it in a later
+    /// playlist by its URI. Consumed, so this can be called twice; a
+    /// finished playlist has nothing upcoming.
+    pub fn promote_preload_hint(&mut self) -> bool {
+        let Some(at) = self.preload_hints.iter().position(|h| h.kind == "PART") else {
+            return false;
+        };
+        let hint = self.preload_hints.remove(at);
+        if self.end_list || hint.uri.is_empty() {
+            return false;
+        }
+        let part = PartialSegment {
+            uri: hint.uri,
+            duration: self.part_target.unwrap_or(0.0),
+            byte_range: hint.byte_range,
+            hinted: true,
+            ..Default::default()
+        };
+        if self.in_progress.is_none() {
+            let last = self.segments.last();
+            self.in_progress = Some(Box::new(Segment {
+                sequence: self.end_sequence(),
+                program_date_time: last.and_then(|s| {
+                    Some(
+                        s.program_date_time?
+                            .saturating_add((s.duration.max(0.0) * 1e9) as u64),
+                    )
+                }),
+                key_method: last.and_then(|s| s.key_method.clone()),
+                map_uri: last.and_then(|s| s.map_uri.clone()),
+                map_byte_range: last.and_then(|s| s.map_byte_range),
+                ..Default::default()
+            }));
+        }
+        let writing = self.in_progress.as_mut().expect("just made");
+        writing.duration += part.duration;
+        writing.parts.push(part);
+        true
     }
 
     /// What stands between this playlist and a client that does not
@@ -397,6 +604,9 @@ pub struct Segment {
     /// date are extrapolated, and a request for it is answered as the
     /// segment is encoded.
     pub prefetch: bool,
+    /// Its `EXT-X-PART`s, in order: the pieces it was published in before
+    /// it was complete. A server lists them for the newest segments only.
+    pub parts: Vec<PartialSegment>,
 }
 
 /// The tag Twitch names upcoming segments with. Undocumented; its shape —
@@ -566,6 +776,9 @@ fn parse_media(lines: &[&str]) -> Result<MediaPlaylist> {
     let mut clock: Option<u64> = None;
     // BYTERANGE without an offset continues from the previous range's end.
     let mut next_range_offset = 0u64;
+    // The same for a part's: from the end of the previous part's range,
+    // which must have been of the same resource.
+    let mut part_range_end: Option<(String, u64)> = None;
 
     for line in lines {
         let Some((name, value)) = tag(line) else {
@@ -687,13 +900,152 @@ fn parse_media(lines: &[&str]) -> Result<MediaPlaylist> {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             ),
+            "EXT-X-PART" => {
+                // One unreadable part costs that part, not the playlist: a
+                // client that plays whole segments never asks for it, and
+                // one that plays parts goes around it (#347).
+                let part = parse_part(value, &mut part_range_end).unwrap_or_else(|e| {
+                    tracing::warn!("{e}; the part is taken as a gap");
+                    part_range_end = None;
+                    let attrs = attributes(value);
+                    PartialSegment {
+                        uri: attr(&attrs, "URI").unwrap_or_default().to_string(),
+                        duration: attr(&attrs, "DURATION").map_or(0.0, seconds),
+                        gap: true,
+                        ..PartialSegment::default()
+                    }
+                });
+                next.parts.push(part);
+            }
+            "EXT-X-PART-INF" => {
+                let attrs = attributes(value);
+                playlist.part_target = attr(&attrs, "PART-TARGET").map(seconds);
+            }
+            "EXT-X-SERVER-CONTROL" => {
+                let attrs = attributes(value);
+                let get = |key: &str| attr(&attrs, key);
+                playlist.server_control = ServerControl {
+                    can_block_reload: get("CAN-BLOCK-RELOAD") == Some("YES"),
+                    part_hold_back: get("PART-HOLD-BACK").map(seconds),
+                    hold_back: get("HOLD-BACK").map(seconds),
+                    can_skip_until: get("CAN-SKIP-UNTIL").map(seconds),
+                };
+            }
+            "EXT-X-PRELOAD-HINT" => {
+                let attrs = attributes(value);
+                let get = |key: &str| attr(&attrs, key);
+                let number = |key: &str| -> std::result::Result<Option<u64>, String> {
+                    get(key)
+                        .map(|v| v.parse().map_err(|_| format!("{key}={v} is not a number")))
+                        .transpose()
+                };
+                // An unreadable hint is dropped, not the playlist: a hint
+                // is a head start, and the part it names is listed in a
+                // later playlist anyway (#347).
+                let range = number("BYTERANGE-START").and_then(|start| {
+                    let length = number("BYTERANGE-LENGTH")?;
+                    match (start, length) {
+                        (Some(offset), Some(length))
+                            if length == 0 || offset.checked_add(length).is_none() =>
+                        {
+                            Err(format!("it names no bytes ({length} at {offset})"))
+                        }
+                        _ => Ok((start, length)),
+                    }
+                });
+                let (start, length) = match range {
+                    Ok(range) => range,
+                    Err(why) => {
+                        tracing::warn!(
+                            "M3U8: EXT-X-PRELOAD-HINT:{value}: {why}; the hint is dropped"
+                        );
+                        continue;
+                    }
+                };
+                playlist.preload_hints.push(PreloadHint {
+                    kind: get("TYPE").unwrap_or_default().to_string(),
+                    uri: get("URI").unwrap_or_default().to_string(),
+                    // A length with no start starts at the top.
+                    byte_range: (start.is_some() || length.is_some()).then(|| PartRange {
+                        offset: start.unwrap_or(0),
+                        length,
+                    }),
+                });
+            }
             other if is_vendor(other) => next.vendor.push((other.to_string(), value.to_string())),
             _ => {}
         }
     }
     // Vendor tags after the last segment belong to the playlist.
-    playlist.vendor = next.vendor;
+    playlist.vendor = std::mem::take(&mut next.vendor);
+    // Parts after the last segment are the segment being written.
+    if !next.parts.is_empty() {
+        next.uri = String::new();
+        next.sequence = playlist.end_sequence();
+        next.duration = next.parts.iter().map(|p| p.duration).sum();
+        next.title = None;
+        next.key_method = key_method;
+        next.map_uri = map_uri;
+        next.map_byte_range = map_byte_range;
+        next.program_date_time = clock;
+        playlist.in_progress = Some(Box::new(next));
+    }
     Ok(playlist)
+}
+
+/// One `EXT-X-PART`'s attribute list. `previous` is where the last part's
+/// byte range ended, and in what: a `BYTERANGE` with no offset continues
+/// from there, and must name the same resource.
+fn parse_part(value: &str, previous: &mut Option<(String, u64)>) -> Result<PartialSegment> {
+    let attrs = attributes(value);
+    let get = |key: &str| attr(&attrs, key);
+    // A part without its URI or duration cannot be skipped either: the
+    // parts are counted, and a blocking reload asks for one by its index.
+    let (Some(uri), Some(duration)) = (get("URI"), get("DURATION")) else {
+        return Err(Error::Element(format!(
+            "M3U8: EXT-X-PART:{value} lacks a URI or a DURATION"
+        )));
+    };
+    let byte_range = match get("BYTERANGE") {
+        None => None,
+        Some(range) => {
+            let (length, offset) = match range.split_once('@') {
+                Some((length, offset)) => (length.parse().ok(), offset.parse().ok()),
+                None => (
+                    range.parse().ok(),
+                    previous
+                        .as_ref()
+                        .filter(|(last, _)| last == uri)
+                        .map(|&(_, end)| end),
+                ),
+            };
+            let end = match (length, offset) {
+                (Some(length), Some(offset)) if length > 0 => offset.checked_add(length),
+                _ => None,
+            };
+            let (Some(length), Some(offset), Some(end)) = (length, offset, end) else {
+                return Err(Error::Element(format!(
+                    "M3U8: EXT-X-PART BYTERANGE=\"{range}\" is not a byte range"
+                )));
+            };
+            *previous = Some((uri.to_string(), end));
+            Some(PartRange {
+                offset,
+                length: Some(length),
+            })
+        }
+    };
+    if byte_range.is_none() {
+        *previous = None;
+    }
+    Ok(PartialSegment {
+        uri: uri.to_string(),
+        duration: seconds(duration),
+        independent: get("INDEPENDENT") == Some("YES"),
+        byte_range,
+        gap: get("GAP") == Some("YES"),
+        hinted: false,
+    })
 }
 
 /// Split an attribute list — `KEY=VALUE,KEY="quoted, with commas"` — into
@@ -1324,5 +1676,278 @@ mod tests {
         let first =
             media("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\na.ts\n");
         assert_eq!(first.discontinuity_sequence_of(0), Some(1));
+    }
+
+    /// The LL-HLS example of draft-pantos-hls-rfc8216bis (§9.10), cut to
+    /// its last two segments and the one being written.
+    const LOW_LATENCY: &str = "#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-VERSION:6
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.0,CAN-SKIP-UNTIL=12.0
+#EXT-X-PART-INF:PART-TARGET=0.33334
+#EXT-X-MEDIA-SEQUENCE:266
+#EXT-X-PROGRAM-DATE-TIME:2019-02-14T02:13:36.106Z
+#EXTINF:4.00008,
+fileSequence266.mp4
+#EXT-X-PART:DURATION=0.33334,URI=\"filePart267.0.mp4\",INDEPENDENT=YES
+#EXT-X-PART:DURATION=0.33334,URI=\"filePart267.1.mp4\"
+#EXT-X-PART:DURATION=0.33334,URI=\"filePart267.2.mp4\"
+#EXTINF:1.00002,
+fileSequence267.mp4
+#EXT-X-PART:DURATION=0.33334,URI=\"filePart268.0.mp4\",INDEPENDENT=YES
+#EXT-X-PART:DURATION=0.33334,URI=\"filePart268.1.mp4\"
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"filePart268.2.mp4\"
+";
+
+    #[test]
+    fn parts_belong_to_the_segment_they_precede() {
+        let playlist = media(LOW_LATENCY);
+        assert_eq!(playlist.part_target, Some(0.33334));
+        assert_eq!(
+            playlist.server_control,
+            ServerControl {
+                can_block_reload: true,
+                part_hold_back: Some(1.0),
+                hold_back: None,
+                can_skip_until: Some(12.0),
+            }
+        );
+        assert!(playlist.has_parts());
+        assert!(playlist.segments[0].parts.is_empty());
+        let parts: Vec<&str> = playlist.segments[1]
+            .parts
+            .iter()
+            .map(|p| p.uri.as_str())
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                "filePart267.0.mp4",
+                "filePart267.1.mp4",
+                "filePart267.2.mp4"
+            ]
+        );
+        assert!(playlist.segments[1].parts[0].independent);
+        assert!(!playlist.segments[1].parts[1].independent);
+
+        // The parts after the last segment are the one being written.
+        let writing = playlist
+            .in_progress
+            .as_deref()
+            .expect("a segment being written");
+        assert_eq!(writing.sequence, 268);
+        assert_eq!(writing.uri, "");
+        assert_eq!(writing.parts.len(), 2);
+        assert!((writing.duration - 0.66668).abs() < 1e-9);
+        // Its date follows the last segment's.
+        let last = playlist.segments[1].program_date_time.unwrap();
+        assert_eq!(
+            writing.program_date_time,
+            Some(last + (1.00002f64 * 1e9) as u64)
+        );
+        assert_eq!(playlist.segment_or_in_progress(268), Some(writing));
+        assert_eq!(playlist.segment(268), None);
+        assert_eq!(playlist.discontinuity_sequence_of(268), Some(0));
+        // Past the segment being written, nothing is known.
+        assert_eq!(playlist.discontinuity_sequence_of(269), None);
+
+        assert_eq!(
+            playlist.preload_hints,
+            [PreloadHint {
+                kind: "PART".into(),
+                uri: "filePart268.2.mp4".into(),
+                byte_range: None,
+            }]
+        );
+        // A blocking reload asks for the part after the last one listed.
+        assert_eq!(playlist.next_part(), (268, 2));
+    }
+
+    #[test]
+    fn the_preload_hint_is_the_next_part_of_the_segment_being_written() {
+        let mut playlist = media(LOW_LATENCY);
+        assert!(playlist.promote_preload_hint());
+        assert!(!playlist.promote_preload_hint(), "consumed");
+        let writing = playlist.in_progress.as_ref().unwrap();
+        let hinted = &writing.parts[2];
+        assert_eq!(hinted.uri, "filePart268.2.mp4");
+        assert!(hinted.hinted);
+        assert_eq!(hinted.duration, 0.33334);
+        // Still asked for by the blocking reload: it is not listed yet.
+        assert_eq!(playlist.next_part(), (268, 2));
+    }
+
+    #[test]
+    fn a_hint_after_a_whole_segment_opens_the_next_one() {
+        let text = LOW_LATENCY
+            .lines()
+            .filter(|l| !l.starts_with("#EXT-X-PART:DURATION=0.33334,URI=\"filePart268"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut playlist = media(&text);
+        assert_eq!(playlist.in_progress, None);
+        assert_eq!(playlist.next_part(), (268, 0));
+        assert!(playlist.promote_preload_hint());
+        let writing = playlist.in_progress.as_ref().unwrap();
+        assert_eq!(writing.sequence, 268);
+        assert_eq!(writing.parts.len(), 1);
+        let after_last = playlist.segments[1]
+            .program_date_time
+            .map(|d| d + (1.00002f64 * 1e9) as u64);
+        assert_eq!(writing.program_date_time, after_last);
+    }
+
+    #[test]
+    fn a_client_playing_parts_joins_its_hold_back_from_the_end() {
+        let playlist = media(LOW_LATENCY);
+        // PART-HOLD-BACK=1.0 is three parts back from 268.1: 267.2, 268.0
+        // and 268.1 make 1.00002 s. 267.2 is not independent; 267.0 is.
+        assert_eq!(playlist.part_edge(), Some((267, 0)));
+
+        // With the hold-back met exactly at an independent part, it is that.
+        let short = LOW_LATENCY.replace("PART-HOLD-BACK=1.0", "PART-HOLD-BACK=0.6");
+        assert_eq!(media(&short).part_edge(), Some((268, 0)));
+
+        // No hold-back stated: three part targets.
+        let unstated = LOW_LATENCY.replace("PART-HOLD-BACK=1.0,", "");
+        assert_eq!(media(&unstated).part_edge(), Some((267, 0)));
+
+        // A hold-back of nothing: the newest part a client can start at,
+        // 268.0 (268.1 is not independent).
+        let none = LOW_LATENCY.replace("PART-HOLD-BACK=1.0", "PART-HOLD-BACK=0");
+        assert_eq!(media(&none).part_edge(), Some((268, 0)));
+
+        // A hinted part is not a place to join at.
+        let mut hinted = media(&short);
+        hinted.promote_preload_hint();
+        assert_eq!(hinted.part_edge(), Some((268, 0)));
+
+        assert_eq!(media("#EXTM3U\n#EXTINF:4,\na.ts\n").part_edge(), None);
+    }
+
+    #[test]
+    fn a_part_byte_range_continues_the_previous_one() {
+        let playlist = media(
+            "#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-PART-INF:PART-TARGET=0.5
+#EXT-X-PART:DURATION=0.5,URI=\"seg.mp4\",BYTERANGE=\"1000@0\"
+#EXT-X-PART:DURATION=0.5,URI=\"seg.mp4\",BYTERANGE=\"800\"
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"seg.mp4\",BYTERANGE-START=1800
+",
+        );
+        let parts = &playlist.in_progress.as_ref().unwrap().parts;
+        assert_eq!(
+            parts[0].byte_range,
+            Some(PartRange {
+                offset: 0,
+                length: Some(1000)
+            })
+        );
+        assert_eq!(
+            parts[1].byte_range,
+            Some(PartRange {
+                offset: 1000,
+                length: Some(800)
+            })
+        );
+        assert_eq!(
+            playlist.preload_hints[0].byte_range,
+            Some(PartRange {
+                offset: 1800,
+                length: None
+            })
+        );
+
+        // An offset to continue from must be in the same resource. One
+        // that is not is a gap: where its bytes are is not known.
+        let other = media(
+            "#EXTM3U
+#EXT-X-PART:DURATION=0.5,URI=\"a.mp4\",BYTERANGE=\"1000@0\"
+#EXT-X-PART:DURATION=0.5,URI=\"b.mp4\",BYTERANGE=\"800\"
+",
+        );
+        let parts = &other.in_progress.as_ref().unwrap().parts;
+        assert!(!parts[0].gap);
+        assert!(parts[1].gap);
+        assert_eq!(parts[1].byte_range, None);
+    }
+
+    /// #347 review: a prefetch hint beside a segment in progress is not
+    /// promoted, so the segment in progress keeps its sequence number to
+    /// itself.
+    #[test]
+    fn no_hint_is_promoted_beside_a_segment_in_progress() {
+        let mut playlist = media(
+            "#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-PART-INF:PART-TARGET=0.5
+#EXT-X-MEDIA-SEQUENCE:7
+#EXTINF:2,
+s7.ts
+#EXT-X-PART:DURATION=0.5,URI=\"s8.0.ts\"
+#EXT-X-TWITCH-PREFETCH:s8.ts
+",
+        );
+        assert_eq!(playlist.end_sequence(), 8);
+        assert_eq!(playlist.promote_hints(), 0);
+        assert_eq!(playlist.end_sequence(), 8);
+        assert_eq!(
+            playlist.prefetch_hints().count(),
+            0,
+            "consumed all the same"
+        );
+        let writing = playlist.segment_or_in_progress(8).expect("in progress");
+        assert_eq!(writing.parts.len(), 1);
+    }
+
+    /// A part or a hint that cannot be read costs that part or hint, not the
+    /// playlist: the segments a client playing whole segments wants are all
+    /// there. A bad part keeps its place as a gap, so the index of every
+    /// part after it, and the part a blocking reload asks for, stay right.
+    /// A part that continues a bad one's byte range is a gap too.
+    #[test]
+    fn an_unreadable_part_or_hint_costs_only_itself() {
+        let playlist = media(
+            "#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-PART-INF:PART-TARGET=0.5
+#EXT-X-MEDIA-SEQUENCE:7
+#EXT-X-PART:DURATION=0.5,URI=\"s7.mp4\",BYTERANGE=\"1000@0\"
+#EXT-X-PART:DURATION=0.5,URI=\"s7.mp4\",BYTERANGE=\"junk\"
+#EXT-X-PART:DURATION=0.5,URI=\"s7.mp4\",BYTERANGE=\"800\"
+#EXT-X-PART:DURATION=0.5,URI=\"s7.mp4\",BYTERANGE=\"600@2600\"
+#EXTINF:2,
+s7.mp4
+#EXT-X-PART:DURATION=0.5
+#EXT-X-PART:DURATION=0.5,URI=\"s8.1.mp4\",INDEPENDENT=YES
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"s8.2.mp4\",BYTERANGE-START=x
+",
+        );
+        assert_eq!(playlist.segments.len(), 1);
+        assert_eq!(playlist.segments[0].uri, "s7.mp4");
+        let gaps: Vec<bool> = playlist.segments[0].parts.iter().map(|p| p.gap).collect();
+        assert_eq!(gaps, [false, true, true, false]);
+        assert_eq!(
+            playlist.segments[0].parts[3].byte_range,
+            Some(PartRange {
+                offset: 2600,
+                length: Some(600)
+            })
+        );
+        let writing = playlist.in_progress.as_ref().unwrap();
+        let gaps: Vec<bool> = writing.parts.iter().map(|p| p.gap).collect();
+        assert_eq!(gaps, [true, false]);
+        assert_eq!(writing.parts[0].duration, 0.5);
+        assert!(playlist.preload_hints.is_empty(), "the bad hint is dropped");
+        // The part after the two listed is the one asked for next.
+        assert_eq!(playlist.next_part(), (8, 2));
+    }
+
+    #[test]
+    fn a_finished_playlist_promotes_no_hint() {
+        let mut playlist = media(&format!("{LOW_LATENCY}#EXT-X-ENDLIST\n"));
+        assert!(!playlist.promote_preload_hint());
+        assert_eq!(playlist.in_progress.as_ref().unwrap().parts.len(), 2);
     }
 }
