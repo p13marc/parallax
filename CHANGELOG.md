@@ -10,637 +10,49 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
-### Changed: `ScreenCaptureSrc` copies each frame once, and says what it is (#394)
-
-Each frame used to be copied twice. On PipeWire's thread it went into a
-`Vec` (megabytes through the heap per frame), and `produce` then copied it
-into a slot. Now PipeWire's thread copies it straight into a slot of the
-element's arena, sized by the executor's budget, through the `Capture` that
-`PipeWireSrc` uses since #443. The frame leaves as that buffer.
-
-On the way:
-- **What the frame is** comes from the format PipeWire granted. The old code
-  labelled every frame `Bgra`, including RGB. BGRx/BGRA give `Bgra`,
-  RGBx/RGBA `Rgba`, RGB `Rgb24` and BGR `Bgr24`. The geometry is the granted
-  size, not one guessed from the stride.
-- **The chunk's offset and stride are honoured.** The copy reads from where
-  the chunk says the frame begins and repacks padded rows, so a frame is
-  always packed. A frame that does not fit its grant is dropped and counted.
-- **Duration** is stamped at a fixed granted rate. A variable rate, which
-  is how a compositor sends a frame only when the screen changes, leaves
-  it unset.
-- **Caps no longer pin a size.** They used to pin the portal's size, or
-  1920x1080 before the portal was asked, which made a scaler look
-  necessary. The size travels in each frame.
-- **Two frames wait at most** between PipeWire and `produce`, not sixteen.
-  Every one is a whole screen.
-
-**Breaking:**
-- `ScreenCaptureSrc` is an `AsyncSource`. Add it with `add_async_source`;
-  the factory's `screencapsrc` does. It waits for a frame instead of being
-  polled every millisecond, and asks the portal with `.await` rather than
-  `block_in_place`, which panicked on a current-thread runtime.
-- `CapturedFrame`, `try_recv_frame`, `recv_frame` and `recv_frame_timeout`
-  are gone: they handed out the `Vec` copies.
-- The `screen-capture` feature no longer pulls in `crossbeam-channel`.
-
-Example 46 compiles again. It called a `with_flow_policy` that no longer
-exists, and no CI job builds its feature set.
-
-### Fixed: an MP4 header with a zero timescale no longer panics `Mp4Demux::new` (#550)
-
-The track and movie durations came from the `mp4` crate's `duration()`,
-which divides by the `mdhd`/`mvhd` timescale unchecked and multiplies the
-duration in a `u64`. A file, or an HLS init segment (`FMp4Demux` reads
-every one through `Mp4Demux::new`), with a timescale of zero panicked the
-element. The demuxer now computes both itself. A zero timescale gives a
-duration of zero, which every reader already takes as "not stated". A
-video track's frame rate is computed the way the crate computed it, but
-with the division checked, and it is `None` when there is no duration
-(it was `Some(0.0)`).
-
-### Added: 10-bit VP9 decodes in software (#324)
-
-`VpxDecoder` decodes VP9 Profile 2 at 10 bits to `I420_10Le`, on the packed
-copy path and on the zero-copy one, and `VideoConvert` takes it from there
-as it does 10-bit AV1. That needs a libvpx built with high bit depth:
-Debian's and Ubuntu's are, Fedora's is not.
-`VpxDecoder::decodes_high_bit_depth()` says which, and where the library
-cannot decode such a stream the error says why instead of repeating
-libvpx's generic answer.
-
-A VP9 track states its depth: `MkvVideoInfo::bit_depth` reads it from the
-track's first keyframe, which is the only place WebM's VP9 states it (ffmpeg
-writes no `CodecPrivate` and no `BitsPerChannel`). `Mp4VideoInfo::bit_depth`
-reads it from `vpcC`. The player brings a 10-bit VP9 picture to 8 bits
-before the display, as it does for 10-bit AV1, and an 8-bit VP9 stream
-still plays without a copy.
-
-Fixed on the way: VP9 frames on the zero-copy path (`MemoryType::External`)
-left out the colour the stream states. The copy path carried it; now both
-do.
-
-### Fixed: a frame `H264Decoder` sheds no longer shifts every later frame's time (#563)
-
-The decoder queues each access unit's metadata and stamps a decoded picture
-with the earliest entry. It took that entry only after it had a slot. When
-the arena had none (`PoolExhausted`, an output the executor sheds), the
-entry stayed, and from then on every frame carried the timestamp of the
-frame before it. The lag was permanent and grew by one frame with each
-shed: picture ran ahead of sound. The entry is now claimed first, so a shed
-frame takes it along.
-
-### Fixed: ALSA waits off the worker, wakes from a suspend, and capture works (#571)
-
-- **`AlsaSink` and `AlsaSrc` blocked their tokio worker.** They opened the
-  PCM in blocking mode, so `writei`/`readi` waited in the kernel on a worker
-  thread: on a current-thread runtime, a 5 ms ticker beside a 2 s playback
-  never ran at all. Both now open it non-blocking. A full or empty device
-  answers `EAGAIN`, and the element waits on the PCM's poll descriptors
-  through the reactor, each registered for the events ALSA names for it, as
-  `snd_pcm_poll_descriptors_revents` reads them (the PipeWire plugin signals
-  playback on an eventfd turning readable). A wait lasts a period at most,
-  so a descriptor that never fires costs a retry, not the stream. Opening a
-  busy device now fails at once with `DeviceError::Busy` instead of waiting
-  for it to be free, and so does `is_available()`.
-- **A system suspend ended the run.** After a laptop sleeps, the device
-  answers `ESTRPIPE`, which was a plain error. Both elements now ask it to
-  resume, every 100 ms for up to 5 s while it is still waking, and
-  re-prepare a device that cannot resume. The sink skips the audio it lost,
-  as after an underrun.
-- **The end of the stream no longer blocks the sink.** The EOS event used to
-  `snd_pcm_drain`, holding the worker for up to a device buffer. The sink now
-  releases the clock from the position the device has reached, and
-  `finish` sleeps until `snd_pcm_delay` says the device has played what it
-  holds; an abort drops it instead (#400). `drain` is not used: in
-  non-blocking mode it leaves the waiting to the caller, and the PipeWire
-  plugin's drain blocks whatever the mode.
-- **`AlsaSrc` panicked without an arena.** It read into `ctx.output()`, which
-  only an arena given at `add_async_source_with_arena` provides, so `alsasrc`
-  from the factory, or any `add_async_source`, panicked on its first buffer,
-  and so did a run where downstream held every slot. It now owns an
-  `OutputArena` sized by the executor's budget, a period per buffer, and
-  returns its own buffers with a duration stamped. When downstream holds
-  every slot, or its flow state says it is behind, the period is still read
-  (into a scratch buffer allocated once) so that the device does not
-  overrun, then dropped. That path used to allocate a `Vec` per call. The
-  capture stream is started by the first `produce`, and again after an
-  overrun or a suspend: prepared and never started, a capture stream does not
-  fill, and the wait for its first period never ended. `samples_dropped()`
-  counts periods dropped for either reason. A dropped period still counts
-  on the sample-count timeline that PTS falls back to when the device gives
-  no timestamp, so what follows keeps its true time. The next buffer handed
-  on is flagged `DISCONT`. That fallback also stamps a buffer with its first
-  sample now, where it used to stamp its last.
-  Each buffer now declares its format (`Metadata.format`, the `AudioRaw` the
-  device granted), as every decoder's does. Neither the old path nor the new
-  one stamped it, so `alsasrc ! pipewiresink` without a pinned format was
-  refused for a buffer that "declares no raw audio format".
-
-### Fixed: a playlist's huge `EXTINF` no longer panics whoever asks how much is buffered (#582)
-
-`HlsSrcHandle::buffered()` turned a sum of segment durations into a
-`Duration` with `from_secs_f64`, which panics past `u64::MAX` seconds.
-`#EXTINF:1e300` is a finite, non-negative number the parser accepts. A
-server that wrote it panicked the caller, which is the player's UI. The sum
-now goes through the helper the playlist code already used for this; a
-level too large to hold reads as zero. A parse string could cause the same
-panic: `throttle rate=0.000…01` divided one by the rate in the factory. It
-now goes through `Throttle::rate`, which saturates.
-
-### Fixed: `Gain` no longer changes samples a fan-out sibling is reading (#541)
-
-`Buffer::as_bytes_mut` handed out `&mut [u8]` over a slot without checking
-that the buffer was the slot's only holder. Fan-out clones share one slot,
-so with a source linked to `Gain` and to another consumer, the other
-consumer read samples while `Gain` wrote them. That was a data race
-reachable from safe code, and the sibling heard the gain. Bytes are now
-writable only while this buffer is the slot's only holder. Clones, slices
-and a process the slot was sent to all count in the slot's refcount. When
-the slot is shared, `Gain` scales a copy in a slot of its own; linked
-alone, it still scales in place. Its copy arena is built when the executor
-hands it a budget, before the run, so a fanned-out `Gain` on a real-time
-thread allocates nothing. `OutputArena::build(len, element)` is new for
-that: it builds an arena ahead of its first `acquire`.
-
-**Breaking:** `Buffer::as_bytes_mut` returns `Option<&mut [u8]>`: `None`
-while the slot is shared, read-only DmaBuf or External. It used to panic on
-the last two. `try_as_bytes_mut` is gone; `as_bytes_mut` is the one
-accessor. `MemoryHandle::as_mut_slice` answers `None` while shared too.
-
-### Fixed: an RT element behind an async source may write the buffer it is given (#541)
-
-An async source pushed a clone of each buffer across the bridge to the
-real-time thread and kept the original until it had moved on. An RT element
-that ran in that window found its slot shared, so since #541 it could not
-write it. `Gain` copied the buffer then, and an element that expected to
-write it failed the run (`rt_integration`'s doubler did so on CI). The source
-now hands its buffer on the way a transform does: a clone to each place but
-the last, which gets the buffer itself. The real-time thread's end of
-stream did the same for what a flush gives up: it fed the RT reader a clone
-and held the buffer until the reader had run, so the reader always found it
-shared. It now hands it out the way a cycle does.
-
-### Fixed: a film on a server that states no length is not told it is no film (#327)
-
-The player asks a web address for a file first. When the server answers
-without a length (or refuses, or does not answer), the address goes on to
-the HLS path, and when that failed too the player said the address was
-"neither an MP4 nor a Matroska file, nor an HLS playlist", after the
-reader's reason. That is wrong for a real MP4 served without
-`Content-Length`: nobody read its bytes. The answer is now the reader's
-reason, followed by what the playlist reader made of the address. The
-"neither … nor" wording stays for an address whose first bytes were read
-and are no film.
-
-### Fixed: a peer's plane layout can no longer panic the receiver (#539)
-
-The IPC descriptor and the zenoh attachment both rebuilt a received plane
-layout with `PlaneLayout::from_planes`, which asserts 1–4 planes, so a
-sample with a plane count of zero panicked the receiving element. Strides
-were not checked either: a stride narrower than a row passed the
-buffer-length gate and sent the scalar converter arms out of range. A
-received layout now goes through `PlaneLayout::received`, which checks the
-count, and, given the frame's geometry, checks the format's plane count and
-that every stride covers its rows. The IPC descriptor refuses a bad layout
-as it refuses any field it cannot read. The zenoh attachment drops it with
-a warning, as it drops a colour code it cannot read.
-
-**Breaking:** `WirePlanes::to_layout` takes the frame's geometry and
-returns a `Result`.
-
-### Fixed: the chapters a Matroska file shows, and `tx3g` text behind a byte-order mark (#327)
-
-- **Matroska chapters** come from the edition flagged default
-  (`EditionFlagDefault`), else the first, and never from a hidden edition;
-  chapters flagged hidden (`ChapterFlagHidden`) or not enabled
-  (`ChapterFlagEnabled` 0) are left out. They used to be the first
-  edition's, every atom. `matroska-demuxer` models none of those flags, so
-  the list is read off the raw file beside the cues and rotations. A
-  Chapters element after the first Cluster is found through the SeekHead;
-  where the scan cannot find it (indexed only by a second SeekHead, or a
-  file with no SeekHead), the crate's list is used as before, flags
-  unread.
-- **`tx3g` subtitles**: a UTF-8 byte-order mark in front of a cue is no
-  longer shown as U+FEFF, and UTF-16 text (announced by its mark) is
-  converted to UTF-8 where it lands in the slot instead of being skipped.
-  **Breaking:** `parallax_media::mp4::tx3g_text` is replaced by
-  `tx3g_payload` (the text bytes) and `Tx3gText` (what they are, and how to
-  turn them into UTF-8 in place), which both MP4 readers share.
-
-### Fixed: `IpcSrc` checks the bytes a peer's slot reference names (#538)
-
-`SharedArena::slot_from_ipc` built a slot reference from the descriptor's
-`data_offset` and `len` without checking them. A peer that sent a range past
-its slot made the receiver read the next slot, or outside the mapping.
-`docs/security.md` said slot lookups were bounds-checked. The range must now
-lie inside the slot the reference names (a slice of it, as a sliced buffer
-sends), with overflow-checked arithmetic, or it is refused before the
-refcount is touched.
-
-**Breaking:** `SharedArena::slot_from_ipc` and `SharedArenaCache::get_slot`
-return `Result`, not `Option`. The error names the refusal: wrong arena, a
-slot the arena lacks, bytes outside the slot, or a slot already released.
-`IpcSrc` used to report every refusal as "already released".
-
-### Fixed: an aborted real-time run no longer tells its sinks `Eos` (#514)
-
-`PipelineHandle::abort()` records the outcome, raises the cut and the
-cooperative stop, and only then stops the data threads. A driver tick in
-between read the stop as a cooperative one: a fully real-time thread ended
-its sources, delivered and flushed what was in flight, and told its sinks
-`Eos` instead of `Aborted`. It failed CI once, on a change that touched only
-the player. The data thread now reads the cut too (`RtReport::cut`): a stop
-seen with the cut raised ends the thread there, with nothing more delivered
-or flushed, and its sinks hear `Aborted`, as a sink in a task does.
-
-- **Breaking:** `RtReport` has a `cut` field (`RtReport::detached()` sets it
-  false).
-
-### Fixed: the frames of a laced Matroska block are no longer all at the block's time (#552)
-
-Lacing stores several audio frames in one block, and mkvmerge has used it
-for audio tracks. The `matroska-demuxer` crate stamps every frame of the
-block with the block's time, and `MkvDemux` passed that on. A decoder that
-takes its input's PTS (`AudioDecoderElement` does) laid the frames on top
-of each other, and `AlsaSink`'s realign trimmed the overlap, so most of the
-sound of a laced file was cut. The first frame of a block keeps the block's
-time. Each later frame is the track's `DefaultDuration` further on when the
-track states one, and otherwise carries no PTS, which a decoder reads as
-"straight after the last". A lace is recognised by consecutive frames of
-one audio track that share a time; a seek or a loop forgets it. Only audio
-is read that way: subtitle cues that share a time are separate blocks, and
-each keeps it. Durations are as before: a block group's `BlockDuration`
-reaches only a group's single frame, and the frames of a lace take the
-track's `DefaultDuration`, or none.
-
-### Added: the followed Twitch channels that are live
-
-- **Player**: signed in to Twitch, the welcome screen lists the followed
-  channels that are live (#509), and **☰ → Live on Twitch…** opens the
-  same list while something plays. Each row shows the title, channel,
-  category, uptime and viewers, and opens the channel when clicked. It is
-  asked for when shown and every minute while shown, never otherwise.
-  The list is twitch.tv's side-bar query (`sideNav`, its followed-channels
-  section), sent inline with the session and an `X-Device-Id`, as the site
-  sends one. `currentUser { followedLiveUsers }` / `follows` answer
-  "service error" to a web session, and Helix's `/streams/followed` wants
-  a scope that session lacks. Not done: opening a live row with Enter,
-  and the optional go-live notification.
-
-### Fixed: a VP8 or VP9 frame in several RTP packets leaves the depayloader whole (#560)
-
-`RtpVp8Depay` and `RtpVp9Depay` gave each packet's share of a frame its own
-buffer, labelled a frame. The `rtp` crate's `depacketize` strips one
-packet's payload descriptor and leaves putting the shares together to a
-`SampleBuilder`, which this tree does not use. So every frame larger than a
-packet, which is every keyframe at a real resolution, reached the decoder in
-pieces. Now a frame starts at a packet whose descriptor says so (VP8's `S`
-bit with partition 0, VP9's `B`). It takes the packets that follow with the
-same RTP timestamp and no gap in the sequence, and ends at the RTP marker
-(or VP9's `E` bit) in one arena slot. A frame missing a packet is dropped
-whole, with a rate-limited warning, and counted once in the new
-`DepayStats::frames_dropped`. A packet with no RTP header in its
-metadata is still a frame of its own. A packet the crate cannot parse is
-now dropped (counted in `DepayStats::errors`) instead of ending the run,
-as the H.264 depayloader's already was (#191). A flush abandons a
-half-assembled frame.
-
-### Added: YouTube playlists and feeds
-
-- **Player**: a YouTube playlist address opens as its videos (#510). Each
-  becomes an entry with its title, and the first plays. The listing is
-  `yt-dlp -J --flat-playlist -I first:last`, 50 at a time, with **☰ →
-  Queue More of the List** for the next 50, and each video is resolved
-  when it plays. Lists expand where folders do, on the way into the
-  playlist, so the dialog, drops, the address line, the command line,
-  MPRIS and another instance all open them. Signed in, ☰ gains **YouTube
-  Subscriptions / Watch Later / History** (`:ytsubs`, `:ytwatchlater`,
-  `:ythis`, asked for signed in; a playlist is asked for as nobody first,
-  like a video). A video opened from a playlist offers **☰ → Queue the
-  Rest of Its Playlist**: what comes after it, from its `index=`.
-  `--headless` plays a list's first video. `youtube::Target`'s address
-  reading is shared with the new `youtube::List` (`Page`).
-
-### Fixed: a hybrid graph delivers past and around its real-time thread (#529, #530)
-
-Three shapes lost buffers in a hybrid run:
-- **An async chain behind an RT node** (`source → rt → io → sink`): the
-  executor built async links by walking from the async sources, and stopped
-  at every bridge. The link from `io` to `sink` was never made, so `io`
-  processed every buffer, the sink got none, and `run()` returned `Ok`
-  (#529). Links are now built from every async node.
-- **An RT node with two async consumers** got one bridge: the maps were
-  keyed by node, and the second bridge overwrote the first. One consumer got
-  every buffer, and the other waited for ever, hanging the run (#530).
-- **An RT node with two RT readers, or one RT reader and one async
-  consumer**, fed only one of them.
-
-Every boundary edge now has its own bridge, and an RT node hands each
-buffer to all its destinations. A node waits until every destination has
-room, so siblings back-pressure each other as `Block` links do. A source is
-never held back, and loses a buffer only where there is no room. An RT node
-fed by several bridges, which only a muxer is, takes from them in turn. A
-muxer that declares pads now stays async whatever its hints: it is routed
-by pad, and the RT thread would have handed every input to the pad-less
-path. `rt_scheduler::spawn_data_thread` takes its bridge maps as
-`rt_scheduler::Bridges` (`HashMap<NodeId, Vec<Arc<AsyncRtBridge>>>`).
-
-### Added: Twitch says how it sees the viewer
-
-- **Player**: what a Twitch playback token says about the viewer is now
-  shown, not discarded (#508). The statistics panel gains a `twitch:` line
-  ("signed in · advertisements · up to 2160p") and `--resolve` logs it.
-  Qualities kept for the channel's subscribers are a notice when the stream
-  opens, with the source by its name ("Source", not `chunked`). A stream or
-  recording that needs a subscription tells a guest to sign in and a
-  signed-in viewer that their account may not watch it. Who asked is read
-  off the token in the refused address, so a sign-in Twitch refused is not
-  reported as one that was used. Checked live: a guest's token stops at
-  1080p, held back with `AUTHZ_NOT_LOGGED_IN`, and the same stream signed
-  in goes to 2160p. **Breaking (player-internal)**: `TwitchError::Restricted`
-  is now `{ reason, signed_in }`.
-
-### Fixed: `Mp4Demux` plays a fragmented `.mp4` file (#551)
-
-OBS records "Fragmented MP4" by default, and ffmpeg writes one with
-`-movflags frag_keyframe`. The file holds a `moov` with empty sample tables,
-then `moof` + `mdat` fragments. `Mp4Demux` handed such tracks to the `mp4`
-crate, which read every sample of a fragment at the `tfhd`'s base offset
-(zero when positions count from the `moof`) and timed the samples by their
-number. So these files did not play: CMAF segments joined end to end failed
-with `AVCC NAL length 1836019574 overruns sample`, which is the bytes `moov`,
-and an ffmpeg recording came out with every sample timed from zero.
-`Mp4Demux` now reads every `moof` itself, with the same code that
-`FMp4Demux` uses on a stream. It takes positions from either kind of base
-offset and times from each fragment's `tfdt`. The samples go into slots the
-way a plain file's do, and a seek lands on a fragmented track the way it
-does on a plain one. A fragmented track's sample count, duration and frame
-rate come from its fragments, because the header is written before them;
-the file's `duration_ns()` follows. A file whose `moov` holds samples and
-that also has fragments plays both, the `moov`'s first.
-
-### Added: sign in to Twitch
-
-- **Player**: ☰ → Accounts… → **Sign in** signs in to Twitch as the
-  browser chosen there is (#507): the session's `auth-token` cookie is read
-  out of the browser through yt-dlp (a jar in a 0700 directory under
-  `$XDG_RUNTIME_DIR`, removed before the read returns, and a `file://`
-  address yt-dlp refuses, so nothing is fetched) or out of the chosen
-  `cookies.txt`, checked with Twitch (`currentUser`), and kept in the
-  desktop's keyring through the Secret Service — over the zbus the player
-  already has, `secret.rs`. Each Twitch address is then asked for with
-  `Authorization: OAuth …`, read from the keyring as it is opened; a
-  session Twitch refuses (401) falls back to a guest's, with a notice. The
-  settings file remembers only the name (`twitch=`). The Flatpak gains
-  `--talk-name=org.freedesktop.secrets`.
-
-### Fixed: a seek while paused lands when a transform waits on a full link (#531)
-
-A paused sink keeps the first fresh buffer for after `resume()` and stops
-draining its link. A transform parked on that full link reads no inbox until
-it has room, so a seek sent through the sink did not reach the source until
-`resume()`. Every player graph (demuxer → decoder → sink) has this shape.
-While the seek ledger (#391) says a flush is on its way back to a paused
-sink, the sink now discards its kept buffer and every buffer that reaches
-it. Those buffers are from before the seek, and the flush would discard them
-anyway. That frees the links, so each parked task upstream gets room, reads
-its inbox and passes the seek on. A seek that is refused upstream, handled
-there without a flush, or passed on translated into one that does not flush
-settles the ledger, and the sink keeps buffers again; a refusal is posted on
-the bus as a warning naming the seek, as before. Unless a flush comes back,
-what the sink discarded before that answer is lost, because the answering
-node reads the seek only once it has room: the backlog in front of it,
-bounded by the links.
-`a_seek_refused_while_paused_loses_only_the_backlog_in_front_of_the_refusal`
-pins that down: three buffers behind a two-buffer link, then the stream in
-order to its end. Keeping the backlog instead would bring the wedge back. A
-second seek sent before the first one's flush arrives keeps the ledger open
-until its own flush. A non-flushing seek while paused still waits for
-`resume()`, because the data in front of it has to play.
-
-### Added: sign in to YouTube through a browser, chosen in the player
-
-- **Player**: ☰ → **Accounts…** chooses the browser whose YouTube session
-  the player borrows, from the ones with a cookie store in the home
-  directory (a Flatpak or Snap install listed apart), or a `cookies.txt`
-  (#506). It is remembered (`sign_in=` in the settings file), handed to
-  yt-dlp as `--cookies-from-browser <browser>:<profile root>` — a path, so
-  the Flatpak finds Firefox's XDG profile and two installs are told apart —
-  and checked against the subscriptions feed. `--cookies-from-browser` and
-  `--cookies` set it for one run. Before, signing in meant editing
-  yt-dlp's configuration, which the Flatpak's sandbox hides.
-- **Player**: a YouTube video is asked for as nobody first, and again
-  signed in only when YouTube refuses for a reason signing in answers (an
-  age or bot check, a private or members-only video). Signed in, yt-dlp
-  gives up the client that serves HLS without running YouTube's JavaScript;
-  where no runtime is installed, the player says that is what is missing.
-- **Player**: in the Flatpak the Accounts panel offers Firefox only, and
-  says why: Chrome and the browsers built on it lock their cookies with the
-  desktop's keyring, which the sandbox cannot open (a `cookies.txt` still
-  works). Outside it, a keyring yt-dlp cannot open — Python's
-  `secretstorage` or `kwallet-query` missing — is said in yt-dlp's words,
-  not as the "sign in" refusal the cookie-less request then got. A bad
-  `--cookies` path is a usage error.
-
-### Added: a playout delay for live streams (#347)
-
-`ExecutorConfig::with_playout_delay(d)` holds a reserve. The sink that fixes
-the running-time origin holds its first buffer for `d` before it does, at
-start-up and after every flushing seek. That sink is the clock master
-(`AlsaSink` or `PipeWireSink`) or, with none, the first paced sink to get a
-buffer. Every other paced sink waits for it. What arrives meanwhile waits in
-the links and in the source. A live source at its edge delivers each buffer
-about when it is due, so before this whatever the network delayed was late
-and was dropped.
-
-- `SyncBase::set_playout_delay`, `SyncBase::playout_delay` and
-  `SyncHandle::playout_delay` carry it. `AnchorGate::settle` applies it, so a
-  sink that uses the gate needs no code of its own. Time spent paused does
-  not count, and a seek during the hold supersedes the buffer. A buffer that
-  arrives after a seek was dispatched, but before its flush reaches the
-  sink, is pre-seek data: it is not held, and the delay is held again by the
-  generation the seek opens.
-- A slave sink's wait for the master grows by the delay, because the master
-  holds before it anchors. It does not grow while a seek is in flight, and
-  time paused does not count towards it, as it does not count towards the
-  hold: a pause during the hold used to let a slave fix an origin of its
-  own.
-- An audio sink that neither provides the clock nor paces itself plays on
-  arrival, early by the delay next to a paced video sink. `AlsaSink` and
-  `PipeWireSink` do both, so they hold it.
-- `parallax-player --low-latency` holds a live stream for one second.
-- **Breaking:** the plugin ABI is 23 (`PARALLAX_ABI_VERSION`). `SyncBase`
-  gained a field, and a plugin reads the `Arc<SyncBase>` that `set_clock`
-  hands it, so a plugin built for 22 is refused at load. `ExecutorConfig`
-  gained the public field `playout_delay`: a struct literal of it needs the
-  field, or `..ExecutorConfig::default()`.
-
-### Added: Twitch clips
-
-- **Player**: `clips.twitch.tv/<slug>` and `twitch.tv/<channel>/clip/<slug>`
-  play (#504). A clip is an MP4 file per quality at an address Twitch signs:
-  one GraphQL request asks for its files and their token (and its title,
-  channel and category), and the file plays through the remote-file path a
-  film on a web server takes (#327), under the clip's own address — the
-  signed one carries the token and is shown nowhere. The best quality,
-  unless `--quality` names another by the words a stream's variant is
-  chosen by (`720`, `480p30`, `lowest`); the ⚙ menu lists the clip's
-  files as it lists a stream's qualities. A deleted clip says so.
-
-### Added: `HlsSrc` plays LL-HLS parts, preload hints and blocking reloads (#347)
-
-`HlsSrcConfig::with_low_latency(true)` (`low-latency=true`) now plays a
-Low-Latency HLS playlist by its parts. It joins `PART-HOLD-BACK` from the
-end, or three part targets where none is stated, moved back to a part
-playback can start at (`INDEPENDENT`, or a segment's first). It fetches each
-`EXT-X-PART` as it is listed, and asks for the part that
-`EXT-X-PRELOAD-HINT` names before that part exists; the server answers as
-the part is made. The segment the parts add up to is never fetched, so no
-byte crosses the network twice. That includes parts that are byte ranges of
-their segment, whose open-ended hint is answered with the rest of the
-segment: the parts listed after the hint arrive with it and are not asked
-for again. If that answer stops short, the rest is asked for from the byte
-where it stopped. Stopping short means the connection drops, the answer goes
-silent for the timeout, or it ends cleanly before the total its
-`Content-Range` states. `segment_retries` counts the answers that bring
-nothing. An answer that states no total is asked once more from where it
-ended, and a 416 to that is the end, as is the whole resource sent again by
-a cache that ignores ranges. A 416 to a hint's first request is a refusal
-and is asked again: a server that does not hold hinted requests answers one
-before the part exists. A hinted part that turns out to open the next
-segment is found there by its address. A source that joined by whole
-segments (`start=beginning`, or a playlist that had no parts yet) switches
-to parts when it reaches the segment being written.
-
-On a server that offers `CAN-BLOCK-RELOAD=YES`, the playlist is reloaded
-with `_HLS_msn`/`_HLS_part`, held by the server until the next part exists,
-instead of on a timer. A held reload that brings nothing new falls back to
-the timer, so a server that answers at once is not asked as fast as it
-answers.
-
-- The parser (`parallax_core::m3u8`, re-exported as
-  `elements::streaming::m3u8`) reads `EXT-X-PART`, `EXT-X-PART-INF`,
-  `EXT-X-SERVER-CONTROL` and `EXT-X-PRELOAD-HINT`. New items:
-  `Segment::parts` (`PartialSegment`, `PartRange`),
-  `MediaPlaylist::{part_target, server_control, preload_hints,
-  in_progress}` (`ServerControl`, `PreloadHint`; `in_progress` is the
-  segment being written), and the methods `part_edge`, `next_part`,
-  `promote_preload_hint`, `segment_or_in_progress` and `has_parts`.
-  `Segment` and `MediaPlaylist` gained fields, so a struct literal of
-  either needs `..Default::default()`.
-- A part or a hint whose tag cannot be read costs that part or hint, not
-  the playlist, with a warning. A part without a `URI` or `DURATION`, or
-  with a `BYTERANGE` that cannot be placed, keeps its place as a gap
-  (`PartialSegment::gap`), so the index of every part after it stays right.
-  A bad hint is dropped. `HlsSrc` asks for no gap part, `GAP=YES` ones
-  included, and marks what follows a gap `DISCONT`.
-- `HlsSrcHandle::parts_started()` and `blocking_reloads()` count parts and
-  held reloads. A part is not counted in `segments_fetched()`.
-- Not built: `EXT-X-SKIP` delta updates (`CAN-SKIP-UNTIL` is read but not
-  used) and `EXT-X-RENDITION-REPORT`. The allowance at the edge is the
-  playout delay (`ExecutorConfig::with_playout_delay`, see its entry), which
-  `parallax-player --low-latency` sets for a live stream.
-
-### Added: a YouTube or Twitch video resumes where it was left
-
-- **Player**: a YouTube video or a Twitch recording opened by its page is
-  remembered where it was left and offers **Resume** on the next open, as
-  a file does (#505); it was files only. Recently Played knows a stream by
-  what its address names (`Location::same_as`), so `youtu.be/X`,
-  `watch?v=X&t=30` and `shorts/X` are one entry and one position. A live
-  stream, and a playlist's own address, are not remembered with a position.
-  An address that names a start — YouTube's or Twitch's `t=` (`90`, `1m30s`,
-  `1h02m03s`), YouTube's `start=` — starts there and offers nothing: what
-  the address says outranks where it was left. `t=` used to be ignored.
-  Recently Played keeps the video without its start, so opened from there
-  it offers **Resume** again; a start past the end is no start.
-
-### Fixed: `PipeWireSrc` says what it captured, and when (#444)
-
-- **Video** (`PipeWireSrc::video`) offered PipeWire no format and stamped no
-  geometry. An audio stream that offered none was never linked, and its doc
-  said the same might hold for video. It now offers what a camera sends raw
-  (YUY2, UYVY, then packed RGB; MJPG is compressed and not offered). Each
-  frame leaves packed, in the format and size PipeWire granted, with a
-  duration at a fixed rate. YUY2 or UYVY at an odd width is not taken: its
-  rows hold pixel pairs, which the core's packed layout does not describe.
-  This uses the copy `ScreenCaptureSrc` has used since #394.
-- **Timing.** Every buffer, audio and video, was stamped PTS zero. An
-  `AlsaSink` behind `pipewiresrc` read every buffer after the first as
-  overlapping the one before and trimmed it to near silence. PTS is now the
-  buffer's `spa_meta_header` timestamp, relative to the first buffer's. An
-  audio buffer without one is placed by the samples counted before it, and
-  dropped buffers are counted too, so a drop is a gap and not a shift. That
-  includes a buffer whose memory cannot be read. Audio keeps one timeline
-  whatever its stamps do: a stream that loses them is counted on from the
-  last stamped buffer, and a stamp that goes backwards (PipeWire's clock
-  starting over) is re-based with a warning instead of taking the timeline
-  back. Audio buffers carry their duration. An empty buffer (a compositor
-  sends one when only the cursor moved) is no longer counted in
-  `ScreenCaptureSrc`'s dropped frames, because nothing was lost.
-- **Audio** reads back what PipeWire granted. A grant that differs from
-  what was asked (PipeWire converts, so it should not happen) is stamped
-  as granted, with a warning.
-
-**Breaking:** `PipeWireSrc::screen_capture()` is gone. It asked the portal
-and then connected to the session's own PipeWire rather than to the remote
-the portal hands out, offered no format, and was a second way of doing what
-`ScreenCaptureSrc` does.
-
-### Added: YouTube chapters on the seek bar
-
-- **Player**: a YouTube video's chapters (the ones its uploader wrote, as
-  yt-dlp reads them) are marked on the seek bar, listed and stepped through
-  with PgUp/PgDn, as a file's are (#503). A finished playlist's position is
-  its playlist time, which is the time yt-dlp counts chapters in (checked:
-  678.25 s of segments for a 678 s video). A broadcast has none.
-
-### Added: 10-bit VP9 decodes on the GPU (#201)
-
-`VaapiDecoder` decodes VP9 Profile 2 at 10 bits into P010 frames. Before,
-it allocated 8-bit NV12 frames whatever the stream, and the driver refused
-a deep stream at its first frame. The decoder library reports `NV12` for
-every stream, so the element reads the depth from each keyframe and
-allocates frames to match (`VaFrameFormat`, chosen per stream in the frame
-pool). A depth change at a keyframe is followed, at the same size too. P010
-is NV12 at two bytes a sample, and the driver tiles it the same way, so the
-readback that de-tiles is unchanged. The frames go out packed through the
-readback (`PixelFormat::P010`), and `VideoConvert` takes them to 8 bits.
-They never go out as a dma-buf: nothing imports a 10-bit one, so the caps
-offer P010 to CPU memory only (and only where the GPU decodes Profile 2),
-and a P010 frame on a link negotiated for NV12 dma-bufs is an error that
-names the fix. Twelve bits is refused by name.
-
-Many GPUs decode VP9 Profile 0 alone, and a VP9 decoder opens on them all
-the same. `VaapiDecoder::decodes_bit_depth` says whether this one decodes a
-stream's depth (`VaDisplay::decodes_ten_bit` is the probe: it creates the
-10-bit config), and a 10-bit keyframe it does not decode is an error that
-says so. The player asks before giving a 10-bit VP9 track to VA-API, keeps
-libvpx otherwise, and converts the P010 to 8 bits for the display as it does
-a software decode. Measured on Comet Lake (iHD): every sample of a 10-bit
-lossless test pattern comes back exact.
-
-`VaFrame::new` and `VaFramePool::{new, reset}` take the format. The frame
-answers the `VideoFrame` trait's plane questions itself; the trait's
-defaults panic on a P010 fourcc.
-
-### Added: a stream is called what its service calls it
-
-The Twitch and YouTube resolvers fetched a stream's title and the player
-showed `www.youtube.com/watch` (#502).
-
-- **Player**: the window's title, the queue and Recently Played show
-  "Title — Channel" (a broadcast's title is often no name on its own); the
-  desktop's media controls get the title and the channel as `xesam:artist`.
-  A reopen from the same session (a quality change) keeps it.
-- **Twitch**: the token request also asks what is on — the broadcast's
-  title, category, viewers and start — in the same GraphQL document, so it
-  costs no request. A live channel's statistics panel says
-  `broadcast: Counter-Strike · live for 3 h 07 min · 73,484 watching when
-  opened`.
-- The recently-played list keeps an address's title as a third
-  tab-separated field.
+## [0.16.0] — 2026-12-15
+
+The engine round. An audit of the engine filed 58 defects (#529–#586); the
+thirteen that were severe or that a player meets are fixed here. So is the
+open engine work: PipeWire capture and clock (#394, #444, #330), live and
+low-latency HLS (#347), 10-bit VP9 (#324, #201), and an abort that ended as
+`Eos` (#514). The player signs in to YouTube and Twitch and opens their
+lists.
+
+- **Engine**: `PipeWireSink` is the pipeline's clock; `PipeWireSrc` offers
+  video formats and stamps what it captured, and when; `ScreenCaptureSrc`
+  copies each frame once. `HlsSrc` plays LL-HLS parts, preload hints and
+  blocking reloads, and downloads several segments ahead; a playout delay
+  holds a live stream back from its edge. 10-bit VP9 decodes through libvpx
+  and, into P010, through VA-API.
+- **Fixed from the audit**: hybrid graphs that lost buffers or hung (#529,
+  #530); a data race through `Buffer::as_bytes_mut` on a fanned-out slot
+  (#541); an IPC or zenoh peer that could make the receiver read past a slot
+  or panic (#538, #539); a seek while paused (#531); fragmented MP4 files,
+  laced Matroska audio and a zero MP4 timescale (#551, #552, #550); RTP VP8
+  and VP9 frames larger than a packet (#560); H.264 timing after a shed frame
+  (#563); ALSA blocking its worker, suspends and capture (#571); a huge
+  `EXTINF` (#582).
+- **Player**: YouTube and Twitch accounts, YouTube playlists and feeds,
+  Twitch clips and live followed channels, resume for streams, YouTube
+  chapters, titles, dubbed sound in the viewer's language, and buffering
+  instead of stuttering.
+
+**Breaking**: the plugin ABI is **23** (`SyncBase` gained the playout delay,
+#347): plugins must be rebuilt. `Buffer::as_bytes_mut` returns an `Option`
+(#541); `SharedArena::slot_from_ipc` and `SharedArenaCache::get_slot` return
+a `Result` (#538); `WirePlanes::to_layout` takes the frame's geometry (#539);
+`AlsaClock` and `AlsaPosition` are `clock::AudioClock` and
+`clock::PlayedPosition` (#330); `ScreenCaptureSrc` is an `AsyncSource`, and
+`PipeWireSrc::screen_capture()` is gone (#394, #444);
+`AudioSelect::Language` is `AudioSelect::Languages`; `tx3g_text` is
+`tx3g_payload`. `ExecutorConfig`, `RtReport`, `Segment` and `MediaPlaylist`
+gained fields. The `pipewire` feature needs PipeWire 0.3.50.
+
+Not in this release: the other 45 audit findings, which stay open; LL-HLS
+delta updates (`EXT-X-SKIP`) and rendition reports; a 10-bit dma-buf.
+`PipeWireSrc` video has not yet been run against a camera, nor the new
+`ScreenCaptureSrc` through the portal.
 
 ### Added: `PipeWireSink` is the pipeline's clock (#330)
 
@@ -710,6 +122,162 @@ showed `www.youtube.com/watch` (#502).
   stream had sat past its end. The count now goes on from where the clock
   got to.
 
+### Fixed: `PipeWireSrc` says what it captured, and when (#444)
+
+- **Video** (`PipeWireSrc::video`) offered PipeWire no format and stamped no
+  geometry. An audio stream that offered none was never linked, and its doc
+  said the same might hold for video. It now offers what a camera sends raw
+  (YUY2, UYVY, then packed RGB; MJPG is compressed and not offered). Each
+  frame leaves packed, in the format and size PipeWire granted, with a
+  duration at a fixed rate. YUY2 or UYVY at an odd width is not taken: its
+  rows hold pixel pairs, which the core's packed layout does not describe.
+  This uses the copy `ScreenCaptureSrc` has used since #394.
+- **Timing.** Every buffer, audio and video, was stamped PTS zero. An
+  `AlsaSink` behind `pipewiresrc` read every buffer after the first as
+  overlapping the one before and trimmed it to near silence. PTS is now the
+  buffer's `spa_meta_header` timestamp, relative to the first buffer's. An
+  audio buffer without one is placed by the samples counted before it, and
+  dropped buffers are counted too, so a drop is a gap and not a shift. That
+  includes a buffer whose memory cannot be read. Audio keeps one timeline
+  whatever its stamps do: a stream that loses them is counted on from the
+  last stamped buffer, and a stamp that goes backwards (PipeWire's clock
+  starting over) is re-based with a warning instead of taking the timeline
+  back. Audio buffers carry their duration. An empty buffer (a compositor
+  sends one when only the cursor moved) is no longer counted in
+  `ScreenCaptureSrc`'s dropped frames, because nothing was lost.
+- **Audio** reads back what PipeWire granted. A grant that differs from
+  what was asked (PipeWire converts, so it should not happen) is stamped
+  as granted, with a warning.
+
+**Breaking:** `PipeWireSrc::screen_capture()` is gone. It asked the portal
+and then connected to the session's own PipeWire rather than to the remote
+the portal hands out, offered no format, and was a second way of doing what
+`ScreenCaptureSrc` does.
+
+### Changed: `ScreenCaptureSrc` copies each frame once, and says what it is (#394)
+
+Each frame used to be copied twice. On PipeWire's thread it went into a
+`Vec` (megabytes through the heap per frame), and `produce` then copied it
+into a slot. Now PipeWire's thread copies it straight into a slot of the
+element's arena, sized by the executor's budget, through the `Capture` that
+`PipeWireSrc` uses since #443. The frame leaves as that buffer.
+
+On the way:
+- **What the frame is** comes from the format PipeWire granted. The old code
+  labelled every frame `Bgra`, including RGB. BGRx/BGRA give `Bgra`,
+  RGBx/RGBA `Rgba`, RGB `Rgb24` and BGR `Bgr24`. The geometry is the granted
+  size, not one guessed from the stride.
+- **The chunk's offset and stride are honoured.** The copy reads from where
+  the chunk says the frame begins and repacks padded rows, so a frame is
+  always packed. A frame that does not fit its grant is dropped and counted.
+- **Duration** is stamped at a fixed granted rate. A variable rate, which
+  is how a compositor sends a frame only when the screen changes, leaves
+  it unset.
+- **Caps no longer pin a size.** They used to pin the portal's size, or
+  1920x1080 before the portal was asked, which made a scaler look
+  necessary. The size travels in each frame.
+- **Two frames wait at most** between PipeWire and `produce`, not sixteen.
+  Every one is a whole screen.
+
+**Breaking:**
+- `ScreenCaptureSrc` is an `AsyncSource`. Add it with `add_async_source`;
+  the factory's `screencapsrc` does. It waits for a frame instead of being
+  polled every millisecond, and asks the portal with `.await` rather than
+  `block_in_place`, which panicked on a current-thread runtime.
+- `CapturedFrame`, `try_recv_frame`, `recv_frame` and `recv_frame_timeout`
+  are gone: they handed out the `Vec` copies.
+- The `screen-capture` feature no longer pulls in `crossbeam-channel`.
+
+Example 46 compiles again. It called a `with_flow_policy` that no longer
+exists, and no CI job builds its feature set.
+
+### Added: `HlsSrc` plays LL-HLS parts, preload hints and blocking reloads (#347)
+
+`HlsSrcConfig::with_low_latency(true)` (`low-latency=true`) now plays a
+Low-Latency HLS playlist by its parts. It joins `PART-HOLD-BACK` from the
+end, or three part targets where none is stated, moved back to a part
+playback can start at (`INDEPENDENT`, or a segment's first). It fetches each
+`EXT-X-PART` as it is listed, and asks for the part that
+`EXT-X-PRELOAD-HINT` names before that part exists; the server answers as
+the part is made. The segment the parts add up to is never fetched, so no
+byte crosses the network twice. That includes parts that are byte ranges of
+their segment, whose open-ended hint is answered with the rest of the
+segment: the parts listed after the hint arrive with it and are not asked
+for again. If that answer stops short, the rest is asked for from the byte
+where it stopped. Stopping short means the connection drops, the answer goes
+silent for the timeout, or it ends cleanly before the total its
+`Content-Range` states. `segment_retries` counts the answers that bring
+nothing. An answer that states no total is asked once more from where it
+ended, and a 416 to that is the end, as is the whole resource sent again by
+a cache that ignores ranges. A 416 to a hint's first request is a refusal
+and is asked again: a server that does not hold hinted requests answers one
+before the part exists. A hinted part that turns out to open the next
+segment is found there by its address. A source that joined by whole
+segments (`start=beginning`, or a playlist that had no parts yet) switches
+to parts when it reaches the segment being written.
+
+On a server that offers `CAN-BLOCK-RELOAD=YES`, the playlist is reloaded
+with `_HLS_msn`/`_HLS_part`, held by the server until the next part exists,
+instead of on a timer. A held reload that brings nothing new falls back to
+the timer, so a server that answers at once is not asked as fast as it
+answers.
+
+- The parser (`parallax_core::m3u8`, re-exported as
+  `elements::streaming::m3u8`) reads `EXT-X-PART`, `EXT-X-PART-INF`,
+  `EXT-X-SERVER-CONTROL` and `EXT-X-PRELOAD-HINT`. New items:
+  `Segment::parts` (`PartialSegment`, `PartRange`),
+  `MediaPlaylist::{part_target, server_control, preload_hints,
+  in_progress}` (`ServerControl`, `PreloadHint`; `in_progress` is the
+  segment being written), and the methods `part_edge`, `next_part`,
+  `promote_preload_hint`, `segment_or_in_progress` and `has_parts`.
+  `Segment` and `MediaPlaylist` gained fields, so a struct literal of
+  either needs `..Default::default()`.
+- A part or a hint whose tag cannot be read costs that part or hint, not
+  the playlist, with a warning. A part without a `URI` or `DURATION`, or
+  with a `BYTERANGE` that cannot be placed, keeps its place as a gap
+  (`PartialSegment::gap`), so the index of every part after it stays right.
+  A bad hint is dropped. `HlsSrc` asks for no gap part, `GAP=YES` ones
+  included, and marks what follows a gap `DISCONT`.
+- `HlsSrcHandle::parts_started()` and `blocking_reloads()` count parts and
+  held reloads. A part is not counted in `segments_fetched()`.
+- Not built: `EXT-X-SKIP` delta updates (`CAN-SKIP-UNTIL` is read but not
+  used) and `EXT-X-RENDITION-REPORT`. The allowance at the edge is the
+  playout delay (`ExecutorConfig::with_playout_delay`, see its entry), which
+  `parallax-player --low-latency` sets for a live stream.
+
+### Added: a playout delay for live streams (#347)
+
+`ExecutorConfig::with_playout_delay(d)` holds a reserve. The sink that fixes
+the running-time origin holds its first buffer for `d` before it does, at
+start-up and after every flushing seek. That sink is the clock master
+(`AlsaSink` or `PipeWireSink`) or, with none, the first paced sink to get a
+buffer. Every other paced sink waits for it. What arrives meanwhile waits in
+the links and in the source. A live source at its edge delivers each buffer
+about when it is due, so before this whatever the network delayed was late
+and was dropped.
+
+- `SyncBase::set_playout_delay`, `SyncBase::playout_delay` and
+  `SyncHandle::playout_delay` carry it. `AnchorGate::settle` applies it, so a
+  sink that uses the gate needs no code of its own. Time spent paused does
+  not count, and a seek during the hold supersedes the buffer. A buffer that
+  arrives after a seek was dispatched, but before its flush reaches the
+  sink, is pre-seek data: it is not held, and the delay is held again by the
+  generation the seek opens.
+- A slave sink's wait for the master grows by the delay, because the master
+  holds before it anchors. It does not grow while a seek is in flight, and
+  time paused does not count towards it, as it does not count towards the
+  hold: a pause during the hold used to let a slave fix an origin of its
+  own.
+- An audio sink that neither provides the clock nor paces itself plays on
+  arrival, early by the delay next to a paced video sink. `AlsaSink` and
+  `PipeWireSink` do both, so they hold it.
+- `parallax-player --low-latency` holds a live stream for one second.
+- **Breaking:** the plugin ABI is 23 (`PARALLAX_ABI_VERSION`). `SyncBase`
+  gained a field, and a plugin reads the `Arc<SyncBase>` that `set_clock`
+  hands it, so a plugin built for 22 is refused at load. `ExecutorConfig`
+  gained the public field `playout_delay`: a struct literal of it needs the
+  field, or `..ExecutorConfig::default()`.
+
 ### Added: a stream that runs dry waits instead of stuttering
 
 YouTube serves each request at a fraction of the stream's rate — many 1080p
@@ -752,6 +320,475 @@ whatever the video and whoever watched it.
   `LC_MESSAGES`, `LANG`) — and then in the language the video was made in,
   which yt-dlp reports. The ⚙ menu lists a stream's languages, `a` goes
   round them, and a choice is that stream's and survives a quality change.
+
+### Added: 10-bit VP9 decodes in software (#324)
+
+`VpxDecoder` decodes VP9 Profile 2 at 10 bits to `I420_10Le`, on the packed
+copy path and on the zero-copy one, and `VideoConvert` takes it from there
+as it does 10-bit AV1. That needs a libvpx built with high bit depth:
+Debian's and Ubuntu's are, Fedora's is not.
+`VpxDecoder::decodes_high_bit_depth()` says which, and where the library
+cannot decode such a stream the error says why instead of repeating
+libvpx's generic answer.
+
+A VP9 track states its depth: `MkvVideoInfo::bit_depth` reads it from the
+track's first keyframe, which is the only place WebM's VP9 states it (ffmpeg
+writes no `CodecPrivate` and no `BitsPerChannel`). `Mp4VideoInfo::bit_depth`
+reads it from `vpcC`. The player brings a 10-bit VP9 picture to 8 bits
+before the display, as it does for 10-bit AV1, and an 8-bit VP9 stream
+still plays without a copy.
+
+Fixed on the way: VP9 frames on the zero-copy path (`MemoryType::External`)
+left out the colour the stream states. The copy path carried it; now both
+do.
+
+### Added: 10-bit VP9 decodes on the GPU (#201)
+
+`VaapiDecoder` decodes VP9 Profile 2 at 10 bits into P010 frames. Before,
+it allocated 8-bit NV12 frames whatever the stream, and the driver refused
+a deep stream at its first frame. The decoder library reports `NV12` for
+every stream, so the element reads the depth from each keyframe and
+allocates frames to match (`VaFrameFormat`, chosen per stream in the frame
+pool). A depth change at a keyframe is followed, at the same size too. P010
+is NV12 at two bytes a sample, and the driver tiles it the same way, so the
+readback that de-tiles is unchanged. The frames go out packed through the
+readback (`PixelFormat::P010`), and `VideoConvert` takes them to 8 bits.
+They never go out as a dma-buf: nothing imports a 10-bit one, so the caps
+offer P010 to CPU memory only (and only where the GPU decodes Profile 2),
+and a P010 frame on a link negotiated for NV12 dma-bufs is an error that
+names the fix. Twelve bits is refused by name.
+
+Many GPUs decode VP9 Profile 0 alone, and a VP9 decoder opens on them all
+the same. `VaapiDecoder::decodes_bit_depth` says whether this one decodes a
+stream's depth (`VaDisplay::decodes_ten_bit` is the probe: it creates the
+10-bit config), and a 10-bit keyframe it does not decode is an error that
+says so. The player asks before giving a 10-bit VP9 track to VA-API, keeps
+libvpx otherwise, and converts the P010 to 8 bits for the display as it does
+a software decode. Measured on Comet Lake (iHD): every sample of a 10-bit
+lossless test pattern comes back exact.
+
+`VaFrame::new` and `VaFramePool::{new, reset}` take the format. The frame
+answers the `VideoFrame` trait's plane questions itself; the trait's
+defaults panic on a P010 fourcc.
+
+### Fixed: an aborted real-time run no longer tells its sinks `Eos` (#514)
+
+`PipelineHandle::abort()` records the outcome, raises the cut and the
+cooperative stop, and only then stops the data threads. A driver tick in
+between read the stop as a cooperative one: a fully real-time thread ended
+its sources, delivered and flushed what was in flight, and told its sinks
+`Eos` instead of `Aborted`. It failed CI once, on a change that touched only
+the player. The data thread now reads the cut too (`RtReport::cut`): a stop
+seen with the cut raised ends the thread there, with nothing more delivered
+or flushed, and its sinks hear `Aborted`, as a sink in a task does.
+
+- **Breaking:** `RtReport` has a `cut` field (`RtReport::detached()` sets it
+  false).
+
+### Fixed: a hybrid graph delivers past and around its real-time thread (#529, #530)
+
+Three shapes lost buffers in a hybrid run:
+- **An async chain behind an RT node** (`source → rt → io → sink`): the
+  executor built async links by walking from the async sources, and stopped
+  at every bridge. The link from `io` to `sink` was never made, so `io`
+  processed every buffer, the sink got none, and `run()` returned `Ok`
+  (#529). Links are now built from every async node.
+- **An RT node with two async consumers** got one bridge: the maps were
+  keyed by node, and the second bridge overwrote the first. One consumer got
+  every buffer, and the other waited for ever, hanging the run (#530).
+- **An RT node with two RT readers, or one RT reader and one async
+  consumer**, fed only one of them.
+
+Every boundary edge now has its own bridge, and an RT node hands each
+buffer to all its destinations. A node waits until every destination has
+room, so siblings back-pressure each other as `Block` links do. A source is
+never held back, and loses a buffer only where there is no room. An RT node
+fed by several bridges, which only a muxer is, takes from them in turn. A
+muxer that declares pads now stays async whatever its hints: it is routed
+by pad, and the RT thread would have handed every input to the pad-less
+path. `rt_scheduler::spawn_data_thread` takes its bridge maps as
+`rt_scheduler::Bridges` (`HashMap<NodeId, Vec<Arc<AsyncRtBridge>>>`).
+
+### Fixed: `Gain` no longer changes samples a fan-out sibling is reading (#541)
+
+`Buffer::as_bytes_mut` handed out `&mut [u8]` over a slot without checking
+that the buffer was the slot's only holder. Fan-out clones share one slot,
+so with a source linked to `Gain` and to another consumer, the other
+consumer read samples while `Gain` wrote them. That was a data race
+reachable from safe code, and the sibling heard the gain. Bytes are now
+writable only while this buffer is the slot's only holder. Clones, slices
+and a process the slot was sent to all count in the slot's refcount. When
+the slot is shared, `Gain` scales a copy in a slot of its own; linked
+alone, it still scales in place. Its copy arena is built when the executor
+hands it a budget, before the run, so a fanned-out `Gain` on a real-time
+thread allocates nothing. `OutputArena::build(len, element)` is new for
+that: it builds an arena ahead of its first `acquire`.
+
+So that an element handed a buffer can still write it, the executor keeps
+no clone of a buffer it has handed on. An async source feeding the
+real-time thread, and that thread's end of stream for what a flush gives
+up, now hand a buffer on the way a transform does: a clone to each place
+but the last, which gets the buffer itself.
+
+**Breaking:** `Buffer::as_bytes_mut` returns `Option<&mut [u8]>`: `None`
+while the slot is shared, read-only DmaBuf or External. It used to panic on
+the last two. `try_as_bytes_mut` is gone; `as_bytes_mut` is the one
+accessor. `MemoryHandle::as_mut_slice` answers `None` while shared too.
+
+### Fixed: `IpcSrc` checks the bytes a peer's slot reference names (#538)
+
+`SharedArena::slot_from_ipc` built a slot reference from the descriptor's
+`data_offset` and `len` without checking them. A peer that sent a range past
+its slot made the receiver read the next slot, or outside the mapping.
+`docs/security.md` said slot lookups were bounds-checked. The range must now
+lie inside the slot the reference names (a slice of it, as a sliced buffer
+sends), with overflow-checked arithmetic, or it is refused before the
+refcount is touched.
+
+**Breaking:** `SharedArena::slot_from_ipc` and `SharedArenaCache::get_slot`
+return `Result`, not `Option`. The error names the refusal: wrong arena, a
+slot the arena lacks, bytes outside the slot, or a slot already released.
+`IpcSrc` used to report every refusal as "already released".
+
+### Fixed: a peer's plane layout can no longer panic the receiver (#539)
+
+The IPC descriptor and the zenoh attachment both rebuilt a received plane
+layout with `PlaneLayout::from_planes`, which asserts 1–4 planes, so a
+sample with a plane count of zero panicked the receiving element. Strides
+were not checked either: a stride narrower than a row passed the
+buffer-length gate and sent the scalar converter arms out of range. A
+received layout now goes through `PlaneLayout::received`, which checks the
+count, and, given the frame's geometry, checks the format's plane count and
+that every stride covers its rows. The IPC descriptor refuses a bad layout
+as it refuses any field it cannot read. The zenoh attachment drops it with
+a warning, as it drops a colour code it cannot read.
+
+**Breaking:** `WirePlanes::to_layout` takes the frame's geometry and
+returns a `Result`.
+
+### Fixed: a seek while paused lands when a transform waits on a full link (#531)
+
+A paused sink keeps the first fresh buffer for after `resume()` and stops
+draining its link. A transform parked on that full link reads no inbox until
+it has room, so a seek sent through the sink did not reach the source until
+`resume()`. Every player graph (demuxer → decoder → sink) has this shape.
+While the seek ledger (#391) says a flush is on its way back to a paused
+sink, the sink now discards its kept buffer and every buffer that reaches
+it. Those buffers are from before the seek, and the flush would discard them
+anyway. That frees the links, so each parked task upstream gets room, reads
+its inbox and passes the seek on. A seek that is refused upstream, handled
+there without a flush, or passed on translated into one that does not flush
+settles the ledger, and the sink keeps buffers again; a refusal is posted on
+the bus as a warning naming the seek, as before. Unless a flush comes back,
+what the sink discarded before that answer is lost, because the answering
+node reads the seek only once it has room: the backlog in front of it,
+bounded by the links.
+`a_seek_refused_while_paused_loses_only_the_backlog_in_front_of_the_refusal`
+pins that down: three buffers behind a two-buffer link, then the stream in
+order to its end. Keeping the backlog instead would bring the wedge back. A
+second seek sent before the first one's flush arrives keeps the ledger open
+until its own flush. A non-flushing seek while paused still waits for
+`resume()`, because the data in front of it has to play.
+
+### Fixed: `Mp4Demux` plays a fragmented `.mp4` file (#551)
+
+OBS records "Fragmented MP4" by default, and ffmpeg writes one with
+`-movflags frag_keyframe`. The file holds a `moov` with empty sample tables,
+then `moof` + `mdat` fragments. `Mp4Demux` handed such tracks to the `mp4`
+crate, which read every sample of a fragment at the `tfhd`'s base offset
+(zero when positions count from the `moof`) and timed the samples by their
+number. So these files did not play: CMAF segments joined end to end failed
+with `AVCC NAL length 1836019574 overruns sample`, which is the bytes `moov`,
+and an ffmpeg recording came out with every sample timed from zero.
+`Mp4Demux` now reads every `moof` itself, with the same code that
+`FMp4Demux` uses on a stream. It takes positions from either kind of base
+offset and times from each fragment's `tfdt`. The samples go into slots the
+way a plain file's do, and a seek lands on a fragmented track the way it
+does on a plain one. A fragmented track's sample count, duration and frame
+rate come from its fragments, because the header is written before them;
+the file's `duration_ns()` follows. A file whose `moov` holds samples and
+that also has fragments plays both, the `moov`'s first.
+
+### Fixed: an MP4 header with a zero timescale no longer panics `Mp4Demux::new` (#550)
+
+The track and movie durations came from the `mp4` crate's `duration()`,
+which divides by the `mdhd`/`mvhd` timescale unchecked and multiplies the
+duration in a `u64`. A file, or an HLS init segment (`FMp4Demux` reads
+every one through `Mp4Demux::new`), with a timescale of zero panicked the
+element. The demuxer now computes both itself. A zero timescale gives a
+duration of zero, which every reader already takes as "not stated". A
+video track's frame rate is computed the way the crate computed it, but
+with the division checked, and it is `None` when there is no duration
+(it was `Some(0.0)`).
+
+### Fixed: the frames of a laced Matroska block are no longer all at the block's time (#552)
+
+Lacing stores several audio frames in one block, and mkvmerge has used it
+for audio tracks. The `matroska-demuxer` crate stamps every frame of the
+block with the block's time, and `MkvDemux` passed that on. A decoder that
+takes its input's PTS (`AudioDecoderElement` does) laid the frames on top
+of each other, and `AlsaSink`'s realign trimmed the overlap, so most of the
+sound of a laced file was cut. The first frame of a block keeps the block's
+time. Each later frame is the track's `DefaultDuration` further on when the
+track states one, and otherwise carries no PTS, which a decoder reads as
+"straight after the last". A lace is recognised by consecutive frames of
+one audio track that share a time; a seek or a loop forgets it. Only audio
+is read that way: subtitle cues that share a time are separate blocks, and
+each keeps it. Durations are as before: a block group's `BlockDuration`
+reaches only a group's single frame, and the frames of a lace take the
+track's `DefaultDuration`, or none.
+
+### Fixed: the chapters a Matroska file shows, and `tx3g` text behind a byte-order mark (#327)
+
+- **Matroska chapters** come from the edition flagged default
+  (`EditionFlagDefault`), else the first, and never from a hidden edition;
+  chapters flagged hidden (`ChapterFlagHidden`) or not enabled
+  (`ChapterFlagEnabled` 0) are left out. They used to be the first
+  edition's, every atom. `matroska-demuxer` models none of those flags, so
+  the list is read off the raw file beside the cues and rotations. A
+  Chapters element after the first Cluster is found through the SeekHead;
+  where the scan cannot find it (indexed only by a second SeekHead, or a
+  file with no SeekHead), the crate's list is used as before, flags
+  unread.
+- **`tx3g` subtitles**: a UTF-8 byte-order mark in front of a cue is no
+  longer shown as U+FEFF, and UTF-16 text (announced by its mark) is
+  converted to UTF-8 where it lands in the slot instead of being skipped.
+  **Breaking:** `parallax_media::mp4::tx3g_text` is replaced by
+  `tx3g_payload` (the text bytes) and `Tx3gText` (what they are, and how to
+  turn them into UTF-8 in place), which both MP4 readers share.
+
+### Fixed: a VP8 or VP9 frame in several RTP packets leaves the depayloader whole (#560)
+
+`RtpVp8Depay` and `RtpVp9Depay` gave each packet's share of a frame its own
+buffer, labelled a frame. The `rtp` crate's `depacketize` strips one
+packet's payload descriptor and leaves putting the shares together to a
+`SampleBuilder`, which this tree does not use. So every frame larger than a
+packet, which is every keyframe at a real resolution, reached the decoder in
+pieces. Now a frame starts at a packet whose descriptor says so (VP8's `S`
+bit with partition 0, VP9's `B`). It takes the packets that follow with the
+same RTP timestamp and no gap in the sequence, and ends at the RTP marker
+(or VP9's `E` bit) in one arena slot. A frame missing a packet is dropped
+whole, with a rate-limited warning, and counted once in the new
+`DepayStats::frames_dropped`. A packet with no RTP header in its
+metadata is still a frame of its own. A packet the crate cannot parse is
+now dropped (counted in `DepayStats::errors`) instead of ending the run,
+as the H.264 depayloader's already was (#191). A flush abandons a
+half-assembled frame.
+
+### Fixed: a frame `H264Decoder` sheds no longer shifts every later frame's time (#563)
+
+The decoder queues each access unit's metadata and stamps a decoded picture
+with the earliest entry. It took that entry only after it had a slot. When
+the arena had none (`PoolExhausted`, an output the executor sheds), the
+entry stayed, and from then on every frame carried the timestamp of the
+frame before it. The lag was permanent and grew by one frame with each
+shed: picture ran ahead of sound. The entry is now claimed first, so a shed
+frame takes it along.
+
+### Fixed: ALSA waits off the worker, wakes from a suspend, and capture works (#571)
+
+- **`AlsaSink` and `AlsaSrc` blocked their tokio worker.** They opened the
+  PCM in blocking mode, so `writei`/`readi` waited in the kernel on a worker
+  thread: on a current-thread runtime, a 5 ms ticker beside a 2 s playback
+  never ran at all. Both now open it non-blocking. A full or empty device
+  answers `EAGAIN`, and the element waits on the PCM's poll descriptors
+  through the reactor, each registered for the events ALSA names for it, as
+  `snd_pcm_poll_descriptors_revents` reads them (the PipeWire plugin signals
+  playback on an eventfd turning readable). A wait lasts a period at most,
+  so a descriptor that never fires costs a retry, not the stream. Opening a
+  busy device now fails at once with `DeviceError::Busy` instead of waiting
+  for it to be free, and so does `is_available()`.
+- **A system suspend ended the run.** After a laptop sleeps, the device
+  answers `ESTRPIPE`, which was a plain error. Both elements now ask it to
+  resume, every 100 ms for up to 5 s while it is still waking, and
+  re-prepare a device that cannot resume. The sink skips the audio it lost,
+  as after an underrun.
+- **The end of the stream no longer blocks the sink.** The EOS event used to
+  `snd_pcm_drain`, holding the worker for up to a device buffer. The sink now
+  releases the clock from the position the device has reached, and
+  `finish` sleeps until `snd_pcm_delay` says the device has played what it
+  holds; an abort drops it instead (#400). `drain` is not used: in
+  non-blocking mode it leaves the waiting to the caller, and the PipeWire
+  plugin's drain blocks whatever the mode.
+- **`AlsaSrc` panicked without an arena.** It read into `ctx.output()`, which
+  only an arena given at `add_async_source_with_arena` provides, so `alsasrc`
+  from the factory, or any `add_async_source`, panicked on its first buffer,
+  and so did a run where downstream held every slot. It now owns an
+  `OutputArena` sized by the executor's budget, a period per buffer, and
+  returns its own buffers with a duration stamped. When downstream holds
+  every slot, or its flow state says it is behind, the period is still read
+  (into a scratch buffer allocated once) so that the device does not
+  overrun, then dropped. That path used to allocate a `Vec` per call. The
+  capture stream is started by the first `produce`, and again after an
+  overrun or a suspend: prepared and never started, a capture stream does not
+  fill, and the wait for its first period never ended. `samples_dropped()`
+  counts periods dropped for either reason. A dropped period still counts
+  on the sample-count timeline that PTS falls back to when the device gives
+  no timestamp, so what follows keeps its true time. The next buffer handed
+  on is flagged `DISCONT`. That fallback also stamps a buffer with its first
+  sample now, where it used to stamp its last.
+  Each buffer now declares its format (`Metadata.format`, the `AudioRaw` the
+  device granted), as every decoder's does. Neither the old path nor the new
+  one stamped it, so `alsasrc ! pipewiresink` without a pinned format was
+  refused for a buffer that "declares no raw audio format".
+
+### Fixed: a playlist's huge `EXTINF` no longer panics whoever asks how much is buffered (#582)
+
+`HlsSrcHandle::buffered()` turned a sum of segment durations into a
+`Duration` with `from_secs_f64`, which panics past `u64::MAX` seconds.
+`#EXTINF:1e300` is a finite, non-negative number the parser accepts. A
+server that wrote it panicked the caller, which is the player's UI. The sum
+now goes through the helper the playlist code already used for this; a
+level too large to hold reads as zero. A parse string could cause the same
+panic: `throttle rate=0.000…01` divided one by the rate in the factory. It
+now goes through `Throttle::rate`, which saturates.
+
+### Added: sign in to YouTube through a browser, chosen in the player
+
+- **Player**: ☰ → **Accounts…** chooses the browser whose YouTube session
+  the player borrows, from the ones with a cookie store in the home
+  directory (a Flatpak or Snap install listed apart), or a `cookies.txt`
+  (#506). It is remembered (`sign_in=` in the settings file), handed to
+  yt-dlp as `--cookies-from-browser <browser>:<profile root>` — a path, so
+  the Flatpak finds Firefox's XDG profile and two installs are told apart —
+  and checked against the subscriptions feed. `--cookies-from-browser` and
+  `--cookies` set it for one run. Before, signing in meant editing
+  yt-dlp's configuration, which the Flatpak's sandbox hides.
+- **Player**: a YouTube video is asked for as nobody first, and again
+  signed in only when YouTube refuses for a reason signing in answers (an
+  age or bot check, a private or members-only video). Signed in, yt-dlp
+  gives up the client that serves HLS without running YouTube's JavaScript;
+  where no runtime is installed, the player says that is what is missing.
+- **Player**: in the Flatpak the Accounts panel offers Firefox only, and
+  says why: Chrome and the browsers built on it lock their cookies with the
+  desktop's keyring, which the sandbox cannot open (a `cookies.txt` still
+  works). Outside it, a keyring yt-dlp cannot open — Python's
+  `secretstorage` or `kwallet-query` missing — is said in yt-dlp's words,
+  not as the "sign in" refusal the cookie-less request then got. A bad
+  `--cookies` path is a usage error.
+
+### Added: sign in to Twitch
+
+- **Player**: ☰ → Accounts… → **Sign in** signs in to Twitch as the
+  browser chosen there is (#507): the session's `auth-token` cookie is read
+  out of the browser through yt-dlp (a jar in a 0700 directory under
+  `$XDG_RUNTIME_DIR`, removed before the read returns, and a `file://`
+  address yt-dlp refuses, so nothing is fetched) or out of the chosen
+  `cookies.txt`, checked with Twitch (`currentUser`), and kept in the
+  desktop's keyring through the Secret Service — over the zbus the player
+  already has, `secret.rs`. Each Twitch address is then asked for with
+  `Authorization: OAuth …`, read from the keyring as it is opened; a
+  session Twitch refuses (401) falls back to a guest's, with a notice. The
+  settings file remembers only the name (`twitch=`). The Flatpak gains
+  `--talk-name=org.freedesktop.secrets`.
+
+### Added: Twitch says how it sees the viewer
+
+- **Player**: what a Twitch playback token says about the viewer is now
+  shown, not discarded (#508). The statistics panel gains a `twitch:` line
+  ("signed in · advertisements · up to 2160p") and `--resolve` logs it.
+  Qualities kept for the channel's subscribers are a notice when the stream
+  opens, with the source by its name ("Source", not `chunked`). A stream or
+  recording that needs a subscription tells a guest to sign in and a
+  signed-in viewer that their account may not watch it. Who asked is read
+  off the token in the refused address, so a sign-in Twitch refused is not
+  reported as one that was used. Checked live: a guest's token stops at
+  1080p, held back with `AUTHZ_NOT_LOGGED_IN`, and the same stream signed
+  in goes to 2160p. **Breaking (player-internal)**: `TwitchError::Restricted`
+  is now `{ reason, signed_in }`.
+
+### Added: the followed Twitch channels that are live
+
+- **Player**: signed in to Twitch, the welcome screen lists the followed
+  channels that are live (#509), and **☰ → Live on Twitch…** opens the
+  same list while something plays. Each row shows the title, channel,
+  category, uptime and viewers, and opens the channel when clicked. It is
+  asked for when shown and every minute while shown, never otherwise.
+  The list is twitch.tv's side-bar query (`sideNav`, its followed-channels
+  section), sent inline with the session and an `X-Device-Id`, as the site
+  sends one. `currentUser { followedLiveUsers }` / `follows` answer
+  "service error" to a web session, and Helix's `/streams/followed` wants
+  a scope that session lacks. Not done: opening a live row with Enter,
+  and the optional go-live notification.
+
+### Added: YouTube playlists and feeds
+
+- **Player**: a YouTube playlist address opens as its videos (#510). Each
+  becomes an entry with its title, and the first plays. The listing is
+  `yt-dlp -J --flat-playlist -I first:last`, 50 at a time, with **☰ →
+  Queue More of the List** for the next 50, and each video is resolved
+  when it plays. Lists expand where folders do, on the way into the
+  playlist, so the dialog, drops, the address line, the command line,
+  MPRIS and another instance all open them. Signed in, ☰ gains **YouTube
+  Subscriptions / Watch Later / History** (`:ytsubs`, `:ytwatchlater`,
+  `:ythis`, asked for signed in; a playlist is asked for as nobody first,
+  like a video). A video opened from a playlist offers **☰ → Queue the
+  Rest of Its Playlist**: what comes after it, from its `index=`.
+  `--headless` plays a list's first video. `youtube::Target`'s address
+  reading is shared with the new `youtube::List` (`Page`).
+
+### Added: Twitch clips
+
+- **Player**: `clips.twitch.tv/<slug>` and `twitch.tv/<channel>/clip/<slug>`
+  play (#504). A clip is an MP4 file per quality at an address Twitch signs:
+  one GraphQL request asks for its files and their token (and its title,
+  channel and category), and the file plays through the remote-file path a
+  film on a web server takes (#327), under the clip's own address — the
+  signed one carries the token and is shown nowhere. The best quality,
+  unless `--quality` names another by the words a stream's variant is
+  chosen by (`720`, `480p30`, `lowest`); the ⚙ menu lists the clip's
+  files as it lists a stream's qualities. A deleted clip says so.
+
+### Added: a YouTube or Twitch video resumes where it was left
+
+- **Player**: a YouTube video or a Twitch recording opened by its page is
+  remembered where it was left and offers **Resume** on the next open, as
+  a file does (#505); it was files only. Recently Played knows a stream by
+  what its address names (`Location::same_as`), so `youtu.be/X`,
+  `watch?v=X&t=30` and `shorts/X` are one entry and one position. A live
+  stream, and a playlist's own address, are not remembered with a position.
+  An address that names a start — YouTube's or Twitch's `t=` (`90`, `1m30s`,
+  `1h02m03s`), YouTube's `start=` — starts there and offers nothing: what
+  the address says outranks where it was left. `t=` used to be ignored.
+  Recently Played keeps the video without its start, so opened from there
+  it offers **Resume** again; a start past the end is no start.
+
+### Added: YouTube chapters on the seek bar
+
+- **Player**: a YouTube video's chapters (the ones its uploader wrote, as
+  yt-dlp reads them) are marked on the seek bar, listed and stepped through
+  with PgUp/PgDn, as a file's are (#503). A finished playlist's position is
+  its playlist time, which is the time yt-dlp counts chapters in (checked:
+  678.25 s of segments for a 678 s video). A broadcast has none.
+
+### Added: a stream is called what its service calls it
+
+The Twitch and YouTube resolvers fetched a stream's title and the player
+showed `www.youtube.com/watch` (#502).
+
+- **Player**: the window's title, the queue and Recently Played show
+  "Title — Channel" (a broadcast's title is often no name on its own); the
+  desktop's media controls get the title and the channel as `xesam:artist`.
+  A reopen from the same session (a quality change) keeps it.
+- **Twitch**: the token request also asks what is on — the broadcast's
+  title, category, viewers and start — in the same GraphQL document, so it
+  costs no request. A live channel's statistics panel says
+  `broadcast: Counter-Strike · live for 3 h 07 min · 73,484 watching when
+  opened`.
+- The recently-played list keeps an address's title as a third
+  tab-separated field.
+
+### Fixed: a film on a server that states no length is not told it is no film (#327)
+
+The player asks a web address for a file first. When the server answers
+without a length (or refuses, or does not answer), the address goes on to
+the HLS path, and when that failed too the player said the address was
+"neither an MP4 nor a Matroska file, nor an HLS playlist", after the
+reader's reason. That is wrong for a real MP4 served without
+`Content-Length`: nobody read its bytes. The answer is now the reader's
+reason, followed by what the playlist reader made of the address. The
+"neither … nor" wording stays for an address whose first bytes were read
+and are no film.
 
 ## [0.15.0] — 2026-12-12
 
@@ -3761,7 +3798,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.15.0...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.16.0...HEAD
+[0.16.0]: https://github.com/p13marc/parallax/releases/tag/0.16.0
 [0.15.0]: https://github.com/p13marc/parallax/releases/tag/0.15.0
 [0.14.0]: https://github.com/p13marc/parallax/releases/tag/0.14.0
 [0.13.0]: https://github.com/p13marc/parallax/releases/tag/0.13.0

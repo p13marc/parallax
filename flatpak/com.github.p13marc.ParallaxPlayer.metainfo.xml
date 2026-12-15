@@ -64,6 +64,24 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.16.0" date="2026-12-15">
+      <description>
+        <p>Accounts, the services' own lists, and steadier streams.</p>
+        <ul>
+          <li>Sign in to YouTube through a browser, and to Twitch, under Accounts</li>
+          <li>YouTube playlists, subscriptions, Watch Later and history open as a queue</li>
+          <li>The followed Twitch channels that are live are listed, and Twitch clips play</li>
+          <li>A YouTube video or a Twitch recording resumes where it was left</li>
+          <li>YouTube chapters are marked on the seek bar</li>
+          <li>A stream is shown by its title and channel</li>
+          <li>A dubbed YouTube video plays in your language</li>
+          <li>A stream that runs dry pauses to buffer instead of stuttering</li>
+          <li>10-bit VP9 video plays, decoded on the GPU where the driver can</li>
+          <li>Fragmented MP4 recordings, the OBS default, play</li>
+          <li>Matroska files with laced audio keep all their sound</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.15.0" date="2026-12-12">
       <description>
         <p>Films from a web server, chapters, and more ways to look at a picture.</p>

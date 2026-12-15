@@ -10,7 +10,7 @@ A Rust-native streaming pipeline engine with zero-copy, multi-process shared mem
 
 Parallax lets you build media and data pipelines the way GStreamer does — sources, transforms, sinks, connected into a graph — but with a design that is Rust-first throughout: memfd-backed buffers that are always ready for cross-process sharing, reference counts stored *in* shared memory so they work across processes, a hybrid Tokio + real-time-thread executor inspired by PipeWire, and a typed pipeline API with compile-time type checking.
 
-> **Status:** Parallax is a young project (v0.15, pre-1.0). The core engine — memory, pipelines, executor, elements, caps negotiation, plugins — is implemented and covered by 1700+ tests on a default build and 2200+ with the media and network features enabled. Some subsystems are still scaffolding (see [Project status](#project-status)). Expect API churn before 1.0.
+> **Status:** Parallax is a young project (v0.16, pre-1.0). The core engine — memory, pipelines, executor, elements, caps negotiation, plugins — is implemented and covered by 1700+ tests on a default build and 2200+ with the media and network features enabled. Some subsystems are still scaffolding (see [Project status](#project-status)). Expect API churn before 1.0.
 
 **Requirements:** Linux only (memfd_create, SCM_RIGHTS, eventfd) · Rust **1.97+** (edition 2024)
 
@@ -30,7 +30,7 @@ Parallax lets you build media and data pipelines the way GStreamer does — sour
 
 ```toml
 [dependencies]
-parallax-pipeline = "0.15"  # lib name is `parallax`: code writes `use parallax::...`
+parallax-pipeline = "0.16"  # lib name is `parallax`: code writes `use parallax::...`
 ```
 
 ### Parse a pipeline from a string
