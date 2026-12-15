@@ -175,7 +175,7 @@ impl Fields<'_> {
 
 /// A track's defaults for what a fragment leaves unsaid (`trex`).
 #[derive(Clone, Copy, Default)]
-struct Defaults {
+pub(crate) struct Defaults {
     duration: u32,
     size: u32,
     flags: u32,
@@ -210,31 +210,9 @@ impl Init {
         let mut defaults = HashMap::new();
         if let Ok(Some(head)) = box_head(moov) {
             children(&moov[head.header..], |kind, mvex| {
-                if kind != b"mvex" {
-                    return;
+                if kind == b"mvex" {
+                    defaults.extend(trex_defaults(mvex));
                 }
-                children(mvex, |kind, trex| {
-                    if kind != b"trex" {
-                        return;
-                    }
-                    let mut f = Fields(trex);
-                    let parsed = (|| {
-                        f.version_flags()?;
-                        let track = f.u32()?;
-                        let _description = f.u32()?;
-                        Some((
-                            track,
-                            Defaults {
-                                duration: f.u32()?,
-                                size: f.u32()?,
-                                flags: f.u32()?,
-                            },
-                        ))
-                    })();
-                    if let Some((track, values)) = parsed {
-                        defaults.insert(track, values);
-                    }
-                });
             });
         }
 
@@ -257,19 +235,48 @@ impl Init {
     }
 }
 
+/// Each track's defaults for what its fragments leave unsaid: the `trex`
+/// boxes of an `mvex` (`mvex` is the payload, its children inside).
+pub(crate) fn trex_defaults(mvex: &[u8]) -> HashMap<u32, Defaults> {
+    let mut defaults = HashMap::new();
+    children(mvex, |kind, trex| {
+        if kind != b"trex" {
+            return;
+        }
+        let mut f = Fields(trex);
+        let parsed = (|| {
+            f.version_flags()?;
+            let track = f.u32()?;
+            let _description = f.u32()?;
+            Some((
+                track,
+                Defaults {
+                    duration: f.u32()?,
+                    size: f.u32()?,
+                    flags: f.u32()?,
+                },
+            ))
+        })();
+        if let Some((track, values)) = parsed {
+            defaults.insert(track, values);
+        }
+    });
+    defaults
+}
+
 /// One sample a `moof` lists.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct SampleRef {
-    track: u32,
+pub(crate) struct SampleRef {
+    pub(crate) track: u32,
     /// Where its bytes are, counted from the start of the stream.
-    offset: u64,
-    size: u32,
+    pub(crate) offset: u64,
+    pub(crate) size: u32,
     /// Decode time, in the track's ticks.
-    decode: u64,
+    pub(crate) decode: u64,
     /// Composition offset: presentation − decode.
-    composition: i32,
-    duration: u32,
-    sync: bool,
+    pub(crate) composition: i32,
+    pub(crate) duration: u32,
+    pub(crate) sync: bool,
 }
 
 /// `tfhd`: which track a fragment's run belongs to, and its defaults.
@@ -321,6 +328,10 @@ fn read_tfdt(payload: &[u8]) -> Option<u64> {
 
 /// The samples a `moof` lists, in the order it lists them.
 ///
+/// Read for a stream by [`FMp4Parser`], and for a fragmented file by the
+/// file reader, `Mp4Demux` (#551). `defaults` are the tracks' `trex`
+/// defaults ([`trex_defaults`]).
+///
 /// `moof_start` is where the box begins in the stream: sample positions are
 /// relative to it in every CMAF fragment (`default-base-is-moof`). The
 /// older form states a position in the *file* (`base-data-offset`), and a
@@ -331,11 +342,11 @@ fn read_tfdt(payload: &[u8]) -> Option<u64> {
 ///
 /// Every number in here came off the network. None of them is trusted to
 /// be small, or to add up.
-fn read_moof(
+pub(crate) fn read_moof(
     payload: &[u8],
     moof_start: u64,
     resource_start: u64,
-    init: &Init,
+    defaults: &HashMap<u32, Defaults>,
     next_decode: &mut HashMap<u32, u64>,
     mut samples: Vec<SampleRef>,
 ) -> Vec<SampleRef> {
@@ -362,11 +373,7 @@ fn read_moof(
         let Some(header) = header else {
             return;
         };
-        let defaults = init
-            .defaults
-            .get(&header.track)
-            .copied()
-            .unwrap_or_default();
+        let defaults = defaults.get(&header.track).copied().unwrap_or_default();
         let base = match (header.base_data_offset, previous_end) {
             (Some(offset), _) => resource_start.saturating_add(offset),
             (None, Some(end)) if !header.base_is_moof => end,
@@ -756,7 +763,7 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
                         &boxed[head.header..],
                         start,
                         resource,
-                        init,
+                        &init.defaults,
                         &mut self.next_decode,
                         list,
                     ));
@@ -1268,7 +1275,7 @@ mod tests {
             &moof_with(&tfhd, Some(0), &trun),
             0,
             0,
-            &init,
+            &init.defaults,
             &mut HashMap::new(),
             Vec::new(),
         );
@@ -1281,7 +1288,7 @@ mod tests {
             &moof_with(&tfhd, Some(0), &trun),
             1_000,
             0,
-            &init,
+            &init.defaults,
             &mut HashMap::new(),
             Vec::new(),
         );
@@ -1315,7 +1322,7 @@ mod tests {
             &moof_with(&tfhd, Some(u64::MAX - 5), &trun),
             0,
             u64::MAX - 3,
-            &init,
+            &init.defaults,
             &mut HashMap::new(),
             Vec::new(),
         );

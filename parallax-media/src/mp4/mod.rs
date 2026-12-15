@@ -54,9 +54,9 @@ use crate::output::{UnitStore, VecStore};
 use crate::seek::SeekSnap;
 
 use self::extra::{PatchedReader, SharedReader, config_first_patches};
-use self::samples::SampleCursor;
+use self::samples::{Listed, Located, SampleCursor};
 use mp4::{MediaType, Mp4Reader, TrackType};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 // ============================================================================
 // Codec Types
@@ -409,6 +409,127 @@ pub struct Mp4SeekPoint {
     pub is_sync: bool,
 }
 
+/// What a seek reads of a track: when each sample decodes, its composition
+/// offset, and which samples are sync samples. Its `stbl` tables say, or,
+/// for a track in fragments, the list of its samples (#551).
+enum SeekTimes<'a> {
+    Tables(&'a mp4::Mp4Track),
+    Listed(&'a Listed),
+}
+
+impl SeekTimes<'_> {
+    fn stts(track: &mp4::Mp4Track) -> impl Iterator<Item = (u32, u32)> + '_ {
+        track
+            .trak
+            .mdia
+            .minf
+            .stbl
+            .stts
+            .entries
+            .iter()
+            .map(|e| (e.sample_count, e.sample_delta))
+    }
+
+    /// The last sample that decodes at or before `ticks`, clamped to the
+    /// track's samples; `None` for none.
+    fn at_time(&self, ticks: u64) -> Option<u32> {
+        match self {
+            Self::Tables(track) => stts_locate(Self::stts(track), ticks).map(|(sample, _)| sample),
+            Self::Listed(listed) => listed.at_time(ticks),
+        }
+    }
+
+    /// When sample `id` decodes.
+    fn decode_time(&self, id: u32) -> Option<u64> {
+        match self {
+            Self::Tables(track) => stts_time_of(Self::stts(track), id),
+            Self::Listed(listed) => listed.get(id).map(|s| s.start_time),
+        }
+    }
+
+    /// Sample `id`'s composition offset: presentation − decode.
+    fn composition(&self, id: u32) -> i64 {
+        match self {
+            Self::Tables(track) => ctts_offset_of(
+                track
+                    .trak
+                    .mdia
+                    .minf
+                    .stbl
+                    .ctts
+                    .iter()
+                    .flat_map(|c| c.entries.iter().map(|e| (e.sample_count, e.sample_offset))),
+                id,
+            ),
+            Self::Listed(listed) => listed.get(id).map_or(0, |s| i64::from(s.rendering_offset)),
+        }
+    }
+
+    /// The sync samples, as `stss` lists them; `None` when all are.
+    fn sync(&self) -> Option<&[u32]> {
+        match self {
+            Self::Tables(track) => {
+                (track.trak.mdia.minf.stbl.stss.as_ref()).map(|s| s.entries.as_slice())
+            }
+            Self::Listed(listed) => listed.sync(),
+        }
+    }
+}
+
+/// The list of every sample of each track in fragments (#551): a file with
+/// an `mvex`. The `moov`'s own samples come first, by the track's tables;
+/// then the fragments', as `scan_fragments` reads them. A track the `moov`
+/// does not declare is not read.
+fn fragment_lists<R: Read + Seek>(
+    reader: &Mp4Reader<R>,
+    file: &mut (impl Read + Seek),
+) -> std::collections::HashMap<u32, Listed> {
+    // A fragment that does not say when it starts carries on from where
+    // the tables end.
+    let table_ends = reader
+        .tracks()
+        .iter()
+        .map(|(id, track)| {
+            let end = SeekTimes::stts(track)
+                .map(|(count, delta)| u64::from(count) * u64::from(delta))
+                .fold(0u64, u64::saturating_add);
+            (*id, end)
+        })
+        .collect();
+    let fragments = self::extra::scan_fragments(file, table_ends);
+    // The tables' sample count is the file's word: a constant `stsz` sample
+    // size has no table behind it, and a `stsc` run can claim billions of
+    // samples a chunk. So the count reserves nothing a table does not hold,
+    // and a sample the tables place past the end of the file ends the list.
+    let file_len = file.seek(SeekFrom::End(0)).unwrap_or(u64::MAX);
+    fragments
+        .into_iter()
+        .filter_map(|(id, fragmented)| {
+            let track = reader.tracks().get(&id)?;
+            let mut cursor = SampleCursor::default();
+            let stsz = &track.trak.mdia.minf.stbl.stsz;
+            let mut samples = Vec::with_capacity(stsz.sample_sizes.len() + fragmented.len());
+            for n in 1..=stsz.sample_count {
+                match cursor.locate(track, n) {
+                    Ok(Some(at)) if at.offset.saturating_add(u64::from(at.size)) <= file_len => {
+                        samples.push(at)
+                    }
+                    _ => break,
+                }
+            }
+            samples.extend(fragmented.iter().map(|s| Located {
+                offset: s.offset,
+                size: s.size,
+                start_time: s.decode,
+                duration: s.duration,
+                rendering_offset: s.composition,
+                is_sync: s.sync,
+            }));
+            Some((id, Listed::new(samples)))
+        })
+        .collect()
+}
+
 /// Locate the last sample whose start time is at or before `target_ticks`.
 ///
 /// `entries` are stts runs as `(sample_count, sample_delta)`. Returns the
@@ -498,6 +619,16 @@ fn header_duration_ns(duration: u64, timescale: u32) -> u64 {
     (u128::from(duration) * 1_000_000_000)
         .checked_div(u128::from(timescale))
         .map_or(0, |ns| u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
+/// Where a sample is ([`Mp4Demux::locate`]).
+enum Whereabouts {
+    File(Located),
+    /// Past the track's last sample.
+    End,
+    /// Wherever the crate finds it: the tests' reference.
+    #[cfg(test)]
+    ByTheCrate,
 }
 
 /// A track's frames per second, as the crate's `Mp4Track::frame_rate()`
@@ -785,6 +916,12 @@ pub struct Mp4Demux<R: Read + Seek, S: UnitStore = VecStore> {
     /// track is in here when its samples are found that way — which is
     /// every track but one whose samples are in fragments.
     cursors: std::collections::HashMap<u32, SampleCursor>,
+    /// Every sample of each track whose samples are in fragments (#551).
+    fragments: std::collections::HashMap<u32, Listed>,
+    /// Read every sample through the crate, into a `Vec`, and copy it: the
+    /// reference the tests hold the reading from the file to (#389).
+    #[cfg(test)]
+    by_the_crate: bool,
     /// A sample on its way to a slot when it cannot be read into one
     /// directly (NAL lengths of one or two bytes: its Annex-B form is
     /// longer than it is). Kept, so that it is asked for once.
@@ -836,13 +973,18 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
 
         let mp4_reader = Mp4Reader::read_header(file.share(), size)
             .map_err(|e| Error::Config(format!("Failed to read MP4 header: {}", e)))?;
-        // A track whose samples are in fragments has empty tables; the
-        // crate reads those from the fragments, and goes on doing so.
+        // A track whose samples are in fragments is read from a list of
+        // them (#551): the `moov`'s own samples, if it has any, then each
+        // fragment's. Every other track is read by its tables.
+        let fragments = match mp4_reader.moov.mvex {
+            Some(_) => fragment_lists(&mp4_reader, &mut file.share()),
+            None => std::collections::HashMap::new(),
+        };
         let cursors = mp4_reader
             .tracks()
-            .iter()
-            .filter(|(_, track)| track.trafs.is_empty())
-            .map(|(id, _)| (*id, SampleCursor::default()))
+            .keys()
+            .filter(|id| !fragments.contains_key(*id))
+            .map(|id| (*id, SampleCursor::default()))
             .collect();
         // The bound on where a sample may lie is the reader's own length,
         // not `size`: that argument only ever told the header parse where
@@ -928,15 +1070,17 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                 }
             }
 
+            // A fragmented file's header is written before its samples:
+            // what it says of them, its list knows (#551).
+            let (sample_count, duration) = match fragments.get(&track.track_id()) {
+                Some(listed) => (listed.len(), listed.end()),
+                None => (track.sample_count(), track.trak.mdia.mdhd.duration),
+            };
             let video_info = if track_type == Mp4TrackType::Video {
                 Some(Mp4VideoInfo {
                     width: track.width() as u32,
                     height: track.height() as u32,
-                    frame_rate: header_frame_rate(
-                        track.sample_count(),
-                        track.trak.mdia.mdhd.duration,
-                        track.timescale(),
-                    ),
+                    frame_rate: header_frame_rate(sample_count, duration, track.timescale()),
                     color: extra.and_then(|e| e.color),
                     display: extra.and_then(|e| e.display),
                     // AV1's `av1C`, read by the raw scan; VP9's `vpcC`, which
@@ -1006,7 +1150,7 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                 None
             };
 
-            let duration_ns = header_duration_ns(track.trak.mdia.mdhd.duration, track.timescale());
+            let duration_ns = header_duration_ns(duration, track.timescale());
 
             tracks.push(Mp4Track {
                 id: track.track_id(),
@@ -1014,7 +1158,7 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                 codec,
                 duration_ns,
                 timescale: track.timescale(),
-                sample_count: track.sample_count(),
+                sample_count,
                 video_info,
                 audio_info,
                 label: track_label(track),
@@ -1028,6 +1172,9 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         }
 
         Ok(Self {
+            fragments,
+            #[cfg(test)]
+            by_the_crate: false,
             reader: mp4_reader,
             file,
             file_len,
@@ -1164,9 +1311,19 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
     }
 
     /// Get total duration of the MP4 file in nanoseconds.
+    ///
+    /// For a file in fragments, the longest track's, when that is longer
+    /// than the header says: the header was written before the fragments.
     pub fn duration_ns(&self) -> u64 {
         let mvhd = &self.reader.moov.mvhd;
-        header_duration_ns(mvhd.duration, mvhd.timescale)
+        let header = header_duration_ns(mvhd.duration, mvhd.timescale);
+        if self.fragments.is_empty() {
+            return header;
+        }
+        self.tracks
+            .iter()
+            .map(|t| t.duration_ns)
+            .fold(header, u64::max)
     }
 
     /// Reset the read position for a track to the beginning.
@@ -1222,29 +1379,20 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
 
         let target_ticks = (target_ns as u128 * timescale as u128 / 1_000_000_000) as u64;
 
-        let stbl = &track.trak.mdia.minf.stbl;
-        let stts = || {
-            stbl.stts
-                .entries
-                .iter()
-                .map(|e| (e.sample_count, e.sample_delta))
+        let times = match self.fragments.get(&track_id) {
+            Some(listed) => SeekTimes::Listed(listed),
+            None => SeekTimes::Tables(track),
         };
-
-        let ctts = || {
-            stbl.ctts
-                .iter()
-                .flat_map(|c| c.entries.iter().map(|e| (e.sample_count, e.sample_offset)))
-        };
-        let sync_entries = stbl.stss.as_ref().map(|s| s.entries.as_slice());
+        let sync_entries = times.sync();
         let shift = self.edit_shifts.get(&track_id).copied().unwrap_or(0);
 
         // `stts` is decode time and the target is presentation time: convert
         // before looking it up. See `seek_target_on_decode_clock`.
         let first_sync = sync_entries.and_then(|s| s.first().copied()).unwrap_or(1);
         let target_ticks =
-            seek_target_on_decode_clock(target_ticks, shift, ctts_offset_of(ctts(), first_sync));
+            seek_target_on_decode_clock(target_ticks, shift, times.composition(first_sync));
 
-        let (sample, _) = stts_locate(stts(), target_ticks).ok_or_else(|| {
+        let sample = times.at_time(target_ticks).ok_or_else(|| {
             Error::Config(format!("Track {} has no samples to seek in", track_id))
         })?;
 
@@ -1260,7 +1408,8 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                     // Compare distances in time, not sample indices — GOP
                     // lengths vary. Ties break toward Before.
                     let dist = |s: u32| {
-                        stts_time_of(stts(), s)
+                        times
+                            .decode_time(s)
                             .map(|t| t.abs_diff(target_ticks))
                             .unwrap_or(u64::MAX)
                     };
@@ -1278,9 +1427,9 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         // because that is the clock `read_sample` stamps its buffers on and
         // therefore the only one the rest of the pipeline ever sees. See
         // `ctts_offset_of` and `sample_times_ns`.
-        let landing_dts = stts_time_of(stts(), landing).unwrap_or(0) as i64;
+        let landing_dts = times.decode_time(landing).unwrap_or(0) as i64;
         let landing_ticks = landing_dts
-            .saturating_add(ctts_offset_of(ctts(), landing))
+            .saturating_add(times.composition(landing))
             .saturating_sub(shift)
             .max(0) as u64;
         let time_ns = (landing_ticks as u128 * 1_000_000_000 / timescale as u128) as u64;
@@ -1378,19 +1527,11 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         let adts = (self.adts_aac && codec == Mp4Codec::Aac)
             .then_some(adts_fields)
             .flatten();
-        let (sample, handle) = match self.cursors.get_mut(&track_id) {
-            // By the track's tables: the sample is read from the file into
-            // the slot. The crate would read it for us — into a `Vec` of
-            // its own, the size of the sample, per sample.
-            Some(cursor) => {
-                let tables = self
-                    .reader
-                    .tracks()
-                    .get(&track_id)
-                    .ok_or_else(|| Error::Config(format!("Track {} not found", track_id)))?;
-                let Some(at) = cursor.locate(tables, sample_index)? else {
-                    return Ok(Step::End);
-                };
+        let (sample, handle) = match self.locate(track_id, sample_index)? {
+            // The sample is read from the file into the slot. The crate
+            // would read it for us — into a `Vec` of its own, the size of
+            // the sample, per sample.
+            Whereabouts::File(at) => {
                 let handle = if codec == Mp4Codec::Ttxt {
                     match self.text_from_file(track_id, &at)? {
                         Some(handle) => handle,
@@ -1413,8 +1554,9 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                     handle,
                 )
             }
-            // A track in fragments: the crate's reading of it.
-            None => {
+            Whereabouts::End => return Ok(Step::End),
+            #[cfg(test)]
+            Whereabouts::ByTheCrate => {
                 let sample = self
                     .reader
                     .read_sample(track_id, sample_index)
@@ -1537,7 +1679,33 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         Ok(Some((self.store.seal(slot, len), len)))
     }
 
+    /// Where sample `sample_index` of `track_id` is: by the track's tables,
+    /// or by its list if its samples are in fragments.
+    fn locate(&mut self, track_id: u32, sample_index: u32) -> Result<Whereabouts> {
+        #[cfg(test)]
+        if self.by_the_crate {
+            return Ok(Whereabouts::ByTheCrate);
+        }
+        let at = match self.fragments.get(&track_id) {
+            Some(listed) => listed.get(sample_index),
+            None => {
+                let cursor = self
+                    .cursors
+                    .get_mut(&track_id)
+                    .ok_or_else(|| Error::Config(format!("Track {} not found", track_id)))?;
+                let tables = self
+                    .reader
+                    .tracks()
+                    .get(&track_id)
+                    .ok_or_else(|| Error::Config(format!("Track {} not found", track_id)))?;
+                cursor.locate(tables, sample_index)?
+            }
+        };
+        Ok(at.map_or(Whereabouts::End, Whereabouts::File))
+    }
+
     /// [`text_from_file`](Self::text_from_file) for a sample held in memory.
+    #[cfg(test)]
     fn slot_from_text(&mut self, sample: &[u8]) -> Result<Option<(S::Run, usize)>> {
         let Some(payload) = tx3g_payload(sample) else {
             return Ok(None);
@@ -1809,7 +1977,7 @@ mod tests {
         };
         let (mut ours, mut theirs) = (open(), open());
         assert!(!ours.cursors.is_empty(), "{name}: read by the tables");
-        theirs.cursors.clear();
+        theirs.by_the_crate = true;
 
         let mut compared = 0;
         let tracks: Vec<u32> = ours.tracks().iter().map(|track| track.id).collect();
@@ -1856,6 +2024,321 @@ mod tests {
         }
         assert_eq!(ours.stats().bytes_read, theirs.stats().bytes_read, "{name}");
         compared
+    }
+
+    /// One sample as a test compares it: its bytes, PTS, DTS, duration and
+    /// whether it is a keyframe.
+    type Seen = (Vec<u8>, u64, u64, u64, bool);
+
+    fn seen(sample: &Mp4Sample<crate::output::SharedUnit>) -> Seen {
+        (
+            sample.buffer.as_bytes().to_vec(),
+            sample.pts_ns,
+            sample.dts_ns,
+            sample.duration_ns,
+            sample.is_keyframe,
+        )
+    }
+
+    /// The rest of `track`'s samples.
+    fn rest_of<R: Read + Seek>(demux: &mut Mp4Demux<R>, track: u32) -> Vec<Seen> {
+        std::iter::from_fn(|| demux.read_sample(track).unwrap())
+            .map(|sample| seen(&sample))
+            .collect()
+    }
+
+    fn open(file: &[u8]) -> Mp4Demux<std::io::Cursor<Vec<u8>>> {
+        Mp4Demux::new(std::io::Cursor::new(file.to_vec()), file.len() as u64).unwrap()
+    }
+
+    const WHOLE: &[u8] = include_bytes!("../../../tests/fixtures/tiny_h264_aac_chapters.mp4");
+    /// `WHOLE`'s picture and sound in fragments, as ffmpeg's `frag_keyframe`
+    /// writes them: positions counted from the start of the file
+    /// (`tests/fixtures/make_fragmented_mp4.sh`).
+    const FRAGMENTED: &[u8] =
+        include_bytes!("../../../tests/fixtures/tiny_h264_aac_fragmented.mp4");
+    /// What ffprobe reads of `FRAGMENTED`: `stream,pts,dts,duration`, in
+    /// each stream's ticks. The remux kept every sample's bytes, but not
+    /// quite `WHOLE`'s timing: the audio's priming edit is not written in
+    /// fragments.
+    const FRAGMENTED_PACKETS: &str =
+        include_str!("../../../tests/fixtures/tiny_h264_aac_fragmented.csv");
+
+    /// ffprobe's `(pts, dts, duration)` of `stream`, in its ticks.
+    fn probed(stream: u32) -> Vec<(u64, u64, u64)> {
+        FRAGMENTED_PACKETS
+            .lines()
+            .map(|line| {
+                let f: Vec<u64> = line.split(',').map(|f| f.parse().unwrap()).collect();
+                (f[0], (f[1], f[2], f[3]))
+            })
+            .filter(|(s, _)| *s == u64::from(stream))
+            .map(|(_, times)| times)
+            .collect()
+    }
+
+    /// Ticks in nanoseconds, the way the reader counts them.
+    fn ns(ticks: u64, timescale: u32) -> u64 {
+        (u128::from(ticks) * 1_000_000_000 / u128::from(timescale)) as u64
+    }
+
+    type TrackOf = fn(&Mp4Demux<std::io::Cursor<Vec<u8>>>) -> Option<u32>;
+    /// The tracks both files have, with ffprobe's stream number in
+    /// `FRAGMENTED`.
+    const TRACKS: [(&str, TrackOf, u32); 2] = [
+        ("video", Mp4Demux::video_track_id, 0),
+        ("audio", Mp4Demux::audio_track_id, 1),
+    ];
+
+    /// A fragmented file is read sample for sample (#551): each one's bytes
+    /// are the ones the file it was remuxed from holds, and its times what
+    /// ffprobe reads. The crate read every sample of a fragment at the
+    /// `tfhd`'s base offset and timed them by their number.
+    #[test]
+    fn a_fragmented_file_reads_sample_for_sample() {
+        let (mut whole, mut cut) = (open(WHOLE), open(FRAGMENTED));
+        assert!(!cut.fragments.is_empty(), "read from fragments");
+        for (kind, track, stream) in TRACKS {
+            let (a, b) = (track(&whole).unwrap(), track(&cut).unwrap());
+            let fact = |d: &Mp4Demux<_>, id: u32| d.tracks().iter().find(|t| t.id == id).cloned();
+            let (ours, theirs) = (fact(&cut, b).unwrap(), fact(&whole, a).unwrap());
+            let timescale = ours.timescale;
+            let probed = probed(stream);
+            assert_eq!(ours.sample_count, theirs.sample_count, "{kind}: samples");
+            assert_eq!(
+                ours.duration_ns,
+                ns(
+                    probed.iter().map(|(_, dts, d)| dts + d).max().unwrap(),
+                    timescale
+                ),
+                "{kind}: the track ends where its last sample does"
+            );
+            assert_eq!(
+                ours.video_info.map(|v| v.frame_rate),
+                theirs.video_info.map(|v| v.frame_rate),
+                "{kind}: frame rate"
+            );
+
+            let (ours, theirs) = (rest_of(&mut cut, b), rest_of(&mut whole, a));
+            assert!(ours.len() > 10, "{kind}: {} samples", ours.len());
+            assert_eq!(
+                ours.len(),
+                theirs.len(),
+                "{kind}: as many samples as the source"
+            );
+            assert_eq!(ours.len(), probed.len(), "{kind}: as many as ffprobe reads");
+            for (n, ((ours, theirs), probed)) in ours.iter().zip(&theirs).zip(&probed).enumerate() {
+                let at = format!("{kind} sample {}", n + 1);
+                assert_eq!(
+                    (&ours.0, ours.4),
+                    (&theirs.0, theirs.4),
+                    "{at}: bytes, keyframe"
+                );
+                let (pts, dts, duration) = *probed;
+                assert_eq!(
+                    (ours.1, ours.2, ours.3),
+                    (
+                        ns(pts, timescale),
+                        ns(dts, timescale),
+                        ns(duration, timescale)
+                    ),
+                    "{at}: pts, dts, duration"
+                );
+            }
+        }
+        assert_eq!(
+            cut.duration_ns(),
+            2_043_151_927,
+            "the file lasts as its longest track"
+        );
+    }
+
+    /// A file whose `moov` holds the first samples and whose fragments hold
+    /// the rest — ffmpeg's `frag_keyframe` without `empty_moov` — is read
+    /// whole, the `moov`'s samples first: each one's bytes are the source's,
+    /// and the picture, whose edit list the remux kept, is timed as there.
+    #[test]
+    fn a_file_with_samples_in_its_moov_and_in_fragments_reads_them_all() {
+        const BOTH: &[u8] =
+            include_bytes!("../../../tests/fixtures/tiny_h264_aac_fragmented_moov.mp4");
+        let (mut whole, mut cut) = (open(WHOLE), open(BOTH));
+        for (kind, track, _) in TRACKS {
+            let (a, b) = (track(&whole).unwrap(), track(&cut).unwrap());
+            let in_moov = cut.reader.tracks()[&b]
+                .trak
+                .mdia
+                .minf
+                .stbl
+                .stsz
+                .sample_count;
+            assert!(in_moov > 0, "{kind}: some samples in the moov");
+            let (ours, theirs) = (rest_of(&mut cut, b), rest_of(&mut whole, a));
+            assert!(
+                ours.len() > in_moov as usize,
+                "{kind}: and some in fragments"
+            );
+            assert_eq!(
+                ours.len(),
+                theirs.len(),
+                "{kind}: as many samples as the source"
+            );
+            for (n, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
+                let at = format!("{kind} sample {}", n + 1);
+                assert_eq!(
+                    (&ours.0, ours.4),
+                    (&theirs.0, theirs.4),
+                    "{at}: bytes, keyframe"
+                );
+                if kind == "video" {
+                    assert_eq!(ours, theirs, "{at}");
+                }
+            }
+        }
+    }
+
+    /// A `moov` whose tables claim billions of samples is read for the ones
+    /// the file holds: the count reserves nothing (a constant `stsz` size
+    /// has no table behind it), and a sample the tables place past the end
+    /// of the file ends the list. The first track's `stsz` is rewritten to a
+    /// constant size and a count of `u32::MAX`, its last `stsc` run to
+    /// `u32::MAX` samples a chunk and its last `stts` run to two billion
+    /// samples; before, opening the file asked for a reservation of
+    /// `u32::MAX` samples, and without the end of the file the list went on
+    /// for billions.
+    #[test]
+    fn tables_that_claim_billions_of_samples_list_only_what_the_file_holds() {
+        const BOTH: &[u8] =
+            include_bytes!("../../../tests/fixtures/tiny_h264_aac_fragmented_moov.mp4");
+        let mut file = BOTH.to_vec();
+        let at = |file: &[u8], fourcc: &[u8]| {
+            file.windows(4)
+                .position(|w| w == fourcc)
+                .expect("the box is in the file")
+        };
+        // stsz: fourcc, version and flags, sample_size, sample_count.
+        let stsz = at(&file, b"stsz");
+        file[stsz + 8..stsz + 12].copy_from_slice(&1_000u32.to_be_bytes());
+        file[stsz + 12..stsz + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+        // stsc: fourcc, version and flags, entry_count, then 12-byte
+        // entries of (first_chunk, samples_per_chunk, description).
+        let stsc = at(&file, b"stsc");
+        let entries = u32::from_be_bytes(file[stsc + 8..stsc + 12].try_into().unwrap()) as usize;
+        assert!(entries > 0, "the first track's chunks are described");
+        let last = stsc + 12 + (entries - 1) * 12;
+        file[last + 4..last + 8].copy_from_slice(&u32::MAX.to_be_bytes());
+        // stts: fourcc, version and flags, entry_count, then 8-byte entries
+        // of (sample_count, sample_delta): the last run goes on for two
+        // billion samples, which still number within a `u32`.
+        let stts = at(&file, b"stts");
+        let runs = u32::from_be_bytes(file[stts + 8..stts + 12].try_into().unwrap()) as usize;
+        assert!(runs > 0, "the first track's samples are timed");
+        let last = stts + 12 + (runs - 1) * 8;
+        file[last..last + 4].copy_from_slice(&(u32::MAX / 2).to_be_bytes());
+
+        // The rewritten track's samples are garbage now (a constant size
+        // cuts its pictures anywhere), so what is checked is the list.
+        let cut = open(&file);
+        assert_eq!(cut.fragments.len(), 2, "both tracks are listed");
+        for (id, listed) in &cut.fragments {
+            assert!(listed.len() > 0, "track {id} lists its samples");
+            assert!(
+                (listed.len() as usize) < file.len(),
+                "track {id}: {} samples, from a {}-byte file",
+                listed.len(),
+                file.len()
+            );
+        }
+    }
+
+    /// A seek in a fragmented file lands where it does in the file it was
+    /// remuxed from, whose video is timed the same, and every track reads
+    /// on from there as it does when read from the start.
+    #[test]
+    fn a_fragmented_file_seeks_as_the_file_it_was_remuxed_from() {
+        let from_the_start: Vec<Vec<Seen>> = TRACKS
+            .iter()
+            .map(|(_, track, _)| {
+                let mut cut = open(FRAGMENTED);
+                let id = track(&cut).unwrap();
+                rest_of(&mut cut, id)
+            })
+            .collect();
+        for target_ms in [0, 250, 900, 1_500, 5_000] {
+            for snap in [SeekSnap::Before, SeekSnap::After, SeekSnap::Nearest] {
+                let (mut whole, mut cut) = (open(WHOLE), open(FRAGMENTED));
+                let at = format!("{target_ms} ms {snap:?}");
+                let target = target_ms * 1_000_000;
+                let (ours, theirs) = (
+                    cut.seek_all_to_time(target, snap).unwrap(),
+                    whole.seek_all_to_time(target, snap).unwrap(),
+                );
+                assert_eq!(
+                    (ours.sample_index, ours.time_ns, ours.is_sync),
+                    (theirs.sample_index, theirs.time_ns, theirs.is_sync),
+                    "{at}"
+                );
+                let (video, theirs) = (cut.video_track_id(), whole.video_track_id());
+                let (ours_video, theirs_video) = (
+                    rest_of(&mut cut, video.unwrap()),
+                    rest_of(&mut whole, theirs.unwrap()),
+                );
+                assert_eq!(ours_video, theirs_video, "{at}: video");
+                assert_eq!(
+                    from_the_start[0][from_the_start[0].len() - ours_video.len()..],
+                    ours_video[..],
+                    "{at}: video"
+                );
+                // The audio, sought to the video's landing: from the last
+                // sample that starts at or before it.
+                let audio = cut.audio_track_id().unwrap();
+                let audio = rest_of(&mut cut, audio);
+                let all = &from_the_start[1];
+                let first = all.iter().rposition(|s| s.1 <= ours.time_ns).unwrap_or(0);
+                assert_eq!(audio[..], all[first..], "{at}: audio");
+            }
+        }
+    }
+
+    /// CMAF segments end to end — positions counted from each `moof`
+    /// (`default-base-is-moof`), times from each `tfdt` — are read as the
+    /// fragment reader reads the same bytes. The crate read every sample at
+    /// the start of the file: `AVCC NAL length 1836019574 overruns sample`,
+    /// which is the bytes `moov`.
+    #[test]
+    fn segments_end_to_end_read_as_the_fragment_reader_reads_them() {
+        let file = [
+            &include_bytes!("../../../tests/fixtures/fmp4/h264/init.mp4")[..],
+            include_bytes!("../../../tests/fixtures/fmp4/h264/seg0.m4s"),
+            include_bytes!("../../../tests/fixtures/fmp4/h264/seg1.m4s"),
+        ]
+        .concat();
+        let mut demux = open(&file);
+        let video = demux.video_track_id().unwrap();
+        let ours: Vec<(Vec<u8>, u64, u64, bool)> = rest_of(&mut demux, video)
+            .into_iter()
+            .map(|(bytes, pts, dts, _, key)| (bytes, pts, dts, key))
+            .collect();
+
+        let mut parser = crate::fmp4::FMp4Parser::<VecStore>::video_only();
+        let theirs: Vec<(Vec<u8>, u64, u64, bool)> = parser
+            .push_all(&file)
+            .unwrap()
+            .into_iter()
+            .map(|(_, unit)| {
+                let m = unit.metadata();
+                (
+                    unit.as_bytes().to_vec(),
+                    m.pts.nanos(),
+                    m.dts.nanos(),
+                    m.is_keyframe(),
+                )
+            })
+            .collect();
+        assert!(ours.len() > 10, "{} samples", ours.len());
+        assert_eq!(ours.len(), theirs.len(), "as many samples");
+        for (n, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
+            assert_eq!(ours, theirs, "sample {}", n + 1);
+        }
     }
 
     /// A sample read from the file straight into its slot is, to the byte

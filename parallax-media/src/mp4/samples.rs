@@ -97,10 +97,71 @@ fn size_of(track: &Mp4Track, id: u32) -> Option<u32> {
     stsz.sample_sizes.get(id.checked_sub(1)? as usize).copied()
 }
 
+/// A track whose samples are in fragments (#551): where each of them is,
+/// the `moov`'s own samples first if it has any, then each fragment's, in
+/// the order the file lists them.
+///
+/// Read from the file by `scan_fragments`, not by the crate: it reads every
+/// sample of a fragment at the `tfhd`'s base offset, which is no offset at
+/// all in a fragment whose positions count from its `moof`, and times them
+/// by sample number from zero, whatever the `tfdt` says.
+#[derive(Debug, Default)]
+pub(super) struct Listed {
+    samples: Vec<Located>,
+    /// The sync samples' ids, in order; `None` when every sample is one.
+    sync: Option<Vec<u32>>,
+}
+
+impl Listed {
+    pub fn new(samples: Vec<Located>) -> Self {
+        let sync = (!samples.iter().all(|s| s.is_sync)).then(|| {
+            (1..)
+                .zip(&samples)
+                .filter(|(_, s)| s.is_sync)
+                .map(|(id, _)| id)
+                .collect()
+        });
+        Self { samples, sync }
+    }
+
+    /// How many samples there are.
+    pub fn len(&self) -> u32 {
+        u32::try_from(self.samples.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Sample `id` (1-based), or `None` past the last.
+    pub fn get(&self, id: u32) -> Option<Located> {
+        self.samples.get(id.checked_sub(1)? as usize).copied()
+    }
+
+    /// Where the track ends in decode ticks: what its header would call its
+    /// duration, which a fragmented file's header was written too early to
+    /// know.
+    pub fn end(&self) -> u64 {
+        self.samples
+            .iter()
+            .map(|s| s.start_time.saturating_add(u64::from(s.duration)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The last sample that decodes at or before `ticks`; the first when
+    /// they all decode after it; `None` for no samples.
+    pub fn at_time(&self, ticks: u64) -> Option<u32> {
+        let after = self.samples.partition_point(|s| s.start_time <= ticks);
+        (!self.samples.is_empty()).then(|| u32::try_from(after.max(1)).unwrap_or(u32::MAX))
+    }
+
+    /// The sync samples' ids, as `stss` would list them.
+    pub fn sync(&self) -> Option<&[u32]> {
+        self.sync.as_deref()
+    }
+}
+
 impl SampleCursor {
-    /// Sample `id` (1-based) of `track`, by its `stbl` tables. Not for a
-    /// track whose samples are in fragments (`trafs`): those tables are
-    /// empty.
+    /// Sample `id` (1-based) of `track`, by its `stbl` tables. For a track
+    /// whose samples are in fragments those tables hold the `moov`'s own
+    /// samples, if any: the rest are in a [`Listed`].
     ///
     /// `Ok(None)` where the tables simply end — the sample has no size or
     /// its chunk has no offset: the end of the track, as the crate reads

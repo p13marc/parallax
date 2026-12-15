@@ -348,6 +348,25 @@ path. `rt_scheduler::spawn_data_thread` takes its bridge maps as
   in goes to 2160p. **Breaking (player-internal)**: `TwitchError::Restricted`
   is now `{ reason, signed_in }`.
 
+### Fixed: `Mp4Demux` plays a fragmented `.mp4` file (#551)
+
+OBS records "Fragmented MP4" by default, and ffmpeg writes one with
+`-movflags frag_keyframe`. The file holds a `moov` with empty sample tables,
+then `moof` + `mdat` fragments. `Mp4Demux` handed such tracks to the `mp4`
+crate, which read every sample of a fragment at the `tfhd`'s base offset
+(zero when positions count from the `moof`) and timed the samples by their
+number. So these files did not play: CMAF segments joined end to end failed
+with `AVCC NAL length 1836019574 overruns sample`, which is the bytes `moov`,
+and an ffmpeg recording came out with every sample timed from zero.
+`Mp4Demux` now reads every `moof` itself, with the same code that
+`FMp4Demux` uses on a stream. It takes positions from either kind of base
+offset and times from each fragment's `tfdt`. The samples go into slots the
+way a plain file's do, and a seek lands on a fragmented track the way it
+does on a plain one. A fragmented track's sample count, duration and frame
+rate come from its fragments, because the header is written before them;
+the file's `duration_ns()` follows. A file whose `moov` holds samples and
+that also has fragments plays both, the `moov`'s first.
+
 ### Added: sign in to Twitch
 
 - **Player**: ☰ → Accounts… → **Sign in** signs in to Twitch as the

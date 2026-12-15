@@ -12,6 +12,8 @@
 //! channel count of an audio entry the crate drops (`Opus`, `ac-3`, `ec-3`).
 
 use crate::error::{Error, Result};
+use crate::fmp4::SampleRef;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 
 /// What the scan recovered for one track.
@@ -294,6 +296,62 @@ pub(crate) fn scan<R: Read + Seek>(r: &mut R) -> Result<Vec<(u32, StsdExtra)>> {
 
     r.seek(SeekFrom::Start(0)).map_err(io_err)?;
     Ok(out)
+}
+
+/// The most of one `moof` that is read. It says where each of its samples
+/// is, in a few bytes apiece: a fragment of a few seconds is kilobytes.
+const MOOF_MAX: u64 = 16 << 20;
+
+/// A fragmented file's samples (#551), track by track in the order the file
+/// lists them: every `moof` at the top level, read by the fragment reader's
+/// own [`read_moof`](crate::fmp4::read_moof) with the `trex` defaults of
+/// `moov → mvex`. A file with no `mvex` is not in fragments, and none are
+/// looked for. `next_decode` is where each track's sample tables end in
+/// decode time, which is where a fragment with no `tfdt` carries on from.
+/// Rewinds the reader.
+///
+/// Tolerant like [`scan`]: the fragments past a box that cannot be walked
+/// are not read, and those before it are kept.
+pub(crate) fn scan_fragments<R: Read + Seek>(
+    r: &mut R,
+    mut next_decode: HashMap<u32, u64>,
+) -> HashMap<u32, Vec<SampleRef>> {
+    let mut found: HashMap<u32, Vec<SampleRef>> = HashMap::new();
+    let walked = (|| -> Result<()> {
+        let file_end = r.seek(SeekFrom::End(0)).map_err(io_err)?;
+        let Some((moov, moov_end)) = find_child(r, b"moov", 0, file_end)? else {
+            return Ok(());
+        };
+        let Some((mvex, mvex_end)) = find_child(r, b"mvex", moov, moov_end)? else {
+            return Ok(());
+        };
+        let mvex = read_bytes(r, mvex, (mvex_end - mvex).min(MOOF_MAX) as usize)?;
+        let defaults = crate::fmp4::trex_defaults(&mvex);
+        let mut list = Vec::new();
+        let mut pos = 0;
+        while let Some((fourcc, payload, box_end)) = read_box_header(r, pos, file_end)? {
+            if &fourcc == b"moof" {
+                let len = box_end - payload;
+                if len > MOOF_MAX {
+                    tracing::warn!("mp4: a moof of {len} bytes at {pos} is not read");
+                } else {
+                    let moof = read_bytes(r, payload, len as usize)?;
+                    // Positions in the file: it is one resource, from 0.
+                    list = crate::fmp4::read_moof(&moof, pos, 0, &defaults, &mut next_decode, list);
+                    for sample in &list {
+                        found.entry(sample.track).or_default().push(*sample);
+                    }
+                }
+            }
+            pos = box_end;
+        }
+        Ok(())
+    })();
+    if let Err(e) = walked {
+        tracing::warn!("mp4: the fragments past a box that cannot be read are not played: {e}");
+    }
+    let _ = r.seek(SeekFrom::Start(0));
+    found
 }
 
 /// The most a chapter list is read: a `chpl` holds at most 255 entries of
