@@ -10,6 +10,43 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed: `ScreenCaptureSrc` copies each frame once, and says what it is (#394)
+
+Each frame used to be copied twice. On PipeWire's thread it went into a
+`Vec` (megabytes through the heap per frame), and `produce` then copied it
+into a slot. Now PipeWire's thread copies it straight into a slot of the
+element's arena, sized by the executor's budget, through the `Capture` that
+`PipeWireSrc` uses since #443. The frame leaves as that buffer.
+
+On the way:
+- **What the frame is** comes from the format PipeWire granted. The old code
+  labelled every frame `Bgra`, including RGB. BGRx/BGRA give `Bgra`,
+  RGBx/RGBA `Rgba`, RGB `Rgb24` and BGR `Bgr24`. The geometry is the granted
+  size, not one guessed from the stride.
+- **The chunk's offset and stride are honoured.** The copy reads from where
+  the chunk says the frame begins and repacks padded rows, so a frame is
+  always packed. A frame that does not fit its grant is dropped and counted.
+- **Duration** is stamped at a fixed granted rate. A variable rate, which
+  is how a compositor sends a frame only when the screen changes, leaves
+  it unset.
+- **Caps no longer pin a size.** They used to pin the portal's size, or
+  1920x1080 before the portal was asked, which made a scaler look
+  necessary. The size travels in each frame.
+- **Two frames wait at most** between PipeWire and `produce`, not sixteen.
+  Every one is a whole screen.
+
+**Breaking:**
+- `ScreenCaptureSrc` is an `AsyncSource`. Add it with `add_async_source`;
+  the factory's `screencapsrc` does. It waits for a frame instead of being
+  polled every millisecond, and asks the portal with `.await` rather than
+  `block_in_place`, which panicked on a current-thread runtime.
+- `CapturedFrame`, `try_recv_frame`, `recv_frame` and `recv_frame_timeout`
+  are gone: they handed out the `Vec` copies.
+- The `screen-capture` feature no longer pulls in `crossbeam-channel`.
+
+Example 46 compiles again. It called a `with_flow_policy` that no longer
+exists, and no CI job builds its feature set.
+
 ### Fixed: an MP4 header with a zero timescale no longer panics `Mp4Demux::new` (#550)
 
 The track and movie durations came from the `mp4` crate's `duration()`,

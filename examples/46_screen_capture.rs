@@ -42,9 +42,7 @@ use parallax::elements::io::FileSink;
 use parallax::elements::mux::{Mp4MuxTransform, Mp4MuxTransformConfig};
 use parallax::elements::transform::VideoConvertElement;
 use parallax::error::Result;
-use parallax::memory::SharedArena;
 use parallax::pipeline::Pipeline;
-use parallax::pipeline::flow::FlowPolicy;
 
 fn parse_args() -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -92,11 +90,7 @@ async fn main() -> Result<()> {
     let mut capture_config = ScreenCaptureConfig::default()
         .with_source_type(CaptureSourceType::Any)
         .with_cursor(true)
-        .with_max_frames(max_frames)
-        .with_flow_policy(FlowPolicy::Drop {
-            log_drops: true,
-            max_consecutive: None,
-        });
+        .with_max_frames(max_frames);
 
     // If we have a restore token, use it for non-interactive capture
     if let Some(token) = restore_token {
@@ -104,20 +98,13 @@ async fn main() -> Result<()> {
     }
 
     // Create the pipeline elements
-    // 1. Screen capture source (BGRA format from PipeWire)
+    // 1. Screen capture source: each frame says its own size and format
+    //    (BGRA, usually), as PipeWire granted them.
     let capture = ScreenCaptureSrc::new(capture_config);
 
-    // Screen capture typically returns 1920x1080 (full HD)
-    // Note: The actual size is determined at runtime by the portal/PipeWire
-    let capture_width = 1920;
-    let capture_height = 1080;
-
-    // 2. Video converter: BGRA -> I420 (YUV420) for H.264 encoding
-    // BGRx from PipeWire is treated as BGRA (alpha ignored)
-    let converter = VideoConvertElement::new()
-        .with_input_format(PixelFormat::Bgra)
-        .with_output_format(PixelFormat::I420)
-        .with_size(capture_width, capture_height);
+    // 2. Video converter: to I420 (YUV420) for H.264 encoding. It reads the
+    //    input's format and size from each frame.
+    let converter = VideoConvertElement::new().with_output_format(PixelFormat::I420);
 
     // 3. H.264 encoder with multi-threading enabled
     // No dimensions: the encoder takes them from each frame's metadata.
@@ -128,6 +115,8 @@ async fn main() -> Result<()> {
     let encoder = H264Encoder::new(encoder_config)?;
 
     // 4. MP4 muxer (transform, not sink - outputs complete MP4 on flush)
+    // The muxer writes the size it is given into the file's header, whatever
+    // the screen is (it does not read it from the stream yet).
     let mp4_config = Mp4MuxTransformConfig::new(1920, 1080).with_framerate(framerate);
     let mp4_mux = Mp4MuxTransform::new(mp4_config);
 
@@ -135,15 +124,11 @@ async fn main() -> Result<()> {
     let output_filename = "screen_capture.mp4";
     let file_sink = FileSink::new(output_filename);
 
-    // Build the pipeline with arena for 1920x1080 BGRA frames
-    // BGRA = 4 bytes per pixel, 1920x1080 = ~8.3 MB per frame
-    // 200 slots provides headroom for capture/encode rate differences
-    let frame_size = 1920 * 1080 * 4;
-    let arena = SharedArena::new(frame_size, 200)?;
-
+    // The source copies each frame into an arena of its own, sized by the
+    // executor from the graph.
     let mut pipeline = Pipeline::new();
 
-    let src = pipeline.add_source_with_arena("screen_capture", capture, arena);
+    let src = pipeline.add_async_source("screen_capture", capture);
     let convert = pipeline.add_transform("videoconvert", converter);
     let enc = pipeline.add_transform("h264enc", encoder);
     let mux = pipeline.add_transform("mp4mux", mp4_mux);

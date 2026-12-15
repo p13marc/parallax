@@ -34,10 +34,11 @@ use std::sync::mpsc as std_mpsc;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::buffer::{Buffer, MemoryHandle};
+use crate::clock::ClockTime;
 use crate::element::{AsyncSource, ExecutionHints, ProduceContext, ProduceResult};
 use crate::error::Result;
 use crate::format::{AudioFormat, MediaFormat, SampleFormat};
-use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::memory::{OutputArena, OutputBudget, SharedSlotRef, defaults};
 use crate::metadata::Metadata;
 use crate::pipeline::flow::FlowStateHandle;
 
@@ -45,6 +46,7 @@ use super::DeviceError;
 
 mod playback;
 pub use playback::PipeWireSink;
+pub(in crate::elements::device) mod video_format;
 
 /// Check if PipeWire is available on this system.
 pub fn is_available() -> bool {
@@ -216,14 +218,17 @@ pub fn enumerate_audio_nodes() -> Result<Vec<PipeWireNodeInfo>> {
 /// milliseconds. Two for video: every slot is a whole frame, and frames queued
 /// in front of a live consumer are only latency.
 const AUDIO_QUEUE: usize = 16;
-const VIDEO_QUEUE: usize = 2;
+pub(in crate::elements::device) const VIDEO_QUEUE: usize = 2;
 
 /// The longest `produce` waits for a captured buffer before answering
 /// `WouldBlock`, which is when the executor looks at its stop flag.
-const POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+pub(in crate::elements::device) const POLL_SLICE: std::time::Duration =
+    std::time::Duration::from_millis(100);
 
-/// What PipeWire's thread needs to turn a mapped buffer into one of ours.
-struct Capture {
+/// What PipeWire's thread needs to turn a mapped buffer into one of ours:
+/// the one copy, into a slot of the element's arena (#394). `PipeWireSrc`
+/// and `ScreenCaptureSrc` share it.
+pub(in crate::elements::device) struct Capture {
     /// The element's output arena, shared with the element so the executor's
     /// budget reaches it.
     output: Arc<Mutex<OutputArena>>,
@@ -238,41 +243,109 @@ struct Capture {
 }
 
 impl Capture {
-    /// Copy what PipeWire mapped straight into a slot and queue it (#394):
-    /// one copy, and nothing asked of the heap. A buffer with nowhere to go is
-    /// dropped and counted — the source is live, and waiting here would stall
-    /// PipeWire's loop.
-    fn take(&self, bytes: &[u8]) {
+    /// `format` is what an audio stream asked for; `None` for video.
+    pub(in crate::elements::device) fn new(
+        output: Arc<Mutex<OutputArena>>,
+        queue: tokio_mpsc::Sender<Buffer>,
+        dropped: Arc<AtomicU64>,
+        format: Option<AudioFormat>,
+    ) -> Self {
+        Self {
+            output,
+            queue,
+            dropped,
+            format,
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    /// Count a buffer that went nowhere.
+    pub(in crate::elements::device) fn drop_one(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A slot of `len` bytes, or `None` — counted — when the arena has none.
+    /// A buffer with nowhere to go is dropped: the source is live, and
+    /// waiting here would stall PipeWire's loop.
+    fn slot(&self, len: usize) -> Option<SharedSlotRef> {
         let slot = {
             let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
-            output.try_acquire(bytes.len(), "pipewiresrc")
+            output.try_acquire(len, "pipewiresrc")
         };
-        let mut slot = match slot {
-            Ok(Some(slot)) => slot,
+        match slot {
+            Ok(Some(slot)) => Some(slot),
             Ok(None) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
+                self.drop_one();
+                None
             }
             Err(e) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.drop_one();
                 if !self.warned.swap(true, Ordering::Relaxed) {
                     tracing::warn!("pipewire capture: {e}");
                 }
-                return;
+                None
             }
+        }
+    }
+
+    fn send(&self, buffer: Buffer) {
+        if self.queue.try_send(buffer).is_err() {
+            self.drop_one();
+        }
+    }
+
+    /// Copy what PipeWire mapped straight into a slot and queue it (#394):
+    /// one copy, and nothing asked of the heap.
+    pub(in crate::elements::device) fn take(&self, bytes: &[u8]) {
+        let Some(mut slot) = self.slot(bytes.len()) else {
+            return;
         };
         slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
         let mut metadata = Metadata::default();
         metadata.format = self.format.map(MediaFormat::AudioRaw);
-        let buffer = Buffer::new(MemoryHandle::with_len(slot, bytes.len()), metadata);
-        if self.queue.try_send(buffer).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        self.send(Buffer::new(
+            MemoryHandle::with_len(slot, bytes.len()),
+            metadata,
+        ));
+    }
+
+    /// A video frame, copied into a slot packed — rows `stride` apart in
+    /// `src`, which begins where the chunk says the frame does — and queued
+    /// with its geometry, `pts`, and the duration the granted rate gives.
+    /// A frame that does not fit what was granted is dropped and counted.
+    pub(in crate::elements::device) fn take_frame(
+        &self,
+        src: &[u8],
+        stride: usize,
+        granted: &video_format::Granted,
+        pts: ClockTime,
+    ) {
+        let len = granted.frame_len();
+        let Some(mut slot) = self.slot(len) else {
+            return;
+        };
+        if granted.copy_packed(src, stride, slot.data_mut()).is_none() {
+            self.drop_one();
+            return;
         }
+        let mut metadata = Metadata::new().with_pts(pts);
+        if let Some(duration) = granted.frame_duration() {
+            metadata.duration = duration;
+        }
+        metadata.set_video_dims(granted.width, granted.height, granted.format);
+        if let Some(rate) = granted.framerate {
+            metadata.set_framerate(rate);
+        }
+        self.send(Buffer::new(MemoryHandle::with_len(slot, len), metadata));
     }
 }
 
 /// Size the capture arena for the graph's budget and the element's own queue.
-fn budget_for(output: &Mutex<OutputArena>, budget: OutputBudget, queue: usize) {
+pub(in crate::elements::device) fn budget_for(
+    output: &Mutex<OutputArena>,
+    budget: OutputBudget,
+    queue: usize,
+) {
     // The queue between the capture thread and `produce` holds slots too,
     // and the graph cannot see it. The capture thread starts with the
     // element, so an arena may exist already, built without a budget:
@@ -420,13 +493,7 @@ impl PipeWireSrc {
             OutputArena::new(defaults::SOURCE_SLOT_COUNT).grow_to_fit(),
         ));
         let capture_dropped = Arc::new(AtomicU64::new(0));
-        let capture = Capture {
-            output: output.clone(),
-            queue: buffer_tx,
-            dropped: capture_dropped.clone(),
-            format,
-            warned: AtomicBool::new(false),
-        };
+        let capture = Capture::new(output.clone(), buffer_tx, capture_dropped.clone(), format);
 
         let target_clone = target.clone();
         let thread = thread::spawn(move || {
@@ -540,9 +607,7 @@ impl PipeWireSrc {
                             Some(bytes) => capture.take(bytes),
                             // A chunk that says it lies outside its own
                             // mapping: nothing to copy, and it is counted.
-                            None => {
-                                capture.dropped.fetch_add(1, Ordering::Relaxed);
-                            }
+                            None => capture.drop_one(),
                         }
                     }
                 }
@@ -657,14 +722,43 @@ mod tests {
 
     fn capture(queue: usize) -> (Capture, tokio_mpsc::Receiver<Buffer>) {
         let (tx, rx) = tokio_mpsc::channel(queue);
-        let capture = Capture {
-            output: Arc::new(Mutex::new(OutputArena::new(4).grow_to_fit())),
-            queue: tx,
-            dropped: Arc::new(AtomicU64::new(0)),
-            format: None,
-            warned: AtomicBool::new(false),
-        };
+        let capture = Capture::new(
+            Arc::new(Mutex::new(OutputArena::new(4).grow_to_fit())),
+            tx,
+            Arc::new(AtomicU64::new(0)),
+            None,
+        );
         (capture, rx)
+    }
+
+    #[test]
+    fn a_captured_frame_is_packed_and_says_its_geometry_and_timing() {
+        use crate::format::{Framerate, PixelFormat};
+        let (capture, mut rx) = capture(4);
+        let granted =
+            video_format::Granted::new(PixelFormat::Rgb24, 2, 2, Framerate::FPS_30).unwrap();
+        // Rows of six bytes, eight apart.
+        let src = [1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12];
+        capture.take_frame(&src, 8, &granted, ClockTime::from_millis(40));
+        let frame = rx.try_recv().expect("queued");
+        assert_eq!(frame.as_bytes(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let meta = frame.metadata();
+        assert_eq!(meta.video_dims(), Some((2, 2)));
+        assert_eq!(meta.video_pixel_format(), Some(PixelFormat::Rgb24));
+        assert_eq!(meta.pts, ClockTime::from_millis(40));
+        assert_eq!(meta.duration, ClockTime::from_nanos(33_333_333));
+        assert!(frame.memory().ipc_ref().is_some(), "a slot of the arena");
+    }
+
+    #[test]
+    fn a_frame_shorter_than_its_grant_is_dropped_and_counted() {
+        use crate::format::{Framerate, PixelFormat};
+        let (capture, mut rx) = capture(4);
+        let granted =
+            video_format::Granted::new(PixelFormat::Bgra, 4, 4, Framerate::new(0, 1)).unwrap();
+        capture.take_frame(&[0; 20], 16, &granted, ClockTime::ZERO);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(capture.dropped.load(Ordering::Relaxed), 1);
     }
 
     #[test]

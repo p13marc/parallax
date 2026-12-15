@@ -159,7 +159,7 @@ fn create_alsasink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 
 #[cfg(feature = "screen-capture")]
 fn create_screencapsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    use crate::element::SourceAdapter;
+    use crate::element::AsyncSourceAdapter;
     use crate::elements::device::screen_capture::{
         CaptureSourceType, ScreenCaptureConfig, ScreenCaptureSrc,
     };
@@ -182,7 +182,7 @@ fn create_screencapsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
         config.max_frames = Some(n);
     }
 
-    Ok(DynAsyncElement::new_box(SourceAdapter::new(
+    Ok(DynAsyncElement::new_box(AsyncSourceAdapter::new(
         ScreenCaptureSrc::new(config),
     )))
 }

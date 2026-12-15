@@ -354,7 +354,7 @@ display-gpu = ["display", "dep:wgpu", "dep:pollster"]  # wgpu presentation: I420
 # Device capture (modern Linux stack)
 pipewire = ["dep:pipewire"]  # PipeWire audio/video capture/playback
 libcamera = ["dep:libcamera"]  # Modern camera API (Raspberry Pi, embedded, etc.)
-screen-capture = ["pipewire", "dep:ashpd", "dep:crossbeam-channel"]  # Screen capture via XDG portal
+screen-capture = ["pipewire", "dep:ashpd"]  # Screen capture via XDG portal
 # Device capture (fallback/low-level)
 v4l2 = ["dep:v4l"]  # V4L2 video capture (fallback for simple webcams)
 v4l2-m2m = ["dep:v4l2r"]  # V4L2 M2M stateful hardware H.264 encoder

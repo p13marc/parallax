@@ -12,51 +12,51 @@
 //! - PipeWire session manager
 //! - Portal backend (e.g., xdg-desktop-portal-gnome, xdg-desktop-portal-kde)
 //!
+//! Each frame is copied once, on PipeWire's thread, into a slot of the
+//! element's arena, packed, with its geometry, PTS and duration in its
+//! metadata (#394). The source is an [`AsyncSource`]: it waits for a frame.
+//!
 //! # Example
 //!
 //! ```rust,ignore
 //! use parallax::elements::device::screen_capture::{ScreenCaptureSrc, ScreenCaptureConfig};
 //!
-//! // Capture the entire screen (user selects which monitor)
-//! let config = ScreenCaptureConfig::default();
-//! let mut capture = ScreenCaptureSrc::new(config);
-//!
-//! // Initialize (shows permission dialog)
-//! capture.initialize().await?;
-//!
-//! // Receive frames
-//! while let Some(frame) = capture.recv_frame_timeout(Duration::from_millis(100)) {
-//!     println!("Got frame: {}x{}", frame.width, frame.height);
-//! }
+//! // The portal asks which monitor when the pipeline first runs the source,
+//! // or `initialize()` asks beforehand.
+//! let capture = ScreenCaptureSrc::new(ScreenCaptureConfig::default().with_max_frames(150));
+//! let src = pipeline.add_async_source("screen", capture);
 //! ```
 
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use pipewire as pw;
 use pw::spa;
 use spa::sys as spa_sys;
+use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::buffer::Buffer;
 use crate::clock::ClockTime;
-use crate::element::{ExecutionHints, ProduceContext, ProduceResult, Source};
+use crate::element::{AsyncSource, ExecutionHints, ProduceContext, ProduceResult};
 use crate::error::{Error, Result};
 use crate::format::{
     CapsValue, ElementMediaCaps, FormatMemoryCap, MemoryCaps, PixelFormat, VideoFormatCaps,
 };
 use crate::memory::{OutputArena, OutputBudget, defaults};
-use crate::metadata::Metadata;
 use crate::pipeline::flow::FlowStateHandle;
 
 use super::DeviceError;
+use super::pipewire::video_format::{self, Granted};
+use super::pipewire::{Capture, POLL_SLICE, VIDEO_QUEUE, budget_for};
 
 /// Screen capture source type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,36 +158,22 @@ pub struct ScreenCaptureInfo {
     pub node_id: u32,
 }
 
-/// Captured frame data.
-#[derive(Debug, Clone)]
-pub struct CapturedFrame {
-    /// Raw pixel data.
-    pub data: Vec<u8>,
-    /// Frame width.
-    pub width: u32,
-    /// Frame height.
-    pub height: u32,
-    /// Bytes per row (stride).
-    pub stride: u32,
-    /// Pixel format.
-    pub format: PixelFormat,
-    /// Timestamp when this frame was captured (monotonic, relative to capture start).
-    pub pts: ClockTime,
-}
-
 /// Screen capture source element.
 pub struct ScreenCaptureSrc {
     config: ScreenCaptureConfig,
-    /// Receiver for captured frames from PipeWire thread.
-    frame_receiver: Option<Receiver<CapturedFrame>>,
-    /// Sender to signal shutdown.
-    shutdown_sender: Option<Sender<()>>,
+    /// Captured frames: slots of `output`, filled on PipeWire's thread.
+    receiver: Option<tokio_mpsc::Receiver<Buffer>>,
+    /// Dropped to signal shutdown.
+    shutdown_sender: Option<std_mpsc::SyncSender<()>>,
     /// Capture thread handle.
     capture_thread: Option<thread::JoinHandle<()>>,
     /// Capture info (set after session is started).
     info: Option<ScreenCaptureInfo>,
-    /// Arena for output buffers.
-    output: OutputArena,
+    /// The arena the captured frames are slots of, shared with PipeWire's
+    /// thread so the executor's budget reaches it.
+    output: Arc<Mutex<OutputArena>>,
+    /// Frames the capture thread had no slot, no room or no grant for.
+    capture_dropped: Arc<AtomicU64>,
     /// Whether the session has been initialized.
     initialized: bool,
     /// Frame counter for PipeWire thread (debugging).
@@ -277,11 +263,14 @@ impl ScreenCaptureSrc {
     pub fn new(config: ScreenCaptureConfig) -> Self {
         Self {
             config,
-            frame_receiver: None,
+            receiver: None,
             shutdown_sender: None,
             capture_thread: None,
             info: None,
-            output: OutputArena::new(defaults::VIDEO_CAPTURE_SLOT_COUNT).grow_to_fit(),
+            output: Arc::new(Mutex::new(
+                OutputArena::new(defaults::VIDEO_CAPTURE_SLOT_COUNT).grow_to_fit(),
+            )),
+            capture_dropped: Arc::new(AtomicU64::new(0)),
             initialized: false,
             frame_count: Arc::new(AtomicU32::new(0)),
             frames_produced: 0,
@@ -409,22 +398,26 @@ impl ScreenCaptureSrc {
             node_id,
         };
 
-        // Start the capture thread
-        let (frame_tx, frame_rx) = bounded::<CapturedFrame>(16);
-        let (shutdown_tx, shutdown_rx) = bounded::<()>(1);
-
-        let capture_node_id = node_id;
+        // Start the capture thread. Two frames wait at most: each is a whole
+        // screen, and frames queued in front of a live consumer are latency.
+        let (frame_tx, frame_rx) = tokio_mpsc::channel::<Buffer>(VIDEO_QUEUE);
+        let (shutdown_tx, shutdown_rx) = std_mpsc::sync_channel::<()>(1);
+        let capture = Capture::new(
+            self.output.clone(),
+            frame_tx,
+            self.capture_dropped.clone(),
+            None,
+        );
         let frame_count = self.frame_count.clone();
 
         let capture_thread = thread::spawn(move || {
-            if let Err(e) =
-                Self::capture_thread(pw_fd, capture_node_id, frame_tx, shutdown_rx, frame_count)
+            if let Err(e) = Self::capture_thread(pw_fd, node_id, capture, shutdown_rx, frame_count)
             {
                 tracing::error!("Screen capture thread error: {}", e);
             }
         });
 
-        self.frame_receiver = Some(frame_rx);
+        self.receiver = Some(frame_rx);
         self.shutdown_sender = Some(shutdown_tx);
         self.capture_thread = Some(capture_thread);
         self.info = Some(info.clone());
@@ -444,21 +437,11 @@ impl ScreenCaptureSrc {
     fn capture_thread(
         pw_fd: OwnedFd,
         node_id: u32,
-        frame_tx: Sender<CapturedFrame>,
-        shutdown_rx: Receiver<()>,
+        capture: Capture,
+        shutdown_rx: std_mpsc::Receiver<()>,
         frame_count: Arc<AtomicU32>,
     ) -> std::result::Result<(), String> {
-        use std::time::Instant;
-
         pw::init();
-
-        // Track capture start time for PTS calculation (fallback when PipeWire PTS unavailable)
-        let capture_start = Arc::new(std::sync::Mutex::new(None::<Instant>));
-
-        // Track first PipeWire PTS for relative timestamp calculation
-        // We use i64::MIN as sentinel for "not yet set"
-        const PTS_NOT_SET: i64 = i64::MIN;
-        let first_pipewire_pts = Arc::new(AtomicI64::new(PTS_NOT_SET));
 
         // Use ThreadLoop instead of MainLoop - it runs in its own thread
         // and is what OBS and other applications use for portal screen capture
@@ -472,20 +455,14 @@ impl ScreenCaptureSrc {
 
         // Start the thread loop BEFORE connecting (following OBS pattern)
         thread_loop.start();
-        tracing::debug!("Thread loop started");
 
         // Lock the thread loop for all PipeWire operations
-        let _lock = thread_loop.lock();
-        tracing::debug!("Thread loop locked");
+        let lock = thread_loop.lock();
 
         // Connect using the fd from the portal (with lock held)
         let core = context
             .connect_fd_rc(pw_fd, None)
             .map_err(|e| format!("Failed to connect via fd: {}", e))?;
-        tracing::debug!("Connected to core via fd");
-
-        let stream_running = Arc::new(AtomicBool::new(false));
-        let stream_running_clone = stream_running.clone();
 
         let props = pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Video",
@@ -495,294 +472,53 @@ impl ScreenCaptureSrc {
 
         let stream = pw::stream::StreamRc::new(core, "parallax-screen-capture", props)
             .map_err(|e| format!("Failed to create stream: {}", e))?;
-        tracing::debug!("Stream created");
 
-        // Shared state for video format info
-        let video_width = Arc::new(AtomicU32::new(0));
-        let video_height = Arc::new(AtomicU32::new(0));
-        let video_width_process = video_width.clone();
-        let video_height_process = video_height.clone();
-
-        let frame_tx_clone = frame_tx.clone();
-        let frame_count_clone = frame_count.clone();
-        let capture_start_clone = capture_start.clone();
-        let first_pipewire_pts_clone = first_pipewire_pts.clone();
-
+        let frame_count_process = frame_count.clone();
         let _listener = stream
-            .add_local_listener_with_user_data(())
-            .state_changed(move |_stream, _user_data, old, new| {
-                tracing::debug!("Stream state changed: {:?} -> {:?}", old, new);
-                if new == pw::stream::StreamState::Streaming {
-                    stream_running_clone.store(true, Ordering::SeqCst);
-                    tracing::info!("Screen capture stream is now streaming");
-                }
+            .add_local_listener_with_user_data(StreamState::default())
+            .state_changed(|_stream, _state, old, new| {
+                tracing::debug!("Screen capture stream: {old:?} -> {new:?}");
             })
-            .param_changed(move |_stream, _user_data, id, param| {
+            .param_changed(|_stream, state, id, param| {
                 let Some(param) = param else { return };
-
                 if id != spa::param::ParamType::Format.as_raw() {
                     return;
                 }
-
-                // Try to parse video format
-                if let Ok((media_type, media_subtype)) =
-                    spa::param::format_utils::parse_format(param)
-                {
-                    tracing::info!(
-                        "Format: media_type={:?}, media_subtype={:?}",
-                        media_type,
-                        media_subtype
-                    );
-                }
-
-                // Parse video info to get dimensions
-                let mut video_info = spa::param::video::VideoInfoRaw::default();
-                if video_info.parse(param).is_ok() {
-                    let size = video_info.size();
-                    video_width.store(size.width, Ordering::SeqCst);
-                    video_height.store(size.height, Ordering::SeqCst);
-                    tracing::info!(
-                        "Video format: {}x{}, format={:?}",
-                        size.width,
-                        size.height,
-                        video_info.format()
-                    );
+                // What the frames are, from what was granted, not from what
+                // was hoped for: the old code labelled every frame BGRA.
+                state.granted = Granted::from_param(param);
+                match state.granted {
+                    Some(granted) => tracing::info!("Screen capture granted {granted:?}"),
+                    None => tracing::warn!(
+                        "Screen capture: the granted format is none this source reads; \
+                         its frames are dropped"
+                    ),
                 }
             })
-            .process(move |stream, _user_data| {
-                tracing::trace!("Process callback entered");
-
-                // Use dequeue_raw_buffer to get access to the underlying pw_buffer
-                // so we can extract PipeWire timestamps from spa_meta_header
-                let raw_pw_buffer = unsafe { stream.dequeue_raw_buffer() };
-                if raw_pw_buffer.is_null() {
-                    tracing::trace!("No buffer available to dequeue");
+            .process(move |stream, state| {
+                // The raw buffer, for the timestamp in its `spa_meta_header`.
+                // SAFETY: dequeued here, and queued back below on every path.
+                let raw = unsafe { stream.dequeue_raw_buffer() };
+                if raw.is_null() {
                     return;
                 }
-
-                // SAFETY: raw_pw_buffer is non-null and was just dequeued from the stream
-                let (pipewire_pts_nanos, spa_buffer) = unsafe {
-                    let pw_buf = &*raw_pw_buffer;
-                    let pts = extract_pipewire_pts(pw_buf.buffer);
-                    (pts, pw_buf.buffer)
-                };
-
-                // Access the spa_buffer data directly since Buffer::from_raw is private
-                // SAFETY: spa_buffer comes from a valid dequeued pw_buffer
-                let (size, stride, slice_data) = unsafe {
-                    if spa_buffer.is_null() {
-                        tracing::trace!("spa_buffer is null");
-                        stream.queue_raw_buffer(raw_pw_buffer);
-                        return;
-                    }
-
-                    let buf = &*spa_buffer;
-                    if buf.n_datas == 0 || buf.datas.is_null() {
-                        tracing::trace!("Buffer has no data planes");
-                        stream.queue_raw_buffer(raw_pw_buffer);
-                        return;
-                    }
-
-                    let data = &mut *buf.datas;
-                    if data.chunk.is_null() {
-                        tracing::trace!("Data chunk is null");
-                        stream.queue_raw_buffer(raw_pw_buffer);
-                        return;
-                    }
-
-                    let chunk = &*data.chunk;
-                    let size = chunk.size as usize;
-                    let stride = chunk.stride as u32;
-
-                    if size == 0 {
-                        tracing::trace!("Buffer chunk size is 0");
-                        stream.queue_raw_buffer(raw_pw_buffer);
-                        return;
-                    }
-
-                    if data.data.is_null() {
-                        tracing::trace!("Data pointer is null");
-                        stream.queue_raw_buffer(raw_pw_buffer);
-                        return;
-                    }
-
-                    // Copy the data before we queue the buffer back
-                    let slice = std::slice::from_raw_parts(data.data as *const u8, size);
-                    let data_copy = slice.to_vec();
-
-                    (size, stride, data_copy)
-                };
-
-                // Get dimensions from parsed format or calculate from stride
-                let width = video_width_process.load(Ordering::SeqCst);
-                let height = video_height_process.load(Ordering::SeqCst);
-
-                // If we don't have dimensions from format, estimate from stride
-                let (width, height) = if width > 0 && height > 0 {
-                    (width, height)
-                } else if stride > 0 {
-                    // Assume BGRA (4 bytes per pixel)
-                    let w = stride / 4;
-                    let h = if w > 0 { size as u32 / stride } else { 0 };
-                    (w, h)
-                } else {
-                    (0, 0)
-                };
-
-                if width == 0 || height == 0 {
-                    tracing::warn!(
-                        "Got frame with unknown dimensions, size={}, stride={}",
-                        size,
-                        stride
-                    );
-                    // Queue buffer back before returning
-                    unsafe { stream.queue_raw_buffer(raw_pw_buffer) };
-                    return;
-                }
-
-                // Calculate PTS: prefer PipeWire hardware timestamp, fall back to system time
-                let pts = if let Some(pw_pts) = pipewire_pts_nanos {
-                    // PipeWire provides absolute timestamps in nanoseconds.
-                    // We need to convert to relative time from the first frame.
-
-                    // Try to set the first PTS atomically (compare_exchange ensures only first frame sets it)
-                    let _ = first_pipewire_pts_clone.compare_exchange(
-                        PTS_NOT_SET,
-                        pw_pts,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
-
-                    let first_pts = first_pipewire_pts_clone.load(Ordering::SeqCst);
-                    let relative_pts = (pw_pts - first_pts).max(0) as u64;
-
-                    tracing::trace!(
-                        "Using PipeWire PTS: raw={}, first={}, relative={}ns",
-                        pw_pts,
-                        first_pts,
-                        relative_pts
-                    );
-                    ClockTime::from_nanos(relative_pts)
-                } else {
-                    // Fallback: use system monotonic clock (less accurate)
-                    let now = Instant::now();
-                    let mut start_guard = capture_start_clone.lock().unwrap();
-                    if start_guard.is_none() {
-                        *start_guard = Some(now);
-                    }
-                    let start = start_guard.unwrap();
-                    let elapsed = now.duration_since(start);
-                    tracing::trace!(
-                        "Fallback to system clock: elapsed={}ns (no PipeWire PTS available)",
-                        elapsed.as_nanos()
-                    );
-                    ClockTime::from_nanos(elapsed.as_nanos() as u64)
-                };
-
-                // Data was already copied in the unsafe block above
-                let frame = CapturedFrame {
-                    data: slice_data,
-                    width,
-                    height,
-                    stride,
-                    format: PixelFormat::Bgra, // Most common for screen capture
-                    pts,
-                };
-
-                // Queue buffer back to PipeWire now that we've copied the data
-                unsafe { stream.queue_raw_buffer(raw_pw_buffer) };
-
-                let count = frame_count_clone.fetch_add(1, Ordering::Relaxed) + 1;
-
-                if count <= 5 || count.is_multiple_of(30) {
-                    tracing::debug!(
-                        "Captured frame {}: {}x{}, {} bytes, pts={} (pw_ts={})",
-                        count,
-                        width,
-                        height,
-                        frame.data.len(),
-                        pts,
-                        pipewire_pts_nanos
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "none".to_string())
-                    );
-                }
-
-                if let Err(e) = frame_tx_clone.try_send(frame) {
-                    tracing::warn!("Frame channel full or closed: {}", e);
+                // SAFETY: `raw` is a buffer this stream just handed out, and
+                // stays ours until it is queued back.
+                unsafe { state.take(&*raw, &capture) };
+                // SAFETY: the buffer dequeued above, returned once.
+                unsafe { stream.queue_raw_buffer(raw) };
+                let count = frame_count_process.fetch_add(1, Ordering::Relaxed) + 1;
+                if count <= 5 || count.is_multiple_of(300) {
+                    tracing::debug!("Screen capture: {count} frames from PipeWire");
                 }
             })
             .register()
             .map_err(|e| format!("Failed to register listener: {}", e))?;
 
-        // Build format params - specify what video formats we accept
-        let format_obj = spa::pod::object!(
-            spa::utils::SpaTypes::ObjectParamFormat,
-            spa::param::ParamType::EnumFormat,
-            spa::pod::property!(
-                spa::param::format::FormatProperties::MediaType,
-                Id,
-                spa::param::format::MediaType::Video
-            ),
-            spa::pod::property!(
-                spa::param::format::FormatProperties::MediaSubtype,
-                Id,
-                spa::param::format::MediaSubtype::Raw
-            ),
-            spa::pod::property!(
-                spa::param::format::FormatProperties::VideoFormat,
-                Choice,
-                Enum,
-                Id,
-                spa::param::video::VideoFormat::BGRx,
-                spa::param::video::VideoFormat::BGRx,
-                spa::param::video::VideoFormat::BGRA,
-                spa::param::video::VideoFormat::RGBx,
-                spa::param::video::VideoFormat::RGBA,
-                spa::param::video::VideoFormat::RGB,
-            ),
-            spa::pod::property!(
-                spa::param::format::FormatProperties::VideoSize,
-                Choice,
-                Range,
-                Rectangle,
-                spa::utils::Rectangle {
-                    width: 1920,
-                    height: 1080
-                },
-                spa::utils::Rectangle {
-                    width: 1,
-                    height: 1
-                },
-                spa::utils::Rectangle {
-                    width: 4096,
-                    height: 4096
-                }
-            ),
-            spa::pod::property!(
-                spa::param::format::FormatProperties::VideoFramerate,
-                Choice,
-                Range,
-                Fraction,
-                spa::utils::Fraction { num: 30, denom: 1 },
-                spa::utils::Fraction { num: 0, denom: 1 },
-                spa::utils::Fraction { num: 120, denom: 1 }
-            ),
-        );
-
-        let format_bytes: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-            std::io::Cursor::new(Vec::new()),
-            &spa::pod::Value::Object(format_obj),
-        )
-        .map_err(|e| format!("Failed to serialize format params: {:?}", e))?
-        .0
-        .into_inner();
-
+        let format_bytes = video_format::enum_format_pod(&video_format::RGB_FORMATS)?;
         let format_pod = spa::pod::Pod::from_bytes(&format_bytes)
             .ok_or_else(|| "Failed to create format pod".to_string())?;
-
         let mut params = [format_pod];
-        tracing::debug!("Built format params, connecting stream...");
 
         // Connect to the portal's screencast node
         stream
@@ -797,37 +533,19 @@ impl ScreenCaptureSrc {
         tracing::info!("Screen capture stream connecting to node {}", node_id);
 
         // Unlock the thread loop - the PipeWire thread will now process events
-        drop(_lock);
-        tracing::debug!("Thread loop unlocked, PipeWire processing events");
+        drop(lock);
 
-        // Wait for shutdown signal while the thread loop runs
+        // Wait for shutdown: a message, or the element dropping its sender.
         loop {
             match shutdown_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(()) => {
-                    tracing::debug!("Screen capture shutdown requested (received signal)");
-                    break;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    tracing::debug!("Screen capture shutdown (channel closed)");
-                    break;
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    // No shutdown yet, continue
-                    let count = frame_count.load(Ordering::Relaxed);
-                    if count > 0 && count.is_multiple_of(30) {
-                        tracing::debug!("Still capturing, total frames: {}", count);
-                    }
-                }
+                Ok(()) | Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
 
-        // Stop the thread loop
         thread_loop.stop();
-
-        tracing::info!("PipeWire thread loop stopped");
-
         tracing::debug!(
-            "Screen capture thread exiting, captured {} frames",
+            "Screen capture thread exiting, {} frames from PipeWire",
             frame_count.load(Ordering::Relaxed)
         );
         Ok(())
@@ -850,7 +568,10 @@ impl ScreenCaptureSrc {
     /// a whole pre-built `SharedArena`, which let a caller install one the
     /// budget could not reason about.
     pub fn set_output_slots(&mut self, slots: usize) {
-        self.output.set_slots(slots);
+        self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_slots(slots);
     }
 
     /// Get the number of frames captured so far.
@@ -858,9 +579,10 @@ impl ScreenCaptureSrc {
         self.frame_count.load(Ordering::Relaxed)
     }
 
-    /// Get the number of frames dropped due to backpressure.
+    /// The number of frames dropped: those let go under backpressure, and
+    /// those the capture thread had no slot, no room or no grant for.
     pub fn frames_dropped(&self) -> u64 {
-        self.frames_dropped
+        self.frames_dropped + self.capture_dropped.load(Ordering::Relaxed)
     }
 
     /// Get the number of frames successfully produced.
@@ -885,34 +607,14 @@ impl ScreenCaptureSrc {
     pub fn set_flow_state(&mut self, handle: FlowStateHandle) {
         self.flow_state = Some(handle);
     }
-
-    /// Try to receive a frame without blocking.
-    pub fn try_recv_frame(&mut self) -> Option<CapturedFrame> {
-        self.frame_receiver
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-    }
-
-    /// Receive a frame, blocking until one is available.
-    pub fn recv_frame(&mut self) -> Option<CapturedFrame> {
-        self.frame_receiver.as_ref().and_then(|rx| rx.recv().ok())
-    }
-
-    /// Receive a frame with a timeout.
-    pub fn recv_frame_timeout(&mut self, timeout: std::time::Duration) -> Option<CapturedFrame> {
-        self.frame_receiver
-            .as_ref()
-            .and_then(|rx| rx.recv_timeout(timeout).ok())
-    }
 }
 
-impl Source for ScreenCaptureSrc {
+impl AsyncSource for ScreenCaptureSrc {
     fn set_output_budget(&mut self, budget: OutputBudget) {
-        self.output.set_budget(budget);
+        budget_for(&self.output, budget, VIDEO_QUEUE);
     }
 
-    fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        // Check if we've reached the frame limit (check frames we've actually output)
+    async fn produce(&mut self, _ctx: &mut ProduceContext<'_>) -> Result<ProduceResult> {
         if let Some(max) = self.config.max_frames
             && self.frames_produced >= max
         {
@@ -920,24 +622,27 @@ impl Source for ScreenCaptureSrc {
             return Ok(ProduceResult::Eos);
         }
 
-        // Lazy initialization: if not initialized, do it now
-        // This uses block_in_place to run the async portal interaction
+        // The portal is asked when the source first runs, unless the
+        // application asked beforehand with `initialize()`.
         if !self.initialized {
-            tracing::info!("Screen capture: lazy initialization starting...");
-            let info = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(self.initialize())
-            })?;
+            let info = self.initialize().await?;
             tracing::info!("Screen capture initialized: {}x{}", info.width, info.height);
-            // Note: Arena is created lazily when we see the actual frame size
         }
-
-        let frame = match self.try_recv_frame() {
-            Some(f) => f,
-            None => return Ok(ProduceResult::WouldBlock),
+        let Some(receiver) = self.receiver.as_mut() else {
+            return Ok(ProduceResult::Eos);
         };
 
-        // Downstream backpressure: a gated live source drops the frame
-        // before the arena copy — that is the whole point of the gate.
+        // Bounded, so a screen that sends nothing (nothing changed) does not
+        // hold the run open: `WouldBlock` is when the executor looks at its
+        // stop flag.
+        let frame = match tokio::time::timeout(POLL_SLICE, receiver.recv()).await {
+            Ok(Some(frame)) => frame,
+            // The capture thread ended; it said why in the log.
+            Ok(None) => return Ok(ProduceResult::Eos),
+            Err(_) => return Ok(ProduceResult::WouldBlock),
+        };
+
+        // Downstream backpressure: a gated live source lets the frame go.
         if let Some(ref flow_state) = self.flow_state
             && !flow_state.should_produce()
         {
@@ -949,56 +654,26 @@ impl Source for ScreenCaptureSrc {
                     self.frames_dropped
                 );
             }
-            // WouldBlock signals "didn't produce, not EOS".
             return Ok(ProduceResult::WouldBlock);
         }
 
-        // The actual frame size may differ from the portal-reported dimensions,
-        // so the arena grows to whatever arrives. A full arena is not fatal: the
-        // frame is lost, the next one is not, and dropping frames when the
-        // encoder falls behind is what a screen capture should do.
-        let frame_size = frame.data.len();
-        let Some(mut slot) = self.output.try_acquire(frame_size, "screencapturesrc")? else {
-            self.frames_dropped += 1;
-            return Ok(ProduceResult::WouldBlock);
-        };
-
-        slot.data_mut()[..frame_size].copy_from_slice(&frame.data);
-
-        let handle = crate::buffer::MemoryHandle::with_len(slot, frame_size);
-        let mut metadata = Metadata::new().with_pts(frame.pts);
-        // Geometry travels in-band, via the one convention every element reads.
-        // This used to invent a third one ("video/width", "video/height" and a
-        // *stringified* "video/format"), which nothing downstream understood.
-        metadata.set_video_dims(frame.width, frame.height, frame.format);
-        // Stride became expressible with #194 (`Metadata::set_video_planes`),
-        // but strided layouts are negotiated (External opt-in) — declaring one
-        // on this Cpu buffer would trip packed-only consumers. A PipeWire
-        // frame whose stride exceeds width*4 keeps today's behavior (declared
-        // packed) until the capture path repacks or negotiates; the old
-        // "video/stride" custom key was read by nothing and is gone.
-
-        // Increment frames produced counter
         self.frames_produced += 1;
-
-        let buffer = Buffer::new(handle, metadata);
-        Ok(ProduceResult::OwnBuffer(buffer))
+        // Already a slot of this element's arena, packed, with its geometry
+        // and timing: the capture thread made it so (#394).
+        Ok(ProduceResult::OwnBuffer(frame))
     }
 
     fn output_media_caps(&self) -> ElementMediaCaps {
-        let (width, height) = self
-            .info
-            .as_ref()
-            .map(|i| (i.width, i.height))
-            .unwrap_or((1920, 1080));
-
+        // The size is the granted one, known only once frames flow — after
+        // negotiation — and it travels in each frame's metadata. Pinning the
+        // portal's guess (or 1920x1080 before the portal was asked) made a
+        // scaler look necessary where none was.
         let format = VideoFormatCaps {
-            width: CapsValue::Fixed(width),
-            height: CapsValue::Fixed(height),
             pixel_format: CapsValue::List(vec![
                 PixelFormat::Bgra,
                 PixelFormat::Rgba,
                 PixelFormat::Rgb24,
+                PixelFormat::Bgr24,
             ]),
             ..VideoFormatCaps::any()
         };
@@ -1012,6 +687,101 @@ impl Source for ScreenCaptureSrc {
     fn execution_hints(&self) -> ExecutionHints {
         ExecutionHints::io_bound()
     }
+}
+
+/// What the capture thread keeps between PipeWire's callbacks.
+#[derive(Default)]
+struct StreamState {
+    /// What the stream was granted; frames before a grant are dropped.
+    granted: Option<Granted>,
+    /// PipeWire's timestamp of the first frame, from which PTS counts.
+    first_pts: Option<i64>,
+    /// When the first frame came, for a stream whose buffers carry no
+    /// timestamp.
+    started: Option<Instant>,
+}
+
+impl StreamState {
+    /// The PTS of a frame: PipeWire's own timestamp, relative to the first
+    /// frame's, or else time since the first frame came.
+    fn pts(&mut self, pipewire_pts: Option<i64>) -> ClockTime {
+        match pipewire_pts {
+            Some(pts) => {
+                let first = *self.first_pts.get_or_insert(pts);
+                ClockTime::from_nanos(pts.saturating_sub(first).max(0) as u64)
+            }
+            None => {
+                let started = *self.started.get_or_insert_with(Instant::now);
+                ClockTime::from_nanos(started.elapsed().as_nanos() as u64)
+            }
+        }
+    }
+
+    /// Copy the frame in `buffer` into a slot through `capture`, or count it
+    /// dropped.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must be a buffer the stream dequeued and has not had back.
+    unsafe fn take(&mut self, buffer: &pw::sys::pw_buffer, capture: &Capture) {
+        // SAFETY: the caller's buffer is dequeued and mapped (MAP_BUFFERS).
+        let pts = self.pts(unsafe { extract_pipewire_pts(buffer.buffer) });
+        let Some(granted) = self.granted else {
+            capture.drop_one();
+            return;
+        };
+        // SAFETY: as above; every pointer is checked before it is read.
+        let frame = unsafe { mapped_frame(buffer.buffer) };
+        match frame {
+            Some((src, stride)) => {
+                // A chunk that states no stride is packed.
+                let stride = if stride == 0 {
+                    granted.row_bytes()
+                } else {
+                    stride
+                };
+                capture.take_frame(src, stride, &granted, pts);
+            }
+            None => capture.drop_one(),
+        }
+    }
+}
+
+/// The valid bytes of a buffer's first data — from the chunk's offset, for
+/// its size — and the chunk's stride. `None` for a buffer with no mapped
+/// data, an empty chunk, a negative stride, or a chunk that says it lies
+/// outside its own mapping.
+///
+/// # Safety
+///
+/// `spa_buffer` must be null or a buffer of a dequeued, mapped `pw_buffer`;
+/// the slice lives as long as that buffer stays dequeued.
+unsafe fn mapped_frame<'a>(spa_buffer: *const spa_sys::spa_buffer) -> Option<(&'a [u8], usize)> {
+    if spa_buffer.is_null() {
+        return None;
+    }
+    // SAFETY: non-null, and the caller guarantees what it points at.
+    let buffer = unsafe { &*spa_buffer };
+    if buffer.n_datas == 0 || buffer.datas.is_null() {
+        return None;
+    }
+    // SAFETY: `datas` holds `n_datas` (≥ 1) entries.
+    let data = unsafe { &*buffer.datas };
+    if data.chunk.is_null() || data.data.is_null() {
+        return None;
+    }
+    // SAFETY: non-null; PipeWire keeps the chunk with its data.
+    let chunk = unsafe { &*data.chunk };
+    let stride = usize::try_from(chunk.stride).ok()?;
+    let (offset, size) = (chunk.offset as usize, chunk.size as usize);
+    if size == 0 {
+        return None;
+    }
+    // SAFETY: MAP_BUFFERS mapped `maxsize` bytes at `data`.
+    let mapping =
+        unsafe { std::slice::from_raw_parts(data.data as *const u8, data.maxsize as usize) };
+    let frame = mapping.get(offset..offset.checked_add(size)?)?;
+    Some((frame, stride))
 }
 
 impl Drop for ScreenCaptureSrc {
