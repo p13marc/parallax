@@ -34,7 +34,7 @@ use crate::buffer::Buffer;
 use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
 use crate::format::{MediaFormat, RtpEncoding, RtpFormat, VideoCodec};
-use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::memory::{OutputArena, OutputBudget, SharedSlotRef, defaults};
 use crate::metadata::{BufferFlags, RtpMeta};
 
 use bytes::Bytes;
@@ -776,6 +776,8 @@ impl Transform for RtpH265Pay {
 pub struct RtpVp8Depay {
     name: String,
     depacketizer: Vp8Packet,
+    /// The frame being put together from its packets (#560).
+    frame: VpxFrame,
     stats: DepayStats,
     output: OutputArena,
 }
@@ -786,6 +788,7 @@ impl RtpVp8Depay {
         Self {
             name: "rtp-vp8-depay".into(),
             depacketizer: Vp8Packet::default(),
+            frame: VpxFrame::default(),
             stats: DepayStats::default(),
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT)
                 .with_min_slot_size(defaults::VIDEO_ENCODED_SLOT_SIZE)
@@ -820,46 +823,202 @@ impl Transform for RtpVp8Depay {
         let payload = buffer.lend();
         self.stats.packets_in += 1;
 
-        match self.depacketizer.depacketize(&payload) {
-            Ok(output) => {
-                if output.is_empty() {
-                    return Ok(Output::none());
-                }
-
-                self.stats.frames_out += 1;
-                self.stats.bytes_out += output.len() as u64;
-
-                let mut slot = self.output.acquire(output.len(), "rtpvp8depay")?;
-                slot.data_mut()[..output.len()].copy_from_slice(output.as_ref());
-
-                let handle = crate::buffer::MemoryHandle::with_len(slot, output.len());
-
-                let mut metadata = buffer.metadata().clone();
-                metadata.format = Some(MediaFormat::Video(VideoCodec::Vp8));
-
-                // VP8 read the frame-type bit correctly but only ever *set*
-                // the flag (#239), so an inter frame kept the SYNC_POINT
-                // `RtpSrc` had set from the RTP marker bit — which means "end
-                // of access unit", not "keyframe". The verdict has to clear it
-                // too. An unreadable frame leaves the flag alone rather than
-                // asserting anything about bytes it could not parse.
-                metadata.flags = match crate::codec::vpx::vp8_is_keyframe(&output) {
-                    Some(true) => metadata.flags.insert(BufferFlags::SYNC_POINT),
-                    Some(false) => metadata.flags.remove(BufferFlags::SYNC_POINT),
-                    None => metadata.flags,
-                };
-
-                Ok(Output::single(Buffer::new(handle, metadata)))
-            }
+        let share = match self.depacketizer.depacketize(&payload) {
+            Ok(share) => share,
             Err(e) => {
+                // One corrupt datagram is not the end of a stream: dropped,
+                // like the H.264 depayloader's (#191).
                 self.stats.errors += 1;
-                Err(Error::Element(format!("VP8 depacketize error: {}", e)))
+                tracing::debug!("{}: dropping an undecodable VP8 packet: {e}", self.name);
+                return Ok(Output::none());
             }
+        };
+        if share.is_empty() {
+            return Ok(Output::none());
         }
+        // RFC 7741: S set with partition index 0 begins a frame.
+        let starts = self.depacketizer.s == 1 && self.depacketizer.pid == 0;
+        let pushed = self.frame.push(
+            &share,
+            starts,
+            false,
+            buffer.metadata().rtp,
+            &mut self.output,
+            "rtpvp8depay",
+        );
+        self.stats.frames_dropped = self.frame.dropped;
+        let (slot, len) = match pushed? {
+            VpxPushed::Complete(slot, len) => (slot, len),
+            VpxPushed::Partial => return Ok(Output::none()),
+            VpxPushed::Dropped => return Ok(Output::none()),
+        };
+
+        self.stats.frames_out += 1;
+        self.stats.bytes_out += len as u64;
+        let frame = &slot.data()[..len];
+
+        let mut metadata = buffer.metadata().clone();
+        metadata.format = Some(MediaFormat::Video(VideoCodec::Vp8));
+
+        // VP8 read the frame-type bit correctly but only ever *set*
+        // the flag (#239), so an inter frame kept the SYNC_POINT
+        // `RtpSrc` had set from the RTP marker bit — which means "end
+        // of access unit", not "keyframe". The verdict has to clear it
+        // too. An unreadable frame leaves the flag alone rather than
+        // asserting anything about bytes it could not parse.
+        metadata.flags = match crate::codec::vpx::vp8_is_keyframe(frame) {
+            Some(true) => metadata.flags.insert(BufferFlags::SYNC_POINT),
+            Some(false) => metadata.flags.remove(BufferFlags::SYNC_POINT),
+            None => metadata.flags,
+        };
+
+        let handle = crate::buffer::MemoryHandle::with_len(slot, len);
+        Ok(Output::single(Buffer::new(handle, metadata)))
+    }
+
+    /// A flush or a seek abandons any half-assembled frame.
+    fn handle_downstream_event(
+        &mut self,
+        event: crate::event::Event,
+    ) -> Option<crate::event::Event> {
+        if matches!(event, crate::event::Event::FlushStart) {
+            self.frame.reset();
+        }
+        Some(event)
     }
 
     fn name(&self) -> &str {
         &self.name
+    }
+}
+
+/// A VP8 or VP9 frame being put together from its packets (#560).
+///
+/// The `rtp` crate's `depacketize` strips one packet's payload descriptor
+/// and hands back that packet's share of the frame — putting the shares
+/// together is left to its `SampleBuilder`, which this tree does not use.
+/// Both depayloaders emitted every share as a whole frame, so any frame
+/// larger than a packet (every keyframe at a real resolution) reached the
+/// decoder in pieces that each claimed to be one.
+///
+/// A frame starts at a packet whose descriptor says so, takes the packets
+/// that follow it with the same RTP timestamp and no gap in the sequence,
+/// and ends at a packet that says so (VP9's `E` bit) or at the RTP marker.
+/// A frame missing a packet is dropped whole: half a frame is not one, and
+/// a decoder is better told nothing until the next. A packet with no RTP
+/// header in its metadata (not from `RtpSrc`) cannot be placed in a frame
+/// and is taken as a frame of its own, which is what every packet was.
+#[derive(Default)]
+struct VpxFrame {
+    /// The bytes so far, in the slot they leave in.
+    assembly: Assembly,
+    /// The RTP timestamp and last sequence number of the frame in hand;
+    /// `None` between frames.
+    open: Option<(Option<u32>, Option<u16>)>,
+    /// A frame is being dropped: what follows until the next frame's start
+    /// is dropped with it, and not counted again.
+    skipping: bool,
+    /// Frames dropped for a missing packet, for rate-limiting the warning.
+    dropped: u64,
+}
+
+/// What [`VpxFrame::push`] made of a packet.
+enum VpxPushed {
+    /// The frame is whole: its bytes are in the slot, `len` of them.
+    Complete(SharedSlotRef, usize),
+    /// More packets to come.
+    Partial,
+    /// Not part of any frame in hand (a frame's tail after a loss).
+    Dropped,
+}
+
+impl VpxFrame {
+    /// Add one packet's share of a frame. `starts` and `ends` are what its
+    /// payload descriptor says; the rest comes from its RTP header.
+    fn push(
+        &mut self,
+        share: &[u8],
+        starts: bool,
+        ends: bool,
+        rtp: Option<crate::metadata::RtpMeta>,
+        arena: &mut OutputArena,
+        element: &str,
+    ) -> Result<VpxPushed> {
+        let ts = rtp.map(|r| r.ts);
+        let seq = rtp.map(|r| r.seq);
+        // No RTP header to go by: the packet is the frame.
+        let starts = starts || rtp.is_none();
+        let ends = ends || rtp.is_none_or(|r| r.marker);
+        if starts {
+            if self.open.is_some() {
+                // The last frame never ended: its end was lost.
+                self.lost(element);
+            }
+            self.skipping = false;
+            self.assembly.clear();
+        } else {
+            let follows = self.open.is_some_and(|(open_ts, last)| {
+                open_ts == ts
+                    && last
+                        .zip(seq)
+                        .is_none_or(|(last, seq)| seq == last.wrapping_add(1))
+            });
+            if !follows {
+                match self.open {
+                    Some((open_ts, _)) => {
+                        // The frame in hand is missing this packet's
+                        // predecessor, or its own end.
+                        self.lost(element);
+                        if open_ts != ts {
+                            // And this packet's own frame its start.
+                            self.lost(element);
+                        }
+                    }
+                    // A frame whose start is missing, counted at the first
+                    // of its packets to arrive.
+                    None if !self.skipping => self.lost(element),
+                    None => {}
+                }
+                self.skipping = true;
+                self.open = None;
+                self.assembly.clear();
+                return Ok(VpxPushed::Dropped);
+            }
+        }
+        self.open = Some((ts, seq));
+        if let Err(e) = self.assembly.extend(arena, element, share) {
+            // No slot: the frame cannot be finished. What came before it
+            // is dropped with it, and the next frame starts clean.
+            self.open = None;
+            self.assembly.clear();
+            return Err(e);
+        }
+        if !ends {
+            return Ok(VpxPushed::Partial);
+        }
+        self.open = None;
+        Ok(match self.assembly.take() {
+            Some((slot, len)) => VpxPushed::Complete(slot, len),
+            None => VpxPushed::Dropped,
+        })
+    }
+
+    /// A frame missing a packet was dropped.
+    fn lost(&mut self, element: &str) {
+        self.dropped += 1;
+        if is_power_of_ten(self.dropped) {
+            tracing::warn!(
+                "{element}: dropped a frame missing a packet ({} so far)",
+                self.dropped
+            );
+        }
+    }
+
+    /// A flush abandons the frame in hand.
+    fn reset(&mut self) {
+        self.open = None;
+        self.skipping = false;
+        self.assembly.clear();
     }
 }
 
@@ -976,6 +1135,8 @@ impl Transform for RtpVp8Pay {
 pub struct RtpVp9Depay {
     name: String,
     depacketizer: Vp9Packet,
+    /// The frame being put together from its packets (#560).
+    frame: VpxFrame,
     stats: DepayStats,
     output: OutputArena,
 }
@@ -986,6 +1147,7 @@ impl RtpVp9Depay {
         Self {
             name: "rtp-vp9-depay".into(),
             depacketizer: Vp9Packet::default(),
+            frame: VpxFrame::default(),
             stats: DepayStats::default(),
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT)
                 .with_min_slot_size(defaults::VIDEO_ENCODED_SLOT_SIZE)
@@ -1020,40 +1182,68 @@ impl Transform for RtpVp9Depay {
         let payload = buffer.lend();
         self.stats.packets_in += 1;
 
-        match self.depacketizer.depacketize(&payload) {
-            Ok(output) => {
-                if output.is_empty() {
-                    return Ok(Output::none());
-                }
-
-                self.stats.frames_out += 1;
-                self.stats.bytes_out += output.len() as u64;
-
-                let mut slot = self.output.acquire(output.len(), "rtpvp9depay")?;
-                slot.data_mut()[..output.len()].copy_from_slice(output.as_ref());
-
-                let handle = crate::buffer::MemoryHandle::with_len(slot, output.len());
-
-                let mut metadata = buffer.metadata().clone();
-                metadata.format = Some(MediaFormat::Video(VideoCodec::Vp9));
-
-                // VP9 had no detection at all (#239) and inherited the RTP
-                // marker bit's SYNC_POINT, so roughly every frame claimed to
-                // be an entry point. `annexb` does not apply here — VP9 has no
-                // start codes — so the uncompressed header answers it.
-                metadata.flags = match crate::codec::vpx::vp9_is_keyframe(&output) {
-                    Some(true) => metadata.flags.insert(BufferFlags::SYNC_POINT),
-                    Some(false) => metadata.flags.remove(BufferFlags::SYNC_POINT),
-                    None => metadata.flags,
-                };
-
-                Ok(Output::single(Buffer::new(handle, metadata)))
-            }
+        let share = match self.depacketizer.depacketize(&payload) {
+            Ok(share) => share,
             Err(e) => {
+                // One corrupt datagram is not the end of a stream (#191).
                 self.stats.errors += 1;
-                Err(Error::Element(format!("VP9 depacketize error: {}", e)))
+                tracing::debug!("{}: dropping an undecodable VP9 packet: {e}", self.name);
+                return Ok(Output::none());
             }
+        };
+        if share.is_empty() {
+            return Ok(Output::none());
         }
+        // The descriptor's B and E bits: the first and last packet of a
+        // frame. With spatial layers each layer's frame has its own B..E,
+        // and each leaves as a buffer of its own with the picture's PTS:
+        // one picture of several layers is not put together here.
+        let (starts, ends) = (self.depacketizer.b, self.depacketizer.e);
+        let pushed = self.frame.push(
+            &share,
+            starts,
+            ends,
+            buffer.metadata().rtp,
+            &mut self.output,
+            "rtpvp9depay",
+        );
+        self.stats.frames_dropped = self.frame.dropped;
+        let (slot, len) = match pushed? {
+            VpxPushed::Complete(slot, len) => (slot, len),
+            VpxPushed::Partial => return Ok(Output::none()),
+            VpxPushed::Dropped => return Ok(Output::none()),
+        };
+
+        self.stats.frames_out += 1;
+        self.stats.bytes_out += len as u64;
+        let frame = &slot.data()[..len];
+
+        let mut metadata = buffer.metadata().clone();
+        metadata.format = Some(MediaFormat::Video(VideoCodec::Vp9));
+
+        // VP9 had no detection at all (#239) and inherited the RTP
+        // marker bit's SYNC_POINT, so roughly every frame claimed to
+        // be an entry point. `annexb` does not apply here — VP9 has no
+        // start codes — so the uncompressed header answers it.
+        metadata.flags = match crate::codec::vpx::vp9_is_keyframe(frame) {
+            Some(true) => metadata.flags.insert(BufferFlags::SYNC_POINT),
+            Some(false) => metadata.flags.remove(BufferFlags::SYNC_POINT),
+            None => metadata.flags,
+        };
+
+        let handle = crate::buffer::MemoryHandle::with_len(slot, len);
+        Ok(Output::single(Buffer::new(handle, metadata)))
+    }
+
+    /// A flush or a seek abandons any half-assembled frame.
+    fn handle_downstream_event(
+        &mut self,
+        event: crate::event::Event,
+    ) -> Option<crate::event::Event> {
+        if matches!(event, crate::event::Event::FlushStart) {
+            self.frame.reset();
+        }
+        Some(event)
     }
 
     fn name(&self) -> &str {
@@ -1489,6 +1679,10 @@ pub struct DepayStats {
     pub bytes_out: u64,
     /// Errors encountered.
     pub errors: u64,
+    /// Frames dropped because a packet of theirs was lost: counted once
+    /// per frame, when the loss is found. VP8 and VP9 only, whose frames
+    /// leave whole or not at all (#560).
+    pub frames_dropped: u64,
 }
 
 /// Statistics for packetizers.
@@ -1728,6 +1922,121 @@ mod tests {
                 "VP9 keyframe verdict must come from the uncompressed header"
             );
         }
+    }
+
+    /// #560: a frame larger than a packet left the VPx depayloaders as one
+    /// "frame" per packet. It leaves whole now, as one buffer, and a frame
+    /// missing a packet does not leave at all: the next one does.
+    #[test]
+    fn a_frame_in_several_packets_leaves_the_depayloader_whole() {
+        /// Every buffer `depay` makes of `packets`, as bytes, and the
+        /// frames it counted as dropped.
+        fn frames<D: Transform>(
+            mut depay: D,
+            dropped: impl Fn(&D) -> u64,
+            packets: &[Buffer],
+        ) -> (Vec<Vec<u8>>, u64) {
+            let mut out = Vec::new();
+            for packet in packets {
+                for frame in packetize(depay.transform(packet.clone()).unwrap()) {
+                    out.push(frame.as_bytes().to_vec());
+                }
+            }
+            (out, dropped(&depay))
+        }
+        /// `head`, then bytes up to `len`: a keyframe several packets long.
+        fn frame_of(head: &[u8], len: usize) -> Vec<u8> {
+            let mut frame = head.to_vec();
+            frame.extend((head.len()..len).map(|i| (i % 251) as u8));
+            frame
+        }
+        fn check<D: Transform>(
+            codec: &str,
+            mut pay: impl Transform,
+            depay: impl Fn() -> D,
+            dropped: impl Fn(&D) -> u64,
+            head: &[u8],
+        ) {
+            let first = frame_of(head, 3000);
+            let second = frame_of(head, 2000);
+            // A frame every 100 ms: each has an RTP timestamp of its own.
+            let at = |bytes: &[u8], ms: u64| {
+                let mut buffer = create_test_buffer(bytes);
+                buffer.metadata_mut().pts = crate::clock::ClockTime::from_millis(ms);
+                buffer
+            };
+            let packets = packetize(pay.transform(at(&first, 0)).unwrap());
+            assert!(
+                packets.len() > 3,
+                "{codec}: the frame takes several packets"
+            );
+            assert!(
+                packets.iter().all(|p| p.metadata().rtp.is_some()),
+                "{codec}: the payloader stamps RTP headers"
+            );
+            let next = packetize(pay.transform(at(&second, 100)).unwrap());
+
+            assert_eq!(
+                frames(depay(), &dropped, &packets),
+                (vec![first.clone()], 0),
+                "{codec}: one frame, whole"
+            );
+
+            // Each way a frame can be broken: the frames dropped, each
+            // counted once, and the next one whole.
+            let broken = |what: &str, lossy: Vec<Buffer>, lost: u64| {
+                let lossy = [lossy, next.clone()].concat();
+                assert_eq!(
+                    frames(depay(), &dropped, &lossy),
+                    (vec![second.clone()], lost),
+                    "{codec}: {what}"
+                );
+            };
+            let mut gap = packets.clone();
+            gap.remove(1);
+            broken("a packet in the middle is lost", gap, 1);
+            broken("the first packet is lost", packets[1..].to_vec(), 1);
+            broken(
+                "the last packet is lost, so the next frame's start ends it",
+                packets[..packets.len() - 1].to_vec(),
+                1,
+            );
+            let mut moved = packets.clone();
+            let rtp = moved[2].metadata_mut().rtp.as_mut().unwrap();
+            rtp.ts = rtp.ts.wrapping_add(1);
+            // The frame in hand is broken, and so is the stray packet's
+            // own frame, which is missing its start.
+            broken(
+                "a packet of another timestamp comes in the middle",
+                moved,
+                2,
+            );
+
+            // The first frame's end and the second's start are lost: two
+            // frames dropped, each counted once, and the third whole.
+            let third = packetize(pay.transform(at(&first, 200)).unwrap());
+            let both = [&packets[..packets.len() - 1], &next[1..], &third].concat();
+            assert_eq!(
+                frames(depay(), &dropped, &both),
+                (vec![first], 2),
+                "{codec}: two broken frames in a row"
+            );
+        }
+
+        check(
+            "VP8",
+            RtpVp8Pay::new().with_mtu(400),
+            RtpVp8Depay::new,
+            |depay| depay.stats().frames_dropped,
+            &[0x00, 0x9D, 0x01, 0x2A],
+        );
+        check(
+            "VP9",
+            RtpVp9Pay::new().with_mtu(400),
+            RtpVp9Depay::new,
+            |depay| depay.stats().frames_dropped,
+            &[0b1000_0000, 0x49, 0x83, 0x42],
+        );
     }
 
     #[test]

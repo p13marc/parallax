@@ -275,6 +275,24 @@ track's `DefaultDuration`, or none.
   a scope that session lacks. Not done: opening a live row with Enter,
   and the optional go-live notification.
 
+### Fixed: a VP8 or VP9 frame in several RTP packets leaves the depayloader whole (#560)
+
+`RtpVp8Depay` and `RtpVp9Depay` gave each packet's share of a frame its own
+buffer, labelled a frame. The `rtp` crate's `depacketize` strips one
+packet's payload descriptor and leaves putting the shares together to a
+`SampleBuilder`, which this tree does not use. So every frame larger than a
+packet, which is every keyframe at a real resolution, reached the decoder in
+pieces. Now a frame starts at a packet whose descriptor says so (VP8's `S`
+bit with partition 0, VP9's `B`). It takes the packets that follow with the
+same RTP timestamp and no gap in the sequence, and ends at the RTP marker
+(or VP9's `E` bit) in one arena slot. A frame missing a packet is dropped
+whole, with a rate-limited warning, and counted once in the new
+`DepayStats::frames_dropped`. A packet with no RTP header in its
+metadata is still a frame of its own. A packet the crate cannot parse is
+now dropped (counted in `DepayStats::errors`) instead of ending the run,
+as the H.264 depayloader's already was (#191). A flush abandons a
+half-assembled frame.
+
 ### Added: YouTube playlists and feeds
 
 - **Player**: a YouTube playlist address opens as its videos (#510). Each

@@ -198,7 +198,7 @@ anything, so `Aborted` comes from the handle alone.
 | `RtcpHandler` | RTCP sender/receiver reports |
 | `RtpH264Pay` / `RtpH264Depay` | H.264 payloading (RFC 6184) |
 | `RtpH265Pay` / `RtpH265Depay` | H.265/HEVC payloading |
-| `RtpVp8Pay` / `RtpVp8Depay`, `RtpVp9Pay` / `RtpVp9Depay` | VP8/VP9 payloading |
+| `RtpVp8Pay` / `RtpVp8Depay`, `RtpVp9Pay` / `RtpVp9Depay` | VP8/VP9 payloading; a depayloader puts a frame back together from its packets (same RTP timestamp, no sequence gap, up to the marker or VP9's `E` bit) and drops a frame missing a packet (#560) |
 | `RtpOpusDepay` | Opus depayloading (no payloader yet) |
 | `RtspSrc` `[rtsp]` | RTSP client source (retina): DESCRIBE/SETUP/PLAY, TCP-interleaved or UDP, Basic/Digest auth (also lifted from `rtsp://user:pass@host/...` URLs), `connect_timeout` enforced on each RTSP operation |
 
