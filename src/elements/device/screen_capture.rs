@@ -32,7 +32,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
 
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
@@ -41,11 +40,9 @@ use ashpd::desktop::screencast::{
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use pipewire as pw;
 use pw::spa;
-use spa::sys as spa_sys;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::buffer::Buffer;
-use crate::clock::ClockTime;
 use crate::element::{AsyncSource, ExecutionHints, ProduceContext, ProduceResult};
 use crate::error::{Error, Result};
 use crate::format::{
@@ -55,8 +52,8 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::pipeline::flow::FlowStateHandle;
 
 use super::DeviceError;
-use super::pipewire::video_format::{self, Granted};
-use super::pipewire::{Capture, POLL_SLICE, VIDEO_QUEUE, budget_for};
+use super::pipewire::video_format;
+use super::pipewire::{Capture, CaptureState, POLL_SLICE, VIDEO_QUEUE, budget_for};
 
 /// Screen capture source type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -199,63 +196,6 @@ impl std::fmt::Debug for ScreenCaptureSrc {
             .field("frames_dropped", &self.frames_dropped)
             .finish()
     }
-}
-
-/// Extract the presentation timestamp (PTS) from a PipeWire spa_buffer.
-///
-/// PipeWire provides timestamps via `spa_meta_header` attached to buffers.
-/// This function searches the buffer's metadata array for `SPA_META_Header`
-/// and extracts the `pts` field (nanoseconds since an unspecified epoch).
-///
-/// # Safety
-///
-/// The caller must ensure that `spa_buffer` is a valid pointer obtained from
-/// a PipeWire buffer that is currently dequeued and mapped.
-///
-/// # Returns
-///
-/// - `Some(pts)` if the buffer has a valid `spa_meta_header` with a non-negative PTS
-/// - `None` if no header metadata is present or PTS is invalid (-1 indicates no timestamp)
-/// # Safety
-/// The caller must ensure that `spa_buffer` is a valid pointer obtained from
-/// a PipeWire buffer that is currently dequeued and mapped.
-unsafe fn extract_pipewire_pts(spa_buffer: *const spa_sys::spa_buffer) -> Option<i64> {
-    if spa_buffer.is_null() {
-        return None;
-    }
-
-    // SAFETY: We've checked that spa_buffer is non-null, and the caller guarantees
-    // it points to a valid spa_buffer from a dequeued PipeWire buffer.
-    let buffer = unsafe { &*spa_buffer };
-    let n_metas = buffer.n_metas as usize;
-    let metas = buffer.metas;
-
-    if metas.is_null() || n_metas == 0 {
-        return None;
-    }
-
-    // Iterate through all metadata looking for SPA_META_Header
-    for i in 0..n_metas {
-        // SAFETY: metas is non-null and we're iterating within n_metas bounds
-        let meta = unsafe { &*metas.add(i) };
-
-        // Check if this is a header metadata (type == SPA_META_Header == 1)
-        if meta.type_ == spa_sys::SPA_META_Header {
-            // The data pointer points to spa_meta_header when type is SPA_META_Header
-            let header = meta.data as *const spa_sys::spa_meta_header;
-            if !header.is_null() {
-                // SAFETY: header is non-null and type is SPA_META_Header,
-                // so data points to a valid spa_meta_header
-                let pts = unsafe { (*header).pts };
-                // PipeWire uses -1 to indicate "no timestamp"
-                if pts >= 0 {
-                    return Some(pts);
-                }
-            }
-        }
-    }
-
-    None
 }
 
 impl ScreenCaptureSrc {
@@ -403,6 +343,7 @@ impl ScreenCaptureSrc {
         let (frame_tx, frame_rx) = tokio_mpsc::channel::<Buffer>(VIDEO_QUEUE);
         let (shutdown_tx, shutdown_rx) = std_mpsc::sync_channel::<()>(1);
         let capture = Capture::new(
+            "screencapturesrc",
             self.output.clone(),
             frame_tx,
             self.capture_dropped.clone(),
@@ -475,38 +416,15 @@ impl ScreenCaptureSrc {
 
         let frame_count_process = frame_count.clone();
         let _listener = stream
-            .add_local_listener_with_user_data(StreamState::default())
+            .add_local_listener_with_user_data(CaptureState::new(capture))
             .state_changed(|_stream, _state, old, new| {
                 tracing::debug!("Screen capture stream: {old:?} -> {new:?}");
             })
-            .param_changed(|_stream, state, id, param| {
-                let Some(param) = param else { return };
-                if id != spa::param::ParamType::Format.as_raw() {
-                    return;
-                }
-                // What the frames are, from what was granted, not from what
-                // was hoped for: the old code labelled every frame BGRA.
-                state.granted = Granted::from_param(param);
-                match state.granted {
-                    Some(granted) => tracing::info!("Screen capture granted {granted:?}"),
-                    None => tracing::warn!(
-                        "Screen capture: the granted format is none this source reads; \
-                         its frames are dropped"
-                    ),
-                }
-            })
+            // What the frames are, from what was granted, not from what was
+            // hoped for: the old code labelled every frame BGRA.
+            .param_changed(|_stream, state, id, param| state.param_changed(id, param))
             .process(move |stream, state| {
-                // The raw buffer, for the timestamp in its `spa_meta_header`.
-                // SAFETY: dequeued here, and queued back below on every path.
-                let raw = unsafe { stream.dequeue_raw_buffer() };
-                if raw.is_null() {
-                    return;
-                }
-                // SAFETY: `raw` is a buffer this stream just handed out, and
-                // stays ours until it is queued back.
-                unsafe { state.take(&*raw, &capture) };
-                // SAFETY: the buffer dequeued above, returned once.
-                unsafe { stream.queue_raw_buffer(raw) };
+                state.process(stream);
                 let count = frame_count_process.fetch_add(1, Ordering::Relaxed) + 1;
                 if count <= 5 || count.is_multiple_of(300) {
                     tracing::debug!("Screen capture: {count} frames from PipeWire");
@@ -687,101 +605,6 @@ impl AsyncSource for ScreenCaptureSrc {
     fn execution_hints(&self) -> ExecutionHints {
         ExecutionHints::io_bound()
     }
-}
-
-/// What the capture thread keeps between PipeWire's callbacks.
-#[derive(Default)]
-struct StreamState {
-    /// What the stream was granted; frames before a grant are dropped.
-    granted: Option<Granted>,
-    /// PipeWire's timestamp of the first frame, from which PTS counts.
-    first_pts: Option<i64>,
-    /// When the first frame came, for a stream whose buffers carry no
-    /// timestamp.
-    started: Option<Instant>,
-}
-
-impl StreamState {
-    /// The PTS of a frame: PipeWire's own timestamp, relative to the first
-    /// frame's, or else time since the first frame came.
-    fn pts(&mut self, pipewire_pts: Option<i64>) -> ClockTime {
-        match pipewire_pts {
-            Some(pts) => {
-                let first = *self.first_pts.get_or_insert(pts);
-                ClockTime::from_nanos(pts.saturating_sub(first).max(0) as u64)
-            }
-            None => {
-                let started = *self.started.get_or_insert_with(Instant::now);
-                ClockTime::from_nanos(started.elapsed().as_nanos() as u64)
-            }
-        }
-    }
-
-    /// Copy the frame in `buffer` into a slot through `capture`, or count it
-    /// dropped.
-    ///
-    /// # Safety
-    ///
-    /// `buffer` must be a buffer the stream dequeued and has not had back.
-    unsafe fn take(&mut self, buffer: &pw::sys::pw_buffer, capture: &Capture) {
-        // SAFETY: the caller's buffer is dequeued and mapped (MAP_BUFFERS).
-        let pts = self.pts(unsafe { extract_pipewire_pts(buffer.buffer) });
-        let Some(granted) = self.granted else {
-            capture.drop_one();
-            return;
-        };
-        // SAFETY: as above; every pointer is checked before it is read.
-        let frame = unsafe { mapped_frame(buffer.buffer) };
-        match frame {
-            Some((src, stride)) => {
-                // A chunk that states no stride is packed.
-                let stride = if stride == 0 {
-                    granted.row_bytes()
-                } else {
-                    stride
-                };
-                capture.take_frame(src, stride, &granted, pts);
-            }
-            None => capture.drop_one(),
-        }
-    }
-}
-
-/// The valid bytes of a buffer's first data — from the chunk's offset, for
-/// its size — and the chunk's stride. `None` for a buffer with no mapped
-/// data, an empty chunk, a negative stride, or a chunk that says it lies
-/// outside its own mapping.
-///
-/// # Safety
-///
-/// `spa_buffer` must be null or a buffer of a dequeued, mapped `pw_buffer`;
-/// the slice lives as long as that buffer stays dequeued.
-unsafe fn mapped_frame<'a>(spa_buffer: *const spa_sys::spa_buffer) -> Option<(&'a [u8], usize)> {
-    if spa_buffer.is_null() {
-        return None;
-    }
-    // SAFETY: non-null, and the caller guarantees what it points at.
-    let buffer = unsafe { &*spa_buffer };
-    if buffer.n_datas == 0 || buffer.datas.is_null() {
-        return None;
-    }
-    // SAFETY: `datas` holds `n_datas` (≥ 1) entries.
-    let data = unsafe { &*buffer.datas };
-    if data.chunk.is_null() || data.data.is_null() {
-        return None;
-    }
-    // SAFETY: non-null; PipeWire keeps the chunk with its data.
-    let chunk = unsafe { &*data.chunk };
-    let stride = usize::try_from(chunk.stride).ok()?;
-    let (offset, size) = (chunk.offset as usize, chunk.size as usize);
-    if size == 0 {
-        return None;
-    }
-    // SAFETY: MAP_BUFFERS mapped `maxsize` bytes at `data`.
-    let mapping =
-        unsafe { std::slice::from_raw_parts(data.data as *const u8, data.maxsize as usize) };
-    let frame = mapping.get(offset..offset.checked_add(size)?)?;
-    Some((frame, stride))
 }
 
 impl Drop for ScreenCaptureSrc {

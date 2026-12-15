@@ -210,7 +210,7 @@ fn frames_this_cycle(capacity: usize, requested: usize) -> usize {
 // ============================================================================
 
 /// The SPA sample format for one of ours, interleaved: every one has one.
-fn spa_format(format: SampleFormat) -> spa::param::audio::AudioFormat {
+pub(super) fn spa_format(format: SampleFormat) -> spa::param::audio::AudioFormat {
     use spa::param::audio::AudioFormat as Spa;
     match format {
         SampleFormat::S16Le => Spa::S16LE,
@@ -658,7 +658,7 @@ impl Player {
 }
 
 /// The format a `Format` param settled on, as (rate, channels, format).
-fn granted_format(
+pub(super) fn granted_format(
     id: u32,
     param: Option<&spa::pod::Pod>,
 ) -> Option<(u32, u32, spa::param::audio::AudioFormat)> {

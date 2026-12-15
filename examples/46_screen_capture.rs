@@ -116,7 +116,7 @@ async fn main() -> Result<()> {
 
     // 4. MP4 muxer (transform, not sink - outputs complete MP4 on flush)
     // The muxer writes the size it is given into the file's header, whatever
-    // the screen is (it does not read it from the stream yet).
+    // the screen is: it does not read it from the stream yet (#590).
     let mp4_config = Mp4MuxTransformConfig::new(1920, 1080).with_framerate(framerate);
     let mp4_mux = Mp4MuxTransform::new(mp4_config);
 

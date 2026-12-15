@@ -1,6 +1,7 @@
-//! Raw video over PipeWire, for the capture sources (#394): the formats a
-//! stream offers, what it was granted, and a granted frame copied packed
-//! into a slot — the one copy PipeWire's buffer needs before it goes back.
+//! Raw video over PipeWire, for the capture sources (#394, #444): the
+//! formats a stream offers, what it was granted, and a granted frame copied
+//! packed into a slot — the one copy PipeWire's buffer needs before it goes
+//! back.
 
 use pipewire as pw;
 use pw::spa;
@@ -21,6 +22,20 @@ pub(in crate::elements::device) const RGB_FORMATS: [VideoFormat; 6] = [
     VideoFormat::BGR,
 ];
 
+/// What a camera stream offers (#444): the packed 4:2:2 formats a UVC
+/// camera sends raw — YUY2 is what the usual laptop webcam has — then the
+/// RGB ones, for a virtual camera. MJPG is compressed, and not offered.
+pub(in crate::elements::device) const CAMERA_FORMATS: [VideoFormat; 8] = [
+    VideoFormat::YUY2,
+    VideoFormat::UYVY,
+    VideoFormat::BGRx,
+    VideoFormat::BGRA,
+    VideoFormat::RGBx,
+    VideoFormat::RGBA,
+    VideoFormat::RGB,
+    VideoFormat::BGR,
+];
+
 /// The [`PixelFormat`] that holds a PipeWire format's bytes as they are.
 ///
 /// The fourth byte of an `x` format is padding. Read as alpha it is whatever
@@ -32,7 +47,20 @@ pub(in crate::elements::device) fn pixel_format(format: VideoFormat) -> Option<P
         VideoFormat::RGBx | VideoFormat::RGBA => Some(PixelFormat::Rgba),
         VideoFormat::RGB => Some(PixelFormat::Rgb24),
         VideoFormat::BGR => Some(PixelFormat::Bgr24),
+        VideoFormat::YUY2 => Some(PixelFormat::Yuyv),
+        VideoFormat::UYVY => Some(PixelFormat::Uyvy),
         _ => None,
+    }
+}
+
+/// The bytes of one packed row of `width` pixels, for the formats that are
+/// one plane: the core's packed layout (`PlaneLayout`) says the same.
+fn packed_row_bytes(format: PixelFormat, width: u32) -> Option<usize> {
+    let width = width as usize;
+    match format {
+        // Two pixels in four bytes.
+        PixelFormat::Yuyv | PixelFormat::Uyvy => Some(width * 2),
+        other => Some(width * other.bytes_per_pixel()?),
     }
 }
 
@@ -65,14 +93,21 @@ impl Granted {
         )
     }
 
-    /// `None` for a zero size, or a format with no fixed bytes per pixel.
+    /// `None` for a zero size, a format that is not one packed plane, or
+    /// packed 4:2:2 at an odd width. Its rows hold pixel pairs, so such a
+    /// row is a pair wider than the width, which the core's packed layout
+    /// (two bytes a pixel) does not describe.
     pub(in crate::elements::device) fn new(
         format: PixelFormat,
         width: u32,
         height: u32,
         framerate: Framerate,
     ) -> Option<Self> {
-        format.bytes_per_pixel()?;
+        packed_row_bytes(format, 1)?;
+        let pairs = matches!(format, PixelFormat::Yuyv | PixelFormat::Uyvy);
+        if pairs && width % 2 == 1 {
+            return None;
+        }
         (width > 0 && height > 0).then_some(Self {
             format,
             width,
@@ -83,8 +118,8 @@ impl Granted {
 
     /// The bytes of one packed row.
     pub(in crate::elements::device) fn row_bytes(&self) -> usize {
-        // `new` admits only formats with a fixed size per pixel.
-        self.width as usize * self.format.bytes_per_pixel().unwrap_or(0)
+        // `new` admits only the formats that have one.
+        packed_row_bytes(self.format, self.width).unwrap_or(0)
     }
 
     /// The bytes of one packed frame.
@@ -219,6 +254,17 @@ mod tests {
         assert_eq!(pixel_format(VideoFormat::RGB), Some(PixelFormat::Rgb24));
         assert_eq!(pixel_format(VideoFormat::BGRx), Some(PixelFormat::Bgra));
         assert_eq!(pixel_format(VideoFormat::NV12), None, "not offered here");
+        for format in CAMERA_FORMATS {
+            assert!(pixel_format(format).is_some(), "{format:?}");
+        }
+        assert_eq!(pixel_format(VideoFormat::YUY2), Some(PixelFormat::Yuyv));
+    }
+
+    #[test]
+    fn a_yuyv_row_is_two_bytes_a_pixel_as_the_core_lays_it_out() {
+        let granted = Granted::new(PixelFormat::Yuyv, 640, 480, Framerate::FPS_30).unwrap();
+        assert_eq!(granted.row_bytes(), 1280);
+        assert_eq!(granted.frame_len(), PixelFormat::Yuyv.buffer_size(640, 480));
     }
 
     #[test]
@@ -273,6 +319,17 @@ mod tests {
         assert_eq!(fixed.row_bytes(), 6);
     }
 
+    /// #444 review: a 4:2:2 row holds pixel pairs, so an odd width is not
+    /// granted; an odd width of a format with whole pixels is.
+    #[test]
+    fn packed_4_2_2_at_an_odd_width_is_no_grant() {
+        for format in [PixelFormat::Yuyv, PixelFormat::Uyvy] {
+            assert!(Granted::new(format, 641, 480, Framerate::FPS_30).is_none());
+            assert!(Granted::new(format, 640, 481, Framerate::FPS_30).is_some());
+        }
+        assert!(Granted::new(PixelFormat::Rgb24, 641, 480, Framerate::FPS_30).is_some());
+    }
+
     #[test]
     fn no_size_or_no_fixed_pixel_size_is_no_grant() {
         assert!(Granted::new(PixelFormat::Bgra, 0, 2, Framerate::FPS_30).is_none());
@@ -282,6 +339,8 @@ mod tests {
     #[test]
     fn the_offer_is_a_pod_pipewire_can_read() {
         let bytes = enum_format_pod(&RGB_FORMATS).unwrap();
+        assert!(spa::pod::Pod::from_bytes(&bytes).is_some());
+        let bytes = enum_format_pod(&CAMERA_FORMATS).unwrap();
         assert!(spa::pod::Pod::from_bytes(&bytes).is_some());
         assert!(enum_format_pod(&[]).is_err());
     }

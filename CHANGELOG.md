@@ -430,6 +430,38 @@ answers.
   Recently Played keeps the video without its start, so opened from there
   it offers **Resume** again; a start past the end is no start.
 
+### Fixed: `PipeWireSrc` says what it captured, and when (#444)
+
+- **Video** (`PipeWireSrc::video`) offered PipeWire no format and stamped no
+  geometry. An audio stream that offered none was never linked, and its doc
+  said the same might hold for video. It now offers what a camera sends raw
+  (YUY2, UYVY, then packed RGB; MJPG is compressed and not offered). Each
+  frame leaves packed, in the format and size PipeWire granted, with a
+  duration at a fixed rate. YUY2 or UYVY at an odd width is not taken: its
+  rows hold pixel pairs, which the core's packed layout does not describe.
+  This uses the copy `ScreenCaptureSrc` has used since #394.
+- **Timing.** Every buffer, audio and video, was stamped PTS zero. An
+  `AlsaSink` behind `pipewiresrc` read every buffer after the first as
+  overlapping the one before and trimmed it to near silence. PTS is now the
+  buffer's `spa_meta_header` timestamp, relative to the first buffer's. An
+  audio buffer without one is placed by the samples counted before it, and
+  dropped buffers are counted too, so a drop is a gap and not a shift. That
+  includes a buffer whose memory cannot be read. Audio keeps one timeline
+  whatever its stamps do: a stream that loses them is counted on from the
+  last stamped buffer, and a stamp that goes backwards (PipeWire's clock
+  starting over) is re-based with a warning instead of taking the timeline
+  back. Audio buffers carry their duration. An empty buffer (a compositor
+  sends one when only the cursor moved) is no longer counted in
+  `ScreenCaptureSrc`'s dropped frames, because nothing was lost.
+- **Audio** reads back what PipeWire granted. A grant that differs from
+  what was asked (PipeWire converts, so it should not happen) is stamped
+  as granted, with a warning.
+
+**Breaking:** `PipeWireSrc::screen_capture()` is gone. It asked the portal
+and then connected to the session's own PipeWire rather than to the remote
+the portal hands out, offered no format, and was a second way of doing what
+`ScreenCaptureSrc` does.
+
 ### Added: YouTube chapters on the seek bar
 
 - **Player**: a YouTube video's chapters (the ones its uploader wrote, as

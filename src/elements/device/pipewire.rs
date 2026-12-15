@@ -8,7 +8,9 @@
 //! - Audio capture from microphones
 //! - Audio playback to speakers
 //! - Video capture from cameras
-//! - Screen capture via XDG portal (Wayland)
+//!
+//! Screen capture is [`ScreenCaptureSrc`](super::ScreenCaptureSrc)'s, which
+//! asks the XDG portal and connects through the remote it hands out.
 //!
 //! ## Example
 //!
@@ -20,14 +22,12 @@
 //!
 //! // Camera capture
 //! let camera = PipeWireSrc::video(PipeWireTarget::DefaultCamera)?;
-//!
-//! // Screen capture (requires user permission via portal)
-//! let screen = PipeWireSrc::screen_capture().await?;
 //! ```
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use pipewire as pw;
 use std::sync::mpsc as std_mpsc;
@@ -229,6 +229,8 @@ pub(in crate::elements::device) const POLL_SLICE: std::time::Duration =
 /// the one copy, into a slot of the element's arena (#394). `PipeWireSrc`
 /// and `ScreenCaptureSrc` share it.
 pub(in crate::elements::device) struct Capture {
+    /// The element's name, for its arena's errors and the log.
+    element: &'static str,
     /// The element's output arena, shared with the element so the executor's
     /// budget reaches it.
     output: Arc<Mutex<OutputArena>>,
@@ -245,12 +247,14 @@ pub(in crate::elements::device) struct Capture {
 impl Capture {
     /// `format` is what an audio stream asked for; `None` for video.
     pub(in crate::elements::device) fn new(
+        element: &'static str,
         output: Arc<Mutex<OutputArena>>,
         queue: tokio_mpsc::Sender<Buffer>,
         dropped: Arc<AtomicU64>,
         format: Option<AudioFormat>,
     ) -> Self {
         Self {
+            element,
             output,
             queue,
             dropped,
@@ -270,7 +274,7 @@ impl Capture {
     fn slot(&self, len: usize) -> Option<SharedSlotRef> {
         let slot = {
             let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
-            output.try_acquire(len, "pipewiresrc")
+            output.try_acquire(len, self.element)
         };
         match slot {
             Ok(Some(slot)) => Some(slot),
@@ -281,7 +285,7 @@ impl Capture {
             Err(e) => {
                 self.drop_one();
                 if !self.warned.swap(true, Ordering::Relaxed) {
-                    tracing::warn!("pipewire capture: {e}");
+                    tracing::warn!("{}: {e}", self.element);
                 }
                 None
             }
@@ -295,13 +299,20 @@ impl Capture {
     }
 
     /// Copy what PipeWire mapped straight into a slot and queue it (#394):
-    /// one copy, and nothing asked of the heap.
-    pub(in crate::elements::device) fn take(&self, bytes: &[u8]) {
+    /// one copy, and nothing asked of the heap. `pts` and `duration` are the
+    /// buffer's place on the stream's timeline (#444).
+    pub(in crate::elements::device) fn take(
+        &self,
+        bytes: &[u8],
+        pts: ClockTime,
+        duration: ClockTime,
+    ) {
         let Some(mut slot) = self.slot(bytes.len()) else {
             return;
         };
         slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
-        let mut metadata = Metadata::default();
+        let mut metadata = Metadata::new().with_pts(pts);
+        metadata.duration = duration;
         metadata.format = self.format.map(MediaFormat::AudioRaw);
         self.send(Buffer::new(
             MemoryHandle::with_len(slot, bytes.len()),
@@ -359,6 +370,324 @@ pub(in crate::elements::device) fn budget_for(
     output.reset();
 }
 
+/// What a capture stream keeps between PipeWire's callbacks: the `Capture`
+/// it fills, what it was granted, and where its timeline starts. The user
+/// data of the stream's listener, for `PipeWireSrc` and `ScreenCaptureSrc`.
+pub(in crate::elements::device) struct CaptureState {
+    capture: Capture,
+    /// What a video stream was granted; frames before a grant are dropped.
+    granted: Option<video_format::Granted>,
+    /// PipeWire's timestamp of the first buffer, from which PTS counts.
+    first_pts: Option<i64>,
+    /// When the first frame came, for a video stream whose buffers carry no
+    /// timestamp.
+    started: Option<Instant>,
+    /// Audio frames seen so far, dropped buffers included, for an audio
+    /// stream whose buffers carry no timestamp: a dropped buffer is a gap.
+    frames: u64,
+    /// Where an unstamped audio buffer is counted from: the end of the last
+    /// stamped one, and `frames` there. The start, at zero, until a stamp
+    /// is seen.
+    counted_from: (ClockTime, u64),
+    /// The last stamp an audio buffer carried, to see one go backwards.
+    last_stamp: Option<i64>,
+}
+
+impl CaptureState {
+    pub(in crate::elements::device) fn new(capture: Capture) -> Self {
+        Self {
+            capture,
+            granted: None,
+            first_pts: None,
+            started: None,
+            frames: 0,
+            counted_from: (ClockTime::ZERO, 0),
+            last_stamp: None,
+        }
+    }
+
+    /// Read what a stream was granted. Video: the format and size its frames
+    /// will have. Audio: PipeWire converts to what was asked, and when it
+    /// grants something else the buffers say what they hold.
+    pub(in crate::elements::device) fn param_changed(
+        &mut self,
+        id: u32,
+        param: Option<&pw::spa::pod::Pod>,
+    ) {
+        if id != pw::spa::param::ParamType::Format.as_raw() {
+            return;
+        }
+        let Some(param) = param else { return };
+        match self.capture.format {
+            Some(asked) => {
+                let Some((rate, channels, spa)) = playback::granted_format(id, Some(param)) else {
+                    return;
+                };
+                let granted = SampleFormat::ALL
+                    .into_iter()
+                    .find(|&format| playback::spa_format(format) == spa)
+                    .zip(u16::try_from(channels).ok())
+                    .map(|(format, channels)| AudioFormat::new(rate, channels, format));
+                match granted {
+                    Some(granted) if granted == asked => {}
+                    Some(granted) => {
+                        tracing::warn!(
+                            "{} asked for {asked:?} and was granted {granted:?}",
+                            self.capture.element
+                        );
+                        self.capture.format = Some(granted);
+                    }
+                    None => tracing::warn!(
+                        "{} was granted {rate} Hz × {channels} ch {spa:?}, which no sample \
+                         format here names; its buffers are labelled as asked",
+                        self.capture.element
+                    ),
+                }
+            }
+            None => {
+                self.granted = video_format::Granted::from_param(param);
+                match self.granted {
+                    Some(granted) => {
+                        tracing::info!("{} granted {granted:?}", self.capture.element)
+                    }
+                    None => tracing::warn!(
+                        "{}: the granted video format is none this source reads; its frames \
+                         are dropped",
+                        self.capture.element
+                    ),
+                }
+            }
+        }
+    }
+
+    /// One graph cycle: take the buffer PipeWire has for us, if any.
+    pub(in crate::elements::device) fn process(&mut self, stream: &pw::stream::Stream) {
+        // The raw buffer, for the timestamp in its `spa_meta_header`.
+        // SAFETY: dequeued here, and queued back below on every path.
+        let raw = unsafe { stream.dequeue_raw_buffer() };
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: `raw` is a buffer this stream just handed out, and stays
+        // ours until it is queued back.
+        unsafe { self.take(&*raw) };
+        // SAFETY: the buffer dequeued above, returned once.
+        unsafe { stream.queue_raw_buffer(raw) };
+    }
+
+    /// Copy the buffer into a slot through the `Capture`, or count it
+    /// dropped.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must be a buffer the stream dequeued and has not had back.
+    unsafe fn take(&mut self, buffer: &pw::sys::pw_buffer) {
+        // SAFETY: the caller's buffer is dequeued and mapped (MAP_BUFFERS).
+        let header = unsafe { header_pts(buffer.buffer) };
+        // SAFETY: as above; every pointer is checked before it is read.
+        let Some((bytes, stride)) = (unsafe { mapped_data(buffer.buffer) }) else {
+            // An audio buffer that cannot be read still covered its samples.
+            // Counted, the drop is a gap and not a shift for a stream timed
+            // by its samples. A size that does not fit its own mapping says
+            // nothing, and is not counted.
+            if let Some(format) = self.capture.format
+                // SAFETY: as above.
+                && let Some(size) = unsafe { stated_size(buffer.buffer) }
+            {
+                self.frames += (size / format.bytes_per_frame().max(1)) as u64;
+            }
+            self.capture.drop_one();
+            return;
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        match self.capture.format {
+            Some(format) => {
+                let frames = (bytes.len() / format.bytes_per_frame().max(1)) as u64;
+                let (pts, duration) = self.audio_timing(header, frames, format.sample_rate);
+                self.capture.take(bytes, pts, duration);
+            }
+            None => {
+                let Some(granted) = self.granted else {
+                    self.capture.drop_one();
+                    return;
+                };
+                // After the grant check: the first frame delivered is the
+                // one an unstamped stream's time starts from.
+                let pts = self.video_pts(header);
+                // A chunk that states no stride is packed.
+                let stride = if stride == 0 {
+                    granted.row_bytes()
+                } else {
+                    stride
+                };
+                self.capture.take_frame(bytes, stride, &granted, pts);
+            }
+        }
+    }
+
+    /// The time of a buffer PipeWire stamped `pts`, relative to the first.
+    fn relative(&mut self, pts: i64) -> ClockTime {
+        let first = *self.first_pts.get_or_insert(pts);
+        ClockTime::from_nanos(pts.saturating_sub(first).max(0) as u64)
+    }
+
+    /// A frame's PTS: PipeWire's own timestamp, relative to the first
+    /// frame's, or else time since the first frame came.
+    fn video_pts(&mut self, header: Option<i64>) -> ClockTime {
+        match header {
+            Some(pts) => self.relative(pts),
+            None => {
+                let started = *self.started.get_or_insert_with(Instant::now);
+                ClockTime::from_nanos(started.elapsed().as_nanos() as u64)
+            }
+        }
+    }
+
+    /// An audio buffer's PTS and duration: PipeWire's timestamp relative to
+    /// the first, or else the samples seen before it — counted whether or
+    /// not their buffers found a slot, so a drop leaves a gap where it was
+    /// (#444: these were all stamped zero, and a sink that keeps time read
+    /// every buffer after the first as overlapping it).
+    ///
+    /// One timeline, whatever the stamps do. An unstamped buffer is counted
+    /// on from the end of the last stamped one, which a device's clock may
+    /// have moved off the nominal rate, so a stream that loses its stamps
+    /// does not step back to the count. A stamp that first appears after
+    /// unstamped buffers is placed where their samples end. A stamp behind
+    /// the last one is PipeWire's clock starting over (a device change, a
+    /// suspend): the timeline goes on from where the count puts it, with a
+    /// warning, rather than back to zero.
+    fn audio_timing(
+        &mut self,
+        header: Option<i64>,
+        frames: u64,
+        rate: u32,
+    ) -> (ClockTime, ClockTime) {
+        let at = |n: u64| {
+            ClockTime::from_nanos((u128::from(n) * 1_000_000_000 / u128::from(rate.max(1))) as u64)
+        };
+        // Where this buffer starts by the count.
+        let (base, base_frames) = self.counted_from;
+        let counted = base + at(self.frames - base_frames);
+        let pts = match header {
+            Some(stamp) => {
+                let behind = self.last_stamp.is_some_and(|last| stamp < last);
+                if behind {
+                    tracing::warn!(
+                        "{}: a timestamp went backwards ({stamp} after {}); the timeline goes \
+                         on from {counted:?}",
+                        self.capture.element,
+                        self.last_stamp.unwrap_or_default()
+                    );
+                }
+                if self.first_pts.is_none() || behind {
+                    let counted = i64::try_from(counted.nanos()).unwrap_or(i64::MAX);
+                    self.first_pts = Some(stamp.saturating_sub(counted));
+                }
+                self.last_stamp = Some(stamp);
+                let pts = self.relative(stamp);
+                self.counted_from = (pts + at(frames), self.frames + frames);
+                pts
+            }
+            None => counted,
+        };
+        self.frames += frames;
+        (pts, at(frames))
+    }
+}
+
+/// The presentation timestamp PipeWire put in a buffer's `spa_meta_header`,
+/// in nanoseconds since an epoch of its own; `None` when there is no header
+/// or it says none (-1).
+///
+/// # Safety
+///
+/// `spa_buffer` must be null or a buffer of a dequeued, mapped `pw_buffer`.
+unsafe fn header_pts(spa_buffer: *const pw::spa::sys::spa_buffer) -> Option<i64> {
+    if spa_buffer.is_null() {
+        return None;
+    }
+    // SAFETY: non-null, and the caller guarantees what it points at.
+    let buffer = unsafe { &*spa_buffer };
+    if buffer.metas.is_null() {
+        return None;
+    }
+    for i in 0..buffer.n_metas as usize {
+        // SAFETY: `metas` holds `n_metas` entries.
+        let meta = unsafe { &*buffer.metas.add(i) };
+        if meta.type_ == pw::spa::sys::SPA_META_Header && !meta.data.is_null() {
+            // SAFETY: a header meta's data is a `spa_meta_header`.
+            let pts = unsafe { (*(meta.data as *const pw::spa::sys::spa_meta_header)).pts };
+            return (pts >= 0).then_some(pts);
+        }
+    }
+    None
+}
+
+/// The valid bytes of a buffer's first data — from the chunk's offset, for
+/// its size; empty for an empty chunk — and the chunk's stride. `None` for a
+/// buffer with no mapped data, a negative stride, or a chunk that says it
+/// lies outside its own mapping.
+///
+/// # Safety
+///
+/// `spa_buffer` must be null or a buffer of a dequeued, mapped `pw_buffer`;
+/// the slice lives as long as that buffer stays dequeued.
+unsafe fn mapped_data<'a>(
+    spa_buffer: *const pw::spa::sys::spa_buffer,
+) -> Option<(&'a [u8], usize)> {
+    if spa_buffer.is_null() {
+        return None;
+    }
+    // SAFETY: non-null, and the caller guarantees what it points at.
+    let buffer = unsafe { &*spa_buffer };
+    if buffer.n_datas == 0 || buffer.datas.is_null() {
+        return None;
+    }
+    // SAFETY: `datas` holds `n_datas` (≥ 1) entries.
+    let data = unsafe { &*buffer.datas };
+    if data.chunk.is_null() || data.data.is_null() {
+        return None;
+    }
+    // SAFETY: non-null; PipeWire keeps the chunk with its data.
+    let chunk = unsafe { &*data.chunk };
+    let stride = usize::try_from(chunk.stride).ok()?;
+    let (offset, size) = (chunk.offset as usize, chunk.size as usize);
+    // SAFETY: MAP_BUFFERS mapped `maxsize` bytes at `data`.
+    let mapping =
+        unsafe { std::slice::from_raw_parts(data.data as *const u8, data.maxsize as usize) };
+    let valid = mapping.get(offset..offset.checked_add(size)?)?;
+    Some((valid, stride))
+}
+
+/// The bytes a buffer's chunk says it holds, when the chunk can be read and
+/// the size fits the data's mapping: what a buffer that [`mapped_data`]
+/// cannot read still says about the time it covered.
+///
+/// # Safety
+///
+/// As [`mapped_data`].
+unsafe fn stated_size(spa_buffer: *const pw::spa::sys::spa_buffer) -> Option<usize> {
+    if spa_buffer.is_null() {
+        return None;
+    }
+    // SAFETY: non-null, and the caller guarantees what it points at.
+    let buffer = unsafe { &*spa_buffer };
+    if buffer.n_datas == 0 || buffer.datas.is_null() {
+        return None;
+    }
+    // SAFETY: `datas` holds `n_datas` (≥ 1) entries.
+    let data = unsafe { &*buffer.datas };
+    if data.chunk.is_null() {
+        return None;
+    }
+    // SAFETY: non-null; PipeWire keeps the chunk with its data.
+    let size = unsafe { (*data.chunk).size };
+    (size <= data.maxsize).then_some(size as usize)
+}
+
 /// PipeWire audio/video capture source.
 pub struct PipeWireSrc {
     /// Receiver for captured buffers.
@@ -411,67 +740,14 @@ impl PipeWireSrc {
     ///
     /// # Arguments
     ///
-    /// * `target` - The capture target (camera, screen, etc.).
+    /// * `target` - The capture target: a camera's node, or the default one.
     ///
-    /// **Not verified against a device.** The stream offers PipeWire no video
-    /// format and the buffers carry no geometry; an audio stream that offered
-    /// none was never linked, and the same may hold here.
+    /// The stream offers what a camera sends raw — YUY2 and UYVY, then packed
+    /// RGB (MJPG is compressed, and not offered) — and each frame leaves
+    /// packed, in the format and size PipeWire granted, with PTS from the
+    /// buffer's own timestamp and, at a fixed rate, a duration (#444).
     pub fn video(target: PipeWireTarget) -> Result<Self> {
         Self::new(target, None)
-    }
-
-    /// Create a screen capture source.
-    ///
-    /// This will request permission via the XDG portal on Wayland.
-    #[cfg(feature = "screen-capture")]
-    pub async fn screen_capture() -> Result<Self> {
-        // Use ashpd to request screen capture permission
-        use ashpd::desktop::screencast::{
-            CursorMode, Screencast, SelectSourcesOptions, SourceType, StartCastOptions,
-        };
-        use ashpd::desktop::{CreateSessionOptions, PersistMode};
-
-        let proxy = Screencast::new()
-            .await
-            .map_err(|e| DeviceError::PipeWire(e.to_string()))?;
-
-        let session = proxy
-            .create_session(CreateSessionOptions::default())
-            .await
-            .map_err(|e| DeviceError::PipeWire(e.to_string()))?;
-
-        proxy
-            .select_sources(
-                &session,
-                SelectSourcesOptions::default()
-                    .set_cursor_mode(CursorMode::EMBEDDED)
-                    .set_sources(SourceType::MONITOR | SourceType::WINDOW)
-                    .set_multiple(true)
-                    .set_persist_mode(PersistMode::DoNot),
-            )
-            .await
-            .map_err(|e| DeviceError::PipeWire(e.to_string()))?;
-
-        let response = proxy
-            .start(&session, None, StartCastOptions::default())
-            .await
-            .map_err(|e| DeviceError::PipeWire(e.to_string()))?
-            .response()
-            .map_err(|_| DeviceError::PortalDenied)?;
-
-        let streams = response.streams();
-        if streams.is_empty() {
-            return Err(DeviceError::PortalDenied.into());
-        }
-
-        let node_id = streams[0].pipe_wire_node_id();
-        Self::new_with_node_id(node_id)
-    }
-
-    /// Create a source for a specific PipeWire node ID.
-    #[cfg(feature = "screen-capture")]
-    fn new_with_node_id(node_id: u32) -> Result<Self> {
-        Self::new(PipeWireTarget::Camera(format!("node:{}", node_id)), None)
     }
 
     /// Internal constructor.
@@ -493,7 +769,13 @@ impl PipeWireSrc {
             OutputArena::new(defaults::SOURCE_SLOT_COUNT).grow_to_fit(),
         ));
         let capture_dropped = Arc::new(AtomicU64::new(0));
-        let capture = Capture::new(output.clone(), buffer_tx, capture_dropped.clone(), format);
+        let capture = Capture::new(
+            "pipewiresrc",
+            output.clone(),
+            buffer_tx,
+            capture_dropped.clone(),
+            format,
+        );
 
         let target_clone = target.clone();
         let thread = thread::spawn(move || {
@@ -589,47 +871,28 @@ impl PipeWireSrc {
         };
 
         let _listener = stream
-            .add_local_listener_with_user_data(())
-            .process(move |stream, _| {
-                // Get buffer from stream
-                if let Some(mut pw_buffer) = stream.dequeue_buffer()
-                    && let Some(data) = pw_buffer.datas_mut().first_mut()
-                {
-                    let chunk = data.chunk();
-                    let size = chunk.size() as usize;
-                    // Where the valid bytes begin in the mapping: not always
-                    // its start.
-                    let offset = chunk.offset() as usize;
-                    if size > 0
-                        && let Some(slice) = data.data()
-                    {
-                        match slice.get(offset..offset.saturating_add(size)) {
-                            Some(bytes) => capture.take(bytes),
-                            // A chunk that says it lies outside its own
-                            // mapping: nothing to copy, and it is counted.
-                            None => capture.drop_one(),
-                        }
-                    }
-                }
-            })
+            .add_local_listener_with_user_data(CaptureState::new(capture))
+            .param_changed(|_stream, state, id, param| state.param_changed(id, param))
+            .process(|stream, state| state.process(stream))
             .register();
 
-        // An audio stream says what it wants: with no format offered there is
+        // Each stream says what it takes: with no format offered there is
         // nothing to negotiate, the stream is never linked and no buffer ever
-        // arrives. Video offers none and takes what the node sends.
-        let pod = match format.as_ref().map(playback::format_pod) {
-            Some(Ok(pod)) => Some(pod),
-            Some(Err(e)) => {
+        // arrives. An audio stream asks for its one format, which PipeWire
+        // converts to; a video stream offers what a camera sends raw (#444).
+        let pod = match format.as_ref() {
+            Some(format) => playback::format_pod(format),
+            None => video_format::enum_format_pod(&video_format::CAMERA_FORMATS),
+        };
+        let pod = match pod {
+            Ok(pod) => pod,
+            Err(e) => {
                 tracing::error!("pipewire capture: {e}");
                 return;
             }
-            None => None,
         };
-        let mut params: Vec<&pw::spa::pod::Pod> = pod
-            .as_deref()
-            .and_then(pw::spa::pod::Pod::from_bytes)
-            .into_iter()
-            .collect();
+        let mut params: Vec<&pw::spa::pod::Pod> =
+            pw::spa::pod::Pod::from_bytes(&pod).into_iter().collect();
 
         if let Err(e) = stream.connect(
             pw::spa::utils::Direction::Input,
@@ -723,6 +986,7 @@ mod tests {
     fn capture(queue: usize) -> (Capture, tokio_mpsc::Receiver<Buffer>) {
         let (tx, rx) = tokio_mpsc::channel(queue);
         let capture = Capture::new(
+            "test",
             Arc::new(Mutex::new(OutputArena::new(4).grow_to_fit())),
             tx,
             Arc::new(AtomicU64::new(0)),
@@ -750,6 +1014,243 @@ mod tests {
         assert!(frame.memory().ipc_ref().is_some(), "a slot of the arena");
     }
 
+    /// Unstamped audio is timed by the samples before it.
+    #[test]
+    fn audio_with_no_timestamps_is_timed_by_its_samples() {
+        let (capture, _rx) = capture(4);
+        let mut state = CaptureState::new(capture);
+        // 480 frames at 48 kHz are 10 ms each.
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000),
+            (ClockTime::ZERO, ClockTime::from_millis(10))
+        );
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000).0,
+            ClockTime::from_millis(10)
+        );
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000).0,
+            ClockTime::from_millis(20)
+        );
+    }
+
+    /// #444 review: stamps that have drifted from the nominal rate, then
+    /// stop, are counted on from the end of the last stamped buffer, not
+    /// from the sample count, which would step back.
+    #[test]
+    fn audio_that_loses_its_stamps_goes_on_from_the_last_one() {
+        let (capture, _rx) = capture(4);
+        let mut state = CaptureState::new(capture);
+        let base = 3_000_000_000_i64;
+        assert_eq!(
+            state.audio_timing(Some(base), 480, 48_000).0,
+            ClockTime::ZERO
+        );
+        // The device runs slow: 10.5 ms between buffers of 10 ms.
+        assert_eq!(
+            state.audio_timing(Some(base + 10_500_000), 480, 48_000).0,
+            ClockTime::from_micros(10_500)
+        );
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000).0,
+            ClockTime::from_micros(20_500)
+        );
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000).0,
+            ClockTime::from_micros(30_500)
+        );
+    }
+
+    /// #444 review: a stamp behind the last one is PipeWire's clock
+    /// starting over, and the timeline goes on instead of going back.
+    #[test]
+    fn a_stamp_that_goes_backwards_does_not_take_the_timeline_back() {
+        let (capture, _rx) = capture(4);
+        let mut state = CaptureState::new(capture);
+        let base = 9_000_000_000_i64;
+        assert_eq!(
+            state.audio_timing(Some(base), 480, 48_000).0,
+            ClockTime::ZERO
+        );
+        assert_eq!(
+            state.audio_timing(Some(base + 10_000_000), 480, 48_000).0,
+            ClockTime::from_millis(10)
+        );
+        let reset = 1_000_000_i64;
+        assert_eq!(
+            state.audio_timing(Some(reset), 480, 48_000).0,
+            ClockTime::from_millis(20)
+        );
+        assert_eq!(
+            state.audio_timing(Some(reset + 10_000_000), 480, 48_000).0,
+            ClockTime::from_millis(30)
+        );
+    }
+
+    /// A raw PipeWire buffer of one data block holding `size` bytes, its
+    /// memory mapped (`Some`) or not (`None`).
+    struct RawBuffer {
+        _chunk: Box<pw::spa::sys::spa_chunk>,
+        _data: Box<pw::spa::sys::spa_data>,
+        _spa: Box<pw::spa::sys::spa_buffer>,
+        pw: pw::sys::pw_buffer,
+        _bytes: Option<Vec<u8>>,
+    }
+
+    fn raw_buffer(size: u32, mapped: bool) -> RawBuffer {
+        // SAFETY: plain C structs, for which all zeroes is a valid value.
+        let mut chunk: Box<pw::spa::sys::spa_chunk> = Box::new(unsafe { std::mem::zeroed() });
+        chunk.size = size;
+        let mut bytes = mapped.then(|| vec![0u8; size as usize]);
+        // SAFETY: as above.
+        let mut data: Box<pw::spa::sys::spa_data> = Box::new(unsafe { std::mem::zeroed() });
+        data.maxsize = size;
+        data.chunk = &mut *chunk;
+        if let Some(bytes) = &mut bytes {
+            data.data = bytes.as_mut_ptr().cast();
+        }
+        // SAFETY: as above.
+        let mut spa: Box<pw::spa::sys::spa_buffer> = Box::new(unsafe { std::mem::zeroed() });
+        spa.n_datas = 1;
+        spa.datas = &mut *data;
+        // SAFETY: as above.
+        let mut pw: pw::sys::pw_buffer = unsafe { std::mem::zeroed() };
+        pw.buffer = &mut *spa;
+        RawBuffer {
+            _chunk: chunk,
+            _data: data,
+            _spa: spa,
+            pw,
+            _bytes: bytes,
+        }
+    }
+
+    /// #444 review: an audio buffer dropped because the queue to `produce`
+    /// is full leaves a gap where it was: the buffer after it is timed by
+    /// the samples of both.
+    #[test]
+    fn an_audio_buffer_with_nowhere_to_go_leaves_a_gap() {
+        let format = AudioFormat::new(48_000, 2, SampleFormat::S16Le);
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let capture = Capture::new(
+            "test",
+            Arc::new(Mutex::new(OutputArena::new(4).grow_to_fit())),
+            tx,
+            dropped.clone(),
+            Some(format),
+        );
+        let mut state = CaptureState::new(capture);
+        // 480 frames of four bytes: 10 ms each.
+        let buffers: Vec<_> = (0..3).map(|_| raw_buffer(1920, true)).collect();
+        // SAFETY: each buffer is built whole above and outlives the call.
+        unsafe {
+            state.take(&buffers[0].pw);
+            // The queue holds one: this one has nowhere to go.
+            state.take(&buffers[1].pw);
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        let first = rx.try_recv().expect("the first buffer");
+        // SAFETY: as above.
+        unsafe { state.take(&buffers[2].pw) };
+        let next = rx.try_recv().expect("the buffer after the drop");
+        assert_eq!(first.metadata().pts, ClockTime::ZERO);
+        assert_eq!(next.metadata().pts, ClockTime::from_millis(20));
+    }
+
+    /// #444 review: an audio buffer whose memory cannot be read is dropped,
+    /// and the samples it covered still count, so the buffer after it is
+    /// timed where it belongs.
+    #[test]
+    fn an_unreadable_audio_buffer_is_a_gap_not_a_shift() {
+        let format = AudioFormat::new(48_000, 2, SampleFormat::S16Le);
+        let (tx, mut rx) = tokio_mpsc::channel(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let capture = Capture::new(
+            "test",
+            Arc::new(Mutex::new(OutputArena::new(4).grow_to_fit())),
+            tx,
+            dropped.clone(),
+            Some(format),
+        );
+        let mut state = CaptureState::new(capture);
+        // 480 frames of four bytes: 10 ms each.
+        let read = raw_buffer(1920, true);
+        let unreadable = raw_buffer(1920, false);
+        let after = raw_buffer(1920, true);
+        // SAFETY: each buffer is built whole above and outlives the call.
+        unsafe {
+            state.take(&read.pw);
+            state.take(&unreadable.pw);
+            state.take(&after.pw);
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        let first = rx.try_recv().expect("the first buffer");
+        let next = rx.try_recv().expect("the buffer after the drop");
+        assert_eq!(first.metadata().pts, ClockTime::ZERO);
+        assert_eq!(next.metadata().pts, ClockTime::from_millis(20));
+    }
+
+    /// #444 review: a stream whose stamps appear only after some buffers
+    /// keeps one timeline: the first stamp is placed where the samples
+    /// counted before it end.
+    #[test]
+    fn a_stamp_that_appears_late_continues_the_counted_timeline() {
+        let (capture, _rx) = capture(4);
+        let mut state = CaptureState::new(capture);
+        assert_eq!(state.audio_timing(None, 480, 48_000).0, ClockTime::ZERO);
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000).0,
+            ClockTime::from_millis(10)
+        );
+        let base = 7_000_000_000_i64;
+        assert_eq!(
+            state.audio_timing(Some(base), 480, 48_000).0,
+            ClockTime::from_millis(20)
+        );
+        assert_eq!(
+            state.audio_timing(Some(base + 10_000_000), 480, 48_000).0,
+            ClockTime::from_millis(30)
+        );
+        // And losing them again carries on by the samples.
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000).0,
+            ClockTime::from_millis(40)
+        );
+    }
+
+    #[test]
+    fn a_stamped_buffer_is_timed_from_the_first_stamp() {
+        let (capture, _rx) = capture(4);
+        let mut state = CaptureState::new(capture);
+        let base = 5_000_000_000_i64;
+        assert_eq!(
+            state.audio_timing(Some(base), 480, 48_000).0,
+            ClockTime::ZERO
+        );
+        assert_eq!(
+            state.audio_timing(Some(base + 20_000_000), 480, 48_000).0,
+            ClockTime::from_millis(20)
+        );
+        assert_eq!(
+            state.video_pts(Some(base + 40_000_000)),
+            ClockTime::from_millis(40)
+        );
+    }
+
+    #[test]
+    fn an_audio_buffer_carries_its_timing() {
+        let (capture, mut rx) = capture(4);
+        capture.take(
+            &[0; 8],
+            ClockTime::from_millis(30),
+            ClockTime::from_millis(10),
+        );
+        let buffer = rx.try_recv().expect("queued");
+        assert_eq!(buffer.metadata().pts, ClockTime::from_millis(30));
+        assert_eq!(buffer.metadata().duration, ClockTime::from_millis(10));
+    }
+
     #[test]
     fn a_frame_shorter_than_its_grant_is_dropped_and_counted() {
         use crate::format::{Framerate, PixelFormat};
@@ -764,7 +1265,7 @@ mod tests {
     #[test]
     fn a_captured_pipewire_buffer_is_a_slot_holding_its_bytes() {
         let (capture, mut rx) = capture(4);
-        capture.take(&[1, 2, 3, 4, 5]);
+        capture.take(&[1, 2, 3, 4, 5], ClockTime::ZERO, ClockTime::ZERO);
         let buffer = rx.try_recv().expect("queued");
         assert_eq!(buffer.as_bytes(), &[1, 2, 3, 4, 5]);
         assert!(
@@ -779,7 +1280,7 @@ mod tests {
         let (mut capture, mut rx) = capture(4);
         let format = AudioFormat::new(44_100, 1, SampleFormat::F32Le);
         capture.format = Some(format);
-        capture.take(&[0; 8]);
+        capture.take(&[0; 8], ClockTime::ZERO, ClockTime::ZERO);
         let buffer = rx.try_recv().expect("queued");
         assert_eq!(
             buffer.metadata().format,
@@ -792,14 +1293,14 @@ mod tests {
         // The capture thread starts with the element, so a buffer can arrive
         // before the executor's budget does.
         let (capture, mut rx) = capture(16);
-        capture.take(&[1; 8]);
+        capture.take(&[1; 8], ClockTime::ZERO, ClockTime::ZERO);
         let early = rx.try_recv().expect("queued");
         budget_for(&capture.output, OutputBudget::new(2, 1), 3);
         // Budget 2 + queue 3 + margin 1: six buffers held at once, where the
         // arena built without a budget had four slots; and it still grows.
         let held: Vec<Buffer> = (0..6)
             .map(|n| {
-                capture.take(&[n; 64]);
+                capture.take(&[n; 64], ClockTime::ZERO, ClockTime::ZERO);
                 rx.try_recv()
                     .expect("a slot for every buffer the budget covers")
             })
@@ -811,7 +1312,7 @@ mod tests {
             "the old arena outlives its buffers"
         );
         drop(held);
-        capture.take(&[9; 4096]);
+        capture.take(&[9; 4096], ClockTime::ZERO, ClockTime::ZERO);
         assert_eq!(rx.try_recv().expect("grown").len(), 4096);
     }
 
@@ -820,8 +1321,8 @@ mod tests {
         // The old path copied into a slot sized for a 1080p RGB frame and
         // indexed past it for anything larger.
         let (capture, mut rx) = capture(4);
-        capture.take(&[7; 16]);
-        capture.take(&[9; 4096]);
+        capture.take(&[7; 16], ClockTime::ZERO, ClockTime::ZERO);
+        capture.take(&[9; 4096], ClockTime::ZERO, ClockTime::ZERO);
         assert_eq!(rx.try_recv().expect("first").as_bytes(), &[7; 16]);
         assert_eq!(rx.try_recv().expect("second").as_bytes(), &[9; 4096][..]);
     }
@@ -831,19 +1332,19 @@ mod tests {
         // Queue of one: the second has no room. Then nobody reads, and with
         // the arena's slots all held the rest find none.
         let (capture, mut rx) = capture(1);
-        capture.take(&[1; 8]);
-        capture.take(&[2; 8]);
+        capture.take(&[1; 8], ClockTime::ZERO, ClockTime::ZERO);
+        capture.take(&[2; 8], ClockTime::ZERO, ClockTime::ZERO);
         assert_eq!(capture.dropped.load(Ordering::Relaxed), 1);
         let held: Vec<Buffer> = std::iter::from_fn(|| {
             let buffer = rx.try_recv().ok()?;
-            capture.take(&[3; 8]);
+            capture.take(&[3; 8], ClockTime::ZERO, ClockTime::ZERO);
             Some(buffer)
         })
         .collect();
         assert!(held.len() <= 4, "no more buffers than the arena has slots");
         let before = capture.dropped.load(Ordering::Relaxed);
-        capture.take(&[4; 8]);
-        capture.take(&[4; 8]);
+        capture.take(&[4; 8], ClockTime::ZERO, ClockTime::ZERO);
+        capture.take(&[4; 8], ClockTime::ZERO, ClockTime::ZERO);
         assert!(capture.dropped.load(Ordering::Relaxed) > before);
         drop(held);
     }
