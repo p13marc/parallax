@@ -293,6 +293,39 @@ or flushed, and its sinks hear `Aborted`, as a sink in a task does.
   not as the "sign in" refusal the cookie-less request then got. A bad
   `--cookies` path is a usage error.
 
+### Added: a playout delay for live streams (#347)
+
+`ExecutorConfig::with_playout_delay(d)` holds a reserve. The sink that fixes
+the running-time origin holds its first buffer for `d` before it does, at
+start-up and after every flushing seek. That sink is the clock master
+(`AlsaSink` or `PipeWireSink`) or, with none, the first paced sink to get a
+buffer. Every other paced sink waits for it. What arrives meanwhile waits in
+the links and in the source. A live source at its edge delivers each buffer
+about when it is due, so before this whatever the network delayed was late
+and was dropped.
+
+- `SyncBase::set_playout_delay`, `SyncBase::playout_delay` and
+  `SyncHandle::playout_delay` carry it. `AnchorGate::settle` applies it, so a
+  sink that uses the gate needs no code of its own. Time spent paused does
+  not count, and a seek during the hold supersedes the buffer. A buffer that
+  arrives after a seek was dispatched, but before its flush reaches the
+  sink, is pre-seek data: it is not held, and the delay is held again by the
+  generation the seek opens.
+- A slave sink's wait for the master grows by the delay, because the master
+  holds before it anchors. It does not grow while a seek is in flight, and
+  time paused does not count towards it, as it does not count towards the
+  hold: a pause during the hold used to let a slave fix an origin of its
+  own.
+- An audio sink that neither provides the clock nor paces itself plays on
+  arrival, early by the delay next to a paced video sink. `AlsaSink` and
+  `PipeWireSink` do both, so they hold it.
+- `parallax-player --low-latency` holds a live stream for one second.
+- **Breaking:** the plugin ABI is 23 (`PARALLAX_ABI_VERSION`). `SyncBase`
+  gained a field, and a plugin reads the `Arc<SyncBase>` that `set_clock`
+  hands it, so a plugin built for 22 is refused at load. `ExecutorConfig`
+  gained the public field `playout_delay`: a struct literal of it needs the
+  field, or `..ExecutorConfig::default()`.
+
 ### Added: Twitch clips
 
 - **Player**: `clips.twitch.tv/<slug>` and `twitch.tv/<channel>/clip/<slug>`

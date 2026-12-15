@@ -60,6 +60,31 @@
 //!   at all and every sink is first-come — which is exactly the old
 //!   `PtsPacer` behaviour, except now it is shared rather than private.
 //!
+//! # A playout delay
+//!
+//! The origin of a generation can be fixed later than its first buffer
+//! arrives ([`SyncBase::set_playout_delay`], set from
+//! [`ExecutorConfig::with_playout_delay`](crate::pipeline::ExecutorConfig::with_playout_delay)).
+//! [`AnchorGate::settle`] holds the sink that is to fix it for that long
+//! before answering [`Anchor::Yours`]. That is the master, whose device has
+//! not started on the generation yet, or the first sink there when the graph
+//! has none. A slave waiting for the master waits the delay longer. Every
+//! paced sink holds its first buffer meanwhile, and what arrives behind it
+//! waits in the links and in the source. A live source at its edge delivers
+//! data about when it is due, and that store is the reserve that lets a
+//! frame the network delays still be on time.
+//!
+//! A buffer handled while a seek is in flight is not held. That is the
+//! window between the seek's dispatch and the flush that opens its generation
+//! at this sink. Such a buffer is pre-seek data the flush has not shed yet,
+//! and the reserve belongs to the generation the seek opens. Holding it
+//! would add a delay to the seek and then play what the seek abandoned.
+//!
+//! The origin itself is not moved. Moving it later would have the running
+//! time sit before zero for the length of the delay, which [`ClockTime`]
+//! cannot say: a frame due at zero would read as due, and [`StallWatch`]
+//! would take the motionless running time for a stopped clock.
+//!
 //! # Scope: one origin per pipeline
 //!
 //! The base is pipeline-wide, as GStreamer's `base_time` is. A flushing seek
@@ -150,6 +175,9 @@ pub struct SyncBase {
     /// `None` means nobody is coming, so a slave anchors immediately instead
     /// of burning [`ANCHOR_GRACE`] first.
     master: Option<usize>,
+    /// How long the sink that fixes a generation's origin holds its first
+    /// buffer first, in nanoseconds ([`Self::set_playout_delay`]).
+    playout_delay_ns: AtomicU64,
     state: Mutex<AnchorState>,
 }
 
@@ -168,12 +196,29 @@ impl SyncBase {
             paused: AtomicBool::new(false),
             flush_epoch: AtomicU64::new(0),
             master,
+            playout_delay_ns: AtomicU64::new(0),
             state: Mutex::new(AnchorState {
                 generation: INITIAL_GENERATION,
                 anchored: false,
                 master_claimed: false,
             }),
         }
+    }
+
+    /// Fix the origin of every generation from now on `delay` after its
+    /// first buffer reaches the sink that fixes it: every paced sink holds
+    /// its first buffer of a generation that long (see the
+    /// [module docs](self)). An origin already fixed stays where it is.
+    pub fn set_playout_delay(&self, delay: Duration) {
+        let nanos = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+        self.playout_delay_ns.store(nanos, Ordering::Release);
+    }
+
+    /// How long the sink that fixes a generation's origin holds its first
+    /// buffer before it does.
+    #[inline]
+    pub fn playout_delay(&self) -> Duration {
+        Duration::from_nanos(self.playout_delay_ns.load(Ordering::Acquire))
     }
 
     /// Record whether the pipeline is deliberately paused.
@@ -387,6 +432,12 @@ impl SyncHandle {
     /// [`SyncBase::anchor`].
     pub fn anchor(&self, generation: u64, now: ClockTime, rt: ClockTime) -> bool {
         self.base.anchor(generation, now, rt, self.role)
+    }
+
+    /// See [`SyncBase::playout_delay`].
+    #[inline]
+    pub fn playout_delay(&self) -> Duration {
+        self.base.playout_delay()
     }
 }
 
@@ -680,12 +731,19 @@ pub enum Anchor {
 ///   what a video-only pipeline wants and what the old private per-sink
 ///   anchor already did;
 /// - otherwise wait for the master, but only for `grace`: a stalled or
-///   absent audio branch must not freeze the picture.
+///   absent audio branch must not freeze the picture;
+/// - with a [playout delay](SyncBase::set_playout_delay), whoever is to
+///   anchor holds that long first, and a slave waits that much longer for
+///   the master. With no master, a sink that arrives during another's hold
+///   plays as soon as that one anchors.
 #[derive(Debug)]
 pub struct AnchorGate {
     generation: u64,
     grace: Duration,
-    waiting_since: Option<std::time::Instant>,
+    /// How long this sink has waited for the master's anchor in this
+    /// generation, time paused not counted: the master's hold does not count
+    /// it either, so a pause during the hold must not run this wait out.
+    waited: Duration,
     /// The generation this sink has already answered for, so the common path
     /// is an atomic load rather than the anchor's mutex on every buffer.
     claimed: Option<u64>,
@@ -696,7 +754,7 @@ impl Default for AnchorGate {
         Self {
             generation: INITIAL_GENERATION,
             grace: ANCHOR_GRACE,
-            waiting_since: None,
+            waited: Duration::ZERO,
             claimed: None,
         }
     }
@@ -729,7 +787,7 @@ impl AnchorGate {
     /// A flush opened a new generation, named in band by `FlushStop`.
     pub fn open(&mut self, generation: u64) {
         self.generation = generation;
-        self.waiting_since = None;
+        self.waited = Duration::ZERO;
         self.claimed = None;
     }
 
@@ -751,13 +809,32 @@ impl AnchorGate {
         if self.claimed == Some(self.generation) {
             return Anchor::Ready;
         }
+        // A seek is on its way that this gate has not opened the generation
+        // of: the buffer is pre-seek data the flush has not shed yet, or the
+        // stream going on after a seek someone declined. Either way the
+        // playout delay is the next generation's to hold, not this buffer's
+        // — holding it would add a delay to the seek and then play audio the
+        // seek abandoned. Not a reason to drop it: see above.
+        let seek_in_flight = sync.flush_epoch() > self.generation;
         if sync.is_master() || !sync.has_master() {
             self.claimed = Some(self.generation);
-            return Anchor::Yours;
+            if seek_in_flight {
+                return Anchor::Yours;
+            }
+            return self.hold(sync, entered_at).await;
         }
-        let started = *self
-            .waiting_since
-            .get_or_insert_with(std::time::Instant::now);
+        // The master holds the playout delay before it anchors, unless a
+        // seek is in flight, when it does not. Time paused is not counted,
+        // as the master's hold does not count it: a pause longer than the
+        // grace during the hold would otherwise have this sink give up on
+        // the master and fix an origin of its own, which the master's would
+        // then override.
+        let grace = if seek_in_flight {
+            self.grace
+        } else {
+            self.grace.saturating_add(sync.playout_delay())
+        };
+        let mut last = tokio::time::Instant::now();
         loop {
             // Not claimed: the master may still override, and re-reading is
             // how this sink notices when it does.
@@ -767,17 +844,62 @@ impl AnchorGate {
             if sync.flush_epoch() > entered_at {
                 return Anchor::Superseded;
             }
-            if started.elapsed() >= self.grace {
+            if self.waited >= grace {
                 tracing::debug!(
-                    "sync: no anchor for generation {} after {:?}; anchoring this branch itself",
+                    "sync: no anchor for generation {} after {grace:?}; anchoring this branch itself",
                     self.generation,
-                    self.grace
                 );
                 self.claimed = Some(self.generation);
                 return Anchor::Yours;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
+            let now = tokio::time::Instant::now();
+            if !sync.is_paused() {
+                self.waited = self.waited.saturating_add(now - last);
+            }
+            last = now;
         }
+    }
+
+    /// Hold the buffer that is to fix the origin for the playout delay, then
+    /// answer: [`Anchor::Yours`], or [`Anchor::Ready`] if another sink fixed
+    /// it meanwhile, or [`Anchor::Superseded`] if a flushing seek arrived.
+    /// Time spent paused is not counted: a pause is not a reserve filling.
+    async fn hold(&mut self, sync: &SyncHandle, entered_at: u64) -> Anchor {
+        let delay = sync.playout_delay();
+        if delay.is_zero() {
+            return Anchor::Yours;
+        }
+        let mut left = delay;
+        let mut last = tokio::time::Instant::now();
+        while !left.is_zero() {
+            if sync.flush_epoch() > entered_at {
+                // Answered for nothing: the next buffer starts over.
+                self.claimed = None;
+                return Anchor::Superseded;
+            }
+            // With no master, every sink that arrives before the origin is
+            // fixed holds. The first to finish fixes it, and the others play
+            // from then on, not from the end of their own hold: a sink that
+            // arrived later would start that much late.
+            if !sync.is_master() && sync.is_anchored(self.generation) {
+                return Anchor::Ready;
+            }
+            tokio::time::sleep(left.min(Duration::from_millis(10))).await;
+            let now = tokio::time::Instant::now();
+            if !sync.is_paused() {
+                left = left.saturating_sub(now - last);
+            }
+            last = now;
+        }
+        if sync.flush_epoch() > entered_at {
+            self.claimed = None;
+            return Anchor::Superseded;
+        }
+        if !sync.is_master() && sync.is_anchored(self.generation) {
+            return Anchor::Ready;
+        }
+        Anchor::Yours
     }
 }
 
@@ -844,6 +966,203 @@ mod tests {
 
     fn t(secs: u64) -> ClockTime {
         ClockTime::from_secs(secs)
+    }
+
+    fn delayed(master: Option<usize>, delay: Duration) -> Arc<SyncBase> {
+        let base = Arc::new(SyncBase::new(ClockTime::ZERO, master));
+        base.set_playout_delay(delay);
+        base
+    }
+
+    /// The sink that fixes the origin holds its first buffer for the playout
+    /// delay before it does; with no delay it answers at once (#347).
+    #[tokio::test(start_paused = true)]
+    async fn the_sink_that_anchors_holds_the_playout_delay_first() {
+        for master in [Some(0), None] {
+            let base = delayed(master, Duration::from_millis(500));
+            let sync = SyncHandle::new(Arc::clone(&base), base.role_for(0));
+            let mut gate = AnchorGate::default();
+            let started = tokio::time::Instant::now();
+            assert_eq!(gate.settle(&sync, 0).await, Anchor::Yours);
+            assert_eq!(started.elapsed(), Duration::from_millis(500), "{master:?}");
+            // Answered for: the next buffer of the generation passes.
+            assert_eq!(gate.settle(&sync, 0).await, Anchor::Ready);
+        }
+        let base = delayed(Some(0), Duration::ZERO);
+        let sync = SyncHandle::new(base, SyncRole::Master);
+        let started = tokio::time::Instant::now();
+        assert_eq!(AnchorGate::default().settle(&sync, 0).await, Anchor::Yours);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// With no master, a second sink that arrives during the first one's
+    /// hold plays as soon as the first fixes the origin, not at the end of
+    /// a hold of its own, which would start it late by however much later
+    /// it arrived.
+    #[tokio::test(start_paused = true)]
+    async fn with_no_master_a_later_sink_plays_when_the_first_anchors() {
+        let base = delayed(None, Duration::from_millis(500));
+        let first = SyncHandle::new(Arc::clone(&base), base.role_for(0));
+        let second = SyncHandle::new(Arc::clone(&base), base.role_for(1));
+        let anchoring = tokio::spawn(async move {
+            let mut gate = AnchorGate::default();
+            assert_eq!(gate.settle(&first, 0).await, Anchor::Yours);
+            first.anchor(gate.generation(), t(1), ClockTime::ZERO);
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = tokio::time::Instant::now();
+        let mut gate = AnchorGate::default();
+        assert_eq!(gate.settle(&second, 0).await, Anchor::Ready);
+        let held = started.elapsed();
+        assert!(
+            held >= Duration::from_millis(350) && held <= Duration::from_millis(360),
+            "held {held:?}: the first anchored 350 ms after the second arrived"
+        );
+        anchoring.await.unwrap();
+        // A sink that arrives after the origin is fixed does not hold.
+        let third = SyncHandle::new(Arc::clone(&base), base.role_for(2));
+        let started = tokio::time::Instant::now();
+        assert_eq!(AnchorGate::default().settle(&third, 0).await, Anchor::Ready);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// A pause is not a reserve filling: time spent paused is not counted.
+    #[tokio::test(start_paused = true)]
+    async fn time_paused_does_not_count_towards_the_playout_delay() {
+        let base = delayed(Some(0), Duration::from_millis(500));
+        base.set_paused(true);
+        let unpause = Arc::clone(&base);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            unpause.set_paused(false);
+        });
+        let sync = SyncHandle::new(base, SyncRole::Master);
+        let started = tokio::time::Instant::now();
+        assert_eq!(AnchorGate::default().settle(&sync, 0).await, Anchor::Yours);
+        let held = started.elapsed();
+        assert!(
+            held >= Duration::from_millis(2_500) && held < Duration::from_millis(2_550),
+            "held {held:?}"
+        );
+    }
+
+    /// A flushing seek during the hold supersedes the buffer, and the gate
+    /// has answered for nothing: the next buffer holds again.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_during_the_hold_supersedes_the_buffer() {
+        let base = delayed(Some(0), Duration::from_millis(500));
+        let seek = Arc::clone(&base);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            seek.note_flush(16);
+        });
+        let sync = SyncHandle::new(base, SyncRole::Master);
+        let mut gate = AnchorGate::default();
+        assert_eq!(gate.settle(&sync, 0).await, Anchor::Superseded);
+        gate.open(16);
+        let started = tokio::time::Instant::now();
+        assert_eq!(gate.settle(&sync, 16).await, Anchor::Yours);
+        assert_eq!(started.elapsed(), Duration::from_millis(500));
+    }
+
+    /// A buffer that reaches the master after a seek was dispatched and
+    /// before its flush has opened the next generation is pre-seek data, or
+    /// the stream going on after a declined seek. It is not held: the
+    /// delay is the next generation's.
+    #[tokio::test(start_paused = true)]
+    async fn a_buffer_handled_while_a_seek_is_in_flight_is_not_held() {
+        let base = delayed(Some(0), Duration::from_millis(500));
+        let sync = SyncHandle::new(Arc::clone(&base), SyncRole::Master);
+        let mut gate = AnchorGate::default();
+        // The hold of the first generation, superseded by a seek.
+        let seek = Arc::clone(&base);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            seek.note_flush(16);
+        });
+        assert_eq!(gate.settle(&sync, 0).await, Anchor::Superseded);
+        // The next buffer was queued before the flush: answered at once.
+        let started = tokio::time::Instant::now();
+        assert_eq!(gate.settle(&sync, 16).await, Anchor::Yours);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // The flush arrives: the generation it opens holds the delay.
+        gate.open(16);
+        let started = tokio::time::Instant::now();
+        assert_eq!(gate.settle(&sync, 16).await, Anchor::Yours);
+        assert_eq!(started.elapsed(), Duration::from_millis(500));
+    }
+
+    /// A slave whose buffer arrives while a seek is in flight waits only its
+    /// own grace: the master does not hold the delay then.
+    #[tokio::test]
+    async fn a_slave_does_not_wait_out_the_delay_while_a_seek_is_in_flight() {
+        let base = delayed(Some(0), Duration::from_millis(500));
+        base.note_flush(16);
+        let slave = SyncHandle::new(base, SyncRole::Slave);
+        let mut gate = AnchorGate::with_grace(Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        assert_eq!(gate.settle(&slave, 16).await, Anchor::Yours);
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(300),
+            "waited {waited:?}, the grace and the delay"
+        );
+    }
+
+    /// A slave waits for the master for its grace plus the delay, since the
+    /// master holds the delay before it anchors.
+    #[tokio::test]
+    async fn a_slave_waits_the_playout_delay_longer_for_the_master() {
+        let base = delayed(Some(0), Duration::from_millis(150));
+        let master = SyncHandle::new(Arc::clone(&base), SyncRole::Master);
+        let slave = SyncHandle::new(base, SyncRole::Slave);
+        let anchoring = tokio::spawn(async move {
+            let mut gate = AnchorGate::default();
+            assert_eq!(gate.settle(&master, 0).await, Anchor::Yours);
+            master.anchor(gate.generation(), t(1), ClockTime::ZERO);
+        });
+        // A grace shorter than the delay: without the delay added the slave
+        // would give up on the master and anchor itself.
+        let mut gate = AnchorGate::with_grace(Duration::from_millis(50));
+        assert_eq!(gate.settle(&slave, 0).await, Anchor::Ready);
+        anchoring.await.unwrap();
+    }
+
+    /// A pause during the master's hold does not run out a slave's wait for
+    /// it: neither counts time paused. Here the slave's grace and the delay
+    /// make 550 ms, the hold is 500 ms of play around a two-second pause, and
+    /// the slave plays from the master's origin rather than its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_during_the_hold_does_not_make_a_slave_anchor_itself() {
+        let base = delayed(Some(0), Duration::from_millis(500));
+        let master = SyncHandle::new(Arc::clone(&base), SyncRole::Master);
+        let slave = SyncHandle::new(Arc::clone(&base), SyncRole::Slave);
+        let anchoring = tokio::spawn(async move {
+            let mut gate = AnchorGate::default();
+            assert_eq!(gate.settle(&master, 0).await, Anchor::Yours);
+            master.anchor(gate.generation(), t(1), ClockTime::ZERO);
+        });
+        let pause = Arc::clone(&base);
+        let pausing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pause.set_paused(true);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            pause.set_paused(false);
+        });
+        let started = tokio::time::Instant::now();
+        let mut gate = AnchorGate::with_grace(Duration::from_millis(50));
+        assert_eq!(
+            gate.settle(&slave, 0).await,
+            Anchor::Ready,
+            "the slave waited for the master's origin"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(2_500),
+            "the slave stopped waiting at {waited:?}"
+        );
+        anchoring.await.unwrap();
+        pausing.await.unwrap();
     }
 
     #[test]

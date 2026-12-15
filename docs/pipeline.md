@@ -367,6 +367,8 @@ Running time is `clock.now() - base`, where `base` is a **shared, re-anchorable*
 
 The sink whose element provides the selected clock is the **sync master** — an `AlsaSink`, whose device's progress *is* the timeline. On the first in-segment buffer of each flush generation it publishes `base = clock_when_that_sample_is_heard - segment.to_running_time(pts)`; other sinks read it and present at `running_time >= segment.to_running_time(pts)`. A pipeline with no clock provider has no master and the first sink to see data anchors it. A master that never turns up is waited out (`AutoVideoSink::with_anchor_grace`, 250 ms by default) so a stalled audio branch cannot freeze the picture.
 
+A live source at its edge delivers each buffer about when it is due, so whatever the network delays is late and dropped. `ExecutorConfig::with_playout_delay(d)` holds a reserve (#347): the sink that is to fix the origin, the master or the first sink there, holds its first buffer for `d` before it does, at start-up and after every flushing seek, and the other sinks wait for it. What arrives meanwhile waits in the links and the source. Time spent paused does not count. The origin itself is not moved, so running time never sits before zero. An audio sink that neither provides the clock nor paces itself plays on arrival, and in a graph with a paced video sink it plays early by the delay. `AlsaSink` and `PipeWireSink` do both, so they hold it.
+
 Three consequences worth knowing when writing a sink:
 
 - The generation is the seek's epoch, carried in band by `FlushStopEvent::epoch`, so both branches derive it from the same event.

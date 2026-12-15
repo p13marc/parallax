@@ -115,6 +115,11 @@ pub struct ExecutorConfig {
     /// bus warning naming the element and carries on; the run's outcome is
     /// already decided by then and does not change.
     pub finish_timeout: Duration,
+
+    /// How much later than its first buffer each paced sink presents it, at
+    /// start-up and after every flushing seek. Default: none.
+    /// See [`with_playout_delay`](Self::with_playout_delay).
+    pub playout_delay: Duration,
 }
 
 impl Default for ExecutorConfig {
@@ -127,6 +132,7 @@ impl Default for ExecutorConfig {
             auto_strategy: true, // Enable automatic by default
             shed_fatal_after: None,
             finish_timeout: Duration::from_secs(2),
+            playout_delay: Duration::ZERO,
         }
     }
 }
@@ -216,6 +222,32 @@ impl ExecutorConfig {
     /// Set channel capacity.
     pub fn with_channel_capacity(mut self, capacity: usize) -> Self {
         self.channel_capacity = capacity;
+        self
+    }
+
+    /// Hold a reserve: the paced sinks present their first buffer `delay`
+    /// after it arrives, at start-up and after every flushing seek, and so
+    /// everything after it that much later too (#347).
+    ///
+    /// For a live source at its edge, which delivers each buffer about when
+    /// it is due: without a reserve, whatever the network delays is late
+    /// and is dropped. The sink that fixes the running-time origin (the
+    /// clock master, `AlsaSink`, or the first paced sink there when there is
+    /// none) holds its first buffer for the delay before it does, and every
+    /// other paced sink waits for it. What arrives meanwhile waits in the
+    /// links and in the source, and is the reserve. An audio sink that
+    /// neither provides the clock nor paces itself plays on arrival, so a
+    /// pipeline that pairs one with a paced video sink plays its sound early
+    /// by the delay.
+    ///
+    /// The cost is the delay itself, added to the latency at every start and
+    /// every seek; a file needs none.
+    ///
+    /// A `stop()` during the hold drains: the held buffer plays when the
+    /// hold ends, at most `delay` later, and the end of the stream follows
+    /// it. `abort()` cuts the hold short with everything else.
+    pub fn with_playout_delay(mut self, delay: Duration) -> Self {
+        self.playout_delay = delay;
         self
     }
 
@@ -1625,6 +1657,7 @@ impl Executor {
                 pipeline_clock.base_time(),
                 sync_master.map(|n| n.index()),
             ));
+            sync.set_playout_delay(self.config.playout_delay);
             // The template carries the Slave role; each element gets its own
             // handle below, and only the master's says so.
             (

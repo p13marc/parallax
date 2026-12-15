@@ -940,7 +940,9 @@ fn test_plugin_abi_version() {
     // 21: AsyncElementDyn::{input_caps, output_caps} removed (#474) — the
     //     media caps are the one declaration
     // 22: MessageKind::Chapters (#327) — a plugin posts bus messages by value
-    assert_eq!(PARALLAX_ABI_VERSION, 22);
+    // 23: SyncBase grew a playout delay (#347) — a plugin reads the
+    //     Arc<SyncBase> set_clock hands it inline
+    assert_eq!(PARALLAX_ABI_VERSION, 23);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.

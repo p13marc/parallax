@@ -83,6 +83,11 @@ pub struct Options {
     /// the right default, and the container's "default subtitle" flag is a
     /// hint about a language preference the player does not have (#279).
     pub subtitle_track: Option<u64>,
+    /// How long a live stream is held before it starts playing, as a reserve
+    /// against a network that hesitates (#347): the executor's playout
+    /// delay. Applied only to a live HLS source; a file or a finished
+    /// presentation starts at once whatever this says.
+    pub playout_delay: Duration,
 }
 
 impl Default for Options {
@@ -100,6 +105,7 @@ impl Default for Options {
             video_track: None,
             audio_track: None,
             subtitle_track: None,
+            playout_delay: Duration::ZERO,
         }
     }
 }
@@ -1477,8 +1483,15 @@ impl Engine {
         // pipeline is a local that goes out of scope here.
         let dot = pipeline.to_dot();
 
+        let playout_delay = if hls.as_ref().is_some_and(HlsSrcHandle::is_live) {
+            opts.playout_delay
+        } else {
+            Duration::ZERO
+        };
         let executor = Executor::with_config(
-            ExecutorConfig::default().with_channel_capacity(opts.channel_capacity),
+            ExecutorConfig::default()
+                .with_channel_capacity(opts.channel_capacity)
+                .with_playout_delay(playout_delay),
         );
         let mut handle = executor.start(&mut pipeline)?;
         let bus = handle.take_bus();

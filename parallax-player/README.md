@@ -293,7 +293,7 @@ therefore the video, at wall rate.
 | `--new-window` | a separate player, rather than handing the files to the running one |
 | `--quality NAME` | for a network stream: `best` (default), `lowest`, a height (`720`), or a variant's name (`720p60`) |
 | `--audio-lang LANG[,LANG…]` | for a stream with sound in several languages (a dubbed YouTube video): the ones to prefer, best first — `fr`, `pt-BR,en`. Default: the system's; when none is offered, the original |
-| `--low-latency` | for a live stream: play segments as they are made — on twitch.tv about three seconds behind the broadcast instead of seven. Nothing is held in reserve, so a hesitant network shows |
+| `--low-latency` | for a live stream: play segments as they are made — on twitch.tv a few seconds behind the broadcast instead of seven. The stream is held a second before it starts, as a reserve against a hesitant network |
 | `--resolve URL` | print the HLS playlist a twitch.tv or YouTube address resolves to, and exit |
 
 ## Twitch addresses

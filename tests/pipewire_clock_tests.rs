@@ -344,3 +344,62 @@ async fn an_underrun_stops_the_clock_instead_of_moving_the_audio_later() {
     );
     assert!(log.late <= 1, "{} frames late across the gap", log.late);
 }
+
+/// A playout delay (#347) holds `PipeWireSink`'s first buffer before it
+/// fixes the running-time origin, as it holds `AlsaSink`'s: the picture
+/// waits for that origin, so the first frame shows the delay after the start,
+/// the run takes the delay longer, and nothing is late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PARALLAX_PIPEWIRE_SINK: a PipeWire sink to play to"]
+async fn a_playout_delay_holds_the_pipewire_sink_first() {
+    let sink = target();
+    const SECONDS: u64 = 3;
+    const DELAY: Duration = Duration::from_secs(1);
+    let (mut pipeline, log) = av_pipeline(&sink, SECONDS);
+    let started = Instant::now();
+    let handle = Executor::with_config(ExecutorConfig::default().with_playout_delay(DELAY))
+        .start(&mut pipeline)
+        .unwrap();
+
+    let first_frame = loop {
+        if !log.lock().unwrap().presented.is_empty() {
+            break started.elapsed();
+        }
+        assert!(
+            started.elapsed() < DELAY * 3,
+            "no frame was shown within three delays"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    tokio::time::timeout(Duration::from_secs(SECONDS + 10), handle.wait())
+        .await
+        .expect("the run ends")
+        .expect("the run ends without an error");
+    let took = started.elapsed();
+
+    let log = log.lock().unwrap();
+    eprintln!(
+        "first frame after {first_frame:?}; presented {}, late {}, stalled {}, took {took:?}",
+        log.presented.len(),
+        log.late,
+        log.stalled
+    );
+    assert!(
+        first_frame >= DELAY - Duration::from_millis(50),
+        "the picture did not wait for the held origin: {first_frame:?}"
+    );
+    assert!(log.late <= 1, "{} frames late after the hold", log.late);
+    assert!(
+        log.presented.len() as u64 >= SECONDS * u64::from(FPS) - 2,
+        "every frame shown: {}",
+        log.presented.len()
+    );
+    assert!(
+        took >= Duration::from_millis(SECONDS * 1000) + DELAY - Duration::from_millis(200),
+        "the run did not hold the delay: {took:?}"
+    );
+    assert!(
+        took < Duration::from_millis(SECONDS * 1000) + DELAY + Duration::from_millis(1500),
+        "the clock dragged after the hold: {took:?}"
+    );
+}

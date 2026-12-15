@@ -1228,18 +1228,26 @@ impl AsyncSink for AlsaSink {
         // the audio already queued ahead of it. Right after a flush that is
         // zero; at start-up it is a device buffer's worth, which used to go
         // unaccounted and made every paced branch run that much early.
+        //
+        // With a playout delay the gate holds this buffer first (#347), and
+        // a seek during the hold abandons it: it is not played.
         if let Some(sync) = ctx.sync()
             && running_time.is_some()
-            && self.anchor.settle(sync, sync.flush_epoch()).await == Anchor::Yours
         {
-            let queued = self.pcm.delay().unwrap_or(0).max(0) as u64;
-            let heard_at = ctx
-                .clock_time()
-                .saturating_add(ClockTime::from_nanos(frames_to_nanos(
-                    queued,
-                    self.format.sample_rate,
-                )));
-            sync.anchor(self.anchor.generation(), heard_at, running_time);
+            match self.anchor.settle(sync, sync.flush_epoch()).await {
+                Anchor::Yours => {
+                    let queued = self.pcm.delay().unwrap_or(0).max(0) as u64;
+                    let heard_at =
+                        ctx.clock_time()
+                            .saturating_add(ClockTime::from_nanos(frames_to_nanos(
+                                queued,
+                                self.format.sample_rate,
+                            )));
+                    sync.anchor(self.anchor.generation(), heard_at, running_time);
+                }
+                Anchor::Superseded => return Ok(()),
+                Anchor::Ready => {}
+            }
         }
 
         // Keep the device's write cursor on the stream's timeline (#265).
@@ -1511,7 +1519,62 @@ impl AsyncSink for AlsaSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Clock;
     use std::sync::atomic::AtomicU64;
+
+    struct FixedClock(ClockTime);
+
+    impl Clock for FixedClock {
+        fn now(&self) -> ClockTime {
+            self.0
+        }
+        fn name(&self) -> &str {
+            "fixed"
+        }
+    }
+
+    /// The master holds its first buffer for the playout delay (#347); a
+    /// seek during the hold abandons the buffer, which is not played and
+    /// fixes no origin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seek_during_the_playout_hold_abandons_the_buffer() {
+        let Ok(mut sink) = AlsaSink::new("null", AlsaFormat::default()) else {
+            eprintln!("skipping: no ALSA null device");
+            return;
+        };
+        sink.segment = Some(crate::event::SegmentEvent::new_time(ClockTime::ZERO, None));
+
+        let base = Arc::new(crate::pipeline::SyncBase::new(ClockTime::ZERO, Some(0)));
+        base.set_playout_delay(Duration::from_secs(5));
+        let handle =
+            crate::pipeline::SyncHandle::new(Arc::clone(&base), crate::pipeline::SyncRole::Master);
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock(ClockTime::ZERO));
+        let arena = crate::memory::SharedArena::new(4096, 2).unwrap();
+        let slot = arena.acquire().unwrap();
+        let buffer = crate::buffer::Buffer::new(
+            crate::buffer::MemoryHandle::with_len(slot, 4096),
+            crate::metadata::Metadata::new(),
+        );
+        let mut ctx = ConsumeContext::new(&buffer);
+        ctx.set_clock(&clock, &handle);
+
+        let seek = Arc::clone(&base);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            seek.note_flush(16);
+        });
+        let started = std::time::Instant::now();
+        sink.consume(&ctx).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the seek ended the hold"
+        );
+        assert_eq!(
+            sink.written_frames, 0,
+            "the abandoned buffer was not played"
+        );
+        assert!(!base.is_anchored(crate::pipeline::sync::INITIAL_GENERATION));
+    }
 
     #[test]
     fn test_is_available() {

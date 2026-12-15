@@ -17,6 +17,10 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// bump is not a compatibility inconvenience — it is undefined behaviour.
 ///
 /// History:
+/// - **23**: `SyncBase` grew a playout delay (#347) — a plugin element
+///   holds the `Arc<SyncBase>` `set_clock` hands it and reads it inline
+///   (`AnchorGate::settle` among others), so a field added to it moved the
+///   offsets an old plugin reads.
 /// - **22**: `MessageKind` grew `Chapters` (#327) — a plugin element posts
 ///   bus messages by value through its context's `BusHandle`, and the new
 ///   variant moved the discriminant of every one after it.
@@ -81,7 +85,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// - **3**: `AsyncElementDyn::process_demux` (demuxer routing).
 /// - **2**: `AsyncElementDyn::set_output_budget` (executor-sized output arenas).
 /// - **1**: initial hand-rolled `#[repr(C)]` descriptor ABI.
-pub const PARALLAX_ABI_VERSION: u32 = 22;
+pub const PARALLAX_ABI_VERSION: u32 = 23;
 
 /// Function pointer type for creating element instances.
 ///
@@ -461,7 +465,7 @@ mod tests {
         // is gone (#452). 20: SampleFormat's byte-order variants (#462). 21:
         // input_caps/output_caps are gone (#474). 22: MessageKind::Chapters
         // (#327) — bus messages cross by value.
-        assert_eq!(PARALLAX_ABI_VERSION, 22);
+        assert_eq!(PARALLAX_ABI_VERSION, 23);
     }
 
     #[test]

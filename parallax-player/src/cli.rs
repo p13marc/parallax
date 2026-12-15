@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// How long `--low-latency` holds a live stream before it starts (#347).
+///
+/// At the live edge each chunk arrives about when it is due, so whatever
+/// the network delays is late. A second held back covers the hesitations a
+/// low-latency Twitch run showed, and costs a second of the latency the
+/// option exists to cut.
+const LIVE_RESERVE: Duration = Duration::from_secs(1);
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "parallax-player",
@@ -124,9 +132,10 @@ pub(super) struct Args {
     /// Play a live stream as close to the broadcast as its origin allows.
     ///
     /// On twitch.tv this asks for the low-latency playlist and plays the
-    /// segments it announces while they are still being made — a couple of
-    /// seconds behind the broadcaster instead of six to ten. The price is
-    /// that nothing is held in reserve: a network that hesitates shows.
+    /// segments it announces while they are still being made — a few seconds
+    /// behind the broadcaster instead of six to ten. A live stream is held
+    /// for one second before it starts, which is the reserve that lets a
+    /// network that hesitates go unseen.
     #[arg(long)]
     pub(super) low_latency: bool,
 
@@ -184,6 +193,11 @@ impl Args {
             video_track: self.video_track,
             audio_track: self.audio_track,
             subtitle_track: self.subtitle_track,
+            playout_delay: if self.low_latency {
+                LIVE_RESERVE
+            } else {
+                Duration::ZERO
+            },
         }
     }
 

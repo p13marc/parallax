@@ -444,6 +444,53 @@ async fn audio_and_video_agree_on_the_origin_from_the_start() {
     }
 }
 
+/// A playout delay (#347) is a reserve every sink shares. The video branch
+/// here comes up 150 ms after the audio, which without a delay makes its
+/// first frames late, and they are dropped (`audio_and_video_agree_on_the_
+/// origin_from_the_start` lets them go). With 500 ms held back, the master
+/// holds its first buffer before it fixes the origin, the video sink waits
+/// for that origin, and no frame is late; the two still agree on the origin.
+/// The reserve is more than three times the slow start, so a shared CI
+/// runner's scheduling does not eat it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playout_delay_is_a_reserve_both_branches_share() {
+    async fn run(delay: Duration) -> (sync::Log, sync::Log) {
+        let (mut pipeline, audio_log, video_log) = build(AvSource::new(10));
+        let executor = Executor::with_config(ExecutorConfig::default().with_playout_delay(delay));
+        let handle = executor.start(&mut pipeline).unwrap();
+        tokio::time::sleep(Duration::from_millis(900) + delay).await;
+        let audio = snapshot(&audio_log);
+        let video = snapshot(&video_log);
+        handle.stop();
+        let _ = handle.wait().await;
+        (audio, video)
+    }
+
+    let (_, video) = run(Duration::ZERO).await;
+    assert!(
+        video.late > 0,
+        "without a reserve the slow branch starts late"
+    );
+
+    let (audio, video) = run(Duration::from_millis(500)).await;
+    assert!(!video.presented.is_empty(), "video presented");
+    assert_eq!(video.late, 0, "the reserve absorbed the slow start");
+    let drift = settled_drift_ms(&audio, &video, ClockTime::ZERO);
+    assert!(
+        drift.abs() < TOLERANCE_MS,
+        "video settled {drift:.1} ms off the audio origin"
+    );
+    let base = audio.presented.last().unwrap().implied_base_ns();
+    for frame in &video.presented {
+        let early = (base - frame.implied_base_ns()) as f64 / 1e6;
+        assert!(
+            early < TOLERANCE_MS,
+            "frame at pts {:?} was shown {early:.1} ms early",
+            frame.pts
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_seek_leaves_the_two_branches_on_one_timeline() {
     // 60 frames = 6 s of stream. The seek asks for 3.3 s, which is not on a
