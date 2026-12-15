@@ -469,6 +469,16 @@ impl RtScheduler {
     /// Determine if a node should run in the RT thread based on scheduling
     /// mode and element capabilities (derived from ExecutionHints).
     fn should_run_rt(&self, node: &crate::pipeline::Node) -> bool {
+        // A muxer is routed by pad (`MuxInputs`), and the RT thread hands
+        // every input to the pad-less path: one that tells its pads apart
+        // stays async. One that does not is fed from each of its input
+        // bridges in turn.
+        if node.element().is_some_and(|e| {
+            use crate::element::SendAsyncElementDyn;
+            !e.mux_pads().is_empty()
+        }) {
+            return false;
+        }
         let hints = node.execution_hints();
         match self.config.mode {
             // All async: nothing runs in RT
@@ -803,7 +813,9 @@ fn block_on<F: std::future::Future>(
 /// is replaced before it was read (#467).
 struct RtNodes {
     elements: HashMap<NodeId, Box<DynAsyncElement<'static>>>,
-    output_bridges: HashMap<NodeId, Arc<AsyncRtBridge>>,
+    /// Every bridge out of a node, one per async consumer (#530).
+    output_bridges: Bridges,
+    /// Every RT reader of a node: a node feeds all of them.
     downstream_map: HashMap<NodeId, Vec<NodeId>>,
     /// The input slot of a node fed by an RT neighbour.
     slots: HashMap<NodeId, crate::buffer::Buffer>,
@@ -815,7 +827,7 @@ struct RtNodes {
     /// data is lost here, not an ever older backlog kept.
     sources: std::collections::HashSet<NodeId>,
     /// Output bridges nobody is reading any more (end of stream only).
-    dead: std::collections::HashSet<NodeId>,
+    dead: std::collections::HashSet<(NodeId, usize)>,
     /// Buffers dropped at the end of the stream for a dead bridge.
     lost: usize,
     /// Buffers a source made that had nowhere to go.
@@ -870,43 +882,80 @@ impl RtReport {
 }
 
 impl RtNodes {
-    /// The RT neighbour a node's output goes to (the first one: an RT→RT
-    /// edge has a single reader).
-    fn downstream(&self, node: NodeId) -> Option<NodeId> {
-        self.downstream_map.get(&node)?.first().copied()
+    /// Whether every destination of a node has room for one more buffer:
+    /// each of its bridges, and the input slot of each of its RT readers.
+    fn has_room(&self, node: NodeId) -> bool {
+        let bridges = self
+            .output_bridges
+            .get(&node)
+            .map_or(&[][..], Vec::as_slice);
+        let readers = self
+            .downstream_map
+            .get(&node)
+            .map_or(&[][..], Vec::as_slice);
+        bridges.iter().all(|bridge| !bridge.is_full())
+            && readers
+                .iter()
+                .all(|reader| !self.slots.contains_key(reader))
     }
 
-    /// Hand a node's output to where it goes, or give it back if there is
-    /// no room. A node with no destination is a sink: the buffer is done.
+    /// Hand a node's output to every place it goes (#530), or give it back
+    /// if one of them has no room: siblings are held back together, as an
+    /// async fan-out of `Block` links is. A node with no destination is a
+    /// sink: the buffer is done.
+    ///
+    /// A source is not held back. Where a destination has no room, that
+    /// destination loses the buffer and the others still get it: a full
+    /// bridge keeps what it has, and an RT reader's unread buffer is the
+    /// older frame, which the new one replaces.
     fn place(
         &mut self,
         node: NodeId,
         buffer: crate::buffer::Buffer,
     ) -> std::result::Result<(), crate::buffer::Buffer> {
-        if let Some(bridge) = self.output_bridges.get(&node) {
-            bridge.try_push(buffer)
-        } else if let Some(next) = self.downstream(node) {
-            let is_source = self.sources.contains(&node);
-            let replaced = match self.slots.entry(next) {
-                // A source is not held back, and what its neighbour has not
-                // read yet is the older frame: the new one takes its place.
-                std::collections::hash_map::Entry::Occupied(mut slot) if is_source => {
-                    slot.insert(buffer);
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => return Err(buffer),
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(buffer);
-                    false
-                }
-            };
-            if replaced {
-                self.source_dropped(node);
-            }
-            Ok(())
-        } else {
-            Ok(())
+        let is_source = self.sources.contains(&node);
+        if !is_source && !self.has_room(node) {
+            return Err(buffer);
         }
+        let bridges = self
+            .output_bridges
+            .get(&node)
+            .map_or(&[][..], Vec::as_slice);
+        let readers = self
+            .downstream_map
+            .get(&node)
+            .map_or(&[][..], Vec::as_slice);
+        let total = bridges.len() + readers.len();
+        // Each destination gets a clone but the last, which gets the buffer.
+        let mut buffer = Some(buffer);
+        let mut take = |place: usize| {
+            if place + 1 == total {
+                buffer.take().expect("one buffer per call")
+            } else {
+                buffer.as_ref().expect("one buffer per call").clone()
+            }
+        };
+        let mut drops = 0u64;
+        for (place, bridge) in bridges.iter().enumerate() {
+            // A non-source checked the room first, and this thread is the
+            // bridge's one producer: only a source's push can be refused.
+            if bridge.try_push(take(place)).is_err() {
+                drops += 1;
+            }
+        }
+        for (place, &reader) in readers.iter().enumerate() {
+            if self
+                .slots
+                .insert(reader, take(bridges.len() + place))
+                .is_some()
+            {
+                drops += 1;
+            }
+        }
+        for _ in 0..drops {
+            self.source_dropped(node);
+        }
+        Ok(())
     }
 
     /// Count a buffer a source made that was lost. Said at 1, 2, 4, 8…
@@ -952,16 +1001,7 @@ impl RtNodes {
         if self.sources.contains(&node) {
             return false;
         }
-        if self.held.contains_key(&node) {
-            return true;
-        }
-        if let Some(bridge) = self.output_bridges.get(&node) {
-            bridge.is_full()
-        } else if let Some(next) = self.downstream(node) {
-            self.slots.contains_key(&next)
-        } else {
-            false
-        }
+        self.held.contains_key(&node) || !self.has_room(node)
     }
 
     /// An element's `Err`, by the rule every task follows:
@@ -1109,12 +1149,8 @@ impl RtNodes {
                 // A transform may have made several buffers from this
                 // input: they leave now, while there is room.
                 Ok(()) => self.drain(node),
-                // Only a full bridge refuses a source: the ring keeps what
-                // it has, so the new buffer is the one lost.
-                Err(back) if self.sources.contains(&node) => {
-                    drop(back);
-                    self.source_dropped(node);
-                }
+                // Never a source: `place` delivers what it can of a
+                // source's buffer and counts the rest.
                 Err(back) => {
                     self.held.insert(node, back);
                 }
@@ -1129,36 +1165,54 @@ impl RtNodes {
     // ---- end of stream: no cycle any more, every buffer is walked to the
     // ---- end of the thread's graph before the next is looked at.
 
-    /// Deliver a node's output at the end of the stream: across its bridge,
-    /// waiting for room, or straight through its RT neighbour.
-    fn emit(&mut self, node: NodeId, mut buffer: crate::buffer::Buffer) {
-        if let Some(bridge) = self.output_bridges.get(&node) {
-            if self.dead.contains(&node) {
-                self.lost += 1;
-                return;
-            }
-            // The consumer is an async task that may be slow: a full bridge
-            // is waited on — the stream is over, this is no longer the
-            // real-time path — but not for ever. Each buffer gets the whole
-            // wait, so a slow consumer loses nothing; one that is gone
-            // costs it once.
-            let deadline = std::time::Instant::now() + END_OF_STREAM_DRAIN;
-            loop {
-                match bridge.try_push(buffer) {
-                    Ok(()) => return,
-                    Err(back) if std::time::Instant::now() < deadline => {
-                        buffer = back;
-                        std::thread::sleep(std::time::Duration::from_micros(200));
-                    }
-                    Err(_) => {
-                        self.dead.insert(node);
-                        self.lost += 1;
-                        return;
-                    }
+    /// Deliver a node's output at the end of the stream to every place it
+    /// goes: across each of its bridges, waiting for room, and straight
+    /// through each of its RT readers.
+    fn emit(&mut self, node: NodeId, buffer: crate::buffer::Buffer) {
+        // Cloned out: feeding a reader needs `self`. The end of the stream
+        // is not the real-time path.
+        let bridges = self.output_bridges.get(&node).cloned().unwrap_or_default();
+        let readers = self.downstream_map.get(&node).cloned().unwrap_or_default();
+        for (index, bridge) in bridges.iter().enumerate() {
+            self.emit_across(node, index, bridge, buffer.clone());
+        }
+        for reader in readers {
+            self.feed(reader, buffer.clone());
+        }
+    }
+
+    /// Push one buffer across one of a node's bridges at the end of the
+    /// stream.
+    fn emit_across(
+        &mut self,
+        node: NodeId,
+        index: usize,
+        bridge: &AsyncRtBridge,
+        mut buffer: crate::buffer::Buffer,
+    ) {
+        if self.dead.contains(&(node, index)) {
+            self.lost += 1;
+            return;
+        }
+        // The consumer is an async task that may be slow: a full bridge
+        // is waited on — the stream is over, this is no longer the
+        // real-time path — but not for ever. Each buffer gets the whole
+        // wait, so a slow consumer loses nothing; one that is gone
+        // costs it once.
+        let deadline = std::time::Instant::now() + END_OF_STREAM_DRAIN;
+        loop {
+            match bridge.try_push(buffer) {
+                Ok(()) => return,
+                Err(back) if std::time::Instant::now() < deadline => {
+                    buffer = back;
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                Err(_) => {
+                    self.dead.insert((node, index));
+                    self.lost += 1;
+                    return;
                 }
             }
-        } else if let Some(next) = self.downstream(node) {
-            self.feed(next, buffer);
         }
     }
 
@@ -1224,6 +1278,23 @@ impl RtNodes {
     }
 }
 
+/// The bridges at one side of each RT node: into it from async producers,
+/// or out of it to async consumers. A node may have several (#530).
+pub type Bridges = HashMap<NodeId, Vec<Arc<AsyncRtBridge>>>;
+
+/// The next buffer from a node's input bridges, taken in turn so that one
+/// busy producer does not starve the others; `turn` is where to look first.
+fn pop_in_turn(bridges: &[Arc<AsyncRtBridge>], turn: &mut usize) -> Option<crate::buffer::Buffer> {
+    for step in 0..bridges.len() {
+        let index = (*turn + step) % bridges.len();
+        if let Some(buffer) = bridges[index].try_pop() {
+            *turn = (index + 1) % bridges.len();
+            return Some(buffer);
+        }
+    }
+    None
+}
+
 /// Spawn a data thread for RT processing.
 ///
 /// The data thread runs a tight loop processing nodes in dependency order,
@@ -1235,8 +1306,8 @@ pub fn spawn_data_thread(
     processing_order: Vec<NodeId>,
     activations: HashMap<NodeId, Arc<ActivationRecord>>,
     elements: HashMap<NodeId, Box<DynAsyncElement<'static>>>,
-    input_bridges: HashMap<NodeId, Arc<AsyncRtBridge>>,
-    output_bridges: HashMap<NodeId, Arc<AsyncRtBridge>>,
+    input_bridges: Bridges,
+    output_bridges: Bridges,
     downstream_map: HashMap<NodeId, Vec<NodeId>>,
     driver_trigger: Arc<EventFd>,
     report: RtReport,
@@ -1271,6 +1342,11 @@ pub fn spawn_data_thread(
             }
 
             tracing::info!("data thread '{}' started", name);
+
+            // Where each node's next input is looked for first, among its
+            // bridges: sized now, so the cycle never inserts.
+            let mut input_turns: HashMap<NodeId, usize> =
+                input_bridges.keys().map(|&node| (node, 0)).collect();
 
             let mut nodes = RtNodes {
                 // Sized once: the cycle must not grow a map.
@@ -1346,8 +1422,9 @@ pub fn spawn_data_thread(
                     nodes.stop_sources();
                 }
                 let fed = !input_bridges.is_empty() || !nodes.sources.is_empty();
-                let all_inputs_done =
-                    fed && input_bridges.values().all(|b| b.is_done()) && nodes.sources_over();
+                let all_inputs_done = fed
+                    && input_bridges.values().flatten().all(|b| b.is_done())
+                    && nodes.sources_over();
                 if all_inputs_done {
                     tracing::info!(
                         "data thread '{}': its inputs are over, ending its outputs",
@@ -1382,7 +1459,10 @@ pub fn spawn_data_thread(
                         // Input: an RT neighbour's buffer, else the bridge.
                         let input = match nodes.slots.remove(&node_id) {
                             Some(buffer) => Some(buffer),
-                            None => input_bridges.get(&node_id).and_then(|b| b.try_pop()),
+                            None => input_bridges.get(&node_id).and_then(|bridges| {
+                                let turn = input_turns.get_mut(&node_id)?;
+                                pop_in_turn(bridges, turn)
+                            }),
                         };
                         nodes.step(node_id, input);
                         if nodes.over() {
@@ -1432,13 +1512,13 @@ pub fn spawn_data_thread(
                     };
                     (report.fail)(&element, &error);
                     let error = crate::pipeline::StreamError::new(element, error.to_string());
-                    for bridge in nodes.output_bridges.values() {
+                    for bridge in nodes.output_bridges.values().flatten() {
                         bridge.signal_error(error.clone());
                     }
                     crate::pipeline::EndReason::Error(error)
                 }
                 None => {
-                    for bridge in nodes.output_bridges.values() {
+                    for bridge in nodes.output_bridges.values().flatten() {
                         bridge.signal_eos();
                     }
                     // An element that asked to quit winds the run down, as
@@ -1471,9 +1551,9 @@ pub fn spawn_data_thread(
             // discarded until they are done or the run stops this thread.
             if !ended {
                 while !stop_signal_clone.load(std::sync::atomic::Ordering::Acquire)
-                    && !input_bridges.values().all(|b| b.is_done())
+                    && !input_bridges.values().flatten().all(|b| b.is_done())
                 {
-                    for bridge in input_bridges.values() {
+                    for bridge in input_bridges.values().flatten() {
                         while bridge.try_pop().is_some() {}
                     }
                     std::thread::sleep(std::time::Duration::from_micros(200));

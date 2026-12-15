@@ -1883,22 +1883,15 @@ impl Executor {
         // Build downstream map for dependency signaling
         let downstream_map = scheduler.build_downstream_map(partition, pipeline);
 
-        // Build channels for async nodes
+        // Build channels for async nodes: from every one of them, not only
+        // from the sources. An async node behind an RT node is reached from
+        // no async source, and the links after it were never made (#529).
         let mut channels = ChannelNetwork::new();
         let async_set: std::collections::HashSet<_> =
             partition.async_nodes.iter().copied().collect();
 
-        for src_id in pipeline.sources() {
-            if async_set.contains(&src_id) {
-                self.build_channels_for_async(
-                    pipeline,
-                    src_id,
-                    &async_set,
-                    partition,
-                    scheduler,
-                    &mut channels,
-                );
-            }
+        for &node_id in &partition.async_nodes {
+            self.build_channels_for_async(pipeline, node_id, &async_set, partition, &mut channels);
         }
 
         // Spawn async tasks for the async portion of the graph
@@ -1969,18 +1962,20 @@ impl Executor {
             }
         }
 
-        // Build input/output bridge maps for the RT data thread
-        let mut input_bridges: HashMap<NodeId, Arc<AsyncRtBridge>> = HashMap::new();
-        let mut output_bridges: HashMap<NodeId, Arc<AsyncRtBridge>> = HashMap::new();
+        // Build input/output bridge maps for the RT data thread. A node may
+        // have several of either: an RT node read by two async consumers
+        // has a bridge to each, and feeds both (#530).
+        let mut input_bridges = crate::pipeline::rt_scheduler::Bridges::new();
+        let mut output_bridges = crate::pipeline::rt_scheduler::Bridges::new();
 
         for edge in &partition.boundary_edges {
             if let Some(bridge) = scheduler.get_bridge(edge.source, edge.sink) {
                 match edge.direction {
                     BoundaryDirection::AsyncToRt => {
-                        input_bridges.insert(edge.sink, bridge);
+                        input_bridges.entry(edge.sink).or_default().push(bridge);
                     }
                     BoundaryDirection::RtToAsync => {
-                        output_bridges.insert(edge.source, bridge);
+                        output_bridges.entry(edge.source).or_default().push(bridge);
                     }
                 }
             }
@@ -2185,14 +2180,14 @@ impl Executor {
         }
     }
 
-    /// Build channels for async portion only.
+    /// The channels out of one async node to its async children. Called for
+    /// every async node; a link that crosses to the RT thread is a bridge.
     fn build_channels_for_async(
         &self,
         pipeline: &Pipeline,
         node_id: NodeId,
         async_set: &std::collections::HashSet<NodeId>,
         partition: &GraphPartition,
-        _scheduler: &RtScheduler,
         network: &mut ChannelNetwork,
     ) {
         for (child_id, link) in pipeline.children(node_id) {
@@ -2216,24 +2211,21 @@ impl Executor {
                 continue;
             }
 
-            if async_set.contains(&child_id) {
-                if !network.has_channel(node_id, &link.src_pad, child_id, &link.sink_pad) {
-                    let (tx, rx, flow) = self.make_link_channel(link);
-                    network.add_channel(
-                        node_id,
-                        link.src_pad.clone(),
-                        child_id,
-                        link.sink_pad.clone(),
-                        tx,
-                        rx,
-                        link.policy,
-                        node_name(pipeline, child_id),
-                        flow,
-                        link.order,
-                    );
-                }
-                self.build_channels_for_async(
-                    pipeline, child_id, async_set, partition, _scheduler, network,
+            if async_set.contains(&child_id)
+                && !network.has_channel(node_id, &link.src_pad, child_id, &link.sink_pad)
+            {
+                let (tx, rx, flow) = self.make_link_channel(link);
+                network.add_channel(
+                    node_id,
+                    link.src_pad.clone(),
+                    child_id,
+                    link.sink_pad.clone(),
+                    tx,
+                    rx,
+                    link.policy,
+                    node_name(pipeline, child_id),
+                    flow,
+                    link.order,
                 );
             }
         }

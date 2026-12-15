@@ -1231,9 +1231,9 @@ fn test_manual_driver_gated_processing() {
     let output_bridge = Arc::new(AsyncRtBridge::new(BridgeConfig::with_capacity(16)).unwrap());
 
     let mut input_bridges = HashMap::new();
-    input_bridges.insert(rt_node, input_bridge.clone());
+    input_bridges.insert(rt_node, vec![input_bridge.clone()]);
     let mut output_bridges = HashMap::new();
-    output_bridges.insert(rt_node, output_bridge.clone());
+    output_bridges.insert(rt_node, vec![output_bridge.clone()]);
 
     // Create driver
     let driver = ManualDriver::new(DriverConfig::default()).unwrap();
@@ -1957,4 +1957,224 @@ async fn test_an_rt_sink_that_quits_ends_the_run() {
         .expect("the run ends when the RT sink quits")
         .unwrap();
     assert!(matches!(ended.await, EndReason::Eos));
+}
+
+// ============================================================================
+// Fan-out and chains around the real-time thread (#529, #530)
+// ============================================================================
+
+/// A counting sink the scheduler puts on the real-time thread.
+struct RtCountingSink {
+    count: Arc<AtomicU64>,
+}
+
+impl parallax::element::Sink for RtCountingSink {
+    fn consume(&mut self, _ctx: &parallax::element::ConsumeContext) -> Result<()> {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn name(&self) -> &str {
+        "rt_counting_sink"
+    }
+
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::rt_safe()
+    }
+}
+
+/// A real-time muxer that does not tell its inputs apart: each buffer
+/// leaves as it came, counted.
+struct RtFunnel {
+    count: Arc<AtomicU64>,
+    pads: Vec<(parallax::element::PadId, parallax::format::Caps)>,
+}
+
+impl RtFunnel {
+    /// One with no pads: its inputs are all one.
+    fn new(count: Arc<AtomicU64>) -> Self {
+        Self {
+            count,
+            pads: Vec::new(),
+        }
+    }
+}
+
+impl parallax::element::Muxer for RtFunnel {
+    fn mux(&mut self, input: parallax::element::MuxerInput) -> Result<Option<Buffer>> {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(input.buffer))
+    }
+
+    fn name(&self) -> &str {
+        "rt_funnel"
+    }
+
+    fn inputs(&self) -> &[(parallax::element::PadId, parallax::format::Caps)] {
+        &self.pads
+    }
+
+    fn on_pad_added(&mut self, _callback: parallax::element::PadAddedCallback) {}
+
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::rt_safe()
+    }
+}
+
+/// Run `pipeline` hybrid, failing the test on an error or after 10 s.
+async fn run_hybrid(pipeline: &mut Pipeline) {
+    let executor = Executor::with_config(ExecutorConfig::hybrid());
+    match tokio::time::timeout(std::time::Duration::from_secs(10), executor.run(pipeline)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("pipeline error: {e}"),
+        Err(_) => panic!("pipeline timed out after 10 seconds"),
+    }
+}
+
+/// Two async producers into one real-time node: only the last bridge into
+/// a node was read, so the other producer filled its bridge and waited for
+/// ever (#530). Now every buffer of both arrives, and the run ends when
+/// both have.
+#[tokio::test]
+async fn async_producers_feed_one_rt_node() {
+    let counts: [Arc<AtomicU64>; 2] = Default::default();
+    let mut pipeline = Pipeline::new();
+    let a = pipeline.add_source("a", NullSource::new(20));
+    let b = pipeline.add_source("b", NullSource::new(30));
+    let funnel = pipeline.add_muxer("funnel", RtFunnel::new(counts[0].clone()));
+    let sink = pipeline.add_sink("sink", CountingSink::new(counts[1].clone()));
+    pipeline.link(a, funnel).unwrap();
+    pipeline.link(b, funnel).unwrap();
+    pipeline.link(funnel, sink).unwrap();
+
+    let scheduler = RtScheduler::new(RtConfig::hybrid());
+    let partition = scheduler.partition_graph(&pipeline).unwrap();
+    assert_eq!(
+        partition.rt_nodes,
+        [funnel],
+        "the funnel is on the RT thread"
+    );
+
+    run_hybrid(&mut pipeline).await;
+    let seen = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(
+        seen,
+        [50, 50],
+        "the funnel and the sink, both sources whole"
+    );
+}
+
+/// A muxer that tells its pads apart is routed by pad, which the RT thread
+/// does not do: it stays async, however real-time its hints.
+#[test]
+fn a_muxer_with_pads_stays_async() {
+    let mut pipeline = Pipeline::new();
+    let a = pipeline.add_source("a", NullSource::new(1));
+    let b = pipeline.add_source("b", NullSource::new(1));
+    let mut muxer = RtFunnel::new(Arc::default());
+    muxer.pads = vec![
+        (parallax::element::PadId(0), parallax::format::Caps::any()),
+        (parallax::element::PadId(1), parallax::format::Caps::any()),
+    ];
+    let mux = pipeline.add_muxer("mux", muxer);
+    let sink = pipeline.add_sink("sink", NullSink::new());
+    pipeline.link(a, mux).unwrap();
+    pipeline.link(b, mux).unwrap();
+    pipeline.link(mux, sink).unwrap();
+
+    let scheduler = RtScheduler::new(RtConfig::hybrid());
+    let partition = scheduler.partition_graph(&pipeline).unwrap();
+    assert!(partition.rt_nodes.is_empty(), "{:?}", partition.rt_nodes);
+}
+
+/// An async chain behind a real-time node: the link between the two async
+/// nodes after the bridge was never made, and the run ended `Ok` with the
+/// sink given nothing (#529).
+#[tokio::test]
+async fn an_async_chain_after_the_rt_thread_is_linked() {
+    let counts: [Arc<AtomicU64>; 3] = Default::default();
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(20));
+    let rt = pipeline.add_transform("rt", RtDoubler::new("rt", counts[0].clone()));
+    let io = pipeline.add_transform("io", AsyncCounter::new("io", counts[1].clone()));
+    let sink = pipeline.add_sink("sink", CountingSink::new(counts[2].clone()));
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, io).unwrap();
+    pipeline.link(io, sink).unwrap();
+
+    run_hybrid(&mut pipeline).await;
+    let seen = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(seen, [20, 20, 20], "rt, the async transform and the sink");
+}
+
+/// A real-time node with two async consumers fed one of them, and the
+/// other waited for ever (#530).
+#[tokio::test]
+async fn an_rt_node_feeds_every_async_consumer() {
+    let counts: [Arc<AtomicU64>; 3] = Default::default();
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(20));
+    let rt = pipeline.add_transform("rt", RtDoubler::new("rt", counts[0].clone()));
+    let a = pipeline.add_sink("a", CountingSink::new(counts[1].clone()));
+    let b = pipeline.add_sink("b", CountingSink::new(counts[2].clone()));
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, a).unwrap();
+    pipeline.link(rt, b).unwrap();
+
+    run_hybrid(&mut pipeline).await;
+    let seen = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(seen, [20, 20, 20], "rt, sink a and sink b");
+}
+
+/// The same fan-out inside the real-time thread: only the first RT reader
+/// was ever given a buffer.
+#[tokio::test]
+async fn an_rt_node_feeds_every_rt_reader() {
+    let counts: [Arc<AtomicU64>; 3] = Default::default();
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(20));
+    let rt = pipeline.add_transform("rt", RtDoubler::new("rt", counts[0].clone()));
+    let a = pipeline.add_sink(
+        "a",
+        RtCountingSink {
+            count: counts[1].clone(),
+        },
+    );
+    let b = pipeline.add_sink(
+        "b",
+        RtCountingSink {
+            count: counts[2].clone(),
+        },
+    );
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, a).unwrap();
+    pipeline.link(rt, b).unwrap();
+
+    run_hybrid(&mut pipeline).await;
+    let seen = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(seen, [20, 20, 20], "rt, sink a and sink b");
+}
+
+/// One RT reader and one async consumer: the bridge took every buffer and
+/// the RT neighbour none.
+#[tokio::test]
+async fn an_rt_node_feeds_an_rt_reader_and_an_async_consumer() {
+    let counts: [Arc<AtomicU64>; 3] = Default::default();
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(20));
+    let rt = pipeline.add_transform("rt", RtDoubler::new("rt", counts[0].clone()));
+    let on_rt = pipeline.add_sink(
+        "on_rt",
+        RtCountingSink {
+            count: counts[1].clone(),
+        },
+    );
+    let on_task = pipeline.add_sink("on_task", CountingSink::new(counts[2].clone()));
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, on_rt).unwrap();
+    pipeline.link(rt, on_task).unwrap();
+
+    run_hybrid(&mut pipeline).await;
+    let seen = counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(seen, [20, 20, 20], "rt, the RT sink and the async sink");
 }

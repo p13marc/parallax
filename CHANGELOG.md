@@ -309,6 +309,30 @@ half-assembled frame.
   `--headless` plays a list's first video. `youtube::Target`'s address
   reading is shared with the new `youtube::List` (`Page`).
 
+### Fixed: a hybrid graph delivers past and around its real-time thread (#529, #530)
+
+Three shapes lost buffers in a hybrid run:
+- **An async chain behind an RT node** (`source → rt → io → sink`): the
+  executor built async links by walking from the async sources, and stopped
+  at every bridge. The link from `io` to `sink` was never made, so `io`
+  processed every buffer, the sink got none, and `run()` returned `Ok`
+  (#529). Links are now built from every async node.
+- **An RT node with two async consumers** got one bridge: the maps were
+  keyed by node, and the second bridge overwrote the first. One consumer got
+  every buffer, and the other waited for ever, hanging the run (#530).
+- **An RT node with two RT readers, or one RT reader and one async
+  consumer**, fed only one of them.
+
+Every boundary edge now has its own bridge, and an RT node hands each
+buffer to all its destinations. A node waits until every destination has
+room, so siblings back-pressure each other as `Block` links do. A source is
+never held back, and loses a buffer only where there is no room. An RT node
+fed by several bridges, which only a muxer is, takes from them in turn. A
+muxer that declares pads now stays async whatever its hints: it is routed
+by pad, and the RT thread would have handed every input to the pad-less
+path. `rt_scheduler::spawn_data_thread` takes its bridge maps as
+`rt_scheduler::Bridges` (`HashMap<NodeId, Vec<Arc<AsyncRtBridge>>>`).
+
 ### Added: Twitch says how it sees the viewer
 
 - **Player**: what a Twitch playback token says about the viewer is now
