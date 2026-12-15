@@ -59,6 +59,27 @@ video track's frame rate is computed the way the crate computed it, but
 with the division checked, and it is `None` when there is no duration
 (it was `Some(0.0)`).
 
+### Added: 10-bit VP9 decodes in software (#324)
+
+`VpxDecoder` decodes VP9 Profile 2 at 10 bits to `I420_10Le`, on the packed
+copy path and on the zero-copy one, and `VideoConvert` takes it from there
+as it does 10-bit AV1. That needs a libvpx built with high bit depth:
+Debian's and Ubuntu's are, Fedora's is not.
+`VpxDecoder::decodes_high_bit_depth()` says which, and where the library
+cannot decode such a stream the error says why instead of repeating
+libvpx's generic answer.
+
+A VP9 track states its depth: `MkvVideoInfo::bit_depth` reads it from the
+track's first keyframe, which is the only place WebM's VP9 states it (ffmpeg
+writes no `CodecPrivate` and no `BitsPerChannel`). `Mp4VideoInfo::bit_depth`
+reads it from `vpcC`. The player brings a 10-bit VP9 picture to 8 bits
+before the display, as it does for 10-bit AV1, and an 8-bit VP9 stream
+still plays without a copy.
+
+Fixed on the way: VP9 frames on the zero-copy path (`MemoryType::External`)
+left out the colour the stream states. The copy path carried it; now both
+do.
+
 ### Fixed: a frame `H264Decoder` sheds no longer shifts every later frame's time (#563)
 
 The decoder queues each access unit's metadata and stamps a decoded picture

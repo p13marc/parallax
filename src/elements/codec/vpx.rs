@@ -12,8 +12,9 @@
 //!
 //! Input is one whole frame per buffer, exactly as a WebM/MKV or MP4
 //! demuxer emits it (VP9 superframes included). Output is packed I420 with
-//! geometry in metadata; VP8/VP9 decode in display order, so timestamps map
-//! one-to-one from input to output.
+//! geometry in metadata — `I420_10Le` for a 10-bit VP9 stream (Profile 2),
+//! where libvpx is built with high bit depth (#324); VP8/VP9 decode in
+//! display order, so timestamps map one-to-one from input to output.
 //!
 //! ```rust,ignore
 //! use parallax::elements::codec::VpxDecoder;
@@ -56,8 +57,9 @@ const MAX_PENDING_METADATA: usize = 64;
 
 /// VP8/VP9 software decoder (libvpx), usable directly as a [`Transform`].
 ///
-/// Emits packed I420 with `set_video_dims` metadata; a mid-stream
-/// resolution change rebuilds the output arena. libvpx outputs at most one
+/// Emits packed I420 with `set_video_dims` metadata, or `I420_10Le` for a
+/// 10-bit VP9 stream (see [`decodes_high_bit_depth`](Self::decodes_high_bit_depth));
+/// a mid-stream resolution change rebuilds the output arena. libvpx outputs at most one
 /// *shown* frame per input frame and holds nothing back for reordering, so
 /// `flush()` has nothing to drain.
 pub struct VpxDecoder {
@@ -75,7 +77,11 @@ pub struct VpxDecoder {
     frame_buffers_installed: bool,
     /// Rate-limits the fall-back-to-copy warning to one per decoder.
     warned_external_fallback: bool,
-    last_dims: Option<(u32, u32)>,
+    /// The size and format of the last frame out. The output arena's slots
+    /// are sized by its first frame, so a change of either (a resize, or a
+    /// VP9 stream that moves between 8 and 10 bits at the same size)
+    /// rebuilds it.
+    last_shape: Option<((u32, u32), crate::format::PixelFormat)>,
     /// Input timings awaiting their decoded frame (FIFO — no reordering).
     pending: VecDeque<Metadata>,
     frames_out: u64,
@@ -138,7 +144,7 @@ impl VpxDecoder {
             negotiated: None,
             frame_buffers_installed: false,
             warned_external_fallback: false,
-            last_dims: None,
+            last_shape: None,
             pending: VecDeque::new(),
             frames_out: 0,
             frame_count: 0,
@@ -170,6 +176,37 @@ impl VpxDecoder {
     /// means the pipeline is holding frames longer than its budget allowed.
     pub fn pooled_frame_buffers(&self) -> Option<usize> {
         self.pool.as_ref().map(|p| p.len())
+    }
+
+    /// Whether this system's libvpx decodes VP9 deeper than 8 bits.
+    ///
+    /// It does only when built with `--enable-vp9-highbitdepth`: Debian's and
+    /// Ubuntu's are, Fedora's is not. Without it a 10-bit stream (Profile 2)
+    /// is refused with an error that says so.
+    pub fn decodes_high_bit_depth() -> bool {
+        // SAFETY: the interface is a static libvpx owns; asking its caps
+        // reads a constant.
+        let caps = unsafe { ffi::vpx_codec_get_caps(ffi::vpx_codec_vp9_dx()) };
+        caps & ffi::VPX_CODEC_CAP_HIGHBITDEPTH as ffi::vpx_codec_caps_t != 0
+    }
+
+    /// What a decoded image is, and its bytes per sample.
+    ///
+    /// libvpx answers 8-bit 4:2:0 as `I420` and, built with high bit depth,
+    /// a 10-bit one as `I42016` holding little-endian 16-bit samples with
+    /// strides in bytes — `I420_10Le` exactly (#324). Twelve bits and the
+    /// other subsamplings (Profiles 1 and 3) have nowhere to go yet.
+    fn image_format(&self, img: &ffi::vpx_image_t) -> Result<(crate::format::PixelFormat, usize)> {
+        use crate::format::PixelFormat;
+        match (img.fmt, img.bit_depth) {
+            (ffi::vpx_img_fmt::VPX_IMG_FMT_I420, _) => Ok((PixelFormat::I420, 1)),
+            (ffi::vpx_img_fmt::VPX_IMG_FMT_I42016, 10) => Ok((PixelFormat::I420_10Le, 2)),
+            (fmt, depth) => Err(Error::Config(format!(
+                "libvpx {}: unsupported output format {fmt:?} at {depth} bits (8- and \
+                 10-bit 4:2:0 are wired up)",
+                self.codec
+            ))),
+        }
     }
 
     fn codec_error(&self, what: &str) -> Error {
@@ -246,6 +283,7 @@ impl VpxDecoder {
     fn image_to_external(
         &mut self,
         img: &ffi::vpx_image_t,
+        (format, bytes_per_sample): (crate::format::PixelFormat, usize),
         source: Metadata,
     ) -> Result<Option<Buffer>> {
         let Some(pool) = self.pool.clone() else {
@@ -262,8 +300,9 @@ impl VpxDecoder {
         let (w, h) = (img.d_w as usize, img.d_h as usize);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
 
+        let (wb, cwb) = (w * bytes_per_sample, cw * bytes_per_sample);
         let mut descs = Vec::with_capacity(3);
-        for (plane, rows, row_bytes) in [(0usize, h, w), (1, ch, cw), (2, ch, cw)] {
+        for (plane, rows, row_bytes) in [(0usize, h, wb), (1, ch, cwb), (2, ch, cwb)] {
             let ptr = img.planes[plane];
             let stride = img.stride[plane] as usize;
             if ptr.is_null() || stride < row_bytes {
@@ -286,10 +325,10 @@ impl VpxDecoder {
         }
 
         let dims = (w as u32, h as u32);
-        if self.last_dims.is_some_and(|last| last != dims) {
+        if self.last_shape.is_some_and(|last| last != (dims, format)) {
             self.output.reset();
         }
-        self.last_dims = Some(dims);
+        self.last_shape = Some((dims, format));
 
         let hold = pool.claim_for_pipeline(img.fb_priv).ok_or_else(|| {
             Error::Config("vpxdecoder: frame buffer vanished from the pool".into())
@@ -309,9 +348,13 @@ impl VpxDecoder {
         metadata.set_video_planes(
             dims.0,
             dims.1,
-            crate::format::PixelFormat::I420,
+            format,
             crate::format::PlaneLayout::from_planes(&descs),
         );
+        // As the copy path does: this path used to leave the stream's own
+        // colour off (#324 found it).
+        let inherited = metadata.color_info().unwrap_or_default();
+        metadata.set_color_info(image_color(img).or(inherited));
 
         Ok(Some(Buffer::new(
             MemoryHandle::from_external(std::sync::Arc::new(slot)),
@@ -319,35 +362,36 @@ impl VpxDecoder {
         )))
     }
 
-    /// Copy a decoded image into a packed I420 output buffer.
-    fn image_to_buffer(&mut self, img: &ffi::vpx_image_t, source: Metadata) -> Result<Buffer> {
-        if img.fmt != ffi::vpx_img_fmt::VPX_IMG_FMT_I420 {
-            return Err(Error::Config(format!(
-                "libvpx {}: unsupported output format {:?} (only 8-bit 4:2:0 is wired up)",
-                self.codec, img.fmt
-            )));
-        }
+    /// Copy a decoded image into a packed output buffer: I420, or
+    /// `I420_10Le` at two bytes a sample.
+    fn image_to_buffer(
+        &mut self,
+        img: &ffi::vpx_image_t,
+        (format, bytes_per_sample): (crate::format::PixelFormat, usize),
+        source: Metadata,
+    ) -> Result<Buffer> {
         let (w, h) = (img.d_w as usize, img.d_h as usize);
         let dims = (w as u32, h as u32);
-        if self.last_dims.is_some_and(|last| last != dims) {
+        if self.last_shape.is_some_and(|last| last != (dims, format)) {
             tracing::info!(
-                "vpxdecoder: resolution changed to {}x{}, rebuilding the output arena",
+                "vpxdecoder: frames are now {}x{} {format:?}, rebuilding the output arena",
                 dims.0,
                 dims.1
             );
             self.output.reset();
         }
-        self.last_dims = Some(dims);
+        self.last_shape = Some((dims, format));
 
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let total = w * h + 2 * cw * ch;
+        let (wb, cwb) = (w * bytes_per_sample, cw * bytes_per_sample);
+        let total = wb * h + 2 * cwb * ch;
         let mut slot = self.output.acquire(total, "vpxdecoder")?;
         {
             let dst = &mut slot.data_mut()[..total];
             // SAFETY: libvpx guarantees each plane pointer covers
             // stride × rows bytes for the image it just returned.
             let mut off = 0;
-            for (plane, rows, cols) in [(0usize, h, w), (1, ch, cw), (2, ch, cw)] {
+            for (plane, rows, cols) in [(0usize, h, wb), (1, ch, cwb), (2, ch, cwb)] {
                 let stride = img.stride[plane] as usize;
                 let src = img.planes[plane];
                 for row in 0..rows {
@@ -363,7 +407,7 @@ impl VpxDecoder {
         let mut metadata = source;
         metadata.sequence = self.frames_out;
         self.frames_out += 1;
-        metadata.set_video_dims(dims.0, dims.1, crate::format::PixelFormat::I420);
+        metadata.set_video_dims(dims.0, dims.1, format);
         // What the bitstream said, filled in from what the container said
         // where VPx left an axis unspecified (#265). `source` is the input
         // buffer's metadata, so the container's answer is already on it.
@@ -461,9 +505,12 @@ impl Transform for VpxDecoder {
             FormatCaps::VideoRaw(VideoFormatCaps {
                 width: CapsValue::Any,
                 height: CapsValue::Any,
-                // libvpx is asked for nothing else here; `image_to_buffer`
-                // errors on any other `vpx_img_fmt`.
-                pixel_format: CapsValue::Fixed(crate::format::PixelFormat::I420),
+                // What `image_format` maps libvpx's answers to; it errors on
+                // any other `vpx_img_fmt`. 10-bit is VP9 Profile 2 (#324).
+                pixel_format: CapsValue::List(vec![
+                    crate::format::PixelFormat::I420,
+                    crate::format::PixelFormat::I420_10Le,
+                ]),
                 framerate: CapsValue::Any,
                 layout: MemoryLayout::NONE,
             }),
@@ -496,6 +543,18 @@ impl Transform for VpxDecoder {
             )
         };
         if err != ffi::vpx_codec_err_t::VPX_CODEC_OK {
+            // libvpx's own words for this are its generic ones; say why.
+            if self.codec == VpxCodec::Vp9
+                && let Some(header) = crate::codec::vpx::Vp9KeyframeHeader::parse(data)
+                && header.bit_depth > 8
+                && !Self::decodes_high_bit_depth()
+            {
+                return Err(Error::Config(format!(
+                    "libvpx VP9: a {}-bit stream (profile {}), and this system's libvpx is \
+                     built without high bit depth (--enable-vp9-highbitdepth)",
+                    header.bit_depth, header.profile
+                )));
+            }
             return Err(self.codec_error("decode failed"));
         }
 
@@ -514,7 +573,8 @@ impl Transform for VpxDecoder {
             // on this context (or, with caller-supplied buffers, until libvpx
             // releases the frame buffer — which it cannot do before then).
             let img = unsafe { &*img };
-            out = match self.image_to_external(img, source.clone())? {
+            let format = self.image_format(img)?;
+            out = match self.image_to_external(img, format, source.clone())? {
                 Some(buffer) => Some(buffer),
                 None => {
                     if self.pool.is_some() && !self.warned_external_fallback {
@@ -525,7 +585,7 @@ impl Transform for VpxDecoder {
                         );
                     }
                     self.frame_count += 1;
-                    Some(self.image_to_buffer(img, source)?)
+                    Some(self.image_to_buffer(img, format, source)?)
                 }
             };
         }
@@ -567,7 +627,7 @@ impl std::fmt::Debug for VpxDecoder {
         f.debug_struct("VpxDecoder")
             .field("codec", &self.codec)
             .field("frame_count", &self.frame_count)
-            .field("last_dims", &self.last_dims)
+            .field("last_shape", &self.last_shape)
             .finish()
     }
 }

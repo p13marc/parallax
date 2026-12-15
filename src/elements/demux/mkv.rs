@@ -255,18 +255,26 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 }
 
 /// A video track's bits per sample (#324). AV1's configuration record is
-/// mandatory and exact; `BitsPerChannel` is optional and, where a muxer
-/// writes it, says the same thing for any codec.
+/// mandatory and exact, and so is a VP9 keyframe's header — the track's
+/// first frame, which is the only place WebM's VP9 states it. Failing both,
+/// `BitsPerChannel`, which is optional and, where a muxer writes it, says
+/// the same thing for any codec.
 fn bit_depth_of(
     codec: &MkvCodec,
     codec_private: Option<&[u8]>,
+    first_frame: Option<&[u8]>,
     video: &matroska_demuxer::Video,
 ) -> Option<u8> {
-    let from_record = (*codec == MkvCodec::Av1)
-        .then(|| codec_private.and_then(crate::codec::av1::Av1Config::parse))
-        .flatten()
-        .map(|config| config.bit_depth());
-    from_record.or_else(|| {
+    let from_stream = match codec {
+        MkvCodec::Av1 => codec_private
+            .and_then(crate::codec::av1::Av1Config::parse)
+            .map(|config| config.bit_depth()),
+        MkvCodec::Vp9 => first_frame
+            .and_then(crate::codec::vpx::Vp9KeyframeHeader::parse)
+            .map(|header| header.bit_depth),
+        _ => None,
+    };
+    from_stream.or_else(|| {
         video
             .colour()
             .and_then(|colour| colour.bits_per_channel())
@@ -564,6 +572,7 @@ impl<R: Read + Seek> MkvDemux<R> {
         let cues = super::mkv_cues::scan_cues(&mut reader);
         let rotations = super::mkv_cues::scan_rotations(&mut reader);
         let scanned_chapters = super::mkv_cues::scan_chapters(&mut reader);
+        let first_frames = super::mkv_cues::scan_first_frames(&mut reader);
         let shared = super::mkv_cues::SharedReader::new(reader);
         let raw = shared.clone();
 
@@ -590,7 +599,15 @@ impl<R: Read + Seek> MkvDemux<R> {
                         .find(|(track, _)| *track == entry.track_number().get())
                         .map(|(_, rotation)| *rotation),
                 ),
-                bit_depth: bit_depth_of(&codec, entry.codec_private(), v),
+                bit_depth: bit_depth_of(
+                    &codec,
+                    entry.codec_private(),
+                    first_frames
+                        .iter()
+                        .find(|(track, _)| *track == entry.track_number().get())
+                        .map(|(_, head)| head.as_slice()),
+                    v,
+                ),
             });
             let audio_info = entry.audio().map(|a| MkvAudioInfo {
                 sample_rate: a

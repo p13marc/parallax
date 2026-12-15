@@ -292,7 +292,7 @@ pub struct Mp4VideoInfo {
     /// Pixel aspect ratio (`pasp`) and rotation (`tkhd` matrix), #266.
     pub display: Option<crate::format::DisplayGeometry>,
     /// Bits per sample, when the sample entry says (#324): an AV1 track's
-    /// `av1C` record.
+    /// `av1C` record, a VP9 track's `vpcC`.
     pub bit_depth: Option<u8>,
 }
 
@@ -939,10 +939,16 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
                     ),
                     color: extra.and_then(|e| e.color),
                     display: extra.and_then(|e| e.display),
+                    // AV1's `av1C`, read by the raw scan; VP9's `vpcC`, which
+                    // the crate parses and requires of a `vp09` entry.
                     bit_depth: extra
                         .and_then(|e| e.av1c.as_deref())
                         .and_then(crate::codec::av1::Av1Config::parse)
-                        .map(|config| config.bit_depth()),
+                        .map(|config| config.bit_depth())
+                        .or_else(|| {
+                            let vp09 = track.trak.mdia.minf.stbl.stsd.vp09.as_ref()?;
+                            Some(vp09.vpcc.bit_depth).filter(|&bits| bits > 0)
+                        }),
                 })
             } else {
                 None

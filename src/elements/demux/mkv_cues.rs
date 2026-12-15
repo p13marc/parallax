@@ -56,11 +56,14 @@ const CHAPTER_FLAG_ENABLED: u64 = 0x4598;
 const CHAPTER_DISPLAY: u64 = 0x80;
 const CHAP_STRING: u64 = 0x85;
 const VOID: u64 = 0xEC;
+const SIMPLE_BLOCK: u64 = 0xA3;
+const BLOCK_GROUP: u64 = 0xA0;
+const BLOCK: u64 = 0xA1;
+const CRC32: u64 = 0xBF;
 
 /// The most of one chapter title that is read: a title is a line of text,
 /// and a length field is not a reason to allocate.
 const MAX_TITLE: u64 = 4096;
-const CRC32: u64 = 0xBF;
 
 /// One cue: a stream time and the absolute file offset of the Cluster
 /// element that contains it.
@@ -565,6 +568,121 @@ fn rotation_of_roll(roll: f64) -> Option<crate::format::Rotation> {
     crate::format::Rotation::from_degrees((quarter as u16 % 4) * 90)
 }
 
+/// The first bytes of each track's first frame, by track number: what a
+/// codec says about itself only in its bitstream. VP9 in WebM states its bit
+/// depth nowhere else — no `CodecPrivate`, and `BitsPerChannel` is optional
+/// and ffmpeg does not write it — and the first frame of a track is a
+/// keyframe, whose header does (#324).
+///
+/// From the first [`FIRST_FRAME_CLUSTERS`] clusters, and only unlaced
+/// blocks (video is not laced). At most [`FIRST_FRAME_BYTES`] of each. Empty
+/// when the file is not Matroska or has no such blocks; the reader is left
+/// at the start.
+pub(crate) fn scan_first_frames<R: Read + Seek>(r: &mut R) -> Vec<(u64, Vec<u8>)> {
+    let mut found = Vec::new();
+    let _ = scan_first_frames_inner(r, &mut found);
+    let _ = r.seek(SeekFrom::Start(0));
+    found
+}
+
+/// How many clusters [`scan_first_frames`] reads: the first holds a frame
+/// of every track in a file muxed for playback.
+const FIRST_FRAME_CLUSTERS: usize = 4;
+
+/// What [`scan_first_frames`] keeps of a frame: more than any codec's
+/// leading header needs.
+const FIRST_FRAME_BYTES: usize = 64;
+
+fn scan_first_frames_inner<R: Read + Seek>(
+    r: &mut R,
+    found: &mut Vec<(u64, Vec<u8>)>,
+) -> Option<()> {
+    let file_len = r.seek(SeekFrom::End(0)).ok()?;
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let (id, size) = read_element_header(r)?;
+    if id != EBML_HEADER {
+        return None;
+    }
+    skip(r, size?)?;
+    let (id, _) = read_element_header(r)?;
+    if id != SEGMENT {
+        return None;
+    }
+    let mut clusters = 0;
+    while clusters < FIRST_FRAME_CLUSTERS && pos(r)? < file_len {
+        let (id, size) = read_element_header(r)?;
+        if id != CLUSTER {
+            skip(r, size?)?;
+            continue;
+        }
+        clusters += 1;
+        // A live file's clusters may say no size: such a cluster runs until
+        // the next one starts, which this walk meets as a child.
+        let end = size
+            .and_then(|size| pos(r)?.checked_add(size))
+            .unwrap_or(file_len)
+            .min(file_len);
+        while pos(r)? < end {
+            let at = pos(r)?;
+            let (id, size) = read_element_header(r)?;
+            match id {
+                // The next cluster, after one of unknown size: the outer
+                // walk reads it again.
+                CLUSTER => {
+                    r.seek(SeekFrom::Start(at)).ok()?;
+                    break;
+                }
+                BLOCK_GROUP => {
+                    let group_end = pos(r)?.checked_add(size?)?.min(end);
+                    while pos(r)? < group_end {
+                        let (id, size) = read_element_header(r)?;
+                        let size = size?;
+                        if id == BLOCK {
+                            let block_end = pos(r)?.checked_add(size)?;
+                            first_frame(r, size, found)?;
+                            r.seek(SeekFrom::Start(block_end)).ok()?;
+                        } else {
+                            skip(r, size)?;
+                        }
+                    }
+                    r.seek(SeekFrom::Start(group_end)).ok()?;
+                }
+                SIMPLE_BLOCK => {
+                    let size = size?;
+                    let block_end = pos(r)?.checked_add(size)?;
+                    first_frame(r, size, found)?;
+                    r.seek(SeekFrom::Start(block_end)).ok()?;
+                }
+                _ => skip(r, size?)?,
+            }
+        }
+    }
+    Some(())
+}
+
+/// A block's track and, the first time that track is met, the head of its
+/// frame. The reader is inside the block, `size` bytes from its end.
+fn first_frame<R: Read + Seek>(
+    r: &mut R,
+    size: u64,
+    found: &mut Vec<(u64, Vec<u8>)>,
+) -> Option<()> {
+    let start = pos(r)?;
+    let track = read_vint(r, true)?;
+    // Timecode (2) and flags (1).
+    let mut header = [0u8; 3];
+    r.read_exact(&mut header).ok()?;
+    let laced = header[2] & 0x06 != 0;
+    if laced || found.iter().any(|(seen, _)| *seen == track) {
+        return Some(());
+    }
+    let left = start.checked_add(size)?.checked_sub(pos(r)?)?;
+    let mut head = vec![0u8; left.min(FIRST_FRAME_BYTES as u64) as usize];
+    r.read_exact(&mut head).ok()?;
+    found.push((track, head));
+    Some(())
+}
+
 /// One element header: raw ID (marker kept) and size (`None` = unknown).
 fn read_element_header<R: Read>(r: &mut R) -> Option<(u64, Option<u64>)> {
     let id = read_vint(r, false)?;
@@ -940,6 +1058,59 @@ mod rotation_tests {
             let _ = scan_rotations(&mut Cursor::new(data[..cut].to_vec()));
         }
         assert!(scan_rotations(&mut Cursor::new(b"not matroska".to_vec())).is_empty());
+    }
+
+    /// A block: track number as a one-byte vint, timecode, flags, frame.
+    fn block(track: u8, flags: u8, frame: &[u8]) -> Vec<u8> {
+        [&[0x80 | track, 0, 0, flags][..], frame].concat()
+    }
+
+    /// Each track's first frame, from a SimpleBlock or a BlockGroup's
+    /// Block, and not from a laced block (#324).
+    #[test]
+    fn the_first_frame_of_each_track_is_found() {
+        let mut cluster = el(&[0xE7], &[0]); // Timestamp, skipped
+        cluster.extend(el(&[0xA3], &block(2, 0x06, b"laced"))); // EBML lacing
+        cluster.extend(el(&[0xA3], &block(1, 0x80, b"first of 1")));
+        cluster.extend(el(&[0xA0], &el(&[0xA1], &block(2, 0, b"first of 2"))));
+        cluster.extend(el(&[0xA3], &block(1, 0, b"second of 1")));
+        let data = file(&el(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+
+        let mut reader = Cursor::new(data);
+        assert_eq!(
+            scan_first_frames(&mut reader),
+            vec![(1, b"first of 1".to_vec()), (2, b"first of 2".to_vec())]
+        );
+        assert_eq!(reader.position(), 0, "rewound for the demuxer");
+    }
+
+    /// A live file's cluster may say no size; the next cluster ends it.
+    #[test]
+    fn a_cluster_of_unknown_size_ends_where_the_next_begins() {
+        let mut data = file(&[]);
+        // Clusters after the (empty) segment header, the first of unknown
+        // size written in eight bytes.
+        data.extend([
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        data.extend(el(&[0xA3], &block(1, 0, b"video")));
+        data.extend(el(
+            &[0x1F, 0x43, 0xB6, 0x75],
+            &el(&[0xA3], &block(2, 0, b"audio")),
+        ));
+        // The segment above was written with no payload; give it an unknown
+        // size so the clusters are its children.
+        let segment = data
+            .windows(4)
+            .position(|w| w == [0x18, 0x53, 0x80, 0x67])
+            .unwrap();
+        data[segment + 4] = 0xFF;
+
+        assert_eq!(
+            scan_first_frames(&mut Cursor::new(data)),
+            vec![(1, b"video".to_vec()), (2, b"audio".to_vec())]
+        );
+        assert!(scan_first_frames(&mut Cursor::new(b"not matroska".to_vec())).is_empty());
     }
 }
 

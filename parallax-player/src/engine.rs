@@ -1319,7 +1319,16 @@ impl Engine {
                 }
             }
             VideoCodecKind::Vp9 => {
-                match hw_decoder(opts.hwdec, parallax::gpu::Codec::Vp9, "VP9", &mut decoder) {
+                // The VA-API decoder allocates 8-bit NV12 frames and refuses
+                // a deeper stream once it is running (#201), so a VP9 track
+                // known to be deeper is libvpx's, which decodes it.
+                let hw = if video.bit_depth.is_some_and(|bits| bits > 8) {
+                    decoder = "VP9 · software (VA-API decodes 8 bits)".into();
+                    None
+                } else {
+                    hw_decoder(opts.hwdec, parallax::gpu::Codec::Vp9, "VP9", &mut decoder)
+                };
+                match hw {
                     Some(hw) => pipeline.add_transform("decode", hw),
                     None => pipeline.add_transform("decode", VpxDecoder::vp9()?),
                 }
@@ -1341,11 +1350,13 @@ impl Engine {
         // A picture of more than 8 bits a sample is brought to 8 before the
         // display, which draws 8-bit planes (#324) — until HDR exists, that
         // is all a 10-bit encode can be. An 8-bit picture goes straight on,
-        // still in the decoder's own memory. Only dav1d hands the depth on:
-        // the others decode 8 bits or refuse the stream, so a container that
-        // says 10 about their track buys a copy and nothing else.
+        // still in the decoder's own memory. dav1d and libvpx hand the depth
+        // on (a VP9 track's comes from its first keyframe when the container
+        // says nothing, and a deep one is never given to VA-API, above);
+        // H.264 decodes 8 bits or refuses, so a container that says 10 about
+        // it buys a copy and nothing else.
         let deep = match video.codec {
-            VideoCodecKind::Av1 => video.bit_depth.filter(|&bits| bits > 8),
+            VideoCodecKind::Av1 | VideoCodecKind::Vp9 => video.bit_depth.filter(|&bits| bits > 8),
             _ => None,
         };
         let to_screen = match deep {
@@ -1720,24 +1731,46 @@ mod tests {
     /// — the fixture's lossless samples, divided by four.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_ten_bit_file_reaches_the_display_as_eight_bit_planes() {
+        reaches_the_display_as_eight_bit_planes("tiny_av1_10bit.mkv", true).await;
+    }
+
+    /// A 10-bit VP9 WebM plays the same way: WebM states the depth nowhere
+    /// but in the first keyframe, which the demuxer reads for it. Played
+    /// where libvpx decodes high bit depth (Ubuntu's, so CI's); elsewhere
+    /// the graph is still checked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ten_bit_vp9_file_reaches_the_display_as_eight_bit_planes() {
+        let play = parallax::elements::VpxDecoder::decodes_high_bit_depth();
+        reaches_the_display_as_eight_bit_planes("tiny_vp9_10bit.webm", play).await;
+    }
+
+    async fn reaches_the_display_as_eight_bit_planes(fixture: &str, play: bool) {
         use parallax::format::PixelFormat;
         use parallax_iced::DEFAULT_MAX_LATENESS;
 
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_av1_10bit.mkv");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures")
+            .join(fixture);
         let probed = probe(&path).expect("the fixture probes");
         assert_eq!(
             probed.description.video.as_ref().unwrap().bit_depth,
             Some(10)
         );
+        // Hardware decode allowed: a deep track must still not be handed to
+        // VA-API, which decodes 8 bits.
         let options = Options {
-            hwdec: HwDec::Off,
+            hwdec: HwDec::Auto,
             audio: false,
             sync: false,
             ..Options::default()
         };
         let engine = Engine::build(probed, &options).expect("the pipeline builds");
         assert!(engine.decoder.contains("10-bit"), "{}", engine.decoder);
+        assert!(!engine.decoder.contains(" · VA-API"), "{}", engine.decoder);
+        if !play {
+            engine.teardown().await;
+            return;
+        }
 
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut frames = 0;
