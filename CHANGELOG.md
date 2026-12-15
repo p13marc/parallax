@@ -328,6 +328,74 @@ showed `www.youtube.com/watch` (#502).
 - The recently-played list keeps an address's title as a third
   tab-separated field.
 
+### Added: `PipeWireSink` is the pipeline's clock (#330)
+
+- **A pipeline playing through PipeWire paced its video against the system
+  clock** while the audio ran on the sound card's, which disagree by tens of
+  ppm. Over a film that is audible lip-sync error. An underrun, which the sink
+  pads with silence, moved the audio later for good. `PipeWireSink` now
+  provides an `AudioClock` at priority 150, as `AlsaSink` does, so the
+  executor selects it and makes the sink the sync master. Each graph cycle the
+  process callback counts the frames it has handed the stream and subtracts
+  what PipeWire's time report says still stands ahead of the device. That is
+  the formula in `struct pw_time`: the resampler's frames, the buffers queued
+  ahead, and the graph's delay less the time since it was measured. The count
+  is of content: silence the sink queues on purpose counts, and the padding
+  of an underrun does not. So an underrun stops the clock and the picture
+  waits with the sound. Pause freezes the clock. At the end of the stream
+  it counts the device playing out its queue and then runs on at wall rate.
+  A seek after the end gives it back to the device, and a format change
+  carries it over to the new stream.
+- **The sink keeps its audio on the stream's timeline**, as `AlsaSink` does
+  (#265). It anchors the running-time origin when the clock has played what
+  is queued ahead of the first sample. It fills a gap in the stream with
+  silence and trims an overlap (`with_gap_fill`, `with_max_gap`; same
+  defaults as `AlsaSink`).
+- **A long graph cycle.** PipeWire can run a quantum of 8192 frames (about
+  170 ms at 48 kHz) when power saving is on or a client asks for it. The
+  sink's queue held a fixed 100 ms, so every such cycle found it short and
+  padded the rest with silence; with the clock counting content, the picture
+  ran at 0.59x (6 s of media took 10.25 s on a null sink forced to 8192). The
+  queue now holds 100 ms beyond what the graph took last cycle, and the
+  clock interpolates for up to twice the report interval
+  (`PlayedPosition::set_report_interval`, never less than the 100 ms it had).
+  At 8192 the same run takes 6.25 s. A few frames are still late there
+  across a pause or an underrun (#611). Before the first sample is heard,
+  the sink reports nothing, so the clock stays at zero.
+- Fixed in both sinks: at a rate other than 1, an overlap is measured in
+  running time but cut from a buffer of media, so at 2x the sink trimmed half
+  of what it should and its cursor ran ahead by the difference.
+  `sync::media_frames_at_rate`, the inverse of `frames_at_rate`, converts it.
+- The `pipewire` feature needs PipeWire 0.3.50 (from April 2022), for the
+  `buffered` and `queued_buffers` fields of the time report; it needed 0.3.49.
+- `tests/pipewire_clock_tests.rs` plays through a real PipeWire daemon to the
+  sink named by `PARALLAX_PIPEWIRE_SINK` (a null sink) and checks the clock
+  three ways. Video is paced against it, every frame on time. A pause holds
+  it still. A 400 ms starvation of the source stops it at the content played
+  (2.000 s, where counting the padding read 2.235 s). The tests are ignored
+  unless asked for with `--ignored`.
+
+### Changed (breaking): the audio clock types are `clock::PlayedPosition` and `clock::AudioClock` (#330)
+
+- `elements::AlsaClock` and `AlsaPosition` are gone. `clock::PlayedPosition`
+  is the position cell. Apart from its name, it changes in three ways.
+  `unrelease(at)` returns where a released clock had got to, so a sink can
+  rebase its count to it. `set_report_interval` raises the interpolation
+  cap for a device that reports less often. `frames_at` converts a time to
+  a count at the position's rate.
+- `clock::AudioClock::new(position, name)` is the clock both audio sinks
+  provide; it replaces `AlsaClock::new(sample_rate)` and
+  `AlsaClock::from_position`. `clock::AudioClockProvider` is their shared
+  `ClockProvider`. `AlsaSink::create_clock` returns an `AudioClock`,
+  `AlsaSink::position` returns an `Arc<PlayedPosition>`, and
+  `PipeWireSink::clock` is new.
+- Fixed in both sinks: a seek long after the end of the stream held the
+  clock still. After the end it runs on at the wall's rate, and the count a
+  seek gave back was the device's, from before; the clock never runs
+  backwards, so it waited for the count to catch up, for as long as the
+  stream had sat past its end. The count now goes on from where the clock
+  got to.
+
 ### Added: a stream that runs dry waits instead of stuttering
 
 YouTube serves each request at a fraction of the stream's rate — many 1080p

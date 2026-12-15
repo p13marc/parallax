@@ -264,7 +264,7 @@ fdk-aac = { version = "0.8", optional = true }
 # `v0_3_44` is what gates the `TARGET_OBJECT` key binding, which is how a
 # named device reaches the session manager (#284). PipeWire 0.3.44 is from
 # January 2022; every distribution shipping PipeWire at all is well past it.
-pipewire = { version = "0.10", optional = true, features = ["v0_3_49"] }  # 0.3.49: pw_buffer.requested
+pipewire = { version = "0.10", optional = true, features = ["v0_3_50"] }  # 0.3.49: pw_buffer.requested; 0.3.50: pw_time.buffered and queued_buffers (#330)
 
 # libcamera (modern camera API; needs system libcamera >= 0.4 with dev headers,
 # the crate picks matching pregenerated bindings via pkg-config at build time)
@@ -372,6 +372,10 @@ required-features = ["cli"]
 [[test]]
 name = "launch_cli"
 required-features = ["cli"]
+
+[[test]]
+name = "pipewire_clock_tests"
+required-features = ["pipewire"]
 
 [[bench]]
 name = "throughput"

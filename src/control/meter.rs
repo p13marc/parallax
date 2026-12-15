@@ -355,7 +355,7 @@ pub struct EncodeLatency {
 mod tests {
     use super::*;
 
-    /// Deterministic time, the way `AlsaPosition` does it: pass the instant in,
+    /// Deterministic time, the way `PlayedPosition` does it: pass the instant in,
     /// so the arithmetic tests without sleeping.
     fn at(base: Instant, millis: u64) -> Instant {
         base + Duration::from_millis(millis)

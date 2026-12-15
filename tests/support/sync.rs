@@ -46,11 +46,11 @@ impl Presented {
     }
 }
 
-/// A clock reporting media a device has consumed, like `AlsaClock`.
+/// A clock reporting media a device has consumed, like `AudioClock`.
 #[derive(Debug, Default)]
 pub struct PlayedClock {
     played: AtomicU64,
-    /// Set at EOS, mirroring `AlsaPosition::release`: the stream *ending* is
+    /// Set at EOS, mirroring `PlayedPosition::release`: the stream *ending* is
     /// not a stall, and a frozen master clock would park every other paced
     /// branch forever instead of letting it present its tail.
     released: Mutex<Option<(std::time::Instant, ClockTime)>>,

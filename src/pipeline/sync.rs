@@ -74,7 +74,7 @@
 //!
 //! The clock itself. It stays monotonic:
 //! [`PausableClock`](crate::clock::PausableClock) still folds a pause span out
-//! of `now()`, and `AlsaPosition::release` still lets the clock run at wall
+//! of `now()`, and `PlayedPosition::release` still lets the clock run at wall
 //! rate after the audio stream ends. Only the origin moves.
 
 use crate::clock::ClockTime;
@@ -469,6 +469,24 @@ pub fn frames_at_rate(frames: usize, rate: f64) -> usize {
     (frames as f64 / rate).round() as usize
 }
 
+/// How many frames of *media* fill `frames` of running time at `rate`: the
+/// inverse of [`frames_at_rate`].
+///
+/// [`realign`] measures in running time, the timeline the cursor is on, but
+/// a buffer holds media. At 2x, an overlap of N frames of running time is 2N
+/// frames of the buffer, and a sink that cut N would leave the cursor ahead
+/// by the difference once it advanced over the rest.
+///
+/// A rate of zero or a non-finite one is treated as 1, as [`frames_at_rate`]
+/// treats it.
+pub fn media_frames_at_rate(frames: usize, rate: f64) -> usize {
+    let rate = rate.abs();
+    if !rate.is_finite() || rate == 0.0 || rate == 1.0 {
+        return frames;
+    }
+    (frames as f64 * rate).round() as usize
+}
+
 /// How long `frames` last at `sample_rate`, in nanoseconds.
 pub fn frames_to_nanos(frames: u64, sample_rate: u32) -> u64 {
     frames
@@ -487,8 +505,9 @@ pub enum Realign {
     /// the device plays the new content early and every later sample is off
     /// by the gap.
     Silence(usize),
-    /// The stream overlaps what has already been written: drop this many
-    /// frames off the head.
+    /// The stream overlaps what has already been written by this many
+    /// frames of running time: drop that much off the head, converted to the
+    /// buffer's media frames with [`media_frames_at_rate`].
     Trim(usize),
     /// The discontinuity is beyond anything worth papering over. Start the
     /// timeline again from this buffer.
@@ -1255,7 +1274,10 @@ mod stall_tests {
 
 #[cfg(test)]
 mod rate_tests {
-    use super::{frames_at_rate, frames_to_nanos};
+    use super::{
+        ClockTime, Duration, Realign, frames_at_rate, frames_to_nanos, media_frames_at_rate,
+        realign,
+    };
 
     /// The arithmetic behind #280, on its own: a sink that plays at the
     /// hardware rate keeps the *clock* honest by writing this many frames.
@@ -1292,5 +1314,48 @@ mod rate_tests {
         // Fast enough that a buffer rounds away entirely: the caller writes
         // nothing and leaves the cursor where it was.
         assert_eq!(frames_at_rate(1, 4.0), 0);
+    }
+
+    #[test]
+    fn media_frames_undo_running_frames() {
+        assert_eq!(media_frames_at_rate(512, 2.0), 1024);
+        assert_eq!(media_frames_at_rate(2048, 0.5), 1024);
+        assert_eq!(media_frames_at_rate(512, -2.0), 1024);
+        assert_eq!(media_frames_at_rate(1024, 1.0), 1024);
+        assert_eq!(media_frames_at_rate(1024, 0.0), 1024);
+        assert_eq!(media_frames_at_rate(1024, f64::NAN), 1024);
+        assert_eq!(media_frames_at_rate(frames_at_rate(4800, 2.0), 2.0), 4800);
+    }
+
+    /// What a sink does with a `Trim` at 2x, step by step, as `AlsaSink` and
+    /// `PipeWireSink` do it: the overlap is running time, the buffer is media,
+    /// and the cursor must end where the buffer ends.
+    #[test]
+    fn a_trim_at_a_rate_leaves_the_cursor_where_the_buffer_ends() {
+        const RATE: u32 = 48_000;
+        let ms = |v: u64| ClockTime::from_nanos(v * 1_000_000);
+        let rate = 2.0;
+        // 4800 frames of media at 2x occupy 50 ms of running time. The buffer
+        // starts at 990 ms and the cursor is at 1000 ms: 10 ms overlap.
+        let (rt, expected, media) = (ms(990), ms(1000), 4800usize);
+        let end = rt.nanos() + frames_to_nanos(frames_at_rate(media, rate) as u64, RATE);
+
+        let action = realign(
+            rt,
+            expected,
+            RATE,
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        );
+        let Realign::Trim(overlap) = action else {
+            panic!("expected a trim, got {action:?}");
+        };
+        assert_eq!(overlap, 480, "10 ms of running time");
+        let cut = media_frames_at_rate(overlap, rate);
+        assert_eq!(cut, 960, "10 ms of running time is 20 ms of media at 2x");
+
+        let placed = frames_at_rate(media - cut, rate);
+        let next = action.placed_at(rt, expected).nanos() + frames_to_nanos(placed as u64, RATE);
+        assert_eq!(next, end, "the cursor ends where the buffer does");
     }
 }

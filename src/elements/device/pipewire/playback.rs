@@ -19,22 +19,39 @@
 //! of any size plays every sample exactly once. The FIFO holds at most
 //! [`QUEUE_LATENCY`] of audio; `consume` waits for space, which is where the
 //! pipeline's back-pressure comes from.
+//!
+//! # The clock (#330)
+//!
+//! The sink provides the pipeline's clock, as `AlsaSink` does: an
+//! [`AudioClock`] reading what the device has *played*, at priority 150, so a
+//! pipeline playing through PipeWire paces its video against the sound card
+//! rather than the system clock the card drifts from. Each graph cycle the
+//! process callback counts the frames it has handed the stream and subtracts
+//! what PipeWire says still stands between the next one and the device
+//! (`frames_ahead`: the resampler's frames, the buffers queued ahead, the
+//! graph's delay less the time since it was measured), and publishes the
+//! difference to the clock's [`PlayedPosition`].
+//!
+//! The count is of the stream's *content*: audio, and silence the sink queued
+//! on purpose (a gap filled, a rate other than 1). The silence the callback
+//! pads an underrun with is not counted, so an underrun stops the clock rather
+//! than moving the audio later for good, and the picture waits with it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::spa;
 use tokio::sync::{Notify, oneshot};
 
-use crate::clock::ClockTime;
+use crate::clock::{AudioClock, AudioClockProvider, ClockProvider, ClockTime, PlayedPosition};
 use crate::element::{AsyncSink, ConsumeContext, ExecutionHints};
 use crate::error::Result;
 use crate::event::{Event, EventResult, SeekFlags, SegmentEvent, SegmentFormat};
@@ -42,9 +59,12 @@ use crate::format::{
     AudioFormat, AudioFormatCaps, CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap,
     MediaFormat, MemoryCaps, SampleFormat,
 };
-use crate::pipeline::EndReason;
 use crate::pipeline::seek::LatencyRange;
-use crate::pipeline::sync::{clip_to_segment, frames_at_rate};
+use crate::pipeline::sync::{
+    Anchor, Realign, clip_to_segment, frames_at_rate, frames_to_nanos, media_frames_at_rate,
+    realign,
+};
+use crate::pipeline::{AnchorGate, EndReason};
 
 use crate::elements::device::DeviceError;
 
@@ -74,6 +94,17 @@ const RECONFIGURE_DRAIN: Duration = Duration::from_secs(2);
 /// The format assumed for latency before anything is known.
 const DEFAULT_RATE: u32 = 48_000;
 
+/// The rate the clock counts played frames at, whatever the stream's.
+///
+/// The clock outlives a stream: a format change replaces the stream, and the
+/// played count carries on from where the old one stopped. One fixed unit is
+/// what lets the two add up.
+const CLOCK_RATE: u32 = 48_000;
+
+/// The largest gap filled with silence before the timeline restarts instead,
+/// by default — `AlsaSink`'s.
+const MAX_GAP: Duration = Duration::from_secs(1);
+
 // ============================================================================
 // The FIFO between the pipeline and the device
 // ============================================================================
@@ -89,6 +120,13 @@ struct Fifo {
     head: usize,
     /// Bytes queued and not yet handed over.
     queued: usize,
+    /// Frames of the current stream handed to the device: the queued audio
+    /// and silence, not the process callback's padding. The content timeline
+    /// the clock counts along. Not touched by [`clear`](Self::clear) — what a
+    /// flush drops was never handed.
+    handed: u64,
+    /// Clock frames ([`CLOCK_RATE`]) the streams before this one played.
+    base: u64,
 }
 
 impl Fifo {
@@ -299,10 +337,17 @@ fn quantum_frames(rate: u32) -> u32 {
     (frames.max(1) as u32).next_power_of_two()
 }
 
-/// The FIFO depth, in bytes, for `format`.
-fn queue_limit(format: &AudioFormat) -> usize {
+/// The FIFO depth, in bytes, for `format` when the graph takes
+/// `cycle_frames` a cycle: [`QUEUE_LATENCY`] beyond what the next cycle takes.
+///
+/// A fixed depth is not enough. A graph can run a quantum of 8192 frames
+/// (170 ms at 48 kHz, when power saving is on or another client asks for
+/// it), longer than the queue: every cycle would then find it short and pad
+/// the rest with silence. The clock counts only the content, so it would run
+/// at the queue's share of each cycle and the picture with it.
+fn queue_limit(format: &AudioFormat, cycle_frames: u64) -> usize {
     let frames = u64::from(format.sample_rate) * QUEUE_LATENCY.as_millis() as u64 / 1000;
-    frames as usize * format.bytes_per_frame()
+    (frames + cycle_frames) as usize * format.bytes_per_frame()
 }
 
 /// How long `bytes` of `format` take to play.
@@ -344,13 +389,95 @@ fn open_caps() -> ElementMediaCaps {
 }
 
 // ============================================================================
+// What the device has played (#330)
+// ============================================================================
+
+/// A stream's time report, as plain numbers.
+///
+/// `pw::stream::Time` taken apart, so the arithmetic on it is testable with
+/// no daemon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Snapshot {
+    /// `CLOCK_MONOTONIC` nanoseconds when the report was taken.
+    now: i64,
+    /// The rate of `delay`, seconds per tick: usually 1/the graph's rate.
+    rate_num: u32,
+    rate_denom: u32,
+    /// Ticks until the stream's next output sample is presented; may be
+    /// negative (a user's offset), which counts as none.
+    delay: i64,
+    /// Frames, at the stream's rate, held in the resampler.
+    buffered: u64,
+    /// Buffers queued in the stream and not yet processed.
+    queued_buffers: u32,
+}
+
+impl From<&pw::stream::Time> for Snapshot {
+    fn from(time: &pw::stream::Time) -> Self {
+        let rate = time.rate();
+        Self {
+            now: time.now(),
+            rate_num: rate.num,
+            rate_denom: rate.denom,
+            delay: time.delay(),
+            buffered: time.buffered(),
+            queued_buffers: time.queued_buffers(),
+        }
+    }
+}
+
+/// Frames, at the stream's rate, until the first sample of a buffer queued at
+/// `now` is heard.
+///
+/// PipeWire's own formula (`struct pw_time`, `stream.h`): what the resampler
+/// holds, plus what is queued ahead, plus the graph's delay to the device
+/// less the time since it was measured. The queued buffers are counted at
+/// `buffer_frames` each, because this sink sets no `pw_buffer.size` for
+/// PipeWire to sum.
+fn frames_ahead(time: &Snapshot, now: i64, stream_rate: u32, buffer_frames: u64) -> u64 {
+    let rate = u128::from(stream_rate.max(1));
+    let delay = match time.rate_denom {
+        0 => 0,
+        denom => time.delay.max(0) as u128 * u128::from(time.rate_num) * rate / u128::from(denom),
+    };
+    let elapsed = now.saturating_sub(time.now).max(0) as u128 * rate / 1_000_000_000;
+    let queued = u128::from(time.queued_buffers) * u128::from(buffer_frames);
+    let ahead = u128::from(time.buffered) + queued + delay.saturating_sub(elapsed);
+    u64::try_from(ahead).unwrap_or(u64::MAX)
+}
+
+/// Frames at `stream_rate` as clock frames ([`CLOCK_RATE`]).
+fn to_clock_frames(frames: u64, stream_rate: u32) -> u64 {
+    let frames = u128::from(frames) * u128::from(CLOCK_RATE) / u128::from(stream_rate.max(1));
+    u64::try_from(frames).unwrap_or(u64::MAX)
+}
+
+/// `CLOCK_MONOTONIC` now, in nanoseconds: the clock `pw_time.now` is read on.
+fn monotonic_nanos() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: plain clock_gettime into a valid timespec.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    // CLOCK_MONOTONIC always exists; the zeroed timespec is never read.
+    debug_assert_eq!(rc, 0, "clock_gettime(CLOCK_MONOTONIC) failed");
+    // Casts kept for portability: the libc time types differ per target.
+    #[allow(clippy::unnecessary_cast)]
+    let nanos = ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64;
+    nanos
+}
+
+// ============================================================================
 // The playback thread
 // ============================================================================
 
 /// What the sink and the playback thread share.
-#[derive(Default)]
 struct Shared {
     fifo: Mutex<Fifo>,
+    /// What the device has played: written by the process callback, read
+    /// by the clock this sink provides.
+    position: Arc<PlayedPosition>,
     /// Rung whenever the device takes audio, and on a fault.
     space: Notify,
     /// Paused: the device is fed silence and the queue is held.
@@ -360,6 +487,10 @@ struct Shared {
     draining: AtomicBool,
     /// The first fault the stream reported after start-up.
     fault: Mutex<Option<String>>,
+    /// The frames the graph took last cycle: the queue holds that much on
+    /// top of [`QUEUE_LATENCY`], or a quantum longer than the queue would
+    /// find it short every cycle.
+    cycle_frames: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -367,6 +498,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            fifo: Mutex::default(),
+            position: Arc::new(PlayedPosition::new(CLOCK_RATE)),
+            space: Notify::new(),
+            paused: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            fault: Mutex::new(None),
+            cycle_frames: AtomicU64::new(0),
+        }
+    }
+
     fn fail(&self, message: String) {
         tracing::error!("pipewiresink: {message}");
         let mut fault = lock(&self.fault);
@@ -539,6 +682,9 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
     let Some(format) = local.format.get() else {
         return;
     };
+    // Before this cycle's buffer is queued: the buffers the report counts as
+    // queued are then the ones ahead of it.
+    let time = stream.time().ok().map(|time| Snapshot::from(&time));
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
@@ -551,9 +697,20 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
     let Some(data) = buffer.datas_mut().first_mut() else {
         return;
     };
+    // The content handed before this cycle, and the base it counts from;
+    // `None` while paused, when the clock is frozen anyway.
+    let mut timeline = None;
+    let mut frames = 0;
     let (fill, empty) = match data.data() {
         Some(slice) => {
-            let frames = frames_this_cycle(slice.len() / frame_size, requested);
+            frames = frames_this_cycle(slice.len() / frame_size, requested);
+            shared.cycle_frames.store(frames as u64, Ordering::Relaxed);
+            shared
+                .position
+                .set_report_interval(Duration::from_nanos(frames_to_nanos(
+                    frames as u64,
+                    format.sample_rate,
+                )));
             let out = &mut slice[..frames * frame_size];
             if paused {
                 // Pause holds the queue: the device hears silence and the
@@ -569,6 +726,8 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
             } else {
                 let mut fifo = lock(&shared.fifo);
                 let fill = fill_quantum(&mut fifo, out, silence, !draining);
+                timeline = Some((fifo.handed, fifo.base));
+                fifo.handed += (fill.audio / frame_size) as u64;
                 (fill, fifo.queued == 0)
             }
         }
@@ -579,6 +738,22 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
     *chunk.stride_mut() = frame_size as i32;
     *chunk.size_mut() = fill.size as u32;
     drop(buffer);
+
+    // The first frame of the buffer just queued is heard `ahead` frames from
+    // now, so the one being heard now is that many before it.
+    if let (Some((handed, base)), Some(time)) = (timeline, time) {
+        let ahead = frames_ahead(&time, monotonic_nanos(), format.sample_rate, frames as u64);
+        let played = base.saturating_add(to_clock_frames(
+            handed.saturating_sub(ahead),
+            format.sample_rate,
+        ));
+        // Nothing heard yet (the graph's latency at start): no report, so the
+        // clock stays at "nothing has played" instead of interpolating off a
+        // report of zero and handing the pipeline clock a base that is not.
+        if played > 0 {
+            shared.position.update(played, Instant::now());
+        }
+    }
 
     if fill.audio > 0 {
         shared.space.notify_one();
@@ -661,8 +836,11 @@ fn playback_thread(
 /// silence, an instant rate change mutes playback the way `AlsaSink` does,
 /// and end of stream waits until the device has played the last sample.
 ///
-/// It provides no clock: a pipeline playing through it paces against the
-/// system clock.
+/// It provides the pipeline's clock — what the device has played, at the
+/// priority `AlsaSink` provides its own — and keeps its content on the
+/// stream's timeline: a gap in the incoming audio is filled with silence, an
+/// overlap trimmed, so the picture paced against the clock stays with the
+/// sound (see the module docs).
 pub struct PipeWireSink {
     commands: pw::channel::Sender<Command>,
     thread: Option<thread::JoinHandle<()>>,
@@ -676,6 +854,19 @@ pub struct PipeWireSink {
     /// The rate last announced on the bus, so a change is said once.
     announced_rate: f64,
     stall_warned: bool,
+    /// The clock this sink provides.
+    clock_provider: AudioClockProvider,
+    /// This sink's part of the per-generation anchor handshake (#265): as
+    /// the clock provider it is normally the master.
+    anchor: AnchorGate,
+    /// Running time the next sample queued is due at; `NONE` until the
+    /// first buffer of a generation has been placed.
+    expected_rt: ClockTime,
+    /// Whether a gap in the stream is filled with silence; see
+    /// [`with_gap_fill`](Self::with_gap_fill).
+    gap_fill: bool,
+    /// The largest gap filled before the timeline restarts instead.
+    max_gap: Duration,
 }
 
 impl PipeWireSink {
@@ -688,7 +879,7 @@ impl PipeWireSink {
     pub fn audio(device: Option<&str>) -> Result<Self> {
         pw::init();
 
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new());
         let (commands, receiver) = pw::channel::channel::<Command>();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let thread = {
@@ -711,6 +902,10 @@ impl PipeWireSink {
             }
         }
 
+        let clock_provider = AudioClockProvider::new(Arc::new(AudioClock::new(
+            Arc::clone(&shared.position),
+            "pipewire-audio-clock",
+        )));
         Ok(Self {
             commands,
             thread: Some(thread),
@@ -720,7 +915,37 @@ impl PipeWireSink {
             segment: None,
             announced_rate: 1.0,
             stall_warned: false,
+            clock_provider,
+            anchor: AnchorGate::default(),
+            expected_rt: ClockTime::NONE,
+            gap_fill: true,
+            max_gap: MAX_GAP,
         })
+    }
+
+    /// Whether a gap in the incoming stream is filled with silence (default
+    /// on), as `AlsaSink::with_gap_fill`.
+    ///
+    /// This sink's clock counts what it has handed the device, so a lost
+    /// packet moves the content without moving the clock and every branch
+    /// pacing against it drifts by the gap. Turn it off for a capture
+    /// pipeline that would rather hear the join than a pause.
+    pub fn with_gap_fill(mut self, fill: bool) -> Self {
+        self.gap_fill = fill;
+        self
+    }
+
+    /// The largest gap worth filling before the timeline restarts instead
+    /// (default 1 s), so a bogus timestamp cannot talk the sink into queueing
+    /// minutes of silence.
+    pub fn with_max_gap(mut self, max_gap: Duration) -> Self {
+        self.max_gap = max_gap;
+        self
+    }
+
+    /// The clock this sink provides.
+    pub fn clock(&self) -> Arc<AudioClock> {
+        Arc::clone(self.clock_provider.clock())
     }
 
     /// Fix the format this sink accepts.
@@ -782,6 +1007,17 @@ impl PipeWireSink {
             self.wait_until_played(RECONFIGURE_DRAIN).await?;
             lock(&self.shared.fifo).clear();
         }
+        {
+            // The clock carries on across streams: what the old one played
+            // is the new one's base, and the new one has handed nothing.
+            let played = self.shared.position.now_at(Instant::now());
+            let mut fifo = lock(&self.shared.fifo);
+            fifo.base = self.shared.position.frames_at(played);
+            fifo.handed = 0;
+            // The last cycle was counted at the old stream's rate; the new
+            // stream's first cycle says what it takes.
+            self.shared.cycle_frames.store(0, Ordering::Relaxed);
+        }
         let (reply, answer) = oneshot::channel();
         if self
             .commands
@@ -820,7 +1056,7 @@ impl PipeWireSink {
         format: &AudioFormat,
         data: Vec<u8>,
     ) -> Result<()> {
-        let limit = queue_limit(format);
+        let limit = queue_limit(format, self.shared.cycle_frames.load(Ordering::Relaxed));
         let mut waited = Duration::ZERO;
         loop {
             {
@@ -858,6 +1094,23 @@ impl PipeWireSink {
 
     fn paused(&self) -> bool {
         self.shared.paused.load(Ordering::Acquire)
+    }
+
+    /// How far the clock has to go before a sample queued now is heard.
+    ///
+    /// The clock counts the content the device has played, so the answer is
+    /// the content queued ahead of the sample — handed and still in the
+    /// FIFO — less the reading now. The anchor is placed that far ahead:
+    /// right after a flush little is queued, at start-up a graph delay is.
+    fn until_heard(&self, format: &AudioFormat) -> ClockTime {
+        let next = {
+            let fifo = lock(&self.shared.fifo);
+            let frames = fifo.handed + (fifo.queued / format.bytes_per_frame()) as u64;
+            fifo.base
+                .saturating_add(to_clock_frames(frames, format.sample_rate))
+        };
+        let heard_at = ClockTime::from_nanos(frames_to_nanos(next, CLOCK_RATE));
+        heard_at.saturating_sub(self.shared.position.now_at(Instant::now()))
     }
 
     /// Say once, on the bus and in the log, that playback is muted because
@@ -914,30 +1167,121 @@ impl AsyncSink for PipeWireSink {
         let frames = input.len() / frame_size;
         // Out-of-segment pre-roll, clipped as `AlsaSink` clips it: a seek
         // lands the audio track at or before the reference track's keyframe.
+        let pts = ctx.metadata().pts;
         let (skip, keep) = match &self.segment {
-            Some(seg) => clip_to_segment(seg, ctx.metadata().pts, frames, format.sample_rate),
+            Some(seg) => clip_to_segment(seg, pts, frames, format.sample_rate),
             None => (0, frames),
         };
         if keep == 0 {
             return Ok(());
         }
+        let mut data = &input[skip * frame_size..(skip + keep) * frame_size];
+
+        // Where the first kept sample belongs on the stream's timeline;
+        // `NONE` for an unmapped stream (no segment, or no PTS), which turns
+        // the anchor and the realignment below into no-ops.
+        let first = ClockTime::from_nanos(
+            pts.nanos()
+                .saturating_add(frames_to_nanos(skip as u64, format.sample_rate)),
+        );
+        let running_time = match (&self.segment, pts.to_option()) {
+            (Some(seg), Some(_)) => seg.to_running_time(first),
+            _ => ClockTime::NONE,
+        };
+
+        // Running-time zero for this generation, on behalf of the whole
+        // pipeline (#265): this sample is heard when the clock has played
+        // what is queued ahead of it. A buffer a flushing seek superseded
+        // while it waited belongs to a position nobody plays any more: it
+        // is not queued.
+        if let Some(sync) = ctx.sync()
+            && running_time.is_some()
+        {
+            match self.anchor.settle(sync, sync.flush_epoch()).await {
+                Anchor::Yours => {
+                    let heard_at = ctx.clock_time().saturating_add(self.until_heard(&format));
+                    sync.anchor(self.anchor.generation(), heard_at, running_time);
+                }
+                Anchor::Superseded => return Ok(()),
+                Anchor::Ready => {}
+            }
+        }
+
+        // Keep the queue on the stream's timeline (#265, #330): this sink's
+        // clock counts what it queues, so a gap in the stream would move the
+        // content without moving the clock. `Realign::placed_at` owns where
+        // the first sample written lands.
+        let mut placed_at = Realign::None.placed_at(running_time, self.expected_rt);
+        // The segment's rate (#280): read before the realign, which measures
+        // in running time while the buffer holds media.
+        let rate = self.segment.as_ref().map_or(1.0, |seg| seg.rate.abs());
+        if self.gap_fill {
+            let tolerance = Duration::from_nanos(frames_to_nanos(
+                u64::from(quantum_frames(format.sample_rate)),
+                format.sample_rate,
+            ));
+            let action = realign(
+                running_time,
+                self.expected_rt,
+                format.sample_rate,
+                tolerance,
+                self.max_gap,
+            );
+            placed_at = action.placed_at(running_time, self.expected_rt);
+            match action {
+                Realign::None => {}
+                Realign::Silence(gap) => {
+                    let silence = vec![format.sample_format.silence_byte(); gap * frame_size];
+                    self.enqueue(ctx, &format, silence).await?;
+                    tracing::debug!("pipewiresink: filled a {gap}-frame gap with silence");
+                }
+                Realign::Trim(overlap) => {
+                    let overlap = media_frames_at_rate(overlap, rate);
+                    if overlap >= keep {
+                        // Entirely behind the queue: played, in effect.
+                        return Ok(());
+                    }
+                    data = &data[overlap * frame_size..];
+                    tracing::debug!("pipewiresink: trimmed {overlap} overlapping frames");
+                }
+                Realign::Restart => {
+                    tracing::warn!(
+                        "pipewiresink: stream time jumped from {} to {running_time}; \
+                         restarting the audio timeline there",
+                        self.expected_rt
+                    );
+                    self.expected_rt = ClockTime::NONE;
+                }
+            }
+        }
 
         // A rate other than 1 queues `frames / |rate|` frames of silence in
         // place of the audio — the running time those frames occupy — so the
         // device consumes media at the rate the picture plays it (#280).
-        let rate = self.segment.as_ref().map_or(1.0, |seg| seg.rate.abs());
-        let data = if rate != 1.0 && rate > 0.0 {
+        let (queued, placed) = if rate != 1.0 && rate > 0.0 {
             self.announce_rate(ctx, rate);
-            let frames = frames_at_rate(keep, rate);
+            let frames = frames_at_rate(data.len() / frame_size, rate);
             if frames == 0 {
                 return Ok(());
             }
-            vec![format.sample_format.silence_byte(); frames * frame_size]
+            (
+                vec![format.sample_format.silence_byte(); frames * frame_size],
+                frames,
+            )
         } else {
             self.announce_rate(ctx, 1.0);
-            input[skip * frame_size..(skip + keep) * frame_size].to_vec()
+            (data.to_vec(), data.len() / frame_size)
         };
-        self.enqueue(ctx, &format, data).await
+        self.enqueue(ctx, &format, queued).await?;
+        // Where the next sample is due: where this one landed, plus what was
+        // queued. An unmapped stream leaves the cursor unset.
+        if running_time.is_some() {
+            self.expected_rt = placed_at.saturating_add(ClockTime::from_nanos(frames_to_nanos(
+                placed as u64,
+                format.sample_rate,
+            )));
+        }
+        Ok(())
     }
 
     fn input_media_caps(&self) -> ElementMediaCaps {
@@ -951,6 +1295,10 @@ impl AsyncSink for PipeWireSink {
         ExecutionHints::io_bound()
     }
 
+    fn as_clock_provider(&self) -> Option<&dyn ClockProvider> {
+        Some(&self.clock_provider)
+    }
+
     /// The queue plus one graph quantum sit between a consumed sample and a
     /// heard one.
     fn latency(&self) -> Option<LatencyRange> {
@@ -959,8 +1307,11 @@ impl AsyncSink for PipeWireSink {
             .or(self.pinned)
             .map_or(DEFAULT_RATE, |f| f.sample_rate)
             .max(1);
-        let quantum =
-            Duration::from_nanos(u64::from(quantum_frames(rate)) * 1_000_000_000 / u64::from(rate));
+        // The quantum asked for, or the one the graph runs when it is longer
+        // (the queue holds that much more, see `queue_limit`).
+        let frames =
+            u64::from(quantum_frames(rate)).max(self.shared.cycle_frames.load(Ordering::Relaxed));
+        let quantum = Duration::from_nanos(frames * 1_000_000_000 / u64::from(rate));
         Some(LatencyRange::up_to(ClockTime::from_nanos(
             (QUEUE_LATENCY + quantum).as_nanos() as u64,
         )))
@@ -997,13 +1348,54 @@ impl AsyncSink for PipeWireSink {
             Event::FlushStart => {
                 lock(&self.shared.fifo).clear();
                 self.shared.space.notify_one();
+                // The mapping this sink was playing under goes with it; the
+                // timeline restarts from the first buffer of the next one.
                 self.segment = None;
+                self.expected_rt = ClockTime::NONE;
+                // A seek after the end: the device drives the clock again,
+                // from where the released clock got to. The count goes on from
+                // there, as across a format change, or the clock would hold
+                // still until the device caught up (#610).
+                if let Some(reached) = self.shared.position.unrelease(Instant::now()) {
+                    let mut fifo = lock(&self.shared.fifo);
+                    fifo.base = self.shared.position.frames_at(reached);
+                    fifo.handed = 0;
+                }
+                // No `stall`, unlike `AlsaSink`: the process callback reports
+                // every cycle, and its next report would clear it. Through a
+                // flush those reports carry the same count (content handed,
+                // none added), so the clock gains at most the interpolation
+                // between two of them: one quantum, which is how late the
+                // anchor after a seek can place the picture.
             }
+            // The flush names the generation to anchor for (#265).
+            Event::FlushStop(stop) => self.anchor.open(stop.epoch),
             Event::Segment(seg) if seg.format == SegmentFormat::Time => {
                 self.segment = Some(seg.clone());
             }
-            Event::Pause => self.shared.paused.store(true, Ordering::Release),
-            Event::Resume => self.shared.paused.store(false, Ordering::Release),
+            // A failed stream plays nothing more: the clock runs on at the
+            // wall's rate from here, so other paced branches still move. The
+            // end of the stream releases it in `finish` instead, once the
+            // device has played what it holds: the process callback reports
+            // all through the drain, so until then the clock counts what is
+            // heard. (`AlsaSink` releases at the event: nothing reports its
+            // position while it plays out.)
+            Event::Error(_) => self.shared.position.release(Instant::now()),
+            // Pause freezes the clock at what has been heard — the device
+            // hears silence from here — and resume lets it run on from there.
+            // What was already in the graph (a quantum or so, plus its delay)
+            // plays out after the freeze. The first cycle after the resume
+            // counts it, so the clock steps forward by that much, once:
+            // monotonic, and true to what was heard. `AlsaSink` drops its
+            // device buffer instead and counts it as played.
+            Event::Pause => {
+                self.shared.paused.store(true, Ordering::Release);
+                self.shared.position.freeze(Instant::now());
+            }
+            Event::Resume => {
+                self.shared.paused.store(false, Ordering::Release);
+                self.shared.position.unfreeze(Instant::now());
+            }
             _ => {}
         }
         Some(event)
@@ -1012,26 +1404,38 @@ impl AsyncSink for PipeWireSink {
     /// End of stream waits until the device has played the last sample; an
     /// abandoned run drops what is queued.
     async fn finish(&mut self, reason: EndReason) -> Result<()> {
-        let Some(format) = self.configured else {
-            return Ok(());
-        };
-        if !matches!(reason, EndReason::Eos) {
+        if matches!(reason, EndReason::Eos) {
+            self.play_out().await;
+            // The stream ending is not a stall: other paced branches still
+            // need time to move, so the clock runs on at the wall's rate from
+            // where the device got to.
+            self.shared.position.release(Instant::now());
+        } else {
             lock(&self.shared.fifo).clear();
-            return Ok(());
         }
+        Ok(())
+    }
+}
+
+impl PipeWireSink {
+    /// End of stream: wait until the device has played what is queued,
+    /// within a bound.
+    async fn play_out(&mut self) {
+        let Some(format) = self.configured else {
+            return;
+        };
         // A paused pipeline that is told to stop is not going to play its
         // queue out.
         self.shared.paused.store(false, Ordering::Release);
         let queued = lock(&self.shared.fifo).queued;
         let (reply, drained) = oneshot::channel();
         if self.commands.send(Command::Drain(reply)).is_err() {
-            return Ok(());
+            return;
         }
         let bound = duration_of(queued, &format) + QUANTUM_TARGET * 4 + Duration::from_millis(250);
         if tokio::time::timeout(bound, drained).await.is_err() {
             tracing::debug!("pipewiresink: the device did not finish within {bound:?}");
         }
-        Ok(())
     }
 }
 
@@ -1045,6 +1449,105 @@ mod tests {
             fifo.push(chunk.to_vec());
         }
         fifo
+    }
+
+    // ------------------------------------------------------------------
+    // What the device has played (#330)
+    // ------------------------------------------------------------------
+
+    /// A report taken at one second, on a 48 kHz graph.
+    fn report(delay: i64) -> Snapshot {
+        Snapshot {
+            now: 1_000_000_000,
+            rate_num: 1,
+            rate_denom: 48_000,
+            delay,
+            buffered: 0,
+            queued_buffers: 0,
+        }
+    }
+
+    #[test]
+    fn the_frames_ahead_are_the_graphs_delay_when_nothing_is_queued() {
+        assert_eq!(
+            frames_ahead(&report(1024), 1_000_000_000, 48_000, 1024),
+            1024
+        );
+    }
+
+    #[test]
+    fn time_since_the_report_has_been_played() {
+        // 10 ms after the report, 480 of the 1024 frames have gone.
+        assert_eq!(
+            frames_ahead(&report(1024), 1_010_000_000, 48_000, 1024),
+            544
+        );
+        // Past the delay, nothing of it is left — not a negative count.
+        assert_eq!(frames_ahead(&report(1024), 2_000_000_000, 48_000, 1024), 0);
+    }
+
+    #[test]
+    fn the_resampler_and_the_queue_stand_ahead_too() {
+        let time = Snapshot {
+            buffered: 32,
+            queued_buffers: 2,
+            ..report(1024)
+        };
+        assert_eq!(
+            frames_ahead(&time, 1_000_000_000, 48_000, 512),
+            32 + 2 * 512 + 1024
+        );
+    }
+
+    #[test]
+    fn the_graphs_delay_is_counted_at_the_streams_rate() {
+        // 1024 ticks of a 48 kHz graph is 21.3 ms: 940 frames of a 44.1 kHz
+        // stream, not 1024.
+        assert_eq!(
+            frames_ahead(&report(1024), 1_000_000_000, 44_100, 1024),
+            940
+        );
+    }
+
+    #[test]
+    fn a_negative_delay_or_no_rate_counts_as_none() {
+        // A user's offset can push the delay below zero; `stream.h` says to
+        // clamp it.
+        assert_eq!(frames_ahead(&report(-500), 1_000_000_000, 48_000, 1024), 0);
+        let unrated = Snapshot {
+            rate_denom: 0,
+            ..report(1024)
+        };
+        assert_eq!(frames_ahead(&unrated, 1_000_000_000, 48_000, 1024), 0);
+    }
+
+    #[test]
+    fn the_clock_counts_in_one_rate_whatever_the_stream() {
+        // A second of 44.1 kHz audio and a second of 96 kHz audio are the
+        // same second to the clock, so a format change cannot bend it.
+        assert_eq!(to_clock_frames(44_100, 44_100), u64::from(CLOCK_RATE));
+        assert_eq!(to_clock_frames(96_000, 96_000), u64::from(CLOCK_RATE));
+        let position = PlayedPosition::new(CLOCK_RATE);
+        assert_eq!(
+            position.frames_at(ClockTime::from_secs(1)),
+            u64::from(CLOCK_RATE)
+        );
+        assert_eq!(
+            frames_to_nanos(position.frames_at(ClockTime::from_millis(1500)), CLOCK_RATE),
+            1_500_000_000
+        );
+    }
+
+    #[test]
+    fn a_flush_drops_the_queue_and_keeps_the_timeline() {
+        // What a flush drops was never handed, so the count of what was
+        // stays: the clock does not jump back over audio already heard.
+        let mut fifo = fifo_of(&[&[1; 8]]);
+        fifo.handed = 4_800;
+        fifo.base = 96_000;
+        fifo.clear();
+        assert_eq!(fifo.queued, 0);
+        assert_eq!((fifo.handed, fifo.base), (4_800, 96_000));
     }
 
     /// The bug this replaces: a buffer larger than the quantum lost
@@ -1134,13 +1637,17 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_holds_a_hundred_milliseconds() {
+    fn the_queue_holds_a_hundred_milliseconds_beyond_a_cycle() {
         let format = AudioFormat::new(48_000, 2, SampleFormat::S16Le);
-        assert_eq!(queue_limit(&format), 4800 * 4);
+        assert_eq!(queue_limit(&format, 0), 4800 * 4);
         assert_eq!(
-            duration_of(queue_limit(&format), &format),
+            duration_of(queue_limit(&format, 0), &format),
             Duration::from_millis(100)
         );
+        // A quantum of 8192 frames is longer than the 100 ms: the queue
+        // holds that cycle and the 100 ms on top, or every cycle runs short.
+        assert_eq!(queue_limit(&format, 8192), (4800 + 8192) * 4);
+        assert!(duration_of(queue_limit(&format, 8192), &format) > Duration::from_millis(270));
     }
 
     #[test]

@@ -136,7 +136,7 @@ Feature-gated code is NOT compiled by default — after touching gated modules (
 - `ClockTime` is ns with `ZERO`/`MAX`/`NONE` sentinels; arithmetic saturates and propagates `NONE` rather than panicking.
 - `SystemClock` (monotonic) and `PipelineClock` (base_time, `running_time()`, async `wait_until`/`wait_for`) implement the `Clock` trait.
 - `ClockProvider::{provide_clock, clock_priority}` — priority bands: 0–99 software, 100–199 hardware audio, 200–299 network, 300+ PTP.
-- **Automatic selection**: the executor picks the highest-priority element-provided clock (`AlsaSink`, 150) and records which node provided it — that node is the sync master. Every element gets the clock; the running-time origin is one shared, re-anchorable `SyncBase`, and a paced sink's wait is interruptible by a flush. Detail: `src/pipeline/CLAUDE.md`.
+- **Automatic selection**: the executor picks the highest-priority element-provided clock (`AlsaSink` or `PipeWireSink`, 150 — both an `AudioClock` over a `PlayedPosition`, #330) and records which node provided it — that node is the sync master. Every element gets the clock; the running-time origin is one shared, re-anchorable `SyncBase`, and a paced sink's wait is interruptible by a flush. Detail: `src/pipeline/CLAUDE.md`.
 
 ## Codecs & Devices (feature-gated)
 

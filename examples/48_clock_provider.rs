@@ -34,8 +34,8 @@ use std::time::Instant;
 /// A custom clock implementation for demonstration.
 ///
 /// In a real application, this would wrap hardware timing from:
-/// - ALSA audio device (AlsaClock)
-/// - PipeWire stream timing
+/// - an audio device (`parallax::clock::AudioClock`, what `AlsaSink` and
+///   `PipeWireSink` provide)
 /// - Network time protocol (NTP/PTP)
 struct DemoClock {
     start: Instant,

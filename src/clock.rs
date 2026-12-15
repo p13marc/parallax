@@ -143,16 +143,17 @@ pub trait Clock: Send + Sync {
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// impl ClockProvider for AlsaSink {
-///     fn provide_clock(&self) -> Option<Arc<dyn Clock>> {
-///         Some(Arc::new(AlsaClock::new(&self.pcm, self.sample_rate)))
-///     }
+/// The audio sinks provide an [`AudioClock`] reading what their device has
+/// played, through an [`AudioClockProvider`]:
 ///
-///     fn clock_priority(&self) -> u32 {
-///         100 // Hardware audio clock
-///     }
-/// }
+/// ```rust,ignore
+/// let position = Arc::new(PlayedPosition::new(48_000));
+/// let provider = AudioClockProvider::new(Arc::new(AudioClock::new(
+///     Arc::clone(&position),
+///     "my-audio-clock",
+/// )));
+/// // The sink publishes `position.update(frames_played, Instant::now())`
+/// // as its device plays, and answers `as_clock_provider()` with `&provider`.
 /// ```
 pub trait ClockProvider: Send + Sync {
     /// Return a clock if this element can provide one.
@@ -515,6 +516,350 @@ impl PipelineClock {
     }
 }
 
+// ============================================================================
+// What an audio device has played (#67, #330)
+// ============================================================================
+
+/// How far the clock may extrapolate past its last position report, at
+/// least: a device that reports less often raises it for itself
+/// ([`PlayedPosition::set_report_interval`]).
+///
+/// Between two position reports (`AlsaSink`'s writes, `PipeWireSink`'s graph
+/// cycles) nothing updates the position, so the clock interpolates with
+/// elapsed wall time to stay smooth. That is only honest for
+/// about a period; beyond it the device may have stopped, and a clock that
+/// kept running would drift away from the audio actually being heard.
+const MAX_INTERPOLATION: Duration = Duration::from_millis(100);
+
+/// What an audio device has played, shared between a sink and its clock.
+///
+/// The sink publishes how many frames the device has actually played —
+/// `AlsaSink` from frames written minus `snd_pcm_delay`, `PipeWireSink` from
+/// the stream's time report each graph cycle — and [`AudioClock`] reads it: a
+/// handful of atomics across the gap rather than a shared device handle, which
+/// neither sink could hand over anyway (`alsa::PCM` is `!Sync`, and a PipeWire
+/// stream belongs to its loop's thread).
+///
+/// All arithmetic here is plain integers over an injected `Instant`, so the
+/// behaviour under underrun and stall is unit-testable without a sound card.
+#[derive(Debug)]
+pub struct PlayedPosition {
+    /// Frames the device reports as played.
+    frames_played: AtomicU64,
+    /// Nanoseconds since `epoch` when that count was published, plus one.
+    ///
+    /// Zero means "no report yet", which is not the same as "reported zero at
+    /// the epoch": without the distinction a device that has never played a
+    /// sample would interpolate a full window off its start and hand
+    /// `PipelineClock::start` a non-zero base time.
+    updated_at_nanos: AtomicU64,
+    /// Highest time ever reported, so the clock cannot run backwards.
+    last_reported_nanos: AtomicU64,
+    /// How far past a report the clock may interpolate, in nanoseconds:
+    /// [`MAX_INTERPOLATION`], or twice the device's report interval when that
+    /// is longer.
+    max_interpolation_nanos: AtomicU64,
+    /// Reference instant for the two nanosecond fields above.
+    epoch: std::time::Instant,
+    /// Configured sample rate, for frames → time.
+    sample_rate: u32,
+    /// Nanoseconds since `epoch` when the stream ended, plus one (0 = live).
+    ///
+    /// After release the clock continues at wall rate from where the device
+    /// left off. The stream *ending* is not a stall: paced sinks on other
+    /// branches still need time to advance to present their tail, and a
+    /// frozen master clock would park them forever.
+    released_at_nanos: AtomicU64,
+    /// The derived playback time captured at release.
+    released_base_nanos: AtomicU64,
+    /// Whether the device is stopped and holds nothing (a flush).
+    ///
+    /// While set, [`now_at`](Self::now_at) reports the last published
+    /// position instead of interpolating with wall time. The interpolation
+    /// exists so the clock stays smooth *between* writes; across a seek the
+    /// device genuinely is not playing, and letting it run would fold up to
+    /// `MAX_INTERPOLATION` of playback that never happened into the base a
+    /// sink anchors from. Cleared by the next `update`.
+    stalled: std::sync::atomic::AtomicBool,
+    /// The playback time captured at pause, plus one (0 = live).
+    ///
+    /// While frozen the clock reports exactly this value: a paused device
+    /// consumes nothing, so its clock must hold still — that is what makes
+    /// `PausableClock`'s pause-span fold match reality instead of absorbing
+    /// seconds of queued audio the card kept playing (#156).
+    frozen_nanos: AtomicU64,
+}
+
+impl PlayedPosition {
+    /// A position that has not seen any playback yet.
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            frames_played: AtomicU64::new(0),
+            updated_at_nanos: AtomicU64::new(0),
+            last_reported_nanos: AtomicU64::new(0),
+            max_interpolation_nanos: AtomicU64::new(MAX_INTERPOLATION.as_nanos() as u64),
+            epoch: std::time::Instant::now(),
+            sample_rate: sample_rate.max(1),
+            released_at_nanos: AtomicU64::new(0),
+            released_base_nanos: AtomicU64::new(0),
+            stalled: std::sync::atomic::AtomicBool::new(false),
+            frozen_nanos: AtomicU64::new(0),
+        }
+    }
+
+    /// Pause: pin the clock to the playback time as of `at`.
+    ///
+    /// Idempotent — the first freeze wins, so repeated Pause events cannot
+    /// creep the pinned value forward by interpolation.
+    pub fn freeze(&self, at: std::time::Instant) {
+        let now = self.now_at(at).nanos();
+        let _ = self.frozen_nanos.compare_exchange(
+            0,
+            now.saturating_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Resume: let the clock run again from where it was pinned.
+    ///
+    /// Re-publishes the current frame count at `at`, so interpolation
+    /// restarts from the resume instant instead of counting the paused wall
+    /// span as elapsed playback.
+    pub fn unfreeze(&self, at: std::time::Instant) {
+        self.update(self.frames_played(), at);
+        self.frozen_nanos.store(0, Ordering::Release);
+    }
+
+    /// End-of-stream: freeze the device-derived time base and continue at
+    /// wall rate from it. Idempotent — the first release wins.
+    pub fn release(&self, at: std::time::Instant) {
+        // Capture the base *before* claiming the flag, so the winning value
+        // is computed from live-device time. The claim decides idempotency;
+        // a reader racing between claim and base-store sees base 0, and the
+        // monotonic fetch_max in `now_at` absorbs it — `now_at` here has
+        // already pushed `last_reported_nanos` to at least `base`.
+        let base = self.now_at(at).nanos();
+        let at_nanos =
+            (at.saturating_duration_since(self.epoch).as_nanos() as u64).saturating_add(1);
+        if self
+            .released_at_nanos
+            .compare_exchange(0, at_nanos, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.released_base_nanos.store(base, Ordering::Release);
+        }
+    }
+
+    /// The device stopped and holds nothing: hold the clock still rather
+    /// than interpolating over a gap it is not playing through (#265).
+    ///
+    /// Cleared by the next [`update`](Self::update).
+    pub fn stall(&self) {
+        self.stalled.store(true, Ordering::Release);
+    }
+
+    /// Undo [`release`](Self::release), so a device that is playing again
+    /// drives the clock again.
+    ///
+    /// `release` is a one-shot latch — after EOS the clock free-runs at wall
+    /// rate so other paced branches can present their tail. A seek *after*
+    /// EOS (looping, scrubbing back from the end) restarts real playback,
+    /// and without this the master clock would stay wall-rate forever.
+    ///
+    /// Returns where the released clock had got to as of `at`, if it was
+    /// released. The device's count must go on from there: the clock never
+    /// runs backwards, so a count left where the device stopped would hold
+    /// it still until the count caught up, for as long as the stream sat past
+    /// its end. Each sink rebases its own count to the answer.
+    pub fn unrelease(&self, at: std::time::Instant) -> Option<ClockTime> {
+        if self.released_at_nanos.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let reached = self.now_at(at);
+        self.released_at_nanos.store(0, Ordering::Release);
+        self.released_base_nanos.store(0, Ordering::Release);
+        Some(reached)
+    }
+
+    /// `time` as a count of frames at this position's rate.
+    pub fn frames_at(&self, time: ClockTime) -> u64 {
+        let frames = u128::from(time.nanos()) * u128::from(self.sample_rate) / 1_000_000_000;
+        u64::try_from(frames).unwrap_or(u64::MAX)
+    }
+
+    /// Publish a new device position, observed at `at`.
+    pub fn update(&self, frames_played: u64, at: std::time::Instant) {
+        self.stalled.store(false, Ordering::Release);
+        self.frames_played.store(frames_played, Ordering::Release);
+        self.updated_at_nanos.store(
+            (at.saturating_duration_since(self.epoch).as_nanos() as u64).saturating_add(1),
+            Ordering::Release,
+        );
+    }
+
+    /// How long the device goes between two reports.
+    ///
+    /// The interpolation cap (`MAX_INTERPOLATION`, 100 ms) was sized for an
+    /// ALSA period. A PipeWire graph can run a quantum of 8192 frames, about
+    /// 170 ms at 48 kHz, and a clock that stopped interpolating 100 ms into
+    /// each cycle would stand still for the rest of it and then jump: paced
+    /// video stutters every cycle. So the cap becomes twice the interval,
+    /// which leaves room for a late report, and never less than 100 ms.
+    pub fn set_report_interval(&self, interval: Duration) {
+        let nanos = (interval.as_nanos() as u64)
+            .saturating_mul(2)
+            .max(MAX_INTERPOLATION.as_nanos() as u64);
+        self.max_interpolation_nanos.store(nanos, Ordering::Relaxed);
+    }
+
+    /// The device's playback time as of `at`.
+    ///
+    /// Between reports this interpolates with elapsed wall time, capped at
+    /// `MAX_INTERPOLATION` so a stalled device stops the clock rather than
+    /// letting it run away. The result never decreases: an underrun makes the
+    /// reported position jump, and a clock that went backwards would send every
+    /// PTS-paced sink into an unrecoverable drop loop.
+    pub fn now_at(&self, at: std::time::Instant) -> ClockTime {
+        // A frozen (paused) clock holds still: the device is consuming
+        // nothing, and time that passes here must not count as playback.
+        if let Some(frozen) = self.frozen_nanos.load(Ordering::Acquire).checked_sub(1) {
+            let previous = self.last_reported_nanos.fetch_max(frozen, Ordering::AcqRel);
+            return ClockTime::from_nanos(frozen.max(previous));
+        }
+
+        // A released clock runs at wall rate from the point playback ended.
+        if let Some(released_at) = self
+            .released_at_nanos
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+        {
+            let base = self.released_base_nanos.load(Ordering::Acquire);
+            let now_nanos = at.saturating_duration_since(self.epoch).as_nanos() as u64;
+            let time = base.saturating_add(now_nanos.saturating_sub(released_at));
+            let previous = self.last_reported_nanos.fetch_max(time, Ordering::AcqRel);
+            return ClockTime::from_nanos(time.max(previous));
+        }
+
+        let frames = self.frames_played.load(Ordering::Acquire);
+        if self.stalled.load(Ordering::Acquire) {
+            let played = frames
+                .saturating_mul(1_000_000_000)
+                .checked_div(self.sample_rate as u64)
+                .unwrap_or(0);
+            let previous = self.last_reported_nanos.fetch_max(played, Ordering::AcqRel);
+            return ClockTime::from_nanos(played.max(previous));
+        }
+        let Some(updated_at) = self.updated_at_nanos.load(Ordering::Acquire).checked_sub(1) else {
+            // Nothing has played yet. Report zero rather than interpolating
+            // off the epoch — see `updated_at_nanos`.
+            return ClockTime::ZERO;
+        };
+
+        let played_nanos = frames
+            .saturating_mul(1_000_000_000)
+            .checked_div(self.sample_rate as u64)
+            .unwrap_or(0);
+
+        let now_nanos = at.saturating_duration_since(self.epoch).as_nanos() as u64;
+        let since_update = now_nanos.saturating_sub(updated_at);
+        let cap = self.max_interpolation_nanos.load(Ordering::Relaxed);
+        let interpolated = played_nanos.saturating_add(since_update.min(cap));
+
+        // fetch_max, not a load-then-store: two threads may read the clock at
+        // once, and the loser must not publish a stale maximum.
+        let previous = self
+            .last_reported_nanos
+            .fetch_max(interpolated, Ordering::AcqRel);
+        ClockTime::from_nanos(interpolated.max(previous))
+    }
+
+    /// Frames the device has reported playing.
+    pub fn frames_played(&self) -> u64 {
+        self.frames_played.load(Ordering::Acquire)
+    }
+}
+
+/// The clock an audio sink provides: what its device has played.
+///
+/// The time base is what the *device* has consumed — not wall time. That is
+/// what makes it usable as the A/V master clock: when the sound card runs
+/// slightly fast or slow, or stalls, video paced against this clock follows
+/// the audio rather than drifting away from it.
+///
+/// Until #67 `AlsaSink`'s was `Instant::elapsed()` wearing a `HARDWARE`
+/// badge; since #330 `PipeWireSink` provides one too.
+pub struct AudioClock {
+    position: Arc<PlayedPosition>,
+    name: &'static str,
+}
+
+impl AudioClock {
+    /// A clock reading `position`, called `name` (`alsa-audio-clock`,
+    /// `pipewire-audio-clock`).
+    pub fn new(position: Arc<PlayedPosition>, name: &'static str) -> Self {
+        Self { position, name }
+    }
+
+    /// The position cell this clock reads.
+    pub fn position(&self) -> &Arc<PlayedPosition> {
+        &self.position
+    }
+}
+
+impl Clock for AudioClock {
+    fn now(&self) -> ClockTime {
+        self.position.now_at(std::time::Instant::now())
+    }
+
+    fn flags(&self) -> ClockFlags {
+        ClockFlags::CAN_BE_MASTER | ClockFlags::HARDWARE
+    }
+
+    /// One sample period: 1/sample_rate seconds (~20.8 µs at 48 kHz).
+    fn resolution(&self) -> u64 {
+        1_000_000_000u64 / self.position.sample_rate as u64
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+/// An audio sink's [`ClockProvider`]: its [`AudioClock`], at priority 150
+/// (hardware audio).
+///
+/// A separate value rather than the sink itself, because the sink is not
+/// `Sync` (`AlsaSink` holds an `alsa::PCM`) and `ClockProvider` must be.
+pub struct AudioClockProvider {
+    clock: Arc<AudioClock>,
+}
+
+impl AudioClockProvider {
+    /// The priority both audio sinks provide their clock at.
+    pub const PRIORITY: u32 = 150;
+
+    /// Provide `clock`.
+    pub fn new(clock: Arc<AudioClock>) -> Self {
+        Self { clock }
+    }
+
+    /// The clock provided.
+    pub fn clock(&self) -> &Arc<AudioClock> {
+        &self.clock
+    }
+}
+
+impl ClockProvider for AudioClockProvider {
+    fn provide_clock(&self) -> Option<Arc<dyn Clock>> {
+        Some(self.clock.clone())
+    }
+
+    fn clock_priority(&self) -> u32 {
+        Self::PRIORITY
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,5 +1080,305 @@ mod tests {
         }
         // 3 pauses x 500 ticks paused; 3_500 raw - 1_500 offset.
         assert_eq!(clock.now(), ClockTime::from_nanos(2_000));
+    }
+
+    // ------------------------------------------------------------------
+    // The clock follows the device, not a stopwatch (#67)
+    // ------------------------------------------------------------------
+
+    /// A fixed reference instant, so tests inject time instead of sleeping.
+    fn at(position: &PlayedPosition, millis: u64) -> std::time::Instant {
+        position.epoch + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_silent_device_leaves_the_clock_at_zero() {
+        // The old clock was `Instant::elapsed()`, so it ran whether or not a
+        // single sample had been played.
+        let position = PlayedPosition::new(48_000);
+        assert_eq!(position.now_at(at(&position, 5_000)), ClockTime::ZERO);
+    }
+
+    #[test]
+    fn the_clock_advances_with_frames_the_device_consumed() {
+        let position = PlayedPosition::new(48_000);
+
+        // Half a second of audio played, reported at t=500ms.
+        position.update(24_000, at(&position, 500));
+        assert_eq!(
+            position.now_at(at(&position, 500)),
+            ClockTime::from_nanos(500_000_000)
+        );
+
+        // A device running 10% slow: twice the wall time, only 1.5x the audio.
+        position.update(36_000, at(&position, 1_000));
+        assert_eq!(
+            position.now_at(at(&position, 1_000)),
+            ClockTime::from_nanos(750_000_000),
+            "the clock must follow the device, not the wall"
+        );
+    }
+
+    #[test]
+    fn between_reports_the_clock_interpolates() {
+        let position = PlayedPosition::new(48_000);
+        position.update(48_000, at(&position, 1_000));
+
+        // 20 ms after the report, with no new one: smooth, not frozen.
+        assert_eq!(
+            position.now_at(at(&position, 1_020)),
+            ClockTime::from_nanos(1_020_000_000)
+        );
+    }
+
+    #[test]
+    fn a_device_that_reports_less_often_interpolates_further() {
+        // A PipeWire graph at 8192 frames reports every 170 ms. Capped at
+        // MAX_INTERPOLATION, the clock would stand still for the last 70 ms of
+        // every cycle.
+        let position = PlayedPosition::new(48_000);
+        position.set_report_interval(Duration::from_millis(170));
+        position.update(48_000, at(&position, 1_000));
+        assert_eq!(
+            position.now_at(at(&position, 1_160)),
+            ClockTime::from_millis(1_160),
+            "still running 160 ms after the report"
+        );
+        // It is still a cap: twice the interval, and the clock stops there.
+        assert_eq!(
+            position.now_at(at(&position, 2_000)),
+            ClockTime::from_millis(1_340)
+        );
+
+        // A short interval never lowers the cap below MAX_INTERPOLATION.
+        let position = PlayedPosition::new(48_000);
+        position.set_report_interval(Duration::from_millis(5));
+        position.update(48_000, at(&position, 1_000));
+        assert_eq!(
+            position.now_at(at(&position, 2_000)),
+            ClockTime::from_nanos(1_000_000_000 + MAX_INTERPOLATION.as_nanos() as u64)
+        );
+    }
+
+    #[test]
+    fn a_stalled_device_stops_the_clock_rather_than_running_away() {
+        let position = PlayedPosition::new(48_000);
+        position.update(48_000, at(&position, 1_000));
+
+        // Ten seconds with no further report — the device is gone. The clock
+        // may extrapolate one interpolation window and no further, otherwise a
+        // paced sink would drop every remaining frame as hopelessly late.
+        let stalled = position.now_at(at(&position, 11_000));
+        assert_eq!(
+            stalled,
+            ClockTime::from_nanos(1_000_000_000 + MAX_INTERPOLATION.as_nanos() as u64)
+        );
+    }
+
+    #[test]
+    fn a_released_clock_keeps_running_at_wall_rate() {
+        // End of stream is not a stall: the device played its last frame, and
+        // other paced branches (video presenting its buffered tail) still
+        // need time to advance — a frozen master clock parks them forever.
+        let position = PlayedPosition::new(48_000);
+        position.update(48_000, at(&position, 1_000));
+        position.release(at(&position, 1_000));
+
+        assert_eq!(
+            position.now_at(at(&position, 1_500)),
+            ClockTime::from_nanos(1_500_000_000),
+            "wall rate from the release point"
+        );
+        assert_eq!(
+            position.now_at(at(&position, 11_000)),
+            ClockTime::from_nanos(11_000_000_000),
+            "no interpolation cap after release"
+        );
+    }
+
+    #[test]
+    fn release_is_idempotent_and_monotonic() {
+        let position = PlayedPosition::new(48_000);
+        position.update(48_000, at(&position, 1_000));
+        let before = position.now_at(at(&position, 1_000));
+
+        position.release(at(&position, 1_000));
+        position.release(at(&position, 1_050)); // second release: no effect
+
+        // Still anchored at the first release: wall rate from t=1000, not a
+        // re-anchor at t=1050. (Queries only ever move forward — the
+        // monotonic guard makes an out-of-order query sticky by design.)
+        let after = position.now_at(at(&position, 1_100));
+        assert!(after >= before, "release rewound the clock");
+        assert_eq!(after, ClockTime::from_nanos(1_100_000_000));
+    }
+
+    #[test]
+    fn a_frozen_clock_holds_still_and_resumes_without_the_paused_span() {
+        let position = PlayedPosition::new(48_000);
+
+        // 480 frames at 48 kHz = 10 ms of playback, reported at t=10ms.
+        position.update(480, at(&position, 10));
+        assert_eq!(position.now_at(at(&position, 10)).nanos(), 10_000_000);
+
+        // Pause at t=20ms: the clock pins at 10ms played + 10ms interpolation.
+        position.freeze(at(&position, 20));
+        let frozen = position.now_at(at(&position, 20)).nanos();
+        assert_eq!(frozen, 20_000_000);
+
+        // Five seconds of wall time later it still reads exactly the same —
+        // this is what keeps PausableClock's fold honest (#156).
+        assert_eq!(position.now_at(at(&position, 5_020)).nanos(), frozen);
+
+        // A second freeze while frozen must not creep the value forward.
+        position.freeze(at(&position, 5_020));
+        assert_eq!(position.now_at(at(&position, 5_020)).nanos(), frozen);
+
+        // Resume at t=5_020ms: interpolation restarts from the resume
+        // instant, so 5 ms later the clock has advanced 5 ms, not 5 s.
+        position.unfreeze(at(&position, 5_020));
+        let after = position.now_at(at(&position, 5_025)).nanos();
+        assert!(
+            (frozen..=frozen + 5_000_000).contains(&after),
+            "paused wall span leaked into the clock: {after}"
+        );
+    }
+
+    #[test]
+    fn an_underrun_does_not_rewind_the_clock() {
+        let position = PlayedPosition::new(48_000);
+        position.update(48_000, at(&position, 1_000));
+        let before = position.now_at(at(&position, 1_000));
+
+        // An underrun drains the queue, so written-minus-delay can jump about;
+        // here the recovery reports a *smaller* played count than before.
+        position.update(40_000, at(&position, 1_010));
+        let after = position.now_at(at(&position, 1_010));
+
+        assert!(
+            after >= before,
+            "clock went backwards across an underrun: {before:?} then {after:?}"
+        );
+    }
+
+    #[test]
+    fn playback_resumes_forward_after_an_underrun() {
+        let position = PlayedPosition::new(48_000);
+        position.update(48_000, at(&position, 1_000));
+        position.update(40_000, at(&position, 1_010)); // underrun, clamped
+        position.update(96_000, at(&position, 2_000)); // recovered and ahead
+
+        assert_eq!(
+            position.now_at(at(&position, 2_000)),
+            ClockTime::from_nanos(2_000_000_000),
+            "once the device is genuinely ahead again the clamp must let go"
+        );
+    }
+
+    #[test]
+    fn the_clock_reports_the_position_it_was_built_from() {
+        let position = Arc::new(PlayedPosition::new(48_000));
+        let clock = AudioClock::new(Arc::clone(&position), "alsa-audio-clock");
+
+        position.update(48_000, std::time::Instant::now());
+
+        assert!(clock.now() >= ClockTime::from_nanos(1_000_000_000));
+        assert_eq!(clock.name(), "alsa-audio-clock");
+        assert!(clock.flags().contains(ClockFlags::HARDWARE));
+        assert!(clock.flags().contains(ClockFlags::CAN_BE_MASTER));
+        // One sample at 48 kHz.
+        assert_eq!(clock.resolution(), 20_833);
+        assert_eq!(position.frames_played(), 48_000);
+    }
+
+    // ------------------------------------------------------------------
+    // Clock honesty across a flush (#265)
+    // ------------------------------------------------------------------
+
+    const RATE: u32 = 48_000;
+
+    #[test]
+    fn a_stalled_clock_holds_still_instead_of_interpolating() {
+        // Across a flush the device is stopped and empty. Interpolation
+        // exists to keep the clock smooth *between* writes; letting it run
+        // here folds up to MAX_INTERPOLATION of playback that never happened
+        // into the base the next anchor is taken against.
+        let position = PlayedPosition::new(RATE);
+        let t0 = std::time::Instant::now();
+        position.update(48_000, t0); // one second played
+        assert_eq!(position.now_at(t0), ClockTime::from_secs(1));
+
+        position.stall();
+        for after in [10, 50, 100, 500] {
+            assert_eq!(
+                position.now_at(t0 + Duration::from_millis(after)),
+                ClockTime::from_secs(1),
+                "stalled clock moved after {after} ms"
+            );
+        }
+
+        // Fresh audio clears the stall and time runs again.
+        position.update(96_000, t0 + Duration::from_millis(500));
+        assert_eq!(
+            position.now_at(t0 + Duration::from_millis(500)),
+            ClockTime::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn a_flush_after_eos_lets_the_device_drive_the_clock_again() {
+        // `release` is a one-shot latch: after EOS the clock free-runs at
+        // wall rate so other paced branches can present their tail. A seek
+        // back into the stream restarts real playback, and without
+        // `unrelease` the master clock would stay wall-rate forever.
+        let position = PlayedPosition::new(RATE);
+        let t0 = std::time::Instant::now();
+        position.update(48_000, t0);
+        position.release(t0);
+        let free_running = position.now_at(t0 + Duration::from_millis(400));
+        assert!(
+            free_running > ClockTime::from_secs(1),
+            "a released clock runs at wall rate"
+        );
+
+        assert!(
+            position
+                .unrelease(t0 + Duration::from_millis(400))
+                .is_some()
+        );
+        position.update(96_000, t0 + Duration::from_millis(400));
+        assert_eq!(
+            position.now_at(t0 + Duration::from_millis(400)),
+            ClockTime::from_secs(2),
+            "the device drives the clock again"
+        );
+        // Not released any more: nothing to hand back.
+        assert_eq!(position.unrelease(t0 + Duration::from_millis(500)), None);
+    }
+
+    #[test]
+    fn a_seek_long_after_eos_goes_on_from_where_the_clock_got_to() {
+        // The device played 1 s and the stream ended; the clock ran on at
+        // wall rate for 5 s while the picture sat on its last frame. A seek
+        // back must not leave the clock held at 6 s until the device has
+        // counted 5 more seconds: the sink rebases its count to the reading
+        // `unrelease` hands back, and the device drives it from there.
+        let position = PlayedPosition::new(RATE);
+        let t0 = std::time::Instant::now();
+        position.update(48_000, t0);
+        position.release(t0);
+        let later = t0 + Duration::from_secs(5);
+        let reached = position.unrelease(later).expect("it was released");
+        assert_eq!(reached, ClockTime::from_secs(6));
+
+        let rebased = position.frames_at(reached);
+        assert_eq!(rebased, 6 * 48_000);
+        position.update(rebased, later);
+        position.update(rebased + 4_800, later + Duration::from_millis(100));
+        assert_eq!(
+            position.now_at(later + Duration::from_millis(100)),
+            ClockTime::from_millis(6_100),
+            "the device's 100 ms move the clock at once"
+        );
     }
 }
