@@ -525,6 +525,11 @@ pub struct MkvDemux<R: Read + Seek> {
     /// control (the executor retries produce()), so the frame taken from the
     /// parser must survive the retry instead of being lost.
     pending: Option<PendingFrame>,
+    /// Per audio track, `(track number, block time in ticks, place)`: the
+    /// time of the block its last frame came from, and that frame's place
+    /// in the block's lace. The crate stamps every frame of a laced block
+    /// with the block's time (#552).
+    laces: Vec<(u64, u64, u32)>,
     /// Post-seek skip, **per routed track**: `(track_number, target_ticks)`
     /// entries, each cleared only by that track's own first frame at/after
     /// the target. A single global skip used to be cleared by whichever
@@ -549,7 +554,8 @@ struct PendingFrame {
     /// re-converts straight into the slot once one is free (#144).
     raw: Vec<u8>,
     track: u64,
-    timestamp_ticks: u64,
+    /// The frame's PTS in nanoseconds, `None` for none ([`MkvDemux::lace_pts`]).
+    pts_ns: Option<u64>,
     duration_ticks: Option<u64>,
     is_keyframe: bool,
 }
@@ -694,6 +700,7 @@ impl<R: Read + Seek> MkvDemux<R> {
             reverse_cursor_ticks: None,
             reverse_end_ticks: 0,
             pending: None,
+            laces: Vec::new(),
             skip: Vec::new(),
             scan_budget: DEFAULT_SCAN_BUDGET,
         };
@@ -1089,6 +1096,53 @@ impl<R: Read + Seek> MkvDemux<R> {
             .map(|ticks| (ticks * self.timestamp_scale as f64) as u64)
     }
 
+    /// A block's time in nanoseconds.
+    fn block_ns(&self, ticks: u64) -> u64 {
+        ticks.saturating_mul(self.timestamp_scale)
+    }
+
+    /// The PTS of an audio frame of the block at `ticks` (#552).
+    ///
+    /// The crate stamps every frame of a laced block — several audio frames
+    /// stored as one, which is how mkvmerge writes audio — with the block's
+    /// time, and a decoder that takes its input's PTS laid them all on top
+    /// of each other: `AlsaSink`'s realign trimmed the overlap, and most of
+    /// the sound went. The first frame of a block keeps the block's time; a
+    /// later one is `DefaultDuration` further on per place in the lace when
+    /// the track states one, and otherwise has none, which a decoder reads
+    /// as "straight after the last" (`AudioDecoderElement` continues from
+    /// the samples it decoded).
+    ///
+    /// A lace is told by its frames: consecutive frames of one audio track
+    /// with one time. Only audio is asked: video is not laced, and subtitle
+    /// cues that share a time are separate blocks, each meant at it.
+    fn lace_pts(&mut self, track: u64, ticks: u64) -> Option<u64> {
+        let place = match self.laces.iter_mut().find(|(id, _, _)| *id == track) {
+            Some(entry) if entry.1 == ticks => {
+                entry.2 += 1;
+                entry.2
+            }
+            Some(entry) => {
+                *entry = (track, ticks, 0);
+                0
+            }
+            None => {
+                self.laces.push((track, ticks, 0));
+                0
+            }
+        };
+        let start = self.block_ns(ticks);
+        if place == 0 {
+            return Some(start);
+        }
+        let step = self
+            .default_duration_ns
+            .iter()
+            .find(|(id, _)| *id == track)
+            .map(|(_, d)| *d)?;
+        Some(start.saturating_add(step.saturating_mul(u64::from(place))))
+    }
+
     /// Convert one frame's payload directly into an arena slot and wrap it
     /// with timing metadata — no intermediate `Vec` (#144).
     ///
@@ -1100,7 +1154,7 @@ impl<R: Read + Seek> MkvDemux<R> {
         &mut self,
         track: u64,
         data: &[u8],
-        timestamp_ticks: u64,
+        pts_ns: Option<u64>,
         duration_ticks: Option<u64>,
         is_keyframe: bool,
     ) -> Result<Buffer> {
@@ -1188,10 +1242,13 @@ impl<R: Read + Seek> MkvDemux<R> {
 
         let mut metadata = Metadata::new();
         metadata.stream_id = track as u32;
-        let pts = timestamp_ticks.saturating_mul(self.timestamp_scale);
-        metadata.pts = ClockTime::from_nanos(pts);
-        // Matroska blocks carry presentation time only (see module docs).
-        metadata.dts = ClockTime::from_nanos(pts);
+        if let Some(pts) = pts_ns {
+            metadata.pts = ClockTime::from_nanos(pts);
+            // Matroska blocks carry presentation time only (see module docs).
+            metadata.dts = ClockTime::from_nanos(pts);
+        } else {
+            metadata.pts = ClockTime::NONE;
+        }
         let duration_ns = duration_ticks
             .map(|d| d.saturating_mul(self.timestamp_scale))
             .or_else(|| {
@@ -1382,7 +1439,8 @@ impl<R: Read + Seek> MkvDemux<R> {
             }
             let duration = self.frame.duration;
             let data = std::mem::take(&mut self.frame.data);
-            let result = self.emit_frame(video_track, &data, ts, duration, true);
+            let pts = Some(self.block_ns(ts));
+            let result = self.emit_frame(video_track, &data, pts, duration, true);
             self.frame.data = data;
             // Advance BEFORE returning either way: on arena exhaustion the
             // frame survives in `pending` and the retry must emit it and
@@ -1397,7 +1455,7 @@ impl<R: Read + Seek> MkvDemux<R> {
                         pad: video_pad,
                         raw: self.frame.data.clone(),
                         track: video_track,
-                        timestamp_ticks: ts,
+                        pts_ns: pts,
                         duration_ticks: duration,
                         is_keyframe: true,
                     });
@@ -1441,13 +1499,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
         // read — the executor treats PoolExhausted as flow control and calls
         // produce() again.
         if let Some(p) = self.pending.take() {
-            match self.emit_frame(
-                p.track,
-                &p.raw,
-                p.timestamp_ticks,
-                p.duration_ticks,
-                p.is_keyframe,
-            ) {
+            match self.emit_frame(p.track, &p.raw, p.pts_ns, p.duration_ticks, p.is_keyframe) {
                 Ok(buffer) => {
                     return Ok(DemuxerProduce::Routed(RoutedOutput::single(p.pad, buffer)));
                 }
@@ -1483,6 +1535,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
                         .seek(0)
                         .map_err(|e| Error::Config(format!("MKV rewind failed: {e:?}")))?;
                     self.video_resync = true;
+                    self.laces.clear();
                     // Re-establish the timeline for the new lap: PTS restart
                     // at zero, running time must not. The executor fills in
                     // the base already consumed (#265).
@@ -1570,9 +1623,21 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
             // exhaustion the raw payload is copied once into the pending
             // stash — an allocation only on that rare path.
             let ticks = self.frame.timestamp;
+            let pts = if codec.is_audio() {
+                self.lace_pts(track, ticks)
+            } else {
+                Some(self.block_ns(ticks))
+            };
+            // A block group's `BlockDuration`, which the crate gives only a
+            // group's single frame: it hands a laced group's first frame out
+            // before it reads the group's `BlockDuration`, and the rest of
+            // the lace from a queue with none. So no frame of a lace claims
+            // the whole block's length (`emit_frame` falls back to the
+            // track's `DefaultDuration`), and an unlaced block's own length,
+            // a short last block's, is kept.
             let duration = self.frame.duration;
             let data = std::mem::take(&mut self.frame.data);
-            let result = self.emit_frame(track, &data, ticks, duration, is_key);
+            let result = self.emit_frame(track, &data, pts, duration, is_key);
             self.frame.data = data;
             match result {
                 Ok(buffer) => {
@@ -1583,7 +1648,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
                         pad,
                         raw: self.frame.data.clone(),
                         track,
-                        timestamp_ticks: ticks,
+                        pts_ns: pts,
                         duration_ticks: duration,
                         is_keyframe: is_key,
                     });
@@ -1766,6 +1831,8 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
             tracing::info!("mkvdemux: seek to {target_ns} ns (tick {ticks}, {snap:?})");
             self.pending = None;
             self.video_resync = true;
+            // The block a seek lands on is a new one, even at the same time.
+            self.laces.clear();
             // A loop rewind may have staged a Segment that this seek just
             // superseded; emitting it afterwards would re-anchor both pads at
             // zero on top of the seek's own segment (#265).

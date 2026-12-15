@@ -1130,3 +1130,163 @@ async fn mkv_rotation_reaches_the_frames() {
     handle.wait().await.unwrap();
     assert_eq!(seen, 20);
 }
+
+/// A laced block — several audio frames stored as one, as mkvmerge writes
+/// audio — gave every frame the block's time, so a decoder laid them on top
+/// of each other and the sink trimmed most of the sound away (#552). The
+/// frames after the first are `DefaultDuration` apart when the track states
+/// it, and carry no time otherwise ("straight after the last").
+#[test]
+fn the_frames_of_a_lace_are_not_all_at_the_block_time() {
+    use parallax::element::{Demuxer, DemuxerProduce};
+
+    /// An element with an eight-byte size.
+    fn el(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.push(0x01);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes()[1..]);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn uint(id: &[u8], value: u64) -> Vec<u8> {
+        el(id, &value.to_be_bytes())
+    }
+    /// A file of an AC-3 track whose first block laces three 4-byte frames
+    /// at 0 ms in a block group that says the block lasts 96 ms, and whose
+    /// second is one frame at 96 ms in a block group that says 20 ms; and of
+    /// a UTF-8 subtitle track with two cues at 0 ms, in blocks of their own.
+    fn laced_file(default_duration_ns: Option<u64>) -> Vec<u8> {
+        let header = [
+            uint(&[0x42, 0x86], 1),
+            uint(&[0x42, 0xF7], 1),
+            uint(&[0x42, 0xF2], 4),
+            uint(&[0x42, 0xF3], 8),
+            el(&[0x42, 0x82], b"matroska"),
+            uint(&[0x42, 0x87], 4),
+            uint(&[0x42, 0x85], 2),
+        ]
+        .concat();
+        let info = [
+            uint(&[0x2A, 0xD7, 0xB1], 1_000_000),
+            el(&[0x4D, 0x80], b"test"),
+            el(&[0x57, 0x41], b"test"),
+        ]
+        .concat();
+        let audio = [el(&[0xB5], &48_000f64.to_be_bytes()), uint(&[0x9F], 2)].concat();
+        let mut entry = [
+            uint(&[0xD7], 1),
+            uint(&[0x73, 0xC5], 1),
+            uint(&[0x83], 2),
+            el(&[0x86], b"A_AC3"),
+            el(&[0xE1], &audio),
+        ]
+        .concat();
+        if let Some(ns) = default_duration_ns {
+            entry.extend(uint(&[0x23, 0xE3, 0x83], ns));
+        }
+        let subtitles = [
+            uint(&[0xD7], 2),
+            uint(&[0x73, 0xC5], 2),
+            uint(&[0x83], 0x11),
+            el(&[0x86], b"S_TEXT/UTF8"),
+        ]
+        .concat();
+        let cue = |text: &[u8]| el(&[0xA3], &[&[0x82, 0, 0, 0x80][..], text].concat());
+        // Track 1, timecode 0, fixed-size lacing, three frames, in a block
+        // group with a BlockDuration of 96 ms.
+        let laced = [&[0x81, 0, 0, 0x04, 2][..], b"aaaabbbbcccc"].concat();
+        let laced = [el(&[0xA1], &laced), uint(&[0x9B], 96)].concat();
+        let single = [&[0x81, 0, 0, 0x00][..], b"dddd"].concat();
+        let single = [el(&[0xA1], &single), uint(&[0x9B], 20)].concat();
+        let clusters = [
+            el(
+                &[0x1F, 0x43, 0xB6, 0x75],
+                &[
+                    uint(&[0xE7], 0),
+                    el(&[0xA0], &laced),
+                    cue(b"one"),
+                    cue(b"two"),
+                ]
+                .concat(),
+            ),
+            el(
+                &[0x1F, 0x43, 0xB6, 0x75],
+                &[uint(&[0xE7], 96), el(&[0xA0], &single)].concat(),
+            ),
+        ]
+        .concat();
+        let tracks = [el(&[0xAE], &entry), el(&[0xAE], &subtitles)].concat();
+        let segment = [
+            el(&[0x15, 0x49, 0xA9, 0x66], &info),
+            el(&[0x16, 0x54, 0xAE, 0x6B], &tracks),
+            clusters,
+        ]
+        .concat();
+        [
+            el(&[0x1A, 0x45, 0xDF, 0xA3], &header),
+            el(&[0x18, 0x53, 0x80, 0x67], &segment),
+        ]
+        .concat()
+    }
+    /// Every buffer's payload, PTS and duration in ms (`None` for none),
+    /// with the subtitle track routed or not.
+    fn frames(file: Vec<u8>, subtitles: bool) -> Vec<(Vec<u8>, Option<u64>, Option<u64>)> {
+        let mut demux = MkvDemux::new(Cursor::new(file))
+            .expect("the file opens")
+            .with_subtitle_track(subtitles.then_some(2))
+            .expect("track 2 is a subtitle track");
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            match demux.produce().expect("produce") {
+                DemuxerProduce::Routed(routed) => {
+                    for (_, buffer) in routed {
+                        let ms = |t: parallax::clock::ClockTime| {
+                            t.to_option().map(|t| t.nanos() / 1_000_000)
+                        };
+                        let m = buffer.metadata();
+                        let duration = ms(m.duration).filter(|d| *d > 0);
+                        out.push((buffer.as_bytes().to_vec(), ms(m.pts), duration));
+                    }
+                }
+                DemuxerProduce::Eos => return out,
+                DemuxerProduce::WouldBlock => panic!("MkvDemux never blocks"),
+            }
+        }
+        panic!("no end after {out:?}");
+    }
+
+    let frame = |bytes: &[u8], pts, duration| (bytes.to_vec(), pts, duration);
+    // Each frame of the lace lasts the track's DefaultDuration, not the
+    // block's 96 ms; the unlaced block keeps its own 20.
+    assert_eq!(
+        frames(laced_file(Some(32_000_000)), false),
+        [
+            frame(b"aaaa", Some(0), Some(32)),
+            frame(b"bbbb", Some(32), Some(32)),
+            frame(b"cccc", Some(64), Some(32)),
+            frame(b"dddd", Some(96), Some(20)),
+        ]
+    );
+    // With none, the later frames have no time and no length. Nor does the
+    // first: the crate hands a laced block group's first frame out before it
+    // reads the group's BlockDuration, so no frame claims the whole block.
+    assert_eq!(
+        frames(laced_file(None), false),
+        [
+            frame(b"aaaa", Some(0), None),
+            frame(b"bbbb", None, None),
+            frame(b"cccc", None, None),
+            frame(b"dddd", Some(96), Some(20)),
+        ]
+    );
+    // Two cues at one time are two blocks, each meant at it: the lace rule
+    // is audio's alone.
+    let cues: Vec<_> = frames(laced_file(None), true)
+        .into_iter()
+        .filter(|(bytes, ..)| bytes.len() == 3)
+        .collect();
+    assert_eq!(
+        cues,
+        [frame(b"one", Some(0), None), frame(b"two", Some(0), None)]
+    );
+}

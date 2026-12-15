@@ -244,6 +244,23 @@ or flushed, and its sinks hear `Aborted`, as a sink in a task does.
 - **Breaking:** `RtReport` has a `cut` field (`RtReport::detached()` sets it
   false).
 
+### Fixed: the frames of a laced Matroska block are no longer all at the block's time (#552)
+
+Lacing stores several audio frames in one block, and mkvmerge has used it
+for audio tracks. The `matroska-demuxer` crate stamps every frame of the
+block with the block's time, and `MkvDemux` passed that on. A decoder that
+takes its input's PTS (`AudioDecoderElement` does) laid the frames on top
+of each other, and `AlsaSink`'s realign trimmed the overlap, so most of the
+sound of a laced file was cut. The first frame of a block keeps the block's
+time. Each later frame is the track's `DefaultDuration` further on when the
+track states one, and otherwise carries no PTS, which a decoder reads as
+"straight after the last". A lace is recognised by consecutive frames of
+one audio track that share a time; a seek or a loop forgets it. Only audio
+is read that way: subtitle cues that share a time are separate blocks, and
+each keeps it. Durations are as before: a block group's `BlockDuration`
+reaches only a group's single frame, and the frames of a lace take the
+track's `DefaultDuration`, or none.
+
 ### Added: the followed Twitch channels that are live
 
 - **Player**: signed in to Twitch, the welcome screen lists the followed
