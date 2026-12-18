@@ -89,6 +89,15 @@ struct AppSinkInner {
     /// path. `Notify` is signalled everywhere the condvars are.
     data_available_async: Notify,
     space_available_async: Notify,
+    /// What `ended()` and `ended_blocking()` wait on: the end was recorded,
+    /// or the queue was emptied after it.
+    ///
+    /// A signal of their own (#574). They used to wait on `data_available`,
+    /// which a push signals with `notify_one`: one waiter. When that waiter
+    /// was `ended()` (it loops, the queue not being empty), a pull waiting
+    /// beside it in the same `select!` missed the buffer until the next push.
+    end_changed: Condvar,
+    end_changed_async: Notify,
 }
 
 impl AppSinkInner {
@@ -106,6 +115,12 @@ impl AppSinkInner {
     /// multi-step update, so the poison flag carries no information.
     fn lock(&self) -> std::sync::MutexGuard<'_, AppSinkState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wake everything waiting on `ended()`, sync and async.
+    fn signal_end_changed(&self) {
+        self.end_changed.notify_all();
+        self.end_changed_async.notify_waiters();
     }
 
     /// Try to enqueue without waiting.
@@ -201,6 +216,7 @@ impl AppSinkInner {
         self.space_available_async.notify_waiters();
         self.data_available.notify_all();
         self.data_available_async.notify_waiters();
+        self.signal_end_changed();
     }
 }
 
@@ -266,6 +282,8 @@ impl AppSink {
                 space_available: Condvar::new(),
                 data_available_async: Notify::new(),
                 space_available_async: Notify::new(),
+                end_changed: Condvar::new(),
+                end_changed_async: Notify::new(),
             }),
         }
     }
@@ -342,6 +360,7 @@ impl AppSink {
         drop(state);
         self.inner.data_available.notify_all();
         self.inner.data_available_async.notify_waiters();
+        self.inner.signal_end_changed();
     }
 }
 
@@ -485,8 +504,7 @@ impl AppSinkHandle {
             self.inner.space_available_async.notify_one();
             if drained {
                 // That was the last one: wake anyone waiting on `ended()`.
-                self.inner.data_available.notify_all();
-                self.inner.data_available_async.notify_waiters();
+                self.inner.signal_end_changed();
             }
             return Some(Pulled::Buffer(buffer));
         }
@@ -554,7 +572,9 @@ impl AppSinkHandle {
         loop {
             // Registered eagerly for the same reason as `pull_buffer`: `end()`
             // signals with `notify_waiters`, which leaves no permit behind.
-            let mut notified = std::pin::pin!(self.inner.data_available_async.notified());
+            // Its own signal, not `data_available`, so a push's one wakeup
+            // goes to a pull (#574).
+            let mut notified = std::pin::pin!(self.inner.end_changed_async.notified());
             notified.as_mut().enable();
             {
                 let state = self.inner.lock();
@@ -577,7 +597,7 @@ impl AppSinkHandle {
             {
                 return reason;
             }
-            state = wait_ok(self.inner.data_available.wait(state));
+            state = wait_ok(self.inner.end_changed.wait(state));
         }
     }
 
@@ -941,6 +961,36 @@ mod tests {
         sink.consume(&ctx).await.unwrap();
 
         let pulled = pull.await.unwrap().buffer().expect("a buffer");
+        assert_eq!(pulled.metadata().sequence, 7);
+    }
+
+    /// #574: `ended()` and `pull_buffer()` in one `select!`. A push woke one
+    /// waiter; when that was `ended()`'s (registered first here), the pull
+    /// never heard of the buffer.
+    #[tokio::test]
+    async fn a_pull_beside_ended_in_a_select_gets_the_buffer() {
+        let mut sink = AppSink::new();
+        let handle = sink.handle();
+        let consumer = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                reason = handle.ended() => Err(reason),
+                pulled = handle.pull_buffer() => Ok(pulled),
+            }
+        });
+        // Both waiters are registered by the time this sleep ends.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let buf = create_test_buffer(7);
+        sink.consume(&ConsumeContext::new(&buf)).await.unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(2), consumer)
+            .await
+            .expect("the pull missed the buffer")
+            .unwrap();
+        let Ok(Pulled::Buffer(pulled)) = got else {
+            panic!("expected the buffer, got {got:?}");
+        };
         assert_eq!(pulled.metadata().sequence, 7);
     }
 

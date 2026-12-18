@@ -75,6 +75,16 @@ The factory names `timeout` and `debounce` are gone with them. `AsyncDelay`
 was not an element (a `process` method no adapter calls) and slept on the
 thread too. `Delay` replaces it.
 
+### Fixed: a pull beside `ended()` in a `select!` no longer misses a buffer (#574)
+
+`AppSinkHandle::ended()` waited on the same signal as `pull_buffer()`, and a
+push wakes only one waiter. When the woken one was `ended()`, it found the
+queue not empty and went back to waiting. The pull beside it in the
+`select!` the docs recommend never heard of the buffer until the next push,
+which on a sparse stream (subtitles, metadata, a stalled feed) is a long
+wait. `ended()` and `ended_blocking()` now wait on a signal of their own,
+raised when the end is recorded or the queue empties after it.
+
 ### Fixed: a monitored link no longer stays Busy for good (#534)
 
 A link watched with `Pipeline::monitor_link` is sampled from both sides: the
