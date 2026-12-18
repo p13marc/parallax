@@ -10,6 +10,26 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
+
+A buffer released in any process goes back to its arena through a ring of
+1024 entries in the shared memory, which the owner drains. The owner moved
+the ring's head, and only then cleared the entry it had taken. With the ring
+full, a producer sees room the moment the head moves, so it could reserve
+that very entry and write into it in between. The late clear then erased the
+producer's write. The release was lost, and once the head came round to the
+empty entry the ring stopped draining for good. Every later release took the
+slow full-ring path. The entry is now cleared before the head moves. A test
+that keeps the ring full while it drains jammed within 10,000 releases
+before and now gets all 1.2 million out.
+
+### Fixed: a slice whose end wraps is out of bounds (#547)
+
+`Buffer::slice`, `MemoryHandle::slice`, `SharedSlotRef::slice` and the
+dma-buf and External constructors compared `offset + len` with the length
+unchecked. In a release build a large `offset` wrapped and passed the bound,
+then addressed memory outside the buffer. The sum is now checked.
+
 ### Fixed: the shed limit ends a run like any other error (#535)
 
 With `ExecutorConfig::shed_fatal_after` set, a task that reached the limit

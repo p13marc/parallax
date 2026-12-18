@@ -319,8 +319,14 @@ impl ReleaseQueue {
     ///
     /// Returns `Some(slot_index)` if successful, `None` if the queue is empty
     /// or its head entry is still being written (see [`Self::POP_SPIN_BUDGET`]).
-    /// Only the owner should call this, and one caller at a time — concurrent
-    /// consumers can erase each other's entries (see `ArenaHeader::reclaim_lock`).
+    /// # Precondition
+    ///
+    /// The caller is the ring's only consumer: it holds `ArenaHeader::reclaim_lock`.
+    /// `head` moves by a plain store, so two consumers would take the same
+    /// entry, and one's clear could erase an index a producer has since
+    /// written there. The one caller outside tests is [`SharedArena::reclaim`],
+    /// which takes the lock first and returns early in a `from_fd` client
+    /// (`is_owner` false), so no other process drains the ring either.
     fn try_pop(&self) -> Option<u32> {
         let mut spins = 0u32;
         loop {
@@ -347,24 +353,18 @@ impl ReleaseQueue {
                 continue;
             }
 
-            // Try to advance head
-            match self.head.compare_exchange_weak(
-                head,
-                head.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    // Clear the slot for reuse
-                    self.slots[idx].store(QUEUE_EMPTY, Ordering::Release);
-                    return Some(slot_index);
-                }
-                Err(_) => {
-                    // Shouldn't happen in single-consumer, but handle gracefully
-                    std::hint::spin_loop();
-                    continue;
-                }
-            }
+            // Clear the entry, then publish the new head (#543). The order
+            // matters when the ring is full: the moment `head` moves, a
+            // producer sees room and reserves this very entry. Cleared
+            // afterwards, the producer's index could be erased: the release
+            // lost, and the ring jammed for good once `head` came round to
+            // the empty entry. Published with `Release`, the new head orders
+            // the clear before any write a producer makes after seeing it.
+            // There is one consumer at a time (`reclaim_lock`), so a plain
+            // store moves the head.
+            self.slots[idx].store(QUEUE_EMPTY, Ordering::Relaxed);
+            self.head.store(head.wrapping_add(1), Ordering::Release);
+            return Some(slot_index);
         }
     }
 
@@ -1610,7 +1610,7 @@ impl SharedSlotRef {
     /// Panics if `offset + len > self.len()`.
     pub fn slice(&self, offset: usize, len: usize) -> SharedSlotRef {
         assert!(
-            offset + len <= self.data_len,
+            crate::buffer::fits(offset, len, self.data_len),
             "slice exceeds slot bounds: {} + {} > {}",
             offset,
             len,
@@ -1850,6 +1850,75 @@ mod tests {
             }
             assert!(queue.is_empty());
         }
+    }
+
+    /// #543: with the ring full, a producer sees room the moment the consumer
+    /// moves `head`, and reserves the entry the consumer has just taken.
+    /// The consumer used to clear that entry only after moving `head`, so a
+    /// producer quick enough to write in between had its index erased: the
+    /// release was lost, and the ring stopped draining once `head` came
+    /// round to the erased entry. Producers here keep the ring full while one
+    /// consumer drains it. Every index must come out once, and the ring
+    /// must not jam.
+    #[test]
+    fn a_full_ring_loses_nothing_while_it_drains() {
+        use std::sync::Arc;
+
+        const PRODUCERS: u32 = 3;
+        const EACH: u32 = 400_000;
+        let queue = Arc::new(ReleaseQueue {
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+            _pad: [0; 56],
+            slots: std::array::from_fn(|_| AtomicU32::new(QUEUE_EMPTY)),
+        });
+        // Set when the consumer gives up, so a jammed run does not leave the
+        // producers spinning for the rest of the suite.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|p| {
+                let queue = Arc::clone(&queue);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    for i in 0..EACH {
+                        while !queue.try_push(p * EACH + i) {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let mut seen = vec![false; (PRODUCERS * EACH) as usize];
+        let mut got = 0u32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while got < PRODUCERS * EACH {
+            match queue.try_pop() {
+                Some(index) => {
+                    assert!(!seen[index as usize], "index {index} came out twice");
+                    seen[index as usize] = true;
+                    got += 1;
+                }
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        stop.store(true, Ordering::Relaxed);
+                        panic!(
+                            "the ring jammed with {got} of {} out ({} queued)",
+                            PRODUCERS * EACH,
+                            queue.len()
+                        );
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        for p in producers {
+            p.join().unwrap();
+        }
+        assert!(queue.is_empty());
     }
 
     #[test]

@@ -70,6 +70,14 @@ pub enum MemoryHandle {
     },
 }
 
+/// Whether `offset..offset + len` lies within `0..size`. The sum is checked:
+/// unchecked, a large `offset` wrapped in a release build and passed the
+/// bound it was meant to fail (#547).
+#[inline]
+pub(crate) fn fits(offset: usize, len: usize, size: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
 impl MemoryHandle {
     /// Create a CPU memory handle from a SharedSlotRef.
     ///
@@ -118,7 +126,7 @@ impl MemoryHandle {
     /// Panics if `offset + len` exceeds the mapping.
     pub fn from_dmabuf_with_len(slot: Arc<DmaBufSlot>, offset: usize, len: usize) -> Self {
         assert!(
-            offset + len <= slot.segment().size(),
+            fits(offset, len, slot.segment().size()),
             "requested range exceeds dmabuf size"
         );
         Self::DmaBuf { slot, offset, len }
@@ -142,7 +150,7 @@ impl MemoryHandle {
     /// Panics if `offset + len` exceeds the span.
     pub fn from_external_with_len(slot: Arc<ExternalSlot>, offset: usize, len: usize) -> Self {
         assert!(
-            offset + len <= slot.len(),
+            fits(offset, len, slot.len()),
             "requested range exceeds external span"
         );
         Self::External { slot, offset, len }
@@ -314,7 +322,7 @@ impl MemoryHandle {
     /// Panics if `offset + len > self.len()`.
     pub fn slice(&self, offset: usize, len: usize) -> Self {
         assert!(
-            offset + len <= self.len(),
+            fits(offset, len, self.len()),
             "sub-handle exceeds parent bounds"
         );
         match self {
@@ -877,6 +885,35 @@ mod tests {
         let slot = arena.acquire().unwrap();
         let handle = MemoryHandle::new(slot);
         let _ = handle.slice(900, 200); // 900 + 200 > 1024
+    }
+
+    /// #547: an offset so large that `offset + len` wraps is out of bounds.
+    /// Unchecked, the sum wrapped to 1 in a release build and passed; in a
+    /// debug build it panicked on the overflow instead of the bound.
+    #[test]
+    #[should_panic(expected = "sub-handle exceeds parent bounds")]
+    fn a_slice_whose_end_wraps_is_out_of_bounds() {
+        let arena = SharedArena::new(1024, 4).unwrap();
+        let handle = MemoryHandle::new(arena.acquire().unwrap());
+        let _ = handle.slice(usize::MAX, 2);
+    }
+
+    /// The slot's own bound, the one `MemoryHandle::slice` reaches through.
+    #[test]
+    #[should_panic(expected = "slice exceeds slot bounds")]
+    fn a_slot_slice_whose_end_wraps_is_out_of_bounds() {
+        let arena = SharedArena::new(1024, 4).unwrap();
+        let slot = arena.acquire().unwrap();
+        let _ = slot.slice(usize::MAX, 2);
+    }
+
+    #[test]
+    fn fits_checks_the_sum() {
+        assert!(fits(0, 16, 16));
+        assert!(fits(16, 0, 16));
+        assert!(!fits(1, 16, 16));
+        assert!(!fits(usize::MAX, 2, 16));
+        assert!(!fits(2, usize::MAX, 16));
     }
 }
 
