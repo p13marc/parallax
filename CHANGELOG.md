@@ -10,6 +10,13 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a link seen `Busy` has its backpressure event counted (#632)
+
+`SharedFlowState::set_signal` published `Busy` and only then incremented
+`backpressure_events`, so a reader in between saw `Busy` with no event
+counted. That made `backpressure_tests::monitored_link_reports_busy_then_ready`
+flaky in CI. The event is now counted before the signal is published.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

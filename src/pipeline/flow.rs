@@ -103,12 +103,33 @@ impl SharedFlowState {
     }
 
     /// Set the flow signal.
+    ///
+    /// A move into `Busy` is counted as a backpressure event *before* it is
+    /// published (#632). Counted after, a reader that saw `Busy` could read
+    /// the count as 0. The count stands only if this call is the one that
+    /// moves the signal; a call that loses the race takes its count back.
     #[inline]
     pub fn set_signal(&self, signal: FlowSignal) {
-        let old = self.signal.swap(signal as u32, Ordering::Release);
-        // Track backpressure events
-        if signal == FlowSignal::Busy && FlowSignal::from(old as u8) != FlowSignal::Busy {
+        if signal != FlowSignal::Busy {
+            self.signal.store(signal as u32, Ordering::Release);
+            return;
+        }
+        let busy = FlowSignal::Busy as u32;
+        let mut current = self.signal.load(Ordering::Acquire);
+        while current != busy {
             self.backpressure_events.fetch_add(1, Ordering::Relaxed);
+            match self.signal.compare_exchange_weak(
+                current,
+                busy,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(now) => {
+                    self.backpressure_events.fetch_sub(1, Ordering::Relaxed);
+                    current = now;
+                }
+            }
         }
     }
 
@@ -296,6 +317,45 @@ mod tests {
         state.record_drop();
         state.record_drop();
         assert_eq!(state.frames_dropped(), 2);
+    }
+
+    /// Whoever sees `Busy` sees its event counted (#632). The signal was
+    /// published first and counted after, so a reader in between read
+    /// `Busy` with no event: a flaky `backpressure_tests` assertion.
+    #[test]
+    fn busy_is_seen_with_its_event_counted() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const ROUNDS: usize = 20_000;
+        let states: Arc<Vec<SharedFlowState>> =
+            Arc::new((0..ROUNDS).map(|_| SharedFlowState::new()).collect());
+        let reader_at = Arc::new(AtomicUsize::new(0));
+
+        let writer = {
+            let (states, reader_at) = (states.clone(), reader_at.clone());
+            std::thread::spawn(move || {
+                for (i, state) in states.iter().enumerate() {
+                    // Publish while the reader is already watching this one.
+                    while reader_at.load(Ordering::Acquire) < i {
+                        std::hint::spin_loop();
+                    }
+                    state.set_signal(FlowSignal::Busy);
+                }
+            })
+        };
+        let mut uncounted = 0;
+        for (i, state) in states.iter().enumerate() {
+            reader_at.store(i, Ordering::Release);
+            while state.signal() != FlowSignal::Busy {
+                std::hint::spin_loop();
+            }
+            if state.backpressure_events() == 0 {
+                uncounted += 1;
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(uncounted, 0, "Busy seen before its event was counted");
     }
 
     #[test]
