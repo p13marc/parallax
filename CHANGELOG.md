@@ -10,6 +10,20 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a Matroska seek lands only on the video track's cues (#555)
+
+`MkvDemux` read every cue point as a video keyframe, whatever track it
+indexed. mkvmerge writes cues for subtitle blocks, among others. On those, a
+forward seek could land on a subtitle cue and report it as the landing.
+Every track's skip floor went there while video waited for its next real
+keyframe, and reverse playback scanned that cluster for a keyframe that was
+not in it. The cue table now holds only the cues on the video track being
+played (`CueTrack`), or every cue when there is no video. A cue that names no
+track is still used. A kept time still lands at the smallest cluster any
+track's position at that time names, so one landing covers every track. A
+file whose cues name only other tracks now seeks without an index, as a
+cue-less file does.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented

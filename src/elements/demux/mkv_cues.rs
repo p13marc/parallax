@@ -37,6 +37,7 @@ const CUE_POINT: u64 = 0xBB;
 const CUE_TIME: u64 = 0xB3;
 const CUE_TRACK_POSITIONS: u64 = 0xB7;
 const CUE_CLUSTER_POSITION: u64 = 0xF1;
+const CUE_TRACK: u64 = 0xF7;
 const CLUSTER: u64 = 0x1F43_B675;
 const TRACKS: u64 = 0x1654_AE6B;
 const TRACK_ENTRY: u64 = 0xAE;
@@ -76,18 +77,64 @@ pub(crate) struct CueEntry {
     pub cluster_offset: u64,
 }
 
-/// Read the file's cue table, tolerating anything.
+/// One `CueTrackPositions` as the file states it: the track it indexes, and
+/// where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrackCue {
+    /// `CueTrack`. Mandatory in the format; `None` when a file leaves it out.
+    pub track: Option<u64>,
+    pub entry: CueEntry,
+}
+
+/// The landings a seek may use: the cues on `video`, or every cue when there
+/// is no video track (#555).
+///
+/// A cue indexes one track's block, and only a video track's cue is a video
+/// keyframe. mkvmerge writes cues for subtitle blocks, among others; taken
+/// for video keyframes, a forward seek landed on one and reported it as the
+/// landing, every track's skip floor went there while video waited for the
+/// next real keyframe, and reverse playback scanned its cluster for a
+/// keyframe that was not in it. A cue that names no track is kept: before
+/// this every cue was, and such a file says nothing better.
+///
+/// The filter picks the *times*. Each kept time lands at the smallest
+/// cluster any position at that time names, whichever track it indexes, so
+/// one landing still covers every track's blocks from that time on.
+pub(crate) fn cue_table(cues: &[TrackCue], video: Option<u64>) -> Vec<CueEntry> {
+    let landings: std::collections::BTreeSet<u64> = cues
+        .iter()
+        .filter(|cue| video.is_none() || cue.track.is_none() || cue.track == video)
+        .map(|cue| cue.entry.time_ticks)
+        .collect();
+    let mut table: Vec<CueEntry> = cues
+        .iter()
+        .filter(|cue| landings.contains(&cue.entry.time_ticks))
+        .map(|cue| cue.entry)
+        .collect();
+    table.sort_by_key(|e| (e.time_ticks, e.cluster_offset));
+    table.dedup_by_key(|e| e.time_ticks);
+    if table.is_empty() && !cues.is_empty() {
+        tracing::debug!(
+            "mkvdemux: {} cues, none on the video track — seeking without an index",
+            cues.len()
+        );
+    }
+    table
+}
+
+/// Read the file's cues, tolerating anything. [`cue_table`] makes them the
+/// table a seek reads.
 ///
 /// Infallible by policy: any structural surprise returns the entries found
 /// so far (usually none), and the seek path falls back to the crate. The
 /// reader is rewound to the start before returning, whatever happened.
-pub(crate) fn scan_cues<R: Read + Seek>(r: &mut R) -> Vec<CueEntry> {
+pub(crate) fn scan_cues<R: Read + Seek>(r: &mut R) -> Vec<TrackCue> {
     let entries = scan_cues_inner(r).unwrap_or_default();
     let _ = r.seek(SeekFrom::Start(0));
     entries
 }
 
-fn scan_cues_inner<R: Read + Seek>(r: &mut R) -> Option<Vec<CueEntry>> {
+fn scan_cues_inner<R: Read + Seek>(r: &mut R) -> Option<Vec<TrackCue>> {
     let file_len = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
 
@@ -185,13 +232,13 @@ fn parse_seek_head<R: Read + Seek>(
     Some(found)
 }
 
-/// Cues → sorted, bounds-checked cue table.
+/// Cues → every bounds-checked track position, in file order.
 fn parse_cues<R: Read + Seek>(
     r: &mut R,
     size: u64,
     segment_data_offset: u64,
     file_len: u64,
-) -> Option<Vec<CueEntry>> {
+) -> Option<Vec<TrackCue>> {
     let end = pos(r)? + size;
     let mut entries = Vec::new();
     while pos(r)? < end {
@@ -203,9 +250,8 @@ fn parse_cues<R: Read + Seek>(
         }
         let point_end = pos(r)? + sz;
         let mut time = None;
-        // Several CueTrackPositions may share a point; the smallest cluster
-        // position covers every track from one landing.
-        let mut cluster_pos: Option<u64> = None;
+        // `CueTime` may follow the positions it times, so they wait for it.
+        let mut positions: Vec<(Option<u64>, u64)> = Vec::new();
         while pos(r)? < point_end {
             let (id, sz) = read_element_header(r)?;
             let sz = sz?;
@@ -213,32 +259,41 @@ fn parse_cues<R: Read + Seek>(
                 CUE_TIME => time = Some(read_uint(r, sz)?),
                 CUE_TRACK_POSITIONS => {
                     let tp_end = pos(r)? + sz;
+                    let mut track = None;
+                    let mut cluster_pos = None;
                     while pos(r)? < tp_end {
                         let (id, sz) = read_element_header(r)?;
                         let sz = sz?;
                         match id {
-                            CUE_CLUSTER_POSITION => {
-                                let p = read_uint(r, sz)?;
-                                cluster_pos = Some(cluster_pos.map_or(p, |c: u64| c.min(p)));
-                            }
+                            CUE_TRACK => track = Some(read_uint(r, sz)?),
+                            CUE_CLUSTER_POSITION => cluster_pos = Some(read_uint(r, sz)?),
                             _ => skip(r, sz)?,
                         }
+                    }
+                    if let Some(p) = cluster_pos {
+                        positions.push((track, p));
                     }
                 }
                 _ => skip(r, sz)?,
             }
         }
-        if let (Some(time_ticks), Some(p)) = (time, cluster_pos)
-            && let Some(cluster_offset) = segment_data_offset.checked_add(p)
-            && cluster_offset < file_len
-        {
-            entries.push(CueEntry {
-                time_ticks,
-                cluster_offset,
-            });
+        let Some(time_ticks) = time else {
+            continue;
+        };
+        for (track, p) in positions {
+            if let Some(cluster_offset) = segment_data_offset.checked_add(p)
+                && cluster_offset < file_len
+            {
+                entries.push(TrackCue {
+                    track,
+                    entry: CueEntry {
+                        time_ticks,
+                        cluster_offset,
+                    },
+                });
+            }
         }
     }
-    entries.sort_by_key(|e| e.time_ticks);
     Some(entries)
 }
 
@@ -824,6 +879,7 @@ const _: [u64; 2] = [VOID, CRC32];
 
 #[cfg(test)]
 mod tests {
+    use super::rotation_tests::{el, file};
     use super::*;
     use std::io::Cursor;
 
@@ -832,7 +888,7 @@ mod tests {
     const VP8_VORBIS_WEBM: &[u8] = include_bytes!("../../../tests/fixtures/tiny_vp8_vorbis.webm");
 
     fn cues(data: &[u8]) -> Vec<CueEntry> {
-        scan_cues(&mut Cursor::new(data.to_vec()))
+        cue_table(&scan_cues(&mut Cursor::new(data.to_vec())), None)
     }
 
     #[test]
@@ -858,6 +914,57 @@ mod tests {
                 assert!(pair[0].time_ticks <= pair[1].time_ticks, "{name}: sorted");
             }
         }
+    }
+
+    /// A cue point: its time and `(track, cluster position)` pairs, a
+    /// `None` track leaving `CueTrack` out.
+    fn cue_point(time: u8, positions: &[(Option<u8>, u8)]) -> Vec<u8> {
+        let mut point = el(&[0xB3], &[time]);
+        for (track, cluster) in positions {
+            let mut tp = track.map(|t| el(&[0xF7], &[t])).unwrap_or_default();
+            tp.extend(el(&[0xF1], &[*cluster]));
+            point.extend(el(&[0xB7], &tp));
+        }
+        el(&[0xBB], &point)
+    }
+
+    /// `(time, cluster offset from the lowest landing)` for each landing.
+    fn landings(table: Vec<CueEntry>) -> Vec<(u64, u64)> {
+        let base = table.iter().map(|e| e.cluster_offset).min().unwrap_or(0);
+        table
+            .iter()
+            .map(|e| (e.time_ticks, e.cluster_offset - base))
+            .collect()
+    }
+
+    /// Only the video track's cues are keyframe landings (#555). Here track
+    /// 1 is video, 2 audio and 3 subtitles: the cue at 70 indexes a subtitle
+    /// block, which a seek used to take for a video keyframe.
+    #[test]
+    fn only_the_video_tracks_cues_are_landings() {
+        let mut points = cue_point(0, &[(Some(1), 0), (Some(2), 0)]);
+        points.extend(cue_point(70, &[(Some(3), 5)]));
+        points.extend(cue_point(100, &[(Some(1), 9), (Some(2), 5)]));
+        let data = file(&el(&[0x1C, 0x53, 0xBB, 0x6B], &points));
+        let all = scan_cues(&mut Cursor::new(data));
+        assert_eq!(all.len(), 5, "{all:?}");
+
+        // Video picks the times; the landing is the point's smallest
+        // cluster, which covers the audio block that sits before the
+        // keyframe's (review 1001).
+        assert_eq!(landings(cue_table(&all, Some(1))), [(0, 0), (100, 5)]);
+        // No video track: every cue, one per time, the smallest cluster.
+        assert_eq!(landings(cue_table(&all, None)), [(0, 0), (70, 5), (100, 5)]);
+    }
+
+    /// A cue that leaves out `CueTrack` says nothing better than before,
+    /// when every cue was a landing: it stays one.
+    #[test]
+    fn a_cue_that_names_no_track_stays_a_landing() {
+        let points = [cue_point(0, &[(Some(1), 0)]), cue_point(40, &[(None, 3)])].concat();
+        let data = file(&el(&[0x1C, 0x53, 0xBB, 0x6B], &points));
+        let all = scan_cues(&mut Cursor::new(data));
+        assert_eq!(landings(cue_table(&all, Some(1))), [(0, 0), (40, 3)]);
     }
 
     #[test]
@@ -972,7 +1079,8 @@ mod rotation_tests {
         out
     }
 
-    fn file(tracks: &[u8]) -> Vec<u8> {
+    /// An EBML header and a segment holding `children`.
+    pub(super) fn file(tracks: &[u8]) -> Vec<u8> {
         let mut out = el(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
         out.extend(el(&[0x18, 0x53, 0x80, 0x67], tracks));
         out

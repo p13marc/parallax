@@ -461,6 +461,9 @@ pub struct MkvDemux<R: Read + Seek> {
     /// crate's own cue path mis-resolves ffmpeg's CueRelativePosition (see
     /// `mkv_cues`). Empty for cue-less files.
     cues: Vec<super::mkv_cues::CueEntry>,
+    /// Every cue the file has, by track; `cues` is the routed video track's
+    /// (#555).
+    track_cues: Vec<super::mkv_cues::TrackCue>,
     /// The file's chapter list, in time order.
     chapters: Vec<super::Chapter>,
     tracks: Vec<MkvTrack>,
@@ -676,7 +679,8 @@ impl<R: Read + Seek> MkvDemux<R> {
         let mut this = Self {
             file,
             raw,
-            cues,
+            cues: Vec::new(),
+            track_cues: cues,
             chapters,
             tracks,
             timestamp_scale,
@@ -722,7 +726,22 @@ impl<R: Read + Seek> MkvDemux<R> {
         if let Some(id) = audio {
             this.route(id, PadId(1))?;
         }
+        // With no video routed, every cue (`route` indexes for the rest).
+        this.index_cues();
         Ok(this)
+    }
+
+    /// The cue table a seek reads: the landings on the video track being
+    /// played (#555), or every cue with none routed. Run by `route`, so any
+    /// path that routes a track re-derives it. See
+    /// [`cue_table`](super::mkv_cues::cue_table).
+    fn index_cues(&mut self) {
+        let video = self
+            .routed
+            .iter()
+            .find(|(_, pad)| pad.0 == 0)
+            .map(|(track, _)| *track);
+        self.cues = super::mkv_cues::cue_table(&self.track_cues, video);
     }
 
     /// Route track `id` to `pad`, lifting codec config and validating
@@ -812,6 +831,7 @@ impl<R: Read + Seek> MkvDemux<R> {
             .or_else(|| Self::text_codec(&track.codec_id).map(crate::format::MediaFormat::Text))
             .map_or_else(crate::format::Caps::any, crate::format::Caps::new);
         self.outputs.push((pad, caps));
+        self.index_cues();
         Ok(())
     }
 
@@ -965,6 +985,7 @@ impl<R: Read + Seek> MkvDemux<R> {
         if let Some(id) = subtitle {
             self.route(id, crate::element::PadId(2))?;
         }
+        self.index_cues();
         Ok(self)
     }
 
@@ -1950,6 +1971,36 @@ mod display_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real files keep their seek index (#555, review 1001): the cue table is
+    /// filtered on the routed video track's `TrackNumber`, which is what
+    /// `CueTrack` names. Were the id anything else, no cue would match and
+    /// every seek would take the whole-file fallback.
+    #[test]
+    fn real_files_keep_their_video_cues() {
+        for fixture in ["tiny_h264_aac.mkv", "tiny_vp8_vorbis.webm"] {
+            let path = format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(&path).unwrap();
+            let all = super::super::mkv_cues::scan_cues(&mut std::io::Cursor::new(bytes.clone()));
+            let demux = MkvDemux::new(std::io::Cursor::new(bytes)).unwrap();
+            let video = demux
+                .tracks
+                .iter()
+                .find(|t| t.track_type == MkvTrackType::Video)
+                .map(|t| t.id);
+            assert!(
+                all.iter()
+                    .any(|cue| cue.track.is_some() && cue.track == video),
+                "{fixture}: the file cues its video track"
+            );
+            assert!(demux.has_cues(), "{fixture}: the table kept them");
+            assert_eq!(
+                demux.cue_count(),
+                super::super::mkv_cues::cue_table(&all, video).len(),
+                "{fixture}"
+            );
+        }
+    }
 
     #[test]
     fn codec_id_mapping() {
