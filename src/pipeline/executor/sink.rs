@@ -12,6 +12,24 @@ pub(super) struct PositionMap {
     pub(super) shift: i64,
 }
 
+/// A sink's run ends in error: its goodbye says why, then the run hears it.
+/// Every fatal exit goes this way, the shed limit
+/// (`ExecutorConfig::shed_fatal_after`) included (#535): that exit used to
+/// return straight away, so an `Mp4FileSink` wrote no `moov`.
+async fn fail_sink(
+    element: &mut Box<DynAsyncElement<'static>>,
+    name: &str,
+    e: Error,
+    finish_timeout: Duration,
+    bus: &BusHandle,
+    events: &EventSender,
+) -> Error {
+    let reason = EndReason::Error(StreamError::new(name.to_string(), e.to_string()));
+    finish_sink(element, name, reason, finish_timeout, bus).await;
+    events.send_error(e.to_string(), Some(name.to_string()));
+    e
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_sink_task(
     name: String,
@@ -332,7 +350,17 @@ pub(super) fn spawn_sink_task(
                             // with its own output arena — sheds the frame
                             // instead of killing a live pipeline.
                             Err(Error::PoolExhausted) => {
-                                shed.record(&name, &tracers)?;
+                                if let Err(e) = shed.record(&name, &tracers) {
+                                    return Err(fail_sink(
+                                        &mut element,
+                                        &name,
+                                        e,
+                                        finish_timeout,
+                                        &bus,
+                                        &events,
+                                    )
+                                    .await);
+                                }
                             }
                             // #191: a cooperative shutdown request (the user
                             // closed the display window) is not a failure —
@@ -354,12 +382,15 @@ pub(super) fn spawn_sink_task(
                                 return Ok(());
                             }
                             Err(e) => {
-                                let reason =
-                                    EndReason::Error(StreamError::new(name.clone(), e.to_string()));
-                                finish_sink(&mut element, &name, reason, finish_timeout, &bus)
-                                    .await;
-                                events.send_error(e.to_string(), Some(name.clone()));
-                                return Err(e);
+                                return Err(fail_sink(
+                                    &mut element,
+                                    &name,
+                                    e,
+                                    finish_timeout,
+                                    &bus,
+                                    &events,
+                                )
+                                .await);
                             }
                         }
                         // #184: a sink is the natural QoS origin — poll for
@@ -523,7 +554,17 @@ pub(super) fn spawn_sink_task(
                         // Mirrors the channel path: arena exhaustion is flow
                         // control, not failure.
                         Err(Error::PoolExhausted) => {
-                            shed.record(&name, &tracers)?;
+                            if let Err(e) = shed.record(&name, &tracers) {
+                                return Err(fail_sink(
+                                    &mut element,
+                                    &name,
+                                    e,
+                                    finish_timeout,
+                                    &bus,
+                                    &events,
+                                )
+                                .await);
+                            }
                         }
                         // #191: see the channel path.
                         Err(Error::Shutdown) => {
@@ -535,11 +576,15 @@ pub(super) fn spawn_sink_task(
                             return Ok(());
                         }
                         Err(e) => {
-                            let reason =
-                                EndReason::Error(StreamError::new(name.clone(), e.to_string()));
-                            finish_sink(&mut element, &name, reason, finish_timeout, &bus).await;
-                            events.send_error(e.to_string(), Some(name.clone()));
-                            return Err(e);
+                            return Err(fail_sink(
+                                &mut element,
+                                &name,
+                                e,
+                                finish_timeout,
+                                &bus,
+                                &events,
+                            )
+                            .await);
                         }
                     }
                 }

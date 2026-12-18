@@ -23,7 +23,7 @@ use parallax::element::{
 use parallax::error::Result;
 use parallax::memory::{OutputArena, OutputBudget, SharedArena, defaults};
 use parallax::metadata::Metadata;
-use parallax::pipeline::{Executor, ExecutorConfig, LinkPolicy, Pipeline};
+use parallax::pipeline::{EndReason, Executor, ExecutorConfig, LinkPolicy, Pipeline};
 
 /// Emits `count` small buffers from its own arena, then EOS.
 struct CountingSource {
@@ -132,7 +132,11 @@ struct GatedSink {
     held: Vec<Buffer>,
     hold_first: usize,
     received: Arc<AtomicUsize>,
+    goodbye: Goodbye,
 }
+
+/// How a sink was told its run ended (`Sink::finish`), if it was.
+type Goodbye = Arc<std::sync::Mutex<Option<EndReason>>>;
 
 impl GatedSink {
     fn holding(hold_first: usize) -> Self {
@@ -140,6 +144,7 @@ impl GatedSink {
             held: Vec::new(),
             hold_first,
             received: Arc::new(AtomicUsize::new(0)),
+            goodbye: Goodbye::default(),
         }
     }
 
@@ -157,6 +162,11 @@ impl Sink for GatedSink {
         } else {
             self.held.clear();
         }
+        Ok(())
+    }
+
+    fn finish(&mut self, reason: EndReason) -> Result<()> {
+        *self.goodbye.lock().unwrap() = Some(reason);
         Ok(())
     }
 
@@ -397,6 +407,7 @@ async fn a_consumer_that_never_releases_sheds_instead_of_dying() {
 #[tokio::test]
 async fn shed_fatal_after_turns_shedding_back_into_a_failure() {
     let sink = GatedSink::holding(usize::MAX);
+    let goodbye = sink.goodbye.clone();
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(500));
@@ -414,6 +425,14 @@ async fn shed_fatal_after_turns_shedding_back_into_a_failure() {
 
     let err = result.expect_err("shed_fatal_after(5) should have failed the run");
     assert!(format!("{err}").contains("shed"), "unhelpful error: {err}");
+    // #535: the transform's limit is an error like any other. The sink below
+    // is told why the stream ended; it used to see its link close and be
+    // told `Aborted`.
+    let goodbye = goodbye.lock().unwrap().clone();
+    assert!(
+        matches!(&goodbye, Some(EndReason::Error(e)) if e.to_string().contains("shed")),
+        "the sink was told {goodbye:?}"
+    );
 }
 
 /// A sink whose allocation fails for the first `fail_first` buffers — the
@@ -422,6 +441,7 @@ struct ExhaustedSink {
     fail_first: usize,
     seen: usize,
     consumed: Arc<AtomicUsize>,
+    goodbye: Goodbye,
 }
 
 impl ExhaustedSink {
@@ -430,6 +450,7 @@ impl ExhaustedSink {
             fail_first,
             seen: 0,
             consumed: Arc::new(AtomicUsize::new(0)),
+            goodbye: Goodbye::default(),
         }
     }
 
@@ -445,6 +466,11 @@ impl Sink for ExhaustedSink {
             return Err(parallax::error::Error::PoolExhausted);
         }
         self.consumed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn finish(&mut self, reason: EndReason) -> Result<()> {
+        *self.goodbye.lock().unwrap() = Some(reason);
         Ok(())
     }
 
@@ -488,6 +514,7 @@ async fn a_sink_that_cannot_allocate_sheds_instead_of_dying() {
 #[tokio::test]
 async fn sink_shedding_respects_shed_fatal_after() {
     let sink = ExhaustedSink::failing(usize::MAX);
+    let goodbye = sink.goodbye.clone();
 
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("src", CountingSource::new(500));
@@ -503,6 +530,14 @@ async fn sink_shedding_respects_shed_fatal_after() {
 
     let err = result.expect_err("shed_fatal_after(5) should have failed the run");
     assert!(format!("{err}").contains("shed"), "unhelpful error: {err}");
+    // #535: the sink's own limit still gives it its goodbye, with the
+    // reason. That exit used to skip `finish` (an `Mp4FileSink` wrote no
+    // `moov`).
+    let goodbye = goodbye.lock().unwrap().clone();
+    assert!(
+        matches!(&goodbye, Some(EndReason::Error(e)) if e.to_string().contains("shed")),
+        "the sink was told {goodbye:?}"
+    );
 }
 
 /// The arena tracks the channel it feeds, whatever the channel's depth.

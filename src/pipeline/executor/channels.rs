@@ -381,7 +381,13 @@ impl MuxInputs {
         pads: &[String],
         inputs_by_pad: HashMap<String, Vec<InputBranch>>,
     ) -> Result<Self> {
-        const DEFAULT_PAD: &str = "sink";
+        Self::check(
+            node,
+            pads,
+            inputs_by_pad
+                .iter()
+                .map(|(pad, rxs)| (pad.as_str(), rxs.len())),
+        )?;
 
         if pads.is_empty() {
             let branches = inputs_by_pad
@@ -392,27 +398,66 @@ impl MuxInputs {
             return Ok(Self { branches, next: 0 });
         }
 
-        let pad_list = pads.join(", ");
         let mut claimed = vec![false; pads.len()];
         let mut branches = Vec::new();
         let mut positional = Vec::new();
         for (name, rxs) in inputs_by_pad {
             match pads.iter().position(|p| *p == name) {
-                // One pad, one stream. Two links into the same named pad
-                // would interleave two elementary streams on one track, and
-                // the first to end would close the pad on the other.
-                Some(_) if rxs.len() > 1 => {
-                    return Err(Error::Pipeline(format!(
-                        "muxer '{node}': {} inputs are linked to its sink pad '{name}' — \
-                         a pad takes one (its pads: {pad_list})",
-                        rxs.len()
-                    )));
-                }
                 Some(index) => {
                     claimed[index] = true;
                     branches.extend(rxs.into_iter().map(|rx| (Some(index), rx)));
                 }
-                None if name == DEFAULT_PAD => positional = rxs,
+                // `check` refused every other name: these are the links on
+                // the default pad.
+                None => positional = rxs,
+            }
+        }
+
+        // The order the links were *made*, not the order the graph walk
+        // happened to reach their sources in.
+        positional.sort_by_key(|rx| rx.link_order);
+        let mut free = (0..pads.len()).filter(|i| !claimed[*i]);
+        for rx in positional {
+            let index = free
+                .next()
+                .expect("`check` counted a free pad for every positional link");
+            branches.push((Some(index), rx));
+        }
+
+        Ok(Self { branches, next: 0 })
+    }
+
+    /// The checks [`resolve`](Self::resolve) makes, on how many links reach
+    /// each sink pad (`(pad, links)`) and nothing else. `start()` makes them
+    /// for every muxer before it spawns a single task (#536): failing part
+    /// way through the spawns left the sources already spawned running, and
+    /// their elements gone from the pipeline, behind a `start()` that had
+    /// returned an error.
+    pub(super) fn check<'a>(
+        node: &str,
+        pads: &[String],
+        links: impl IntoIterator<Item = (&'a str, usize)>,
+    ) -> Result<()> {
+        const DEFAULT_PAD: &str = "sink";
+
+        if pads.is_empty() {
+            return Ok(());
+        }
+        let pad_list = pads.join(", ");
+        let (mut named, mut positional) = (0usize, 0usize);
+        for (name, count) in links {
+            match pads.iter().position(|p| p == name) {
+                // One pad, one stream. Two links into the same named pad
+                // would interleave two elementary streams on one track, and
+                // the first to end would close the pad on the other.
+                Some(_) if count > 1 => {
+                    return Err(Error::Pipeline(format!(
+                        "muxer '{node}': {count} inputs are linked to its sink pad '{name}' — \
+                         a pad takes one (its pads: {pad_list})"
+                    )));
+                }
+                Some(_) => named += 1,
+                None if name == DEFAULT_PAD => positional += count,
                 // `link_pads` refuses a pad the node does not have, so this
                 // is unreachable through the public API today; it is the
                 // backstop for a pad list that changed after the link.
@@ -423,24 +468,15 @@ impl MuxInputs {
                 }
             }
         }
-
-        // The order the links were *made*, not the order the graph walk
-        // happened to reach their sources in.
-        positional.sort_by_key(|rx| rx.link_order);
-        let inputs = branches.len() + positional.len();
-        let mut free = (0..pads.len()).filter(|i| !claimed[*i]);
-        for rx in positional {
-            let index = free.next().ok_or_else(|| {
-                Error::Pipeline(format!(
-                    "muxer '{node}' has {} sink pad(s) ({pad_list}) but {inputs} inputs \
-                     are linked to it",
-                    pads.len()
-                ))
-            })?;
-            branches.push((Some(index), rx));
+        if positional > pads.len() - named {
+            return Err(Error::Pipeline(format!(
+                "muxer '{node}' has {} sink pad(s) ({pad_list}) but {} inputs \
+                 are linked to it",
+                pads.len(),
+                named + positional
+            )));
         }
-
-        Ok(Self { branches, next: 0 })
+        Ok(())
     }
 
     pub(super) fn len(&self) -> usize {
@@ -861,6 +897,14 @@ impl ChannelNetwork {
             }
         }
         result
+    }
+
+    /// How many input links reach each sink pad of `node`, taking nothing.
+    pub(super) fn input_links(&self, node: NodeId) -> impl Iterator<Item = (&str, usize)> {
+        self.inputs
+            .iter()
+            .filter(move |((n, _), _)| *n == node)
+            .map(|((_, pad), rxs)| (pad.as_str(), rxs.len()))
     }
 
     pub(super) fn take_inputs_by_pad(&mut self, node: NodeId) -> HashMap<String, Vec<InputBranch>> {

@@ -1512,6 +1512,29 @@ pub struct Executor {
     config: ExecutorConfig,
 }
 
+/// The tasks a `start()` has spawned while it can still fail. Dropped without
+/// [`keep`](Self::keep), which is what an early return does, it aborts them,
+/// so a `start()` that returns an error leaves nothing of the run behind
+/// (#536). The checks that can be made before spawning are made there
+/// (`check_before_spawning`); this covers what is left, an eventfd or a
+/// thread the system refuses.
+#[derive(Default)]
+struct Spawned(Vec<JoinHandle<Result<()>>>);
+
+impl Spawned {
+    fn keep(mut self) -> Vec<JoinHandle<Result<()>>> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 impl Executor {
     /// Create a new executor with default configuration.
     pub fn new() -> Self {
@@ -1895,9 +1918,11 @@ impl Executor {
         }
 
         // Spawn async tasks for the async portion of the graph
-        let tasks = self.spawn_tasks_for_partition(
+        // Aborted if what follows fails: the data thread's eventfd or the
+        // thread itself (#536).
+        let tasks = Spawned(self.spawn_tasks_for_partition(
             pipeline, partition, channels, scheduler, clock_info, events, stop, outcome, runtime,
-        )?;
+        )?);
 
         // Collect bridges (keep alive)
         let bridges: Vec<_> = partition
@@ -2043,7 +2068,7 @@ impl Executor {
 
         let rt_handles = vec![rt_handle];
 
-        Ok((tasks, rt_handles, bridges, Some(driver_task)))
+        Ok((tasks.keep(), rt_handles, bridges, Some(driver_task)))
     }
 
     /// How many buffers the graph downstream of `node_id` can hold at once.
@@ -2243,8 +2268,6 @@ impl Executor {
         outcome: &Arc<TerminalOutcome>,
         runtime: &mut RuntimeControls,
     ) -> Result<Vec<JoinHandle<Result<()>>>> {
-        let mut tasks = Vec::new();
-
         let node_ids: Vec<NodeId> = pipeline
             .sources()
             .into_iter()
@@ -2253,6 +2276,8 @@ impl Executor {
 
         let mut seen = std::collections::HashSet::new();
         let node_ids: Vec<NodeId> = node_ids.into_iter().filter(|id| seen.insert(*id)).collect();
+        self.check_before_spawning(pipeline, &channels, node_ids.iter().copied())?;
+        let mut tasks = Spawned::default();
 
         // #163: one unbounded upstream inbox per node, created up front so
         // each task can be handed its parents' senders at spawn.
@@ -2314,10 +2339,36 @@ impl Executor {
                 outcome,
                 runtime,
             )?;
-            tasks.push(task);
+            tasks.0.push(task);
         }
 
-        Ok(tasks)
+        Ok(tasks.keep())
+    }
+
+    /// What `start()` can still refuse once the channels exist, asked before
+    /// anything is spawned (#536): the muxers' pad links. Failing in the
+    /// middle of the spawns left every task spawned before the failure
+    /// running, and its element gone from the pipeline.
+    fn check_before_spawning(
+        &self,
+        pipeline: &mut Pipeline,
+        channels: &ChannelNetwork,
+        nodes: impl IntoIterator<Item = NodeId>,
+    ) -> Result<()> {
+        for node_id in nodes {
+            let Some(node) = pipeline.get_node_mut(node_id) else {
+                continue;
+            };
+            if node.element_type() != ElementType::Muxer {
+                continue;
+            }
+            let name = node.name().to_string();
+            let Some(element) = node.element_mut() else {
+                continue;
+            };
+            MuxInputs::check(&name, &element.mux_pads(), channels.input_links(node_id))?;
+        }
+        Ok(())
     }
 
     /// Spawn tasks for async partition only.
@@ -2334,7 +2385,8 @@ impl Executor {
         outcome: &Arc<TerminalOutcome>,
         runtime: &mut RuntimeControls,
     ) -> Result<Vec<JoinHandle<Result<()>>>> {
-        let mut tasks = Vec::new();
+        self.check_before_spawning(pipeline, &channels, partition.async_nodes.iter().copied())?;
+        let mut tasks = Spawned::default();
 
         for &node_id in &partition.async_nodes {
             let output_bridges: Vec<_> = partition
@@ -2366,10 +2418,10 @@ impl Executor {
                 outcome,
                 runtime,
             )?;
-            tasks.push(task);
+            tasks.0.push(task);
         }
 
-        Ok(tasks)
+        Ok(tasks.keep())
     }
 
     /// Spawn a task for a single node.

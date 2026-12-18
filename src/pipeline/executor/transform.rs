@@ -49,6 +49,30 @@ pub(super) fn spawn_transform_task(
             }
         }
 
+        /// The task ends in error: the run hears it, and downstream gets the
+        /// reason in place of EOS, which it would read as a clean end of
+        /// stream. Every fatal exit goes this way, the shed limit
+        /// (`ExecutorConfig::shed_fatal_after`) included (#535): it used to
+        /// return with neither, so the sink below saw its links close and
+        /// was told `Aborted`.
+        async fn fail(
+            name: &str,
+            e: Error,
+            events: &EventSender,
+            outputs: &[OutputBranch],
+            output_bridges: &[Arc<AsyncRtBridge>],
+        ) -> Error {
+            tracing::error!("transform '{name}': error: {e}");
+            events.send_error(e.to_string(), Some(name.to_string()));
+            send_error(
+                outputs,
+                output_bridges,
+                &StreamError::new(name, e.to_string()),
+            )
+            .await;
+            e
+        }
+
         if let Some(mut rx) = inputs.into_iter().next() {
             // Epoch of the last accepted input. Outputs are stamped with this,
             // NOT with the global counter at send time: if a flush lands while
@@ -205,7 +229,11 @@ pub(super) fn spawn_transform_task(
                             // downstream is still holding the last ones. Shed it
                             // and keep the pipeline alive.
                             Err(Error::PoolExhausted) => {
-                                shed.record(&name, &tracers)?;
+                                if let Err(e) = shed.record(&name, &tracers) {
+                                    return Err(
+                                        fail(&name, e, &events, &outputs, &output_bridges).await
+                                    );
+                                }
                             }
                             // #191: cooperative shutdown, not a failure.
                             Err(Error::Shutdown) => {
@@ -217,14 +245,9 @@ pub(super) fn spawn_transform_task(
                                 return Ok(());
                             }
                             Err(e) => {
-                                tracing::error!("transform '{}': error: {}", name, e);
-                                events.send_error(e.to_string(), Some(name.clone()));
-                                // A failed transform stops processing. Downstream
-                                // gets the *reason*, not a bare EOS that would
-                                // read as a clean end of stream.
-                                let err = StreamError::new(&name, e.to_string());
-                                send_error(&outputs, &output_bridges, &err).await;
-                                return Err(e);
+                                return Err(
+                                    fail(&name, e, &events, &outputs, &output_bridges).await
+                                );
                             }
                         }
                     }
@@ -402,7 +425,11 @@ pub(super) fn spawn_transform_task(
                         Ok(None) => shed.reset(),
                         // Shed rather than die — see the channel path above.
                         Err(Error::PoolExhausted) => {
-                            shed.record(&name, &tracers)?;
+                            if let Err(e) = shed.record(&name, &tracers) {
+                                return Err(
+                                    fail(&name, e, &events, &outputs, &output_bridges).await
+                                );
+                            }
                         }
                         // #191: see the channel path.
                         Err(Error::Shutdown) => {
@@ -414,12 +441,7 @@ pub(super) fn spawn_transform_task(
                             return Ok(());
                         }
                         Err(e) => {
-                            events.send_error(e.to_string(), Some(name.clone()));
-                            // This arm used to return without telling anyone
-                            // downstream, so every sink below it hung.
-                            let err = StreamError::new(&name, e.to_string());
-                            send_error(&outputs, &output_bridges, &err).await;
-                            return Err(e);
+                            return Err(fail(&name, e, &events, &outputs, &output_bridges).await);
                         }
                     }
                 }

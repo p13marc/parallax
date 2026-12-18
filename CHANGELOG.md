@@ -10,6 +10,25 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: the shed limit ends a run like any other error (#535)
+
+With `ExecutorConfig::shed_fatal_after` set, a task that reached the limit
+returned at once. A sink skipped its goodbye (`finish`), so an
+`Mp4FileSink` wrote no `moov`. A transform posted no error and sent none
+downstream, so the sink below saw its links close and was told `Aborted`.
+The limit now takes the same road as every other error: the sink's goodbye
+says why, and the transform's error reaches the bus and everything below.
+
+### Fixed: a `start()` that fails leaves nothing running (#536)
+
+`start()` spawned the tasks one by one, and a muxer's pad links were checked
+when the muxer's turn came. Two links into one named pad passed `link_pads`
+and failed there. By then the sources' tasks were already running behind
+the error, and their elements were gone from the pipeline. The muxers' links
+are now checked before anything is spawned (`MuxInputs::check`), so the
+pipeline is left as it was. Should something later still fail (the real-time
+thread or its eventfd), the tasks already spawned are aborted.
+
 ### Fixed: a monitored link no longer stays Busy for good (#534)
 
 A link watched with `Pipeline::monitor_link` is sampled from both sides: the

@@ -453,6 +453,7 @@ async fn more_inputs_than_pads_fails_at_start() {
         Err(e) => e.to_string(),
     };
     assert!(message.contains("3 sink pad"), "{message}");
+    nothing_was_started(&pipeline, 4).await;
 }
 
 /// Two links into one named pad: two streams on one track, and whichever
@@ -473,6 +474,22 @@ async fn two_inputs_on_one_named_pad_fail_at_start() {
         Err(e) => e.to_string(),
     };
     assert!(message.contains("'audio'"), "{message}");
+    nothing_was_started(&pipeline, 2).await;
+}
+
+/// #536: a `start()` that fails leaves the pipeline as it was. The check
+/// used to come while the tasks were being spawned, after the sources'
+/// tasks: they ran on behind the error, with their elements taken out of
+/// the pipeline.
+async fn nothing_was_started(pipeline: &Pipeline, sources: u8) {
+    // Time for a task that had been spawned to run.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for i in 0..sources {
+        let source = pipeline
+            .get_element::<TaggedSource>(&format!("src-{i}"))
+            .unwrap_or_else(|| panic!("src-{i} was taken out of the pipeline"));
+        assert_eq!(source.produced, 0, "src-{i} ran after start() failed");
+    }
 }
 
 /// The real muxer in a real pipeline: two inputs, linked by name, to EOS.
