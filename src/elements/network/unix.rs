@@ -10,8 +10,12 @@
 //! the socket path) on every call, which was never a usable transport.
 //! `UnixSink` itself is the async one now.
 
+use super::recv;
+use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{AsyncSink, ConsumeContext, ProduceContext, ProduceResult, Source};
 use crate::error::{Error, Result};
+use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::metadata::{BufferFlags, Metadata};
 use std::io::Read;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -55,6 +59,10 @@ pub struct UnixSrc {
     sequence: u64,
     read_timeout: Option<Duration>,
     cleanup_on_drop: bool,
+    /// Where a read goes when the source was added without memory to write
+    /// into: the read used to ask the context for a buffer it did not have,
+    /// and panicked (#558's mistake, here too).
+    output: OutputArena,
 }
 
 impl UnixSrc {
@@ -76,6 +84,7 @@ impl UnixSrc {
             sequence: 0,
             read_timeout: None,
             cleanup_on_drop: false,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         })
     }
 
@@ -91,6 +100,8 @@ impl UnixSrc {
         let _ = std::fs::remove_file(&path);
 
         let listener = UnixListener::bind(&path)?;
+        // The accept waits in `recv::readable_within`, never in `accept()`.
+        listener.set_nonblocking(true)?;
 
         Ok(Self {
             name,
@@ -103,6 +114,7 @@ impl UnixSrc {
             sequence: 0,
             read_timeout: None,
             cleanup_on_drop: true,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         })
     }
 
@@ -118,7 +130,13 @@ impl UnixSrc {
         self
     }
 
-    /// Set the read timeout.
+    /// Send an empty buffer flagged `TIMEOUT` whenever the peer sends
+    /// nothing for `timeout`: a heartbeat.
+    ///
+    /// Without one the source waits for as long as the connection lasts,
+    /// 100 ms at a time, so `stop()` and
+    /// `abort()` reach it. With one, each wait is `timeout`, and so is the
+    /// time `stop()` can take.
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = Some(timeout);
         self
@@ -136,67 +154,100 @@ impl UnixSrc {
         }
     }
 
-    fn ensure_connected(&mut self) -> Result<()> {
+    /// Connect, or accept the one connection. `Ok(false)`: nobody has
+    /// connected within the wait. `accept()` used to block until somebody
+    /// did, out of reach of `stop()` (#572).
+    fn ensure_connected(&mut self) -> Result<bool> {
         if self.connected {
-            return Ok(());
+            return Ok(true);
         }
-
-        match &self.mode {
-            UnixMode::Client(path) => {
-                let stream = UnixStream::connect(path)?;
-                if let Some(timeout) = self.read_timeout {
-                    stream.set_read_timeout(Some(timeout))?;
-                }
-                self.stream = Some(stream);
-            }
+        let wait = recv::wait_for(self.read_timeout);
+        let stream = match &self.mode {
+            UnixMode::Client(path) => UnixStream::connect(path)?,
             UnixMode::Server(_) => {
-                if let Some(ref listener) = self.listener {
-                    let (stream, _) = listener.accept()?;
-                    if let Some(timeout) = self.read_timeout {
-                        stream.set_read_timeout(Some(timeout))?;
-                    }
-                    self.stream = Some(stream);
+                let listener = self
+                    .listener
+                    .as_ref()
+                    .ok_or_else(|| Error::Element("unix listener is gone".into()))?;
+                if !recv::readable_within(listener, wait)? {
+                    return Ok(false);
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(ref e) if recv::nothing_yet(e) => return Ok(false),
+                    Err(e) => return Err(e.into()),
                 }
             }
-        }
-
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(wait))?;
+        self.stream = Some(stream);
         self.connected = true;
-        Ok(())
+        Ok(true)
     }
 }
 
 impl Source for UnixSrc {
-    fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        self.ensure_connected()?;
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
+    }
 
+    fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
+        if !self.ensure_connected()? {
+            return Ok(ProduceResult::WouldBlock);
+        }
+        let heartbeat = self.read_timeout.is_some();
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| Error::Element("not connected".into()))?;
 
-        let output = ctx.output();
-
-        match stream.read(output) {
-            Ok(0) => Ok(ProduceResult::Eos), // EOF
-            Ok(n) => {
-                self.bytes_read += n as u64;
-                ctx.set_sequence(self.sequence);
-                self.sequence += 1;
-
-                Ok(ProduceResult::Produced(n))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Timeout - return empty buffer with timeout flag
-                ctx.set_sequence(self.sequence);
-                ctx.metadata_mut().flags = ctx
-                    .metadata()
-                    .flags
-                    .insert(crate::metadata::BufferFlags::TIMEOUT);
-                self.sequence += 1;
-                Ok(ProduceResult::Produced(0))
-            }
-            Err(e) => Err(e.into()),
+        if ctx.has_buffer() {
+            let output = ctx.output();
+            let len = output.len().min(self.buffer_size);
+            let n = match stream.read(&mut output[..len]) {
+                Ok(0) => return Ok(ProduceResult::Eos),
+                Ok(n) => n,
+                // Silent for the caller's timeout: an empty heartbeat.
+                Err(ref e)
+                    if heartbeat
+                        && e.kind() != std::io::ErrorKind::Interrupted
+                        && recv::nothing_yet(e) =>
+                {
+                    ctx.metadata_mut().flags = ctx.metadata().flags.insert(BufferFlags::TIMEOUT);
+                    0
+                }
+                Err(ref e) if recv::nothing_yet(e) => return Ok(ProduceResult::WouldBlock),
+                Err(e) => return Err(e.into()),
+            };
+            self.bytes_read += n as u64;
+            ctx.set_sequence(self.sequence);
+            self.sequence += 1;
+            return Ok(ProduceResult::Produced(n));
         }
+
+        let Some(mut slot) = self.output.try_acquire(self.buffer_size, "unixsrc")? else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        let mut metadata = Metadata::from_sequence(self.sequence);
+        let n = match stream.read(&mut slot.data_mut()[..self.buffer_size]) {
+            Ok(0) => return Ok(ProduceResult::Eos),
+            Ok(n) => n,
+            Err(ref e)
+                if heartbeat
+                    && e.kind() != std::io::ErrorKind::Interrupted
+                    && recv::nothing_yet(e) =>
+            {
+                metadata.flags = metadata.flags.insert(BufferFlags::TIMEOUT);
+                0
+            }
+            Err(ref e) if recv::nothing_yet(e) => return Ok(ProduceResult::WouldBlock),
+            Err(e) => return Err(e.into()),
+        };
+        self.bytes_read += n as u64;
+        self.sequence += 1;
+        let handle = MemoryHandle::with_len(slot, n);
+        Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
     }
 
     fn name(&self) -> &str {

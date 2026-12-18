@@ -5,6 +5,7 @@
 //! - [`UdpSrc`]: Reads datagrams from a UDP socket
 //! - [`UdpSink`]: Writes datagrams to a UDP socket
 
+use super::recv;
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{ConsumeContext, ProduceContext, ProduceResult};
 use crate::error::{Error, Result};
@@ -47,6 +48,9 @@ impl UdpSrc {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<Self> {
         let socket = UdpSocket::bind(&addr)?;
         let local_addr = socket.local_addr()?;
+        // Never a receive that waits for ever: with no traffic, `stop()`
+        // could not reach the task (#572).
+        socket.set_read_timeout(Some(recv::RECV_POLL))?;
 
         Ok(Self {
             name: format!("udpsrc-{}", local_addr),
@@ -83,9 +87,12 @@ impl UdpSrc {
         self
     }
 
-    /// Set the receive timeout.
+    /// How long one `produce` waits for a datagram before answering
+    /// `WouldBlock` (100 ms by default).
+    /// `stop()` and `abort()` take effect within it.
     pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
-        self.socket.set_read_timeout(Some(timeout))?;
+        self.socket
+            .set_read_timeout(Some(recv::wait_for(Some(timeout))))?;
         self.read_timeout = Some(timeout);
         Ok(self)
     }
@@ -157,8 +164,8 @@ impl crate::element::Source for UdpSrc {
 
                     Ok(ProduceResult::Produced(n))
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // Non-blocking mode, no data available
+                Err(ref e) if recv::nothing_yet(e) => {
+                    // Nothing within the read timeout (or non-blocking mode)
                     Ok(ProduceResult::WouldBlock)
                 }
                 Err(e) => Err(Error::Io(e)),
@@ -183,8 +190,8 @@ impl crate::element::Source for UdpSrc {
                     let metadata = Metadata::from_sequence(seq);
                     Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // Non-blocking mode, no data available
+                Err(ref e) if recv::nothing_yet(e) => {
+                    // Nothing within the read timeout (or non-blocking mode)
                     Ok(ProduceResult::WouldBlock)
                 }
                 Err(e) => Err(Error::Io(e)),

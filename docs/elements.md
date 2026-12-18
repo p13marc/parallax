@@ -188,6 +188,8 @@ anything, so `Aborted` comes from the handle alone.
 | `ZenohSrc` / `ZenohSink` `[zenoh]` | Zenoh subscribe/publish on key expressions. Two `WireProfile`s — `Parallax` (rkyv `WireMetadata`) and `Media` (the `@media` plane: CBOR `FrameMeta`, exact keys, `frame` QoS, byte-level keyframe promise); see `docs/zenoh-wire.md`. `ZenohSrc::control()` → `ZenohSrcHandle` (three distinct drop counters, receive rates, `publisher_losses()`, `end_stream()`), `ZenohSink::control()` → `ZenohSinkHandle` (demand signal, publish counters, `request_keyframe()`). End of stream crosses the wire (#224): a terminal sample on the parallax plane, a liveliness token on both — `on_publisher_loss` is `Wait` by default. Publishing copies nothing (#226) |
 | `ZenohQueryable` / `ZenohQuerier` `[zenoh]` | Zenoh query handling / querying |
 
+**Stopping an idle sync source** (#572): `TcpSrc`, `UdpSrc`, `UnixSrc`, `UdpMulticastSrc` and `RtpSrc` wait at most their read timeout in one `produce` (100 ms unless set) for data, and a listener for a connection, so `stop()` and `abort()` reach an idle one within it. What the timeout means beyond that: `UdpSrc`/`UdpMulticastSrc`/`RtpSrc` answer `WouldBlock`, `UnixSrc` sends an empty `TIMEOUT` heartbeat, `TcpSrc` ends the run. Not yet bounded: a client-mode `TcpSrc`'s connect, which can wait out the kernel's SYN retries against an unreachable host (#639).
+
 ## RTP / RTCP / RTSP — `elements::rtp` `[rtp]`
 
 | Element | Description |

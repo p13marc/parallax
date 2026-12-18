@@ -23,6 +23,7 @@
 use crate::buffer::Buffer;
 use crate::clock::ClockTime;
 use crate::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
+use crate::elements::network::recv;
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::{BufferFlags, Metadata, RtpMeta};
@@ -35,6 +36,42 @@ use webrtc_util::marshal::{Marshal, MarshalSize, Unmarshal};
 
 /// Maximum RTP packet size (UDP MTU).
 const MAX_RTP_PACKET_SIZE: usize = 1500;
+
+/// An RTP packet's header (RFC 3550 §5.1) read in place, and where its
+/// payload lies: after the CSRC list and any header extension, before any
+/// padding. `None` when the packet is too short for what its header says.
+/// What `rtp::packet::Packet::unmarshal` accepts, without copying the
+/// payload into a `Bytes` (it does not check the version either).
+fn rtp_header(data: &[u8]) -> Option<(RtpMeta, std::ops::Range<usize>)> {
+    let fixed: &[u8; 12] = data.get(..12)?.try_into().ok()?;
+    let padding = fixed[0] & 0x20 != 0;
+    let extension = fixed[0] & 0x10 != 0;
+    let csrc_count = usize::from(fixed[0] & 0x0f);
+    let meta = RtpMeta {
+        seq: u16::from_be_bytes([fixed[2], fixed[3]]),
+        ts: u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
+        ssrc: u32::from_be_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]),
+        pt: fixed[1] & 0x7f,
+        marker: fixed[1] & 0x80 != 0,
+    };
+    let mut start = 12 + 4 * csrc_count;
+    if extension {
+        let ext = data.get(start..start + 4)?;
+        start += 4 + 4 * usize::from(u16::from_be_bytes([ext[2], ext[3]]));
+    }
+    let mut end = data.len();
+    if start > end {
+        return None;
+    }
+    if padding {
+        let pad = usize::from(*data.last()?);
+        if start == end || pad > end - start {
+            return None;
+        }
+        end -= pad;
+    }
+    Some((meta, start..end))
+}
 
 // ============================================================================
 // RtpSrc
@@ -110,6 +147,8 @@ impl RtpSrc {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<Self> {
         let socket = UdpSocket::bind(&addr)?;
         let local_addr = socket.local_addr()?;
+        // Never a receive that waits for ever (#572).
+        socket.set_read_timeout(Some(recv::RECV_POLL))?;
 
         Ok(Self {
             name: format!("rtpsrc-{}", local_addr),
@@ -157,9 +196,12 @@ impl RtpSrc {
         self
     }
 
-    /// Set the receive timeout.
+    /// How long one `produce` waits for a packet before answering
+    /// `WouldBlock` (100 ms by default).
+    /// `stop()` and `abort()` take effect within it.
     pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
-        self.socket.set_read_timeout(Some(timeout))?;
+        self.socket
+            .set_read_timeout(Some(recv::wait_for(Some(timeout))))?;
         self.read_timeout = Some(timeout);
         Ok(self)
     }
@@ -196,46 +238,24 @@ impl RtpSrc {
     }
 
     /// Parse an RTP packet from raw bytes.
-    fn parse_rtp(&mut self, data: &[u8]) -> Result<Option<(RtpMeta, Bytes)>> {
-        let mut buf = data;
-        let packet = match Packet::unmarshal(&mut buf) {
-            Ok(p) => p,
-            Err(e) => {
-                self.stats.packets_dropped += 1;
-                return Err(Error::Element(format!("RTP parse error: {}", e)));
-            }
+    /// Read a received packet's header in place, filter it, and say where
+    /// its payload lies. `None` drops it: filtered out, or malformed. A
+    /// malformed packet used to be an `Err`, which ended the run (#191: one
+    /// corrupt datagram must not kill a live stream).
+    fn accept_packet(&mut self, data: &[u8]) -> Option<(RtpMeta, std::ops::Range<usize>)> {
+        let Some((meta, payload)) = rtp_header(data) else {
+            self.stats.packets_dropped += 1;
+            return None;
         };
-
-        // Filter by payload type if configured
-        if let Some(expected_pt) = self.payload_type
-            && packet.header.payload_type != expected_pt
+        if self.payload_type.is_some_and(|pt| meta.pt != pt)
+            || self.ssrc_filter.is_some_and(|ssrc| meta.ssrc != ssrc)
         {
             self.stats.packets_filtered += 1;
-            return Ok(None);
+            return None;
         }
-
-        // Filter by SSRC if configured
-        if let Some(expected_ssrc) = self.ssrc_filter
-            && packet.header.ssrc != expected_ssrc
-        {
-            self.stats.packets_filtered += 1;
-            return Ok(None);
-        }
-
-        // Update stats
-        self.stats.last_rtp_seq = packet.header.sequence_number;
-        self.stats.last_ssrc = packet.header.ssrc;
-
-        // Create RTP metadata
-        let rtp_meta = RtpMeta {
-            seq: packet.header.sequence_number,
-            ts: packet.header.timestamp,
-            ssrc: packet.header.ssrc,
-            pt: packet.header.payload_type,
-            marker: packet.header.marker,
-        };
-
-        Ok(Some((rtp_meta, packet.payload)))
+        self.stats.last_rtp_seq = meta.seq;
+        self.stats.last_ssrc = meta.ssrc;
+        Some((meta, payload))
     }
 }
 
@@ -245,37 +265,32 @@ impl Source for RtpSrc {
     }
 
     fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        // Allocate receive buffer
-        let mut recv_buf = vec![0u8; self.buffer_size];
-
-        // Receive datagram
-        let (n, sender) = match self.socket.recv_from(&mut recv_buf) {
+        // The datagram is received straight into the slot it leaves in, and
+        // the payload is the part of it after the header: no `Vec` per packet
+        // and no copy (#572). With no slot free, nothing is read, and the
+        // datagrams wait in the socket.
+        let Some(mut slot) = self.output.try_acquire(self.buffer_size, "rtpsrc")? else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        let (n, sender) = match self
+            .socket
+            .recv_from(&mut slot.data_mut()[..self.buffer_size])
+        {
             Ok(result) => result,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                return Ok(ProduceResult::WouldBlock);
-            }
+            Err(ref e) if recv::nothing_yet(e) => return Ok(ProduceResult::WouldBlock),
             Err(e) => return Err(Error::Io(e)),
         };
 
         self.last_sender = Some(sender);
         self.stats.packets_received += 1;
 
-        // Parse RTP packet
-        let (rtp_meta, payload) = match self.parse_rtp(&recv_buf[..n])? {
-            Some(result) => result,
-            None => return Ok(ProduceResult::WouldBlock), // Filtered out
-        };
-
-        // Create output buffer with payload
-        let payload_len = payload.len();
-        self.stats.bytes_received += payload_len as u64;
-
-        let Some(mut slot) = self.output.try_acquire(payload_len, "rtpsrc")? else {
+        let Some((rtp_meta, payload)) = self.accept_packet(&slot.data()[..n]) else {
             return Ok(ProduceResult::WouldBlock);
         };
-        slot.data_mut()[..payload_len].copy_from_slice(payload.as_ref());
+        self.stats.bytes_received += payload.len() as u64;
 
-        let handle = crate::buffer::MemoryHandle::with_len(slot, payload_len);
+        let handle =
+            crate::buffer::MemoryHandle::with_len(slot, n).slice(payload.start, payload.len());
 
         // Build metadata
         let seq = self.sequence;
@@ -951,6 +966,100 @@ mod tests {
         assert_eq!(src.stats().bytes_received, 5);
 
         handle.join().unwrap();
+    }
+
+    /// `rtp_header` reads what `rtp::packet::Packet::unmarshal` reads, in
+    /// place: CSRCs, a header extension and padding move the payload, and a
+    /// packet too short for what its header says is refused by both.
+    #[test]
+    fn the_header_is_read_where_the_crate_reads_it() {
+        let packets: Vec<Vec<u8>> = vec![
+            // plain, marker, PT 96
+            [
+                &[0x80, 0xE0, 0, 7, 0, 0, 1, 0, 0xAB, 0xCD, 0xEF, 1][..],
+                b"payload",
+            ]
+            .concat(),
+            // two CSRCs
+            [
+                &[0x82, 0x60, 1, 2, 0, 0, 0, 9, 0, 0, 0, 5][..],
+                &[0u8; 8],
+                b"after-csrc",
+            ]
+            .concat(),
+            // a one-word extension (one-byte profile)
+            [
+                &[0x90, 0x60, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1][..],
+                &[0xBE, 0xDE, 0, 1, 0x10, 0xAA, 0, 0],
+                b"ext",
+            ]
+            .concat(),
+            // three bytes of padding
+            [
+                &[0xA0, 0x60, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1][..],
+                b"pad",
+                &[0, 0, 3],
+            ]
+            .concat(),
+        ];
+        // malformed: short, CSRCs past the end, padding longer than the payload
+        let malformed: Vec<Vec<u8>> = vec![
+            vec![0x80, 0x60, 0, 1],
+            vec![0x8F, 0x60, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],
+            [&[0xA0, 0x60, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1][..], &[1, 9]].concat(),
+        ];
+        for data in &packets {
+            let crate_packet = Packet::unmarshal(&mut &data[..]).unwrap();
+            let (meta, payload) = rtp_header(data).unwrap();
+            assert_eq!(&data[payload], &crate_packet.payload[..]);
+            assert_eq!(meta.seq, crate_packet.header.sequence_number);
+            assert_eq!(meta.ts, crate_packet.header.timestamp);
+            assert_eq!(meta.ssrc, crate_packet.header.ssrc);
+            assert_eq!(meta.pt, crate_packet.header.payload_type);
+            assert_eq!(meta.marker, crate_packet.header.marker);
+        }
+        for data in &malformed {
+            assert!(Packet::unmarshal(&mut &data[..]).is_err(), "{data:?}");
+            assert!(rtp_header(data).is_none(), "{data:?}");
+        }
+    }
+
+    /// One corrupt datagram is dropped and counted. It used to be an `Err`,
+    /// which ends the run.
+    #[test]
+    fn a_corrupt_datagram_is_dropped_not_fatal() {
+        let mut src = RtpSrc::bind("127.0.0.1:0")
+            .unwrap()
+            .with_read_timeout(Duration::from_secs(2))
+            .unwrap();
+        let addr = src.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.send_to(&[0x80, 0x60], addr).unwrap();
+
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx),
+            Ok(ProduceResult::WouldBlock)
+        ));
+        assert_eq!(src.stats().packets_dropped, 1);
+
+        let mut sink = RtpSink::connect(addr).unwrap().with_payload_type(96);
+        sink.consume(&ConsumeContext::new(&make_buffer(b"fine")))
+            .unwrap();
+        assert_eq!(produce_own_buffer(&mut src).as_bytes(), b"fine");
+    }
+
+    /// With nobody sending, `produce` comes back by itself (#572).
+    #[test]
+    fn an_idle_rtpsrc_comes_back() {
+        let mut src = RtpSrc::bind("127.0.0.1:0").unwrap();
+        let started = std::time::Instant::now();
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx),
+            Ok(ProduceResult::WouldBlock)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

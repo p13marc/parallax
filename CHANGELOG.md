@@ -85,6 +85,33 @@ which on a sparse stream (subtitles, metadata, a stalled feed) is a long
 wait. `ended()` and `ended_blocking()` now wait on a signal of their own,
 raised when the end is recorded or the queue empties after it.
 
+### Fixed: an idle network source can be stopped (#572)
+
+`UdpSrc`, `UdpMulticastSrc`, `RtpSrc`, `TcpSrc` and `UnixSrc` waited for
+data, or for a connection, in a socket call with no timeout. The source task
+checks `stop()` only between `produce` calls, and `abort()` cannot cancel a
+task inside a syscall. So with nobody sending, neither `stop()` nor
+`abort_and_wait()` ever returned. Each now waits at most its read timeout:
+100 ms unless one is set. A listener waits for a connection by polling, not
+in `accept()`. A client-mode `TcpSrc`'s connect is not bounded yet (#639). An idle source answers `WouldBlock`, except where the timeout
+already meant something else: `UnixSrc` still sends its `TIMEOUT` heartbeat,
+and `TcpSrc` now ends the run with an error that says how long it heard
+nothing (before, the bare I/O error ended it).
+
+Related problems fixed on the way:
+- `RtpSrc` received each datagram into a `Vec` and copied the payload out.
+  It now receives into the slot the buffer leaves in, and reads the header
+  in place.
+- A malformed RTP packet was an `Err`, which ends the run. It is now dropped
+  and counted.
+- `UnixSrc` and `UdpMulticastSrc` panicked when added without an arena, as
+  `fdsrc` did (#558). They now have arenas of their own.
+- A read timeout of zero, which `set_read_timeout` refuses with an error,
+  is now taken as 1 ms.
+- `UnixSrc` reads at most its `buffer_size` (`with_buffer_size`, 64 KiB by
+  default) per buffer, into memory the pipeline supplies as into its own
+  arena. Into supplied memory it used to read as much as the buffer held.
+
 ### Fixed: a monitored link no longer stays Busy for good (#534)
 
 A link watched with `Pipeline::monitor_link` is sampled from both sides: the

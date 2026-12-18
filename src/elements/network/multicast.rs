@@ -5,8 +5,12 @@
 //! - [`UdpMulticastSrc`]: Receives data from a multicast group
 //! - [`UdpMulticastSink`]: Sends data to a multicast group
 
+use super::recv;
+use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
 use crate::error::{Error, Result};
+use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::metadata::Metadata;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
 
@@ -31,6 +35,10 @@ pub struct UdpMulticastSrc {
     bytes_read: u64,
     sequence: u64,
     datagrams_received: u64,
+    /// Where a datagram goes when the source was added without memory to
+    /// write into: the receive used to ask the context for a buffer it did
+    /// not have, and panicked (#558's mistake, here too).
+    output: OutputArena,
 }
 
 impl UdpMulticastSrc {
@@ -57,6 +65,8 @@ impl UdpMulticastSrc {
 
         // Join the multicast group on all interfaces
         socket.join_multicast_v4(&multicast_ip, &Ipv4Addr::UNSPECIFIED)?;
+        // Never a receive that waits for ever (#572).
+        socket.set_read_timeout(Some(recv::RECV_POLL))?;
 
         Ok(Self {
             name: format!("multicast-src-{}:{}", multicast_addr, port),
@@ -67,6 +77,7 @@ impl UdpMulticastSrc {
             bytes_read: 0,
             sequence: 0,
             datagrams_received: 0,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         })
     }
 
@@ -82,9 +93,12 @@ impl UdpMulticastSrc {
         self
     }
 
-    /// Set the receive timeout.
+    /// How long one `produce` waits for a datagram before answering
+    /// `WouldBlock` (100 ms by default).
+    /// `stop()` and `abort()` take effect within it.
     pub fn with_timeout(self, timeout: Duration) -> Result<Self> {
-        self.socket.set_read_timeout(Some(timeout))?;
+        self.socket
+            .set_read_timeout(Some(recv::wait_for(Some(timeout))))?;
         Ok(self)
     }
 
@@ -118,23 +132,43 @@ impl UdpMulticastSrc {
 }
 
 impl Source for UdpMulticastSrc {
-    fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        let output = ctx.output();
-        let recv_len = output.len().min(self.buffer_size);
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
+    }
 
-        match self.socket.recv_from(&mut output[..recv_len]) {
+    fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
+        if ctx.has_buffer() {
+            let output = ctx.output();
+            let recv_len = output.len().min(self.buffer_size);
+            return match self.socket.recv_from(&mut output[..recv_len]) {
+                Ok((n, _addr)) => {
+                    self.bytes_read += n as u64;
+                    self.datagrams_received += 1;
+                    ctx.set_sequence(self.sequence);
+                    self.sequence += 1;
+                    Ok(ProduceResult::Produced(n))
+                }
+                Err(e) if recv::nothing_yet(&e) => Ok(ProduceResult::WouldBlock),
+                Err(e) => Err(e.into()),
+            };
+        }
+
+        let Some(mut slot) = self.output.try_acquire(self.buffer_size, "multicastsrc")? else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        match self
+            .socket
+            .recv_from(&mut slot.data_mut()[..self.buffer_size])
+        {
             Ok((n, _addr)) => {
                 self.bytes_read += n as u64;
                 self.datagrams_received += 1;
-                ctx.set_sequence(self.sequence);
+                let metadata = Metadata::from_sequence(self.sequence);
                 self.sequence += 1;
-
-                Ok(ProduceResult::Produced(n))
+                let handle = MemoryHandle::with_len(slot, n);
+                Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Timeout - signal would block
-                Ok(ProduceResult::WouldBlock)
-            }
+            Err(e) if recv::nothing_yet(&e) => Ok(ProduceResult::WouldBlock),
             Err(e) => Err(e.into()),
         }
     }

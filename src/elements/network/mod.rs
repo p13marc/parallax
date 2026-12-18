@@ -12,6 +12,7 @@
 #[cfg(any(feature = "rtsp", feature = "hls"))]
 pub(crate) mod backoff;
 mod multicast;
+pub(crate) mod recv;
 mod tcp;
 mod udp;
 mod unix;

@@ -5,6 +5,7 @@
 //! - [`TcpSrc`]: Reads data from a TCP connection (client or listener)
 //! - [`TcpSink`]: Writes data to a TCP connection
 
+use super::recv;
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{AsyncSource, ConsumeContext, ProduceContext, ProduceResult};
 use crate::error::{Error, Result};
@@ -86,6 +87,8 @@ impl TcpSrc {
             .ok_or_else(|| Error::Config("invalid address".into()))?;
 
         let listener = TcpListener::bind(addr)?;
+        // The accept waits in `recv::readable_within`, never in `accept()`.
+        listener.set_nonblocking(true)?;
 
         Ok(Self {
             name: format!("tcpsrc-listener-{}", addr),
@@ -113,7 +116,12 @@ impl TcpSrc {
         self
     }
 
-    /// Set the read timeout.
+    /// End the run when the peer sends nothing for `timeout`.
+    ///
+    /// Without one the source waits for as long as the connection lasts,
+    /// 100 ms at a time, so `stop()` and
+    /// `abort()` reach it. With one, each wait is `timeout`, and so is the
+    /// time `stop()` can take.
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = Some(timeout);
         self
@@ -137,32 +145,52 @@ impl TcpSrc {
         self.stream.as_ref().and_then(|s| s.peer_addr().ok())
     }
 
-    fn ensure_connected(&mut self) -> Result<()> {
+    /// Connect, or accept the one connection. `Ok(false)`: nobody has
+    /// connected within the wait. `accept()` used to block until somebody
+    /// did, out of reach of `stop()` (#572).
+    fn ensure_connected(&mut self) -> Result<bool> {
         if self.connected {
-            return Ok(());
+            return Ok(true);
         }
-
-        match &self.mode {
-            TcpMode::Client(addr) => {
-                let stream = TcpStream::connect(addr)?;
-                if let Some(timeout) = self.read_timeout {
-                    stream.set_read_timeout(Some(timeout))?;
-                }
-                self.stream = Some(stream);
-            }
+        let wait = recv::wait_for(self.read_timeout);
+        let stream = match &self.mode {
+            TcpMode::Client(addr) => TcpStream::connect(addr)?,
             TcpMode::Server(_) => {
-                if let Some(ref listener) = self.listener {
-                    let (stream, _peer) = listener.accept()?;
-                    if let Some(timeout) = self.read_timeout {
-                        stream.set_read_timeout(Some(timeout))?;
-                    }
-                    self.stream = Some(stream);
+                let listener = self
+                    .listener
+                    .as_ref()
+                    .ok_or_else(|| Error::Pipeline("TCP listener is gone".into()))?;
+                if !recv::readable_within(listener, wait)? {
+                    return Ok(false);
+                }
+                match listener.accept() {
+                    Ok((stream, _peer)) => stream,
+                    // Readable, then gone (a reset before the accept).
+                    Err(ref e) if recv::nothing_yet(e) => return Ok(false),
+                    Err(e) => return Err(e.into()),
                 }
             }
-        }
-
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(wait))?;
+        self.stream = Some(stream);
         self.connected = true;
-        Ok(())
+        Ok(true)
+    }
+}
+
+/// Nothing arrived within one wait of a `TcpSrc`. With no read timeout of
+/// its caller's, that is only a poll running out; with one, the peer has
+/// been silent for it, which ends the run (as the bare I/O error did before).
+fn tcp_silence(e: &std::io::Error, timeout: Option<Duration>, name: &str) -> Result<ProduceResult> {
+    match timeout {
+        Some(timeout) if e.kind() != std::io::ErrorKind::Interrupted => {
+            Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{name}: nothing received for {timeout:?}"),
+            )))
+        }
+        _ => Ok(ProduceResult::WouldBlock),
     }
 }
 
@@ -172,7 +200,10 @@ impl crate::element::Source for TcpSrc {
     }
 
     fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        self.ensure_connected()?;
+        if !self.ensure_connected()? {
+            return Ok(ProduceResult::WouldBlock);
+        }
+        let timeout = self.read_timeout;
 
         let stream = self
             .stream
@@ -194,6 +225,7 @@ impl crate::element::Source for TcpSrc {
                     self.sequence += 1;
                     Ok(ProduceResult::Produced(n))
                 }
+                Err(ref e) if recv::nothing_yet(e) => tcp_silence(e, timeout, &self.name),
                 Err(e) => Err(Error::Io(e)),
             }
         } else {
@@ -218,6 +250,7 @@ impl crate::element::Source for TcpSrc {
                     let metadata = Metadata::from_sequence(seq);
                     Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
                 }
+                Err(ref e) if recv::nothing_yet(e) => tcp_silence(e, timeout, &self.name),
                 Err(e) => Err(Error::Io(e)),
             }
         }
