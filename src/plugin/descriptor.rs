@@ -102,6 +102,23 @@ pub type CreateElementFn = unsafe extern "C" fn() -> *mut c_void;
 /// The pointer must have been created by the corresponding `CreateElementFn`.
 pub type DestroyElementFn = unsafe extern "C" fn(*mut c_void);
 
+/// A C string from a descriptor, or `default` when the pointer is null or the
+/// bytes are not UTF-8. `validate` refuses a null name or version, but the
+/// author and the descriptions are optional, and reading a null one used to
+/// dereference it (#542).
+///
+/// # Safety
+///
+/// `ptr` must be null or point to a null-terminated string that outlives the
+/// returned reference.
+unsafe fn c_str(ptr: *const c_char, default: &str) -> &str {
+    if ptr.is_null() {
+        return default;
+    }
+    // SAFETY: not null, and the caller guarantees the rest.
+    unsafe { CStr::from_ptr(ptr).to_str().unwrap_or(default) }
+}
+
 /// Describes a single element type provided by a plugin.
 ///
 /// This struct is `#[repr(C)]` for C ABI compatibility.
@@ -132,17 +149,18 @@ impl ElementDescriptor {
     /// The `name` pointer must be valid and null-terminated.
     pub unsafe fn name_str(&self) -> &str {
         // SAFETY: Caller guarantees `name` is valid and null-terminated.
-        unsafe { CStr::from_ptr(self.name).to_str().unwrap_or("unknown") }
+        unsafe { c_str(self.name, "unknown") }
     }
 
     /// Get the description as a Rust string.
     ///
     /// # Safety
     ///
-    /// The `description` pointer must be valid and null-terminated.
+    /// The `description` pointer must be null or valid and null-terminated.
+    /// Null reads as empty: the field is optional.
     pub unsafe fn description_str(&self) -> &str {
-        // SAFETY: Caller guarantees `description` is valid and null-terminated.
-        unsafe { CStr::from_ptr(self.description).to_str().unwrap_or("") }
+        // SAFETY: Caller guarantees `description` is null or valid and null-terminated.
+        unsafe { c_str(self.description, "") }
     }
 
     /// Create an element instance.
@@ -220,7 +238,7 @@ impl PluginDescriptor {
     /// The `name` pointer must be valid and null-terminated.
     pub unsafe fn name_str(&self) -> &str {
         // SAFETY: Caller guarantees `name` is valid and null-terminated.
-        unsafe { CStr::from_ptr(self.name).to_str().unwrap_or("unknown") }
+        unsafe { c_str(self.name, "unknown") }
     }
 
     /// Get version as a Rust string.
@@ -230,27 +248,29 @@ impl PluginDescriptor {
     /// The `version` pointer must be valid and null-terminated.
     pub unsafe fn version_str(&self) -> &str {
         // SAFETY: Caller guarantees `version` is valid and null-terminated.
-        unsafe { CStr::from_ptr(self.version).to_str().unwrap_or("0.0.0") }
+        unsafe { c_str(self.version, "0.0.0") }
     }
 
     /// Get author as a Rust string.
     ///
     /// # Safety
     ///
-    /// The `author` pointer must be valid and null-terminated.
+    /// The `author` pointer must be null or valid and null-terminated. Null
+    /// reads as empty: the field is optional.
     pub unsafe fn author_str(&self) -> &str {
-        // SAFETY: Caller guarantees `author` is valid and null-terminated.
-        unsafe { CStr::from_ptr(self.author).to_str().unwrap_or("") }
+        // SAFETY: Caller guarantees `author` is null or valid and null-terminated.
+        unsafe { c_str(self.author, "") }
     }
 
     /// Get description as a Rust string.
     ///
     /// # Safety
     ///
-    /// The `description` pointer must be valid and null-terminated.
+    /// The `description` pointer must be null or valid and null-terminated.
+    /// Null reads as empty: the field is optional.
     pub unsafe fn description_str(&self) -> &str {
-        // SAFETY: Caller guarantees `description` is valid and null-terminated.
-        unsafe { CStr::from_ptr(self.description).to_str().unwrap_or("") }
+        // SAFETY: Caller guarantees `description` is null or valid and null-terminated.
+        unsafe { c_str(self.description, "") }
     }
 
     /// Get the slice of element descriptors.
@@ -453,6 +473,42 @@ macro_rules! define_plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #542: the author and the descriptions are optional, and a plugin may
+    /// leave them null. `validate` accepted that, and `from_descriptor`
+    /// then dereferenced the null pointers.
+    #[test]
+    fn a_descriptor_without_author_or_descriptions_reads_as_empty() {
+        unsafe extern "C" fn create() -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        let elements = [ElementDescriptor {
+            name: c"quiet".as_ptr(),
+            description: std::ptr::null(),
+            element_type: 1,
+            create,
+            destroy: None,
+        }];
+        let desc = PluginDescriptor {
+            abi_version: PARALLAX_ABI_VERSION,
+            name: c"terse".as_ptr(),
+            version: c"1.0.0".as_ptr(),
+            author: std::ptr::null(),
+            description: std::ptr::null(),
+            num_elements: 1,
+            elements: elements.as_ptr(),
+        };
+        // SAFETY: every pointer is null or a static C string.
+        let info = unsafe {
+            desc.validate().unwrap();
+            PluginInfo::from_descriptor(&desc)
+        };
+        assert_eq!(info.name, "terse");
+        assert_eq!(info.author, "");
+        assert_eq!(info.description, "");
+        assert_eq!(info.elements[0].name, "quiet");
+        assert_eq!(info.elements[0].description, "");
+    }
 
     #[test]
     fn test_abi_version() {

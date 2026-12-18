@@ -62,6 +62,20 @@ sampled again, and the camera stayed frozen. Each side now reads the link
 again after it changes the signal, and takes the change back if the link has
 moved.
 
+### Fixed: a plugin's library stays mapped while its elements can run (#542)
+
+`PluginRegistry::unload_plugin`, and dropping the registry, closed the
+plugin's shared library. The elements it had already made are plain boxes
+with their code and vtables in that library, and nothing tied them to it,
+so safe code could leave a running element pointing at unmapped code. A
+library that loads and validates now stays mapped for the rest of the
+process, as GStreamer does with its plugins. `unload_plugin` removes the
+plugin from the registry, so no new elements can be created from it.
+
+A plugin's author and descriptions are optional. `validate()` accepted null
+ones, and `PluginInfo::from_descriptor` then dereferenced them. A null one
+now reads as empty.
+
 ### Fixed: the real-time data thread sleeps between driver ticks (#532)
 
 The data thread waited for the driver's tick by spinning on a non-blocking

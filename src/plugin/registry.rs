@@ -103,9 +103,11 @@ impl PluginRegistry {
         }
     }
 
-    /// Unload a plugin by name.
+    /// Remove a plugin by name: its elements can no longer be created.
     ///
-    /// Returns true if the plugin was found and unloaded.
+    /// The library itself stays mapped for the rest of the process, because
+    /// elements it made may still be running (#542). Returns true if the
+    /// plugin was found.
     pub fn unload_plugin(&self, name: &str) -> bool {
         let plugin = {
             let mut plugins = self.plugins.write().unwrap();

@@ -5,7 +5,6 @@ use crate::element::DynAsyncElement;
 use libloading::{Library, Symbol};
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::Arc;
 use thiserror::Error;
 
 /// Errors that can occur when loading plugins.
@@ -50,11 +49,15 @@ type PluginEntryPoint = unsafe extern "C" fn() -> *const PluginDescriptor;
 
 /// A loaded plugin.
 ///
-/// The plugin holds a reference to the shared library to keep it loaded.
-/// When the Plugin is dropped, the library is unloaded.
+/// The shared library stays mapped for the rest of the process, whatever
+/// becomes of the `Plugin` (#542). The elements it creates are plain boxes
+/// whose vtables and code live in the library, and nothing ties them to the
+/// `Plugin`: unmapping the library when the `Plugin` was dropped (by
+/// `PluginRegistry::unload_plugin`, or by dropping the registry) left every
+/// element still running with code that was no longer there, from safe code.
 pub struct Plugin {
-    /// The loaded library (kept alive).
-    _library: Arc<Library>,
+    /// The loaded library, never closed.
+    _library: &'static Library,
     /// Pointer to the plugin descriptor (valid as long as library is loaded).
     descriptor: *const PluginDescriptor,
     /// Cached plugin info.
@@ -62,7 +65,7 @@ pub struct Plugin {
 }
 
 // SAFETY: Plugin only accesses static data from the loaded library
-// through validated pointers. The library is kept alive by Arc<Library>.
+// through validated pointers. The library is never closed.
 unsafe impl Send for Plugin {}
 unsafe impl Sync for Plugin {}
 
@@ -192,8 +195,11 @@ impl PluginLoader {
         // SAFETY: Creating PluginInfo from validated descriptor.
         let info = unsafe { PluginInfo::from_descriptor(desc) };
 
+        // Validated: from here on the library stays mapped (see `Plugin`).
+        // One that failed a check above is closed when `library` drops, as
+        // nothing of it was handed out.
         Ok(Plugin {
-            _library: Arc::new(library),
+            _library: Box::leak(Box::new(library)),
             descriptor,
             info,
         })
