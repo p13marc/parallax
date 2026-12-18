@@ -27,11 +27,13 @@
 //! [`AudioClock`] reading what the device has *played*, at priority 150, so a
 //! pipeline playing through PipeWire paces its video against the sound card
 //! rather than the system clock the card drifts from. Each graph cycle the
-//! process callback counts the frames it has handed the stream and subtracts
-//! what PipeWire says still stands between the next one and the device
-//! (`frames_ahead`: the resampler's frames, the buffers queued ahead, the
-//! graph's delay less the time since it was measured), and publishes the
-//! difference to the clock's [`PlayedPosition`].
+//! process callback records the buffer it hands the stream (its silence, then
+//! its content), steps back from it by what PipeWire says still stands between
+//! it and the device (`frames_ahead`: the resampler's frames, the buffers
+//! queued ahead, the graph's delay less the time since it was measured), and
+//! publishes the content playing there to the clock's [`PlayedPosition`]. In
+//! silence the report is dated when the content resumes, so the clock holds
+//! until then (#611).
 //!
 //! The count is of the stream's *content*: audio, and silence the sink queued
 //! on purpose (a gap filled, a rate other than 1). The silence the callback
@@ -39,6 +41,7 @@
 //! than moving the audio later for good, and the picture waits with it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -117,7 +120,9 @@ const MAX_GAP: Duration = Duration::from_secs(1);
 /// Held in a ring allocated for the stream and grown only by a burst larger
 /// than any before it (#605): a buffer costs the one copy into the ring and
 /// nothing from the heap, which is the allocation rule. It was a queue of
-/// `Vec`s, one the size of each buffer.
+/// `Vec`s, one the size of each buffer. The history a pause takes back
+/// (`keep`, twice what the graph holds) can grow it once more, past what
+/// the configured size covers, at a very coarse quantum.
 #[derive(Debug, Default)]
 struct Fifo {
     /// `queued` bytes from `head`, wrapping at the end.
@@ -133,6 +138,62 @@ struct Fifo {
     handed: u64,
     /// Clock frames ([`CLOCK_RATE`]) the streams before this one played.
     base: u64,
+    /// Bytes behind `head` that were handed and are still intact: what a
+    /// pause can take back (#611).
+    behind: usize,
+    /// How much of that history writing must leave alone: what the graph
+    /// holds past the device, set each cycle by the process callback.
+    keep: usize,
+    /// The buffers of this stream the device may still be playing, oldest
+    /// first: what a report maps a device position to content with.
+    cycles: VecDeque<Cycle>,
+    /// Frames of this stream handed to the device, silence included: where
+    /// the next cycle starts.
+    written: u64,
+}
+
+/// One buffer handed to the device, from stream frame `start`: `lead`
+/// frames of silence, `audio` frames of content from content frame
+/// `content`, then `trail` frames that no longer count as content.
+///
+/// The silence of a short quantum comes first ([`fill_quantum`]), so a
+/// buffer's content runs on into the next one's without a gap. A trail is
+/// only what a pause took back ([`Fifo::rewind_to`]) or a re-base let go
+/// ([`Fifo::rebase`]): the device still plays it, but the content it carried
+/// is queued again, or belongs to a count that ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cycle {
+    start: u64,
+    content: u64,
+    lead: u64,
+    audio: u64,
+    trail: u64,
+}
+
+impl Cycle {
+    fn end(&self) -> u64 {
+        self.start + self.lead + self.audio + self.trail
+    }
+}
+
+/// The most buffers kept for the mapping. A record is kept until the device
+/// has played past it ([`Fifo::forget_heard`]), so this only bounds a
+/// device that reports more in flight than any does: 256 quanta is over a
+/// second even at the smallest quantum. Sixteen, as it was, held 4096
+/// frames at a 256-frame quantum, less than a Bluetooth sink's delay.
+const CYCLES: usize = 256;
+
+/// What the device is playing at a stream frame, by the content handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    /// Content: this frame of it.
+    Playing(u64),
+    /// Silence, holding at content frame `content`, which resumes when the
+    /// device reaches stream frame `resumes_at`.
+    Waiting { content: u64, resumes_at: u64 },
+    /// Silence, holding at this content frame, with no content in flight
+    /// after it: an underrun.
+    Silent(u64),
 }
 
 impl Fifo {
@@ -154,6 +215,144 @@ impl Fifo {
     fn clear(&mut self) {
         self.head = 0;
         self.queued = 0;
+        self.behind = 0;
+    }
+
+    /// Count this stream's content from `base` (clock frames), from zero.
+    /// What is in flight is held at the new base: the clock goes on from
+    /// there when content does.
+    fn rebase(&mut self, base: u64) {
+        self.base = base;
+        self.handed = 0;
+        for cycle in &mut self.cycles {
+            cycle.trail += cycle.audio;
+            cycle.content = 0;
+            cycle.audio = 0;
+        }
+    }
+
+    /// A new stream: its frames count from zero, and nothing of the old one
+    /// is in flight in it.
+    fn new_stream(&mut self) {
+        self.cycles.clear();
+        self.written = 0;
+    }
+
+    /// Record the buffer just handed: `lead` frames of silence, then `audio`
+    /// of content from [`handed`](Self::handed), which it moves on. Returns
+    /// the stream frame the buffer starts at.
+    fn record(&mut self, lead: u64, audio: u64) -> u64 {
+        let start = self.written;
+        if lead + audio == 0 {
+            return start;
+        }
+        if self.cycles.len() == CYCLES {
+            self.cycles.pop_front();
+        }
+        if self.cycles.capacity() < CYCLES {
+            // Once, on the first record: the PipeWire thread asks the heap
+            // for nothing after that.
+            self.cycles.reserve_exact(CYCLES - self.cycles.len());
+        }
+        self.cycles.push_back(Cycle {
+            start,
+            content: self.handed,
+            lead,
+            audio,
+            trail: 0,
+        });
+        self.handed += audio;
+        self.written += lead + audio;
+        start
+    }
+
+    /// Let go of the records the device has played past `at`, keeping the
+    /// last: what a later position past them all maps to.
+    fn forget_heard(&mut self, at: i64) {
+        while self.cycles.len() > 1
+            && self
+                .cycles
+                .front()
+                .is_some_and(|cycle| (cycle.end() as i64) <= at)
+        {
+            self.cycles.pop_front();
+        }
+    }
+
+    /// What the device plays at stream frame `at`; negative is before the
+    /// stream's first frame. `None` before anything was handed.
+    fn heard_at(&self, at: i64) -> Option<Heard> {
+        if self.cycles.is_empty() {
+            return None;
+        }
+        let index = self.cycles.iter().position(|cycle| at < cycle.end() as i64);
+        let Some(index) = index else {
+            let last = self.cycles.back()?;
+            return Some(Heard::Silent(last.content + last.audio));
+        };
+        let cycle = self.cycles[index];
+        if at < cycle.start as i64 {
+            // Before every record kept. Before the stream's first frame
+            // nothing has been heard: silence, until the device reaches the
+            // first content. Past it, only a device more than `CYCLES`
+            // quanta behind lands here, and the frames before the oldest
+            // record are taken to be content (#611, before review: this
+            // answered the oldest record's first frame, so a device behind
+            // the records read ahead of what it played).
+            if cycle.start > 0 {
+                let back = cycle.start - at.max(0) as u64;
+                return Some(Heard::Playing(cycle.content.saturating_sub(back)));
+            }
+        }
+        let offset = (at - cycle.start as i64).max(0) as u64;
+        let (held, after) = if at < cycle.start as i64 || offset < cycle.lead {
+            (cycle.content, index)
+        } else if offset < cycle.lead + cycle.audio {
+            return Some(Heard::Playing(cycle.content + offset - cycle.lead));
+        } else {
+            (cycle.content + cycle.audio, index + 1)
+        };
+        Some(
+            match self.cycles.range(after..).find(|cycle| cycle.audio > 0) {
+                Some(next) => Heard::Waiting {
+                    content: held,
+                    resumes_at: next.start + next.lead,
+                },
+                None => Heard::Silent(held),
+            },
+        )
+    }
+
+    /// Take back what was handed past content frame `content`: the history
+    /// behind the head is queued again, so it plays again, and the content
+    /// count goes back with it. What the device was still to play of it
+    /// counts as silence. Returns the frames taken back: no more than the
+    /// history holds.
+    fn rewind_to(&mut self, content: u64, frame_size: usize) -> u64 {
+        let wanted = self.handed.saturating_sub(content) as usize * frame_size;
+        let frames = (self.unread(wanted, frame_size) / frame_size) as u64;
+        self.handed -= frames;
+        let ceiling = self.handed;
+        for cycle in &mut self.cycles {
+            let audio = cycle.audio.min(ceiling.saturating_sub(cycle.content));
+            cycle.trail += cycle.audio - audio;
+            cycle.audio = audio;
+            cycle.content = cycle.content.min(ceiling);
+        }
+        frames
+    }
+
+    /// Queue up to `bytes` of the history again, whole frames of
+    /// `frame_size`; returns how many bytes.
+    fn unread(&mut self, bytes: usize, frame_size: usize) -> usize {
+        let n = bytes.min(self.behind) / frame_size.max(1) * frame_size.max(1);
+        if n == 0 {
+            return 0;
+        }
+        self.head = (self.head + self.ring.len() - n) % self.ring.len();
+        self.queued += n;
+        self.behind -= n;
+        n
     }
 
     /// Room for `len` bytes past the queue, counted as queued: the part up
@@ -162,9 +361,12 @@ impl Fifo {
         if len == 0 {
             return (&mut [], &mut []);
         }
-        self.reserve(self.queued + len);
+        self.reserve(self.queued + len + self.keep);
         let start = (self.head + self.queued) % self.ring.len();
         self.queued += len;
+        // The write takes the free space from its front; the history is at
+        // its back, and keeps what is left.
+        self.behind = self.behind.min(self.ring.len() - self.queued);
         let first = len.min(self.ring.len() - start);
         let (wrapped, rest) = self.ring.split_at_mut(start);
         (&mut rest[..first], &mut wrapped[..len - first])
@@ -173,11 +375,17 @@ impl Fifo {
     /// The queued bytes, in order: up to the end of the ring, then from its
     /// start.
     fn queued_spans(&self) -> (&[u8], &[u8]) {
-        let first = self.queued.min(self.ring.len() - self.head);
-        (
-            &self.ring[self.head..self.head + first],
-            &self.ring[..self.queued - first],
-        )
+        self.spans(self.head, self.queued)
+    }
+
+    /// `len` bytes from `start`, in order: up to the end of the ring, then
+    /// from its start.
+    fn spans(&self, start: usize, len: usize) -> (&[u8], &[u8]) {
+        if self.ring.is_empty() {
+            return (&[], &[]);
+        }
+        let first = len.min(self.ring.len() - start);
+        (&self.ring[start..start + first], &self.ring[..len - first])
     }
 
     /// Make the ring hold `bytes`. Grows by powers of two, so a stream whose
@@ -187,11 +395,13 @@ impl Fifo {
             return;
         }
         let mut ring = vec![0; bytes.next_power_of_two()];
-        let (first, second) = self.queued_spans();
+        // The history moves with the queue, in front of it.
+        let from = (self.head + self.ring.len() - self.behind) % self.ring.len().max(1);
+        let (first, second) = self.spans(from, self.behind + self.queued);
         ring[..first.len()].copy_from_slice(first);
-        ring[first.len()..self.queued].copy_from_slice(second);
+        ring[first.len()..first.len() + second.len()].copy_from_slice(second);
         self.ring = ring;
-        self.head = 0;
+        self.head = self.behind;
     }
 
     /// Copy queued audio into `out`, front first; returns how many bytes.
@@ -206,6 +416,7 @@ impl Fifo {
         out[from_first..n].copy_from_slice(&second[..n - from_first]);
         self.head = (self.head + n) % self.ring.len();
         self.queued -= n;
+        self.behind = (self.behind + n).min(self.ring.len() - self.queued);
         n
     }
 }
@@ -240,26 +451,30 @@ impl Chunk<'_> {
 struct Fill {
     /// Bytes to report as the chunk size.
     size: usize,
-    /// Of those, bytes of real audio (the rest is silence).
+    /// Of those, bytes of real audio: the last ones; silence comes first.
     audio: usize,
 }
 
-/// Fill one device quantum: queued audio first, then — when `pad` — silence
-/// for the rest of `out`.
+/// Fill one device quantum: when `pad`, silence for what the queue cannot
+/// fill, then the queued audio.
+///
+/// The silence goes first (#611) so the audio runs on into the next
+/// quantum's without a gap: the content the device plays is then silence and
+/// content in one alternation per quantum, which a report can say exactly.
+/// Audio first and silence after left a gap inside the quantum that a clock
+/// interpolating from a report ran through.
 ///
 /// `out` must already be a whole number of frames. Without `pad` (draining)
-/// the chunk ends where the audio does, so the last buffer of a stream is not
+/// the chunk is the audio alone, so the last buffer of a stream is not
 /// followed by a quantum of silence before the drain completes.
 fn fill_quantum(fifo: &mut Fifo, out: &mut [u8], silence: u8, pad: bool) -> Fill {
-    let audio = fifo.take_into(out);
-    if pad {
-        out[audio..].fill(silence);
-        Fill {
-            size: out.len(),
-            audio,
-        }
-    } else {
-        Fill { size: audio, audio }
+    let audio = fifo.queued.min(out.len());
+    let lead = if pad { out.len() - audio } else { 0 };
+    out[..lead].fill(silence);
+    fifo.take_into(&mut out[lead..lead + audio]);
+    Fill {
+        size: lead + audio,
+        audio,
     }
 }
 
@@ -534,6 +749,69 @@ fn frames_ahead(time: &Snapshot, now: i64, stream_rate: u32, buffer_frames: u64)
     u64::try_from(ahead).unwrap_or(u64::MAX)
 }
 
+/// Publish what the device plays now, `heard` at stream frame `at`.
+///
+/// A report in silence is dated when the content resumes (#611): until then
+/// the clock holds where the content stopped, then runs from there. It used
+/// to count the silence in flight as content — the padding of a short first
+/// quantum, the silence of a pause — so the clock read behind and caught up
+/// in a step at a later report, and a 170 ms quantum made that step several
+/// frames of video. In silence with nothing after it (an underrun) the clock
+/// stalls until content comes.
+fn publish_heard(
+    position: &PlayedPosition,
+    base: u64,
+    heard: Option<Heard>,
+    at: i64,
+    rate: u32,
+    now: Instant,
+) {
+    let clock = |content: u64| base.saturating_add(to_clock_frames(content, rate));
+    match heard {
+        Some(Heard::Playing(content)) => position.update(clock(content), now),
+        Some(Heard::Waiting {
+            content,
+            resumes_at,
+        }) => {
+            let wait = (resumes_at as i64).saturating_sub(at).max(0) as u64;
+            let due = now + Duration::from_nanos(frames_to_nanos(wait, rate));
+            position.update(clock(content), due);
+        }
+        Some(Heard::Silent(content)) => {
+            position.update(clock(content), now);
+            position.stall();
+        }
+        None => {}
+    }
+}
+
+/// A pause, in its first cycle: take back what the graph still held.
+///
+/// The clock froze at the pause, but the audio the graph already had — the
+/// buffer queued last and what stands between it and the device — plays out
+/// after it. Counted, it stepped the clock forward at the resume by as much,
+/// and with a 170 ms quantum the picture dropped five frames there (#611).
+/// Flushing the stream cannot recall it: it is the driver's. So the content
+/// count goes back to where the clock froze, and the ring queues those bytes
+/// again: after the resume they play again, from where the picture stopped,
+/// and the clock never steps. The one cost is hearing that much twice.
+fn rewind_for_pause(fifo: &mut Fifo, shared: &Shared, format: &AudioFormat) {
+    let frozen = shared
+        .position
+        .frames_at(shared.position.now_at(Instant::now()));
+    let content = to_stream_frames(frozen.saturating_sub(fifo.base), format.sample_rate);
+    let frames = fifo.rewind_to(content, format.bytes_per_frame());
+    if frames > 0 {
+        tracing::debug!("pipewiresink: a pause takes back {frames} frames the graph still held");
+    }
+}
+
+/// Clock frames ([`CLOCK_RATE`]) as frames at `stream_rate`.
+fn to_stream_frames(frames: u64, stream_rate: u32) -> u64 {
+    let frames = u128::from(frames) * u128::from(stream_rate) / u128::from(CLOCK_RATE);
+    u64::try_from(frames).unwrap_or(u64::MAX)
+}
+
 /// Frames at `stream_rate` as clock frames ([`CLOCK_RATE`]).
 fn to_clock_frames(frames: u64, stream_rate: u32) -> u64 {
     let frames = u128::from(frames) * u128::from(CLOCK_RATE) / u128::from(stream_rate.max(1));
@@ -629,6 +907,8 @@ struct Local {
     format: Cell<Option<AudioFormat>>,
     flush_requested: Cell<bool>,
     drain_reply: RefCell<Option<oneshot::Sender<()>>>,
+    /// This pause has taken back what the graph held (#611).
+    rewound: Cell<bool>,
 }
 
 impl Local {
@@ -655,6 +935,7 @@ impl Player {
         self.stream.borrow_mut().take();
         self.local.format.set(None);
         self.local.flush_requested.set(false);
+        lock(&self.shared.fifo).new_stream();
 
         let pod = format_pod(&format)?;
         let latency = format!(
@@ -785,8 +1066,8 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
     let Some(data) = buffer.datas_mut().first_mut() else {
         return;
     };
-    // The content handed before this cycle, and the base it counts from;
-    // `None` while paused, when the clock is frozen anyway.
+    // Where this cycle's buffer starts in the stream; `None` while paused,
+    // when the clock is frozen anyway.
     let mut timeline = None;
     let mut frames = 0;
     let (fill, empty) = match data.data() {
@@ -800,10 +1081,15 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
                     format.sample_rate,
                 )));
             let out = &mut slice[..frames * frame_size];
+            let mut fifo = lock(&shared.fifo);
             if paused {
                 // Pause holds the queue: the device hears silence and the
                 // audio it would have played is still there on resume.
+                if !local.rewound.replace(true) {
+                    rewind_for_pause(&mut fifo, shared, &format);
+                }
                 out.fill(silence);
+                fifo.record(frames as u64, 0);
                 (
                     Fill {
                         size: out.len(),
@@ -812,10 +1098,19 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
                     false,
                 )
             } else {
-                let mut fifo = lock(&shared.fifo);
+                local.rewound.set(false);
+                // What the graph holds past the device, which a pause takes
+                // back: the ring keeps that much behind its head.
+                let in_flight = time.as_ref().map_or(0, |time| {
+                    frames_ahead(time, monotonic_nanos(), format.sample_rate, frames as u64)
+                }) + frames as u64;
+                fifo.keep = 2 * in_flight as usize * frame_size;
                 let fill = fill_quantum(&mut fifo, out, silence, !draining);
-                timeline = Some((fifo.handed, fifo.base));
-                fifo.handed += (fill.audio / frame_size) as u64;
+                let start = fifo.record(
+                    ((fill.size - fill.audio) / frame_size) as u64,
+                    (fill.audio / frame_size) as u64,
+                );
+                timeline = Some(start);
                 (fill, fifo.queued == 0)
             }
         }
@@ -829,18 +1124,23 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
 
     // The first frame of the buffer just queued is heard `ahead` frames from
     // now, so the one being heard now is that many before it.
-    if let (Some((handed, base)), Some(time)) = (timeline, time) {
+    if let (Some(start), Some(time)) = (timeline, time) {
         let ahead = frames_ahead(&time, monotonic_nanos(), format.sample_rate, frames as u64);
-        let played = base.saturating_add(to_clock_frames(
-            handed.saturating_sub(ahead),
+        let at = start as i64 - i64::try_from(ahead).unwrap_or(i64::MAX);
+        let (base, heard) = {
+            let mut fifo = lock(&shared.fifo);
+            let heard = fifo.heard_at(at);
+            fifo.forget_heard(at);
+            (fifo.base, heard)
+        };
+        publish_heard(
+            &shared.position,
+            base,
+            heard,
+            at,
             format.sample_rate,
-        ));
-        // Nothing heard yet (the graph's latency at start): no report, so the
-        // clock stays at "nothing has played" instead of interpolating off a
-        // report of zero and handing the pipeline clock a base that is not.
-        if played > 0 {
-            shared.position.update(played, Instant::now());
-        }
+            Instant::now(),
+        );
     }
 
     if fill.audio > 0 {
@@ -1100,8 +1400,7 @@ impl PipeWireSink {
             // is the new one's base, and the new one has handed nothing.
             let played = self.shared.position.now_at(Instant::now());
             let mut fifo = lock(&self.shared.fifo);
-            fifo.base = self.shared.position.frames_at(played);
-            fifo.handed = 0;
+            fifo.rebase(self.shared.position.frames_at(played));
             // Room for the queue and a piece pushed onto a full one (see
             // `enqueue`), allocated here and not on the first buffers.
             fifo.reserve(ring_bytes(&format));
@@ -1474,9 +1773,7 @@ impl AsyncSink for PipeWireSink {
                 // there, as across a format change, or the clock would hold
                 // still until the device caught up (#610).
                 if let Some(reached) = self.shared.position.unrelease(Instant::now()) {
-                    let mut fifo = lock(&self.shared.fifo);
-                    fifo.base = self.shared.position.frames_at(reached);
-                    fifo.handed = 0;
+                    lock(&self.shared.fifo).rebase(self.shared.position.frames_at(reached));
                 }
                 // No `stall`, unlike `AlsaSink`: the process callback reports
                 // every cycle, and its next report would clear it. Through a
@@ -1501,17 +1798,24 @@ impl AsyncSink for PipeWireSink {
             // Pause freezes the clock at what has been heard — the device
             // hears silence from here — and resume lets it run on from there.
             // What was already in the graph (a quantum or so, plus its delay)
-            // plays out after the freeze. The first cycle after the resume
-            // counts it, so the clock steps forward by that much, once:
-            // monotonic, and true to what was heard. `AlsaSink` drops its
-            // device buffer instead and counts it as played.
+            // plays out after the freeze; the first paused cycle takes it back
+            // (`rewind_for_pause`), so it plays again after the resume and the
+            // clock does not step (#611). Frozen before the flag is raised, so
+            // that cycle reads the frozen time.
             Event::Pause => {
-                self.shared.paused.store(true, Ordering::Release);
                 self.shared.position.freeze(Instant::now());
+                self.shared.paused.store(true, Ordering::Release);
             }
+            // The resume holds the clock until the first report after it:
+            // the last one before the pause is stale, and interpolating from
+            // it would run the clock through the silence still in the graph.
+            // The flag comes down last: a paused cycle reports nothing, so
+            // no report can land between the unfreeze and the stall and be
+            // re-dated or stalled over (#611, before review).
             Event::Resume => {
-                self.shared.paused.store(false, Ordering::Release);
                 self.shared.position.unfreeze(Instant::now());
+                self.shared.position.stall();
+                self.shared.paused.store(false, Ordering::Release);
             }
             _ => {}
         }
@@ -1678,7 +1982,7 @@ mod tests {
         let mut out = vec![0u8; 4 * 64];
         while fifo.queued > 0 {
             let fill = fill_quantum(&mut fifo, &mut out, 0, true);
-            heard.extend_from_slice(&out[..fill.audio]);
+            heard.extend_from_slice(&out[fill.size - fill.audio..fill.size]);
         }
         assert_eq!(heard, audio);
     }
@@ -1723,12 +2027,12 @@ mod tests {
             // queue wraps at a different place every time round.
             while fifo.queued >= 2048 {
                 let fill = fill_quantum(&mut fifo, &mut out, 0, true);
-                heard.extend_from_slice(&out[..fill.audio]);
+                heard.extend_from_slice(&out[fill.size - fill.audio..fill.size]);
             }
         }
         while fifo.queued > 0 {
             let fill = fill_quantum(&mut fifo, &mut out, 0, true);
-            heard.extend_from_slice(&out[..fill.audio]);
+            heard.extend_from_slice(&out[fill.size - fill.audio..fill.size]);
         }
         assert_eq!(heard, expected, "every byte once, in order");
         assert_eq!(
@@ -1788,13 +2092,202 @@ mod tests {
         assert_eq!(fifo.take_into(&mut out), 0);
     }
 
+    /// The silence of a short quantum goes first (#611), so the audio runs
+    /// on into the next quantum's.
     #[test]
     fn an_underrun_is_padded_with_silence() {
         let mut fifo = fifo_of(&[&[7, 7]]);
         let mut out = [0xAAu8; 6];
         let fill = fill_quantum(&mut fifo, &mut out, 0x80, true);
         assert_eq!(fill, Fill { size: 6, audio: 2 });
-        assert_eq!(out, [7, 7, 0x80, 0x80, 0x80, 0x80]);
+        assert_eq!(out, [0x80, 0x80, 0x80, 0x80, 7, 7]);
+    }
+
+    // ------------------------------------------------------------------
+    // What a report says the device plays (#611)
+    // ------------------------------------------------------------------
+
+    /// 48 kHz, S16, stereo: four bytes a frame.
+    const FRAME: usize = 4;
+
+    /// One cycle of the process callback: fill a quantum of `frames` from
+    /// the FIFO and record it.
+    fn cycle(fifo: &mut Fifo, frames: usize) -> u64 {
+        let mut out = vec![0u8; frames * FRAME];
+        let fill = fill_quantum(fifo, &mut out, 0, true);
+        fifo.record(
+            ((fill.size - fill.audio) / FRAME) as u64,
+            (fill.audio / FRAME) as u64,
+        )
+    }
+
+    /// The live run at a 170 ms quantum: the first quantum had 100 ms of
+    /// audio, so 70 ms of it was silence. Counted as content, the clock read
+    /// zero at the second report and jumped to 100 ms at the third, and the
+    /// picture dropped the two frames in between. The device's position
+    /// maps to content exactly: silence until the audio, then the audio.
+    #[test]
+    fn a_report_says_where_the_content_is_through_the_padding() {
+        let mut fifo = Fifo::default();
+        fifo.push(&[1; 4800 * FRAME]);
+        let first = cycle(&mut fifo, 8192);
+        assert_eq!(first, 0);
+        // Graph delay a quantum: the device is 8188 frames before it.
+        assert_eq!(
+            fifo.heard_at(-8188),
+            Some(Heard::Waiting {
+                content: 0,
+                resumes_at: 3392
+            }),
+            "the first sample is due after the delay and the padding"
+        );
+        fifo.push(&[2; 8192 * FRAME]);
+        let second = cycle(&mut fifo, 8192);
+        assert_eq!(second, 8192);
+        assert_eq!(
+            fifo.heard_at(8192 - 8168),
+            Some(Heard::Waiting {
+                content: 0,
+                resumes_at: 3392
+            })
+        );
+        assert_eq!(fifo.heard_at(3392 + 24), Some(Heard::Playing(24)));
+        fifo.push(&[3; 8192 * FRAME]);
+        let third = cycle(&mut fifo, 8192);
+        assert_eq!(
+            fifo.heard_at(third as i64 - 8182),
+            Some(Heard::Playing(4810))
+        );
+    }
+
+    /// A dated report holds the clock through the silence, then runs it.
+    #[test]
+    fn a_report_in_silence_holds_the_clock_until_the_content() {
+        let position = PlayedPosition::new(CLOCK_RATE);
+        let now = Instant::now();
+        let heard = Some(Heard::Waiting {
+            content: 4800,
+            resumes_at: 9600,
+        });
+        // The device is 4800 frames (100 ms) before the content resumes.
+        publish_heard(&position, 0, heard, 4800, 48_000, now);
+        assert_eq!(position.now_at(now), ClockTime::from_millis(100));
+        assert_eq!(
+            position.now_at(now + Duration::from_millis(80)),
+            ClockTime::from_millis(100),
+            "held through the silence"
+        );
+        assert_eq!(
+            position.now_at(now + Duration::from_millis(150)),
+            ClockTime::from_millis(150),
+            "running once the content plays"
+        );
+    }
+
+    /// Before the stream's first frame nothing has been heard (#611, before
+    /// review). At start-up the queue can fill the first quantum, so the
+    /// first record has no leading silence, and the device position is
+    /// before it by all the graph holds: that read as content frame 0, and
+    /// the clock ran a cycle early.
+    #[test]
+    fn nothing_is_heard_before_the_first_frame() {
+        let mut fifo = Fifo::default();
+        fifo.push(&[1; 2048 * FRAME]);
+        cycle(&mut fifo, 1024);
+        assert_eq!(
+            fifo.heard_at(-500),
+            Some(Heard::Waiting {
+                content: 0,
+                resumes_at: 0
+            })
+        );
+        assert_eq!(fifo.heard_at(100), Some(Heard::Playing(100)));
+    }
+
+    /// A device whose delay is more quanta than sixteen reads through the
+    /// records (#611, before review): a Bluetooth sink's 200 ms at a
+    /// 256-frame quantum is 37 of them, and the oldest of sixteen was read
+    /// as what it played, 120 ms ahead.
+    #[test]
+    fn a_long_delay_reads_back_through_the_records() {
+        let mut fifo = Fifo::default();
+        fifo.push(&[1; 40 * 256 * FRAME]);
+        for _ in 0..40 {
+            cycle(&mut fifo, 256);
+        }
+        let at = 40 * 256 - 9600;
+        assert_eq!(fifo.heard_at(at), Some(Heard::Playing(at as u64)));
+
+        // What has been heard is let go, but the record playing is kept.
+        fifo.forget_heard(at);
+        assert_eq!(fifo.cycles.len(), 38);
+        assert_eq!(fifo.heard_at(at), Some(Heard::Playing(at as u64)));
+        fifo.forget_heard(i64::MAX);
+        assert_eq!(fifo.cycles.len(), 1, "the last is kept");
+        assert_eq!(fifo.heard_at(i64::MAX), Some(Heard::Silent(40 * 256)));
+    }
+
+    /// Silence with no content after it is an underrun: the clock stalls
+    /// where the content ended.
+    #[test]
+    fn an_underrun_stalls_the_clock_where_the_content_ended() {
+        let mut fifo = Fifo::default();
+        fifo.push(&[1; 960 * FRAME]);
+        cycle(&mut fifo, 960);
+        cycle(&mut fifo, 960);
+        assert_eq!(fifo.heard_at(960 + 10), Some(Heard::Silent(960)));
+        let position = PlayedPosition::new(CLOCK_RATE);
+        let now = Instant::now();
+        publish_heard(&position, 0, fifo.heard_at(970), 970, 48_000, now);
+        assert_eq!(
+            position.now_at(now + Duration::from_millis(100)),
+            ClockTime::from_millis(20)
+        );
+    }
+
+    /// The live run at a 170 ms quantum: the buffer queued last before the
+    /// pause played out after the clock froze, and the first cycle after the
+    /// resume counted it, stepping the clock 170 ms and dropping five frames.
+    /// The pause takes it back: the same bytes are queued again, the count
+    /// goes back to the frozen position, and what was in flight holds there.
+    #[test]
+    fn a_pause_takes_back_what_the_graph_held() {
+        let mut fifo = Fifo {
+            keep: 4 * 1024 * FRAME,
+            ..Fifo::default()
+        };
+        let audio: Vec<u8> = (0..4096u32 * FRAME as u32).map(|i| (i / 4) as u8).collect();
+        fifo.push(&audio);
+        for _ in 0..4 {
+            cycle(&mut fifo, 1024);
+        }
+        assert_eq!(fifo.handed, 4096);
+        // The clock froze 1500 frames in: the rest of the third buffer and
+        // all of the fourth were in the graph.
+        assert_eq!(fifo.rewind_to(1500, FRAME), 2596);
+        assert_eq!(fifo.handed, 1500);
+        assert_eq!(fifo.queued, 2596 * FRAME);
+        let mut again = vec![0u8; 2596 * FRAME];
+        assert_eq!(fifo.take_into(&mut again), again.len());
+        assert_eq!(again, audio[1500 * FRAME..], "the same audio, from there");
+        // What the device still plays of the tail counts as silence.
+        assert_eq!(fifo.heard_at(1024 + 100), Some(Heard::Playing(1124)));
+        assert_eq!(fifo.heard_at(2048 + 100), Some(Heard::Silent(1500)));
+    }
+
+    /// A pause cannot take back more than the ring still holds.
+    #[test]
+    fn a_pause_takes_back_no_more_than_the_history() {
+        let mut fifo = Fifo::default();
+        fifo.push(&[1; 2048 * FRAME]);
+        cycle(&mut fifo, 1024);
+        assert_eq!(fifo.behind, 1024 * FRAME);
+        // With nothing to keep, a write takes the oldest half of what was
+        // played.
+        fifo.push(&[2; 512 * FRAME]);
+        assert_eq!(fifo.behind, 512 * FRAME);
+        assert_eq!(fifo.rewind_to(0, FRAME), 512);
+        assert_eq!(fifo.handed, 512);
     }
 
     /// Draining reports only the audio: the last buffer is not followed by a
