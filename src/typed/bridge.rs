@@ -27,6 +27,10 @@ pub struct TypedSourceBridge<S: TypedSource> {
     sequence: u64,
     /// Arena for allocating buffers when context doesn't provide one.
     output: OutputArena,
+    /// An item pulled from `inner` that found no slot: offered again on the
+    /// next call, ahead of anything new (#545). It used to be dropped, so a
+    /// typed source lost an item every time downstream held every slot.
+    pending: Option<Vec<u8>>,
 }
 
 impl<S: TypedSource> TypedSourceBridge<S> {
@@ -36,6 +40,7 @@ impl<S: TypedSource> TypedSourceBridge<S> {
             inner: source,
             sequence: 0,
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT).grow_to_fit(),
+            pending: None,
         }
     }
 }
@@ -50,10 +55,12 @@ where
     }
 
     fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        match self.inner.produce()? {
-            Some(output) => {
-                let bytes: Vec<u8> = output.into();
-
+        let next = match self.pending.take() {
+            Some(bytes) => Some(bytes),
+            None => self.inner.produce()?.map(Into::into),
+        };
+        match next {
+            Some(bytes) => {
                 // Check if we have a pre-allocated buffer from the context
                 if ctx.has_buffer() && ctx.capacity() >= bytes.len() {
                     // Use the pre-allocated buffer
@@ -70,6 +77,7 @@ where
                         .set_min_slot_size(bytes.len().max(4096).next_power_of_two());
                     let Some(mut slot) = self.output.try_acquire(bytes.len(), "typedsource")?
                     else {
+                        self.pending = Some(bytes);
                         return Ok(ProduceResult::WouldBlock);
                     };
 
@@ -319,6 +327,50 @@ impl Default for DynamicPipelineBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #545: an item pulled from the typed source when the arena has no slot
+    /// is offered again on the next call. It used to be dropped.
+    #[test]
+    fn an_item_that_finds_no_slot_is_not_lost() {
+        use crate::element::Source;
+
+        struct Counter(u32);
+        impl TypedSource for Counter {
+            type Output = Vec<u8>;
+            fn produce(&mut self) -> Result<Option<Vec<u8>>> {
+                self.0 += 1;
+                Ok(Some(self.0.to_le_bytes().to_vec()))
+            }
+        }
+        fn value(buffer: &Buffer) -> u32 {
+            u32::from_le_bytes(buffer.as_bytes()[..4].try_into().unwrap())
+        }
+
+        let mut bridge = TypedSourceBridge::new(Counter(0));
+        // Downstream holds every buffer until the arena runs dry.
+        let mut held = Vec::new();
+        loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match bridge.produce(&mut ctx).unwrap() {
+                ProduceResult::OwnBuffer(buffer) => held.push(buffer),
+                ProduceResult::WouldBlock => break,
+                _ => panic!("unexpected result"),
+            }
+            assert!(held.len() < 10_000, "the arena never ran dry");
+        }
+        let last = value(held.last().unwrap());
+        held.clear();
+
+        let mut ctx = ProduceContext::without_buffer();
+        let ProduceResult::OwnBuffer(next) = bridge.produce(&mut ctx).unwrap() else {
+            panic!("a slot is free again");
+        };
+        assert_eq!(
+            value(&next),
+            last + 1,
+            "the item pulled while the arena was full was lost"
+        );
+    }
 
     #[test]
     fn test_dynamic_pipeline_builder() {

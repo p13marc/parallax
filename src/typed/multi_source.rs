@@ -172,8 +172,11 @@ where
     right: B,
     left_key: FA,
     right_key: FB,
-    left_buffer: std::collections::HashMap<K, A::Output>,
-    right_buffer: std::collections::HashMap<K, B::Output>,
+    /// What waits for a partner, by key, in arrival order: an item with a key
+    /// already waiting queues behind it. One item per key used to be kept,
+    /// and a second replaced the first, which was never emitted (#546).
+    left_buffer: std::collections::HashMap<K, std::collections::VecDeque<A::Output>>,
+    right_buffer: std::collections::HashMap<K, std::collections::VecDeque<B::Output>>,
     left_done: bool,
     right_done: bool,
 }
@@ -225,8 +228,8 @@ where
                 .cloned();
 
             if let Some(key) = matching_key {
-                let left_val = self.left_buffer.remove(&key).unwrap();
-                let right_val = self.right_buffer.remove(&key).unwrap();
+                let left_val = take_waiting(&mut self.left_buffer, &key).expect("found above");
+                let right_val = take_waiting(&mut self.right_buffer, &key).expect("found above");
                 return Ok(Some((left_val, right_val)));
             }
 
@@ -240,10 +243,10 @@ where
                 match self.left.produce()? {
                     Some(item) => {
                         let key = (self.left_key)(&item);
-                        if let Some(right_val) = self.right_buffer.remove(&key) {
+                        if let Some(right_val) = take_waiting(&mut self.right_buffer, &key) {
                             return Ok(Some((item, right_val)));
                         }
-                        self.left_buffer.insert(key, item);
+                        self.left_buffer.entry(key).or_default().push_back(item);
                     }
                     None => self.left_done = true,
                 }
@@ -254,10 +257,10 @@ where
                 match self.right.produce()? {
                     Some(item) => {
                         let key = (self.right_key)(&item);
-                        if let Some(left_val) = self.left_buffer.remove(&key) {
+                        if let Some(left_val) = take_waiting(&mut self.left_buffer, &key) {
                             return Ok(Some((left_val, item)));
                         }
-                        self.right_buffer.insert(key, item);
+                        self.right_buffer.entry(key).or_default().push_back(item);
                     }
                     None => self.right_done = true,
                 }
@@ -266,7 +269,28 @@ where
     }
 }
 
+/// The oldest item waiting under `key`, if any; a key with nothing left
+/// waiting is removed.
+fn take_waiting<K, T>(
+    waiting: &mut std::collections::HashMap<K, std::collections::VecDeque<T>>,
+    key: &K,
+) -> Option<T>
+where
+    K: Eq + std::hash::Hash,
+{
+    let queue = waiting.get_mut(key)?;
+    let item = queue.pop_front();
+    if queue.is_empty() {
+        waiting.remove(key);
+    }
+    item
+}
+
 /// Create a join source that joins two sources based on key functions.
+///
+/// Items pair one to one by key, each side in the order it arrived: a second
+/// left item with a key pairs with the second right item with that key. What
+/// has no partner when both sources end is dropped.
 pub fn join<A, B, K, FA, FB>(
     left: A,
     right: B,
@@ -307,6 +331,12 @@ impl<T> Timestamped<T> {
 }
 
 /// A source that performs temporal joining of two timestamped sources.
+///
+/// It matches with [`TemporalJoin::try_emit`], and at the end of its inputs
+/// with [`TemporalJoin::finish`], so it pairs nothing under
+/// [`AlignmentStrategy::Interpolate`](crate::temporal::AlignmentStrategy::Interpolate):
+/// that strategy needs a right side that can be interpolated, and
+/// [`TemporalJoin::try_emit_interpolated`].
 pub struct TemporalJoinSource<A, B>
 where
     A: TypedSource,
@@ -367,20 +397,27 @@ where
         use crate::temporal::JoinResult;
 
         loop {
-            // Try to emit a match
-            if let Some(result) = self.joiner.try_emit() {
-                match result {
-                    JoinResult::Matched(a, b) => return Ok(Some((a, b))),
-                    JoinResult::LeftOnly(_) | JoinResult::RightOnly(_) => {
-                        // Skip unmatched items, continue trying
-                        continue;
-                    }
-                    JoinResult::Pending | JoinResult::Dropped => {}
+            // Once both inputs have ended nothing more will arrive, so the
+            // join gives up what it cannot match instead of waiting for it.
+            // `try_emit` alone waited for ever there, and this loop spun at
+            // 100% without answering the end of the stream (#544).
+            let exhausted = self.left_done && self.right_done;
+            let next = if exhausted {
+                self.joiner.finish()
+            } else {
+                self.joiner.try_emit()
+            };
+            match next {
+                Some(JoinResult::Matched(a, b)) => return Ok(Some((a, b))),
+                // An item no partner reached, or one too old: skipped, and
+                // the join asked again.
+                Some(JoinResult::LeftOnly(_) | JoinResult::RightOnly(_) | JoinResult::Dropped) => {
+                    continue;
                 }
+                Some(JoinResult::Pending) | None => {}
             }
-
-            // Both sources exhausted and no more matches
-            if self.left_done && self.right_done && self.joiner.is_empty() {
+            if exhausted {
+                // `finish` answers `None` only once the join is empty.
                 return Ok(None);
             }
 
@@ -403,17 +440,6 @@ where
                         self.joiner.push_right(ts, item);
                     }
                     None => self.right_done = true,
-                }
-            }
-
-            // If both are done but joiner still has items, try to emit
-            if self.left_done && self.right_done {
-                if self.joiner.is_empty() {
-                    return Ok(None);
-                }
-                // One more try to emit remaining matches
-                if let Some(JoinResult::Matched(a, b)) = self.joiner.try_emit() {
-                    return Ok(Some((a, b)));
                 }
             }
         }
@@ -575,6 +601,90 @@ mod tests {
         let ts = Timestamped::from_millis(100, "data");
         assert_eq!(ts.timestamp.as_millis(), 100);
         assert_eq!(ts.value, "data");
+    }
+
+    /// Run `produce` to the end of the stream on a thread of its own, so a
+    /// source that never ends fails the test instead of hanging it.
+    fn drain<S>(mut source: S) -> Vec<S::Output>
+    where
+        S: TypedSource + 'static,
+        S::Output: Send,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            while let Ok(Some(item)) = source.produce() {
+                out.push(item);
+            }
+            let _ = tx.send(out);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the join never answered the end of its inputs")
+    }
+
+    /// #544: with items still unmatched when both inputs end, the source
+    /// span for ever instead of answering the end of the stream.
+    #[test]
+    fn a_temporal_join_ends_with_items_left_unmatched() {
+        let left = from_iter(vec![
+            Timestamped::from_millis(0, "a"),
+            Timestamped::from_millis(100, "b"),
+        ]);
+        let right = from_iter(vec![Timestamped::from_millis(0, 1)]);
+        let joined = temporal_join(
+            left,
+            right,
+            Duration::from_millis(5),
+            |l| l.timestamp,
+            |r| r.timestamp,
+        );
+        let pairs: Vec<_> = drain(joined)
+            .into_iter()
+            .map(|(l, r)| (l.value, r.value))
+            .collect();
+        assert_eq!(pairs, vec![("a", 1)]);
+    }
+
+    /// At the end, an item that matches nothing gives way to the items
+    /// behind it: 50 has no partner, and 60 pairs with 61.
+    #[test]
+    fn a_temporal_join_at_its_end_matches_behind_an_unmatched_item() {
+        let left = from_iter(vec![
+            Timestamped::from_millis(50, "a"),
+            Timestamped::from_millis(60, "b"),
+        ]);
+        let right = from_iter(vec![
+            Timestamped::from_millis(10, 1),
+            Timestamped::from_millis(61, 2),
+        ]);
+        let joined = temporal_join(
+            left,
+            right,
+            Duration::from_millis(5),
+            |l| l.timestamp,
+            |r| r.timestamp,
+        );
+        let pairs: Vec<_> = drain(joined)
+            .into_iter()
+            .map(|(l, r)| (l.value, r.value))
+            .collect();
+        assert_eq!(pairs, vec![("b", 2)]);
+    }
+
+    /// #546: two items with one key on each side pair in the order they
+    /// arrived. The second used to replace the first, which was lost.
+    #[test]
+    fn join_pairs_items_that_share_a_key_in_order() {
+        let left = from_iter(vec![(1, "a"), (1, "b"), (2, "c")]);
+        let right = from_iter(vec![(1, 10), (2, 30), (1, 20)]);
+        let pairs: Vec<_> = drain(join(left, right, |l| l.0, |r| r.0))
+            .into_iter()
+            .map(|(l, r)| (l.1, r.1))
+            .collect();
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+        assert!(pairs.contains(&("a", 10)), "{pairs:?}");
+        assert!(pairs.contains(&("b", 20)), "{pairs:?}");
+        assert!(pairs.contains(&("c", 30)), "{pairs:?}");
     }
 
     #[test]

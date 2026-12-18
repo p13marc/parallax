@@ -76,6 +76,22 @@ A plugin's author and descriptions are optional. `validate()` accepted null
 ones, and `PluginInfo::from_descriptor` then dereferenced them. A null one
 now reads as empty.
 
+### Fixed: typed sources lost items and one never ended (#544, #545, #546)
+
+- `temporal_join` sources span for ever at the end of their inputs when an
+  item was still unmatched, and never answered the end of the stream. Plain
+  `try_emit` waits for input that could still match, and under `Interpolate`
+  it emits nothing at all. The new `TemporalJoin::finish` emits what still
+  matches and gives up the rest one item at a time. The source calls it once
+  both inputs have ended (#544). `TemporalJoin::finish_interpolated` is the
+  same for an `Interpolate` join, which `TemporalJoinSource` does not pair:
+  it matches with `try_emit`.
+- `TypedSourceBridge` pulled an item, found no free slot, and dropped the
+  item. It now keeps the item and offers it again on the next call (#545).
+- `typed::join` kept one waiting item per key, so a second item with the same
+  key replaced the first, which was never emitted. Each key now has a queue,
+  and items with one key pair in the order they arrived (#546).
+
 ### Fixed: the real-time data thread sleeps between driver ticks (#532)
 
 The data thread waited for the driver's tick by spinning on a non-blocking

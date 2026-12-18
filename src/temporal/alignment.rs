@@ -315,6 +315,37 @@ where
         }
     }
 
+    /// No more input will arrive: emit what can still be matched, and give up,
+    /// one at a time, the items that cannot be.
+    ///
+    /// `try_emit` waits for input that could still match the item at the head
+    /// of a side, so at the end of the input it can answer `None` with items
+    /// left: one side empty, a left item that matches nothing in the right
+    /// buffer yet is not old enough to give up, or any item at all under
+    /// `Interpolate`, which `try_emit` does not run. Here such an item comes
+    /// out as `LeftOnly`/`RightOnly`, which frees what was queued behind it.
+    /// Called until `None`, this empties the join (#544): it never answers
+    /// `Pending`. `Dropped` is passed on as it came, meaning "an item went,
+    /// call again": the new head is tried before anything is given up. An
+    /// `Interpolate` join pairs nothing here; it wants
+    /// [`finish_interpolated`](Self::finish_interpolated).
+    pub fn finish(&mut self) -> Option<JoinResult<A, B>> {
+        match self.try_emit() {
+            Some(JoinResult::Pending) | None => self.give_up_head(),
+            result => result,
+        }
+    }
+
+    /// The item at the head of a side, given up: the left side's first.
+    fn give_up_head(&mut self) -> Option<JoinResult<A, B>> {
+        if let Some(left) = self.left_buffer.pop_front() {
+            return Some(JoinResult::LeftOnly(left.data));
+        }
+        self.right_buffer
+            .pop_front()
+            .map(|right| JoinResult::RightOnly(right.data))
+    }
+
     /// Remove items older than the watermark.
     fn cleanup_old_items(&mut self) {
         if let Some(watermark) = self.watermark {
@@ -496,6 +527,18 @@ where
             self.try_emit_interpolate(max_span)
         } else {
             self.try_emit()
+        }
+    }
+
+    /// [`finish`](Self::finish), matching with
+    /// [`try_emit_interpolated`](Self::try_emit_interpolated): at the end of
+    /// the input an `Interpolate` join still pairs every left item the right
+    /// stream brackets, and gives up the rest. Called until `None`, this
+    /// empties the join.
+    pub fn finish_interpolated(&mut self) -> Option<JoinResult<A, B>> {
+        match self.try_emit_interpolated() {
+            Some(JoinResult::Pending) | None => self.give_up_head(),
+            result => result,
         }
     }
 
@@ -751,6 +794,43 @@ mod tests {
             }
             other => panic!("expected an interpolated match, got {other:?}"),
         }
+    }
+
+    /// At the end of the input an `Interpolate` join still pairs what the
+    /// right stream brackets, and gives up the rest (#628's review): plain
+    /// `finish` runs `try_emit`, which declines the strategy, and would give
+    /// up every item.
+    #[test]
+    fn finish_interpolated_pairs_what_is_bracketed_and_gives_up_the_rest() {
+        let make = || {
+            // A watermark wide enough that nothing ages out here.
+            let mut join: TemporalJoin<&str, f64> = TemporalJoin::with_config(
+                JoinWindow::with_max_delay(Duration::from_secs(10))
+                    .with_strategy(AlignmentStrategy::Interpolate(Duration::from_millis(200))),
+            );
+            join.push_right(Timestamp::from_millis(100), 10.0);
+            join.push_right(Timestamp::from_millis(200), 20.0);
+            join.push_left(Timestamp::from_millis(150), "inside");
+            join.push_left(Timestamp::from_millis(250), "after");
+            join
+        };
+        let mut join = make();
+        let mut out = Vec::new();
+        while let Some(result) = join.finish_interpolated() {
+            out.push(result);
+        }
+        assert!(
+            matches!(out[0], JoinResult::Matched("inside", b) if (b - 15.0).abs() < 1e-9),
+            "{out:?}"
+        );
+        assert!(matches!(out[1], JoinResult::LeftOnly("after")), "{out:?}");
+        assert_eq!(out.len(), 4, "two left items and two right ones: {out:?}");
+
+        let mut join = make();
+        assert!(matches!(
+            join.finish(),
+            Some(JoinResult::LeftOnly("inside"))
+        ));
     }
 
     #[test]
