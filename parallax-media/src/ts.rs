@@ -721,6 +721,9 @@ struct CollectorState {
     current_data: Vec<u8>,
     current_pts: Option<u64>,
     current_dts: Option<u64>,
+    /// The PES being received passed [`CollectorState::MAX_PES`] and was
+    /// dropped: its remaining packets are ignored until the next one starts.
+    oversized: bool,
     /// Audio framing state; only used for [`TsStreamType::AacAdts`] and
     /// [`TsStreamType::MpegAudio`].
     frames: FrameSplitter,
@@ -756,6 +759,11 @@ struct CollectorState {
 struct AuAssembler {
     /// The stream marks its own boundaries: it has shown a delimiter.
     delimited: bool,
+    /// The stream delimited until a break, and has not said since whether
+    /// it still does. See [`Self::reset`].
+    unsure: bool,
+    /// PES dropped in a row while `unsure`, for [`Self::GIVE_UP`].
+    rejected: u32,
     /// A unit is being assembled: its delimiter has been seen. False at the
     /// start and after a loss, when what arrives first is the tail of a unit
     /// whose head did not.
@@ -771,10 +779,72 @@ impl AuAssembler {
     /// stopped sending delimiters after having sent some.
     const MAX_UNIT: usize = 32 << 20;
 
+    /// While `unsure`, this many PES in a row that neither delimit nor open a
+    /// unit [`starts_unit`](Self::starts_unit) knows settle it: the stream
+    /// stopped delimiting, and its PES are taken whole from here. A
+    /// delimiting stream shows a delimiter every few PES at most, while one
+    /// that opens on something the check does not know would otherwise be
+    /// dropped for good, which is #556 again.
+    const GIVE_UP: u32 = 64;
+
     /// Forget the unit being assembled: part of it is not coming.
     fn lose(&mut self) {
         self.open = false;
         self.pending.clear();
+    }
+
+    /// The stream broke here (lost packets, restarted counters, a new
+    /// stream): forget the unit, and that the stream delimits (#556). What
+    /// comes next may be another muxer's, one that writes no delimiters;
+    /// with `delimited` kept, no unit would ever open again and every PES
+    /// after the break would be dropped. A stream that does delimit says so
+    /// again at its next delimiter.
+    ///
+    /// Until then the stream is `unsure`. A delimiting muxer may split one
+    /// picture over several PES, the later ones with no delimiter, and the
+    /// first of those after a hole is the tail of a picture whose head was
+    /// lost. Such a PES is dropped, as when `delimited` was kept: only a
+    /// PES that [starts an access unit](Self::starts_unit) is taken whole.
+    fn reset(&mut self) {
+        self.lose();
+        self.unsure |= self.delimited;
+        self.delimited = false;
+    }
+
+    /// Whether `data` opens where an access unit can open: on a parameter
+    /// set, an SEI or a delimiter, or on the first slice of a picture. The
+    /// tail of a picture split over PES packets opens mid-NAL, or on a
+    /// slice that is not its picture's first.
+    fn starts_unit(data: &[u8], hevc: bool) -> bool {
+        // A start code, after any number of zero bytes (two at least).
+        let zeros = data.iter().take_while(|b| **b == 0).count();
+        if zeros < 2 || data.get(zeros) != Some(&1) {
+            return false;
+        }
+        let code = zeros + 1;
+        if hevc {
+            let (Some(header), Some(first)) = (data.get(code), data.get(code + 2)) else {
+                return false;
+            };
+            match (header >> 1) & 0x3F {
+                // VPS, SPS, PPS, AUD, prefix SEI.
+                32..=35 | 39 => true,
+                // A slice segment: first_slice_segment_in_pic_flag.
+                0..=21 => first & 0x80 != 0,
+                _ => false,
+            }
+        } else {
+            let (Some(header), Some(first)) = (data.get(code), data.get(code + 1)) else {
+                return false;
+            };
+            match header & 0x1F {
+                // SEI, SPS, PPS, AUD; SPS extension, prefix NAL, subset SPS.
+                6..=9 | 13..=15 => true,
+                // A slice: first_mb_in_slice is ue(v), and 0 is the one bit 1.
+                1 | 5 => first & 0x80 != 0,
+                _ => false,
+            }
+        }
     }
 
     /// Where access units begin in `data`: the offset of each delimiter's
@@ -922,6 +992,7 @@ impl FrameCollector {
                 current_pts: None,
                 current_dts: None,
                 frames: FrameSplitter::default(),
+                oversized: false,
                 au: AuAssembler::default(),
                 timeline,
             })),
@@ -935,10 +1006,43 @@ impl FrameCollector {
 }
 
 impl CollectorState {
+    /// Past this, what is being received is not a PES anyone can use (#549).
+    /// A video PES states no length and ends only when the next one starts,
+    /// so a stream that never starts another on the PID, or a damaged one,
+    /// would grow `current_data` for as long as it ran. The same ceiling as
+    /// [`AuAssembler::MAX_UNIT`]: a PES holds an access unit or a few.
+    const MAX_PES: usize = 32 << 20;
+
     fn discard(&mut self) {
         self.current_data.clear();
         self.current_pts = None;
         self.current_dts = None;
+    }
+
+    /// Take the next bytes of the PES being received, or drop the PES once
+    /// it passes [`Self::MAX_PES`].
+    fn append(&mut self, bytes: &[u8]) {
+        if self.oversized {
+            return;
+        }
+        if self.current_data.len() + bytes.len() > Self::MAX_PES {
+            tracing::warn!(
+                "tsdemux: PID {:#x}: a PES passed {} MiB without the next one starting — \
+                 dropped up to the next one",
+                self.pid,
+                Self::MAX_PES >> 20
+            );
+            self.discard();
+            // The capacity goes too: it is what this guards.
+            self.current_data = Vec::new();
+            self.frames.reset();
+            // An access unit continued into what was dropped, and the
+            // stream is broken here like any other way.
+            self.au.reset();
+            self.oversized = true;
+            return;
+        }
+        self.current_data.extend_from_slice(bytes);
     }
 
     /// The counters restarted on the packet that starts the next PES (see
@@ -959,9 +1063,10 @@ impl CollectorState {
             _ => self.finish(),
         }
         // Either way a frame that was waiting for its other half is not
-        // getting it from the far side of a counter jump.
+        // getting it from the far side of a counter jump, and what comes
+        // after it may be another muxer's.
         self.frames.reset();
-        self.au.lose();
+        self.au.reset();
     }
 
     /// The stream — or this stretch of it — is over: the PES being assembled
@@ -994,12 +1099,28 @@ impl CollectorState {
         let pts = self.current_pts.map(ticks_to_ns);
         let dts = self.current_dts.map(ticks_to_ns);
         let data = std::mem::take(&mut self.current_data);
-        let starts = AuAssembler::delimiters(&data, self.stream_type == TsStreamType::H265);
+        let hevc = self.stream_type == TsStreamType::H265;
+        let starts = AuAssembler::delimiters(&data, hevc);
 
         if !self.au.delimited && starts.is_empty() {
-            self.emit(&data, pts, dts, None);
+            if self.au.unsure
+                && !AuAssembler::starts_unit(&data, hevc)
+                && self.au.rejected < AuAssembler::GIVE_UP
+            {
+                self.au.rejected += 1;
+                tracing::debug!(
+                    "tsdemux: PID {:#x}: the tail of a unit lost in a break — dropped",
+                    self.pid
+                );
+            } else {
+                self.au.unsure = false;
+                self.au.rejected = 0;
+                self.emit(&data, pts, dts, None);
+            }
         } else {
             self.au.delimited = true;
+            self.au.unsure = false;
+            self.au.rejected = 0;
             let mut at = 0;
             // The PES timestamp is the first unit's that starts here.
             let mut stamps = Some((pts, dts));
@@ -1234,13 +1355,14 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
         let mut state = self.state.lock().unwrap();
         state.discard();
         state.frames.reset();
-        state.au.lose();
+        state.au.reset();
     }
 
     fn begin_packet(&mut self, _ctx: &mut Ctx, header: PesHeader<'_>) {
         let mut state = self.state.lock().unwrap();
         // Flush previous frame if any
         state.flush_frame();
+        state.oversized = false;
 
         // Extract timestamps and payload
         match header.contents() {
@@ -1271,25 +1393,21 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
                 }
 
                 // Append payload
-                state.current_data.extend_from_slice(parsed.payload());
+                state.append(parsed.payload());
             }
             PesContents::Parsed(None) => {
                 // No parsed content
             }
             PesContents::Payload(payload) => {
                 // Raw payload without header
-                state.current_data.extend_from_slice(payload);
+                state.append(payload);
             }
         }
     }
 
     fn continue_packet(&mut self, _ctx: &mut Ctx, data: &[u8]) {
         // Continuation of PES packet
-        self.state
-            .lock()
-            .unwrap()
-            .current_data
-            .extend_from_slice(data);
+        self.state.lock().unwrap().append(data);
     }
 
     fn end_packet(&mut self, _ctx: &mut Ctx) {
@@ -1304,8 +1422,9 @@ impl<Ctx: DemuxContext> ElementaryStreamConsumer<Ctx> for FrameCollector {
         let mut state = self.state.lock().unwrap();
         state.discard();
         state.frames.reset();
-        // And an access unit with a hole in it is not one.
-        state.au.lose();
+        // And an access unit with a hole in it is not one; what follows the
+        // hole may not delimit as what came before did (#556).
+        state.au.reset();
     }
 }
 
@@ -2117,6 +2236,29 @@ impl<S: UnitStore + Default> Default for TsDemux<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What opens an access unit, and what does not (#556).
+    #[test]
+    fn a_unit_opens_on_a_parameter_set_or_a_first_slice() {
+        let opens = |data: &[u8]| AuAssembler::starts_unit(data, false);
+        assert!(opens(&[0, 0, 1, 0x67, 0x42]), "SPS");
+        assert!(
+            opens(&[0, 0, 0, 0, 0, 1, 0x06, 0x05]),
+            "SEI after a zero run"
+        );
+        assert!(opens(&[0, 0, 1, 0x6F, 0x42]), "subset SPS");
+        assert!(opens(&[0, 0, 0, 1, 0x65, 0x88]), "an IDR's first slice");
+        assert!(
+            !opens(&[0, 0, 0, 1, 0x41, 0x40]),
+            "a picture's second slice"
+        );
+        assert!(!opens(&[0x41, 0x88, 0, 0, 1]), "mid-NAL");
+        assert!(!opens(&[0, 1, 0x67]), "one zero is no start code");
+        let hevc = |data: &[u8]| AuAssembler::starts_unit(data, true);
+        assert!(hevc(&[0, 0, 1, 0x40, 0x01, 0x0C]), "VPS");
+        assert!(hevc(&[0, 0, 1, 0x26, 0x01, 0xAF]), "an IDR's first segment");
+        assert!(!hevc(&[0, 0, 1, 0x02, 0x01, 0x2F]), "a later segment");
+    }
 
     /// The demuxer the tests drive: access units on the heap.
     type TsDemux = super::TsDemux<VecStore>;

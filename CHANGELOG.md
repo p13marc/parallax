@@ -62,6 +62,29 @@ left. Now none are mapped.
 peers of different versions now fail at attach rather than at the first
 arena the sender leaves.
 
+### Fixed: the TS demuxer reads a stream that stops sending delimiters after a break (#556)
+
+Once a video PID had shown an access unit delimiter, the demuxer cut units
+only at delimiters, and after a loss no unit opened until the next one.
+Some streams stop sending delimiters at a splice, such as an advertisement
+from another muxer or a playlist segment from another encoder. On those,
+every PES after the loss or the join was dropped for good. A break (a
+continuity error, a counter restart at a join, a new stream on the PID) now
+forgets that the stream delimits, and a stream that does delimit says so
+again at its next delimiter. Until it does, a PES with no delimiter is taken
+whole only if it opens an access unit: on a parameter set, an SEI, or the
+first slice of a picture. The tail of a picture split over PES packets,
+whose head the break took, is dropped as before. After 64 such PES in a row
+the stream is taken to have stopped delimiting, and its PES are taken whole.
+
+### Fixed: a video PES that never ends no longer grows the TS demuxer without limit (#549)
+
+A video PES states no length and ends only when the next one on its PID
+starts. A stream that never started another one, or a damaged stream, grew
+the demuxer's buffer for as long as it ran. Past 32 MiB the PES is now
+dropped with a warning and its remaining packets are ignored up to the
+next PES.
+
 ### Fixed: the shed limit ends a run like any other error (#535)
 
 With `ExecutorConfig::shed_fatal_after` set, a task that reached the limit

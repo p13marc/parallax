@@ -220,3 +220,216 @@ fn a_hole_takes_the_units_it_touches_and_no_others() {
         "nothing partial, nothing glued"
     );
 }
+
+/// Delimited units `0..4`, one per PES, and a hole in PES 4; after it, a
+/// stream with no delimiters (an advertisement spliced in by another
+/// muxer, say). `fresh` muxes the second part with a new muxer, so its
+/// counters restart instead: the join a playlist makes between segments.
+fn delimited_then_bare(fresh: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
+    // A slice that opens its picture: first_mb_in_slice is 0, the bit 1.
+    let bare = |n: u8| {
+        let mut au = vec![0, 0, 0, 1, 0x41, 0x88];
+        au.resize(700, n);
+        au
+    };
+    let mut mux = mux();
+    let mut ts = Vec::new();
+    let mut starts = Vec::new();
+    for n in 0..5u8 {
+        starts.push(ts.len() / PACKET);
+        ts.extend(
+            mux.write_pes(VIDEO_PID, &unit(n), pts(u64::from(n)), None)
+                .unwrap(),
+        );
+    }
+    if fresh {
+        mux = self::mux();
+    }
+    let bare_units: Vec<Vec<u8>> = (5..10).map(bare).collect();
+    for (n, au) in (5u64..).zip(&bare_units) {
+        ts.extend(mux.write_pes(VIDEO_PID, au, pts(n), None).unwrap());
+    }
+    if !fresh {
+        let hole = starts[4] + 1;
+        ts = ts
+            .chunks(PACKET)
+            .enumerate()
+            .filter(|(i, _)| *i != hole)
+            .flat_map(|(_, p)| p.iter().copied())
+            .collect();
+    }
+    (ts, bare_units)
+}
+
+/// A stream that has shown delimiters and then, after a loss, stops sending
+/// them is still read (#556). No unit is open after a loss until the next
+/// delimiter, so every PES after it used to be dropped, for good: the
+/// `MAX_UNIT` valve never fired because nothing was pending.
+#[test]
+fn a_stream_that_stops_delimiting_after_a_loss_is_still_read() {
+    let (ts, bare) = delimited_then_bare(false);
+    let out = demux(&ts);
+    let tags: Vec<u8> = out
+        .iter()
+        .map(|(bytes, ..)| *bytes.last().unwrap())
+        .collect();
+    // Units 3 and 4: 3 ends only at PES 4's delimiter, and PES 4 has the hole.
+    assert_eq!(tags, [0, 1, 2, 5, 6, 7, 8, 9], "{tags:?}");
+    let after: Vec<&Vec<u8>> = out[3..].iter().map(|(bytes, ..)| bytes).collect();
+    assert_eq!(
+        after,
+        bare.iter().collect::<Vec<_>>(),
+        "each bare PES, whole"
+    );
+}
+
+/// The same across a join, where the counters restart rather than skip: the
+/// muxer on the far side may be another one, writing no delimiters.
+#[test]
+fn a_join_to_a_stream_without_delimiters_is_read() {
+    let (ts, bare) = delimited_then_bare(true);
+    let out = demux(&ts);
+    let tags: Vec<u8> = out
+        .iter()
+        .map(|(bytes, ..)| *bytes.last().unwrap())
+        .collect();
+    assert_eq!(tags, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "{tags:?}");
+    let after: Vec<&Vec<u8>> = out[5..].iter().map(|(bytes, ..)| bytes).collect();
+    assert_eq!(after, bare.iter().collect::<Vec<_>>());
+}
+
+/// Units `0..6`, each split over two PES: the first with the delimiter and
+/// the picture's first slice, the second with the rest and no delimiter. A
+/// hole takes the first packet of unit 3's first PES. `on_a_slice` splits at
+/// the start code of the picture's second slice; otherwise the split falls
+/// inside that slice.
+fn split_units_with_a_hole(on_a_slice: bool) -> Vec<(Vec<u8>, ClockTime, bool)> {
+    let unit = |n: u8| {
+        let mut au = vec![0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1];
+        au.extend_from_slice(&[if n == 0 { 0x65 } else { 0x41 }, 0x88]);
+        au.resize(350, n);
+        // The second slice: first_mb_in_slice is not 0.
+        au.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x40]);
+        au.resize(700, n);
+        au
+    };
+    let split = if on_a_slice { 350 } else { 500 };
+    let mut mux = mux();
+    let mut ts = Vec::new();
+    let mut starts = Vec::new();
+    for n in 0..6u8 {
+        let au = unit(n);
+        starts.push(ts.len() / PACKET);
+        ts.extend(
+            mux.write_pes(VIDEO_PID, &au[..split], pts(u64::from(n)), None)
+                .unwrap(),
+        );
+        ts.extend(mux.write_pes(VIDEO_PID, &au[split..], None, None).unwrap());
+    }
+    let hole = starts[3];
+    let damaged: Vec<u8> = ts
+        .chunks(PACKET)
+        .enumerate()
+        .filter(|(i, _)| *i != hole)
+        .flat_map(|(_, p)| p.iter().copied())
+        .collect();
+    demux(&damaged)
+}
+
+/// After a hole, the tail of a picture split over PES packets is not taken
+/// for a unit (#556, review 998). A break forgets that the stream delimits,
+/// so that one that stops is read; until a delimiter says it still does, a
+/// PES with none is taken whole only if it opens where an access unit can.
+/// This one opens inside a slice, or on a picture's second slice.
+#[test]
+fn the_tail_of_a_split_picture_after_a_hole_is_dropped() {
+    for on_a_slice in [false, true] {
+        let out = split_units_with_a_hole(on_a_slice);
+        let units: Vec<(u8, usize)> = out
+            .iter()
+            .map(|(bytes, ..)| (*bytes.last().unwrap(), bytes.len()))
+            .collect();
+        // Unit 2 ends only at unit 3's delimiter, which the hole took.
+        assert_eq!(
+            units,
+            [(0, 700), (1, 700), (4, 700), (5, 700)],
+            "split on a slice: {on_a_slice}"
+        );
+    }
+}
+
+/// A stream that stops delimiting at a break, and whose PES open on
+/// something `starts_unit` does not know, is taken whole after 64 PES rather
+/// than dropped for good (#556, review 999).
+#[test]
+fn a_stream_that_opens_on_nothing_known_is_read_after_a_while() {
+    let mut mux = mux();
+    let mut ts = Vec::new();
+    for n in 0..3u8 {
+        ts.extend(
+            mux.write_pes(VIDEO_PID, &unit(n), pts(u64::from(n)), None)
+                .unwrap(),
+        );
+    }
+    // A counter restart, then PES that open on filler data (NAL 12).
+    mux = self::mux();
+    for n in 0..70u64 {
+        let mut au = vec![0, 0, 1, 0x0C, 0xFF, 0x80, 0, 0, 1, 0x41, 0x88];
+        au.resize(300, (n % 200) as u8 + 10);
+        ts.extend(mux.write_pes(VIDEO_PID, &au, pts(10 + n), None).unwrap());
+    }
+    let out = demux(&ts);
+    let tags: Vec<u8> = out
+        .iter()
+        .map(|(bytes, ..)| *bytes.last().unwrap())
+        .collect();
+    let mut want = vec![0, 1, 2];
+    want.extend((64..70).map(|n| n as u8 + 10));
+    assert_eq!(tags, want, "64 dropped, then taken whole");
+}
+
+/// A video PES states no length and ends only when the next one starts, so
+/// one that runs on was kept whole however large it grew (#549). Past 32 MiB
+/// it is dropped, its remaining packets ignored, and the stream goes on at
+/// the next PES.
+#[test]
+fn a_pes_that_never_ends_is_dropped_at_the_ceiling() {
+    let bare = |n: u8, len: usize| {
+        let mut au = vec![0, 0, 0, 1, 0x41];
+        au.resize(len, n);
+        au
+    };
+    let mut mux = mux();
+    let mut ts = Vec::new();
+    ts.extend(
+        mux.write_pes(VIDEO_PID, &bare(0, 700), pts(0), None)
+            .unwrap(),
+    );
+    ts.extend(
+        mux.write_pes(VIDEO_PID, &bare(1, (32 << 20) + 4096), pts(1), None)
+            .unwrap(),
+    );
+    // The stream may also end inside the dropped PES.
+    let ends_inside = ts.len();
+    ts.extend(
+        mux.write_pes(VIDEO_PID, &bare(2, 700), pts(2), None)
+            .unwrap(),
+    );
+    let units = |ts: &[u8]| -> Vec<(u8, usize)> {
+        demux(ts)
+            .iter()
+            .map(|(bytes, ..)| (*bytes.last().unwrap(), bytes.len()))
+            .collect()
+    };
+    assert_eq!(
+        units(&ts),
+        [(0, 700), (2, 700)],
+        "the oversized PES is not emitted"
+    );
+    // The end-of-stream flush finds nothing to emit: no zero-length unit.
+    assert_eq!(
+        units(&ts[..ends_inside]),
+        [(0, 700)],
+        "the end of the stream inside a dropped PES emits nothing for it"
+    );
+}
