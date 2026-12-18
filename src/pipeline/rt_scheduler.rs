@@ -777,6 +777,13 @@ impl Drop for DataThreadHandle {
 /// so the thread can be here for that many times this.
 const END_OF_STREAM_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the data thread sleeps waiting for the driver's tick before it
+/// looks at its stop flag again. Between two ticks it sleeps in `poll(2)` on
+/// the driver's eventfd and wakes the moment the tick comes; this bound only
+/// says how soon a stop that arrives with no tick is noticed. It used to spin
+/// on a non-blocking read instead, one core at 100% for the whole run (#532).
+const TICK_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Run a future to completion on the data thread: the fallback for an
 /// element with no inline body, and how `flush` is called at the end. The
 /// thread has no runtime of its own, so one is built the first time it is
@@ -1413,14 +1420,11 @@ pub fn spawn_data_thread(
 
             // Main processing loop
             while !stop_signal_clone.load(std::sync::atomic::Ordering::Acquire) && !nodes.over() {
-                // Wait for driver signal (start of cycle)
-                match driver_trigger.try_wait() {
+                // Wait for the driver's tick (the start of a cycle), asleep;
+                // no tick within `TICK_WAIT` goes round to the stop flag.
+                match driver_trigger.wait_timeout(TICK_WAIT) {
                     Ok(true) => {}
-                    Ok(false) => {
-                        // No signal yet, yield
-                        std::hint::spin_loop();
-                        continue;
-                    }
+                    Ok(false) => continue,
                     Err(e) => {
                         tracing::error!("driver trigger error: {}", e);
                         return Err(e);

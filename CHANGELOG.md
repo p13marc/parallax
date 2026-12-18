@@ -10,6 +10,15 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: the real-time data thread sleeps between driver ticks (#532)
+
+The data thread waited for the driver's tick by spinning on a non-blocking
+read of its eventfd, so a hybrid or real-time run kept one core at 100% for
+its whole length, at real-time priority where one was granted. It now sleeps
+in `poll(2)` on that eventfd and wakes when the tick comes. It also wakes
+every 10 ms to read its stop flag, so a stop that comes with no tick ends it
+within that.
+
 ## [0.16.0] — 2026-12-15
 
 The engine round. An audit of the engine filed 58 defects (#529–#586); the

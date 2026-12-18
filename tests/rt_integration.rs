@@ -1834,6 +1834,96 @@ fn test_an_abort_seen_between_its_flags_and_the_thread_stop_is_an_abort() {
     assert!(matches!(said[0], EndReason::Aborted), "{said:?}");
 }
 
+/// The CPU time a thread of this process has used, in clock ticks (USER_HZ,
+/// 100 a second on Linux), found by its name.
+fn thread_cpu_ticks(name: &str) -> Option<u64> {
+    for task in std::fs::read_dir("/proc/self/task").ok()? {
+        let dir = task.ok()?.path();
+        let comm = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
+        if comm.trim_end() != name {
+            continue;
+        }
+        let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+        // Fields after the command, which is in parentheses and may hold
+        // spaces: state is field 3, utime 14 and stime 15.
+        let rest = &stat[stat.rfind(')')? + 2..];
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let utime: u64 = fields.get(11)?.parse().ok()?;
+        let stime: u64 = fields.get(12)?.parse().ok()?;
+        return Some(utime + stime);
+    }
+    None
+}
+
+/// #532: between two driver ticks the data thread sleeps. It used to spin
+/// on a non-blocking read of the driver's eventfd, a core at 100% for the
+/// whole run, at real-time priority where one was granted. With no tick for
+/// 300 ms the thread now uses next to no CPU time, and a stop that comes
+/// with no tick still ends it.
+#[test]
+fn test_the_data_thread_sleeps_between_ticks() {
+    use parallax::pipeline::rt_scheduler::spawn_data_thread;
+    use parallax::pipeline::{DriverConfig, ManualDriver, RtReport};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    // Fifteen characters at most: what `comm` keeps of a thread's name.
+    const NAME: &str = "rt-idle-532";
+    let seen = Arc::new(AtomicU64::new(0));
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        RtSource(parallax::memory::SharedArena::new(64, 16).unwrap()),
+    );
+    let sink = pipeline.add_sink("sink", RtSink(seen.clone(), said.clone()));
+    pipeline.link(src, sink).unwrap();
+    let mut elements = HashMap::new();
+    for id in [src, sink] {
+        let element = pipeline.get_node_mut(id).unwrap().take_element().unwrap();
+        elements.insert(id, element);
+    }
+    let mut activations = HashMap::new();
+    for (id, deps) in [(src, 0), (sink, 1)] {
+        let activation = Arc::new(ActivationRecord::new().unwrap());
+        activation.set_required(deps);
+        activations.insert(id, activation);
+    }
+    let driver = ManualDriver::new(DriverConfig::default()).unwrap();
+    let handle = spawn_data_thread(
+        NAME.to_string(),
+        RtConfig::hybrid(),
+        vec![src, sink],
+        activations,
+        elements,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::from([(src, vec![sink])]),
+        driver.eventfd().clone(),
+        RtReport::detached(),
+    )
+    .unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let ticks = thread_cpu_ticks(NAME).expect("the data thread is running");
+    // A spin is about 30 ticks here; a sleeping thread, none or one.
+    assert!(
+        ticks <= 10,
+        "the data thread used {ticks} ticks of CPU in 300 ms with no driver tick"
+    );
+    assert_eq!(seen.load(Ordering::Relaxed), 0, "no tick, no cycle");
+
+    // Stopped with no tick: the thread notices within its wait's bound.
+    let asked = std::time::Instant::now();
+    handle.signal_stop();
+    handle.join().unwrap();
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(1),
+        "the stop took {:?}",
+        asked.elapsed()
+    );
+}
+
 /// #486: a graph that is real-time from end to end reaches its own end of stream:
 /// the source on the data thread says it is over, what is in flight arrives,
 /// the sink gets its goodbye and the run ends — with nothing to stop it from
