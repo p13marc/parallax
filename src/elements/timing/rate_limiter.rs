@@ -4,7 +4,7 @@
 //! a pipeline, useful for testing, simulation, or controlling resource usage.
 
 use crate::buffer::Buffer;
-use crate::element::{Output, Transform};
+use crate::element::{AsyncTransform, Output};
 use crate::error::Result;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,10 @@ pub enum RateLimitMode {
 }
 
 /// A transform element that limits the rate of buffer flow.
+///
+/// An [`AsyncTransform`] (`add_async_transform`): it waits on a tokio timer.
+/// It used to call `std::thread::sleep` in a sync transform, which parked a
+/// tokio worker for each wait (#573).
 ///
 /// Useful for:
 /// - Testing pipelines at controlled rates
@@ -122,7 +126,7 @@ impl RateLimiter {
         self.mode
     }
 
-    fn apply_rate_limit(&mut self, buffer_len: usize) {
+    async fn apply_rate_limit(&mut self, buffer_len: usize) {
         let now = Instant::now();
 
         match self.mode {
@@ -136,7 +140,7 @@ impl RateLimiter {
                     let elapsed = now.duration_since(last);
                     if elapsed < interval {
                         let sleep_time = interval - elapsed;
-                        std::thread::sleep(sleep_time);
+                        tokio::time::sleep(sleep_time).await;
                         self.total_delay += sleep_time;
                     }
                 }
@@ -164,7 +168,7 @@ impl RateLimiter {
                     let excess = new_total - rate;
                     let wait_fraction = excess as f64 / rate as f64;
                     let sleep_time = Duration::from_secs_f64(wait_fraction);
-                    std::thread::sleep(sleep_time);
+                    tokio::time::sleep(sleep_time).await;
                     self.total_delay += sleep_time;
 
                     // Reset for new second
@@ -179,7 +183,7 @@ impl RateLimiter {
                     let elapsed = now.duration_since(last);
                     if elapsed < delay {
                         let sleep_time = delay - elapsed;
-                        std::thread::sleep(sleep_time);
+                        tokio::time::sleep(sleep_time).await;
                         self.total_delay += sleep_time;
                     }
                 }
@@ -196,17 +200,17 @@ impl Default for RateLimiter {
     }
 }
 
-impl Transform for RateLimiter {
+impl AsyncTransform for RateLimiter {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+    async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         let len = buffer.len();
 
-        self.apply_rate_limit(len);
+        self.apply_rate_limit(len).await;
 
         self.total_buffers += 1;
         self.total_bytes += len as u64;
@@ -263,19 +267,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_rate_limiter_process() {
+    #[tokio::test]
+    async fn test_rate_limiter_process() {
         let mut limiter = RateLimiter::buffers_per_second(10000.0); // High rate for fast test
         let buffer = create_test_buffer(100);
 
-        let result = limiter.transform(buffer).unwrap().into_single();
+        let result = limiter.transform(buffer).await.unwrap().into_single();
         assert!(result.is_some());
         assert_eq!(limiter.total_buffers(), 1);
         assert_eq!(limiter.total_bytes(), 100);
     }
 
-    #[test]
-    fn test_rate_limiter_fixed_delay() {
+    #[tokio::test]
+    async fn test_rate_limiter_fixed_delay() {
         let mut limiter = RateLimiter::fixed_delay(Duration::from_millis(10));
 
         let start = Instant::now();
@@ -283,7 +287,7 @@ mod tests {
         // Process 3 buffers
         for _ in 0..3 {
             let buffer = create_test_buffer(10);
-            limiter.transform(buffer).unwrap().into_single();
+            limiter.transform(buffer).await.unwrap().into_single();
         }
 
         let elapsed = start.elapsed();
@@ -297,8 +301,8 @@ mod tests {
         assert_eq!(limiter.total_buffers(), 3);
     }
 
-    #[test]
-    fn test_rate_limiter_buffers_per_second() {
+    #[tokio::test]
+    async fn test_rate_limiter_buffers_per_second() {
         let mut limiter = RateLimiter::buffers_per_second(100.0); // 10ms between buffers
 
         let start = Instant::now();
@@ -306,7 +310,7 @@ mod tests {
         // Process 3 buffers
         for _ in 0..3 {
             let buffer = create_test_buffer(10);
-            limiter.transform(buffer).unwrap().into_single();
+            limiter.transform(buffer).await.unwrap().into_single();
         }
 
         let elapsed = start.elapsed();
@@ -331,14 +335,14 @@ mod tests {
         assert!(matches!(limiter.mode(), RateLimitMode::BuffersPerSecond(_)));
     }
 
-    #[test]
-    fn test_rate_limiter_total_delay() {
+    #[tokio::test]
+    async fn test_rate_limiter_total_delay() {
         let mut limiter = RateLimiter::fixed_delay(Duration::from_millis(20));
 
         // Process 3 buffers
         for _ in 0..3 {
             let buffer = create_test_buffer(10);
-            limiter.transform(buffer).unwrap().into_single();
+            limiter.transform(buffer).await.unwrap().into_single();
         }
 
         // Total delay should be at least 40ms (2 waits)

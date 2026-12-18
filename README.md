@@ -279,7 +279,7 @@ Full catalog with feature flags in **[docs/elements.md](docs/elements.md)**. Sum
 | **RTP/RTSP** | `RtpSrc`/`RtpSink`, jitter buffer, `RtcpHandler`, payloaders/depayloaders for H.264/H.265/VP8/VP9 (+ Opus depay), `RtspSrc` client (Annex-B or length-prefixed framing, URL credentials, per-op timeouts). See `examples/57_rtsp_capture.rs` and `examples/58_rtsp_display.rs`; `just rtsp-server` serves a local test stream |
 | **Flow** | `Queue2` (stream/download/timeshift buffering), `Inspect` (passthrough counter), `Funnel`, `InputSelector`/`OutputSelector`, `Concat`, `Valve` — plain queueing is a *link* property: capacity + `LinkPolicy` + `Pipeline::monitor_link` |
 | **Transforms** | `Map`, `Filter`, `FilterMap`, `FlatMap`, `Chunk`, `Batch`/`Unbatch`, buffer trim/slice/pad/split/join/concat, dedup/range/regex filters, `Gain`, `VideoScale`, `VideoConvertElement`, `AudioConvertElement`, `AudioResampleElement` |
-| **Timing** | `Delay`, `Timeout`, `Debounce`, `Throttle`, `RateLimiter` |
+| **Timing** | `Delay`, `Throttle`, `RateLimiter` |
 | **Metadata** | `SequenceNumber`, `Timestamper`, `MetadataInject`/`MetadataExtract`, `TimestampDebug`, `KlvEncoder` (STANAG 4609/MISB) |
 | **Mux/Demux** | `TsMux`/`TsMuxElement`, `TsDemux`/`TsDemuxElement`, `Mp4Mux`/`Mp4FileSink`, `Mp4Demux`/`Mp4DemuxSource`, `FMp4Mux`/`FMp4Demux` (fragmented MP4), `MkvDemux` (Matroska/WebM), `StreamIdDemux` |
 | **Codecs** | H.264 (OpenH264), AV1 encode (rav1e) / decode (dav1d), VP8/VP9 decode (libvpx), Opus, AAC (FDK encode, Symphonia decode), AC-3/E-AC-3, FLAC/MP3/Vorbis (Symphonia), JPEG (zune-jpeg), PNG. Hardware decode via VA-API — H.264, VP8, VP9, with zero-copy dma-buf display |

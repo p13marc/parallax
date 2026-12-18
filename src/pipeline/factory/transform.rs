@@ -1,11 +1,11 @@
 //! Factory registrations: transform and timing elements.
 
 use super::{ElementFactory, Props};
-use crate::element::{DynAsyncElement, SourceAdapter, TransformAdapter};
+use crate::element::{AsyncTransformAdapter, DynAsyncElement, SourceAdapter, TransformAdapter};
 use crate::elements::transform::{AudioConvertElement, AudioDownmix, AudioResampleElement};
 use crate::elements::{
-    Batch, BufferPad, BufferSlice, BufferTrim, Debounce, Delay, Gain, RateLimiter, SequenceNumber,
-    Throttle, Timeout, TimestampMode, Timestamper, Unbatch, VideoScale,
+    Batch, BufferPad, BufferSlice, BufferTrim, Delay, Gain, RateLimiter, SequenceNumber, Throttle,
+    TimestampMode, Timestamper, Unbatch, VideoScale,
 };
 use crate::error::{Error, Result};
 
@@ -29,8 +29,6 @@ pub(super) fn register(f: &mut ElementFactory) {
     f.register("delay", create_delay);
     f.register("throttle", create_throttle);
     f.register("ratelimiter", create_ratelimiter);
-    f.register("timeout", create_timeout);
-    f.register("debounce", create_debounce);
 }
 
 fn create_videotestsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
@@ -271,9 +269,9 @@ fn create_sequencenumber(props: &Props) -> Result<Box<DynAsyncElement<'static>>>
 
 fn create_delay(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let delay = props.req_ms("ms")?;
-    Ok(DynAsyncElement::new_box(TransformAdapter::new(Delay::new(
-        delay,
-    ))))
+    Ok(DynAsyncElement::new_box(AsyncTransformAdapter::new(
+        Delay::new(delay),
+    )))
 }
 
 fn create_throttle(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
@@ -313,20 +311,8 @@ fn create_ratelimiter(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
             ));
         }
     };
-    Ok(DynAsyncElement::new_box(TransformAdapter::new(limiter)))
-}
-
-fn create_timeout(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    let t = props.req_ms("ms")?;
-    Ok(DynAsyncElement::new_box(TransformAdapter::new(
-        Timeout::new(t),
-    )))
-}
-
-fn create_debounce(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    let t = props.req_ms("ms")?;
-    Ok(DynAsyncElement::new_box(TransformAdapter::new(
-        Debounce::new(t),
+    Ok(DynAsyncElement::new_box(AsyncTransformAdapter::new(
+        limiter,
     )))
 }
 

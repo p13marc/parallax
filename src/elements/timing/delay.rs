@@ -3,7 +3,7 @@
 //! Introduces a configurable delay before passing buffers downstream.
 
 use crate::buffer::Buffer;
-use crate::element::{Output, Transform};
+use crate::element::{AsyncTransform, Output};
 use crate::error::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 /// Each buffer is held for the specified duration before being passed
 /// to the next element. This is useful for testing, simulation, or
 /// timing adjustments.
+///
+/// An [`AsyncTransform`] (`add_async_transform`): the wait is a tokio timer.
+/// It used to be `std::thread::sleep` in a sync transform, which parked a
+/// tokio worker for the whole delay (#573).
 ///
 /// # Example
 ///
@@ -92,17 +96,17 @@ impl Delay {
     }
 }
 
-impl Transform for Delay {
+impl AsyncTransform for Delay {
     // #189: may forward the input buffer — the upstream producer's arena
     // budget accumulates through this element.
     fn passthrough(&self) -> bool {
         true
     }
 
-    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+    async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
         if !self.delay.is_zero() {
             let start = Instant::now();
-            std::thread::sleep(self.delay);
+            tokio::time::sleep(self.delay).await;
             let actual = start.elapsed();
             self.total_delay
                 .fetch_add(actual.as_micros() as u64, Ordering::Relaxed);
@@ -128,67 +132,6 @@ pub struct DelayStats {
     pub total_delay_micros: u64,
 }
 
-/// An async-compatible delay element.
-///
-/// Note: Requires tokio runtime with `time` feature enabled.
-pub struct AsyncDelay {
-    name: String,
-    delay: Duration,
-    count: AtomicU64,
-}
-
-impl AsyncDelay {
-    /// Create a new async delay element.
-    pub fn new(delay: Duration) -> Self {
-        Self {
-            name: "async-delay".to_string(),
-            delay,
-            count: AtomicU64::new(0),
-        }
-    }
-
-    /// Create from milliseconds.
-    pub fn from_millis(millis: u64) -> Self {
-        Self::new(Duration::from_millis(millis))
-    }
-
-    /// Set a custom name.
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = name.into();
-        self
-    }
-
-    /// Get the configured delay.
-    pub fn delay(&self) -> Duration {
-        self.delay
-    }
-
-    /// Set a new delay duration.
-    pub fn set_delay(&mut self, delay: Duration) {
-        self.delay = delay;
-    }
-
-    /// Process a buffer with async delay using std thread sleep.
-    /// For true async delay, use tokio::time::sleep directly in your code.
-    pub fn process(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
-        }
-        self.count.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(buffer))
-    }
-
-    /// Get buffer count.
-    pub fn buffer_count(&self) -> u64 {
-        self.count.load(Ordering::Relaxed)
-    }
-
-    /// Get the element name.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,24 +152,25 @@ mod tests {
         Buffer::new(handle, Metadata::from_sequence(seq))
     }
 
-    #[test]
-    fn test_delay_passthrough() {
+    #[tokio::test]
+    async fn test_delay_passthrough() {
         let mut delay = Delay::new(Duration::ZERO);
 
         let buffer = create_test_buffer(42);
-        let result = delay.transform(buffer).unwrap().into_single();
+        let result = delay.transform(buffer).await.unwrap().into_single();
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().metadata().sequence, 42);
     }
 
-    #[test]
-    fn test_delay_timing() {
+    #[tokio::test]
+    async fn test_delay_timing() {
         let mut delay = Delay::from_millis(50);
 
         let start = Instant::now();
         delay
             .transform(create_test_buffer(0))
+            .await
             .unwrap()
             .into_single();
         let elapsed = start.elapsed();
@@ -235,16 +179,18 @@ mod tests {
         assert!(elapsed < Duration::from_millis(100));
     }
 
-    #[test]
-    fn test_delay_stats() {
+    #[tokio::test]
+    async fn test_delay_stats() {
         let mut delay = Delay::from_millis(10);
 
         delay
             .transform(create_test_buffer(0))
+            .await
             .unwrap()
             .into_single();
         delay
             .transform(create_test_buffer(1))
+            .await
             .unwrap()
             .into_single();
 
@@ -253,12 +199,13 @@ mod tests {
         assert!(stats.total_delay_micros >= 20_000); // At least 20ms total
     }
 
-    #[test]
-    fn test_delay_reset_stats() {
+    #[tokio::test]
+    async fn test_delay_reset_stats() {
         let mut delay = Delay::new(Duration::ZERO);
 
         delay
             .transform(create_test_buffer(0))
+            .await
             .unwrap()
             .into_single();
         assert_eq!(delay.buffer_count(), 1);
@@ -276,21 +223,32 @@ mod tests {
         assert_eq!(delay.delay(), Duration::from_millis(50));
     }
 
+    /// #573: the wait is a tokio timer. On a current-thread runtime the
+    /// timer can only fire if the thread is free, so another task runs
+    /// during the delay. With `std::thread::sleep` it ran only after it.
+    #[tokio::test]
+    async fn the_delay_leaves_the_worker_free() {
+        let mut delay = Delay::from_millis(100);
+        let ticks = tokio::spawn(async {
+            let mut n = 0;
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                n += 1;
+            }
+            n
+        });
+        tokio::task::yield_now().await;
+        delay.transform(create_test_buffer(0)).await.unwrap();
+        assert!(
+            ticks.is_finished(),
+            "another task could not run during the delay"
+        );
+        assert_eq!(ticks.await.unwrap(), 5);
+    }
+
     #[test]
     fn test_delay_with_name() {
         let delay = Delay::from_millis(10).with_name("my-delay");
         assert_eq!(delay.name(), "my-delay");
-    }
-
-    #[test]
-    fn test_async_delay() {
-        let mut delay = AsyncDelay::from_millis(50);
-
-        let start = Instant::now();
-        let result = delay.process(create_test_buffer(0)).unwrap();
-        let elapsed = start.elapsed();
-
-        assert!(result.is_some());
-        assert!(elapsed >= Duration::from_millis(45));
     }
 }

@@ -27,7 +27,7 @@
 //! IPC sources/sinks, shared memory elements
 //!
 //! ## [`timing`] - Timing and Rate Control
-//! Delay, timeout, debounce, throttle, rate limiter
+//! Delay, throttle, rate limiter
 //!
 //! ## [`demux`] - Demultiplexing
 //! Stream ID demux, MPEG-TS demux, MP4 demux
@@ -201,8 +201,7 @@ pub use ipc::{IpcSink, IpcSrc};
 
 // Timing
 pub use timing::{
-    AsyncDelay, Debounce, DebounceStats, Delay, DelayStats, RateLimitMode, RateLimiter, Throttle,
-    ThrottleControl, ThrottleStats, Timeout, TimeoutStats,
+    Delay, DelayStats, RateLimitMode, RateLimiter, Throttle, ThrottleControl, ThrottleStats,
 };
 
 // Demux

@@ -1,17 +1,16 @@
 //! Timing and rate control elements.
 //!
-//! - [`Delay`], [`AsyncDelay`]: Add fixed delay to buffer flow
-//! - [`Timeout`]: Produce fallback on timeout
-//! - [`Debounce`]: Suppress rapid buffer sequences
-//! - [`Throttle`]: Drop buffers if too rapid
-//! - [`RateLimiter`]: Limit buffer throughput rate
+//! - [`Delay`]: holds each buffer for a fixed time
+//! - [`Throttle`]: drops buffers that arrive too soon
+//! - [`RateLimiter`]: holds buffers back to a rate
+//!
+//! `Delay` and `RateLimiter` are [`AsyncTransform`](crate::element::AsyncTransform)s:
+//! they wait on the tokio timer, never on the thread (#573).
 
 mod delay;
 mod rate_limiter;
-mod timeout;
+mod throttle;
 
-pub use delay::{AsyncDelay, Delay, DelayStats};
+pub use delay::{Delay, DelayStats};
 pub use rate_limiter::{RateLimitMode, RateLimiter};
-pub use timeout::{
-    Debounce, DebounceStats, Throttle, ThrottleControl, ThrottleStats, Timeout, TimeoutStats,
-};
+pub use throttle::{Throttle, ThrottleControl, ThrottleStats};

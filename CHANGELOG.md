@@ -56,6 +56,25 @@ are now checked before anything is spawned (`MuxInputs::check`), so the
 pipeline is left as it was. Should something later still fail (the real-time
 thread or its eventfd), the tasks already spawned are aborted.
 
+### Fixed: `Delay` and `RateLimiter` wait on the timer, not on a worker (#573)
+
+Both were sync transforms that called `std::thread::sleep`, which parked a
+tokio worker for every wait. They are `AsyncTransform`s now, waiting with
+`tokio::time::sleep`. **Break**: add them with `add_async_transform`. The
+factory's `delay` and `ratelimiter` are unchanged.
+
+### Removed: `Timeout`, `Debounce` and `AsyncDelay` (#578)
+
+`Timeout` emitted its fallback only from `check_timeout`, and `Debounce`
+released its buffer only from `check_quiet`. Nothing can call either method
+once `start()` has moved the element into its task. In a pipeline, `Timeout`
+passed everything through and never timed out, and `Debounce` held every
+buffer until the end of the stream. An element that acts on silence needs
+the executor to wake it without input, which no element can ask for today.
+The factory names `timeout` and `debounce` are gone with them. `AsyncDelay`
+was not an element (a `process` method no adapter calls) and slept on the
+thread too. `Delay` replaces it.
+
 ### Fixed: a monitored link no longer stays Busy for good (#534)
 
 A link watched with `Pipeline::monitor_link` is sampled from both sides: the

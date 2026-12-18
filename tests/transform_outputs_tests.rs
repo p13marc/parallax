@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source, Transform};
-use parallax::elements::{
-    Batch, BufferConcat, BufferJoin, BufferSplit, Chunk, Debounce, FlatMap, Unbatch,
-};
+use parallax::elements::{Batch, BufferConcat, BufferJoin, BufferSplit, Chunk, FlatMap, Unbatch};
 use parallax::error::Result;
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
@@ -169,18 +167,6 @@ async fn bufferjoin_gives_up_what_it_holds() {
 async fn bufferconcat_gives_up_what_it_holds() {
     let out = through(&[b"a", b"b", b"c"], BufferConcat::new().with_max_count(2)).await;
     assert_eq!(out, bytes(&[b"ab", b"c"]));
-}
-
-/// The buffer held for its quiet period leaves when the stream ends:
-/// nothing can supersede it any more.
-#[tokio::test]
-async fn debounce_gives_up_the_buffer_it_holds() {
-    let out = through(
-        &[b"a", b"b", b"c"],
-        Debounce::new(Duration::from_secs(3600)),
-    )
-    .await;
-    assert_eq!(out, bytes(&[b"c"]));
 }
 
 /// The packets still held back when the stream ends leave in sequence order.

@@ -41,7 +41,6 @@ Always available:
 | `delay` | `Delay` | `ms` (req) |
 | `throttle` | `Throttle` | exactly one of `interval-ms` \| `rate` (buffers/s) |
 | `ratelimiter` | `RateLimiter` | exactly one of `buffers-per-second` \| `bytes-per-second` \| `delay-ms` |
-| `timeout` / `debounce` | `Timeout`/`Debounce` | `ms` (req) |
 | `tcpsrc` / `tcpsink` | `AsyncTcpSrc`/`AsyncTcpSink` | `address` (req); src: `buffer-size` |
 | `udpsrc` / `udpsink` | `UdpSrc`/`UdpSink` | `address` (req), `timeout-ms`; src: `buffer-size` |
 | `unixsrc` / `unixsink` | `UnixSrc`/`UnixSink` | `path` (req), `listen` (bool), `timeout-ms`; src: `buffer-size` |
@@ -269,11 +268,9 @@ let (w, h) = info.wait_for_dimensions(0).await.ok_or("session ended")?;
 
 | Element | Description |
 |---------|-------------|
-| `Delay` / `AsyncDelay` | Fixed delay per buffer |
-| `Timeout` | Emit fallback data when upstream stalls |
-| `Debounce` | Suppress rapid bursts |
+| `Delay` | Fixed delay per buffer. An async transform (`add_async_transform`): it waits on the tokio timer, not on the thread |
 | `Throttle` | Drop buffers arriving faster than a rate; rate tunable at runtime via `ThrottleControl` (rate 0 drops everything) |
-| `RateLimiter` | Limit throughput (`RateLimitMode`) |
+| `RateLimiter` | Limit throughput (`RateLimitMode`). An async transform, like `Delay` |
 
 ## Utility — `elements::util`
 
