@@ -10,6 +10,19 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: a monitored link no longer stays Busy for good (#534)
+
+A link watched with `Pipeline::monitor_link` is sampled from both sides: the
+sender after each send, the receiver after each receive. The reading that
+decided a transition could be stale by the time the signal was written. A
+sender read a full link and lost the CPU. The receiver then drained the link
+and sampled it, found Ready and had nothing to do. The sender's Busy then
+landed on an empty link. A source gated on the signal (`V4l2Src`,
+`should_produce()`) then stopped sending, nothing was received, nothing
+sampled again, and the camera stayed frozen. Each side now reads the link
+again after it changes the signal, and takes the change back if the link has
+moved.
+
 ### Fixed: the real-time data thread sleeps between driver ticks (#532)
 
 The data thread waited for the driver's tick by spinning on a non-blocking

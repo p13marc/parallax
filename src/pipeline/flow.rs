@@ -161,17 +161,42 @@ impl LinkFlowMonitor {
         Self { marks, state }
     }
 
-    /// Fold one occupancy sample into the signal: Ready → Busy at the high
+    /// Fold the link's occupancy into the signal: Ready → Busy at the high
     /// mark, Busy → Ready at the low mark, hysteresis in between.
-    pub(crate) fn update(&self, occupancy: usize) {
-        match self.state.signal() {
-            FlowSignal::Ready if self.marks.is_high(occupancy) => {
-                self.state.set_signal(FlowSignal::Busy);
+    ///
+    /// `occupancy` reads the link now; it is called again after every
+    /// transition, and the loop ends only on a reading that agrees with the
+    /// signal. The two sides of a link sample it independently, so the
+    /// reading that decides a transition can be stale by the time the signal
+    /// is written: a sender that read a full link, then lost the CPU while the
+    /// receiver drained it and sampled (still Ready, nothing to do), would set
+    /// Busy on an empty link. A source gated on the signal then sends nothing,
+    /// the receiver has nothing to receive, nobody samples again, and the link
+    /// is Busy for good (#534). Read again after its own write, the sender
+    /// sees the drain and takes the signal back.
+    ///
+    /// The fences make the two sides' store-then-read sequences (the channel
+    /// operation then the signal, the signal then the channel) see at least
+    /// one of each other's stores.
+    ///
+    /// The loop ends: a second turn needs the occupancy to have crossed the
+    /// whole band between the marks since the reading before, which takes
+    /// the other side `high - low` sends or receives in the few instructions
+    /// between two readings. It ends on the first reading that agrees.
+    pub(crate) fn update(&self, occupancy: impl Fn() -> usize) {
+        loop {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let level = occupancy();
+            std::sync::atomic::fence(Ordering::SeqCst);
+            match self.state.signal() {
+                FlowSignal::Ready if self.marks.is_high(level) => {
+                    self.state.set_signal(FlowSignal::Busy);
+                }
+                FlowSignal::Busy if self.marks.is_low(level) => {
+                    self.state.set_signal(FlowSignal::Ready);
+                }
+                _ => return,
             }
-            FlowSignal::Busy if self.marks.is_low(occupancy) => {
-                self.state.set_signal(FlowSignal::Ready);
-            }
-            _ => {}
         }
     }
 }
@@ -298,18 +323,59 @@ mod tests {
         let monitor = LinkFlowMonitor::new(WaterMarks::new(8, 2), state.clone());
 
         // Climbing through the band keeps Ready until the high mark.
-        monitor.update(5);
+        monitor.update(|| 5);
         assert_eq!(state.signal(), FlowSignal::Ready);
-        monitor.update(8);
+        monitor.update(|| 8);
         assert_eq!(state.signal(), FlowSignal::Busy);
 
         // Draining through the band keeps Busy until the low mark.
-        monitor.update(5);
+        monitor.update(|| 5);
         assert_eq!(state.signal(), FlowSignal::Busy);
-        monitor.update(2);
+        monitor.update(|| 2);
         assert_eq!(state.signal(), FlowSignal::Ready);
 
         // One backpressure event counted for the single Ready→Busy edge.
+        assert_eq!(state.backpressure_events(), 1);
+    }
+
+    /// #534: the reading that decides a transition is stale by the time the
+    /// signal is written. A sender reads a full link; before it writes Busy,
+    /// the receiver drains the link and samples it, finds Ready and nothing to
+    /// do. The sender's Busy then lands on an empty link, and a source gated
+    /// on the signal never sends again, so nothing samples again either. The
+    /// sender reads the link again after its own write and takes Busy back.
+    #[test]
+    fn a_transition_decided_on_a_stale_reading_is_taken_back() {
+        use std::cell::Cell;
+        let state = new_flow_state();
+        let monitor = LinkFlowMonitor::new(WaterMarks::new(8, 2), state.clone());
+
+        let level = Cell::new(8);
+        let receiver_sampled = Cell::new(false);
+        // The sender's reading: the first is the full link it saw; between
+        // that reading and its write, the receiver drains the link and
+        // samples it.
+        monitor.update(|| {
+            let seen = level.get();
+            if !receiver_sampled.get() {
+                receiver_sampled.set(true);
+                level.set(0);
+                monitor.update(|| level.get());
+                assert_eq!(
+                    state.signal(),
+                    FlowSignal::Ready,
+                    "the receiver had nothing to do"
+                );
+            }
+            seen
+        });
+        assert!(receiver_sampled.get());
+        assert_eq!(
+            state.signal(),
+            FlowSignal::Ready,
+            "an empty link must not be left Busy"
+        );
+        // The Busy that was taken back still counts as an event.
         assert_eq!(state.backpressure_events(), 1);
     }
 

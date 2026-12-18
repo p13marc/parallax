@@ -215,7 +215,7 @@ impl OutputBranch {
             }
         };
         if let Some(flow) = &self.flow {
-            flow.update(self.occupancy());
+            flow.update(|| self.occupancy());
         }
         // The lossy paths never suspend: try_send and send_lossy are
         // synchronous, so a producer whose buffers are always accepted (or
@@ -315,7 +315,7 @@ impl InputBranch {
             BranchRx::Leaky(rx) => std::task::ready!(rx.poll_recv(cx)),
         };
         if let Some(flow) = &self.flow {
-            flow.update(self.rx.len());
+            flow.update(|| self.rx.len());
         }
         std::task::Poll::Ready(msg)
     }
@@ -333,7 +333,7 @@ impl InputBranch {
             BranchRx::Leaky(rx) => rx.try_recv(),
         };
         if let Some(flow) = &self.flow {
-            flow.update(self.rx.len());
+            flow.update(|| self.rx.len());
         }
         msg
     }
