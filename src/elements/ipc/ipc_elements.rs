@@ -11,8 +11,8 @@
 //! ┌─────────┐    control socket            ┌─────────┐
 //! │ IpcSink │ ────────────────────────────▶│ IpcSrc  │  RegisterChannel(+3 fds),
 //! └────┬────┘                              └────┬────┘  RegisterArena(+1 fd),
-//!      │   descriptor ring ───────────────────▶ │       MetaOverflow, Shutdown
-//!      │ ◀─────────────────────────── ack ring  │
+//!      │   descriptor ring ───────────────────▶ │       ForgetArena, MetaOverflow,
+//!      │ ◀─────────────────────────── ack ring  │       Shutdown
 //!      └────────── shared memory arenas ────────┘
 //!                  (payloads, zero-copy)
 //! ```
@@ -30,9 +30,9 @@ use crate::error::{Error, Result};
 use crate::event::Event;
 use crate::format::Caps;
 use crate::memory::ipc::{recv_fds_nonblocking, send_fds};
-use crate::memory::{DEFAULT_IPC_RING_CAPACITY, IpcChannel, SharedArena};
+use crate::memory::{ArenaMapping, DEFAULT_IPC_RING_CAPACITY, IpcChannel, SharedArena};
 use rustix::fd::OwnedFd;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -193,7 +193,10 @@ async fn sink_ack_reaper(shared: std::sync::Arc<SinkShared>) {
 /// referencing an arena is preceded by a `RegisterArena` + fd on the
 /// control socket, so the sink forwards buffers from *any* upstream arena
 /// (the old code registered a placeholder arena of its own and shipped
-/// slot refs the peer could never resolve).
+/// slot refs the peer could never resolve). Once no clone of a registered
+/// arena is left in this process, a `ForgetArena` lets the peer unmap it
+/// (#540): an element that rebuilds its arena on every resize used to leave
+/// one more mapping in the receiver each time.
 pub struct IpcSink {
     /// Path to the Unix socket.
     path: PathBuf,
@@ -205,14 +208,75 @@ pub struct IpcSink {
     listener: Option<UnixListener>,
     /// Channel + pin table, shared with the reaper task; set at connect.
     shared: Option<std::sync::Arc<SinkShared>>,
-    /// Arena ids already sent to the peer.
-    registered_arenas: HashSet<u64>,
+    /// Arenas already sent to the peer, and whether this process still
+    /// holds each of them.
+    registered_arenas: ArenaRegistry<ArenaMapping>,
     /// Next descriptor seq.
     next_seq: u64,
     /// Ring capacity == in-flight bound. Replaces the old `max_pending`.
     capacity: u32,
     /// Capabilities.
     caps: Caps,
+}
+
+/// The arenas an [`IpcSink`] has sent its peer, by id, each with handles
+/// that say whether this process still maps it.
+///
+/// One process can map an arena more than once: a relay can be handed the
+/// same arena by two upstream paths, and a process can hold an arena's owner
+/// and a client view of it side by side. Both mappings carry the arena's id,
+/// and either can feed this sink. So an id keeps a handle per mapping seen,
+/// and retires only when every one of them is gone. Watching only the first
+/// would forget an arena whose second mapping is still being sent.
+struct ArenaRegistry<M> {
+    arenas: HashMap<u64, Vec<std::sync::Weak<M>>>,
+}
+
+impl<M> Default for ArenaRegistry<M> {
+    fn default() -> Self {
+        Self {
+            arenas: HashMap::new(),
+        }
+    }
+}
+
+impl<M> ArenaRegistry<M> {
+    /// Note that a buffer of `arena_id` from the mapping `watch` is being
+    /// sent. `true` the first time the id is seen: the peer needs its fd.
+    fn note(&mut self, arena_id: u64, watch: std::sync::Weak<M>) -> bool {
+        match self.arenas.get_mut(&arena_id) {
+            None => {
+                self.arenas.insert(arena_id, vec![watch]);
+                true
+            }
+            Some(watches) => {
+                if !watches.iter().any(|w| w.ptr_eq(&watch)) {
+                    watches.retain(|w| w.strong_count() > 0);
+                    watches.push(watch);
+                }
+                false
+            }
+        }
+    }
+
+    /// Registered ids.
+    fn len(&self) -> usize {
+        self.arenas.len()
+    }
+
+    /// Remove and return the ids this process no longer maps at all.
+    fn take_retired(&mut self) -> Vec<u64> {
+        let retired: Vec<u64> = self
+            .arenas
+            .iter()
+            .filter(|(_, watches)| watches.iter().all(|w| w.strong_count() == 0))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &retired {
+            self.arenas.remove(id);
+        }
+        retired
+    }
 }
 
 impl IpcSink {
@@ -224,7 +288,7 @@ impl IpcSink {
             is_server: true,
             listener: None,
             shared: None,
-            registered_arenas: HashSet::new(),
+            registered_arenas: ArenaRegistry::default(),
             next_seq: 0,
             capacity: DEFAULT_IPC_RING_CAPACITY,
             caps: Caps::any(),
@@ -298,6 +362,16 @@ impl IpcSink {
         self.socket = Some(socket);
         self.shared = Some(shared);
         Ok(true)
+    }
+
+    /// Tell the peer about every registered arena this process no longer
+    /// holds (#540). Nothing can name such an arena again, and its last
+    /// descriptor has been acked, because a pin is dropped only on the ack.
+    fn forget_retired_arenas(&mut self) -> Result<()> {
+        for arena_id in self.registered_arenas.take_retired() {
+            self.send_message(&ControlMessage::ForgetArena { arena_id })?;
+        }
+        Ok(())
     }
 
     /// Send a control message (no fds).
@@ -402,7 +476,7 @@ impl AsyncSink for IpcSink {
         // fd must be with the peer before the descriptor is (socket FIFO +
         // ring publish = happens-before).
         let arena_id = slot.arena_id();
-        if !self.registered_arenas.contains(&arena_id) {
+        if self.registered_arenas.note(arena_id, slot.arena_watch()) {
             let msg = frame_message(&ControlMessage::RegisterArena { arena_id });
             let fd = unsafe { rustix::fd::BorrowedFd::borrow_raw(slot.arena_fd()) };
             let socket = self
@@ -410,7 +484,12 @@ impl AsyncSink for IpcSink {
                 .as_ref()
                 .ok_or_else(|| Error::Element("Not connected".into()))?;
             send_fds(socket, &[fd], &msg)?;
-            self.registered_arenas.insert(arena_id);
+        }
+        // The buffer in hand holds its own arena, so one can be gone only
+        // when two or more are registered. A sink fed from a single arena
+        // checks nothing.
+        if self.registered_arenas.len() > 1 {
+            self.forget_retired_arenas()?;
         }
 
         let seq = self.next_seq;
@@ -514,7 +593,7 @@ pub struct IpcSrc {
     listener: Option<UnixListener>,
     /// The ring channel, rebuilt from the handshake fds.
     channel: Option<IpcChannel>,
-    /// Mapped arenas by id.
+    /// Mapped arenas by id, from `RegisterArena` until `ForgetArena`.
     arena_cache: HashMap<u64, SharedArena>,
     /// Overflow metadata waiting for its descriptor, by seq.
     meta_overflow: HashMap<u64, Vec<(String, Vec<u8>)>>,
@@ -678,6 +757,11 @@ impl IpcSrc {
             }
             ControlMessage::MetaOverflow { seq, entries } => {
                 self.meta_overflow.insert(seq, entries);
+            }
+            ControlMessage::ForgetArena { arena_id } => {
+                // Buffers already handed downstream hold the mapping; it
+                // goes with the last of them.
+                self.arena_cache.remove(&arena_id);
             }
             ControlMessage::Shutdown => {
                 self.peer_eof = true;
@@ -853,6 +937,31 @@ impl Drop for IpcSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An arena mapped twice in this process stays registered while either
+    /// mapping is alive, whichever was seen first (#540, review 995).
+    #[test]
+    fn an_arena_mapped_twice_retires_with_its_last_mapping() {
+        let mut registry = ArenaRegistry::<u8>::default();
+        let first = std::sync::Arc::new(1u8);
+        let second = std::sync::Arc::new(2u8);
+        let other = std::sync::Arc::new(3u8);
+        assert!(registry.note(7, std::sync::Arc::downgrade(&first)));
+        assert!(!registry.note(7, std::sync::Arc::downgrade(&second)));
+        assert!(!registry.note(7, std::sync::Arc::downgrade(&first)));
+        assert!(registry.note(9, std::sync::Arc::downgrade(&other)));
+
+        drop(first);
+        assert_eq!(registry.take_retired(), Vec::<u64>::new());
+        assert_eq!(registry.len(), 2);
+
+        drop(second);
+        assert_eq!(registry.take_retired(), vec![7]);
+        assert_eq!(registry.len(), 1);
+        // Seen again after its retirement, the id needs its fd sent again.
+        let again = std::sync::Arc::new(4u8);
+        assert!(registry.note(7, std::sync::Arc::downgrade(&again)));
+    }
 
     #[test]
     fn test_ipc_sink_creation() {

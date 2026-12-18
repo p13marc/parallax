@@ -37,6 +37,31 @@ dma-buf and External constructors compared `offset + len` with the length
 unchecked. In a release build a large `offset` wrapped and passed the bound,
 then addressed memory outside the buffer. The sum is now checked.
 
+### Fixed: a process unmaps an arena when it is done with it (#540)
+
+Whether to unmap an arena was decided by a count in the arena's shared
+memory, which counted every process's handles. A process whose own handles
+were all gone still saw its peer's and kept its mapping. So every process
+but the last to let go kept its view of every arena it had ever seen. Each
+process now counts its own handles (one `Arc` over its mapping, shared by
+every clone), and the last one unmaps. The header field is left unused, so
+the layout and the format version do not change.
+
+`IpcSrc` also kept every arena it was ever sent. A receiver of an element
+that rebuilds its arena on every resize gained a mapping per resize. When
+no clone of an arena it registered is left in its process, `IpcSink` now
+sends a new `ControlMessage::ForgetArena` and `IpcSrc` drops the arena.
+Nothing can name the arena again by then: each of its descriptors was
+acked, and the receiver acks only after mapping. An arena this process maps
+twice (a relay handed it by two paths) is forgotten only when both mappings
+are gone. A test that moves through
+five arenas used to end with both sides still mapping each of the four it
+left. Now none are mapped.
+
+`IPC_RING_VERSION` is 3: an older `IpcSrc` cannot decode `ForgetArena`, so
+peers of different versions now fail at attach rather than at the first
+arena the sender leaves.
+
 ### Fixed: the shed limit ends a run like any other error (#535)
 
 With `ExecutorConfig::shed_fatal_after` set, a task that reached the limit

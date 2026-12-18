@@ -198,3 +198,141 @@ async fn a_slow_receiver_backpressures_without_stale_refs() {
         assert_eq!(meta.sequence, i as u64);
     }
 }
+
+/// How many mappings of the memfd with inode `ino` this process has.
+fn mappings_of_inode(ino: u64) -> usize {
+    let ino = ino.to_string();
+    std::fs::read_to_string("/proc/self/maps")
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("/memfd:"))
+        .filter(|line| line.split_whitespace().nth(4) == Some(ino.as_str()))
+        .count()
+}
+
+/// A source that moves to a new arena every `per_arena` buffers, as an
+/// element that rebuilds its arena on a resize does. From its last arena it
+/// keeps producing until every arena it left is unmapped in this process,
+/// then reports what is left and ends.
+struct ArenaHoppingSource {
+    arena: SharedArena,
+    hops_left: usize,
+    per_arena: u64,
+    in_arena: u64,
+    seq: u64,
+    retired: Vec<u64>,
+    deadline: Option<std::time::Instant>,
+    pace: bool,
+    outcome: Arc<Mutex<Option<Vec<usize>>>>,
+}
+
+impl Source for ArenaHoppingSource {
+    fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+        if self.hops_left > 0 && self.in_arena == self.per_arena {
+            let ino = rustix::fs::fstat(self.arena.fd()).unwrap().st_ino;
+            self.retired.push(ino);
+            self.arena = SharedArena::new(64, 4)?;
+            self.hops_left -= 1;
+            self.in_arena = 0;
+        }
+        if self.hops_left == 0 && self.in_arena > 0 {
+            let deadline = *self
+                .deadline
+                .get_or_insert_with(|| std::time::Instant::now() + Duration::from_secs(5));
+            let left: Vec<usize> = self
+                .retired
+                .iter()
+                .map(|ino| mappings_of_inode(*ino))
+                .collect();
+            if left.iter().all(|n| *n == 0) || std::time::Instant::now() > deadline {
+                *self.outcome.lock().unwrap() = Some(left);
+                return Ok(ProduceResult::Eos);
+            }
+            // Keep buffers moving, at a walk.
+            self.pace = !self.pace;
+            if self.pace {
+                return Ok(ProduceResult::WouldBlock);
+            }
+        }
+        self.arena.reclaim();
+        let Some(mut slot) = self.arena.acquire() else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        slot.data_mut()[..8].copy_from_slice(&self.seq.to_ne_bytes());
+        let meta = Metadata::from_sequence(self.seq);
+        self.seq += 1;
+        self.in_arena += 1;
+        Ok(ProduceResult::OwnBuffer(Buffer::new(
+            MemoryHandle::with_len(slot, 8),
+            meta,
+        )))
+    }
+}
+
+/// An arena the sender has left is unmapped on both sides of the ring
+/// (#540). The receiver's cache kept every arena it was ever sent, and the
+/// mapping's lifetime was decided by a count shared with the sender, so a
+/// receiver of an element that rebuilt its arena on every resize gained a
+/// mapping per resize, and the sender kept its own as well. Both pipelines
+/// run in this process, so one look at its maps sees both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arenas_the_sender_left_are_unmapped_on_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hop.sock");
+    let outcome = Arc::new(Mutex::new(None));
+
+    let mut sender = Pipeline::new();
+    let src = sender.add_source(
+        "src",
+        ArenaHoppingSource {
+            arena: SharedArena::new(64, 4).unwrap(),
+            hops_left: 4,
+            per_arena: 6,
+            in_arena: 0,
+            seq: 0,
+            retired: Vec::new(),
+            deadline: None,
+            pace: false,
+            outcome: outcome.clone(),
+        },
+    );
+    let snk = sender.add_async_sink("ipcsink", IpcSink::new(&sock).with_capacity(4));
+    sender.link(src, snk).unwrap();
+
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let mut receiver = Pipeline::new();
+    let ipc_src = receiver.add_async_source("ipcsrc", IpcSrc::new(&sock));
+    let col = receiver.add_async_sink(
+        "collector",
+        Collector {
+            got: got.clone(),
+            delay: Duration::ZERO,
+        },
+    );
+    receiver.link(ipc_src, col).unwrap();
+
+    let ha = Executor::new().start(&mut sender).unwrap();
+    let hb = Executor::new().start(&mut receiver).unwrap();
+    let (ra, rb) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(30), ha.wait()),
+        tokio::time::timeout(Duration::from_secs(30), hb.wait()),
+    );
+    rb.expect("receiver hung").expect("receiver failed");
+    ra.expect("sender hung").expect("sender failed");
+
+    let left = outcome.lock().unwrap().take().expect("the source reported");
+    assert_eq!(left.len(), 4);
+    assert!(
+        left.iter().all(|n| *n == 0),
+        "mappings still held per retired arena: {left:?}"
+    );
+    let got = got.lock().unwrap();
+    assert!(
+        got.len() >= 4 * 6,
+        "the buffers of the arenas left crossed: {} did",
+        got.len()
+    );
+    for (i, (bytes, _)) in got.iter().enumerate() {
+        assert_eq!(u64::from_ne_bytes(bytes[..8].try_into().unwrap()), i as u64);
+    }
+}

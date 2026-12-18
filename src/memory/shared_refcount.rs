@@ -401,9 +401,14 @@ struct ArenaHeader {
     arena_id: AtomicU64,
     /// Offset from arena base to slot headers.
     slot_headers_offset: AtomicU32,
-    /// Arena-level reference count (for cross-process lifetime management).
-    /// When this reaches 0, the arena can be unmapped.
-    refcount: AtomicU32,
+    /// Unused since #540. It counted every process's handles and decided
+    /// the `munmap`, but a mapping is one process's own: a process whose
+    /// handles were all gone still saw its peer's and kept its mapping, so
+    /// every process but the last leaked its view of every arena it saw.
+    /// [`ArenaMapping`]'s `Arc` decides now. Kept, zeroed, so the layout and
+    /// the format version stay as they are; a peer that still counts here
+    /// changes nothing this build reads.
+    _unused_refcount: AtomicU32,
     /// Distance in bytes between consecutive slots' data regions.
     ///
     /// This is `slot_size` rounded up to `alignment`, and it is **not**
@@ -789,17 +794,17 @@ impl Drop for DoorbellWaiter<'_> {
 /// to a lock-free MPSC queue in shared memory. The owner drains this queue
 /// in O(k) time where k is the number of released slots.
 pub struct SharedArena {
-    /// The memfd file descriptor, shared between clones.
+    /// This process's mapping of the arena, shared by every clone in it.
     ///
-    /// `Arc`, not `OwnedFd`: `SharedSlotRef` holds a `SharedArena` by value, so
-    /// every `Buffer::clone` clones an arena. Duplicating the fd there made a
-    /// buffer clone cost an `fcntl` and a `close` per branch — two syscalls on
-    /// the hot path of a feature (fan-out) whose whole premise is that sharing
-    /// a buffer is nearly free. One handle shared by all clones is equally
-    /// correct: there is exactly one owner, so no double-close, and the mmap
-    /// keeps the file alive independently of the descriptor.
-    fd: Arc<OwnedFd>,
-    /// Base pointer to the mmap'd region.
+    /// `Arc`, not an owned fd and mapping each: `SharedSlotRef` holds a
+    /// `SharedArena` by value, so every `Buffer::clone` clones an arena.
+    /// Duplicating the fd there made a buffer clone cost an `fcntl` and a
+    /// `close` per branch, two syscalls on the hot path of fan-out, a
+    /// feature whose whole premise is that sharing a buffer is nearly free.
+    /// The count is process-local on purpose (#540): the last clone *in this
+    /// process* unmaps this process's view, whatever other processes hold.
+    mapping: Arc<ArenaMapping>,
+    /// Base pointer to the mmap'd region (a copy of the mapping's).
     base: NonNull<u8>,
     /// Total size of the arena.
     total_size: usize,
@@ -822,11 +827,39 @@ pub struct SharedArena {
     arena_id: u64,
     /// Whether this is the owner (can acquire/reclaim) or a client (clone/drop only).
     is_owner: bool,
-    /// Release doorbell, shared by all in-process clones (#180). A
-    /// `from_fd` client gets its own — it cannot ring the owner's, and
-    /// the owner's waiters cover that with a safety-net timeout.
-    doorbell: Arc<Doorbell>,
 }
+
+/// One process's mapping of an arena: the memfd, the `mmap` over it and the
+/// release doorbell, all of which belong to the process rather than to the
+/// arena. Dropped with the last `SharedArena` clone in this process, which
+/// unmaps it.
+pub(crate) struct ArenaMapping {
+    /// The memfd. The mapping keeps the file alive on its own, so closing it
+    /// here, before or after the `munmap`, is equally fine.
+    fd: OwnedFd,
+    base: NonNull<u8>,
+    total_size: usize,
+    /// Release doorbell (#180). A `from_fd` client has its own, since it
+    /// cannot ring the owner's; the owner's waiters cover a remote drop
+    /// with a safety-net timeout.
+    doorbell: Doorbell,
+}
+
+impl Drop for ArenaMapping {
+    fn drop(&mut self) {
+        // SAFETY: `base`/`total_size` are this mapping's own, and every
+        // pointer into it lives in a `SharedArena` (or a slot holding one)
+        // that holds this `Arc`, so none outlives it.
+        unsafe {
+            let _ = rustix::mm::munmap(self.base.as_ptr().cast(), self.total_size);
+        }
+    }
+}
+
+// SAFETY: the mapping is MAP_SHARED memory whose shared state is all
+// atomics; `base` is only an address.
+unsafe impl Send for ArenaMapping {}
+unsafe impl Sync for ArenaMapping {}
 
 impl SharedArena {
     /// Create a new arena (owner process).
@@ -913,7 +946,6 @@ impl SharedArena {
                 .store(slot_headers_offset as u32, Ordering::Release);
             h.slot_stride.store(slot_stride as u32, Ordering::Release);
             h.alignment.store(alignment as u32, Ordering::Release);
-            h.refcount.store(1, Ordering::Release); // Initial refcount = 1
             h.reclaim_lock.store(0, Ordering::Release);
             h.orphaned.store(0, Ordering::Release);
         }
@@ -939,7 +971,12 @@ impl SharedArena {
         }
 
         Ok(Self {
-            fd: Arc::new(fd),
+            mapping: Arc::new(ArenaMapping {
+                fd,
+                base,
+                total_size,
+                doorbell: Doorbell::new(),
+            }),
             base,
             total_size,
             header,
@@ -951,7 +988,6 @@ impl SharedArena {
             slot_count,
             arena_id,
             is_owner: true,
-            doorbell: Arc::new(Doorbell::new()),
         })
     }
 
@@ -997,6 +1033,13 @@ impl SharedArena {
 
         let base = NonNull::new(base.cast::<u8>())
             .ok_or_else(|| Error::AllocationFailed("mmap returned null".into()))?;
+        // Owned from here: every early return below unmaps it by dropping it.
+        let mapping = Arc::new(ArenaMapping {
+            fd,
+            base,
+            total_size,
+            doorbell: Doorbell::new(),
+        });
 
         // Validate header
         let header = base.cast::<ArenaHeader>();
@@ -1004,18 +1047,9 @@ impl SharedArena {
             header.as_ref().validate()?;
         }
 
-        // Read layout from header and increment refcount
+        // Read the layout from the header.
         let (slot_count, slot_size, data_offset, arena_id, slot_headers_offset, slot_stride, align) = unsafe {
             let h = header.as_ref();
-            // Increment arena refcount (cross-process safe)
-            let old_refcount = h.refcount.fetch_add(1, Ordering::AcqRel);
-            if old_refcount > i32::MAX as u32 {
-                // Overflow protection - decrement and fail
-                h.refcount.fetch_sub(1, Ordering::AcqRel);
-                // Unmap before returning error
-                let _ = rustix::mm::munmap(base.as_ptr().cast(), total_size);
-                return Err(Error::AllocationFailed("arena refcount overflow".into()));
-            }
             (
                 h.slot_count.load(Ordering::Acquire) as usize,
                 h.slot_size.load(Ordering::Acquire) as usize,
@@ -1034,15 +1068,9 @@ impl SharedArena {
         // got a client stride larger than the owner's, mis-addressing every
         // slot after the first and reading past the mapping at the last.
         //
-        // On any inconsistency, unmap and refuse rather than hand back an arena
-        // that silently corrupts data.
-        let reject = |msg: String| -> Error {
-            unsafe {
-                header.as_ref().refcount.fetch_sub(1, Ordering::AcqRel);
-                let _ = rustix::mm::munmap(base.as_ptr().cast(), total_size);
-            }
-            Error::Memory(msg)
-        };
+        // On any inconsistency, refuse rather than hand back an arena that
+        // silently corrupts data (returning drops `mapping`, which unmaps).
+        let reject = Error::Memory;
 
         if align == 0 || !align.is_power_of_two() {
             return Err(reject(format!(
@@ -1073,7 +1101,7 @@ impl SharedArena {
         };
 
         Ok(Self {
-            fd: Arc::new(fd),
+            mapping,
             base,
             total_size,
             header,
@@ -1085,7 +1113,6 @@ impl SharedArena {
             slot_count,
             arena_id,
             is_owner: false, // Client cannot acquire new slots
-            doorbell: Arc::new(Doorbell::new()),
         })
     }
 
@@ -1190,7 +1217,14 @@ impl SharedArena {
 
     /// The release doorbell (#180), for blocking waiters.
     pub(crate) fn doorbell(&self) -> &Doorbell {
-        &self.doorbell
+        &self.mapping.doorbell
+    }
+
+    /// A handle that says whether this process still holds the arena, without
+    /// holding it. `IpcSink` keeps one per arena it registered with its peer,
+    /// to tell the peer when an arena is gone for good (#540).
+    pub(crate) fn watch(&self) -> std::sync::Weak<ArenaMapping> {
+        Arc::downgrade(&self.mapping)
     }
 
     /// Get the number of slots pending in the release queue.
@@ -1207,13 +1241,13 @@ impl SharedArena {
     /// Get the file descriptor for sharing with other processes.
     #[inline]
     pub fn fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+        self.mapping.fd.as_fd()
     }
 
     /// Get the raw file descriptor.
     #[inline]
     pub fn raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
+        self.mapping.fd.as_raw_fd()
     }
 
     /// Get the slot size.
@@ -1421,26 +1455,11 @@ impl SharedArena {
 }
 
 impl Clone for SharedArena {
-    /// Clone the arena, incrementing the shared refcount.
-    ///
-    /// This works across processes - the refcount is stored in shared memory.
-    /// In-process clones share the same mmap and only increment the refcount.
-    /// The mmap is only unmapped when the last clone is dropped.
+    /// Another handle on this process's mapping: one `Arc` increment, no
+    /// syscall, nothing written to the shared memory.
     fn clone(&self) -> Self {
-        // Increment refcount in shared memory
-        let header = unsafe { self.header.as_ref() };
-        let old_refcount = header.refcount.fetch_add(1, Ordering::AcqRel);
-        if old_refcount > i32::MAX as u32 {
-            // Overflow protection
-            header.refcount.fetch_sub(1, Ordering::AcqRel);
-            panic!("SharedArena refcount overflow");
-        }
-
-        // Share the fd and the mmap — don't create new ones. Safe because the
-        // mapping is MAP_SHARED, all clones share the arena-level refcount, and
-        // the region is only unmapped when that refcount drops to 0.
         Self {
-            fd: Arc::clone(&self.fd),
+            mapping: Arc::clone(&self.mapping),
             base: self.base,
             total_size: self.total_size,
             header: self.header,
@@ -1452,27 +1471,7 @@ impl Clone for SharedArena {
             slot_count: self.slot_count,
             arena_id: self.arena_id,
             is_owner: self.is_owner,
-            doorbell: Arc::clone(&self.doorbell),
         }
-    }
-}
-
-impl Drop for SharedArena {
-    fn drop(&mut self) {
-        // Decrement refcount in shared memory
-        let header = unsafe { self.header.as_ref() };
-        let old_refcount = header.refcount.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(old_refcount > 0, "SharedArena refcount underflow");
-
-        // Only unmap when we're the last reference
-        if old_refcount == 1 {
-            unsafe {
-                let _ = rustix::mm::munmap(self.base.as_ptr().cast(), self.total_size);
-            }
-        }
-        // The fd closes when the last clone drops its Arc. That may happen
-        // before or after the munmap above; either order is fine, because the
-        // mapping holds its own reference to the file.
     }
 }
 
@@ -1482,7 +1481,7 @@ unsafe impl Sync for SharedArena {}
 
 impl AsFd for SharedArena {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+        self.mapping.fd.as_fd()
     }
 }
 
@@ -1573,6 +1572,12 @@ impl SharedSlotRef {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.data_len == 0
+    }
+
+    /// Whether this process still holds the slot's arena, without holding
+    /// it (#540; see `SharedArena::watch`).
+    pub(crate) fn arena_watch(&self) -> std::sync::Weak<ArenaMapping> {
+        self.arena.watch()
     }
 
     /// Get the arena's raw file descriptor (for IPC).
@@ -1673,7 +1678,7 @@ impl Drop for SharedSlotRef {
             // Wake any blocking waiter in THIS process (#180). Rings on the
             // orphan path too — a sweep-capable reclaim frees either. With
             // no waiters this is a fence + relaxed load, no syscall.
-            self.arena.doorbell.ring();
+            self.arena.mapping.doorbell.ring();
         }
     }
 }
@@ -2282,7 +2287,7 @@ mod tests {
         let ipc_ref = slot.ipc_ref();
 
         // Simulate receiving the fd in another "process"
-        let dup_fd = rustix::io::fcntl_dupfd_cloexec(&arena.fd, 0).unwrap();
+        let dup_fd = rustix::io::fcntl_dupfd_cloexec(arena.fd(), 0).unwrap();
         let client_arena = unsafe { SharedArena::from_fd(dup_fd).unwrap() };
 
         assert!(!client_arena.is_owner());
@@ -2304,7 +2309,7 @@ mod tests {
         let ipc_ref = slot.ipc_ref();
 
         // Simulate another process
-        let dup_fd = rustix::io::fcntl_dupfd_cloexec(&arena.fd, 0).unwrap();
+        let dup_fd = rustix::io::fcntl_dupfd_cloexec(arena.fd(), 0).unwrap();
         let client_arena = unsafe { SharedArena::from_fd(dup_fd).unwrap() };
 
         // Owner has ref
@@ -2359,7 +2364,7 @@ mod tests {
             slots.push(slot);
         }
 
-        let dup_fd = rustix::io::fcntl_dupfd_cloexec(&arena.fd, 0).unwrap();
+        let dup_fd = rustix::io::fcntl_dupfd_cloexec(arena.fd(), 0).unwrap();
         let client = unsafe { SharedArena::from_fd(dup_fd).unwrap() };
         assert_eq!(client.slot_stride, arena.slot_stride, "client stride");
 
@@ -2385,7 +2390,7 @@ mod tests {
         let mut slot = arena.acquire().unwrap();
         slot.data_mut()[0] = 200;
 
-        let dup_fd = rustix::io::fcntl_dupfd_cloexec(&arena.fd, 0).unwrap();
+        let dup_fd = rustix::io::fcntl_dupfd_cloexec(arena.fd(), 0).unwrap();
         let client = unsafe { SharedArena::from_fd(dup_fd).unwrap() };
 
         assert_eq!(client.slot_stride, 1024);
@@ -2410,7 +2415,7 @@ mod tests {
                 .store(128, Ordering::Release);
         }
 
-        let dup_fd = rustix::io::fcntl_dupfd_cloexec(&arena.fd, 0).unwrap();
+        let dup_fd = rustix::io::fcntl_dupfd_cloexec(arena.fd(), 0).unwrap();
         match unsafe { SharedArena::from_fd(dup_fd) } {
             Ok(_) => panic!("an inconsistent stride must be rejected"),
             Err(e) => assert!(
@@ -2418,6 +2423,61 @@ mod tests {
                 "expected a stride complaint, got: {e}"
             ),
         }
+    }
+
+    /// How many mappings of `arena`'s memfd this process has.
+    fn mappings_of(arena: &SharedArena) -> usize {
+        let ino = rustix::fs::fstat(arena.fd()).unwrap().st_ino.to_string();
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("/memfd:"))
+            .filter(|line| line.split_whitespace().nth(4) == Some(ino.as_str()))
+            .count()
+    }
+
+    /// A process unmaps its view of an arena when its own last handle goes,
+    /// whatever another process still holds (#540). The count that decided
+    /// it lived in the shared memory, so every process but the last one to
+    /// let go kept its mapping for good. Here the "other process" is a
+    /// second mapping in this one, which is what `from_fd` makes.
+    #[test]
+    fn a_mapping_goes_with_its_last_local_handle() {
+        let owner = SharedArena::new(4096, 4).unwrap();
+        assert_eq!(mappings_of(&owner), 1);
+
+        // A client lets go first: its mapping goes, the owner's stays.
+        let fd = rustix::io::fcntl_dupfd_cloexec(owner.fd(), 0).unwrap();
+        let client = unsafe { SharedArena::from_fd(fd).unwrap() };
+        let clone = client.clone();
+        assert_eq!(mappings_of(&owner), 2);
+        drop(client);
+        assert_eq!(mappings_of(&owner), 2, "a clone still holds the mapping");
+        drop(clone);
+        assert_eq!(mappings_of(&owner), 1, "the client's mapping outlived it");
+
+        // The owner lets go first: the client keeps reading through its own.
+        let fd = rustix::io::fcntl_dupfd_cloexec(owner.fd(), 0).unwrap();
+        let client = unsafe { SharedArena::from_fd(fd).unwrap() };
+        let mut slot = owner.acquire().unwrap();
+        slot.data_mut()[..4].copy_from_slice(b"kept");
+        let remote = client.slot_from_ipc(&slot.ipc_ref()).unwrap();
+        drop(slot);
+        drop(owner);
+        assert_eq!(mappings_of(&client), 1, "the owner's mapping outlived it");
+        assert_eq!(&remote.data()[..4], b"kept");
+        let fd = rustix::io::fcntl_dupfd_cloexec(client.fd(), 0).unwrap();
+        drop(remote);
+        drop(client);
+        // The file is still open through `fd`; nothing maps it.
+        let ino = rustix::fs::fstat(&fd).unwrap().st_ino.to_string();
+        let left = std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("/memfd:"))
+            .filter(|line| line.split_whitespace().nth(4) == Some(ino.as_str()))
+            .count();
+        assert_eq!(left, 0);
     }
 
     #[test]
@@ -2429,7 +2489,7 @@ mod tests {
 
         // Create cache and map arena
         let mut cache = SharedArenaCache::new();
-        let dup_fd = rustix::io::fcntl_dupfd_cloexec(&arena.fd, 0).unwrap();
+        let dup_fd = rustix::io::fcntl_dupfd_cloexec(arena.fd(), 0).unwrap();
         let cached_id = unsafe { cache.map_arena(dup_fd).unwrap() };
 
         assert_eq!(cached_id, arena.id());
@@ -2485,7 +2545,7 @@ mod tests {
                 let arena = arena.clone();
                 thread::spawn(move || {
                     for _ in 0..100 {
-                        let dup_fd = rustix::io::fcntl_dupfd_cloexec(&arena.fd, 0).unwrap();
+                        let dup_fd = rustix::io::fcntl_dupfd_cloexec(arena.fd(), 0).unwrap();
                         let client = unsafe { SharedArena::from_fd(dup_fd).unwrap() };
                         if let Ok(s) = client.slot_from_ipc(&ipc_ref) {
                             let _ = s.clone();

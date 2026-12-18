@@ -68,9 +68,11 @@ const IPC_RING_MAGIC: u64 = 0x504C585F49504352;
 /// [`wire::codes`](crate::wire::codes), whose own lock test pins every
 /// assignment, so reordering `PixelFormat` is not a wire event at all.
 ///
-/// 2: the descriptor grew 128 → 192 bytes to carry a `PlaneLayout` inline
-/// (#219). 1: initial.
-pub const IPC_RING_VERSION: u32 = 2;
+/// 3: the control socket gained `ForgetArena` (#540), which an older
+/// receiver cannot decode; a mismatch now fails at attach, not at the first
+/// arena the sender leaves. 2: the descriptor grew 128 → 192 bytes to carry
+/// a `PlaneLayout` inline (#219). 1: initial.
+pub const IPC_RING_VERSION: u32 = 3;
 
 /// Default entries per ring.
 pub const DEFAULT_IPC_RING_CAPACITY: u32 = 64;

@@ -67,6 +67,7 @@ pub use ipc_ring::{
     DEFAULT_IPC_RING_CAPACITY, IPC_RING_VERSION, IpcChannel, IpcChannelState, IpcDescriptor,
 };
 pub use parallax_core::memory::MemoryType;
+pub(crate) use shared_refcount::ArenaMapping;
 pub use shared_refcount::{
     ArenaMetrics, SharedArena, SharedArenaCache, SharedIpcSlotRef, SharedSlotRef,
 };

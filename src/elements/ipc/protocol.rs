@@ -60,6 +60,18 @@ pub enum ControlMessage {
     /// Teardown backstop for abnormal paths. Graceful EOS rides the ring
     /// segment's state word, not the socket.
     Shutdown,
+
+    /// An arena registered earlier is gone in the sink's process (#540): no
+    /// clone of it is left there, so no descriptor will name it again, and
+    /// every descriptor that did has been acked, which the src does only
+    /// after mapping it. The src drops its cache entry, and its mapping
+    /// goes with the last buffer it handed downstream. No fd.
+    ///
+    /// Last, so the variants before it keep their wire discriminants.
+    ForgetArena {
+        /// The arena's id, as `RegisterArena` carried it.
+        arena_id: u64,
+    },
 }
 
 /// Frame a message: 4-byte LE length prefix + rkyv bytes.
@@ -118,6 +130,7 @@ mod tests {
                 ],
             },
             ControlMessage::Shutdown,
+            ControlMessage::ForgetArena { arena_id: 7 },
         ];
         for msg in messages {
             let framed = frame_message(&msg);
