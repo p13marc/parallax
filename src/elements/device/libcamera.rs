@@ -48,9 +48,12 @@ use libcamera::{
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
 use crate::element::{AsyncSource, ExecutionHints, ProduceContext, ProduceResult};
 use crate::error::Result;
+use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::metadata::Metadata;
 use crate::pipeline::flow::FlowStateHandle;
 
 use super::{CameraLocation, DeviceError};
@@ -327,8 +330,12 @@ pub struct LibCameraSrc {
     first_timestamp_ns: AtomicI64,
     /// Flow state handle for downstream backpressure monitoring.
     flow_state: Option<FlowStateHandle>,
-    /// Frames dropped due to backpressure.
+    /// Frames dropped due to backpressure, or because the source's own arena
+    /// was full.
     frames_dropped: u64,
+    /// Where a frame goes when the source was added without memory to write
+    /// into (#558).
+    output: OutputArena,
 }
 
 impl LibCameraSrc {
@@ -429,6 +436,7 @@ impl LibCameraSrc {
             first_timestamp_ns: AtomicI64::new(i64::MIN),
             flow_state: None,
             frames_dropped: 0,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT).grow_to_fit(),
         })
     }
 
@@ -740,6 +748,10 @@ impl Drop for LibCameraSrc {
 }
 
 impl AsyncSource for LibCameraSrc {
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
+    }
+
     async fn produce(&mut self, ctx: &mut ProduceContext<'_>) -> Result<ProduceResult> {
         // Check for downstream backpressure before receiving
         // libcamera is a live source - dropping frames is better than accumulating lag
@@ -764,6 +776,30 @@ impl AsyncSource for LibCameraSrc {
         }
 
         match self.receiver.recv().await {
+            // Added without memory to write into (`add_async_source`, and the
+            // factory's `libcamerasrc`): the frame goes into the source's own
+            // arena. Asking the context for a buffer it did not have panicked
+            // (#558).
+            Some(frame) if !ctx.has_buffer() => {
+                let len = frame.data.len();
+                if len == 0 {
+                    return Ok(ProduceResult::WouldBlock);
+                }
+                let Some(mut slot) = self.output.try_acquire(len, "libcamerasrc")? else {
+                    // A live source: a frame with nowhere to go is dropped,
+                    // as one is under backpressure above.
+                    self.frames_dropped += 1;
+                    return Ok(ProduceResult::WouldBlock);
+                };
+                slot.data_mut()[..len].copy_from_slice(&frame.data);
+                let mut metadata = Metadata::from_sequence(frame.sequence);
+                metadata.pts = self.calculate_pts(frame.timestamp_ns);
+                if self.frame_duration > ClockTime::ZERO {
+                    metadata.duration = self.frame_duration;
+                }
+                let handle = MemoryHandle::with_len(slot, len);
+                Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
+            }
             Some(frame) => {
                 let len = frame.data.len();
                 if len > 0 && len <= ctx.output().len() {

@@ -99,6 +99,16 @@ now reads as empty.
   key replaced the first, which was never emitted. Each key now has a queue,
   and items with one key pair in the order they arrived (#546).
 
+### Fixed: `fdsrc` and `libcamerasrc` no longer panic as the factory adds them (#558)
+
+Both sources wrote into memory the pipeline hands a source added with an
+arena. The factory adds them without one, and so does `add_source` /
+`add_async_source`, so the first read panicked: `parallax-launch fdsrc fd=0
+! …` ended with "ProduceContext has no buffer". Each now has an
+`OutputArena` of its own, sized by the executor's budget. `FdSrc` reads up
+to 64 KiB at a time (`with_chunk_size`). Memory handed in is still used
+when there is some.
+
 ### Fixed: the real-time data thread sleeps between driver ticks (#532)
 
 The data thread waited for the driver's tick by spinning on a non-blocking

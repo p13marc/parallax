@@ -2,8 +2,11 @@
 //!
 //! Read from and write to raw file descriptors.
 
+use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{AsyncSink, ConsumeContext, ProduceContext, ProduceResult, Source};
 use crate::error::{Error, Result};
+use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::metadata::Metadata;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use tokio::io::Interest;
@@ -28,6 +31,11 @@ pub struct FdSrc {
     fd: FdHolder,
     bytes_read: u64,
     sequence: u64,
+    chunk_size: usize,
+    /// Where a read goes when the source was added without memory of its own
+    /// to write into (`add_source`, and the factory's `fdsrc`): the read used
+    /// to ask the context for a buffer it did not have, and panicked (#558).
+    output: OutputArena,
 }
 
 /// A sink that writes to a file descriptor.
@@ -97,27 +105,40 @@ impl AsFd for FdHolder {
 }
 
 impl FdSrc {
+    /// The most one read takes when the source has its own memory (64 KiB).
+    pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+
+    fn with_holder(name: String, fd: FdHolder) -> Self {
+        Self {
+            name,
+            fd,
+            bytes_read: 0,
+            sequence: 0,
+            chunk_size: Self::DEFAULT_CHUNK_SIZE,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
+        }
+    }
+
     /// Create a new FdSrc from a raw file descriptor.
     ///
     /// The fd is borrowed - the caller retains ownership.
     pub fn new(fd: RawFd) -> Self {
-        Self {
-            name: format!("fdsrc-{}", fd),
-            fd: FdHolder::Borrowed(fd),
-            bytes_read: 0,
-            sequence: 0,
-        }
+        Self::with_holder(format!("fdsrc-{}", fd), FdHolder::Borrowed(fd))
     }
 
     /// Create a new FdSrc that takes ownership of the file descriptor.
     pub fn from_owned(fd: OwnedFd) -> Self {
         let raw = fd.as_raw_fd();
-        Self {
-            name: format!("fdsrc-{}", raw),
-            fd: FdHolder::Owned(fd),
-            bytes_read: 0,
-            sequence: 0,
-        }
+        Self::with_holder(format!("fdsrc-{}", raw), FdHolder::Owned(fd))
+    }
+
+    /// The most one read into the source's own memory takes (default
+    /// [`Self::DEFAULT_CHUNK_SIZE`]). Memory handed in by the pipeline
+    /// (`add_source_with_arena`, a pool) is filled as far as one read goes,
+    /// as before.
+    pub fn with_chunk_size(mut self, size: usize) -> Self {
+        self.chunk_size = size.max(1);
+        self
     }
 
     /// Create a new FdSrc from a raw fd, taking ownership.
@@ -151,20 +172,35 @@ impl FdSrc {
 }
 
 impl Source for FdSrc {
-    fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
-        let output = ctx.output();
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
+    }
 
-        match rustix::io::read(&self.fd, output) {
-            Ok(0) => {
-                // EOF
-                Ok(ProduceResult::Eos)
-            }
+    fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
+        if ctx.has_buffer() {
+            return match rustix::io::read(&self.fd, ctx.output()) {
+                Ok(0) => Ok(ProduceResult::Eos),
+                Ok(n) => {
+                    self.bytes_read += n as u64;
+                    ctx.set_sequence(self.sequence);
+                    self.sequence += 1;
+                    Ok(ProduceResult::Produced(n))
+                }
+                Err(e) => Err(Error::Io(e.into())),
+            };
+        }
+
+        let Some(mut slot) = self.output.try_acquire(self.chunk_size, "fdsrc")? else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        match rustix::io::read(&self.fd, &mut slot.data_mut()[..self.chunk_size]) {
+            Ok(0) => Ok(ProduceResult::Eos),
             Ok(n) => {
                 self.bytes_read += n as u64;
-                ctx.set_sequence(self.sequence);
+                let metadata = Metadata::from_sequence(self.sequence);
                 self.sequence += 1;
-
-                Ok(ProduceResult::Produced(n))
+                let handle = MemoryHandle::with_len(slot, n);
+                Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
             }
             Err(e) => Err(Error::Io(e.into())),
         }
@@ -292,6 +328,36 @@ mod tests {
     fn test_arena() -> &'static SharedArena {
         static ARENA: OnceLock<SharedArena> = OnceLock::new();
         ARENA.get_or_init(|| SharedArena::new(1024, 64).unwrap())
+    }
+
+    /// #558: the factory adds `fdsrc` with no memory to write into, and the
+    /// first read asked the context for a buffer it did not have: a panic.
+    #[tokio::test]
+    async fn fdsrc_from_the_factory_reads_into_its_own_memory() {
+        use crate::pipeline::Pipeline;
+        use std::io::Write;
+
+        let (read_fd, write_fd) = rustix::pipe::pipe().unwrap();
+        // More than a pipe holds, and more than one read: written from a
+        // thread of its own while the pipeline reads.
+        let writer = std::thread::spawn(move || {
+            let mut writer = std::fs::File::from(write_fd);
+            writer.write_all(&[7u8; 200_000]).unwrap();
+        });
+
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let mut pipeline = Pipeline::parse(&format!(
+            "fdsrc fd={} ! filesink location={}",
+            read_fd.as_raw_fd(),
+            out.path().display()
+        ))
+        .unwrap();
+        pipeline.run().await.unwrap();
+        let written = std::fs::read(out.path()).unwrap();
+        writer.join().unwrap();
+        assert_eq!(written.len(), 200_000);
+        assert!(written.iter().all(|&b| b == 7));
+        drop(read_fd);
     }
 
     #[test]
