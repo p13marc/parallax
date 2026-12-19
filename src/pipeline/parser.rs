@@ -30,7 +30,7 @@
 use crate::error::{Error, Result};
 use winnow::Parser;
 use winnow::ascii::{alpha1, digit1, multispace0};
-use winnow::combinator::{alt, delimited, opt, repeat, separated};
+use winnow::combinator::{alt, delimited, opt, repeat, separated, terminated};
 use winnow::error::ContextError;
 use winnow::token::{take_till, take_while};
 
@@ -211,15 +211,30 @@ fn property(input: &mut &str) -> WResult<(String, PropertyValue)> {
 }
 
 /// Parse a property value.
+///
+/// A typed value is one only where the value ends with it (#533): `alt`
+/// takes the first branch that matches a *prefix*, so `notes.mp4` was read
+/// as `no` and `1080p.mp4` as `1080`, and the element failed on what was
+/// left. Anything else is a bare string.
 fn property_value(input: &mut &str) -> WResult<PropertyValue> {
     alt((
         quoted_string.map(PropertyValue::String),
-        boolean.map(PropertyValue::Bool),
-        float.map(PropertyValue::Float),
-        integer.map(PropertyValue::Integer),
+        terminated(boolean, value_end).map(PropertyValue::Bool),
+        terminated(float, value_end).map(PropertyValue::Float),
+        terminated(integer, value_end).map(PropertyValue::Integer),
         bare_string.map(PropertyValue::String),
     ))
     .parse_next(input)
+}
+
+/// Where a value ends: whitespace, the next link, or the end of the input.
+/// Consumes nothing.
+fn value_end(input: &mut &str) -> WResult<()> {
+    if input.is_empty() || input.starts_with(|c: char| c.is_whitespace() || c == '!') {
+        Ok(())
+    } else {
+        Err(ContextError::new())
+    }
 }
 
 /// Parse a quoted string.
@@ -368,6 +383,40 @@ mod tests {
             result.elements[0].properties[1],
             ("disabled".to_string(), PropertyValue::Bool(false))
         );
+    }
+
+    /// A bare value that begins like a bool or a number is a string (#533).
+    /// Each of these was a parse error.
+    #[test]
+    fn a_bare_value_that_begins_like_a_bool_or_a_number_is_a_string() {
+        for value in [
+            "notes.mp4",
+            "1080p.mp4",
+            "yesterday.ts",
+            "true-story.mkv",
+            "1.5x",
+            "-3db",
+        ] {
+            let result = parse_pipeline(&format!("filesrc location={value} ! nullsink"))
+                .unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(
+                result.elements[0].properties[0].1,
+                PropertyValue::String(value.to_string()),
+                "{value}"
+            );
+            assert_eq!(result.elements.len(), 2, "{value}");
+        }
+        // And a typed value still ends at a link with no space before it,
+        // whichever type it is (review 1031).
+        for (text, value) in [
+            ("enabled=no", PropertyValue::Bool(false)),
+            ("num-buffers=10", PropertyValue::Integer(10)),
+            ("rate=1.5", PropertyValue::Float(1.5)),
+        ] {
+            let result = parse_pipeline(&format!("element {text}!nullsink")).unwrap();
+            assert_eq!(result.elements[0].properties[0].1, value, "{text}");
+            assert_eq!(result.elements.len(), 2, "{text}");
+        }
     }
 
     #[test]

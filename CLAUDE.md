@@ -76,7 +76,7 @@ Feature-gated code is NOT compiled by default — after touching gated modules (
 ### Parse grammar (IMPORTANT limitations)
 
 - Strictly **linear chains**: `elem prop=val ! elem ...`. NO caps filters, NO tee branching (`t. !`), NO bins. Fan-out requires the programmatic API.
-- Property values: quoted strings, bare words, ints, floats, bools (`true/false/yes/no`).
+- Property values: quoted strings, bare words, ints, floats, bools (`true/false/yes/no`). A typed value is one only up to whitespace, `!` or the end: `notes.mp4` and `1080p.mp4` are bare strings (#533).
 - The factory registers most of the element library (`src/pipeline/factory/`, table in `docs/elements.md`); **an unknown property is a hard error**, and network elements need `Pipeline::parse_async`. Detail: `src/pipeline/CLAUDE.md`.
 - **`parallax-launch` binary** (feature `cli`, `src/bin/parallax_launch.rs`): gst-launch equivalent — `parallax-launch videotestsrc num-buffers=100 ! videoconvert ! nullsink`. `-v` all bus messages / default warnings+errors / `-q` errors only; `--list-elements` (registered + unavailable-gated); `--dot` prints the graph and exits. Exit codes 0 EOS, 1 error, 2 usage, 130 interrupted (first ^C graceful `stop()`, second hard-exits). Network/device constructors do real I/O at parse time (like the programmatic API). Tests: `tests/launch_cli.rs` (`cargo test --features cli`).
 

@@ -204,6 +204,15 @@ stream timeout now runs from the last sample, across heartbeats.
   `From<Duration>` cut the nanoseconds to 64 bits, so `Duration::MAX`
   became an arbitrary time. All of them stop at `ClockTime::MAX` (#586).
 
+### Fixed: a bare property value that begins like a bool or a number parses (#533)
+
+In a pipeline string, `filesrc location=notes.mp4` was read as
+`location=no` followed by `tes.mp4`, and `1080p.mp4` as `1080` followed by
+`p.mp4`. The element then failed on the leftover with a parse error, as did
+`yesterday.ts` and `true-story.mkv`, and `parallax-launch` inherited it. A
+bool, an integer or a float is now one only when the value ends with it (at
+whitespace, `!` or the end of the string). Anything else is a bare string.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
