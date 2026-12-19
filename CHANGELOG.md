@@ -146,6 +146,21 @@ RTCP never arrives, which `RtspUnknownRtcpSsrc::Drop` can cause.
 **Breaking:** `RtspStats` has a new public field, `frames_unanchored`. A
 struct literal must name it, or end in `..Default::default()`.
 
+### Fixed: an HTTP range answer is checked against the request, and a short answer is continued (#579)
+
+`HttpSrc` and `HttpCacheSrc` took a 206 as the bytes from the position they
+asked for, without reading where its `Content-Range` starts. They also took
+a body that ended short of the stated total for the end of the resource.
+HTTP lets a server answer a different or a shorter range, and then the
+stream was shifted or cut short without a word, and the cache recorded the
+wrong bytes at the requested offset. A 206 that starts somewhere else is
+now refused with an error (the `bytes` unit read in any case). A body that
+ends short of the total, or whose connection drops after bringing
+something, is continued with a request from where it stopped. The answer
+must state the same total: a resource that changed size while it was read
+is an error, not two versions joined. An answer that brings nothing at all
+is an error, not a loop.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

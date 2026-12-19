@@ -131,11 +131,17 @@ pub(crate) struct HttpStream {
     pub(crate) total_len: Option<u64>,
     /// Stream offset of the next byte `read` returns.
     position: u64,
+    /// Where the response being read began: a body that ends short of the
+    /// total with nothing past here is not worth asking again.
+    opened_at: u64,
     state: StreamState,
     /// The rest of a body chunk larger than the caller asked for.
     leftover: Bytes,
     /// When the body last went quiet, for the inactivity limit.
     quiet_since: Option<Instant>,
+    /// The total of the response being continued: the next one must state
+    /// the same, or its bytes are another version of the resource.
+    continuing: Option<u64>,
 }
 
 impl HttpStream {
@@ -155,6 +161,8 @@ impl HttpStream {
             seekable: false,
             total_len: None,
             position: 0,
+            opened_at: 0,
+            continuing: None,
             state: StreamState::Idle,
             leftover: Bytes::new(),
             quiet_since: None,
@@ -193,7 +201,12 @@ impl HttpStream {
 
     /// Take a response's headers as the answer to "what is this resource",
     /// and its body as the bytes from `position`.
+    ///
+    /// A response refused leaves the stream as it was, `continuing`
+    /// included, so a read after the error is refused again rather than
+    /// joining what the refusal kept out (#579, review 1022).
     fn accept(&mut self, response: HttpResponse) -> Result<()> {
+        let continuing = self.continuing;
         let status = response.status();
         self.status_code = Some(status);
         // After a real seek a 200 means the server ignored the Range and is
@@ -207,18 +220,52 @@ impl HttpStream {
             )));
         }
 
+        // A 206 says which bytes it carries, and HTTP lets a server choose
+        // other ones than were asked for (#579). Taken for the bytes from
+        // `position`, a different start shifts the stream, and the cache
+        // records them at the wrong offset.
+        if status == 206
+            && let Some(start) = response
+                .header("content-range")
+                .and_then(parse_content_range_start)
+            && start != self.position
+        {
+            self.state = StreamState::Idle;
+            return Err(Error::Element(format!(
+                "HTTP server answered a request for byte {} with the bytes from {start}",
+                self.position
+            )));
+        }
+
         let accept_ranges = response
             .header("accept-ranges")
             .is_some_and(|v| v.contains("bytes"));
-        self.seekable = status == 206 || accept_ranges;
-        self.total_len = if status == 206 {
+        let total_len = if status == 206 {
             response
                 .header("content-range")
                 .and_then(parse_content_range_total)
         } else {
             response.content_length()
         };
+        // The rest of a response must be the rest of the same resource: a
+        // total that changed is a new version, and its bytes would be
+        // joined to the old one's without a seam (#579, before review).
+        if let Some(expected) = continuing
+            && total_len != Some(expected)
+        {
+            self.state = StreamState::Idle;
+            return Err(Error::Element(format!(
+                "HTTP error: {} changed size while it was read ({expected} bytes, now {}); \
+                 the parts would not fit together",
+                redact(&self.url),
+                total_len.map_or_else(|| "unknown".to_string(), |total| total.to_string())
+            )));
+        }
+        self.seekable = status == 206 || accept_ranges;
+        self.total_len = total_len;
+        self.continuing = None;
         self.state = StreamState::Open(response);
+        self.opened_at = self.position;
         self.quiet_since = None;
         Ok(())
     }
@@ -230,6 +277,7 @@ impl HttpStream {
         self.state = StreamState::Idle;
         self.leftover = Bytes::new();
         self.quiet_since = None;
+        self.continuing = None;
         self.position = offset;
     }
 
@@ -281,15 +329,70 @@ impl HttpStream {
                 StreamState::Open(response) => match response.chunk_within(POLL_SLICE).await {
                     Err(e) => {
                         self.state = StreamState::Idle;
+                        // A connection dropped mid-body is an error from
+                        // the client, not an end (#579, before review).
+                        if let Some(total) = self.resumable() {
+                            // At warn: should the rest be refused, this is
+                            // where the cause is (review 1022).
+                            tracing::warn!(
+                                "http: {} broke off a response at byte {} of {total} ({e}); \
+                                 asking for the rest",
+                                redact(&self.url),
+                                self.position
+                            );
+                            self.continuing = Some(total);
+                            continue;
+                        }
                         return Err(e);
                     }
                     Ok(None) => return self.still_quiet(),
-                    Ok(Some(BodyChunk::End)) => self.state = StreamState::Ended,
+                    Ok(Some(BodyChunk::End)) => self.body_ended()?,
                     Ok(Some(BodyChunk::Data(bytes))) => {
                         self.quiet_since = None;
                         self.leftover = bytes;
                     }
                 },
+            }
+        }
+    }
+
+    /// Where a response that stopped short is worth continuing: it brought
+    /// something, and the resource's stated total is not reached. Each
+    /// continuation must make progress, so they end.
+    fn resumable(&self) -> Option<u64> {
+        self.total_len
+            .filter(|&total| self.position < total && self.position > self.opened_at)
+    }
+
+    /// The body ended. At the stated total, so did the resource. Short of it
+    /// is a server that answered a shorter range than was asked for (HTTP
+    /// allows that) or delimited the body by closing early (#579): the rest
+    /// is asked for from where this one stopped, as it is after a dropped
+    /// connection ([`read`](Self::read)). A response that brought nothing at
+    /// all is not asked again; that is an error.
+    fn body_ended(&mut self) -> Result<()> {
+        if let Some(total) = self.resumable() {
+            tracing::debug!(
+                "http: {} ended a response at byte {} of {total}; asking for the rest",
+                redact(&self.url),
+                self.position
+            );
+            self.state = StreamState::Idle;
+            self.continuing = Some(total);
+            return Ok(());
+        }
+        match self.total_len {
+            Some(total) if self.position < total => {
+                self.state = StreamState::Idle;
+                Err(Error::Element(format!(
+                    "HTTP error: {} ended the resource at byte {} of {total}",
+                    redact(&self.url),
+                    self.position
+                )))
+            }
+            _ => {
+                self.state = StreamState::Ended;
+                Ok(())
             }
         }
     }
@@ -315,6 +418,16 @@ impl HttpStream {
 /// `"bytes 100-199/1000"` → `Some(1000)`; `"bytes 0-99/*"` → `None`.
 pub(crate) fn parse_content_range_total(value: &str) -> Option<u64> {
     value.rsplit_once('/')?.1.trim().parse().ok()
+}
+
+/// `"bytes 100-199/1000"` → `Some(100)`; `"bytes */1000"` → `None`. The
+/// unit is case-insensitive (RFC 9110 § 14.1).
+pub(crate) fn parse_content_range_start(value: &str) -> Option<u64> {
+    let (unit, range) = value.trim().split_at_checked(5)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    range.trim_start().split_once('-')?.0.trim().parse().ok()
 }
 
 /// Resolve a byte seek against a stream: the target offset, or the answer to
@@ -843,6 +956,9 @@ pub(crate) mod testserver {
         /// Send this much of the body, then go silent with the connection
         /// held open.
         pub(crate) stall_after: Option<usize>,
+        /// State the whole body's length, send this much of it, then hang
+        /// up: a connection dropped mid-body.
+        pub(crate) drop_after: Option<usize>,
         /// More of the body, sent after `body` a piece at a time as this
         /// hands it over, until it answers `None`; the body is then
         /// delimited by closing the connection. A resource still being
@@ -862,6 +978,7 @@ pub(crate) mod testserver {
                 body: body.into(),
                 length: true,
                 stall_after: None,
+                drop_after: None,
                 more: None,
             }
         }
@@ -885,6 +1002,13 @@ pub(crate) mod testserver {
         )]
         pub(crate) fn stalling_after(mut self, sent: usize) -> Self {
             self.stall_after = Some(sent);
+            self
+        }
+
+        /// Hang up after `sent` bytes of a body whose whole length was
+        /// stated ([`Response::drop_after`]).
+        pub(crate) fn dropping_after(mut self, sent: usize) -> Self {
+            self.drop_after = Some(sent);
             self
         }
 
@@ -1057,6 +1181,14 @@ pub(crate) mod testserver {
                 return;
             }
 
+            if let Some(sent) = answer.drop_after {
+                response.extend_from_slice(&answer.body[..sent.min(answer.body.len())]);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+
             response.extend_from_slice(&answer.body);
             if stream.write_all(&response).is_err() {
                 return;
@@ -1082,7 +1214,7 @@ pub(crate) mod testserver {
 
 #[cfg(test)]
 mod tests {
-    use super::testserver::{ServerOpts, TestServer, serve};
+    use super::testserver::{Response, ServerOpts, TestServer, serve, serve_with};
     use super::*;
 
     fn body_of(len: usize) -> Vec<u8> {
@@ -1440,6 +1572,137 @@ mod tests {
         );
     }
 
+    /// A server may answer a range request with fewer bytes than were asked
+    /// for (#579). The stream asks for the rest from where each answer
+    /// stopped; it used to take the first short answer for the end of the
+    /// resource. An answer with nothing in it is an error, not a loop.
+    #[tokio::test]
+    async fn a_shorter_range_than_asked_for_is_continued() {
+        let body = body_of(300);
+        let served = body.clone();
+        // At most 100 bytes an answer, and nothing past byte 200, while
+        // every answer claims 300.
+        let server = serve_with(move |request| {
+            let start = request.range_start.unwrap_or(0).min(200) as usize;
+            let part = served[start..(start + 100).min(200)].to_vec();
+            let end = (start + part.len()).saturating_sub(1);
+            Response::status(206, part).header("Content-Range", format!("bytes {start}-{end}/300"))
+        });
+        let mut src = open(&server).await;
+        let mut out = Vec::new();
+        let err = loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await {
+                Ok(ProduceResult::OwnBuffer(buffer)) => out.extend_from_slice(buffer.as_bytes()),
+                Ok(ProduceResult::WouldBlock) => tokio::task::yield_now().await,
+                Ok(other) => panic!("unexpected {other:?} after {} bytes", out.len()),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(out, body[..200], "both answers read, in order");
+        assert!(err.to_string().contains("byte 200 of 300"), "{err}");
+        assert_eq!(server.requests(), 3);
+    }
+
+    /// A connection dropped mid-body is continued from where it broke off
+    /// (#579, before review): the client reports it as an error, not an
+    /// end, and the run used to end with it.
+    #[tokio::test]
+    async fn a_dropped_connection_is_continued() {
+        let body = body_of(300);
+        let served = body.clone();
+        let server = serve_with(move |request| {
+            let start = request.range_start.unwrap_or(0) as usize;
+            let answer = Response::status(206, served[start..].to_vec())
+                .header("Content-Range", format!("bytes {start}-299/300"));
+            if start == 0 {
+                answer.dropping_after(120)
+            } else {
+                answer
+            }
+        });
+        let mut src = open(&server).await;
+        let mut out = Vec::new();
+        loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await.expect("continued, not ended") {
+                ProduceResult::OwnBuffer(buffer) => out.extend_from_slice(buffer.as_bytes()),
+                ProduceResult::WouldBlock => tokio::task::yield_now().await,
+                ProduceResult::Eos => break,
+                other => panic!("unexpected {other:?} after {} bytes", out.len()),
+            }
+        }
+        assert_eq!(out, body);
+        assert_eq!(server.requests(), 2);
+    }
+
+    /// The rest of a response must come from the same resource (#579,
+    /// before review): a total that changed is another version, and its
+    /// bytes would have been joined to the first one's.
+    #[tokio::test]
+    async fn a_resource_that_changes_size_is_not_joined() {
+        let body = body_of(400);
+        let served = body.clone();
+        let server = serve_with(move |request| {
+            let start = request.range_start.unwrap_or(0) as usize;
+            if start == 0 {
+                // A shorter range than asked for, of a 300-byte resource.
+                Response::status(206, served[..100].to_vec())
+                    .header("Content-Range", "bytes 0-99/300")
+            } else {
+                Response::status(206, served[start..].to_vec())
+                    .header("Content-Range", format!("bytes {start}-399/400"))
+            }
+        });
+        let mut src = open(&server).await;
+        let mut out = Vec::new();
+        let err = loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await {
+                Ok(ProduceResult::OwnBuffer(buffer)) => out.extend_from_slice(buffer.as_bytes()),
+                Ok(ProduceResult::WouldBlock) => tokio::task::yield_now().await,
+                Ok(other) => panic!("unexpected {other:?} after {} bytes", out.len()),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(out, body[..100]);
+        assert!(err.to_string().contains("changed size"), "{err}");
+        // Read again, the new version is refused again (review 1022): the
+        // refusal took `continuing` and kept the new total, so the retry
+        // joined its bytes on.
+        let mut ctx = ProduceContext::without_buffer();
+        match src.produce(&mut ctx).await {
+            Err(again) => assert!(again.to_string().contains("changed size"), "{again}"),
+            Ok(other) => panic!("the retry was accepted: {other:?}"),
+        }
+    }
+
+    /// A 206 whose bytes start somewhere other than where they were asked
+    /// for is refused (#579). Taken as asked, the stream was shifted.
+    #[tokio::test]
+    async fn a_range_that_starts_elsewhere_is_refused() {
+        let body = body_of(300);
+        let served = body.clone();
+        // Always the whole resource, as a 206.
+        let server = serve_with(move |_| {
+            Response::status(206, served.clone()).header("Content-Range", "bytes 0-299/300")
+        });
+        let mut src = open(&server).await;
+        assert!(matches!(
+            seek(&mut src, SeekEvent::new_bytes(100)),
+            EventResult::Handled { .. }
+        ));
+        let err = loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await {
+                Ok(ProduceResult::WouldBlock) => continue,
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => break e,
+            }
+        };
+        assert!(err.to_string().contains("bytes from 0"), "{err}");
+    }
+
     /// A 404 page must never stream as data. The blocking client this
     /// replaced made that its default; here it is `HttpRequest::send`'s.
     #[tokio::test]
@@ -1484,6 +1747,11 @@ mod tests {
         assert_eq!(parse_content_range_total("bytes 0-0/1"), Some(1));
         assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
         assert_eq!(parse_content_range_total("garbage"), None);
+        assert_eq!(parse_content_range_start("bytes 100-199/1000"), Some(100));
+        assert_eq!(parse_content_range_start("Bytes 100-199/1000"), Some(100));
+        assert_eq!(parse_content_range_start("bytes 0-0/1"), Some(0));
+        assert_eq!(parse_content_range_start("bytes */1000"), None);
+        assert_eq!(parse_content_range_start("garbage"), None);
     }
 
     /// A name is built from characters, and without the query: the old
