@@ -184,6 +184,46 @@ where
     Ok(DriveOutcome::Drained)
 }
 
+/// How many frames the pool holds: the codec's references, plus what the
+/// pipeline may hold.
+///
+/// When the frames themselves travel (a dma-buf link), the pipeline holds
+/// as many as the executor's budget says the graph downstream can, the same
+/// count every other output arena follows (#575). A fixed six ran out
+/// before a 16-deep link filled, so the decoder never felt back-pressure,
+/// its input queue reached `MAX_PENDING_INPUT`, and the run ended. With a
+/// readback copy a frame is back in the pool once copied, and six covers
+/// the decoder's own lag.
+///
+/// Not clamped by memory as an arena is (#575, before review). An arena
+/// that runs out sheds a buffer; a decoder whose pool runs out cannot
+/// decline its input, and the run ends, so a pool smaller than the graph
+/// downstream is the failure this exists to remove. An 8K NV12 frame is
+/// 50 MB: the arenas' 512 MiB ceiling affords ten, fewer than a default
+/// link holds. Past that ceiling the cost is said once
+/// ([`pool_size_warning`]): a smaller `channel_capacity` lowers it.
+fn pool_size(references: usize, frames_travel: bool, budget: Option<OutputBudget>) -> usize {
+    let pipeline = match budget {
+        Some(budget) if frames_travel => budget.slots().max(PIPELINE_FRAMES),
+        _ => PIPELINE_FRAMES,
+    };
+    references + pipeline
+}
+
+/// What to say about a pool of `frames` frames of `frame_bytes`, when it
+/// costs more than an output arena may.
+fn pool_size_warning(frames: usize, frame_bytes: usize) -> Option<String> {
+    let bytes = frames.saturating_mul(frame_bytes);
+    (bytes > crate::memory::defaults::MAX_OUTPUT_ARENA_BYTES).then(|| {
+        format!(
+            "vaapidec: {frames} surfaces of {} MiB ({} MiB) are reserved, as many as the \
+             graph downstream can hold; a smaller channel_capacity lowers that",
+            frame_bytes >> 20,
+            bytes >> 20
+        )
+    })
+}
+
 /// A hardware video decoder, whatever codec it was built for.
 pub struct VaapiDecoder {
     decoder: Box<dyn StatelessVideoDecoder<Handle = Handle>>,
@@ -191,6 +231,10 @@ pub struct VaapiDecoder {
     pool: VaFramePool,
     /// Output arena for the readback copy.
     output: OutputArena,
+    /// What the executor said the graph downstream can hold. The readback
+    /// arena follows it, and so does the frame pool when the frames
+    /// themselves travel (dma-buf, #575).
+    budget: Option<OutputBudget>,
     /// Input metadata awaiting the frame it becomes, oldest first.
     pending_meta: InFlight,
     /// Frames the decoder has finished but we have not emitted yet.
@@ -379,6 +423,7 @@ impl VaapiDecoder {
             ten_bit: codec == Codec::Vp9 && display.decodes_ten_bit(codec),
             last_shape: None,
             negotiated: None,
+            budget: None,
             clip: SegmentClip::default(),
             frames_out: 0,
         })
@@ -412,7 +457,17 @@ impl VaapiDecoder {
             self.pool.reset(coded, visible, format);
             self.output.reset();
         }
-        self.pool.reserve(info.min_num_frames + PIPELINE_FRAMES)
+        let frame_bytes =
+            coded.width as usize * coded.height as usize * 3 / 2 * format.bytes_per_sample();
+        let frames = pool_size(
+            info.min_num_frames,
+            self.negotiated == Some(crate::memory::MemoryType::DmaBuf),
+            self.budget,
+        );
+        if let Some(warning) = pool_size_warning(frames, frame_bytes) {
+            tracing::warn!("{warning}");
+        }
+        self.pool.reserve(frames)
     }
 
     /// Drain everything the decoder has finished into `ready`.
@@ -710,6 +765,7 @@ impl Transform for VaapiDecoder {
 
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.output.set_budget(budget);
+        self.budget = Some(budget);
     }
 
     fn set_negotiated_memory(&mut self, memory: crate::memory::MemoryType) {
@@ -875,6 +931,34 @@ impl std::fmt::Debug for VaapiDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames that travel downstream are reserved by the executor's budget
+    /// (#575). The pool was references + 6 whatever the graph could hold:
+    /// at the default link capacity a VP9 pool ran dry before the link
+    /// filled, and the run ended on a full input queue.
+    #[test]
+    fn a_pool_of_travelling_frames_follows_the_budget() {
+        let budget = OutputBudget::new(16, 3);
+        let nv12_1080p = 1920 * 1088 * 3 / 2;
+        assert_eq!(pool_size(8, true, Some(budget)), 8 + 19);
+        // Copied out: six cover the decoder's lag, whatever the graph holds.
+        assert_eq!(pool_size(8, false, Some(budget)), 8 + PIPELINE_FRAMES);
+        // No budget yet, or a small one: never below six.
+        assert_eq!(pool_size(8, true, None), 8 + PIPELINE_FRAMES);
+        assert_eq!(
+            pool_size(8, true, Some(OutputBudget::new(1, 1))),
+            8 + PIPELINE_FRAMES
+        );
+        // Not clamped by memory (before review): an 8K pool at the default
+        // link depth is what the graph can hold, though the arenas' ceiling
+        // affords ten such frames. Short, the decoder could not decline its
+        // input and the run ended. The cost is said instead.
+        let nv12_8k = 7680 * 4320 * 3 / 2;
+        let budget = OutputBudget::new(22, 4);
+        assert_eq!(pool_size(12, true, Some(budget)), 12 + 26);
+        assert!(pool_size_warning(38, nv12_8k).is_some());
+        assert!(pool_size_warning(27, nv12_1080p).is_none());
+    }
 
     /// An access unit of `len` bytes, PTS `pts`.
     fn au(arena: &crate::memory::SharedArena, len: usize, pts: u64) -> PendingAu {

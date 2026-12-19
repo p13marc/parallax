@@ -412,6 +412,21 @@ its input ended the run. A frame flagged as an error, or too short for its
 layout, is now dropped with a warning. The dma-buf path does not see
 `bytesused` yet (#663).
 
+### Fixed: the VA-API frame pool follows the output budget when its frames travel (#575)
+
+On a dma-buf link the decoded surfaces ride the pipeline, but the pool held
+the codec's references plus a fixed six. At the default link capacity a VP9
+pool (8 references) ran out before the link filled, so the decoder never
+felt back-pressure. Its input queue then reached its bound, and the run
+ended with "the frame pool … is too small". When the frames travel, the
+pool now reserves the references plus what the executor's budget says the
+graph holds, never fewer than six. It is not clamped by memory as an arena
+is: an arena that runs out sheds a buffer, but a decoder cannot decline
+its input, so a pool smaller than the graph ends the run (an 8K frame is
+50 MB, and the arenas' 512 MiB ceiling affords ten). A pool past that
+ceiling is reported in a warning; a smaller `channel_capacity` lowers it.
+With a readback copy it stays at six.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

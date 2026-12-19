@@ -125,6 +125,57 @@ fn vp9_decodes_the_whole_fixture_on_hardware() {
     assert_eq!(pts[0], 0);
 }
 
+/// On a dma-buf link the decoded surfaces travel, and the pool follows the
+/// executor's budget (#575). It held the references plus six whatever the
+/// graph could hold, so a link of 16 ran it dry: the decoder stalled with
+/// frames to emit and nowhere to put them, its input queue filled, and the
+/// run ended with "the frame pool … is too small".
+#[test]
+fn travelling_frames_are_reserved_by_the_budget() {
+    use parallax::memory::{MemoryType, OutputBudget};
+
+    let Some(mut dec) = vp9_hw() else { return };
+    dec.set_negotiated_memory(MemoryType::DmaBuf);
+    let budget = OutputBudget::new(16, 3);
+    dec.set_output_budget(budget);
+
+    // What a full link and its margin hold: the newest `budget.slots()`.
+    let mut held = std::collections::VecDeque::new();
+    let mut emitted = 0;
+    let mut hold = |out: parallax::buffer::Buffer| {
+        emitted += 1;
+        held.push_back(out);
+        if held.len() > budget.slots() {
+            held.pop_front();
+        }
+    };
+    for _ in 0..3 {
+        let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
+            .expect("fixture parses")
+            .video_only();
+        loop {
+            match demux.produce().expect("demux") {
+                DemuxerProduce::Routed(routed) => {
+                    for (_, buf) in routed {
+                        let out = dec
+                            .transform(buf)
+                            .expect("a frame pool as deep as the graph");
+                        if let Some(out) = out.into_single() {
+                            hold(out);
+                        }
+                    }
+                }
+                DemuxerProduce::Eos => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    for out in dec.flush().expect("flush") {
+        hold(out);
+    }
+    assert_eq!(emitted, 30, "every frame of three passes");
+}
+
 /// The frame is not merely the right size — it is the right *picture*.
 ///
 /// VP9 decoding is normative: the spec's integer transforms leave no room
