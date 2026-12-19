@@ -94,11 +94,13 @@ impl UdpMulticastSrc {
     }
 
     /// How long one `produce` waits for a datagram before answering
-    /// `WouldBlock` (100 ms by default).
-    /// `stop()` and `abort()` take effect within it.
+    /// `WouldBlock`: 100 ms by default, and never longer, so `stop()` and
+    /// `abort()` take effect within it. A longer `timeout` is capped at
+    /// 100 ms (#640: it used to be the wait, and so how long `stop()`
+    /// could take).
     pub fn with_timeout(self, timeout: Duration) -> Result<Self> {
         self.socket
-            .set_read_timeout(Some(recv::wait_for(Some(timeout))))?;
+            .set_read_timeout(Some(recv::slice_for(timeout)))?;
         Ok(self)
     }
 
@@ -399,22 +401,25 @@ mod tests {
 
         // Start receiver in a thread
         let receiver = thread::spawn(move || -> Result<Vec<u8>> {
-            let mut src = UdpMulticastSrc::new(multicast_addr, port)?
-                .with_timeout(Duration::from_millis(500))?;
+            let mut src = UdpMulticastSrc::new(multicast_addr, port)?;
 
             // Create arena for buffer allocation
             let arena = SharedArena::new(65535, 4).unwrap();
-            let slot = arena.acquire().unwrap();
-            let mut ctx = ProduceContext::new(slot);
 
-            // Wait for data
-            match src.produce(&mut ctx)? {
-                ProduceResult::Produced(n) => {
-                    let buffer = ctx.finalize(n);
-                    Ok(buffer.as_bytes().to_vec())
+            // Wait for data, one poll per `produce`, for half a second.
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                // The slot a `WouldBlock` dropped is free again only once
+                // reclaimed (`acquire` does not reclaim): without this, the
+                // fifth poll finds all four slots taken.
+                arena.reclaim();
+                let slot = arena.acquire().unwrap();
+                let mut ctx = ProduceContext::new(slot);
+                if let ProduceResult::Produced(n) = src.produce(&mut ctx)? {
+                    return Ok(ctx.finalize(n).as_bytes().to_vec());
                 }
-                _ => Ok(vec![]),
             }
+            Ok(vec![])
         });
 
         // Give receiver time to join multicast group
@@ -432,6 +437,19 @@ mod tests {
             assert_eq!(received, b"Hello Multicast");
         }
 
+        Ok(())
+    }
+
+    /// A long timeout no longer makes one `produce` wait that long: the wait
+    /// is capped at the poll, so `stop()` reaches an idle source (#640).
+    #[test]
+    fn an_idle_multicastsrc_with_a_long_timeout_comes_back() -> Result<()> {
+        let mut src =
+            UdpMulticastSrc::new("239.255.0.1", 0)?.with_timeout(Duration::from_secs(30))?;
+        let started = std::time::Instant::now();
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(src.produce(&mut ctx)?, ProduceResult::WouldBlock));
+        assert!(started.elapsed() < Duration::from_secs(1));
         Ok(())
     }
 

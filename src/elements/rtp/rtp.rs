@@ -110,7 +110,6 @@ pub struct RtpSrc {
     socket: UdpSocket,
     buffer_size: usize,
     sequence: u64,
-    read_timeout: Option<Duration>,
     last_sender: Option<SocketAddr>,
 
     // RTP configuration
@@ -130,8 +129,13 @@ pub struct RtpSrc {
 pub struct RtpSrcStats {
     /// Total packets received.
     pub packets_received: u64,
-    /// Packets dropped due to parse errors.
+    /// Datagrams dropped because they did not parse as RTP.
     pub packets_dropped: u64,
+    /// RTP packets lost because no output slot was free, like any other RTP
+    /// loss. `AsyncRtpSrc` only: `RtpSrc` reads nothing while every slot is
+    /// held, and the datagrams wait in the socket (#655: they used to be
+    /// counted in `packets_dropped`).
+    pub packets_no_slot: u64,
     /// Packets filtered out (wrong PT or SSRC).
     pub packets_filtered: u64,
     /// Total bytes received (payload only).
@@ -155,7 +159,6 @@ impl RtpSrc {
             socket,
             buffer_size: MAX_RTP_PACKET_SIZE,
             sequence: 0,
-            read_timeout: None,
             last_sender: None,
             payload_type: None,
             ssrc_filter: None,
@@ -197,12 +200,13 @@ impl RtpSrc {
     }
 
     /// How long one `produce` waits for a packet before answering
-    /// `WouldBlock` (100 ms by default).
-    /// `stop()` and `abort()` take effect within it.
-    pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
+    /// `WouldBlock`: 100 ms by default, and never longer, so `stop()` and
+    /// `abort()` take effect within it. A longer `timeout` is capped at
+    /// 100 ms (#640: it used to be the wait, and so how long `stop()`
+    /// could take).
+    pub fn with_read_timeout(self, timeout: Duration) -> Result<Self> {
         self.socket
-            .set_read_timeout(Some(recv::wait_for(Some(timeout))))?;
-        self.read_timeout = Some(timeout);
+            .set_read_timeout(Some(recv::slice_for(timeout)))?;
         Ok(self)
     }
 
@@ -245,6 +249,7 @@ impl RtpSrc {
     fn accept_packet(&mut self, data: &[u8]) -> Option<(RtpMeta, std::ops::Range<usize>)> {
         let Some((meta, payload)) = rtp_header(data) else {
             self.stats.packets_dropped += 1;
+            warn_not_rtp(&self.name, self.stats.packets_dropped, "malformed header");
             return None;
         };
         if self.payload_type.is_some_and(|pt| meta.pt != pt)
@@ -530,6 +535,16 @@ impl Sink for RtpSink {
     }
 }
 
+/// Warn of a datagram that is not RTP, at a falling rate: the first, the
+/// second, the fourth… of them. `count` is the datagrams that were not RTP
+/// (`packets_dropped`) and nothing else, so which of them warn depends on
+/// them alone (#655).
+fn warn_not_rtp(name: &str, count: u64, why: impl std::fmt::Display) {
+    if count.is_power_of_two() {
+        tracing::warn!("{name}: dropping a datagram that is not RTP ({why}, {count} dropped)");
+    }
+}
+
 // ============================================================================
 // Async variants
 // ============================================================================
@@ -617,8 +632,9 @@ impl AsyncRtpSrc {
     /// Receive an RTP packet asynchronously.
     ///
     /// `Ok(None)` is a datagram that gave no buffer: filtered out by payload
-    /// type or SSRC, not RTP at all, or with no output slot free. Each is
-    /// counted in [`stats`](Self::stats); none ends the stream (#561).
+    /// type or SSRC (`packets_filtered`), not RTP at all (`packets_dropped`),
+    /// or with no output slot free (`packets_no_slot`), each counted in
+    /// [`stats`](Self::stats). None ends the stream (#561).
     pub async fn recv(&mut self) -> Result<Option<Buffer>> {
         let mut recv_buf = vec![0u8; self.buffer_size];
 
@@ -632,13 +648,7 @@ impl AsyncRtpSrc {
             Ok(p) => p,
             Err(e) => {
                 self.stats.packets_dropped += 1;
-                if self.stats.packets_dropped.is_power_of_two() {
-                    tracing::warn!(
-                        "{}: dropping a datagram that is not RTP ({e}, {} dropped)",
-                        self.name,
-                        self.stats.packets_dropped
-                    );
-                }
+                warn_not_rtp(&self.name, self.stats.packets_dropped, e);
                 return Ok(None);
             }
         };
@@ -680,7 +690,7 @@ impl AsyncRtpSrc {
         // `None` here means no output slot was free — the datagram is lost, the
         // same as any other RTP loss, and the stream recovers. Dying would not.
         let Some(mut slot) = self.output.try_acquire(payload_len, "asyncrtpsrc")? else {
-            self.stats.packets_dropped += 1;
+            self.stats.packets_no_slot += 1;
             return Ok(None);
         };
         slot.data_mut()[..payload_len].copy_from_slice(payload.as_ref());
@@ -899,11 +909,16 @@ mod tests {
         ARENA.get_or_init(|| SharedArena::new(MAX_RTP_PACKET_SIZE, 64).unwrap())
     }
 
+    /// Produce until a buffer comes: one `produce` waits at most the poll.
     fn produce_own_buffer(src: &mut RtpSrc) -> Buffer {
-        let mut ctx = ProduceContext::without_buffer();
-        match src.produce(&mut ctx).unwrap() {
-            ProduceResult::OwnBuffer(buffer) => buffer,
-            other => panic!("expected OwnBuffer, got {other:?}"),
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).unwrap() {
+                ProduceResult::OwnBuffer(buffer) => return buffer,
+                ProduceResult::WouldBlock if std::time::Instant::now() < deadline => {}
+                other => panic!("expected OwnBuffer, got {other:?}"),
+            }
         }
     }
 
@@ -944,10 +959,7 @@ mod tests {
     #[test]
     fn test_rtp_roundtrip() {
         // Create receiver
-        let mut src = RtpSrc::bind("127.0.0.1:0")
-            .unwrap()
-            .with_read_timeout(Duration::from_secs(2))
-            .unwrap();
+        let mut src = RtpSrc::bind("127.0.0.1:0").unwrap();
         let recv_addr = src.local_addr().unwrap();
 
         // Spawn sender thread
@@ -1039,19 +1051,21 @@ mod tests {
     /// which ends the run.
     #[test]
     fn a_corrupt_datagram_is_dropped_not_fatal() {
-        let mut src = RtpSrc::bind("127.0.0.1:0")
-            .unwrap()
-            .with_read_timeout(Duration::from_secs(2))
-            .unwrap();
+        let mut src = RtpSrc::bind("127.0.0.1:0").unwrap();
         let addr = src.local_addr().unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.send_to(&[0x80, 0x60], addr).unwrap();
 
-        let mut ctx = ProduceContext::without_buffer();
-        assert!(matches!(
-            src.produce(&mut ctx),
-            Ok(ProduceResult::WouldBlock)
-        ));
+        // Each `produce` waits 100 ms at most, so it may come back before
+        // the datagram has been read (review 1109): ask until it is.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while src.stats().packets_dropped == 0 && std::time::Instant::now() < deadline {
+            let mut ctx = ProduceContext::without_buffer();
+            assert!(matches!(
+                src.produce(&mut ctx),
+                Ok(ProduceResult::WouldBlock)
+            ));
+        }
         assert_eq!(src.stats().packets_dropped, 1);
 
         let mut sink = RtpSink::connect(addr).unwrap().with_payload_type(96);
@@ -1064,6 +1078,23 @@ mod tests {
     #[test]
     fn an_idle_rtpsrc_comes_back() {
         let mut src = RtpSrc::bind("127.0.0.1:0").unwrap();
+        let started = std::time::Instant::now();
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx),
+            Ok(ProduceResult::WouldBlock)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A long read timeout no longer makes one `produce` wait that long: the
+    /// wait is capped at the poll, so `stop()` reaches an idle source (#640).
+    #[test]
+    fn an_idle_rtpsrc_with_a_long_read_timeout_comes_back() {
+        let mut src = RtpSrc::bind("127.0.0.1:0")
+            .unwrap()
+            .with_read_timeout(Duration::from_secs(30))
+            .unwrap();
         let started = std::time::Instant::now();
         let mut ctx = ProduceContext::without_buffer();
         assert!(matches!(
@@ -1155,14 +1186,43 @@ mod tests {
         assert_eq!(next.unwrap().unwrap().unwrap().as_bytes(), b"after");
     }
 
+    /// A datagram lost because no output slot was free is not counted as a
+    /// datagram that is not RTP (#655). It was, so the count in the
+    /// not-RTP warning, and which of them warned, depended on it.
+    #[tokio::test]
+    async fn a_full_arena_is_not_counted_as_a_datagram_that_is_not_rtp() {
+        let mut src = AsyncRtpSrc::bind("127.0.0.1:0").await.unwrap();
+        src.output.set_slots(1);
+        let addr = src.local_addr().unwrap();
+        let mut sink = AsyncRtpSink::connect(addr).await.unwrap();
+        sink.send(make_buffer(b"a")).await.unwrap();
+        sink.send(make_buffer(b"b")).await.unwrap();
+
+        let held = tokio::time::timeout(Duration::from_secs(2), src.recv()).await;
+        let held = held.unwrap().unwrap().expect("the first packet");
+        let lost = tokio::time::timeout(Duration::from_secs(2), src.recv()).await;
+        assert!(lost.unwrap().unwrap().is_none());
+        assert_eq!(
+            src.stats().packets_dropped,
+            0,
+            "a full arena was counted as a datagram that is not RTP"
+        );
+        assert_eq!(src.stats().packets_no_slot, 1);
+
+        // With the slot back, a datagram that is not RTP is counted as that.
+        drop(held);
+        let garbage = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        garbage.send_to(&[0x80], addr).await.unwrap();
+        let dropped = tokio::time::timeout(Duration::from_secs(2), src.recv()).await;
+        assert!(dropped.unwrap().unwrap().is_none());
+        assert_eq!(src.stats().packets_dropped, 1);
+        assert_eq!(src.stats().packets_no_slot, 1);
+    }
+
     #[test]
     fn test_rtp_meta_preservation() {
         // Create receiver
-        let mut src = RtpSrc::bind("127.0.0.1:0")
-            .unwrap()
-            .with_clock_rate(90000)
-            .with_read_timeout(Duration::from_secs(2))
-            .unwrap();
+        let mut src = RtpSrc::bind("127.0.0.1:0").unwrap().with_clock_rate(90000);
         let recv_addr = src.local_addr().unwrap();
 
         let handle = thread::spawn(move || {

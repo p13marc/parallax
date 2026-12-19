@@ -37,7 +37,6 @@ pub struct UdpSrc {
     buffer_size: usize,
     bytes_read: u64,
     sequence: u64,
-    read_timeout: Option<Duration>,
     last_sender: Option<SocketAddr>,
     /// Arena for buffer allocation.
     output: OutputArena,
@@ -58,7 +57,6 @@ impl UdpSrc {
             buffer_size: 65535, // Max UDP datagram size
             bytes_read: 0,
             sequence: 0,
-            read_timeout: None,
             last_sender: None,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         })
@@ -88,12 +86,13 @@ impl UdpSrc {
     }
 
     /// How long one `produce` waits for a datagram before answering
-    /// `WouldBlock` (100 ms by default).
-    /// `stop()` and `abort()` take effect within it.
-    pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
+    /// `WouldBlock`: 100 ms by default, and never longer, so `stop()` and
+    /// `abort()` take effect within it. A longer `timeout` is capped at
+    /// 100 ms (#640: it used to be the wait, and so how long `stop()`
+    /// could take).
+    pub fn with_read_timeout(self, timeout: Duration) -> Result<Self> {
         self.socket
-            .set_read_timeout(Some(recv::wait_for(Some(timeout))))?;
-        self.read_timeout = Some(timeout);
+            .set_read_timeout(Some(recv::slice_for(timeout)))?;
         Ok(self)
     }
 

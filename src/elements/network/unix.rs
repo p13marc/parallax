@@ -57,7 +57,8 @@ pub struct UnixSrc {
     connected: bool,
     bytes_read: u64,
     sequence: u64,
-    read_timeout: Option<Duration>,
+    /// The heartbeat's timeout, measured across `produce` calls (#640).
+    silence: Option<recv::Silence>,
     cleanup_on_drop: bool,
     /// Where a read goes when the source was added without memory to write
     /// into: the read used to ask the context for a buffer it did not have,
@@ -82,7 +83,7 @@ impl UnixSrc {
             connected: false,
             bytes_read: 0,
             sequence: 0,
-            read_timeout: None,
+            silence: None,
             cleanup_on_drop: false,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         })
@@ -112,7 +113,7 @@ impl UnixSrc {
             connected: false,
             bytes_read: 0,
             sequence: 0,
-            read_timeout: None,
+            silence: None,
             cleanup_on_drop: true,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         })
@@ -131,14 +132,15 @@ impl UnixSrc {
     }
 
     /// Send an empty buffer flagged `TIMEOUT` whenever the peer sends
-    /// nothing for `timeout`: a heartbeat.
+    /// nothing for `timeout`, counted from the connection or the last
+    /// buffer: a heartbeat.
     ///
-    /// Without one the source waits for as long as the connection lasts,
-    /// 100 ms at a time, so `stop()` and
-    /// `abort()` reach it. With one, each wait is `timeout`, and so is the
-    /// time `stop()` can take.
+    /// Without one the source waits for as long as the connection lasts.
+    /// Either way it waits 100 ms at a time, so `stop()` and `abort()`
+    /// reach it within that, whatever the timeout (#640: each wait used to
+    /// be the whole timeout, and so was the time `stop()` could take).
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
-        self.read_timeout = Some(timeout);
+        self.silence = Some(recv::Silence::new(timeout));
         self
     }
 
@@ -155,13 +157,12 @@ impl UnixSrc {
     }
 
     /// Connect, or accept the one connection. `Ok(false)`: nobody has
-    /// connected within the wait. `accept()` used to block until somebody
-    /// did, out of reach of `stop()` (#572).
+    /// connected within one [`recv::RECV_POLL`]. `accept()` used to block
+    /// until somebody did, out of reach of `stop()` (#572).
     fn ensure_connected(&mut self) -> Result<bool> {
         if self.connected {
             return Ok(true);
         }
-        let wait = recv::wait_for(self.read_timeout);
         let stream = match &self.mode {
             UnixMode::Client(path) => UnixStream::connect(path)?,
             UnixMode::Server(_) => {
@@ -169,7 +170,7 @@ impl UnixSrc {
                     .listener
                     .as_ref()
                     .ok_or_else(|| Error::Element("unix listener is gone".into()))?;
-                if !recv::readable_within(listener, wait)? {
+                if !recv::readable_within(listener, recv::RECV_POLL)? {
                     return Ok(false);
                 }
                 match listener.accept() {
@@ -180,7 +181,10 @@ impl UnixSrc {
             }
         };
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(wait))?;
+        stream.set_read_timeout(Some(recv::RECV_POLL))?;
+        if let Some(silence) = &mut self.silence {
+            silence.restart();
+        }
         self.stream = Some(stream);
         self.connected = true;
         Ok(true)
@@ -196,30 +200,41 @@ impl Source for UnixSrc {
         if !self.ensure_connected()? {
             return Ok(ProduceResult::WouldBlock);
         }
-        let heartbeat = self.read_timeout.is_some();
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| Error::Element("not connected".into()))?;
 
-        if ctx.has_buffer() {
-            let output = ctx.output();
-            let len = output.len().min(self.buffer_size);
-            let n = match stream.read(&mut output[..len]) {
-                Ok(0) => return Ok(ProduceResult::Eos),
-                Ok(n) => n,
-                // Silent for the caller's timeout: an empty heartbeat.
-                Err(ref e)
-                    if heartbeat
-                        && e.kind() != std::io::ErrorKind::Interrupted
-                        && recv::nothing_yet(e) =>
-                {
-                    ctx.metadata_mut().flags = ctx.metadata().flags.insert(BufferFlags::TIMEOUT);
-                    0
+        // With a heartbeat, wait one slice of its timeout; a peer silent for
+        // all of it gets the empty heartbeat buffer.
+        let beat = match &self.silence {
+            Some(silence) if !recv::readable_within(&*stream, silence.slice())? => {
+                if !silence.expired() {
+                    return Ok(ProduceResult::WouldBlock);
                 }
-                Err(ref e) if recv::nothing_yet(e) => return Ok(ProduceResult::WouldBlock),
-                Err(e) => return Err(e.into()),
+                true
+            }
+            _ => false,
+        };
+
+        if ctx.has_buffer() {
+            let n = if beat {
+                ctx.metadata_mut().flags = ctx.metadata().flags.insert(BufferFlags::TIMEOUT);
+                0
+            } else {
+                let output = ctx.output();
+                let len = output.len().min(self.buffer_size);
+                match stream.read(&mut output[..len]) {
+                    Ok(0) => return Ok(ProduceResult::Eos),
+                    Ok(n) => n,
+                    Err(ref e) if recv::nothing_yet(e) => return Ok(ProduceResult::WouldBlock),
+                    Err(e) => return Err(e.into()),
+                }
             };
+            // Data or a heartbeat: the next heartbeat is a whole timeout away.
+            if let Some(silence) = &mut self.silence {
+                silence.restart();
+            }
             self.bytes_read += n as u64;
             ctx.set_sequence(self.sequence);
             self.sequence += 1;
@@ -230,20 +245,20 @@ impl Source for UnixSrc {
             return Ok(ProduceResult::WouldBlock);
         };
         let mut metadata = Metadata::from_sequence(self.sequence);
-        let n = match stream.read(&mut slot.data_mut()[..self.buffer_size]) {
-            Ok(0) => return Ok(ProduceResult::Eos),
-            Ok(n) => n,
-            Err(ref e)
-                if heartbeat
-                    && e.kind() != std::io::ErrorKind::Interrupted
-                    && recv::nothing_yet(e) =>
-            {
-                metadata.flags = metadata.flags.insert(BufferFlags::TIMEOUT);
-                0
+        let n = if beat {
+            metadata.flags = metadata.flags.insert(BufferFlags::TIMEOUT);
+            0
+        } else {
+            match stream.read(&mut slot.data_mut()[..self.buffer_size]) {
+                Ok(0) => return Ok(ProduceResult::Eos),
+                Ok(n) => n,
+                Err(ref e) if recv::nothing_yet(e) => return Ok(ProduceResult::WouldBlock),
+                Err(e) => return Err(e.into()),
             }
-            Err(ref e) if recv::nothing_yet(e) => return Ok(ProduceResult::WouldBlock),
-            Err(e) => return Err(e.into()),
         };
+        if let Some(silence) = &mut self.silence {
+            silence.restart();
+        }
         self.bytes_read += n as u64;
         self.sequence += 1;
         let handle = MemoryHandle::with_len(slot, n);
@@ -544,6 +559,62 @@ mod tests {
         let src = UnixSrc::listen(&socket_path)?.with_buffer_size(1024);
         assert_eq!(src.buffer_size, 1024);
 
+        Ok(())
+    }
+
+    /// Produce until a buffer comes, checking that no call waits longer than
+    /// the poll. Returns the buffer and when the call that gave it began.
+    fn next_buffer(src: &mut UnixSrc) -> (Buffer, std::time::Instant) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let call = std::time::Instant::now();
+            let mut ctx = ProduceContext::without_buffer();
+            let result = src.produce(&mut ctx).unwrap();
+            assert!(
+                call.elapsed() < Duration::from_millis(500),
+                "one produce waited {:?}",
+                call.elapsed()
+            );
+            match result {
+                ProduceResult::OwnBuffer(buffer) => return (buffer, call),
+                ProduceResult::WouldBlock => assert!(call < deadline, "nothing came"),
+                other => panic!("expected a buffer, got {other:?}"),
+            }
+        }
+    }
+
+    /// The heartbeat comes once the peer has been silent for the timeout,
+    /// and data pushes the next one back, while each `produce` comes back
+    /// within the poll (#640). The first call used to wait the whole
+    /// timeout, and so did `stop()`.
+    #[test]
+    fn the_heartbeat_comes_after_short_waits() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("heartbeat.sock");
+        let mut src = UnixSrc::listen(&path)?.with_read_timeout(Duration::from_secs(1));
+        let mut client = UnixStream::connect(&path)?;
+        let started = std::time::Instant::now();
+
+        let (beat, _) = next_buffer(&mut src);
+        assert!(beat.metadata().flags.is_timeout() && beat.is_empty());
+        let first = started.elapsed();
+        assert!(
+            first >= Duration::from_secs(1) && first < Duration::from_secs(3),
+            "the first heartbeat came after {first:?}"
+        );
+
+        client.write_all(b"data")?;
+        let (data, heard) = next_buffer(&mut src);
+        assert_eq!(data.as_bytes(), b"data");
+        assert!(!data.metadata().flags.is_timeout());
+
+        let (beat, _) = next_buffer(&mut src);
+        assert!(beat.metadata().flags.is_timeout() && beat.is_empty());
+        let next = heard.elapsed();
+        assert!(
+            next >= Duration::from_secs(1) && next < Duration::from_secs(3),
+            "the heartbeat after data came after {next:?}"
+        );
         Ok(())
     }
 

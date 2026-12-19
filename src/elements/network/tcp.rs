@@ -13,6 +13,7 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 /// Mode of operation for TCP source.
@@ -46,9 +47,12 @@ pub struct TcpSrc {
     mode: TcpMode,
     buffer_size: usize,
     connected: bool,
+    /// A client connect under way, carried across `produce` calls (#639).
+    connecting: Option<OwnedFd>,
     bytes_read: u64,
     sequence: u64,
-    read_timeout: Option<Duration>,
+    /// The caller's read timeout, measured across `produce` calls (#640).
+    silence: Option<recv::Silence>,
     /// Arena for buffer allocation.
     output: OutputArena,
 }
@@ -70,9 +74,10 @@ impl TcpSrc {
             mode: TcpMode::Client(addr),
             buffer_size: 64 * 1024, // 64KB default
             connected: false,
+            connecting: None,
             bytes_read: 0,
             sequence: 0,
-            read_timeout: None,
+            silence: None,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         })
     }
@@ -97,9 +102,10 @@ impl TcpSrc {
             mode: TcpMode::Server(addr),
             buffer_size: 64 * 1024,
             connected: false,
+            connecting: None,
             bytes_read: 0,
             sequence: 0,
-            read_timeout: None,
+            silence: None,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         })
     }
@@ -116,14 +122,15 @@ impl TcpSrc {
         self
     }
 
-    /// End the run when the peer sends nothing for `timeout`.
+    /// End the run when the peer sends nothing for `timeout`, counted from
+    /// the connection or the last data.
     ///
-    /// Without one the source waits for as long as the connection lasts,
-    /// 100 ms at a time, so `stop()` and
-    /// `abort()` reach it. With one, each wait is `timeout`, and so is the
-    /// time `stop()` can take.
+    /// Without one the source waits for as long as the connection lasts.
+    /// Either way it waits 100 ms at a time, so `stop()` and `abort()`
+    /// reach it within that, whatever the timeout (#640: each wait used to
+    /// be the whole timeout, and so was the time `stop()` could take).
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
-        self.read_timeout = Some(timeout);
+        self.silence = Some(recv::Silence::new(timeout));
         self
     }
 
@@ -145,22 +152,35 @@ impl TcpSrc {
         self.stream.as_ref().and_then(|s| s.peer_addr().ok())
     }
 
-    /// Connect, or accept the one connection. `Ok(false)`: nobody has
-    /// connected within the wait. `accept()` used to block until somebody
-    /// did, out of reach of `stop()` (#572).
+    /// Connect, or accept the one connection. `Ok(false)`: not connected
+    /// within one [`recv::RECV_POLL`], and the next call carries on. Out of
+    /// reach of `stop()`, `accept()` used to block until somebody connected
+    /// (#572), and `connect()` until the kernel gave up on its SYN retries
+    /// against a host that does not answer (#639).
     fn ensure_connected(&mut self) -> Result<bool> {
         if self.connected {
             return Ok(true);
         }
-        let wait = recv::wait_for(self.read_timeout);
         let stream = match &self.mode {
-            TcpMode::Client(addr) => TcpStream::connect(addr)?,
+            TcpMode::Client(addr) => {
+                // One handshake, kept across calls: a connect started afresh
+                // each call would fail a handshake slower than the poll.
+                let fd = match self.connecting.take() {
+                    Some(fd) => fd,
+                    None => recv::start_connect(addr)?,
+                };
+                if !recv::connected_within(&fd, recv::RECV_POLL)? {
+                    self.connecting = Some(fd);
+                    return Ok(false);
+                }
+                TcpStream::from(fd)
+            }
             TcpMode::Server(_) => {
                 let listener = self
                     .listener
                     .as_ref()
                     .ok_or_else(|| Error::Pipeline("TCP listener is gone".into()))?;
-                if !recv::readable_within(listener, wait)? {
+                if !recv::readable_within(listener, recv::RECV_POLL)? {
                     return Ok(false);
                 }
                 match listener.accept() {
@@ -172,25 +192,13 @@ impl TcpSrc {
             }
         };
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(wait))?;
+        stream.set_read_timeout(Some(recv::RECV_POLL))?;
+        if let Some(silence) = &mut self.silence {
+            silence.restart();
+        }
         self.stream = Some(stream);
         self.connected = true;
         Ok(true)
-    }
-}
-
-/// Nothing arrived within one wait of a `TcpSrc`. With no read timeout of
-/// its caller's, that is only a poll running out; with one, the peer has
-/// been silent for it, which ends the run (as the bare I/O error did before).
-fn tcp_silence(e: &std::io::Error, timeout: Option<Duration>, name: &str) -> Result<ProduceResult> {
-    match timeout {
-        Some(timeout) if e.kind() != std::io::ErrorKind::Interrupted => {
-            Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("{name}: nothing received for {timeout:?}"),
-            )))
-        }
-        _ => Ok(ProduceResult::WouldBlock),
     }
 }
 
@@ -203,12 +211,29 @@ impl crate::element::Source for TcpSrc {
         if !self.ensure_connected()? {
             return Ok(ProduceResult::WouldBlock);
         }
-        let timeout = self.read_timeout;
 
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| Error::Pipeline("TCP stream not connected".into()))?;
+
+        // With a read timeout, wait one slice of it; a peer silent for all
+        // of it ends the run.
+        if let Some(silence) = &self.silence
+            && !recv::readable_within(&*stream, silence.slice())?
+        {
+            if !silence.expired() {
+                return Ok(ProduceResult::WouldBlock);
+            }
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "{}: nothing received for {:?}",
+                    self.name,
+                    silence.timeout()
+                ),
+            )));
+        }
 
         // Check if context has a buffer
         if ctx.has_buffer() {
@@ -221,11 +246,14 @@ impl crate::element::Source for TcpSrc {
                 }
                 Ok(n) => {
                     self.bytes_read += n as u64;
+                    if let Some(silence) = &mut self.silence {
+                        silence.restart();
+                    }
                     ctx.set_sequence(self.sequence);
                     self.sequence += 1;
                     Ok(ProduceResult::Produced(n))
                 }
-                Err(ref e) if recv::nothing_yet(e) => tcp_silence(e, timeout, &self.name),
+                Err(ref e) if recv::nothing_yet(e) => Ok(ProduceResult::WouldBlock),
                 Err(e) => Err(Error::Io(e)),
             }
         } else {
@@ -243,6 +271,9 @@ impl crate::element::Source for TcpSrc {
                 }
                 Ok(n) => {
                     self.bytes_read += n as u64;
+                    if let Some(silence) = &mut self.silence {
+                        silence.restart();
+                    }
                     let seq = self.sequence;
                     self.sequence += 1;
 
@@ -250,7 +281,7 @@ impl crate::element::Source for TcpSrc {
                     let metadata = Metadata::from_sequence(seq);
                     Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
                 }
-                Err(ref e) if recv::nothing_yet(e) => tcp_silence(e, timeout, &self.name),
+                Err(ref e) if recv::nothing_yet(e) => Ok(ProduceResult::WouldBlock),
                 Err(e) => Err(Error::Io(e)),
             }
         }
@@ -793,6 +824,168 @@ mod tests {
             .unwrap()
             .with_name("my-tcp-source");
         assert_eq!(src.name(), "my-tcp-source");
+    }
+
+    /// With a read timeout, each `produce` still comes back within the poll,
+    /// and the run ends once the peer has been silent for the timeout (#640).
+    /// The first call used to wait the whole timeout, and so did `stop()`.
+    #[test]
+    fn a_read_timeout_ends_the_run_after_short_waits() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Connected (the listener queues it) and never sent anything.
+        let mut src = TcpSrc::connect(listener.local_addr().unwrap())
+            .unwrap()
+            .with_read_timeout(Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        loop {
+            let call = std::time::Instant::now();
+            let mut ctx = ProduceContext::without_buffer();
+            let result = src.produce(&mut ctx);
+            assert!(
+                call.elapsed() < Duration::from_millis(500),
+                "one produce waited {:?}",
+                call.elapsed()
+            );
+            match result {
+                Ok(ProduceResult::WouldBlock) => {
+                    assert!(started.elapsed() < Duration::from_secs(5), "never ended");
+                }
+                Err(Error::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+                    assert!(e.to_string().contains("nothing received for 1s"), "{e}");
+                    assert!(started.elapsed() >= Duration::from_secs(1));
+                    break;
+                }
+                other => panic!("expected WouldBlock, then the timeout; got {other:?}"),
+            }
+        }
+    }
+
+    /// A read timeout too long for a `timespec` waits, and does not fail the
+    /// run: the accept's wait used to refuse it with `EINVAL` (#640).
+    #[test]
+    fn a_read_timeout_of_duration_max_is_not_an_error() {
+        let mut src = TcpSrc::listen("127.0.0.1:0")
+            .unwrap()
+            .with_read_timeout(Duration::MAX);
+        let mut client = TcpStream::connect(src.local_addr().unwrap()).unwrap();
+        client.write_all(b"hi").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx) {
+                Ok(ProduceResult::OwnBuffer(buffer)) => {
+                    assert_eq!(buffer.as_bytes(), b"hi");
+                    break;
+                }
+                Ok(ProduceResult::WouldBlock) if std::time::Instant::now() < deadline => {}
+                other => panic!("expected the data, got {other:?}"),
+            }
+        }
+    }
+
+    /// A loopback listener that answers no new connection, and the
+    /// connections that make it so. A backlog of zero holds one connection;
+    /// with that one never accepted, Linux drops every further SYN, and a
+    /// client's connect waits out the kernel's SYN retries.
+    /// That is Linux's behaviour, not a promise: a kernel that queues more, or
+    /// answers otherwise, leaves the queue unfilled, and the test that asked is
+    /// skipped with a note rather than failed (review 1110).
+    fn a_listener_that_answers_no_one() -> Option<(TcpListener, Vec<TcpStream>)> {
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, listen, socket_with};
+        let fd = socket_with(
+            AddressFamily::INET,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        bind(&fd, &SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        listen(&fd, 0).unwrap();
+        let listener = TcpListener::from(fd);
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                Ok(stream) => queued.push(stream),
+                // The first timing out says only that the machine is slow.
+                Err(_) if !queued.is_empty() => return Some((listener, queued)),
+                Err(_) => {}
+            }
+        }
+        eprintln!("skipping: the listener's accept queue never filled on this kernel");
+        None
+    }
+
+    /// A connect that gets no answer is one handshake, carried on across
+    /// `produce` calls that each come back within the poll, and it completes
+    /// once the listener makes room (#639). `produce` used to block in
+    /// `TcpStream::connect` until the kernel gave up on its SYN retries.
+    #[test]
+    fn a_connect_that_gets_no_answer_is_kept_across_calls() {
+        let Some((listener, _queued)) = a_listener_that_answers_no_one() else {
+            return;
+        };
+        let mut src = TcpSrc::connect(listener.local_addr().unwrap()).unwrap();
+        let mut handshake = None;
+        for _ in 0..2 {
+            let call = std::time::Instant::now();
+            let mut ctx = ProduceContext::without_buffer();
+            assert!(matches!(
+                src.produce(&mut ctx),
+                Ok(ProduceResult::WouldBlock)
+            ));
+            assert!(call.elapsed() < Duration::from_secs(1));
+            // The handshake's own port, fixed when it started: a new socket
+            // could reuse the fd number, but a new connect takes a new port.
+            let local = rustix::net::getsockname(src.connecting.as_ref().expect("a handshake"))
+                .and_then(SocketAddr::try_from)
+                .unwrap();
+            assert_eq!(
+                *handshake.get_or_insert(local),
+                local,
+                "the connect restarted"
+            );
+        }
+
+        // Room in the accept queue: the next SYN retry gets through. Linux
+        // retries after 1 s, 3 s and 7 s, so the deadline covers three.
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {}
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !src.connected {
+            assert!(std::time::Instant::now() < deadline, "never connected");
+            let mut ctx = ProduceContext::without_buffer();
+            assert!(matches!(
+                src.produce(&mut ctx),
+                Ok(ProduceResult::WouldBlock)
+            ));
+        }
+        assert!(src.connecting.is_none());
+        assert!(src.peer_addr().is_some());
+    }
+
+    /// A refused connect still fails the run: the handshake no longer waits
+    /// in `connect()`, and its failure must not become a wait (#639).
+    #[test]
+    fn a_refused_connect_is_an_error_not_a_wait() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut src = TcpSrc::connect(("127.0.0.1", port)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx) {
+                Ok(ProduceResult::WouldBlock) if std::time::Instant::now() < deadline => {}
+                Err(Error::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+                    break;
+                }
+                other => panic!("expected a refused connect, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

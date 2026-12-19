@@ -1,28 +1,38 @@
-//! How long a sync network source waits: [`RECV_POLL`] unless told otherwise.
+//! How long a sync network source waits: never more than [`RECV_POLL`] in
+//! one `produce`.
 //!
 //! A sync source's `produce` runs on a tokio worker, and the source task
 //! checks `stop()` and its seek inbox only between calls. `abort()` cannot
 //! cancel a task inside a blocking syscall. A socket read with no timeout
 //! therefore made a source with no traffic impossible to stop: `stop()`
-//! waited for the next datagram, and so did `abort_and_wait()` (#572). Every
-//! wait is bounded now, by the caller's read timeout or by [`RECV_POLL`], and
-//! a source that heard nothing in it answers `ProduceResult::WouldBlock` (as
-//! `HttpStream::read` does after its `POLL_SLICE`), unless the caller's
-//! timeout means something else for that element.
+//! waited for the next datagram, and so did `abort_and_wait()` (#572). Each
+//! wait is bounded now: for data, for a connection to accept, and for a
+//! `TcpSrc`'s connect to complete (#639, which [`start_connect`] and
+//! [`connected_within`] answer). A source that heard nothing in it answers
+//! `ProduceResult::WouldBlock` (as `HttpStream::read` does after its
+//! `POLL_SLICE`).
+//!
+//! A caller's read timeout does not lengthen the wait (#640): it used to be
+//! the wait, and so also how long `stop()` could take. Where it means more
+//! than the poll — `UnixSrc`'s heartbeat, `TcpSrc`'s end of the run — it is
+//! a [`Silence`], measured across calls; where it does not, it can only
+//! shorten the poll ([`slice_for`]).
 
 use std::io;
-use std::os::fd::AsFd;
-use std::time::Duration;
+use std::net::SocketAddr;
+use std::os::fd::{AsFd, OwnedFd};
+use std::time::{Duration, Instant};
 
-/// How long one `produce` call of a sync network source waits for data, or
-/// for a connection to accept, when its caller set no read timeout. `stop()`
-/// and `abort()` take effect within it; with a read timeout set, within that.
+/// The longest one `produce` call of a sync network source waits: for data,
+/// for a connection to accept, or for a TCP connect to complete. `stop()`
+/// and `abort()` take effect within it, whatever read timeout the caller set.
 pub(crate) const RECV_POLL: Duration = Duration::from_millis(100);
 
-/// The wait for a source whose caller asked for `timeout`. A zero timeout
-/// is refused by `set_read_timeout` (and is no poll), so it becomes 1 ms.
-pub(crate) fn wait_for(timeout: Option<Duration>) -> Duration {
-    timeout.unwrap_or(RECV_POLL).max(Duration::from_millis(1))
+/// The poll of a source whose caller asked for `timeout`, for a source whose
+/// timeout means nothing beyond it: at most [`RECV_POLL`], and a zero
+/// timeout (refused by `set_read_timeout`, and no poll) becomes 1 ms.
+pub(crate) fn slice_for(timeout: Duration) -> Duration {
+    timeout.clamp(Duration::from_millis(1), RECV_POLL)
 }
 
 /// Whether a receive error is the wait running out (or a signal), not a
@@ -34,19 +44,111 @@ pub(crate) fn nothing_yet(e: &io::Error) -> bool {
     )
 }
 
+/// How long a peer has been silent, against the timeout its caller set:
+/// a read timeout measured across `produce` calls, each of which waits at
+/// most one [`slice`](Self::slice).
+pub(crate) struct Silence {
+    timeout: Duration,
+    since: Instant,
+}
+
+impl Silence {
+    /// A clock for `timeout`, running from now. A zero timeout is 1 ms.
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            timeout: timeout.max(Duration::from_millis(1)),
+            since: Instant::now(),
+        }
+    }
+
+    /// The timeout the caller set.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// How long the next wait may be: what is left of the timeout, at most
+    /// [`RECV_POLL`] and at least 1 ms.
+    pub(crate) fn slice(&self) -> Duration {
+        self.timeout
+            .saturating_sub(self.since.elapsed())
+            .clamp(Duration::from_millis(1), RECV_POLL)
+    }
+
+    /// Whether the peer has been silent for the whole timeout.
+    pub(crate) fn expired(&self) -> bool {
+        self.since.elapsed() >= self.timeout
+    }
+
+    /// Start the clock again: the peer was heard, or the silence was acted on.
+    pub(crate) fn restart(&mut self) {
+        self.since = Instant::now();
+    }
+}
+
 /// Wait up to `within` for `fd` to become readable. For a listener, that is
 /// a connection waiting to be accepted: `accept()` on its own blocks for as
 /// long as nobody connects.
 pub(crate) fn readable_within(fd: impl AsFd, within: Duration) -> io::Result<bool> {
-    use rustix::event::{PollFd, PollFlags, Timespec};
+    ready_within(fd, rustix::event::PollFlags::IN, within)
+}
+
+/// Wait up to `within` for `fd` to be ready for `events` (or in error).
+fn ready_within(
+    fd: impl AsFd,
+    events: rustix::event::PollFlags,
+    within: Duration,
+) -> io::Result<bool> {
+    use rustix::event::{PollFd, Timespec};
+    // A wait past what a `timespec` holds is the longest it holds, as std
+    // does for `set_read_timeout`: the seconds used to wrap to a negative
+    // count, which `poll` refuses with `EINVAL` (#640).
     let ts = Timespec {
-        tv_sec: within.as_secs() as _,
+        tv_sec: i64::try_from(within.as_secs()).unwrap_or(i64::MAX),
         tv_nsec: within.subsec_nanos() as _,
     };
-    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    let mut fds = [PollFd::new(&fd, events)];
     match rustix::event::poll(&mut fds, Some(&ts)) {
         Ok(n) => Ok(n > 0),
         Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Start a TCP connect to `addr` without waiting for the handshake: a
+/// non-blocking socket whose connect is under way, for [`connected_within`]
+/// to follow. A blocking `connect()` waited out the kernel's SYN retries
+/// (about two minutes) against a host that does not answer (#639).
+pub(crate) fn start_connect(addr: &SocketAddr) -> io::Result<OwnedFd> {
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, ipproto};
+    let family = if addr.is_ipv4() {
+        AddressFamily::INET
+    } else {
+        AddressFamily::INET6
+    };
+    let fd = rustix::net::socket_with(
+        family,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        Some(ipproto::TCP),
+    )?;
+    match rustix::net::connect(&fd, addr) {
+        // An interrupted connect carries on by itself, as one in progress.
+        Ok(()) | Err(Errno::INPROGRESS) | Err(Errno::INTR) => Ok(fd),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Wait up to `within` for a connect begun by [`start_connect`] to finish.
+/// `Ok(false)`: still under way, so the same handshake goes on and a slow
+/// one is not failed early. An `Err` is the connect's own failure: refused,
+/// unreachable, or timed out by the kernel.
+pub(crate) fn connected_within(fd: &OwnedFd, within: Duration) -> io::Result<bool> {
+    if !ready_within(fd, rustix::event::PollFlags::OUT, within)? {
+        return Ok(false);
+    }
+    match rustix::net::sockopt::socket_error(fd)? {
+        Ok(()) => Ok(true),
         Err(e) => Err(e.into()),
     }
 }
@@ -56,13 +158,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_wait_is_the_poll() {
-        assert_eq!(wait_for(None), RECV_POLL);
+    fn a_callers_timeout_only_shortens_the_poll() {
+        assert_eq!(slice_for(Duration::from_secs(30)), RECV_POLL);
+        assert_eq!(slice_for(Duration::MAX), RECV_POLL);
         assert_eq!(
-            wait_for(Some(Duration::from_secs(5))),
-            Duration::from_secs(5)
+            slice_for(Duration::from_millis(20)),
+            Duration::from_millis(20)
         );
-        assert_eq!(wait_for(Some(Duration::ZERO)), Duration::from_millis(1));
+        assert_eq!(slice_for(Duration::ZERO), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_silence_waits_in_slices_of_the_poll() {
+        let silence = Silence::new(Duration::from_secs(30));
+        assert_eq!(silence.slice(), RECV_POLL);
+        assert!(!silence.expired());
+
+        // The last slice is what is left of the timeout.
+        let silence = Silence::new(Duration::from_millis(50));
+        assert!(silence.slice() <= Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(silence.expired());
+        assert_eq!(silence.slice(), Duration::from_millis(1));
+
+        let mut silence = Silence::new(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(60));
+        silence.restart();
+        assert!(!silence.expired());
+
+        // Neither the longest timeout nor none at all breaks the arithmetic.
+        let silence = Silence::new(Duration::MAX);
+        assert_eq!(silence.slice(), RECV_POLL);
+        assert!(!silence.expired());
+        assert_eq!(
+            Silence::new(Duration::ZERO).timeout(),
+            Duration::from_millis(1)
+        );
     }
 
     #[test]
@@ -74,5 +205,33 @@ mod tests {
 
         let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         assert!(readable_within(&listener, Duration::from_secs(2)).unwrap());
+    }
+
+    /// A wait longer than a `timespec` holds is the longest one, not an
+    /// error: its seconds used to wrap to a negative count, which `poll`
+    /// refuses with `EINVAL` (#640).
+    #[test]
+    fn a_wait_past_what_a_timespec_holds_still_waits() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(readable_within(&listener, Duration::MAX).unwrap());
+    }
+
+    /// A connect to a listener completes; one to a port nobody listens on
+    /// fails with the refusal, not with a wait.
+    #[test]
+    fn a_connect_finishes_or_fails() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = start_connect(&listener.local_addr().unwrap()).unwrap();
+        assert!(connected_within(&fd, Duration::from_secs(2)).unwrap());
+
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        // Refused by `connect()` itself, or by the handshake it started.
+        let refused = match start_connect(&addr) {
+            Ok(fd) => connected_within(&fd, Duration::from_secs(2)).unwrap_err(),
+            Err(e) => e,
+        };
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
     }
 }
