@@ -467,6 +467,14 @@ async fn an_idle_sink_holds_what_arrives_while_paused() {
     let sink = pipeline.add_sink("sink", LoggingSink(log.clone()));
     pipeline.link(src, slow).unwrap();
     pipeline.link(slow, sink).unwrap();
+    // The transform's src pad: its probe runs as the buffer goes onto the
+    // sink's link, which is what the window below has to start after.
+    let sent = Arc::new(AtomicU64::new(0));
+    let sent_probe = sent.clone();
+    let _ = pipeline.add_probe(PadRef::src(slow), ProbeType::BUFFER, move |_| {
+        sent_probe.fetch_add(1, Ordering::Relaxed);
+        ProbeReturn::Ok
+    });
     let handle = Executor::new().start(&mut pipeline).unwrap();
 
     // The sink is idle, parked on an empty channel, while the one buffer is
@@ -487,8 +495,16 @@ async fn an_idle_sink_holds_what_arrives_while_paused() {
     )
     .await;
     // The transform lets go and sends while paused: held, not consumed.
+    // The window starts once the buffer is on its way to the sink (#706):
+    // a bare sleep passed on a loaded runner whenever the buffer had not
+    // got there yet, hold or no hold.
     release.notify_one();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_until(
+        || sent.load(Ordering::Relaxed) == 1,
+        "the buffer to leave the transform for the sink's link",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let seen = |log: &[String]| -> Vec<String> {
         log.iter()
             .filter(|e| e.starts_with("buf:") || *e == "ev:pause" || *e == "ev:resume")
@@ -511,6 +527,516 @@ async fn an_idle_sink_holds_what_arrives_while_paused() {
         .unwrap();
     let log = seen(&log.lock().unwrap());
     assert_eq!(log, ["ev:pause", "ev:resume", "buf:1000"]);
+}
+
+/// Poll with `yield_now`, not a timer, for as long as a sink's blocking
+/// `consume` may be holding a worker: such a consume can stall the tokio
+/// time driver, and a timer-based wait would wake only once it is over.
+async fn poll_until(mut cond: impl FnMut() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A pass-through that runs on the RT thread in a hybrid graph, counting
+/// what it moves: the count says a buffer has crossed the thread, into the
+/// bridge in front of the sink.
+struct RtCounter(Arc<AtomicU64>);
+
+impl parallax::element::Transform for RtCounter {
+    fn transform(&mut self, buffer: Buffer) -> parallax::error::Result<parallax::element::Output> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(parallax::element::Output::single(buffer))
+    }
+
+    fn execution_hints(&self) -> parallax::element::ExecutionHints {
+        parallax::element::ExecutionHints::rt_safe()
+    }
+}
+
+/// A source on the RT thread in a hybrid graph: `total` buffers, PTS 1000,
+/// 2000, …, then the end. `made` counts what it has made.
+struct RtCountingSource {
+    arena: SharedArena,
+    made: Arc<AtomicU64>,
+    total: u64,
+}
+
+impl parallax::element::Source for RtCountingSource {
+    fn produce(
+        &mut self,
+        _ctx: &mut parallax::element::ProduceContext,
+    ) -> parallax::error::Result<parallax::element::ProduceResult> {
+        use parallax::element::ProduceResult;
+        let made = self.made.load(Ordering::Relaxed);
+        if made == self.total {
+            return Ok(ProduceResult::Eos);
+        }
+        self.arena.reclaim();
+        let Some(slot) = self.arena.acquire() else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        let mut metadata = Metadata::new();
+        metadata.pts = ClockTime::from_nanos((made + 1) * 1_000);
+        self.made.fetch_add(1, Ordering::Relaxed);
+        Ok(ProduceResult::OwnBuffer(Buffer::new(
+            MemoryHandle::with_len(slot, 8),
+            metadata,
+        )))
+    }
+
+    fn execution_hints(&self) -> parallax::element::ExecutionHints {
+        parallax::element::ExecutionHints::rt_safe()
+    }
+}
+
+/// Records every consume (`buf:<pts>`) and every downstream event
+/// (`ev:<name>`), in arrival order. The first consume blocks for
+/// `first_block`, so a pause can be made to land while it is in flight.
+struct RecordingSink {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    first_block: Option<Duration>,
+}
+
+impl parallax::element::Sink for RecordingSink {
+    fn consume(&mut self, ctx: &parallax::element::ConsumeContext) -> parallax::error::Result<()> {
+        let pts = ctx.metadata().pts.nanos();
+        self.log.lock().unwrap().push(format!("buf:{pts}"));
+        if let Some(block) = self.first_block.take() {
+            std::thread::sleep(block);
+        }
+        Ok(())
+    }
+
+    fn handle_downstream_event(
+        &mut self,
+        event: parallax::event::Event,
+    ) -> Option<parallax::event::Event> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("ev:{}", event.name()));
+        Some(event)
+    }
+}
+
+/// One look at a shared log. Locked once, outside any `assert!`: a guard
+/// taken in an assert's operand lives through its failure arm, which locks
+/// again to format the message (see above).
+fn snapshot(log: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    log.lock().unwrap().clone()
+}
+
+/// What a pause must leave in a log: every buffer in order, one `Pause`
+/// and one `Resume`, and no buffer consumed between them.
+fn assert_held_once(log: &[String], buffers: &[String]) {
+    let consumed: Vec<&String> = log.iter().filter(|e| e.starts_with("buf:")).collect();
+    let expected: Vec<&String> = buffers.iter().collect();
+    assert_eq!(
+        consumed, expected,
+        "pause lost or reordered buffers: {log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|e| *e == "ev:pause").count(),
+        1,
+        "exactly one Pause event: {log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|e| *e == "ev:resume").count(),
+        1,
+        "exactly one Resume event: {log:?}"
+    );
+    let pause_at = log.iter().position(|e| e == "ev:pause").unwrap();
+    let resume_at = log.iter().position(|e| e == "ev:resume").unwrap();
+    assert!(pause_at < resume_at, "Pause precedes Resume: {log:?}");
+    assert!(
+        !log[pause_at..resume_at]
+            .iter()
+            .any(|e| e.starts_with("buf:")),
+        "a buffer was consumed between Pause and Resume: {log:?}"
+    );
+}
+
+/// #658: a sink fed by an RT bridge holds for a pause. Its loop had no gate:
+/// it never told its element `Pause`, and what was queued in the bridge
+/// played out after `pause()` — the seconds of audio #156 gated the channel
+/// path's sinks against.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sink_behind_an_rt_bridge_holds_while_paused() {
+    use parallax::pipeline::ExecutorConfig;
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let moved = Arc::new(AtomicU64::new(0));
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let rt = pipeline.add_transform("rt", RtCounter(moved.clone()));
+    let sink = pipeline.add_sink(
+        "sink",
+        RecordingSink {
+            log: log.clone(),
+            first_block: Some(Duration::from_millis(150)),
+        },
+    );
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    // A burst of five; the sink is chewing on the first when pause() lands.
+    for pts in [1_000u64, 2_000, 3_000, 4_000, 5_000] {
+        src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
+    }
+    poll_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:1000"),
+        "the first consume",
+    )
+    .await;
+    handle.pause();
+    poll_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink behind the bridge to see the pause",
+    )
+    .await;
+
+    // The other four have crossed the RT thread, so they are in the bridge
+    // in front of the sink: the window below tests the hold, not a race
+    // with the RT thread (#706).
+    wait_until(
+        || moved.load(Ordering::Relaxed) == 5,
+        "the burst to cross the RT thread",
+    )
+    .await;
+    let frozen = snapshot(&log);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let now = snapshot(&log);
+    assert_eq!(now, frozen, "the sink kept working while paused");
+
+    handle.resume();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:5000"),
+        "the full burst after resume",
+    )
+    .await;
+    src_handle.end_stream();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+
+    let expected: Vec<String> = (1..=5).map(|i| format!("buf:{}", i * 1_000)).collect();
+    assert_held_once(&snapshot(&log), &expected);
+}
+
+/// #658, the idle case (#615's, on the bridge path): a sink parked on an
+/// empty RT bridge waits on its eventfd, and saw nothing of a pause until
+/// data or the end arrived — and then it consumed the data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_sink_behind_an_rt_bridge_holds_what_arrives_while_paused() {
+    use parallax::element::{AsyncTransform, Output};
+    use parallax::pipeline::ExecutorConfig;
+    use std::sync::atomic::AtomicBool;
+
+    /// Says when it has a buffer, and holds it until the test lets go.
+    struct Held {
+        busy: Arc<AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncTransform for Held {
+        async fn transform(&mut self, buffer: Buffer) -> parallax::error::Result<Output> {
+            self.busy.store(true, Ordering::Release);
+            self.release.notified().await;
+            Ok(Output::single(buffer))
+        }
+    }
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let moved = Arc::new(AtomicU64::new(0));
+    let busy = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(4);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let held = pipeline.add_async_transform(
+        "held",
+        Held {
+            busy: busy.clone(),
+            release: release.clone(),
+        },
+    );
+    let rt = pipeline.add_transform("rt", RtCounter(moved.clone()));
+    let sink = pipeline.add_sink(
+        "sink",
+        RecordingSink {
+            log: log.clone(),
+            first_block: None,
+        },
+    );
+    pipeline.link(src, held).unwrap();
+    pipeline.link(held, rt).unwrap();
+    pipeline.link(rt, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    // The sink is idle, parked on an empty bridge, while the one buffer is
+    // in the transform in front of the RT thread; the pause lands then.
+    src_handle
+        .push_buffer(buffer_with_pts(1_000))
+        .await
+        .unwrap();
+    wait_until(
+        || busy.load(Ordering::Acquire),
+        "the transform to take the buffer",
+    )
+    .await;
+    handle.pause();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the idle sink behind the bridge to see the pause",
+    )
+    .await;
+
+    // The transform lets go while paused. Transforms are not gated, on the
+    // RT thread or off it: the buffer crosses into the bridge, and is held
+    // there, not consumed.
+    release.notify_one();
+    wait_until(
+        || moved.load(Ordering::Relaxed) == 1,
+        "the buffer to cross the RT thread",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(snapshot(&log), ["ev:pause"], "consumed while paused");
+
+    handle.resume();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:1000"),
+        "the buffer after resume",
+    )
+    .await;
+    src_handle.end_stream();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+    let log: Vec<String> = snapshot(&log)
+        .into_iter()
+        .filter(|e| e.starts_with("buf:") || e == "ev:pause" || e == "ev:resume")
+        .collect();
+    assert_eq!(log, ["ev:pause", "ev:resume", "buf:1000"]);
+}
+
+/// #658, the producer side: a source on the RT thread makes nothing while
+/// the pipeline is paused, as a source in a task does not. Left running, it
+/// filled the bridge in front of the holding sink and then dropped what it
+/// made, one buffer a cycle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_pipeline_holds_its_rt_sources() {
+    use parallax::pipeline::ExecutorConfig;
+
+    const TOTAL: u64 = 100;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let made = Arc::new(AtomicU64::new(0));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        RtCountingSource {
+            arena: SharedArena::new(64, 32).unwrap(),
+            made: made.clone(),
+            total: TOTAL,
+        },
+    );
+    let sink = pipeline.add_sink(
+        "sink",
+        RecordingSink {
+            log: log.clone(),
+            first_block: None,
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    wait_until(
+        || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.starts_with("buf:"))
+                .count()
+                >= 3
+        },
+        "the first buffers",
+    )
+    .await;
+    handle.pause();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink to see the pause",
+    )
+    .await;
+
+    // The data thread reads the gate once a cycle: wait for the count to
+    // settle (three looks, a few cycles apart), which it does at once when
+    // the source is held, and only at its end when it is not.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut last = u64::MAX;
+    let mut steady = 0;
+    while steady < 3 {
+        let now = made.load(Ordering::Relaxed);
+        steady = if now == last { steady + 1 } else { 0 };
+        last = now;
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the RT source never settled while paused"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let at_pause = made.load(Ordering::Relaxed);
+    assert!(
+        at_pause < TOTAL,
+        "the RT source ran to its end while paused ({at_pause} of {TOTAL})"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        made.load(Ordering::Relaxed),
+        at_pause,
+        "the RT source kept making buffers while paused"
+    );
+
+    handle.resume();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+
+    let expected: Vec<String> = (1..=TOTAL).map(|i| format!("buf:{}", i * 1_000)).collect();
+    assert_held_once(&snapshot(&log), &expected);
+}
+
+/// #658: a pause across the end of a hybrid stream loses nothing. Once its
+/// inputs are over, the RT thread pushes what it still has into the bridge
+/// in front of the sink, waiting for room, and took a bridge that stayed
+/// full for two seconds (`END_OF_STREAM_DRAIN`) for one nobody reads. With
+/// the sink holding for a pause, that dropped the thread's last buffer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_across_the_end_of_a_hybrid_stream_loses_nothing() {
+    use parallax::element::AsyncSink;
+    use parallax::pipeline::ExecutorConfig;
+
+    /// Records as `RecordingSink` does, and waits in its first consume
+    /// until the test lets go, without holding a worker.
+    struct ParkedSink {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        release: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl AsyncSink for ParkedSink {
+        async fn consume(
+            &mut self,
+            ctx: &parallax::element::ConsumeContext<'_>,
+        ) -> parallax::error::Result<()> {
+            let pts = ctx.metadata().pts.nanos();
+            self.log.lock().unwrap().push(format!("buf:{pts}"));
+            if let Some(release) = self.release.take() {
+                release.notified().await;
+            }
+            Ok(())
+        }
+
+        fn handle_downstream_event(
+            &mut self,
+            event: parallax::event::Event,
+        ) -> Option<parallax::event::Event> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("ev:{}", event.name()));
+            Some(event)
+        }
+    }
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let through_last = Arc::new(AtomicU64::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    // Two RT transforms: the second's input slot keeps a buffer on the
+    // thread while the bridge after it is full.
+    let first = pipeline.add_transform("first", RtCounter(Arc::new(AtomicU64::new(0))));
+    let last = pipeline.add_transform("last", RtCounter(through_last.clone()));
+    let sink = pipeline.add_async_sink(
+        "sink",
+        ParkedSink {
+            log: log.clone(),
+            release: Some(release.clone()),
+        },
+    );
+    pipeline.link(src, first).unwrap();
+    pipeline.link(first, last).unwrap();
+    pipeline.link(last, sink).unwrap();
+    let mut config = ExecutorConfig::hybrid();
+    config.rt.bridge_capacity = 4;
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+
+    // The sink takes the first buffer and stays in it.
+    src_handle
+        .push_buffer(buffer_with_pts(1_000))
+        .await
+        .unwrap();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:1000"),
+        "the first consume",
+    )
+    .await;
+    // Five more and the end: four fill the bridge in front of the parked
+    // sink, the fifth stays on the RT thread, and its input runs out, so
+    // the thread reaches the end of its stream with a buffer still to push.
+    for pts in [2_000u64, 3_000, 4_000, 5_000, 6_000] {
+        src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
+    }
+    src_handle.end_stream();
+    wait_until(
+        || through_last.load(Ordering::Relaxed) >= 5,
+        "the bridge in front of the sink to fill",
+    )
+    .await;
+
+    handle.pause();
+    release.notify_one();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink to see the pause",
+    )
+    .await;
+    // Longer than the RT thread's wait for room at the end of the stream.
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert_eq!(
+        snapshot(&log),
+        ["buf:1000", "ev:pause"],
+        "consumed while paused"
+    );
+    handle.resume();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+
+    let expected: Vec<String> = (1..=6).map(|i| format!("buf:{}", i * 1_000)).collect();
+    assert_held_once(&snapshot(&log), &expected);
 }
 
 /// Pausing a pipeline whose Block links are completely full must not

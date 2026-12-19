@@ -1439,9 +1439,12 @@ impl PipelineHandle {
     /// (`AlsaSink` pauses or silences its device buffer, so audio stops
     /// within a period instead of draining seconds of queued stream) and
     /// holds its first fresh buffer for resume — pause is not flush, nothing
-    /// is dropped. Transforms are deliberately not gated: they park on
-    /// backpressure, and staying live is what lets a flushing seek propagate
-    /// while paused. Posts `StateChanged{Running → Idle}` on the bus.
+    /// is dropped. A sink fed by an RT thread holds too, and what it holds
+    /// waits in the bridge in front of it; a source on an RT thread makes
+    /// nothing until resumed. Transforms are deliberately not gated: they
+    /// park on backpressure, and staying live is what lets a flushing seek
+    /// propagate while paused. Posts `StateChanged{Running → Idle}` on the
+    /// bus.
     ///
     /// A run that is winding down — after [`stop`](Self::stop), an abort,
     /// a fatal error or a sink's [`Error::Shutdown`] — is not paused: the
@@ -1457,7 +1460,10 @@ impl PipelineHandle {
     ///
     /// Limits: an element blocked *inside* `process`/`process_source`
     /// observes the gate only when that call returns — the same caveat as
-    /// [`stop`](Self::stop) — and RT-scheduled nodes see no gate at all.
+    /// [`stop`](Self::stop) — and a sink scheduled on an RT thread sees no
+    /// gate: it consumes what reaches it, and is never told `Pause`. When
+    /// its source is on the RT thread too, that sink is starved rather
+    /// than paused: nothing reaches it until the resume.
     pub fn pause(&self) {
         self.pause.set(true, || {
             self.events
@@ -2103,6 +2109,7 @@ impl Executor {
                     .collect(),
                 stop: stop.clone(),
                 cut: cut.clone(),
+                paused: runtime.pause_rx.clone(),
             },
         )?;
 

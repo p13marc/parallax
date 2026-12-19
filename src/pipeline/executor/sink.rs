@@ -157,6 +157,16 @@ pub(super) fn spawn_sink_task(
             let mut replay: Option<Message> = None;
             // The pause gate, which a parked sink also waits on (#615); shut
             // when the executor drops its end, so it never wakes in a loop.
+            //
+            // The loop head and the paused drain read the gate with
+            // `borrow()`, which does not mark the value seen (#706). So after
+            // a pause noticed at the head, or a resume seen by the drain, the
+            // next `changed()` returns at once and the loop goes round one
+            // extra time before it parks. That is expected and harmless: the
+            // round reads the gate again and finds nothing new.
+            // `borrow_and_update()` would save the round (a send after the
+            // mark still wakes `changed()`), but nothing here depends on it:
+            // every round reads the gate afresh, whatever woke it.
             let mut pause_rx = pause_rx;
             let mut pause_open = true;
             // Standard path: read from the link channel
@@ -569,10 +579,49 @@ pub(super) fn spawn_sink_task(
         } else if let Some(bridge) = input_bridges.into_iter().next() {
             // Bridge path: read from RT→Async bridge. Observability mirrors the
             // channel path above; it used to be missing here entirely.
+            //
+            // Runtime pause holds this path too (#658): it had no gate, so
+            // what was queued in the bridge played out after `pause()`. The
+            // element is told `Pause` and `Resume` once per transition, as on
+            // the channel path, and nothing is popped in between: what
+            // arrives waits in the bridge, in order, and a full bridge holds
+            // the RT thread's transforms back (`RtNodes::blocked`), so there
+            // is no stash and nothing is dropped — at the end of the stream
+            // too, where the thread's wait for room does not count paused
+            // time (`END_OF_STREAM_DRAIN`). A bridge carries no events
+            // and no epochs, so there is no seek here to discard for either.
+            // The end of the stream ends the hold, as on the channel path:
+            // an RT thread that has finished and an empty bridge end the run,
+            // paused or not; buffers still in the bridge wait for the resume.
+            //
+            // A sink parked on an empty bridge wakes for the gate as well
+            // (#615's case on this path). The gate is read with `borrow()`,
+            // as on the channel path: the first `changed()` after a
+            // transition returns at once, and the loop goes round once more
+            // (#706).
+            let mut pause_rx = pause_rx;
+            let mut pause_open = true;
+            // Whether the element was told `Pause` and not yet `Resume`.
+            let mut held = false;
             loop {
+                let paused = *pause_rx.borrow();
+                if paused != held {
+                    held = paused;
+                    let event = if held { Event::Pause } else { Event::Resume };
+                    let _ = element.handle_downstream_event(event);
+                }
+                // An abort un-pauses before it cancels the tasks, so a resume
+                // can come under a cut: what is in the bridge waits for the
+                // cancel like anything else (#400).
                 wind_down.hold_if_cut().await;
-                // Drain all available buffers
-                while let Some(buffer) = bridge.try_pop() {
+                // Drain what is there: not while the element is held, and
+                // not past a pause that lands meanwhile. `held` as well as
+                // the gate, because a resume landing after the read above
+                // has not been told to the element yet.
+                while !held
+                    && !*pause_rx.borrow()
+                    && let Some(buffer) = bridge.try_pop()
+                {
                     // The drain never waits, so a cut lands only here.
                     wind_down.hold_if_cut().await;
                     count += 1;
@@ -634,6 +683,11 @@ pub(super) fn spawn_sink_task(
                 }
                 // Check if we're done (EOS + empty)
                 if bridge.is_done() {
+                    // The end ends a hold, and the element hears the resume
+                    // first, as a paused channel sink's does.
+                    if held {
+                        let _ = element.handle_downstream_event(Event::Resume);
+                    }
                     // Same distinction as the channel path: an RT producer that
                     // failed left a reason on the bridge, and reporting a clean
                     // EOS instead would re-hide it for hybrid pipelines.
@@ -654,17 +708,24 @@ pub(super) fn spawn_sink_task(
                     let _ = element.handle_downstream_event(event);
                     break;
                 }
-                // Wait for more data or EOS signal
-                match bridge.data_eventfd().wait_async().await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        tracing::error!("sink '{}': bridge eventfd error: {}", name, e);
-                        end_reason = Some(EndReason::Error(StreamError::new(
-                            name.clone(),
-                            format!("bridge eventfd error: {e}"),
-                        )));
-                        break;
+                // Wait for more data, the end of the stream, or the gate.
+                // Both waits are cancel-safe: the eventfd is read only once it
+                // is readable, and the losing one resumes next round.
+                let woke = tokio::select! {
+                    biased;
+                    changed = pause_rx.changed(), if pause_open => {
+                        pause_open = changed.is_ok();
+                        Ok(())
                     }
+                    woke = bridge.data_eventfd().wait_async() => woke,
+                };
+                if let Err(e) = woke {
+                    tracing::error!("sink '{}': bridge eventfd error: {}", name, e);
+                    end_reason = Some(EndReason::Error(StreamError::new(
+                        name.clone(),
+                        format!("bridge eventfd error: {e}"),
+                    )));
+                    break;
                 }
             }
         }

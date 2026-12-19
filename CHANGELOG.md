@@ -126,6 +126,26 @@ ahead of what is heard by the graph's latency. A pause, a seek and a new
 stream treat that count as they treat a report. After 32 cycles of audio
 with no report the sink warns, once per stream, from its own task.
 
+### Fixed: a sink fed by an RT thread holds for a pause, and RT sources stop (#658)
+
+In a hybrid graph, a sink fed by the RT thread read its bridge with no
+pause gate. It never told its element `Pause`, and what was queued in the
+bridge played out after `pause()`, busy or parked on an empty bridge: the
+seconds of audio #156 stopped on the channel path. It now holds like any
+other sink: `Pause` and `Resume` once per transition, nothing consumed in
+between. What it holds waits in the bridge, in order, and a full bridge
+holds the RT thread's transforms back, so nothing is dropped, at the end
+of the stream either: the RT thread does not count paused time against its
+two-second wait for room in that bridge, so a held sink is not taken for a
+dead one and its last buffers wait for the resume. A source on the RT
+thread now makes nothing while paused, as a source in a task does not;
+left running, it filled the held bridge and then dropped a buffer a cycle.
+A sink scheduled on the RT thread is still not gated, and behind a source
+on the RT thread it is starved rather than paused: nothing reaches it, and
+it is never told `Pause`. For the sources, `RtReport` has a new public
+field, `paused` (the pause gate): code that builds one field by field must
+set it, or end with `..RtReport::detached()`.
+
 ### Fixed: a sink parked on an idle channel holds for a pause (#615)
 
 A sink task saw the pause gate only at the top of its loop, so one parked
