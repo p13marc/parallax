@@ -54,6 +54,19 @@ stream at the next keyframe.
 engine) has a new public field, `dropped_fragments`. A struct literal must
 name it, or end in `..Default::default()`.
 
+### Fixed: opening an MP4 leaves its reader where it was; an oversized `mvex` is said (#616)
+
+Two loose ends of the fragment scan (#551). Opening a fragmented MP4 took
+the file's length by seeking to the end, after the scan that rewinds the
+reader, and left the reader there. Nothing read from the wrong place, since
+every sample read seeks first, but the next caller should not have to know
+that. The length is now taken once, and the reader is put back where it
+was. The `mvex` was read up to the `moof` cap (16 MiB) and silently cut
+there. Now only its `trex` boxes are read, with their own cap (64 KiB, two
+thousand tracks), and anything else in it is stepped over by its header, so
+a large box cannot hide them. A warning says when track defaults past the
+cap are not read.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

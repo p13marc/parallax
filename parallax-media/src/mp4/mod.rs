@@ -56,7 +56,7 @@ use crate::seek::SeekSnap;
 use self::extra::{PatchedReader, SharedReader, config_first_patches};
 use self::samples::{Listed, Located, SampleCursor};
 use mp4::{MediaType, Mp4Reader, TrackType};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 
 // ============================================================================
 // Codec Types
@@ -483,6 +483,7 @@ impl SeekTimes<'_> {
 fn fragment_lists<R: Read + Seek>(
     reader: &Mp4Reader<R>,
     file: &mut (impl Read + Seek),
+    file_len: u64,
 ) -> std::collections::HashMap<u32, Listed> {
     // A fragment that does not say when it starts carries on from where
     // the tables end.
@@ -501,7 +502,6 @@ fn fragment_lists<R: Read + Seek>(
     // size has no table behind it, and a `stsc` run can claim billions of
     // samples a chunk. So the count reserves nothing a table does not hold,
     // and a sample the tables place past the end of the file ends the list.
-    let file_len = file.seek(SeekFrom::End(0)).unwrap_or(u64::MAX);
     fragments
         .into_iter()
         .filter_map(|(id, fragmented)| {
@@ -976,8 +976,14 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
         // A track whose samples are in fragments is read from a list of
         // them (#551): the `moov`'s own samples, if it has any, then each
         // fragment's. Every other track is read by its tables.
+        // The bound on where a sample may lie is the reader's own length,
+        // not `size`: that argument only ever told the header parse where
+        // to stop looking for boxes, and a caller who passed less than the
+        // file — enough to cover the `moov` — has always been able to play
+        // all of it.
+        let file_len = file.len().unwrap_or(size);
         let fragments = match mp4_reader.moov.mvex {
-            Some(_) => fragment_lists(&mp4_reader, &mut file.share()),
+            Some(_) => fragment_lists(&mp4_reader, &mut file.share(), file_len),
             None => std::collections::HashMap::new(),
         };
         let cursors = mp4_reader
@@ -986,12 +992,6 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
             .filter(|id| !fragments.contains_key(*id))
             .map(|id| (*id, SampleCursor::default()))
             .collect();
-        // The bound on where a sample may lie is the reader's own length,
-        // not `size`: that argument only ever told the header parse where
-        // to stop looking for boxes, and a caller who passed less than the
-        // file — enough to cover the `moov` — has always been able to play
-        // all of it.
-        let file_len = file.len().unwrap_or(size);
 
         let mut tracks = Vec::new();
         let mut sample_indices = std::collections::HashMap::new();

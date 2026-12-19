@@ -186,9 +186,9 @@ impl Fields<'_> {
 /// A track's defaults for what a fragment leaves unsaid (`trex`).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Defaults {
-    duration: u32,
-    size: u32,
-    flags: u32,
+    pub(crate) duration: u32,
+    pub(crate) size: u32,
+    pub(crate) flags: u32,
 }
 
 /// What the init segment said.

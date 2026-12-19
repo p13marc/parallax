@@ -302,6 +302,40 @@ pub(crate) fn scan<R: Read + Seek>(r: &mut R) -> Result<Vec<(u32, StsdExtra)>> {
 /// is, in a few bytes apiece: a fragment of a few seconds is kilobytes.
 const MOOF_MAX: u64 = 16 << 20;
 
+/// The most of the `mvex`'s `trex` boxes that is read, 32 bytes a track: a
+/// real file has a few, this is two thousand. The other children are
+/// stepped over by their headers, however large.
+const MVEX_MAX: u64 = 64 << 10;
+
+/// Each track's fragment defaults: the `mvex`'s `trex` boxes, each read
+/// whole. Anything else in the `mvex` (a `mehd`, a `free`) is stepped over
+/// by its header, so it cannot push a track's defaults past the cap (#616).
+fn read_trex_defaults<R: Read + Seek>(
+    r: &mut R,
+    mvex: u64,
+    mvex_end: u64,
+) -> Result<HashMap<u32, crate::fmp4::Defaults>> {
+    let mut trexes = Vec::new();
+    let mut at = mvex;
+    while let Some((fourcc, _, child_end)) = read_box_header(r, at, mvex_end)? {
+        if &fourcc == b"trex" {
+            let len = child_end - at;
+            if trexes.len() as u64 + len > MVEX_MAX {
+                // The tracks whose `trex` is not read take their fragments
+                // with no defaults.
+                tracing::warn!(
+                    "mp4: the mvex's trex boxes are read to {MVEX_MAX} bytes; \
+                     the track defaults past that are not"
+                );
+                break;
+            }
+            trexes.extend(read_bytes(r, at, len as usize)?);
+        }
+        at = child_end;
+    }
+    Ok(crate::fmp4::trex_defaults(&trexes))
+}
+
 /// A fragmented file's samples (#551), track by track in the order the file
 /// lists them: every `moof` at the top level, read by the fragment reader's
 /// own [`read_moof`](crate::fmp4::read_moof) with the `trex` defaults of
@@ -325,8 +359,7 @@ pub(crate) fn scan_fragments<R: Read + Seek>(
         let Some((mvex, mvex_end)) = find_child(r, b"mvex", moov, moov_end)? else {
             return Ok(());
         };
-        let mvex = read_bytes(r, mvex, (mvex_end - mvex).min(MOOF_MAX) as usize)?;
-        let defaults = crate::fmp4::trex_defaults(&mvex);
+        let defaults = read_trex_defaults(r, mvex, mvex_end)?;
         let mut list = Vec::new();
         let mut pos = 0;
         while let Some((fourcc, payload, box_end)) = read_box_header(r, pos, file_end)? {
@@ -631,11 +664,16 @@ impl<R> SharedReader<R> {
 }
 
 impl<R: Seek> SharedReader<R> {
-    /// How much there is to read, by asking the reader. It is left at its
-    /// end, which nothing minds: every read through this begins with a
-    /// seek.
+    /// How much there is to read, by asking the reader. The reader is put
+    /// back where it was (#616): nothing read through this depends on its
+    /// position, every read begins with a seek, but the next caller should
+    /// not have to know that.
     pub(crate) fn len(&self) -> std::io::Result<u64> {
-        self.lock().seek(SeekFrom::End(0))
+        let mut reader = self.lock();
+        let here = reader.stream_position()?;
+        let end = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(here))?;
+        Ok(end)
     }
 }
 
@@ -848,6 +886,41 @@ mod tests {
     }
     use super::*;
     use std::io::Cursor;
+
+    /// A large box ahead of the `trex` boxes does not hide them (#616): only
+    /// the `trex` boxes count against the cap, the rest are stepped over.
+    #[test]
+    fn a_large_box_in_the_mvex_does_not_hide_the_track_defaults() {
+        let mut trex = vec![0, 0, 0, 0];
+        for value in [1u32, 1, 512, 4096, 0] {
+            trex.extend_from_slice(&value.to_be_bytes());
+        }
+        let mut mvex = boxed(b"free", &vec![0u8; 2 * MVEX_MAX as usize]);
+        mvex.extend(boxed(b"trex", &trex));
+        let file = boxed(b"moov", &boxed(b"mvex", &mvex));
+        let mut reader = Cursor::new(file);
+        let (moov, moov_end) = find_child(&mut reader, b"moov", 0, u64::MAX)
+            .unwrap()
+            .unwrap();
+        let (mvex, mvex_end) = find_child(&mut reader, b"mvex", moov, moov_end)
+            .unwrap()
+            .unwrap();
+        let defaults = read_trex_defaults(&mut reader, mvex, mvex_end).unwrap();
+        let track = defaults.get(&1).expect("track 1's trex is read");
+        assert_eq!((track.duration, track.size), (512, 4096));
+    }
+
+    /// Asking how long the file is leaves the reader where it was (#616):
+    /// it used to be left at the end, which every read through it survived
+    /// only because each begins with a seek.
+    #[test]
+    fn asking_the_length_leaves_the_reader_where_it_was() {
+        let shared = SharedReader::new(std::io::Cursor::new(vec![7u8; 100]));
+        let mut handle = shared.share();
+        handle.seek(SeekFrom::Start(30)).unwrap();
+        assert_eq!(shared.len().unwrap(), 100);
+        assert_eq!(handle.stream_position().unwrap(), 30);
+    }
 
     fn boxed(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut b = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
