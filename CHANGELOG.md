@@ -118,6 +118,34 @@ and its range follows the start when it moves back.
   with every packet that may leave, not one `Option<Buffer>` that left a
   backlog behind.
 
+### Fixed: an RTSP session's timestamps no longer jump to Unix time at the first Sender Report (#564)
+
+`RtspSrc` mapped RTP time relative to the session's origin until a Sender
+Report arrived, then to nanoseconds since 1970. Senders send their first
+report a few seconds after PLAY, so every session's first seconds were on one
+timeline and the rest some 56 years later, with no `DISCONT` and no new
+segment. A paced sink waited decades for the next frame, and a recording got
+a 56-year gap.
+
+The session's first buffer out now decides, for the whole session, whether
+it is pulled with `next_buffer` or `next_frame`. Frames dropped before it
+(joining mid-GOP, `next_buffer`'s keyframe gate drops them) decide
+nothing. If that buffer's stream already had a report, every timestamp is a
+wallclock, and a stream still without its own report is dropped until it
+has one. Otherwise every timestamp stays relative. Later reports are still
+kept in `StreamInfo::sender_report`, and `RtspSenderReport::to_unix_nanos`
+maps with them. A reconnect keeps the session's timeline: on a wallclock
+session each stream's frames wait for the new connection's first report,
+one RTCP interval, instead of the session going relative for good.
+
+Frames dropped for want of a report are counted in the new
+`RtspStats::frames_unanchored`. `frames_dropped` still counts only frames
+shed for a full output arena. A count that keeps rising means a stream's
+RTCP never arrives, which `RtspUnknownRtcpSsrc::Drop` can cause.
+
+**Breaking:** `RtspStats` has a new public field, `frames_unanchored`. A
+struct literal must name it, or end in `..Default::default()`.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

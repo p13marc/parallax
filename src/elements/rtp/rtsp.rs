@@ -353,6 +353,15 @@ impl From<RtspUnknownRtcpSsrc> for retina::client::UnknownRtcpSsrcPolicy {
 /// Many cheap cameras never send one. That is handled, not assumed: without an
 /// SR the PTS mapping stays relative to the RTP origin, as it always was, and
 /// says so once at `debug!`.
+///
+/// **The session's first buffer decides which** (#564). If its stream has a
+/// report by then, every timestamp of the session is a wallclock, across
+/// reconnects too. If not, every one stays relative, and the reports that
+/// arrive later are kept here for a consumer that wants to map with
+/// [`to_unix_nanos`](Self::to_unix_nanos). Frames the keyframe gate drops
+/// before the first buffer decide nothing.
+/// Switching when the first report came put everything after it some 56
+/// years after what came before, with nothing to say so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtspSenderReport {
     /// The report's NTP wallclock, converted to nanoseconds since the Unix
@@ -436,8 +445,137 @@ pub struct StreamInfo {
     /// The most recent RTCP Sender Report, once one has arrived (#207).
     ///
     /// `None` until then, and on a camera that never sends one it stays
-    /// `None` forever — a supported configuration, not a fault.
+    /// `None` forever — a supported configuration, not a fault. Whether the
+    /// session's timestamps use it was decided by its first frame (#564):
+    /// see [`RtspSenderReport`].
     pub sender_report: Option<RtspSenderReport>,
+}
+
+/// Which axis a session's timestamps are on (#564).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timeline {
+    /// Nanoseconds since the Unix epoch, through each stream's Sender Report.
+    Wallclock,
+    /// The RTP counter scaled to nanoseconds: its origin is whatever the
+    /// camera was counting at PLAY.
+    Relative,
+}
+
+/// A session's RTP-to-nanoseconds mapping (#207). The first buffer that
+/// leaves the source decides the timeline, and it is kept for the session,
+/// reconnects included (#564).
+#[derive(Debug, Default)]
+struct PtsMapping {
+    timeline: Option<Timeline>,
+    /// Until a buffer has left, the timeline the last frame was mapped on.
+    /// A frame the keyframe gate or a full arena drops decides nothing: an
+    /// SR that arrives before the first keyframe still makes a wallclock.
+    provisional: Option<Timeline>,
+    /// Streams whose frames are dropped on a wallclock timeline for want of
+    /// their own report, warned about once each per connection.
+    unanchored: Vec<usize>,
+}
+
+impl PtsMapping {
+    /// Nanoseconds for an RTP timestamp of stream `index`, or `None`: on a
+    /// wallclock timeline, a stream whose own report has not come yet has no
+    /// place on it. Its frames are dropped until it does; the relative
+    /// mapping would put them decades before the rest.
+    fn map(
+        &mut self,
+        index: usize,
+        stream: Option<&StreamInfo>,
+        ts: i64,
+        default_rate: u32,
+    ) -> Option<u64> {
+        let clock_rate = stream.map_or(default_rate, |s| s.clock_rate);
+        let wallclock = stream
+            .and_then(|s| s.sender_report)
+            .and_then(|sr| sr.to_unix_nanos(ts as u32, clock_rate));
+        let timeline = match self.timeline {
+            Some(decided) => decided,
+            None => {
+                let provisional = if wallclock.is_some() {
+                    Timeline::Wallclock
+                } else {
+                    Timeline::Relative
+                };
+                self.provisional = Some(provisional);
+                provisional
+            }
+        };
+        match timeline {
+            Timeline::Wallclock => {
+                if wallclock.is_none() && !self.unanchored.contains(&index) {
+                    self.unanchored.push(index);
+                    if stream.is_some_and(|s| s.sender_report.is_some()) {
+                        // A report that does not place this frame: a zero
+                        // clock rate, or a report dated within hours of 1970
+                        // (review 1019). Dropped too: the other axis is the
+                        // #564 bug.
+                        tracing::warn!(
+                            "rtspsrc: stream {index}'s sender report does not place its \
+                             frames on the session's wallclock (clock rate {clock_rate}); \
+                             they are dropped (RtspStats::frames_unanchored counts them)"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "rtspsrc: stream {index} has no sender report yet; its frames are \
+                             dropped until it has one, since the session's timestamps are a \
+                             wallclock (RtspStats::frames_unanchored counts them). A stream \
+                             whose RTCP never arrives may be filtered: see RtspUnknownRtcpSsrc"
+                        );
+                    }
+                }
+                wallclock
+            }
+            Timeline::Relative if ts < 0 || clock_rate == 0 => Some(0),
+            Timeline::Relative => Some(((ts as u128 * 1_000_000_000) / clock_rate as u128) as u64),
+        }
+    }
+
+    /// The provisional timeline the last frame was mapped on, to go with
+    /// that frame until it leaves or is dropped ([`commit`](Self::commit)).
+    fn mapped_on(&self) -> Option<Timeline> {
+        if self.timeline.is_some() {
+            None
+        } else {
+            self.provisional
+        }
+    }
+
+    /// A buffer mapped on `timeline` (as [`mapped_on`](Self::mapped_on)
+    /// said) is leaving the source: that timeline is the session's from now
+    /// on. The departing frame's own, not whatever was mapped last.
+    fn commit(&mut self, timeline: Option<Timeline>) {
+        if self.timeline.is_some() {
+            return;
+        }
+        let Some(timeline) = timeline else {
+            return;
+        };
+        self.provisional = None;
+        match timeline {
+            Timeline::Wallclock => {
+                tracing::debug!("rtspsrc: timestamps are a wallclock, from the sender reports");
+            }
+            Timeline::Relative => tracing::debug!(
+                "rtspsrc: no RTCP sender report before the first buffer; this session's \
+                 timestamps stay relative to the RTP origin (later reports are kept in \
+                 StreamInfo::sender_report)"
+            ),
+        }
+        self.timeline = Some(timeline);
+    }
+
+    /// The session reconnected: the timeline stays what it was. A wallclock
+    /// session drops each stream's frames until its new report arrives, one
+    /// RTCP interval, rather than going relative for good; a relative one
+    /// stays relative, behind the `DISCONT` the reconnect stamps.
+    fn reconnected(&mut self) {
+        self.provisional = None;
+        self.unanchored.clear();
+    }
 }
 
 /// Observe an [`RtspSession`]'s stream metadata while the session is running.
@@ -608,6 +746,11 @@ pub struct RtspStats {
     /// ending the session. A non-zero count here means the consumer cannot keep
     /// up with the camera.
     pub frames_dropped: u64,
+    /// Frames dropped on a wallclock session because their stream has no
+    /// RTCP Sender Report yet, so they have no place on the wallclock
+    /// (#564). Normal for a moment after connecting or reconnecting; a count
+    /// that keeps rising means a stream's reports never arrive.
+    pub frames_unanchored: u64,
     /// Connection start time. Re-stamped on every reconnect.
     pub connected_at: Option<std::time::Instant>,
     /// How many times the session has been rebuilt (#206).
@@ -864,8 +1007,8 @@ pub struct RtspSession {
     pending_discont: bool,
     /// Reconnects so far, for [`RtspStats`] and the bus warning.
     reconnects: u32,
-    /// Whether the "no sender report" fallback has been logged (#207).
-    warned_no_sender_report: bool,
+    /// How RTP timestamps become nanoseconds (#207, #564).
+    pts: PtsMapping,
 }
 
 impl RtspSession {
@@ -1036,7 +1179,7 @@ impl RtspSession {
             config,
             pending_discont: false,
             reconnects: 0,
-            warned_no_sender_report: false,
+            pts: PtsMapping::default(),
         })
     }
 
@@ -1060,7 +1203,9 @@ impl RtspSession {
         // (#207). `fresh.streams` already carries `sender_report: None`; this
         // is the assignment above, said explicitly because it is load-bearing.
         debug_assert!(self.streams.iter().all(|s| s.sender_report.is_none()));
-        self.warned_no_sender_report = false;
+        // The streams' reports are gone with the old connection; the
+        // timeline the session chose is not.
+        self.pts.reconnected();
         self.reconnects += 1;
         self.stats.reconnects = self.reconnects;
         self.stats.connected_at = Some(std::time::Instant::now());
@@ -1160,8 +1305,21 @@ impl RtspSession {
 
     /// Receive the next frame from the RTSP stream.
     ///
-    /// Returns `None` when the stream ends.
+    /// Returns `None` when the stream ends. The first frame returned decides
+    /// whether the session's timestamps are a wallclock (#564): see
+    /// [`RtspSenderReport`]. [`next_buffer`](Self::next_buffer), which skips
+    /// to the first keyframe, lets only the frames it returns decide.
     pub async fn next_frame(&mut self) -> Result<Option<RtspFrame>> {
+        let Some((frame, timeline)) = self.next_mapped().await? else {
+            return Ok(None);
+        };
+        self.pts.commit(timeline);
+        Ok(Some(frame))
+    }
+
+    /// The next frame, with the provisional timeline it was mapped on: the
+    /// session's timeline is not decided until a frame leaves.
+    async fn next_mapped(&mut self) -> Result<Option<(RtspFrame, Option<Timeline>)>> {
         loop {
             match self.session.next().await {
                 Some(Ok(item)) => {
@@ -1175,7 +1333,6 @@ impl RtspSession {
                                 self.refresh_stream_info(frame.stream_id());
                             }
                             let Some(buffer) = self.video_frame_to_buffer(frame)? else {
-                                self.stats.frames_dropped += 1;
                                 continue;
                             };
                             self.stats.video_frames += 1;
@@ -1183,16 +1340,15 @@ impl RtspSession {
                             if buffer.metadata().is_keyframe() {
                                 self.stats.video_keyframes += 1;
                             }
-                            return Ok(Some(RtspFrame::Video(buffer)));
+                            return Ok(Some((RtspFrame::Video(buffer), self.pts.mapped_on())));
                         }
                         CodecItem::AudioFrame(frame) => {
                             let Some(buffer) = self.audio_frame_to_buffer(frame)? else {
-                                self.stats.frames_dropped += 1;
                                 continue;
                             };
                             self.stats.audio_frames += 1;
                             self.stats.bytes_received += buffer.len() as u64;
-                            return Ok(Some(RtspFrame::Audio(buffer)));
+                            return Ok(Some((RtspFrame::Audio(buffer), self.pts.mapped_on())));
                         }
                         CodecItem::Rtcp(rtcp) => {
                             self.stats.rtcp_packets += 1;
@@ -1246,36 +1402,21 @@ impl RtspSession {
         self.publish_streams();
     }
 
-    /// Nanoseconds for an RTP timestamp on `stream_index` (#207).
+    /// Nanoseconds for an RTP timestamp on `stream_index` (#207, #564).
     ///
-    /// With a Sender Report the answer is a **wallclock**: nanoseconds since
-    /// the Unix epoch, so two machines watching the same camera agree on when
-    /// a frame was captured. Without one it is the old relative mapping — the
-    /// RTP counter scaled to nanoseconds, whose origin is whatever the camera
-    /// happened to be counting at PLAY.
-    ///
-    /// Falling back is normal, not a failure: many cheap cameras never send an
-    /// SR. It is logged once per session so an operator investigating skewed
-    /// timestamps can tell which mapping they are looking at.
-    fn timestamp_nanos(&mut self, stream_index: usize, ts: i64, default_rate: u32) -> u64 {
-        let stream = self.streams.get(stream_index);
-        let clock_rate = stream.map(|s| s.clock_rate).unwrap_or(default_rate);
-        if let Some(sr) = stream.and_then(|s| s.sender_report)
-            && let Some(nanos) = sr.to_unix_nanos(ts as u32, clock_rate)
-        {
-            return nanos;
-        }
-        if !self.warned_no_sender_report {
-            self.warned_no_sender_report = true;
-            tracing::debug!(
-                "rtspsrc: no RTCP sender report yet; timestamps are relative to the \
-                 RTP origin, not to a wallclock"
-            );
-        }
-        if ts < 0 || clock_rate == 0 {
-            return 0;
-        }
-        ((ts as u128 * 1_000_000_000) / clock_rate as u128) as u64
+    /// A **wallclock** (nanoseconds since the Unix epoch, so two machines
+    /// watching the same camera agree on when a frame was captured) when the
+    /// session's first frame had a Sender Report, and the old **relative**
+    /// mapping otherwise, for the whole session. Falling back is normal, not
+    /// a failure: many cheap cameras never send an SR. `None` drops the
+    /// frame: see [`PtsMapping::map`].
+    fn timestamp_nanos(&mut self, stream_index: usize, ts: i64, default_rate: u32) -> Option<u64> {
+        self.pts.map(
+            stream_index,
+            self.streams.get(stream_index),
+            ts,
+            default_rate,
+        )
     }
 
     /// Convert a retina VideoFrame to a Parallax Buffer.
@@ -1284,8 +1425,13 @@ impl RtspSession {
         let is_keyframe = frame.is_random_access_point();
         let timestamp = frame.timestamp();
 
-        // Wallclock-anchored when an SR has arrived, relative otherwise (#207).
-        let nanos = self.timestamp_nanos(frame.stream_id(), timestamp.timestamp(), 90_000);
+        // Wallclock-anchored or relative, as the session's first frame
+        // decided (#207, #564).
+        let Some(nanos) = self.timestamp_nanos(frame.stream_id(), timestamp.timestamp(), 90_000)
+        else {
+            self.stats.frames_unanchored += 1;
+            return Ok(None);
+        };
 
         let mut flags = BufferFlags::NONE;
         if is_keyframe {
@@ -1333,7 +1479,11 @@ impl RtspSession {
 
         // Same anchor as video (#207) — which is what makes lip sync possible
         // at all: both streams' timestamps land on one wallclock.
-        let nanos = self.timestamp_nanos(frame.stream_id(), timestamp.timestamp(), 48_000);
+        let Some(nanos) = self.timestamp_nanos(frame.stream_id(), timestamp.timestamp(), 48_000)
+        else {
+            self.stats.frames_unanchored += 1;
+            return Ok(None);
+        };
 
         // No `RtpMeta` — see the video path (#208).
         let mut metadata = Metadata::new()
@@ -1362,6 +1512,7 @@ impl RtspSession {
         metadata: Metadata,
     ) -> Result<Option<Buffer>> {
         let Some(mut slot) = self.output.try_acquire(data.len(), "rtspsrc")? else {
+            self.stats.frames_dropped += 1;
             return Ok(None);
         };
         slot.data_mut()[..data.len()].copy_from_slice(data);
@@ -1386,7 +1537,7 @@ impl RtspSession {
     /// the same name and so kept the session from ever *being* a source.)
     pub async fn next_buffer(&mut self) -> Result<Option<Buffer>> {
         loop {
-            let Some(frame) = self.next_frame().await? else {
+            let Some((frame, timeline)) = self.next_mapped().await? else {
                 return Ok(None);
             };
 
@@ -1399,6 +1550,9 @@ impl RtspSession {
                 self.saw_keyframe = true;
             }
 
+            // The first buffer out decides the session's timeline (#564),
+            // on the timeline it was itself mapped on.
+            self.pts.commit(timeline);
             return Ok(Some(frame.into_buffer()));
         }
     }
@@ -1834,6 +1988,118 @@ mod tests {
             codec_data: None,
             sender_report: None,
         }
+    }
+
+    /// A report that comes after the session's first buffer does not move
+    /// the timestamps onto the wallclock (#564): everything after it would
+    /// have been some 56 years after everything before, with no `DISCONT`.
+    /// A paced sink would wait decades for the next frame.
+    #[test]
+    fn a_report_after_the_first_buffer_leaves_the_timeline_relative() {
+        let mut mapping = PtsMapping::default();
+        let mut stream = video_stream(None);
+        assert_eq!(
+            mapping.map(0, Some(&stream), 90_000, 90_000),
+            Some(1_000_000_000)
+        );
+        mapping.commit(mapping.mapped_on());
+
+        let ntp_secs = 1_704_067_200u64 + NTP_TO_UNIX_SECS;
+        stream.sender_report = RtspSenderReport::from_ntp(ntp_secs << 32, 90_000);
+        assert_eq!(
+            mapping.map(0, Some(&stream), 180_000, 90_000),
+            Some(2_000_000_000),
+            "still relative"
+        );
+    }
+
+    /// A report there before the first buffer makes the session a wallclock;
+    /// a second stream without its own report yet is dropped until it has
+    /// one, not put decades before the first (#564).
+    #[test]
+    fn a_report_before_the_first_buffer_makes_the_session_a_wallclock() {
+        let mut mapping = PtsMapping::default();
+        let ntp_secs = 1_704_067_200u64 + NTP_TO_UNIX_SECS;
+        let mut video = video_stream(None);
+        video.sender_report = RtspSenderReport::from_ntp(ntp_secs << 32, 90_000);
+        let mut audio = video_stream(None);
+        audio.clock_rate = 48_000;
+
+        assert_eq!(
+            mapping.map(0, Some(&video), 180_000, 90_000),
+            Some(1_704_067_201_000_000_000)
+        );
+        mapping.commit(mapping.mapped_on());
+        assert_eq!(mapping.map(1, Some(&audio), 48_000, 48_000), None);
+        audio.sender_report = RtspSenderReport::from_ntp(ntp_secs << 32, 0);
+        assert_eq!(
+            mapping.map(1, Some(&audio), 48_000, 48_000),
+            Some(1_704_067_201_000_000_000)
+        );
+    }
+
+    /// Frames that never left the source decide nothing (#564, before
+    /// review): joining mid-GOP, the keyframe gate drops frames mapped
+    /// before the first report, and the report that arrives before the
+    /// first keyframe still makes the session a wallclock.
+    #[test]
+    fn a_frame_that_never_left_decides_nothing() {
+        let mut mapping = PtsMapping::default();
+        let mut stream = video_stream(None);
+        assert_eq!(
+            mapping.map(0, Some(&stream), 90_000, 90_000),
+            Some(1_000_000_000),
+            "mapped, then dropped by the gate"
+        );
+        let ntp_secs = 1_704_067_200u64 + NTP_TO_UNIX_SECS;
+        stream.sender_report = RtspSenderReport::from_ntp(ntp_secs << 32, 90_000);
+        assert_eq!(
+            mapping.map(0, Some(&stream), 180_000, 90_000),
+            Some(1_704_067_201_000_000_000)
+        );
+        mapping.commit(mapping.mapped_on());
+        assert_eq!(mapping.timeline, Some(Timeline::Wallclock));
+    }
+
+    /// The timeline committed is the departing frame's own, not the last
+    /// one mapped (#564, review 1017): a frame mapped before a report and
+    /// leaving after a later frame was mapped on the wallclock keeps the
+    /// session relative.
+    #[test]
+    fn the_frame_that_leaves_decides_not_the_last_mapped() {
+        let mut mapping = PtsMapping::default();
+        let mut stream = video_stream(None);
+        assert!(mapping.map(0, Some(&stream), 90_000, 90_000).is_some());
+        let first = mapping.mapped_on();
+        let ntp_secs = 1_704_067_200u64 + NTP_TO_UNIX_SECS;
+        stream.sender_report = RtspSenderReport::from_ntp(ntp_secs << 32, 90_000);
+        assert!(mapping.map(0, Some(&stream), 180_000, 90_000).is_some());
+        mapping.commit(first);
+        assert_eq!(mapping.timeline, Some(Timeline::Relative));
+    }
+
+    /// A reconnect keeps the session's timeline (#564, before review). The
+    /// new connection's streams have no report for a few seconds; deciding
+    /// again would have made every wallclock session relative at its first
+    /// reconnect, for good. Their frames wait for the report instead.
+    #[test]
+    fn a_reconnect_keeps_the_timeline() {
+        let mut mapping = PtsMapping::default();
+        let ntp_secs = 1_704_067_200u64 + NTP_TO_UNIX_SECS;
+        let mut video = video_stream(None);
+        video.sender_report = RtspSenderReport::from_ntp(ntp_secs << 32, 90_000);
+        assert!(mapping.map(0, Some(&video), 180_000, 90_000).is_some());
+        mapping.commit(mapping.mapped_on());
+
+        mapping.reconnected();
+        let fresh = video_stream(None);
+        assert_eq!(
+            mapping.map(0, Some(&fresh), 90_000, 90_000),
+            None,
+            "no report yet on the new connection: dropped, not relative"
+        );
+        mapping.commit(mapping.mapped_on());
+        assert_eq!(mapping.timeline, Some(Timeline::Wallclock));
     }
 
     fn handle_over(
