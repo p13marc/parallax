@@ -556,7 +556,9 @@ the layout and the format version do not change.
 `IpcSrc` also kept every arena it was ever sent. A receiver of an element
 that rebuilds its arena on every resize gained a mapping per resize. When
 no clone of an arena it registered is left in its process, `IpcSink` now
-sends a new `ControlMessage::ForgetArena` and `IpcSrc` drops the arena.
+sends a new `ControlMessage::ForgetArena` with its next buffer (so a sender
+that leaves an arena and then goes idle sends it only then, #642), and
+`IpcSrc` drops the arena.
 Nothing can name the arena again by then: each of its descriptors was
 acked, and the receiver acks only after mapping. An arena this process maps
 twice (a relay handed it by two paths) is forgotten only when both mappings

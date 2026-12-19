@@ -1877,9 +1877,18 @@ mod tests {
             _pad: [0; 56],
             slots: std::array::from_fn(|_| AtomicU32::new(QUEUE_EMPTY)),
         });
-        // Set when the consumer gives up, so a jammed run does not leave the
-        // producers spinning for the rest of the suite.
+        // Raised when the consumer stops, so a failing run does not leave
+        // the producers spinning on a full ring for the rest of the suite.
+        // A guard raises it, so every panic does: the deadline, an index
+        // that comes out twice, an index out of range (#625).
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _stop_producers = StopOnDrop(Arc::clone(&stop));
         let producers: Vec<_> = (0..PRODUCERS)
             .map(|p| {
                 let queue = Arc::clone(&queue);
@@ -1909,7 +1918,6 @@ mod tests {
                 }
                 None => {
                     if std::time::Instant::now() >= deadline {
-                        stop.store(true, Ordering::Relaxed);
                         panic!(
                             "the ring jammed with {got} of {} out ({} queued)",
                             PRODUCERS * EACH,
@@ -2425,15 +2433,20 @@ mod tests {
         }
     }
 
-    /// How many mappings of `arena`'s memfd this process has.
-    fn mappings_of(arena: &SharedArena) -> usize {
-        let ino = rustix::fs::fstat(arena.fd()).unwrap().st_ino.to_string();
+    /// How many mappings of the memfd with inode `ino` this process has.
+    fn mappings_of_inode(ino: u64) -> usize {
+        let ino = ino.to_string();
         std::fs::read_to_string("/proc/self/maps")
             .unwrap()
             .lines()
             .filter(|line| line.contains("/memfd:"))
             .filter(|line| line.split_whitespace().nth(4) == Some(ino.as_str()))
             .count()
+    }
+
+    /// How many mappings of `arena`'s memfd this process has.
+    fn mappings_of(arena: &SharedArena) -> usize {
+        mappings_of_inode(rustix::fs::fstat(arena.fd()).unwrap().st_ino)
     }
 
     /// A process unmaps its view of an arena when its own last handle goes,
@@ -2470,14 +2483,7 @@ mod tests {
         drop(remote);
         drop(client);
         // The file is still open through `fd`; nothing maps it.
-        let ino = rustix::fs::fstat(&fd).unwrap().st_ino.to_string();
-        let left = std::fs::read_to_string("/proc/self/maps")
-            .unwrap()
-            .lines()
-            .filter(|line| line.contains("/memfd:"))
-            .filter(|line| line.split_whitespace().nth(4) == Some(ino.as_str()))
-            .count();
-        assert_eq!(left, 0);
+        assert_eq!(mappings_of_inode(rustix::fs::fstat(&fd).unwrap().st_ino), 0);
     }
 
     #[test]

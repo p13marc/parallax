@@ -67,6 +67,11 @@ pub enum ControlMessage {
     /// after mapping it. The src drops its cache entry, and its mapping
     /// goes with the last buffer it handed downstream. No fd.
     ///
+    /// The sink sends it from `consume`, ahead of the next descriptor, not
+    /// when the arena's last clone goes (#642). If the stream moves off an
+    /// arena and then goes idle, the sink sends nothing until its next
+    /// buffer, and the src keeps the arena mapped until then.
+    ///
     /// Last, so the variants before it keep their wire discriminants.
     ForgetArena {
         /// The arena's id, as `RegisterArena` carried it.

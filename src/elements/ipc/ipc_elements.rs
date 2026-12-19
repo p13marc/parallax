@@ -197,6 +197,17 @@ async fn sink_ack_reaper(shared: std::sync::Arc<SinkShared>) {
 /// arena is left in this process, a `ForgetArena` lets the peer unmap it
 /// (#540): an element that rebuilds its arena on every resize used to leave
 /// one more mapping in the receiver each time.
+///
+/// That message goes out from `consume`, ahead of the next buffer's
+/// descriptor, and only while two or more arenas are registered (#642). The
+/// sink's own in-flight pins count as clones, and the ack reaper drops them,
+/// but the reaper does not own the control socket and never sends
+/// `ForgetArena`. So a sender that moves to a new arena and then goes idle
+/// leaves the old one in the receiver's [`IpcSrc`] cache until its next
+/// buffer, or until that `IpcSrc` is dropped. In a stream that is one buffer
+/// late at most; nothing should count on an ack to evict an arena. Even
+/// after `ForgetArena` the receiver's mapping goes only with the last buffer
+/// downstream still holds from it.
 pub struct IpcSink {
     /// Path to the Unix socket.
     path: PathBuf,
@@ -367,6 +378,11 @@ impl IpcSink {
     /// Tell the peer about every registered arena this process no longer
     /// holds (#540). Nothing can name such an arena again, and its last
     /// descriptor has been acked, because a pin is dropped only on the ack.
+    ///
+    /// Only `consume` calls this, with the next buffer in hand (#642): the
+    /// reaper that drops an arena's last pin has no socket to send on. An
+    /// arena left while the sender is idle stays in the peer's cache until
+    /// the next buffer.
     fn forget_retired_arenas(&mut self) -> Result<()> {
         for arena_id in self.registered_arenas.take_retired() {
             self.send_message(&ControlMessage::ForgetArena { arena_id })?;
