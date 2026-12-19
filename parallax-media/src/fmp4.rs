@@ -877,7 +877,10 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
         // Each track's first entry point in the fragment carries the sets
         // whatever the budget: nothing before it may have (the first
         // fragment, or the first after a seek), and a tiny keyframe with
-        // large sets is legal. The budget charges the ones after it.
+        // large sets is legal. It is exempt from the budget's check, not
+        // from its charge (#648): it spends the budget like any other, so in
+        // a small fragment a later keyframe of the same track may go without
+        // the sets, which the decoder has from the first a moment before.
         let mut entered: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
         let refuse = |stats: &mut FMp4DemuxStats, why: &str| {
             stats.bad_samples += 1;
@@ -1556,8 +1559,8 @@ mod tests {
 
     /// A fragment's first keyframe carries the parameter sets even when they
     /// are larger than its `mdat` (#548, review 1004): nothing before it may
-    /// have delivered them, as after a seek. The budget charges only the
-    /// entry points after it.
+    /// have delivered them, as after a seek. It is exempt from the budget's
+    /// check; it still spends the budget (#648).
     #[test]
     fn a_tiny_first_keyframe_keeps_its_parameter_sets() {
         let mut demux = FMp4Demux::new();
@@ -1606,6 +1609,68 @@ mod tests {
         };
         assert_eq!(unit.len(), sets + 8, "the sets, then the IDR");
         assert_eq!(&unit[sets..], &[0, 0, 0, 1, 0x65, 0x88, 0x80, 0x00]);
+    }
+
+    /// A track's first entry point is exempt from the sets budget's check,
+    /// not from its charge (#648): in a fragment whose `mdat` holds the sets
+    /// once but not twice, the track's second keyframe goes without them.
+    /// The decoder has them from the first, a moment before.
+    #[test]
+    fn a_later_keyframe_past_the_sets_budget_goes_without() {
+        let mut demux = FMp4Demux::new();
+        feed(&mut demux, &H264[..1], usize::MAX);
+        let track = demux.init.as_ref().unwrap().video.unwrap();
+        let sets: usize = {
+            let init = demux.init.as_ref().unwrap();
+            let config = init.tracks.nal_config(track).unwrap();
+            config.params.iter().map(|nal| 4 + nal.len()).sum()
+        };
+        // Two keyframes in an mdat that holds the sets once and not twice,
+        // counted as the budget counts it: the whole box, header and all.
+        let size = sets - 5;
+        let mut keyframe = ((size - 4) as u32).to_be_bytes().to_vec();
+        keyframe.push(0x65);
+        keyframe.resize(size, 0x88);
+        let mdat = boxed(b"mdat", &keyframe.repeat(2));
+        assert!(
+            sets <= mdat.len() && mdat.len() < 2 * sets,
+            "{sets} bytes of sets"
+        );
+        // tfhd: default duration, size and flags (0: a sync sample).
+        let tfhd = [
+            &[0, 0, 0, 0x38][..],
+            &track.to_be_bytes(),
+            &512u32.to_be_bytes(),
+            &(size as u32).to_be_bytes(),
+            &0u32.to_be_bytes(),
+        ]
+        .concat();
+        let traf = |offset: u32| {
+            let mut traf = boxed(b"tfhd", &tfhd);
+            let mut tfdt = vec![1, 0, 0, 0];
+            tfdt.extend_from_slice(&0u64.to_be_bytes());
+            traf.extend(boxed(b"tfdt", &tfdt));
+            let trun = [
+                &[0, 0, 0, 1][..],
+                &2u32.to_be_bytes(),
+                &offset.to_be_bytes(),
+            ]
+            .concat();
+            traf.extend(boxed(b"trun", &trun));
+            boxed(b"moof", &boxed(b"traf", &traf))
+        };
+        let offset = (traf(0).len() + 8) as u32;
+        let mut fragment = traf(offset);
+        fragment.extend(mdat);
+
+        let out = demux.push_all(&fragment).unwrap();
+        assert_eq!(out.len(), 2);
+        let (first, second) = (out[0].1.as_bytes(), out[1].1.as_bytes());
+        assert_eq!(first.len(), sets + size, "the sets, then the IDR");
+        assert_eq!(&first[sets..sets + 5], &[0, 0, 0, 1, 0x65]);
+        assert_eq!(second.len(), size, "the IDR alone");
+        assert_eq!(&second[..5], &[0, 0, 0, 1, 0x65]);
+        assert_eq!(demux.stats().bad_samples, 0);
     }
 
     /// What waits for room is bounded across fragments (#548, review 1005):

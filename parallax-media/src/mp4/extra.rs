@@ -910,6 +910,55 @@ mod tests {
         assert_eq!((track.duration, track.size), (512, 4096));
     }
 
+    /// The `trex` boxes are read to the cap and no further (#651, #616):
+    /// the tracks read before it keep their defaults, the read ends without
+    /// an error, and once a box would cross the cap the walk stops, so a
+    /// small box after it that would still fit is not read either. The cap
+    /// itself is reachable: 2048 boxes of 32 bytes fill it exactly.
+    #[test]
+    fn the_trex_boxes_past_the_cap_are_not_read_and_those_before_it_are() {
+        // A `trex` for `track`, 32 bytes, or more by `pad` trailing bytes.
+        fn trex(track: u32, pad: usize) -> Vec<u8> {
+            let mut payload = vec![0, 0, 0, 0];
+            for value in [track, 1, track, 10 * track, 0] {
+                payload.extend_from_slice(&value.to_be_bytes());
+            }
+            payload.resize(payload.len() + pad, 0);
+            boxed(b"trex", &payload)
+        }
+        fn read(mvex: &[u8]) -> HashMap<u32, crate::fmp4::Defaults> {
+            let file = boxed(b"moov", &boxed(b"mvex", mvex));
+            let mut reader = Cursor::new(file);
+            let (moov, moov_end) = find_child(&mut reader, b"moov", 0, u64::MAX)
+                .unwrap()
+                .unwrap();
+            let (mvex, mvex_end) = find_child(&mut reader, b"mvex", moov, moov_end)
+                .unwrap()
+                .unwrap();
+            read_trex_defaults(&mut reader, mvex, mvex_end).unwrap()
+        }
+        assert_eq!(trex(1, 0).len(), 32);
+        let full = (MVEX_MAX / 32) as u32;
+
+        // Exactly the cap: every box is read.
+        let mvex: Vec<u8> = (1..=full).flat_map(|track| trex(track, 0)).collect();
+        assert_eq!(read(&mvex).len(), full as usize, "the cap is reachable");
+
+        // One box short of the cap, then one that crosses it (64 bytes),
+        // then one that would still fit (32 bytes).
+        let mut mvex: Vec<u8> = (1..full).flat_map(|track| trex(track, 0)).collect();
+        mvex.extend(trex(5000, 32));
+        mvex.extend(trex(5001, 0));
+        let defaults = read(&mvex);
+        assert_eq!(defaults.len(), full as usize - 1);
+        for track in 1..full {
+            let got = defaults.get(&track).expect("a track before the cap");
+            assert_eq!((got.duration, got.size), (track, 10 * track));
+        }
+        assert!(!defaults.contains_key(&5000), "the box crossing the cap");
+        assert!(!defaults.contains_key(&5001), "the walk stops at the cap");
+    }
+
     /// Asking how long the file is leaves the reader where it was (#616):
     /// it used to be left at the end, which every read through it survived
     /// only because each begins with a seek.
