@@ -159,6 +159,7 @@ fn resolve_image_input(
 mod jpeg_codec {
     use super::*;
     use zune_jpeg::JpegDecoder as ZuneJpegDecoder;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
 
     /// JPEG decoder using zune-jpeg (pure Rust).
     ///
@@ -171,10 +172,15 @@ mod jpeg_codec {
     impl JpegDecoder {
         /// The output arena, sized by the executor at start.
         ///
-        /// A 1 MiB floor on the slot: compressed frame sizes vary, and the
-        /// slot size is fixed when the arena is built from the first one.
+        /// A 1 MiB floor on the slot, and growth past it: a decoded frame's
+        /// size follows the picture's, and since #566 its colour model too
+        /// (a grey frame is a third of a colour one of the same size). Fixed
+        /// at the first frame, a colour picture after a grey one ended the
+        /// run (#566, before review).
         fn new_output_arena() -> OutputArena {
-            OutputArena::new(defaults::VIDEO_DECODER_SLOT_COUNT).with_min_slot_size(1024 * 1024)
+            OutputArena::new(defaults::VIDEO_DECODER_SLOT_COUNT)
+                .with_min_slot_size(1024 * 1024)
+                .grow_to_fit()
         }
 
         /// Create a new JPEG decoder.
@@ -220,16 +226,55 @@ mod jpeg_codec {
             let width = info.width as u32;
             let height = info.height as u32;
 
+            // One, three and four components are the pictures zune-jpeg
+            // writes as such. Two (or more than four) come out as RGB with
+            // bands left empty, which a label would call a picture (#566,
+            // before review).
+            if !matches!(info.components, 1 | 3 | 4) {
+                return Err(Error::Element(format!(
+                    "JPEG with {} components: no pixel format describes it",
+                    info.components
+                )));
+            }
+
+            // A grayscale picture is asked for as one: zune-jpeg writes RGB
+            // unless told otherwise, three bytes for each grey one.
+            if info.components == 1 {
+                decoder.set_options(
+                    zune_jpeg::zune_core::options::DecoderOptions::default()
+                        .jpeg_set_out_colorspace(ColorSpace::Luma),
+                );
+            }
+
             // Decode pixels
             let pixels = decoder
                 .decode()
                 .map_err(|e| Error::Element(format!("JPEG decode failed: {:?}", e)))?;
 
-            let pixel_format = match info.components {
-                1 => crate::format::PixelFormat::Gray8,
-                4 => crate::format::PixelFormat::Rgba,
-                _ => crate::format::PixelFormat::Rgb24,
+            // Labelled by what the decoder wrote, not by what the file holds
+            // (#566): a CMYK picture comes out as RGB, and a label read off
+            // the component count called it RGBA and a grey one `Gray8`
+            // over three bytes a pixel.
+            let written = decoder.output_colorspace().unwrap_or(ColorSpace::RGB);
+            let pixel_format = match written {
+                ColorSpace::Luma => crate::format::PixelFormat::Gray8,
+                ColorSpace::RGB => crate::format::PixelFormat::Rgb24,
+                ColorSpace::RGBA => crate::format::PixelFormat::Rgba,
+                ColorSpace::BGR => crate::format::PixelFormat::Bgr24,
+                ColorSpace::BGRA => crate::format::PixelFormat::Bgra,
+                other => {
+                    return Err(Error::Element(format!(
+                        "JPEG decoded to {other:?}, which no pixel format describes"
+                    )));
+                }
             };
+            let expected = width as usize * height as usize * written.num_components();
+            if pixels.len() != expected {
+                return Err(Error::Element(format!(
+                    "JPEG decoded to {} bytes, not the {expected} of {width}x{height} {written:?}",
+                    pixels.len()
+                )));
+            }
 
             let mut slot = self.output.acquire(pixels.len(), "jpegdecoder")?;
             slot.data_mut()[..pixels.len()].copy_from_slice(&pixels);
@@ -826,6 +871,112 @@ mod tests {
             // Geometry travels in-band, so a test frame describes itself too.
             metadata.set_video_dims(W, H, crate::format::PixelFormat::Rgb24);
             Buffer::new(MemoryHandle::with_len(slot, data.len()), metadata)
+        }
+
+        /// A JPEG of `color` pixels (`channels` bytes each) in a flat grey
+        /// that every colour model can say.
+        fn jpeg_of(color: jpeg_encoder::ColorType, channels: usize) -> Vec<u8> {
+            let pixels = vec![128u8; W as usize * H as usize * channels];
+            let mut out = Vec::new();
+            jpeg_encoder::Encoder::new(&mut out, 90)
+                .encode(&pixels, W as u16, H as u16, color)
+                .unwrap();
+            out
+        }
+
+        fn jpeg_buffer(jpeg: &[u8]) -> Buffer {
+            let arena = SharedArena::new(jpeg.len(), 1).unwrap();
+            let mut slot = arena.acquire().unwrap();
+            slot.data_mut()[..jpeg.len()].copy_from_slice(jpeg);
+            Buffer::new(
+                MemoryHandle::with_len(slot, jpeg.len()),
+                Metadata::from_sequence(0),
+            )
+        }
+
+        fn decode(jpeg: &[u8]) -> Buffer {
+            JpegDecoder::new()
+                .transform(jpeg_buffer(jpeg))
+                .unwrap()
+                .into_single()
+                .expect("a decoded frame")
+        }
+
+        /// A colour picture after a grey one of the same size fits (#566,
+        /// before review). The slot was sized by the first frame, a grey
+        /// 1280x720 is under the 1 MiB floor, and the colour one after it,
+        /// 2.7 MB, ended the run.
+        #[test]
+        fn a_colour_picture_after_a_grey_one_fits() {
+            let (w, h) = (1280u16, 720u16);
+            let mut decoder = JpegDecoder::new();
+            for (color, channels) in [
+                (jpeg_encoder::ColorType::Luma, 1),
+                (jpeg_encoder::ColorType::Rgb, 3),
+            ] {
+                let pixels = vec![128u8; usize::from(w) * usize::from(h) * channels];
+                let mut jpeg = Vec::new();
+                jpeg_encoder::Encoder::new(&mut jpeg, 90)
+                    .encode(&pixels, w, h, color)
+                    .unwrap();
+                let frame = decoder
+                    .transform(jpeg_buffer(&jpeg))
+                    .unwrap_or_else(|e| panic!("{color:?}: {e}"))
+                    .into_single()
+                    .expect("a decoded frame");
+                assert_eq!(frame.as_bytes().len(), pixels.len(), "{color:?}");
+            }
+        }
+
+        /// A JPEG of two components is refused by name (#566, before
+        /// review): zune-jpeg writes it as RGB with a band left empty, and it
+        /// was labelled `Rgb24`. Made from a grey one whose frame header
+        /// claims a second component.
+        #[test]
+        fn a_two_component_jpeg_is_refused() {
+            let grey = jpeg_of(jpeg_encoder::ColorType::Luma, 1);
+            let sof = grey
+                .windows(2)
+                .position(|m| m == [0xff, 0xc0])
+                .expect("a baseline frame header");
+            // FF C0, length, precision, height, width, Nf, then Nf × 3.
+            let len = usize::from(u16::from_be_bytes([grey[sof + 2], grey[sof + 3]]));
+            assert_eq!(grey[sof + 9], 1, "one component");
+            let mut two = grey[..sof + 2].to_vec();
+            two.extend_from_slice(&(len as u16 + 3).to_be_bytes());
+            two.extend_from_slice(&grey[sof + 4..sof + 9]);
+            two.push(2);
+            two.extend_from_slice(&grey[sof + 10..sof + 13]);
+            two.extend_from_slice(&[2, 0x11, 0]);
+            two.extend_from_slice(&grey[sof + 2 + len..]);
+            let err = JpegDecoder::new()
+                .transform(jpeg_buffer(&two))
+                .expect_err("two components are not a picture");
+            assert!(err.to_string().contains("2 components"), "{err}");
+        }
+
+        /// The decoded frame is labelled what its bytes are (#566). zune-jpeg
+        /// writes RGB unless asked otherwise; the label was read off the
+        /// file's component count, so a grey picture was three bytes a pixel
+        /// called `Gray8`, and a CMYK one three called `Rgba`.
+        #[test]
+        fn the_decoded_frame_is_labelled_what_was_written() {
+            for (color, channels, format) in [
+                (jpeg_encoder::ColorType::Luma, 1, PixelFormat::Gray8),
+                (jpeg_encoder::ColorType::Rgb, 3, PixelFormat::Rgb24),
+                (jpeg_encoder::ColorType::Cmyk, 4, PixelFormat::Rgb24),
+            ] {
+                let frame = decode(&jpeg_of(color, channels));
+                let Some(MediaFormat::VideoRaw(video)) = frame.metadata().format else {
+                    panic!("{color:?}: no raw video format");
+                };
+                assert_eq!(video.pixel_format, format, "{color:?}");
+                assert_eq!(
+                    frame.as_bytes().len(),
+                    crate::format::PlaneLayout::packed(format, W, H).required_len(format, W, H),
+                    "{color:?}: the bytes are what the label says"
+                );
+            }
         }
 
         /// #44: the preview branch's byte cost must be readable on a running

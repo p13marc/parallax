@@ -344,6 +344,21 @@ until its next scheduled keyframe, which by default never comes. Packets a
 failed drain left behind are forgotten too, rather than handed out after
 the seek with times from before it.
 
+### Fixed: `JpegDecoder` labels a grayscale or CMYK picture by what it wrote (#566)
+
+zune-jpeg writes RGB unless told otherwise, but the label came from the
+file's component count. A grayscale JPEG decoded to three bytes a pixel
+labelled `Gray8`, and a CMYK one to three bytes labelled `Rgba`. A grayscale
+picture is now decoded as `Gray8`, one byte a pixel. Every frame is labelled
+from the decoder's output colorspace, and its size is checked against that
+label.
+
+Since a grey picture now decodes to a third of a colour one's bytes, the
+decoder's output arena grows to fit: sized by a grey first frame, it ended
+the run at a colour one. A JPEG of two components (or more than four),
+which zune-jpeg writes as RGB with bands left empty, is refused with an
+error naming the count.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
