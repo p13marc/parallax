@@ -32,6 +32,22 @@ without checking its modifier, so a VA-API frame (Y-tiled) was shown as
 garbage. A dma-buf whose modifier is not linear is now an error on the
 upload paths, naming the modifier, as `memorycopy` already refuses one.
 
+### Fixed: a VP9 intra-only frame states the depth, and a zero-size superframe entry is no frame (#665, #699)
+
+`Vp9KeyframeHeader` read keyframes only. An intra-only frame (hidden, not
+a keyframe) carries the sync code and, in profiles 1 to 3, the colour
+configuration too, so a 10-bit stream that opened at one left
+`VaapiDecoder` allocating 8-bit NV12 frames for it, and the failure was
+the driver's bare "invalid parameter"; `VpxDecoder`'s high-bit-depth error and
+the MKV track probe missed it the same way. `parse` and `find` now read an
+intra-only frame's header as well: its colour configuration where it has
+one, and 8-bit where it has none (profile 0, which is 4:2:0 8-bit by
+definition). An inter frame and a show-existing frame still give `None`.
+`codec::vpx::vp9_frames` yielded an empty frame for a superframe index
+entry of size zero, which a caller reading the frame's first byte would
+panic on. Such an entry is now skipped, so every frame it yields has at
+least one byte.
+
 ### Fixed: a VP9 superframe is walked to its keyframe (#614)
 
 The stream's depth (and the WebCodecs codec string) was read from an

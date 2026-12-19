@@ -255,10 +255,11 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 }
 
 /// A video track's bits per sample (#324). AV1's configuration record is
-/// mandatory and exact, and so is a VP9 keyframe's header — the track's
-/// first frame, which is the only place WebM's VP9 states it. Failing both,
-/// `BitsPerChannel`, which is optional and, where a muxer writes it, says
-/// the same thing for any codec.
+/// mandatory and exact, and so is the header of a VP9 keyframe or
+/// intra-only frame (#665) — the track's first frame, which is the only
+/// place WebM's VP9 states it. Failing both, `BitsPerChannel`, which is
+/// optional and, where a muxer writes it, says the same thing for any
+/// codec.
 fn bit_depth_of(
     codec: &MkvCodec,
     codec_private: Option<&[u8]>,

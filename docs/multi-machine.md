@@ -299,7 +299,7 @@ A browser consumes the same key expression through
   configuration — which is exactly what `@media` carries, since the plane's
   samples are whole access units with in-band parameter sets on keyframes.
 - The codec string is in the stream: `codec::webcodecs::codec_string` reads
-  `avc1.…`/`hev1.…` from the SPS, `vp09.…` from a keyframe header and
+  `avc1.…`/`hev1.…` from the SPS, `vp09.…` from a keyframe or intra-only frame header and
   `av01.…` from the sequence header, and refuses the H.264 profiles no
   browser decodes (`h264_browser_compatible`).
 

@@ -62,6 +62,10 @@ pub fn vp9_is_keyframe(data: &[u8]) -> Option<bool> {
 /// the marker again. An index that does not add up (the marker absent at
 /// its start, sizes past the frames) is not one, and the chunk is one
 /// frame.
+///
+/// An index entry of size zero names no bytes, and is skipped (#699):
+/// every frame this yields has at least one byte, as an empty chunk with
+/// no index yields nothing.
 pub fn vp9_frames(chunk: &[u8]) -> Vp9Frames<'_> {
     match superframe_index(chunk) {
         Some((frames, sizes, size_bytes)) => Vp9Frames {
@@ -96,11 +100,16 @@ impl<'a> Iterator for Vp9Frames<'a> {
             // No index: the chunk once, if there is anything to it.
             return (!self.rest.is_empty()).then(|| std::mem::take(&mut self.rest));
         }
-        let (size, sizes) = self.sizes.split_at_checked(self.size_bytes)?;
-        self.sizes = sizes;
-        let (frame, rest) = self.rest.split_at_checked(little_endian(size))?;
-        self.rest = rest;
-        Some(frame)
+        loop {
+            let (size, sizes) = self.sizes.split_at_checked(self.size_bytes)?;
+            self.sizes = sizes;
+            let (frame, rest) = self.rest.split_at_checked(little_endian(size))?;
+            self.rest = rest;
+            // A zero-size entry is no frame.
+            if !frame.is_empty() {
+                return Some(frame);
+            }
+        }
     }
 }
 
@@ -132,10 +141,13 @@ fn little_endian(bytes: &[u8]) -> usize {
         .fold(0usize, |n, &b| (n << 8) | usize::from(b))
 }
 
-/// What a VP9 keyframe's uncompressed header says about its stream.
+/// What a VP9 keyframe's uncompressed header says about its stream, or an
+/// intra-only frame's (#665).
 ///
-/// Only a keyframe carries this: the colour configuration and the frame size
-/// are sent once and inherited by every frame until the next one.
+/// Only those two carry this: the colour configuration is sent with them
+/// and inherited by every inter frame until the next one. An intra-only
+/// frame in profile 0 sends none, being 8-bit 4:2:0 by definition, and
+/// reads as that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vp9KeyframeHeader {
     /// Profile 0–3: 0 is 8-bit 4:2:0, 1 other 8-bit subsamplings, 2 and 3
@@ -149,27 +161,33 @@ pub struct Vp9KeyframeHeader {
     pub height: u32,
 }
 
-/// `frame_sync_code`, the three bytes after a keyframe's leading flags.
+/// `frame_sync_code`, the three bytes after the leading flags of a keyframe
+/// or an intra-only frame.
 const VP9_SYNC_CODE: u32 = 0x49_83_42;
 /// `color_space` value for sRGB, whose range and subsampling are implied.
 const VP9_CS_RGB: u32 = 7;
 
 impl Vp9KeyframeHeader {
-    /// Read a keyframe's header. `None` for a frame that is not a keyframe,
-    /// and for bytes that are not a VP9 frame.
+    /// Read the header of a keyframe or an intra-only frame. `None` for any
+    /// other frame (an inter frame, a show-existing one), and for bytes that
+    /// are not a VP9 frame.
     ///
     /// After the bits [`vp9_is_keyframe`] reads (VP9 bitstream spec §6.2):
     ///
     /// ```text
     /// show_frame              f(1)
     /// error_resilient_mode    f(1)
+    /// [not a keyframe]
+    ///   [!show_frame] intra_only f(1)  0, or not coded: an inter frame
+    ///   [!error_resilient_mode] reset_frame_context f(2)
     /// frame_sync_code         f(24)  == 0x498342
-    /// color_config():
+    /// color_config(), absent from a profile 0 intra-only frame:
     ///   [profile >= 2] ten_or_twelve_bit f(1)
     ///   color_space           f(3)
     ///   [color_space != RGB]  color_range f(1)
     ///                         [profile 1 or 3] subsampling_x f(1), subsampling_y f(1), reserved f(1)
     ///   [color_space == RGB]  [profile 1 or 3] reserved f(1)
+    /// [intra-only] refresh_frame_flags f(8)
     /// frame_size():
     ///   frame_width_minus_1   f(16)
     ///   frame_height_minus_1  f(16)
@@ -178,10 +196,10 @@ impl Vp9KeyframeHeader {
         Self::parse_frame(data)
     }
 
-    /// The header of the keyframe in a chunk, which may be a superframe
-    /// (#614): the first of its frames that is a keyframe.
-    /// [`parse`](Self::parse) reads one frame, and a superframe's first
-    /// frame need not be its keyframe.
+    /// The header in a chunk, which may be a superframe (#614): that of the
+    /// first of its frames to state one, a keyframe or an intra-only frame
+    /// (#665). [`parse`](Self::parse) reads one frame, and a superframe's
+    /// first frame need not be the one.
     ///
     /// What a container block or a decoder's access unit holds is a chunk,
     /// so this is what reads one; the AV1 twin is `SequenceHeader::find`.
@@ -192,35 +210,56 @@ impl Vp9KeyframeHeader {
     fn parse_frame(data: &[u8]) -> Option<Self> {
         use super::webcodecs::BitReader;
 
-        if !vp9_is_keyframe(data)? {
-            return None;
-        }
         let mut r = BitReader::new(data);
-        r.skip(2)?; // frame_marker
+        if r.bits(2)? != 0b10 {
+            return None; // frame_marker: not a VP9 frame
+        }
         let low = r.bits(1)?;
         let high = r.bits(1)?;
         let profile = (high << 1 | low) as u8;
         if profile == 3 {
             r.skip(1)?; // reserved_zero
         }
-        r.skip(4)?; // show_existing_frame, frame_type, show_frame, error_resilient_mode
+        if r.flag()? {
+            return None; // show_existing_frame: it has no header to give
+        }
+        let key = !r.flag()?; // frame_type: 0 = KEY_FRAME
+        let show_frame = r.flag()?;
+        let error_resilient = r.flag()?;
+        if !key {
+            // intra_only is coded for a hidden frame alone: a shown frame
+            // that is not a keyframe is an inter frame.
+            if show_frame || !r.flag()? {
+                return None;
+            }
+            if !error_resilient {
+                r.skip(2)?; // reset_frame_context
+            }
+        }
         if r.bits(24)? != VP9_SYNC_CODE {
             return None;
         }
 
+        // color_config(), which a profile 0 intra-only frame goes without:
+        // it is 8-bit 4:2:0 by definition.
         let bit_depth = if profile >= 2 {
             if r.flag()? { 12 } else { 10 }
         } else {
             8
         };
-        let odd_profile = profile == 1 || profile == 3;
-        if r.bits(3)? != VP9_CS_RGB {
-            r.skip(1)?; // color_range
-            if odd_profile {
-                r.skip(3)?; // subsampling_x, subsampling_y, reserved_zero
+        if key || profile > 0 {
+            let odd_profile = profile == 1 || profile == 3;
+            if r.bits(3)? != VP9_CS_RGB {
+                r.skip(1)?; // color_range
+                if odd_profile {
+                    r.skip(3)?; // subsampling_x, subsampling_y, reserved_zero
+                }
+            } else if odd_profile {
+                r.skip(1)?; // reserved_zero
             }
-        } else if odd_profile {
-            r.skip(1)?; // reserved_zero
+        }
+        if !key {
+            r.skip(8)?; // refresh_frame_flags
         }
 
         Some(Self {
@@ -329,6 +368,153 @@ mod header_tests {
         assert_eq!(vp9_frames(&tail).collect::<Vec<_>>(), [&tail[..]]);
     }
 
+    /// A superframe index entry of size zero holds no frame, and is skipped
+    /// (#699). It was yielded as an empty frame, which a caller reading the
+    /// frame's first byte would panic on.
+    #[test]
+    fn a_zero_size_superframe_entry_is_no_frame() {
+        let inter: &[u8] = &[0x84, 0x00, 0x40, 0x92];
+        let key = keyframe(0x92, &[0x20, 0x01, 0xf8, 0x01, 0xf8]);
+        let (key, empty): (&[u8], &[u8]) = (&key, &[]);
+        for size_bytes in 1..=4 {
+            for frames in [
+                [empty, inter, key],
+                [inter, empty, key],
+                [inter, key, empty],
+            ] {
+                let chunk = superframe(&frames, size_bytes);
+                assert_eq!(
+                    vp9_frames(&chunk).collect::<Vec<_>>(),
+                    [inter, key],
+                    "{size_bytes} bytes a size, {frames:02x?}"
+                );
+                assert_eq!(
+                    Vp9KeyframeHeader::find(&chunk),
+                    Vp9KeyframeHeader::parse(key)
+                );
+            }
+        }
+        // An index of nothing but empty entries holds no frame at all.
+        assert_eq!(vp9_frames(&superframe(&[&[]], 1)).count(), 0);
+        assert_eq!(vp9_frames(&superframe(&[&[], &[]], 2)).count(), 0);
+    }
+
+    /// `fields` as `(value, width)` pairs, most significant bit first, the
+    /// last byte padded with zeros.
+    fn bits(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for &(value, width) in fields {
+            for i in (0..width).rev() {
+                if at % 8 == 0 {
+                    out.push(0);
+                }
+                let bit = ((value >> i) & 1) as u8;
+                *out.last_mut().unwrap() |= bit << (7 - at % 8);
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// A hidden intra-only frame's header: `profile`, error-resilient or
+    /// not, `color` as the colour config's fields (profile 0 has none),
+    /// refresh flags 0xff and the size.
+    fn intra_only(
+        profile: u32,
+        error_resilient: bool,
+        color: &[(u32, u32)],
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let mut fields = vec![(0b10, 2), (profile & 1, 1), (profile >> 1, 1)];
+        if profile == 3 {
+            fields.push((0, 1)); // reserved_zero
+        }
+        fields.extend([
+            (0, 1),                          // show_existing_frame
+            (1, 1),                          // frame_type: not a keyframe
+            (0, 1),                          // show_frame
+            (u32::from(error_resilient), 1), // error_resilient_mode
+            (1, 1),                          // intra_only
+        ]);
+        if !error_resilient {
+            fields.push((0, 2)); // reset_frame_context
+        }
+        fields.push((VP9_SYNC_CODE, 24));
+        fields.extend_from_slice(color);
+        fields.extend([(0xff, 8), (width - 1, 16), (height - 1, 16)]);
+        bits(&fields)
+    }
+
+    /// An intra-only frame states the stream's depth as a keyframe does
+    /// (#665): in profiles 1 to 3 it carries the sync code and a colour
+    /// config, and in profile 0 it is 8-bit 4:2:0 by definition. Only
+    /// keyframes were read, so a 10-bit stream that opened at one left
+    /// `VaapiDecoder` allocating 8-bit frames for it.
+    #[test]
+    fn an_intra_only_frame_states_its_depth() {
+        let header = |profile, bit_depth| {
+            Some(Vp9KeyframeHeader {
+                profile,
+                bit_depth,
+                width: 352,
+                height: 288,
+            })
+        };
+        // ten_or_twelve_bit 0, color_space BT.709, studio range.
+        let ten_bit_709 = [(0, 1), (2, 3), (0, 1)];
+        let ten_bit = intra_only(2, false, &ten_bit_709, 352, 288);
+        // The issue's example: profile 2, 10-bit.
+        assert_eq!(ten_bit[..5], [0x94, 0x89, 0x30, 0x68, 0x44]);
+        assert_eq!(Vp9KeyframeHeader::parse(&ten_bit), header(2, 10));
+        // Error-resilient: no reset_frame_context.
+        let resilient = intra_only(2, true, &ten_bit_709, 352, 288);
+        assert_eq!(resilient[0], 0x95);
+        assert_eq!(Vp9KeyframeHeader::parse(&resilient), header(2, 10));
+        // Profile 0 has no colour config: the refresh flags follow the sync
+        // code.
+        let profile_0 = intra_only(0, false, &[], 352, 288);
+        assert_eq!(Vp9KeyframeHeader::parse(&profile_0), header(0, 8));
+        // Profile 1: subsampling and a reserved bit after the range.
+        let profile_1 = intra_only(
+            1,
+            false,
+            &[(1, 3), (0, 1), (1, 1), (0, 1), (0, 1)],
+            352,
+            288,
+        );
+        assert_eq!(Vp9KeyframeHeader::parse(&profile_1), header(1, 8));
+        // Profile 3, 12-bit sRGB: a reserved bit after the colour space.
+        let profile_3 = intra_only(3, false, &[(1, 1), (VP9_CS_RGB, 3), (0, 1)], 352, 288);
+        assert_eq!(Vp9KeyframeHeader::parse(&profile_3), header(3, 12));
+        // Behind a hidden inter frame in a superframe.
+        let inter: &[u8] = &[0x84, 0x00, 0x40, 0x92];
+        let chunk = superframe(&[inter, &ten_bit], 1);
+        assert_eq!(Vp9KeyframeHeader::find(&chunk), header(2, 10));
+        // Truncated inside the refresh flags (which start at bit 38 of the
+        // error-resilient frame), and inside the size.
+        assert_eq!(Vp9KeyframeHeader::parse(&resilient[..5]), None);
+        assert_eq!(
+            Vp9KeyframeHeader::parse(&ten_bit[..ten_bit.len() - 1]),
+            None
+        );
+        // A wrong sync code: not VP9.
+        let mut unsynced = ten_bit.clone();
+        unsynced[2] ^= 0x01;
+        assert_eq!(Vp9KeyframeHeader::parse(&unsynced), None);
+        // The same bits with intra_only 0 are an inter frame, though the
+        // sync code follows where an intra-only frame's would.
+        let mut inter_bits = ten_bit.clone();
+        inter_bits[1] &= 0x7f;
+        assert_eq!(Vp9KeyframeHeader::parse(&inter_bits), None);
+        // And so are they with show_frame 1: intra_only is not coded then,
+        // and the bit where it would be says nothing.
+        let mut shown = ten_bit.clone();
+        shown[0] |= 0x02;
+        assert_eq!(Vp9KeyframeHeader::parse(&shown), None);
+    }
+
     /// A superframe as libvpx writes one (`tests/fixtures/codec/make.sh`):
     /// a hidden alt-ref, then the frame shown, sizes two bytes each.
     #[test]
@@ -397,6 +583,13 @@ mod header_tests {
     fn what_is_not_a_keyframe_has_no_header_to_give() {
         // An inter frame.
         assert_eq!(Vp9KeyframeHeader::parse(&[0x86, 0x00, 0x40, 0x92]), None);
+        // A hidden inter frame: intra_only 0.
+        assert_eq!(Vp9KeyframeHeader::parse(&[0x84, 0x00, 0x40, 0x92]), None);
+        // A show-existing frame, whatever follows.
+        assert_eq!(
+            Vp9KeyframeHeader::parse(&[0x88, 0x49, 0x83, 0x42, 0, 0, 0, 0, 0]),
+            None
+        );
         // A keyframe's flags with the wrong sync code: not VP9.
         assert_eq!(
             Vp9KeyframeHeader::parse(&[0x82, 0x49, 0x83, 0x43, 0, 0, 0, 0, 0]),

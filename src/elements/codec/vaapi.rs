@@ -251,11 +251,12 @@ pub struct VaapiDecoder {
     refusals: u32,
     /// Whether the end-of-stream drain has already been asked for this cycle.
     eos_drained: bool,
-    /// Bits per sample the newest VP9 keyframe declared; 8 for the other
-    /// codecs, whose 8-bit profiles are the only ones the crate decodes.
+    /// Bits per sample the newest VP9 keyframe or intra-only frame declared
+    /// (#665); 8 for the other codecs, whose 8-bit profiles are the only
+    /// ones the crate decodes.
     ///
     /// Read from the bitstream because the decoder cannot say: its
-    /// `stream_info` reports `NV12` whatever the stream is. A keyframe that
+    /// `stream_info` reports `NV12` whatever the stream is. A frame that
     /// changes the depth also changes the decoder's negotiation (profile and
     /// depth are part of it), so it is the unit in flight when
     /// `FormatChanged` arrives, and [`resize_pool`](Self::resize_pool) reads
@@ -437,8 +438,9 @@ impl VaapiDecoder {
         };
         // The frames are ours, so their format is ours to choose — and the
         // decoder's `info.format` is no guide, since it says `NV12` for every
-        // stream. A 10-bit VP9 keyframe asks for P010 (#201); the driver
-        // renders whatever the surface it is handed holds.
+        // stream. A 10-bit VP9 keyframe or intra-only frame asks for P010
+        // (#201, #665); the driver renders whatever the surface it is handed
+        // holds.
         let format = VaFrameFormat::for_bit_depth(self.stream_depth)
             .filter(|_| self.decodes_bit_depth(self.stream_depth))
             .ok_or_else(|| self.depth_refused())?;
@@ -491,12 +493,13 @@ impl VaapiDecoder {
     /// Add the one cause a bare driver error will not name itself.
     ///
     /// This element allocates 4:2:0 frames — NV12, and P010 for a 10-bit VP9
-    /// stream, whose depth it reads from the keyframe itself — so a stream it
-    /// cannot read the shape of (H.264 High 10, VP9's 4:2:2 and 4:4:4
-    /// profiles 1 and 3) fails inside `decode` with the driver's bare
-    /// "invalid parameter": it was handed surfaces of the wrong format. The
-    /// decoder's own `stream_info` is no help — it reports `NV12` regardless
-    /// — so that cause can only be offered as the likely one it is.
+    /// stream, whose depth it reads from the keyframe or intra-only frame
+    /// itself — so a stream it cannot read the shape of (H.264 High 10,
+    /// VP9's 4:2:2 and 4:4:4 profiles 1 and 3) fails inside `decode` with
+    /// the driver's bare "invalid parameter": it was handed surfaces of the
+    /// wrong format. The decoder's own `stream_info` is no help — it reports
+    /// `NV12` regardless — so that cause can only be offered as the likely
+    /// one it is.
     fn explain(&self, e: Error) -> Error {
         if !self.decodes_bit_depth(self.stream_depth) {
             return Error::Element(format!("{} ({e})", self.depth_refused()));

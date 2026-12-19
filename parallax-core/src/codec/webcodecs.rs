@@ -47,9 +47,9 @@ impl std::error::Error for CodecStringError {}
 /// The RFC 6381 codec string for `codec`, read from one access unit.
 ///
 /// `Ok(None)` when this access unit cannot say — it has no SPS (H.264,
-/// H.265), is not a keyframe (VP9) or carries no sequence header (AV1). Ask
-/// again on the next keyframe. The same answer for bytes that are not that
-/// codec at all: absent is honest.
+/// H.265), is neither a keyframe nor an intra-only frame (VP9) or carries
+/// no sequence header (AV1). Ask again on the next keyframe. The same
+/// answer for bytes that are not that codec at all: absent is honest.
 ///
 /// H.264 and H.265 are read as **Annex-B** and named `avc1`/`hev1`, the
 /// sample entries whose parameter sets may be in band — which is how a
