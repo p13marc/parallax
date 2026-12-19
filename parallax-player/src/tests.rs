@@ -418,6 +418,34 @@ async fn playing(site: &stream::fixture::Site, path: &str) -> Player {
     player
 }
 
+/// The host's frame half, by hand: take every frame the mailbox holds,
+/// unpaced.
+fn take_frames(player: &Player) {
+    if let Some(engine) = &player.engine {
+        while engine
+            .mailbox
+            .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
+            .is_some()
+        {}
+    }
+}
+
+/// One turn of a host, by hand: take the frames, wait a tick's interval,
+/// and tick.
+///
+/// The tick comes an interval after the drain, as it can in a window
+/// whose redraw and timer are separate. So the frames the sink delivers
+/// with the end of the stream are usually still queued when the tick
+/// reads that end from the bus and sets `player.ended`. A test that
+/// counts what was presented takes them with [`take_frames`] once the
+/// loop sees the end, and that drain is complete: the bus says `Eos`
+/// only once every task has finished, so no frame arrives after it.
+async fn host_turn(player: &mut Player) {
+    take_frames(player);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let _ = player.update(Message::Tick);
+}
+
 /// Answer the probe `player` is waiting for: open the Twitch recording at
 /// `address` through a stand-in Twitch at `addr`, as `probe_url` would
 /// through the real one.
@@ -853,16 +881,7 @@ async fn a_live_stream_that_ends_is_over_not_failed() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !player.ended {
         assert!(Instant::now() < deadline, "the end never arrived");
-        // The host's two jobs, by hand: take frames, and tick.
-        if let Some(engine) = &player.engine {
-            while engine
-                .mailbox
-                .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
-                .is_some()
-            {}
-        }
-        let _ = player.update(Message::Tick);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        host_turn(&mut player).await;
     }
     assert_eq!(player.status, "the stream has ended");
     assert!(player.paused, "the transport offers Play");
@@ -929,16 +948,10 @@ async fn a_live_stream_paused_past_its_window_rejoins_at_the_edge() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !player.ended {
         assert!(Instant::now() < deadline, "the stream never ended");
-        if let Some(engine) = &player.engine {
-            while engine
-                .mailbox
-                .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
-                .is_some()
-            {}
-        }
-        let _ = player.update(Message::Tick);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        host_turn(&mut player).await;
     }
+    // The frames delivered with the end, which the tick that saw it left.
+    take_frames(&player);
     assert!(
         player
             .notices
@@ -950,10 +963,8 @@ async fn a_live_stream_paused_past_its_window_rejoins_at_the_edge() {
     let engine = player.engine.take().unwrap();
     // What was already in hand (2, 3, 4), then three from the edge
     // (9, 10, 11): six seconds of picture, none of it from in between.
-    assert_eq!(
-        engine.mailbox.stats().presented,
-        6 * u64::from(fixture::FPS)
-    );
+    let stats = engine.mailbox.stats();
+    assert_eq!(stats.presented, 6 * u64::from(fixture::FPS), "{stats:?}");
     let hls = engine.hls.clone().unwrap();
     assert_eq!(hls.segments_skipped(), 4, "5 to 8 were never asked for");
     engine.teardown().await;
@@ -970,16 +981,6 @@ async fn a_live_stream_survives_the_playlist_going_away() {
     let playlist = site.lock().unwrap().remove("/live/playlist.m3u8");
     assert!(playlist.is_some());
 
-    let host = |player: &mut Player| {
-        if let Some(engine) = &player.engine {
-            while engine
-                .mailbox
-                .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
-                .is_some()
-            {}
-        }
-        let _ = player.update(Message::Tick);
-    };
     let said = |player: &Player, what: &str| {
         player
             .notices
@@ -990,8 +991,7 @@ async fn a_live_stream_survives_the_playlist_going_away() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !said(&player, "playlist reload failed") {
         assert!(Instant::now() < deadline, "the failure was never reported");
-        host(&mut player);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        host_turn(&mut player).await;
     }
     // Said as a warning, with the run still going.
     assert!(!player.ended, "an unreachable playlist is not the end");
@@ -1011,16 +1011,18 @@ async fn a_live_stream_survives_the_playlist_going_away() {
     );
     while !player.ended {
         assert!(Instant::now() < deadline, "the stream never resumed");
-        host(&mut player);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        host_turn(&mut player).await;
     }
+    // The frames delivered with the end, which the tick that saw it left.
+    take_frames(&player);
     assert_eq!(player.status, "the stream has ended");
     let engine = player.engine.take().unwrap();
     // Joined at 2 of 0..5; segment 5 arrived after the outage.
+    let stats = engine.mailbox.stats();
     assert_eq!(
-        engine.mailbox.stats().presented,
+        stats.presented,
         4 * u64::from(fixture::FPS),
-        "nothing was lost to the outage"
+        "nothing was lost to the outage: {stats:?}"
     );
     assert_eq!(engine.hls.as_ref().unwrap().segments_skipped(), 0);
     engine.teardown().await;
