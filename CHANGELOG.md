@@ -213,6 +213,18 @@ In a pipeline string, `filesrc location=notes.mp4` was read as
 bool, an integer or a float is now one only when the value ends with it (at
 whitespace, `!` or the end of the string). Anything else is a bare string.
 
+### Fixed: numbers a playlist or a Matroska file chooses no longer overflow (#559)
+
+- An `#EXT-X-MEDIA-SEQUENCE` near `u64::MAX` overflowed the segments'
+  sequence numbers, `end_sequence()` and `HlsSrc`'s count past them: a
+  panic in a debug build, a wrap in a release one. A media sequence above
+  2^62 is refused as a parse error (real ones are a counter or a Unix
+  time).
+- `parse_date_time` takes a four-digit year. An absurd year overflowed its
+  `i64` day count.
+- A Matroska backward seek answered `cue time * TimestampScale` unchecked.
+  It saturates now, as block times already did.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

@@ -1884,7 +1884,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
                 // optimistic if the keyframe heuristic rejects the cue's
                 // block and the resync scans past it — rare, self-correcting
                 // (video simply starts at the next keyframe).
-                Some(t) => EventResult::handled_at((t * self.timestamp_scale) as i64),
+                Some(t) => EventResult::handled_at(position_of(self.block_ns(t))),
                 // Forward snap on a cue-less file: the landing is unknown
                 // until produce() finds the first keyframe at or after the
                 // target — report None and let the executor fall back to the
@@ -1965,6 +1965,25 @@ mod display_tests {
         // A zero is a division waiting to happen further downstream.
         assert_eq!(par_from_display(0, 576, 720, 576), None);
         assert_eq!(par_from_display(1024, 0, 720, 576), None);
+    }
+}
+
+/// A seek answer's position, from a time in nanoseconds: an `i64`, so a
+/// time past `i64::MAX` (a cue's number, from the file) stays at the top
+/// (#559: `t * timestamp_scale` overflowed, then wrapped negative).
+fn position_of(ns: u64) -> i64 {
+    i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::position_of;
+
+    #[test]
+    fn a_landing_past_the_range_stays_at_the_top() {
+        assert_eq!(position_of(u64::MAX), i64::MAX);
+        assert_eq!(position_of(1 << 63), i64::MAX);
+        assert_eq!(position_of(5), 5);
     }
 }
 

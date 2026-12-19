@@ -629,6 +629,11 @@ pub struct Segment {
 /// the one streamlink's Twitch plugin reads, and the one seen on the wire.
 const TWITCH_PREFETCH: &str = "EXT-X-TWITCH-PREFETCH";
 
+/// The largest `EXT-X-MEDIA-SEQUENCE` taken (#559). Every sequence number in
+/// the playlist, and every one a client counts on from it, is this plus a
+/// count, so the headroom above it is what keeps that sum from overflowing.
+const MAX_MEDIA_SEQUENCE: u64 = 1 << 62;
+
 /// Parse a playlist.
 ///
 /// It is a master playlist if it has any `EXT-X-STREAM-INF`, a media
@@ -838,7 +843,18 @@ fn parse_media(lines: &[&str]) -> Result<MediaPlaylist> {
                 playlist.target_duration = seconds(value);
             }
             "EXT-X-MEDIA-SEQUENCE" => {
-                playlist.media_sequence = value.trim().parse().unwrap_or(0);
+                let sequence = value.trim().parse().unwrap_or(0);
+                // A remote server's number (#559): the sequence numbers of
+                // the segments, and of everything a client counts after
+                // them, are added to it. Real ones are a counter or a Unix
+                // time, nowhere near this.
+                if sequence > MAX_MEDIA_SEQUENCE {
+                    return Err(Error::Element(format!(
+                        "M3U8: EXT-X-MEDIA-SEQUENCE:{sequence} leaves no room for the sequence \
+                         numbers that follow it"
+                    )));
+                }
+                playlist.media_sequence = sequence;
             }
             "EXT-X-DISCONTINUITY-SEQUENCE" => {
                 playlist.discontinuity_sequence = value.trim().parse().unwrap_or(0);
@@ -1124,7 +1140,9 @@ pub fn parse_date_time(text: &str) -> Option<u64> {
     let year: i64 = date.next()?.parse().ok()?;
     let month: i64 = date.next()?.parse().ok()?;
     let day: i64 = date.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    // Four digits, as ISO 8601 writes a year: the day count below is `i64`
+    // arithmetic on it, and an absurd year overflowed it (#559).
+    if !(0..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
 
@@ -1961,6 +1979,29 @@ s7.ts
             let writing = playlist.segment_or_in_progress(8).expect("in progress");
             assert_eq!(writing.parts[0].uri, "s8.0.ts");
         }
+    }
+
+    /// #559: a remote server's numbers are checked, not trusted. A media
+    /// sequence at the top of the range overflowed the first segment's
+    /// sequence number (a panic in a debug build, a wrap in a release one),
+    /// and an absurd year overflowed the day count.
+    #[test]
+    fn numbers_at_the_top_of_their_range_are_refused() {
+        let text = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{}\n#EXTINF:2,\na.ts\n",
+            u64::MAX
+        );
+        let error = parse(&text).unwrap_err().to_string();
+        assert!(error.contains("EXT-X-MEDIA-SEQUENCE"), "{error}");
+        let fine = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{}\n#EXTINF:2,\na.ts\n",
+            MAX_MEDIA_SEQUENCE
+        );
+        assert_eq!(media(&fine).end_sequence(), MAX_MEDIA_SEQUENCE + 1);
+
+        assert_eq!(parse_date_time("9223372036854775807-01-01T00:00:00Z"), None);
+        assert_eq!(parse_date_time("10000-01-01T00:00:00Z"), None);
+        assert!(parse_date_time("9999-12-31T23:59:59Z").is_some());
     }
 
     /// A part or a hint that cannot be read costs that part or hint, not the
