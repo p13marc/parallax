@@ -113,6 +113,10 @@ const MAX_GAP: Duration = Duration::from_secs(1);
 /// (review 1078): the ring would grow to it on the producer's thread.
 const MAX_IN_FLIGHT: Duration = Duration::from_secs(1);
 
+/// Graph cycles that hand audio without a time report before the sink says
+/// the reports are not coming (#612): about 0.7 s at the default quantum.
+const TIME_REPORT_PATIENCE: u64 = 32;
+
 // ============================================================================
 // The FIFO between the pipeline and the device
 // ============================================================================
@@ -832,6 +836,33 @@ fn to_clock_frames(frames: u64, stream_rate: u32) -> u64 {
     u64::try_from(frames).unwrap_or(u64::MAX)
 }
 
+/// How far ahead of the device the buffer queued this cycle starts, in
+/// stream frames: from the stream's report (`time`, read against `now`),
+/// for a cycle that takes `cycle` frames.
+///
+/// With no report, and none ever (`reported`), zero (#612, before review):
+/// what was handed before this cycle stands in for what was heard. The
+/// clock then runs at the rate the graph takes audio, ahead of the device
+/// by the graph's latency, through the same records and `update` a report
+/// goes through, so pause, a seek and a new stream treat it as they treat a
+/// report. It used to release the clock to wall rate, a latch made for the
+/// end of the stream, which a pause jumped forward by its length, a seek
+/// sent back to zero, and a report that came later never undid. Once a
+/// report has come, a cycle without one says nothing (`None`).
+fn frames_ahead_of(
+    time: Option<&Snapshot>,
+    reported: bool,
+    cycle: u64,
+    stream_rate: u32,
+    now: impl FnOnce() -> i64,
+) -> Option<u64> {
+    match time {
+        Some(time) => Some(frames_ahead(time, now(), stream_rate, cycle)),
+        None if !reported => Some(0),
+        None => None,
+    }
+}
+
 /// `CLOCK_MONOTONIC` now, in nanoseconds: the clock `pw_time.now` is read on.
 fn monotonic_nanos() -> i64 {
     let mut ts = libc::timespec {
@@ -871,6 +902,13 @@ struct Shared {
     /// top of [`QUEUE_LATENCY`], or a quantum longer than the queue would
     /// find it short every cycle.
     cycle_frames: AtomicU64,
+    /// Whether a cycle has had a time report, and how many that handed
+    /// audio had none before it (#612). The report is what the clock this
+    /// sink provides is made of.
+    time_reported: AtomicBool,
+    unreported_cycles: AtomicU64,
+    /// The warning that the reports never came has been given.
+    time_warned: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -887,7 +925,50 @@ impl Shared {
             draining: AtomicBool::new(false),
             fault: Mutex::new(None),
             cycle_frames: AtomicU64::new(0),
+            time_reported: AtomicBool::new(false),
+            unreported_cycles: AtomicU64::new(0),
+            time_warned: AtomicBool::new(false),
         }
+    }
+
+    /// A cycle that handed audio did, or did not, come with a time report.
+    /// Called on PipeWire's thread, so it only counts.
+    fn time_report(&self, reported: bool) {
+        if reported {
+            self.time_reported.store(true, Ordering::Release);
+        } else if !self.time_reported.load(Ordering::Acquire) {
+            self.unreported_cycles.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the time reports have never come, after
+    /// [`TIME_REPORT_PATIENCE`] cycles of audio; said once.
+    ///
+    /// Until a report comes, the clock this sink provides counts what it
+    /// has handed the graph instead ([`heard`]), so it runs; without one it
+    /// read zero for the whole run, and paced video waited on it with
+    /// nothing said (#612).
+    fn without_time_reports(&self) -> bool {
+        if self.time_reported.load(Ordering::Acquire)
+            || self.unreported_cycles.load(Ordering::Relaxed) < TIME_REPORT_PATIENCE
+        {
+            return false;
+        }
+        if !self.time_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "pipewiresink: the stream has given no time report in {TIME_REPORT_PATIENCE} \
+                 cycles of audio; the clock it provides counts the audio handed to the graph \
+                 instead, ahead of what is heard by the graph's latency"
+            );
+        }
+        true
+    }
+
+    /// A new stream: whether it reports is its own to show (#612).
+    fn reset_time_reports(&self) {
+        self.time_reported.store(false, Ordering::Release);
+        self.unreported_cycles.store(0, Ordering::Relaxed);
+        self.time_warned.store(false, Ordering::Relaxed);
     }
 
     fn fail(&self, message: String) {
@@ -1139,10 +1220,20 @@ fn process(stream: &pw::stream::Stream, shared: &Shared, local: &Local) {
     *chunk.size_mut() = fill.size as u32;
     drop(buffer);
 
+    if timeline.is_some() && fill.audio > 0 {
+        shared.time_report(time.is_some());
+    }
     // The first frame of the buffer just queued is heard `ahead` frames from
     // now, so the one being heard now is that many before it.
-    if let (Some(start), Some(time)) = (timeline, time) {
-        let ahead = frames_ahead(&time, monotonic_nanos(), format.sample_rate, frames as u64);
+    if let Some(start) = timeline
+        && let Some(ahead) = frames_ahead_of(
+            time.as_ref(),
+            shared.time_reported.load(Ordering::Acquire),
+            frames as u64,
+            format.sample_rate,
+            monotonic_nanos,
+        )
+    {
         let at = start as i64 - i64::try_from(ahead).unwrap_or(i64::MAX);
         let (base, heard) = {
             let mut fifo = lock(&shared.fifo);
@@ -1366,8 +1457,11 @@ impl PipeWireSink {
         self
     }
 
-    /// The stream's fault, or the thread's death, as an error.
+    /// The stream's fault, or the thread's death, as an error. Also where a
+    /// time report that never comes is noticed (#612), off PipeWire's
+    /// thread.
     fn check(&self) -> Result<()> {
+        self.shared.without_time_reports();
         if let Some(fault) = lock(&self.shared.fault).clone() {
             return Err(DeviceError::PipeWire(fault).into());
         }
@@ -1424,6 +1518,7 @@ impl PipeWireSink {
             // The last cycle was counted at the old stream's rate; the new
             // stream's first cycle says what it takes.
             self.shared.cycle_frames.store(0, Ordering::Relaxed);
+            self.shared.reset_time_reports();
         }
         let (reply, answer) = oneshot::channel();
         if self
@@ -1880,6 +1975,75 @@ impl PipeWireSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream whose time report never comes is said once, and its clock
+    /// counts the audio handed to the graph instead of reading zero for the
+    /// whole run (#612). The callback dropped the error, and paced video
+    /// waited on a clock that never moved, with nothing in the log.
+    #[test]
+    fn a_clock_without_time_reports_counts_what_was_handed() {
+        let shared = Shared::new();
+        for _ in 0..TIME_REPORT_PATIENCE - 1 {
+            shared.time_report(false);
+        }
+        assert!(!shared.without_time_reports(), "still patient");
+        shared.time_report(false);
+        assert!(shared.without_time_reports());
+        assert!(shared.time_warned.load(Ordering::Relaxed));
+        // Said, not released (before review): a released clock ran at wall
+        // rate through a pause, went to zero at a seek, and ignored a report
+        // that came later.
+        assert_eq!(shared.position.unrelease(Instant::now()), None);
+
+        // No report, none ever: nothing ahead, so what was handed before the
+        // cycle is what is heard, read through the records as a report is.
+        let no_time = || -> i64 { panic!("no report, no reading against it") };
+        assert_eq!(frames_ahead_of(None, false, 1024, 48_000, no_time), Some(0));
+        let mut fifo = Fifo::default();
+        fifo.push(&[1; 3 * 1024 * FRAME]);
+        cycle(&mut fifo, 1024);
+        let start = cycle(&mut fifo, 1024);
+        assert_eq!(fifo.heard_at(start as i64), Some(Heard::Playing(1024)));
+        // Once a report has come, a cycle without one says nothing.
+        assert_eq!(frames_ahead_of(None, true, 1024, 48_000, no_time), None);
+
+        // Published as a report is, the count holds through a 30 s pause
+        // and goes on from there.
+        let position = PlayedPosition::new(CLOCK_RATE);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        publish_heard(
+            &position,
+            0,
+            Some(Heard::Playing(48_000)),
+            0,
+            48_000,
+            at(1000),
+        );
+        position.freeze(at(1000));
+        position.unfreeze(at(31_000));
+        assert_eq!(position.now_at(at(31_000)), ClockTime::from_secs(1));
+        publish_heard(
+            &position,
+            0,
+            Some(Heard::Playing(49_024)),
+            0,
+            48_000,
+            at(31_021),
+        );
+        assert!(position.now_at(at(31_021)) < ClockTime::from_millis(1100));
+
+        // A report, even late, and the reports are trusted.
+        let reported = Shared::new();
+        reported.time_report(true);
+        for _ in 0..2 * TIME_REPORT_PATIENCE {
+            reported.time_report(false);
+        }
+        assert!(!reported.without_time_reports());
+        // A new stream shows again whether it reports.
+        reported.reset_time_reports();
+        assert!(!reported.time_reported.load(Ordering::Acquire));
+    }
 
     fn fifo_of(chunks: &[&[u8]]) -> Fifo {
         let mut fifo = Fifo::default();

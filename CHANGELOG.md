@@ -99,6 +99,17 @@ frames at 48 kHz) and grown only by a graph configured past that.
 Silence is written into it directly. `enqueue` pushes in pieces of at most
 the queue limit, so a second of gap does not grow the ring to a second.
 
+### Fixed: `PipeWireSink` says so when PipeWire gives no time report, and its clock still runs (#612)
+
+The process callback read `stream.time().ok()` and dropped the error. If
+the time report never came, the position was never updated, the master
+clock read zero until shutdown, and paced video waited on it with nothing
+in the log. Until a stream's first report, its clock now counts the audio
+handed to the graph instead, which runs at the rate the graph takes it,
+ahead of what is heard by the graph's latency. A pause, a seek and a new
+stream treat that count as they treat a report. After 32 cycles of audio
+with no report the sink warns, once per stream, from its own task.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented
