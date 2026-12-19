@@ -359,6 +359,16 @@ the run at a colour one. A JPEG of two components (or more than four),
 which zune-jpeg writes as RGB with bands left empty, is refused with an
 error naming the count.
 
+### Fixed: `VideoConvertElement` no longer guesses a stated format from the buffer size (#567)
+
+A declared pixel format the converter cannot read was set aside, and the
+buffer's size picked a format instead. I422 at 640×480 is YUYV's size and
+I444 is RGB24's, so either was converted as the wrong picture. A stated
+format with no dimensions was also guessed from the size. Now a format the
+converter cannot read is `UnsupportedPixelFormat`, and a stated format
+without dimensions is an error. Size detection is kept only for a buffer
+that states no format to an element told none.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

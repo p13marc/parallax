@@ -179,34 +179,34 @@ impl VideoConvertElement {
     /// Resolve the input format and dimensions for a buffer.
     ///
     /// Buffer metadata wins (a decoder or scaler upstream knows what it just
-    /// produced), then the constructor-configured values, then size-based
-    /// auto-detection.
+    /// produced), then the constructor-configured values. Size-based
+    /// auto-detection is for a buffer that declares nothing and an element
+    /// told nothing: a stated format is never second-guessed (#567). One the
+    /// converter cannot read is refused, and one stated without dimensions
+    /// is an error, because a guess from the size would take I422 at 640×480
+    /// for YUYV and I444 for RGB24, and convert the wrong picture.
     fn resolve_input(
         &self,
         metadata: &Metadata,
         input_size: usize,
     ) -> Result<(PixelFormat, u32, u32)> {
-        let format = metadata
-            .video_pixel_format()
-            .filter(PixelFormat::is_convertible)
-            .or(self.input_format);
+        let declared = metadata.video_pixel_format();
+        if let Some(format) = declared
+            && !format.is_convertible()
+        {
+            return Err(crate::converters::UnsupportedPixelFormat(format).into());
+        }
+        let format = declared.or(self.input_format);
         let dims = metadata
             .video_dims()
             .or((self.width > 0 && self.height > 0).then_some((self.width, self.height)));
 
         match (format, dims) {
             (Some(format), Some((width, height))) => Ok((format, width, height)),
-            // Format known, dimensions not: only a buffer-size match can
-            // recover them, and only for the sizes detect_format knows.
-            (Some(format), None) => self
-                .detect_format(input_size)
-                .filter(|(detected, _, _)| *detected == format)
-                .map(|(_, w, h)| (format, w, h))
-                .ok_or_else(|| {
-                    Error::Element(format!(
-                        "Cannot determine dimensions for format {format:?} with buffer size {input_size}"
-                    ))
-                }),
+            (Some(format), None) => Err(Error::Element(format!(
+                "VideoConvert: a {format:?} frame that states no dimensions \
+                 (Metadata::set_video_dims, or with_size)"
+            ))),
             (None, _) => self.detect_format(input_size).ok_or_else(|| {
                 Error::Element(format!(
                     "Cannot auto-detect video format for buffer size {input_size}"
@@ -709,6 +709,39 @@ mod tests {
             out.metadata().video_pixel_format(),
             Some(crate::format::PixelFormat::I420)
         );
+    }
+
+    /// A stated format is not second-guessed from the size (#567). I422 at
+    /// 640×480 is YUYV's size, and was converted as YUYV; I444 at the same
+    /// size passed for RGB24. A format the converter cannot read is refused,
+    /// and a stated one without dimensions is an error, not a guess.
+    #[test]
+    fn a_stated_format_is_not_guessed_from_the_size() {
+        for format in [PixelFormat::I422, PixelFormat::I444] {
+            let mut element = VideoConvertElement::new().with_output_format(PixelFormat::Rgb24);
+            let err = element
+                .transform(frame(format, 640, 480))
+                .expect_err("a format the converter cannot read is refused");
+            assert!(
+                err.to_string().contains(&format!("{format:?}")),
+                "{format:?}: {err}"
+            );
+        }
+
+        // YUYV stated with no dimensions, at the size of 640x480 YUYV.
+        let mut element = VideoConvertElement::new()
+            .with_input_format(PixelFormat::Yuyv)
+            .with_output_format(PixelFormat::Rgb24);
+        let size = PixelFormat::Yuyv.buffer_size(640, 480);
+        let arena = SharedArena::new(size, 1).unwrap();
+        let buffer = Buffer::new(
+            MemoryHandle::with_len(arena.acquire().unwrap(), size),
+            Metadata::new(),
+        );
+        let err = element
+            .transform(buffer)
+            .expect_err("no dimensions, no guess");
+        assert!(err.to_string().contains("no dimensions"), "{err}");
     }
 
     #[test]
