@@ -6,6 +6,14 @@
 //! - Packet loss detection and signaling
 //! - Late packet handling
 //!
+//! **One source per jitter buffer.** A packet from another SSRC ends the
+//! stream held and starts a new one (#562), so several sources interleaved
+//! on one port restart it at every packet, and nothing is reordered:
+//! demultiplex them first (an `RtpSrc` per port, or a filter on its SSRC),
+//! as GStreamer's `rtpssrcdemux` does ahead of its jitter buffers. Each
+//! change is counted in [`JitterBufferStats::source_changes`], and a
+//! repeating one is warned about.
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -37,6 +45,11 @@ const DEFAULT_MAX_PACKETS: usize = 512;
 /// Default clock rate for RTP timestamp calculations.
 const DEFAULT_CLOCK_RATE: u32 = 90000;
 
+/// How far past the highest packet received a packet may be and still be
+/// the same run of numbers (RFC 3550 A.1's `MAX_DROPOUT`). Further than
+/// that, or further back than the reorder window, is a jump.
+const MAX_DROPOUT: u16 = 3000;
+
 // ============================================================================
 // Jitter Buffer
 // ============================================================================
@@ -44,13 +57,25 @@ const DEFAULT_CLOCK_RATE: u32 = 90000;
 /// RTP jitter buffer for packet reordering.
 ///
 /// The jitter buffer holds incoming RTP packets and releases them in sequence
-/// order after a configurable delay. This handles network jitter and packet
-/// reordering common in UDP-based RTP streams.
+/// order. This handles network jitter and packet reordering common in
+/// UDP-based RTP streams.
 ///
-/// # Modes
+/// # When a packet leaves
 ///
-/// - **Latency mode**: Release packets after a fixed delay from first packet
-/// - **Packet mode**: Release packets when buffer reaches a threshold
+/// - For the first `latency_ms` of a stream, nothing leaves: the first
+///   packets are collected and sorted, and one that arrives late in that time
+///   moves the start of the stream back.
+/// - After that, a packet leaves as soon as every packet before it has.
+/// - A missing packet is waited for at most `latency_ms`, counted from when
+///   the gap was first seen (the arrival of the first packet behind it). Then
+///   it is counted as lost, and what waited behind it leaves.
+/// - A packet whose place in the sequence has already gone out is dropped and
+///   counted: it can no longer leave in order.
+/// - More than `max_packets` waiting gives up the oldest gap at once.
+///
+/// Packets are released when a packet arrives; with no timer, a gap that
+/// stops the stream is released at the next packet or at the end of the
+/// stream.
 ///
 /// # Example
 ///
@@ -66,7 +91,7 @@ pub struct RtpJitterBuffer {
     name: String,
 
     /// Buffered packets, keyed by extended sequence number.
-    buffer: BTreeMap<u32, BufferedPacket>,
+    buffer: BTreeMap<i64, BufferedPacket>,
 
     /// Configuration.
     config: JitterBufferConfig,
@@ -87,10 +112,6 @@ pub struct JitterBufferConfig {
     pub max_packets: usize,
     /// RTP clock rate for timestamp calculations.
     pub clock_rate: u32,
-    /// Drop late packets instead of outputting them.
-    pub drop_late: bool,
-    /// Maximum time to wait for a packet before declaring it lost (ms).
-    pub max_dropout_time_ms: u64,
 }
 
 impl Default for JitterBufferConfig {
@@ -99,31 +120,47 @@ impl Default for JitterBufferConfig {
             latency_ms: DEFAULT_LATENCY_MS,
             max_packets: DEFAULT_MAX_PACKETS,
             clock_rate: DEFAULT_CLOCK_RATE,
-            drop_late: false,
-            max_dropout_time_ms: 1000,
         }
     }
 }
 
 /// Internal state for the jitter buffer.
+///
+/// Sequence numbers are *extended*: the 16-bit number with the count of
+/// wraps above it, signed so that a packet from before the first one has a
+/// place too.
 #[derive(Debug, Default)]
 struct JitterBufferState {
     /// Whether the buffer has been initialized with the first packet.
     initialized: bool,
-    /// Base sequence number (first packet received).
-    base_seq: u16,
-    /// Number of sequence cycles (wraparounds).
-    seq_cycles: u16,
-    /// Highest sequence number received.
-    highest_seq: u16,
-    /// Next expected sequence number to output.
-    next_output_seq: u32,
+    /// The first packet's extended sequence number: its 16-bit one.
+    base_ext: i64,
+    /// Highest extended sequence number received.
+    highest_ext: i64,
+    /// Next extended sequence number to output.
+    next_output_seq: i64,
+    /// When the gap at `next_output_seq` was first seen: the arrival of the
+    /// first packet behind it. Found when wanted, forgotten when the output
+    /// moves on.
+    gap_since: Option<Instant>,
     /// Time when first packet was received.
     first_packet_time: Option<Instant>,
     /// Base RTP timestamp.
     base_rtp_ts: u32,
     /// Whether we're in the initial buffering phase.
     buffering: bool,
+    /// The stream's source. A packet from another one starts a new stream.
+    ssrc: u32,
+    /// A packet of this stream has gone out, so the start can no longer
+    /// move back to an earlier one, whoever took it.
+    released: bool,
+    /// A packet whose number jumped away from the stream, held with the
+    /// number that would confirm it: the next one after it (RFC 3550 A.1's
+    /// `bad_seq`). Confirmed, the sender restarted its numbering.
+    jumped: Option<(u16, Buffer)>,
+    /// Packets of this stream that arrived, in order or not, duplicates and
+    /// late ones included (RFC 3550 counts them all as received).
+    received: u64,
 }
 
 /// A packet stored in the jitter buffer.
@@ -135,7 +172,7 @@ struct BufferedPacket {
     /// Time when this packet was received (for jitter calculation).
     received_at: Instant,
     /// Extended sequence number (for loss detection).
-    ext_seq: u32,
+    ext_seq: i64,
 }
 
 /// Statistics for the jitter buffer.
@@ -145,7 +182,10 @@ pub struct JitterBufferStats {
     pub packets_received: u64,
     /// Packets output in order.
     pub packets_output: u64,
-    /// Packets dropped (late or buffer overflow).
+    /// Packets dropped: they arrived after their place in the sequence had
+    /// gone out (a late packet, or a duplicate of one already output), or
+    /// they were a jump in the numbering that the next packet did not
+    /// confirm, or that a restart or the end of the stream found unconfirmed.
     pub packets_dropped: u64,
     /// Packets lost (never received).
     pub packets_lost: u64,
@@ -159,6 +199,10 @@ pub struct JitterBufferStats {
     pub max_buffer_level: usize,
     /// Estimated jitter in milliseconds.
     pub jitter_ms: f64,
+    /// Times a packet from another SSRC started a new stream. A count that
+    /// keeps rising means several sources share this jitter buffer, which
+    /// orders one: see the module docs.
+    pub source_changes: u64,
 }
 
 impl RtpJitterBuffer {
@@ -188,18 +232,6 @@ impl RtpJitterBuffer {
     /// Set the RTP clock rate.
     pub fn with_clock_rate(mut self, rate: u32) -> Self {
         self.config.clock_rate = rate;
-        self
-    }
-
-    /// Set whether to drop late packets.
-    pub fn with_drop_late(mut self, drop: bool) -> Self {
-        self.config.drop_late = drop;
-        self
-    }
-
-    /// Set the maximum dropout time in milliseconds.
-    pub fn with_max_dropout_time_ms(mut self, ms: u64) -> Self {
-        self.config.max_dropout_time_ms = ms;
         self
     }
 
@@ -237,46 +269,62 @@ impl RtpJitterBuffer {
         self.stats.buffer_level = 0;
     }
 
-    /// Calculate extended sequence number handling wraparound.
-    fn extend_seq(&mut self, seq: u16) -> u32 {
+    /// Where a 16-bit sequence number falls in the stream, extended with the
+    /// count of wraps (RFC 3550 A.1): up to [`MAX_DROPOUT`] past the highest
+    /// one received, or back within the reorder window (`max_packets`). A
+    /// packet from before a wrap that arrives after it lands in the cycle
+    /// before, not 65536 ahead (#562). `None` for anything further off: a
+    /// jump, which is a stray packet or a sender that restarted.
+    fn place(&mut self, seq: u16) -> Option<i64> {
         if !self.state.initialized {
-            self.state.base_seq = seq;
-            self.state.highest_seq = seq;
+            self.state.base_ext = i64::from(seq);
+            self.state.highest_ext = i64::from(seq);
             self.state.initialized = true;
             self.state.buffering = true;
-            return seq as u32;
+            return Some(i64::from(seq));
         }
-
-        // Check for sequence wraparound
-        let diff = seq.wrapping_sub(self.state.highest_seq) as i16;
-
-        if diff > 0 {
-            // Normal forward progression
-            if seq < self.state.highest_seq {
-                // Wrapped around
-                self.state.seq_cycles += 1;
-            }
-            self.state.highest_seq = seq;
-        } else if diff < -0x8000 {
-            // Large negative diff means we wrapped forward
-            self.state.seq_cycles += 1;
-            self.state.highest_seq = seq;
-        }
-        // else: out of order packet, don't update highest
-
-        (self.state.seq_cycles as u32) << 16 | seq as u32
+        let highest = self.state.highest_ext;
+        let ahead = seq.wrapping_sub(highest as u16);
+        let window = self.config.max_packets.clamp(100, 32_768) as u16;
+        let ext = if ahead < MAX_DROPOUT {
+            highest + i64::from(ahead)
+        } else if ahead >= 0u16.wrapping_sub(window) {
+            highest - i64::from(0u16.wrapping_sub(ahead))
+        } else {
+            return None;
+        };
+        self.state.highest_ext = self.state.highest_ext.max(ext);
+        self.state.base_ext = self.state.base_ext.min(ext);
+        Some(ext)
     }
 
-    /// Insert a packet into the buffer.
-    fn insert_packet(&mut self, buffer: Buffer, rtp: &RtpMeta) {
+    /// The stream ends here and another begins: a new source, or a sender
+    /// that restarted its numbering. What the old one still holds goes out
+    /// now, in order, and the next packet starts the new one from scratch.
+    fn restart(&mut self) -> Vec<Buffer> {
+        tracing::debug!(
+            "jitterbuffer '{}': the stream restarted — the old one's packets go out",
+            self.name
+        );
+        let out = self.take_remaining();
+        if self.state.jumped.take().is_some() {
+            self.stats.packets_dropped += 1;
+        }
+        self.state = JitterBufferState::default();
+        out
+    }
+
+    /// Insert a packet into the buffer at `ext_seq`.
+    fn insert_packet(&mut self, buffer: Buffer, rtp: &RtpMeta, ext_seq: i64) {
         let now = Instant::now();
-        let ext_seq = self.extend_seq(rtp.seq);
+        self.state.received += 1;
 
         // Initialize timing on first packet
         if self.state.first_packet_time.is_none() {
             self.state.first_packet_time = Some(now);
             self.state.base_rtp_ts = rtp.ts;
             self.state.next_output_seq = ext_seq;
+            self.state.ssrc = rtp.ssrc;
         }
 
         // Check for duplicate
@@ -285,18 +333,21 @@ impl RtpJitterBuffer {
             return;
         }
 
-        // Check if this is a late packet (before our output window)
         if ext_seq < self.state.next_output_seq {
-            if self.config.drop_late {
+            let behind = self.state.next_output_seq - ext_seq;
+            if !self.state.released && behind <= self.config.max_packets as i64 {
+                // Nothing has gone out yet: an earlier packet moves the
+                // start of the stream back to it.
+                self.state.next_output_seq = ext_seq;
+                self.state.gap_since = None;
+                self.stats.packets_reordered += 1;
+            } else {
+                // Its place has gone out: kept, it would sit in front of the
+                // output and stop it at the next gap (#562).
                 self.stats.packets_dropped += 1;
                 return;
             }
-            self.stats.packets_reordered += 1;
-        }
-
-        // Check for reordering
-        if !self.buffer.is_empty()
-            && let Some((&last_seq, _)) = self.buffer.last_key_value()
+        } else if let Some((&last_seq, _)) = self.buffer.last_key_value()
             && ext_seq < last_seq
         {
             self.stats.packets_reordered += 1;
@@ -317,17 +368,17 @@ impl RtpJitterBuffer {
         if self.stats.buffer_level > self.stats.max_buffer_level {
             self.stats.max_buffer_level = self.stats.buffer_level;
         }
+    }
 
-        // Enforce max buffer size
-        while self.buffer.len() > self.config.max_packets {
-            if let Some((&seq, _)) = self.buffer.first_key_value() {
-                self.buffer.remove(&seq);
-                self.stats.packets_dropped += 1;
-                // Advance output sequence if we dropped what we were waiting for
-                if seq == self.state.next_output_seq {
-                    self.state.next_output_seq += 1;
-                }
-            }
+    /// Give up the gap at the head of the output: what is missing is lost,
+    /// and the output moves on to the first packet that is here.
+    fn skip_gap(&mut self) {
+        if let Some((&first, _)) = self.buffer.first_key_value()
+            && first > self.state.next_output_seq
+        {
+            self.stats.packets_lost += (first - self.state.next_output_seq) as u64;
+            self.state.next_output_seq = first;
+            self.state.gap_since = None;
         }
     }
 
@@ -348,66 +399,127 @@ impl RtpJitterBuffer {
         false
     }
 
-    /// Try to output the next packet in sequence.
-    fn try_output(&mut self) -> Option<Buffer> {
-        // Check if we have the next expected packet
-        if let Some(packet) = self.buffer.remove(&self.state.next_output_seq) {
-            self.state.next_output_seq += 1;
-            self.stats.packets_output += 1;
-            self.stats.buffer_level = self.buffer.len();
-            return Some(packet.buffer);
-        }
-
-        // Check if we should skip a lost packet
-        if let Some(first_time) = self.state.first_packet_time {
-            let elapsed = first_time.elapsed();
-            let expected_output_time =
-                Duration::from_millis(self.config.latency_ms + self.config.max_dropout_time_ms);
-
-            if elapsed > expected_output_time && !self.buffer.is_empty() {
-                // We've waited long enough, skip to the next available packet
-                if let Some((&next_available, _)) = self.buffer.first_key_value()
-                    && next_available > self.state.next_output_seq
-                {
-                    // Count skipped packets as lost
-                    let lost = next_available - self.state.next_output_seq;
-                    self.stats.packets_lost += lost as u64;
-                    self.state.next_output_seq = next_available;
-
-                    // Now try to output the available packet
-                    if let Some(packet) = self.buffer.remove(&self.state.next_output_seq) {
-                        self.state.next_output_seq += 1;
-                        self.stats.packets_output += 1;
-                        self.stats.buffer_level = self.buffer.len();
-                        return Some(packet.buffer);
-                    }
-                }
+    /// The next packet in sequence, if it may leave now. A gap in front of
+    /// it is waited for `latency_ms` from when it was first seen (#562: the
+    /// wait was measured from the stream's first packet, so after start-up
+    /// every gap was given up at once and nothing was reordered).
+    fn pop_due(&mut self) -> Option<Buffer> {
+        let (&first, _) = self.buffer.first_key_value()?;
+        if first > self.state.next_output_seq {
+            // Every packet behind the gap is still here, so the earliest of
+            // them to arrive is when it was first seen.
+            let since = *self.state.gap_since.get_or_insert_with(|| {
+                self.buffer
+                    .values()
+                    .map(|packet| packet.received_at)
+                    .min()
+                    .expect("the buffer is not empty")
+            });
+            if since.elapsed() < Duration::from_millis(self.config.latency_ms) {
+                return None;
             }
+            self.skip_gap();
         }
-
-        None
+        let packet = self.buffer.remove(&first)?;
+        self.state.next_output_seq = first + 1;
+        self.state.gap_since = None;
+        self.state.released = true;
+        self.stats.packets_output += 1;
+        self.stats.buffer_level = self.buffer.len();
+        Some(packet.buffer)
     }
 
-    /// Push a packet into the jitter buffer.
+    /// Push a packet into the jitter buffer, and take every packet that may
+    /// leave now, in sequence order: none while the stream's first packets
+    /// are collected or a gap is waited for, and a whole run when a late
+    /// packet fills the gap in front of it.
     ///
-    /// Returns a packet if one is ready for output, or None if still buffering.
-    pub fn push(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
+    /// # Errors
+    ///
+    /// A buffer without RTP metadata.
+    pub fn push(&mut self, buffer: Buffer) -> Result<Output> {
         // Extract RTP metadata
         let rtp = buffer
             .metadata()
             .rtp
             .ok_or_else(|| Error::Element("Buffer has no RTP metadata".into()))?;
 
-        // Insert into buffer
-        self.insert_packet(buffer, &rtp);
+        let mut restarted = Vec::new();
+        if self.state.initialized && rtp.ssrc != self.state.ssrc {
+            // Another source: a new stream, with numbers of its own.
+            self.stats.source_changes += 1;
+            if self.stats.source_changes.is_power_of_two() && self.stats.source_changes > 1 {
+                tracing::warn!(
+                    "{}: the RTP source changed {} times; a jitter buffer orders one \
+                     source, so interleaved sources are not reordered (demultiplex \
+                     them by SSRC first)",
+                    self.name,
+                    self.stats.source_changes
+                );
+            }
+            restarted = self.restart();
+        }
+        match self.place(rtp.seq) {
+            Some(ext) => {
+                if self.state.jumped.take().is_some() {
+                    // The stream went on where it was: the jump was a stray.
+                    self.stats.packets_dropped += 1;
+                }
+                self.insert_packet(buffer, &rtp, ext);
+            }
+            None => match self.state.jumped.take() {
+                Some((confirms, first)) if confirms == rtp.seq => {
+                    // Two in a row: the sender restarted its numbering.
+                    restarted = self.restart();
+                    for packet in [first, buffer] {
+                        let rtp = packet.metadata().rtp.expect("checked when it arrived");
+                        let ext = self.place(rtp.seq).expect("a new stream places anything");
+                        self.insert_packet(packet, &rtp, ext);
+                    }
+                }
+                earlier => {
+                    if earlier.is_some() {
+                        self.stats.packets_dropped += 1;
+                    }
+                    self.state.jumped = Some((rtp.seq.wrapping_add(1), buffer));
+                }
+            },
+        }
+
+        if self.buffer.len() > self.config.max_packets {
+            // No room to wait: collecting ends, and the gap holding the
+            // others back is given up.
+            self.state.buffering = false;
+            self.skip_gap();
+        }
+
+        if !restarted.is_empty() {
+            // The old stream's packets, then whatever the new one has due.
+            if self.check_buffering_complete() {
+                while let Some(next) = self.pop_due() {
+                    restarted.push(next);
+                }
+            }
+            return Ok(Output::from(restarted));
+        }
 
         // Check if buffering is complete
         if !self.check_buffering_complete() {
-            return Ok(None);
+            return Ok(Output::none());
         }
 
-        // Try to output next packet
-        Ok(self.try_output())
+        // One packet is the usual answer, and needs no list.
+        let Some(first) = self.pop_due() else {
+            return Ok(Output::none());
+        };
+        let Some(second) = self.pop_due() else {
+            return Ok(Output::single(first));
+        };
+        let mut ready = vec![first, second];
+        while let Some(next) = self.pop_due() {
+            ready.push(next);
+        }
+        Ok(Output::from(ready))
     }
 
     /// Flush any remaining packets from the buffer.
@@ -426,11 +538,17 @@ impl RtpJitterBuffer {
 
             if let Some(packet) = self.buffer.remove(&seq) {
                 self.state.next_output_seq = seq + 1;
+                self.state.released = true;
                 self.stats.packets_output += 1;
                 output.push(packet.buffer);
             }
         }
 
+        // A jump the stream ended before confirming was a stray: dropped,
+        // and counted like one (review 1014).
+        if self.state.jumped.take().is_some() {
+            self.stats.packets_dropped += 1;
+        }
         self.stats.buffer_level = 0;
         output
     }
@@ -438,14 +556,12 @@ impl RtpJitterBuffer {
     /// Get information about packet loss for RTCP reporting.
     pub fn get_loss_info(&self) -> LossInfo {
         let expected = if self.state.initialized {
-            let base = self.state.base_seq as u32;
-            let highest = (self.state.seq_cycles as u32) << 16 | self.state.highest_seq as u32;
-            highest.wrapping_sub(base).wrapping_add(1)
+            (self.state.highest_ext - self.state.base_ext + 1) as u32
         } else {
             0
         };
 
-        let received = self.stats.packets_received + self.stats.packets_duplicate;
+        let received = self.state.received;
         let lost = expected.saturating_sub(received as u32);
 
         LossInfo {
@@ -455,7 +571,7 @@ impl RtpJitterBuffer {
             fraction_lost: (lost * 256)
                 .checked_div(expected)
                 .map_or(0, |f| f.min(255) as u8),
-            highest_seq: (self.state.seq_cycles as u32) << 16 | self.state.highest_seq as u32,
+            highest_seq: self.state.highest_ext as u32,
         }
     }
 }
@@ -468,16 +584,7 @@ impl Default for RtpJitterBuffer {
 
 impl Transform for RtpJitterBuffer {
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        // Everything this packet released: a late one that fills a gap
-        // frees the run that was waiting behind it, not one packet of it.
-        let Some(first) = self.push(buffer)? else {
-            return Ok(Output::none());
-        };
-        let mut ready = vec![first];
-        while let Some(next) = self.try_output() {
-            ready.push(next);
-        }
-        Ok(Output::from(ready))
+        self.push(buffer)
     }
 
     /// The packets still held back, in order, gaps counted as lost.
@@ -523,8 +630,6 @@ pub struct LossInfo {
 /// at the appropriate time, maintaining consistent output timing.
 pub struct AsyncJitterBuffer {
     inner: RtpJitterBuffer,
-    /// Output queue for ready packets.
-    output_queue: Vec<Buffer>,
 }
 
 impl AsyncJitterBuffer {
@@ -532,7 +637,6 @@ impl AsyncJitterBuffer {
     pub fn new() -> Self {
         Self {
             inner: RtpJitterBuffer::new(),
-            output_queue: Vec::new(),
         }
     }
 
@@ -559,45 +663,21 @@ impl AsyncJitterBuffer {
         self.inner.stats()
     }
 
-    /// Push a packet and get any ready output.
-    pub async fn push(&mut self, buffer: Buffer) -> Result<Option<Buffer>> {
-        // If we're still buffering, wait for the latency period
-        if self.inner.is_buffering() {
-            self.inner.push(buffer)?;
-
-            // Check if we should wait
-            if self.inner.is_buffering() {
-                return Ok(None);
-            }
-        } else {
-            // Normal operation - push and try to get output
-            if let Some(output) = self.inner.push(buffer)? {
-                return Ok(Some(output));
-            }
-        }
-
-        // Try to get any available output
-        Ok(self.inner.try_output())
+    /// Push a packet and take every packet that may leave now
+    /// ([`RtpJitterBuffer::push`]).
+    pub async fn push(&mut self, buffer: Buffer) -> Result<Output> {
+        self.inner.push(buffer)
     }
 
-    /// Receive the next packet, waiting if necessary.
-    ///
-    /// This method blocks until a packet is ready for output.
+    /// The next packet that may leave now, if any: what `push` left behind
+    /// a gap whose wait has run out since. It does not wait.
     pub async fn recv(&mut self) -> Option<Buffer> {
-        // First check output queue
-        if !self.output_queue.is_empty() {
-            return Some(self.output_queue.remove(0));
-        }
-
-        // Try to get from inner buffer
-        self.inner.try_output()
+        self.inner.pop_due()
     }
 
     /// Flush remaining packets.
     pub fn flush(&mut self) -> Vec<Buffer> {
-        let mut output = std::mem::take(&mut self.output_queue);
-        output.extend(self.inner.take_remaining());
-        output
+        self.inner.take_remaining()
     }
 }
 
@@ -620,10 +700,15 @@ mod tests {
 
     fn test_arena() -> &'static SharedArena {
         static ARENA: OnceLock<SharedArena> = OnceLock::new();
-        ARENA.get_or_init(|| SharedArena::new(1024, 64).unwrap())
+        // `acquire` does not reclaim: enough slots for every test's packets.
+        ARENA.get_or_init(|| SharedArena::new(64, 1024).unwrap())
     }
 
     fn create_rtp_buffer(seq: u16, ts: u32, data: &[u8]) -> Buffer {
+        from_source(0x12345678, seq, ts, data)
+    }
+
+    fn from_source(ssrc: u32, seq: u16, ts: u32, data: &[u8]) -> Buffer {
         let mut slot = test_arena().acquire().unwrap();
         slot.data_mut()[..data.len()].copy_from_slice(data);
         let handle = crate::buffer::MemoryHandle::with_len(slot, data.len());
@@ -631,13 +716,105 @@ mod tests {
         let rtp = RtpMeta {
             seq,
             ts,
-            ssrc: 0x12345678,
+            ssrc,
             pt: 96,
             marker: false,
         };
 
         let metadata = Metadata::new().with_rtp(rtp);
         Buffer::new(handle, metadata)
+    }
+
+    /// A sender that restarts its numbering is followed after two packets
+    /// in a row (RFC 3550 A.1's `bad_seq`). Taken as the cycle before, the
+    /// new numbers were all dropped as late, up to 32768 of them.
+    #[test]
+    fn a_sender_that_restarts_its_numbering_is_followed() {
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(0);
+        let mut out = Vec::new();
+        for seq in [1000u16, 1001, 1002, 40000, 40001, 40002] {
+            out.extend(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap());
+        }
+        assert_eq!(seqs(&out), [1000, 1001, 1002, 40000, 40001, 40002]);
+        assert_eq!(jb.stats().packets_dropped, 0);
+    }
+
+    /// One packet far off the stream is a stray: held to see whether the
+    /// next confirms it, then dropped when the stream goes on.
+    #[test]
+    fn a_stray_packet_far_off_is_dropped() {
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(0);
+        let mut out = Vec::new();
+        for seq in [0u16, 1, 2, 30000, 3, 4] {
+            out.extend(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap());
+        }
+        out.extend(jb.take_remaining());
+        assert_eq!(seqs(&out), [0, 1, 2, 3, 4]);
+        assert_eq!(jb.stats().packets_dropped, 1);
+        assert_eq!(jb.stats().packets_lost, 0);
+    }
+
+    /// A jump the stream ends before confirming is counted as dropped, not
+    /// lost without a trace (review 1014).
+    #[test]
+    fn a_jump_at_the_end_of_the_stream_is_counted() {
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(0);
+        let mut out = Vec::new();
+        for seq in [0u16, 1, 2, 30000] {
+            out.extend(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap());
+        }
+        out.extend(jb.take_remaining());
+        assert_eq!(seqs(&out), [0, 1, 2]);
+        assert_eq!(jb.stats().packets_dropped, 1);
+    }
+
+    /// A packet from another source starts a new stream: the old one's
+    /// packets go out first, whatever the new numbers are. Placed among the
+    /// old numbers, an earlier one went out in front of them.
+    #[test]
+    fn a_new_source_starts_a_new_stream() {
+        let mut jb = RtpJitterBuffer::new();
+        let mut out = Vec::new();
+        out.extend(jb.push(from_source(1, 10, 0, &[0])).unwrap());
+        out.extend(jb.push(from_source(1, 11, 0, &[0])).unwrap());
+        assert!(out.is_empty(), "collecting the stream's first packets");
+        out.extend(jb.push(from_source(2, 5, 0, &[0])).unwrap());
+        out.extend(jb.take_remaining());
+        assert_eq!(seqs(&out), [10, 11, 5]);
+        assert_eq!(jb.stats().source_changes, 1, "counted (review 1015)");
+    }
+
+    /// Once a packet has gone out, the start no longer moves back, whoever
+    /// took it: `AsyncJitterBuffer::recv` takes packets without waiting for
+    /// the first ones to be collected.
+    #[test]
+    fn nothing_moves_back_once_a_packet_has_gone_out() {
+        let mut jb = RtpJitterBuffer::new();
+        let _ = jb.push(create_rtp_buffer(10, 0, &[0])).unwrap();
+        let taken = jb.pop_due().expect("recv takes it");
+        assert_eq!(taken.metadata().rtp.unwrap().seq, 10);
+        let _ = jb.push(create_rtp_buffer(9, 0, &[0])).unwrap();
+        assert!(jb.take_remaining().is_empty(), "9 is late, not first");
+        assert_eq!(jb.stats().packets_dropped, 1);
+    }
+
+    /// The loss report counts a late packet as received (RFC 3550), and
+    /// its range follows a start that moved back.
+    #[test]
+    fn the_loss_report_counts_what_arrived() {
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(0);
+        for seq in [0u16, 1, 2, 4, 3] {
+            let _ = jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap();
+        }
+        let info = jb.get_loss_info();
+        assert_eq!((info.expected, info.received, info.lost), (5, 5, 0));
+
+        let mut jb = RtpJitterBuffer::new();
+        for seq in [10u16, 8, 12] {
+            let _ = jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap();
+        }
+        let info = jb.get_loss_info();
+        assert_eq!((info.expected, info.received, info.lost), (5, 3, 2));
     }
 
     /// As a `Transform` — which is how a pipeline runs it — nothing it holds
@@ -676,13 +853,11 @@ mod tests {
         let jb = RtpJitterBuffer::new()
             .with_latency_ms(100)
             .with_max_packets(50)
-            .with_clock_rate(48000)
-            .with_drop_late(true);
+            .with_clock_rate(48000);
 
         assert_eq!(jb.config().latency_ms, 100);
         assert_eq!(jb.config().max_packets, 50);
         assert_eq!(jb.config().clock_rate, 48000);
-        assert!(jb.config().drop_late);
     }
 
     #[test]
@@ -701,7 +876,8 @@ mod tests {
 
     #[test]
     fn test_jitter_buffer_reordering() {
-        let mut jb = RtpJitterBuffer::new().with_latency_ms(0);
+        // With no latency nothing waits, and 1 would come late.
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(10_000);
 
         // Push packets out of order: 0, 2, 1, 3
         let _ = jb.push(create_rtp_buffer(0, 0, &[0]));
@@ -726,19 +902,35 @@ mod tests {
         assert_eq!(jb.stats().packets_duplicate, 1);
     }
 
+    /// More than `max_packets` waiting is not a reason to throw packets
+    /// away: collecting ends early and what is in order leaves. Behind a
+    /// gap, the gap is given up.
     #[test]
     fn test_jitter_buffer_max_size() {
         let mut jb = RtpJitterBuffer::new()
             .with_latency_ms(10000) // High latency to prevent output
             .with_max_packets(5);
 
-        // Push more than max packets
+        let mut out = Vec::new();
         for i in 0..10u16 {
-            let _ = jb.push(create_rtp_buffer(i, i as u32 * 3000, &[i as u8]));
+            out.extend(
+                jb.push(create_rtp_buffer(i, i as u32 * 3000, &[i as u8]))
+                    .unwrap(),
+            );
         }
-
         assert!(jb.buffer_level() <= 5);
-        assert!(jb.stats().packets_dropped > 0);
+        assert_eq!(seqs(&out), (0..10).collect::<Vec<u16>>());
+        assert_eq!(jb.stats().packets_dropped, 0);
+
+        // A gap at 10, and five behind it: the sixth gives it up.
+        for i in 11..17u16 {
+            out.extend(
+                jb.push(create_rtp_buffer(i, i as u32 * 3000, &[i as u8]))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(seqs(&out[10..]), (11..17).collect::<Vec<u16>>());
+        assert_eq!(jb.stats().packets_lost, 1);
     }
 
     #[test]
@@ -818,9 +1010,7 @@ mod tests {
     #[test]
     fn test_jitter_buffer_output_order() {
         // Use high latency to buffer packets before output
-        let mut jb = RtpJitterBuffer::new()
-            .with_latency_ms(10000)
-            .with_drop_late(false);
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(10000);
 
         // Push out of order
         let _ = jb.push(create_rtp_buffer(2, 6000, &[2]));
@@ -835,6 +1025,94 @@ mod tests {
             let rtp = buf.metadata().rtp.unwrap();
             assert_eq!(rtp.seq, i as u16, "Packet {} has wrong sequence", i);
         }
+    }
+
+    fn seqs(out: &[Buffer]) -> Vec<u16> {
+        out.iter().map(|b| b.metadata().rtp.unwrap().seq).collect()
+    }
+
+    /// A packet from before the sequence wrapped, arriving after it, is from
+    /// the cycle before (#562). It was keyed 65536 ahead and held until
+    /// minutes of other data had gone out. Here it is late (its place has
+    /// gone out), so it is dropped, and nothing behind it waits for it.
+    #[test]
+    fn a_packet_from_before_the_wrap_is_from_the_cycle_before() {
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(0);
+        let mut out = Vec::new();
+        for seq in [65533u16, 65534, 65535, 0, 1] {
+            out.extend(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap());
+        }
+        // 65532 comes late, then the stream goes on.
+        out.extend(jb.push(create_rtp_buffer(65532, 0, &[0])).unwrap());
+        out.extend(jb.push(create_rtp_buffer(2, 0, &[0])).unwrap());
+        assert_eq!(seqs(&out), [65533, 65534, 65535, 0, 1, 2]);
+        assert_eq!(jb.stats().packets_dropped, 1);
+        assert_eq!(jb.buffer_level(), 0, "nothing parked 65536 ahead");
+        // The late packet widens the range it is counted in: 65532..=2.
+        let info = jb.get_loss_info();
+        assert_eq!((info.expected, info.received, info.lost), (7, 7, 0));
+
+        // While the first packets are collected, one from before the wrap
+        // moves the start back across it.
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(10_000);
+        for seq in [0u16, 1, 65535] {
+            assert!(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap().is_empty());
+        }
+        assert_eq!(seqs(&jb.take_remaining()), [65535, 0, 1]);
+    }
+
+    /// A gap is waited for its own latency, however long the stream has run
+    /// (#562). The wait was measured from the stream's first packet, so
+    /// once the first `latency + max_dropout` had passed, every gap was
+    /// given up the moment it appeared and nothing was ever reordered.
+    #[test]
+    fn a_gap_long_after_start_up_is_still_waited_for() {
+        // Half a second, so that a stalled runner between two pushes does
+        // not run the wait out (review 1014).
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(500);
+        let mut out = Vec::new();
+        out.extend(jb.push(create_rtp_buffer(0, 0, &[0])).unwrap());
+        std::thread::sleep(Duration::from_millis(600));
+        // Start-up is long over: 1 goes out, 3 waits for 2.
+        for seq in [1u16, 3] {
+            out.extend(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap());
+        }
+        assert_eq!(seqs(&out), [0, 1]);
+        out.extend(jb.push(create_rtp_buffer(2, 0, &[0])).unwrap());
+        assert_eq!(seqs(&out), [0, 1, 2, 3], "reordered, not skipped");
+        assert_eq!(jb.stats().packets_lost, 0);
+
+        // A packet that never comes is given up once the wait has run out,
+        // and everything behind it leaves together.
+        for seq in [5u16, 6] {
+            out.extend(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap());
+        }
+        assert_eq!(seqs(&out).len(), 4);
+        std::thread::sleep(Duration::from_millis(600));
+        out.extend(jb.push(create_rtp_buffer(7, 0, &[0])).unwrap());
+        assert_eq!(seqs(&out), [0, 1, 2, 3, 5, 6, 7]);
+        assert_eq!(jb.stats().packets_lost, 1);
+    }
+
+    /// A late packet is dropped and counted (#562). Kept, by default, it went
+    /// in below the output and became the first packet waiting; the gap
+    /// rule needs that one to be *past* the output, so the stream stopped at
+    /// the next gap.
+    #[test]
+    fn a_late_packet_does_not_stop_the_output() {
+        let mut jb = RtpJitterBuffer::new().with_latency_ms(0);
+        let mut out = Vec::new();
+        for seq in [0u16, 1, 2] {
+            out.extend(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap());
+        }
+        out.extend(jb.push(create_rtp_buffer(1, 0, &[0])).unwrap());
+        // A gap at 3, given up at once with no latency.
+        for seq in [4u16, 5] {
+            out.extend(jb.push(create_rtp_buffer(seq, 0, &[0])).unwrap());
+        }
+        assert_eq!(seqs(&out), [0, 1, 2, 4, 5]);
+        assert_eq!(jb.stats().packets_dropped, 1);
+        assert_eq!(jb.stats().packets_lost, 1);
     }
 
     #[test]

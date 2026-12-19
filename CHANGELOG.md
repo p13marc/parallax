@@ -76,6 +76,48 @@ the port could stop it. Both now drop the packet, count it (`errors`,
 `packets_dropped`) and warn at a falling rate, as the H.264, H.265, VP8 and
 VP9 depayloaders already did. `RtpSrc` does the same since #572.
 
+### Fixed: the RTP jitter buffer reorders for the whole stream, and a late packet no longer stops it (#562)
+
+`RtpJitterBuffer` had three faults:
+- A packet from before a sequence wrap that arrived after it was keyed
+  65536 ahead, and left minutes later in the middle of other data. It is
+  now placed in the cycle before, as RFC 3550 A.1 does.
+- The wait for a missing packet was counted from the stream's first
+  packet. Once `latency + max_dropout` had passed, every gap was given up
+  the moment it appeared, so nothing was reordered after start-up. A gap is
+  now waited for `latency_ms` from when it was first seen.
+- A late packet was, by default, inserted below the output, where it
+  stopped the output at the next gap. It is now dropped and counted.
+
+More than `max_packets` waiting now gives up the oldest gap instead of
+throwing away the packet that would have gone out next.
+
+Placing packets across the whole stream needs to know when the stream is
+another one. A packet more than 3000 ahead of the highest received, or
+further back than the reorder window, is a jump (RFC 3550 A.1): it is held,
+and if the next packet follows it, the sender restarted its numbering. The
+old stream's packets then go out in order, and the new one starts from
+scratch. Otherwise the jump was a stray and is dropped. A packet from
+another SSRC starts a new stream at once. The start of the stream moves
+back to an earlier packet only while nothing has gone out, including through
+`AsyncJitterBuffer::recv`. `get_loss_info` counts late packets as received,
+and its range follows the start when it moves back.
+
+**Breaking:**
+- `JitterBufferConfig::drop_late`, `with_drop_late` and the factory's
+  `drop-late` property are gone: a late packet is always dropped, since it
+  can no longer leave in order.
+- `max_dropout_time_ms` and `with_max_dropout_time_ms` are gone: the wait
+  for a gap is the latency. So `latency-ms=0` no longer reorders at all: a
+  gap is given up at once, and the packet that fills it is late. It used to
+  wait a second regardless.
+- `JitterBufferStats` has a new public field, `source_changes`. A jitter
+  buffer orders one source: interleaved SSRCs restart it at every packet,
+  so demultiplex them first. A repeating change is warned about.
+- `RtpJitterBuffer::push` and `AsyncJitterBuffer::push` return an `Output`
+  with every packet that may leave, not one `Option<Buffer>` that left a
+  backlog behind.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

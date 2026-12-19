@@ -154,9 +154,6 @@ fn create_rtpjitterbuffer(props: &Props) -> Result<Box<DynAsyncElement<'static>>
     if let Some(rate) = props.get_u32("clock-rate")? {
         jb = jb.with_clock_rate(rate);
     }
-    if let Some(drop) = props.get_bool("drop-late")? {
-        jb = jb.with_drop_late(drop);
-    }
     Ok(DynAsyncElement::new_box(TransformAdapter::new(jb)))
 }
 
