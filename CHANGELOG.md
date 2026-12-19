@@ -44,6 +44,19 @@ The VA-API and libvpx decoders and the codec string use it. The MKV probe
 does not: it reads a block's first 64 bytes, and a superframe's index is at
 the end of the block.
 
+### Fixed: PipeWire capture keeps its timeline across a new rate and a clock that restarts (#609)
+
+Two timing cases left from #607's review. An audio grant that changed the
+sample rate mid-stream converted every frame counted so far at the new
+rate, so an unstamped stream's PTS jumped. The count is now re-based to
+where the old rate ended. A video stamp behind the last one (PipeWire's
+clock restarting after a device change or a suspend) clamped to zero, and
+every frame after it was stamped zero. The timeline now goes on a frame
+after the last one, with a warning, as audio has done since #607. A stream
+with no fixed rate goes on by the time between the two frames' arrivals.
+A stamp less than a frame behind (and less than 50 ms) is jitter, not a
+restart, and is left as it is.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented

@@ -389,9 +389,17 @@ pub(in crate::elements::device) struct CaptureState {
     /// stamped one, and `frames` there. The start, at zero, until a stamp
     /// is seen.
     counted_from: (ClockTime, u64),
-    /// The last stamp an audio buffer carried, to see one go backwards.
+    /// The last stamp a buffer carried, to see one go backwards.
     last_stamp: Option<i64>,
+    /// The last video frame's PTS, and when it came: where a frame whose
+    /// stamp went backwards goes on from (#609).
+    last_frame: Option<(ClockTime, Instant)>,
 }
+
+/// How far a video stamp must fall behind the last one, at least, to be
+/// PipeWire's clock starting over rather than jitter (#609): a frame, and
+/// no less than this.
+const RESTART_MIN: ClockTime = ClockTime::from_millis(50);
 
 impl CaptureState {
     pub(in crate::elements::device) fn new(capture: Capture) -> Self {
@@ -403,6 +411,7 @@ impl CaptureState {
             frames: 0,
             counted_from: (ClockTime::ZERO, 0),
             last_stamp: None,
+            last_frame: None,
         }
     }
 
@@ -419,7 +428,8 @@ impl CaptureState {
         }
         let Some(param) = param else { return };
         match self.capture.format {
-            Some(asked) => {
+            // The format in force: the one asked for, or the last grant.
+            Some(current) => {
                 let Some((rate, channels, spa)) = playback::granted_format(id, Some(param)) else {
                     return;
                 };
@@ -429,13 +439,13 @@ impl CaptureState {
                     .zip(u16::try_from(channels).ok())
                     .map(|(format, channels)| AudioFormat::new(rate, channels, format));
                 match granted {
-                    Some(granted) if granted == asked => {}
+                    Some(granted) if granted == current => {}
                     Some(granted) => {
                         tracing::warn!(
-                            "{} asked for {asked:?} and was granted {granted:?}",
+                            "{} had {current:?} and was granted {granted:?}",
                             self.capture.element
                         );
-                        self.capture.format = Some(granted);
+                        self.regrant(granted);
                     }
                     None => tracing::warn!(
                         "{} was granted {rate} Hz × {channels} ch {spa:?}, which no sample \
@@ -458,6 +468,26 @@ impl CaptureState {
                 }
             }
         }
+    }
+
+    /// Take a new audio grant. The frames counted so far were at the old
+    /// rate: the count is re-based to where they end, so an unstamped
+    /// stream's next buffer is counted on from there at the new rate, not
+    /// all of them converted at it (#609: the PTS jumped). The old rate is
+    /// the format in force, whichever grant set it (review 1073).
+    fn regrant(&mut self, granted: AudioFormat) {
+        if let Some(old) = self.capture.format
+            && granted.sample_rate != old.sample_rate
+        {
+            self.counted_from = (self.counted(old.sample_rate), self.frames);
+        }
+        self.capture.format = Some(granted);
+    }
+
+    /// Where the next audio buffer starts by the count, at `rate`.
+    fn counted(&self, rate: u32) -> ClockTime {
+        let (base, base_frames) = self.counted_from;
+        base + frames_at(self.frames - base_frames, rate)
     }
 
     /// One graph cycle: take the buffer PipeWire has for us, if any.
@@ -515,7 +545,7 @@ impl CaptureState {
                 };
                 // After the grant check: the first frame delivered is the
                 // one an unstamped stream's time starts from.
-                let pts = self.video_pts(header);
+                let pts = self.video_pts(header, granted.frame_duration(), Instant::now());
                 // A chunk that states no stride is packed.
                 let stride = if stride == 0 {
                     granted.row_bytes()
@@ -534,15 +564,55 @@ impl CaptureState {
     }
 
     /// A frame's PTS: PipeWire's own timestamp, relative to the first
-    /// frame's, or else time since the first frame came.
-    fn video_pts(&mut self, header: Option<i64>) -> ClockTime {
-        match header {
-            Some(pts) => self.relative(pts),
-            None => {
-                let started = *self.started.get_or_insert_with(Instant::now);
-                ClockTime::from_nanos(started.elapsed().as_nanos() as u64)
+    /// frame's, or else time since the first frame came (`now` is when this
+    /// one did).
+    ///
+    /// A stamp behind the last one by more than a frame, and by at least
+    /// [`RESTART_MIN`], is PipeWire's clock starting over (a device change,
+    /// a suspend), as for audio: the timeline goes on a frame after the last
+    /// one (`frame`, the granted rate's duration, or else the time between
+    /// the two frames' arrivals: a variable rate has no frame), with a
+    /// warning. It used to clamp to zero and stamp every frame from then on
+    /// zero (#609). A smaller step back is jitter and is left as it is: read
+    /// as a restart, each one put the timeline a frame further ahead for
+    /// good.
+    fn video_pts(
+        &mut self,
+        header: Option<i64>,
+        frame: Option<ClockTime>,
+        now: Instant,
+    ) -> ClockTime {
+        let pts = match header {
+            Some(stamp) => {
+                let restart = frame.unwrap_or(ClockTime::ZERO).max(RESTART_MIN);
+                let restart = i64::try_from(restart.nanos()).unwrap_or(i64::MAX);
+                if let (Some(last), Some((last_pts, arrived))) = (self.last_stamp, self.last_frame)
+                    && stamp < last.saturating_sub(restart)
+                {
+                    let gap = frame.unwrap_or_else(|| {
+                        ClockTime::from_nanos(
+                            now.saturating_duration_since(arrived).as_nanos() as u64
+                        )
+                    });
+                    let next = last_pts + gap;
+                    tracing::warn!(
+                        "{}: a timestamp went backwards ({stamp} after {last}); the timeline \
+                         goes on from {next:?}",
+                        self.capture.element
+                    );
+                    let next = i64::try_from(next.nanos()).unwrap_or(i64::MAX);
+                    self.first_pts = Some(stamp.saturating_sub(next));
+                }
+                self.last_stamp = Some(stamp);
+                self.relative(stamp)
             }
-        }
+            None => {
+                let started = *self.started.get_or_insert(now);
+                ClockTime::from_nanos(now.saturating_duration_since(started).as_nanos() as u64)
+            }
+        };
+        self.last_frame = Some((pts, now));
+        pts
     }
 
     /// An audio buffer's PTS and duration: PipeWire's timestamp relative to
@@ -565,12 +635,9 @@ impl CaptureState {
         frames: u64,
         rate: u32,
     ) -> (ClockTime, ClockTime) {
-        let at = |n: u64| {
-            ClockTime::from_nanos((u128::from(n) * 1_000_000_000 / u128::from(rate.max(1))) as u64)
-        };
+        let at = |n: u64| frames_at(n, rate);
         // Where this buffer starts by the count.
-        let (base, base_frames) = self.counted_from;
-        let counted = base + at(self.frames - base_frames);
+        let counted = self.counted(rate);
         let pts = match header {
             Some(stamp) => {
                 let behind = self.last_stamp.is_some_and(|last| stamp < last);
@@ -596,6 +663,11 @@ impl CaptureState {
         self.frames += frames;
         (pts, at(frames))
     }
+}
+
+/// `n` frames at `rate`, as time.
+fn frames_at(n: u64, rate: u32) -> ClockTime {
+    ClockTime::from_nanos((u128::from(n) * 1_000_000_000 / u128::from(rate.max(1))) as u64)
 }
 
 /// The presentation timestamp PipeWire put in a buffer's `spa_meta_header`,
@@ -1087,6 +1159,118 @@ mod tests {
         );
     }
 
+    /// #609: a grant that changes the rate mid-stream re-bases the count.
+    /// The frames counted at 48 kHz were converted at the new rate, so an
+    /// unstamped stream's PTS jumped at the change.
+    #[test]
+    fn a_new_rate_counts_on_from_where_the_old_one_ended() {
+        let (capture, _rx) = capture(4);
+        let mut state = CaptureState::new(capture);
+        let format = AudioFormat::new(48_000, 2, SampleFormat::F32Le);
+        state.capture.format = Some(format);
+        for _ in 0..3 {
+            state.audio_timing(None, 480, 48_000);
+        }
+        // 30 ms at 48 kHz; then the graph grants 44.1 kHz.
+        state.regrant(AudioFormat::new(44_100, 2, SampleFormat::F32Le));
+        let (pts, duration) = state.audio_timing(None, 441, 44_100);
+        assert_eq!(pts, ClockTime::from_millis(30), "where the old rate ended");
+        assert_eq!(duration, ClockTime::from_millis(10));
+        assert_eq!(
+            state.audio_timing(None, 441, 44_100).0,
+            ClockTime::from_millis(40)
+        );
+        // A second grant counts on from the first grant's rate, not the one
+        // asked for, and a grant back to the asked rate re-bases too
+        // (review 1073).
+        state.regrant(AudioFormat::new(32_000, 2, SampleFormat::F32Le));
+        assert_eq!(
+            state.audio_timing(None, 320, 32_000).0,
+            ClockTime::from_millis(50)
+        );
+        state.regrant(format);
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000).0,
+            ClockTime::from_millis(60)
+        );
+        assert_eq!(
+            state.audio_timing(None, 480, 48_000).0,
+            ClockTime::from_millis(70)
+        );
+    }
+
+    /// #609: a video stamp behind the last one goes on a frame after the
+    /// last frame. It clamped to zero, and every frame after it was zero.
+    #[test]
+    fn a_video_stamp_that_goes_backwards_does_not_take_the_timeline_back() {
+        let (rated, _rx) = capture(4);
+        let mut state = CaptureState::new(rated);
+        let frame = Some(ClockTime::from_millis(40));
+        let base = 5_000_000_000_i64;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        assert_eq!(state.video_pts(Some(base), frame, at(0)), ClockTime::ZERO);
+        assert_eq!(
+            state.video_pts(Some(base + 40_000_000), frame, at(40)),
+            ClockTime::from_millis(40)
+        );
+        let reset = 2_000_000_i64;
+        assert_eq!(
+            state.video_pts(Some(reset), frame, at(80)),
+            ClockTime::from_millis(80)
+        );
+        assert_eq!(
+            state.video_pts(Some(reset + 40_000_000), frame, at(120)),
+            ClockTime::from_millis(120)
+        );
+        // With no rate granted (a variable rate), the time between the
+        // frames' arrivals stands in for a frame (before review: the last
+        // step between stamps did). An idle screen sent frames 10 s apart,
+        // then the clock restarted a second later: 11 s, not 20.
+        let (unrated, _rx) = capture(4);
+        let mut state = CaptureState::new(unrated);
+        state.video_pts(Some(base), None, at(0));
+        state.video_pts(Some(base + 10_000_000_000), None, at(10_000));
+        assert_eq!(
+            state.video_pts(Some(reset), None, at(11_000)),
+            ClockTime::from_secs(11)
+        );
+        // A restart at the second frame has no step to go by: it was zero,
+        // and the frame repeated the first one's PTS.
+        let (unrated, _rx) = capture(4);
+        let mut state = CaptureState::new(unrated);
+        state.video_pts(Some(base), None, at(0));
+        assert_eq!(
+            state.video_pts(Some(reset), None, at(30)),
+            ClockTime::from_millis(30)
+        );
+    }
+
+    /// A stamp a little behind the last one is jitter, not a restart
+    /// (#609, before review): read as a restart it put every frame after it
+    /// 41 ms ahead of PipeWire's clock, and each further step back added a
+    /// frame more.
+    #[test]
+    fn a_stamp_a_little_behind_is_left_as_it_is() {
+        let (rated, _rx) = capture(4);
+        let mut state = CaptureState::new(rated);
+        let frame = Some(ClockTime::from_millis(40));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let base = 5_000_000_000_i64;
+        let pts: Vec<ClockTime> = [(0, 0), (40, 40), (39, 80), (80, 120)]
+            .into_iter()
+            .map(|(stamp_ms, arrived)| {
+                state.video_pts(Some(base + stamp_ms * 1_000_000), frame, at(arrived as u64))
+            })
+            .collect();
+        assert_eq!(
+            pts,
+            [0, 40, 39, 80].map(ClockTime::from_millis),
+            "no lasting offset"
+        );
+    }
+
     /// A raw PipeWire buffer of one data block holding `size` bytes, its
     /// memory mapped (`Some`) or not (`None`).
     struct RawBuffer {
@@ -1233,7 +1417,7 @@ mod tests {
             ClockTime::from_millis(20)
         );
         assert_eq!(
-            state.video_pts(Some(base + 40_000_000)),
+            state.video_pts(Some(base + 40_000_000), None, Instant::now()),
             ClockTime::from_millis(40)
         );
     }
