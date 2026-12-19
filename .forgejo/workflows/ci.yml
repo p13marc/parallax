@@ -12,7 +12,13 @@ on:
   # Weekly on master. PR runs write the Actions cache isolated to their own
   # ref, and with no push run nothing writes one a new pull request can
   # start from, so each began with a cold registry. This run keeps one per
-  # job, and is a safety net for new RUSTSEC advisories (`deny`).
+  # job, and is a safety net for new RUSTSEC advisories (`deny`). Only it and
+  # a manual run save the cache (`save-if` on every rust-cache step): a pull
+  # request's save served only that pull request's later runs, for 10–19 s a
+  # job, and the registry is all it holds (`cache-targets: false`), so a
+  # pull request whose lockfile differs re-downloads the difference instead.
+  # It is also the run that tests everything: no diff, so no job is skipped
+  # and no test run selects.
   schedule:
     - cron: '41 3 * * 2'
   # manual re-run path (flaky job, runner was offline, cache experiments)
@@ -77,6 +83,21 @@ jobs:
   # The jobs below are in order of how long they take, longest first: the
   # runner starts them in the order they are written, three at a time, and
   # a five-minute job written last was the last to finish.
+  #
+  # Inside the engine the script reads what each job compiles from this
+  # file's own cargo lines: a change to a file behind `#[cfg(feature = …)]`
+  # runs only the jobs with a feature set that compiles it, and a change to a
+  # test runs the jobs that build it with no features, with the features it
+  # names, or that run it. And within a job, every test run but `test`'s
+  # first, default-feature one builds `--lib --bins` and only the integration
+  # tests its features can change (`--tests`): a test that names none of
+  # them, and that no rule says reaches code they change, runs once, in that
+  # default run — not again in each of ten combinations. Each combination's
+  # clippy or check still compiles every target, so a compile break under a
+  # feature is still caught where it happens. A pull request that changes CI
+  # or the build, and every scheduled or manual run, selects nothing
+  # (`select_tests`, below): the whole matrix, the backstop for a hole in the
+  # selection.
   changes:
     runs-on: ubuntu-24.04
     outputs:
@@ -98,6 +119,11 @@ jobs:
       web: ${{ steps.classify.outputs.web }}
       deny: ${{ steps.classify.outputs.deny }}
       image: ${{ steps.images.outputs.image }}
+      # `false` on a scheduled or manual run, and when the change defines CI
+      # or the build (a manifest, the lockfile, the toolchain, a workflow,
+      # the script): every test run then builds every test. Each job that
+      # selects reads it as CI_SELECT_TESTS.
+      select_tests: ${{ steps.classify.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
         with:
@@ -227,6 +253,7 @@ jobs:
         with:
           key: audits
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo fmt --check
       - run: python3 scripts/ci_changes.py --self-test
       - run: cargo test --test no_second_paths --test readme_features --test toolchain_pin --test crate_versions
@@ -237,11 +264,17 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+    env:
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
+      # Every test, with no features: the one run that never selects. The
+      # two below build only what their features can change (`--tests`),
+      # unless `changes` says this is a full run (CI_SELECT_TESTS).
       - run: cargo nextest run
       - run: cargo test --doc
       # #176: the job's three feature combos build into one container
@@ -250,11 +283,17 @@ jobs:
       # error, which is the same failure wearing a disguise). Dropping
       # target/ between combos caps the peak at one combo's worth; the
       # recompile is cheap because sccache serves it from garage S3.
+      #
+      # No `cargo check --all-targets` on the sensor combo any more: it was
+      # the first CI's (af0e6bdc), when clippy's sensor line was a different
+      # feature set, and is now the `msrv` job's line on 1.97 and a subset of
+      # `clippy`'s `$SENSOR_FEATURES,image-codecs` on the pin, which compile
+      # every target this one did as long as no code is gated on `not()` of a
+      # feature image-codecs adds: `ci_changes.py --self-test` fails if any is.
       - run: rm -rf target
-      - run: cargo check --all-targets --features "$SENSOR_FEATURES"
-      - run: cargo nextest run --features "$SENSOR_FEATURES"
+      - run: cargo nextest run --features "$SENSOR_FEATURES" $(python3 scripts/ci_changes.py --tests "$SENSOR_FEATURES")
       - run: rm -rf target
-      - run: cargo nextest run --features "$MEDIA_FEATURES"
+      - run: cargo nextest run --features "$MEDIA_FEATURES" $(python3 scripts/ci_changes.py --tests "$MEDIA_FEATURES")
 
   # The Iced integration crate (#267). Separate from `workspace-members`
   # because it needs the windowing/font system libraries and nothing else in
@@ -272,6 +311,7 @@ jobs:
         with:
           key: iced
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo clippy -p parallax-iced --all-targets -- -D warnings
       - run: cargo clippy -p parallax-player --all-targets -- -D warnings
       # Lavapipe is installed, so a missing adapter is a broken job, not a
@@ -327,12 +367,16 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+    env:
+      FEATURES: aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac,http,http-server
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: feature-gates
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       # `eac3,audio-flac,audio-mp3,cli,macros` are pure Rust and were compiled
       # by nothing at all (#255) — `cli` gates `src/bin/parallax_launch.rs` and
       # `tests/launch_cli.rs`, a binary and its whole test suite that had never
@@ -345,8 +389,8 @@ jobs:
       # `mpeg-ts,audio-aac` for `aac-encode`'s sake (#361): the round trip
       # that proves an encoder's AAC decodes out of a transport stream —
       # `tests/ts_aac_tests.rs`'s `encoded` module — needs all three.
-      - run: cargo nextest run --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac,http,http-server
-      - run: cargo clippy --all-targets --features aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac,http,http-server -- -D warnings
+      - run: cargo nextest run --features "$FEATURES" $(python3 scripts/ci_changes.py --tests "$FEATURES")
+      - run: cargo clippy --all-targets --features "$FEATURES" -- -D warnings
 
   libcamera:
     needs: [changes, image]
@@ -354,12 +398,19 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:fedora-211847a379b8
+    env:
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
+      # What each nextest run below filters by, named once: the selection
+      # (`--filter`) leaves out the integration tests that cannot match.
+      LIBCAMERA_TESTS: "test(libcamera) | test(/device::monitor/)"
+      PIPEWIRE_TESTS: "test(/pipewire|screen_capture/)"
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: libcamera
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       # `libcamera,hotplug` rather than `libcamera` alone: the device monitor
       # (a `hotplug` module) carries ten `cfg(feature = "libcamera")` blocks
       # that no other combination compiles (#320).
@@ -371,10 +422,10 @@ jobs:
       - run: cargo clippy --all-targets --features pipewire,screen-capture -- -D warnings
       # `/device::monitor/`, not `monitor`: the bare word matched the link-flow
       # monitor tests and never the device monitor's (#320).
-      - run: cargo nextest run --features libcamera,hotplug -E 'test(libcamera) | test(/device::monitor/)'
+      - run: cargo nextest run --features libcamera,hotplug $(python3 scripts/ci_changes.py --tests libcamera,hotplug --filter "$LIBCAMERA_TESTS") -E "$LIBCAMERA_TESTS"
       # PipeWire's tests need no daemon (`is_available` builds a local main
       # loop) — they were only ever clippied (#320).
-      - run: cargo nextest run --features pipewire,screen-capture -E 'test(/pipewire|screen_capture/)'
+      - run: cargo nextest run --features pipewire,screen-capture $(python3 scripts/ci_changes.py --tests pipewire,screen-capture --filter "$PIPEWIRE_TESTS") -E "$PIPEWIRE_TESTS"
 
   # The media-full combo (`just check-media-full`), which no workflow mirrored
   # (#255). `opus`, `av1-decode` and `av1-encode` were compiled by nothing at
@@ -390,13 +441,16 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+    env:
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: codec-libs
           cache-targets: false
-      - run: cargo nextest run --features "$MEDIA_FEATURES,vpx,av1-decode,av1-encode,opus,h264"
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo nextest run --features "$MEDIA_FEATURES,vpx,av1-decode,av1-encode,opus,h264" $(python3 scripts/ci_changes.py --tests "$MEDIA_FEATURES,vpx,av1-decode,av1-encode,opus,h264")
       - run: cargo clippy --all-targets --features "$MEDIA_FEATURES,vpx,av1-decode,av1-encode,opus,h264" -- -D warnings
 
   clippy:
@@ -410,6 +464,7 @@ jobs:
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features "$SENSOR_FEATURES,image-codecs" -- -D warnings
       - run: cargo clippy --all-targets --features "$MEDIA_FEATURES" -- -D warnings
@@ -422,12 +477,15 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+    env:
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: display
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Both, and in this order. `display-gpu` gates the whole wgpu backend
       # (#190) and was compiled by nothing (#255); it needs no driver to build,
       # only to run. And the combined build is not a superset in practice — a
@@ -437,7 +495,7 @@ jobs:
       # geometry and colour maths (letterbox rects, plane strides, dma-buf
       # plane validation) and need no window or driver. Clippy alone left 38
       # test functions compiled and never executed.
-      - run: cargo nextest run --features display,display-gpu
+      - run: cargo nextest run --features display,display-gpu $(python3 scripts/ci_changes.py --tests display,display-gpu)
       - run: cargo clippy --all-targets --features display,display-gpu -- -D warnings
       - run: cargo clippy --all-targets --features display -- -D warnings
 
@@ -461,6 +519,7 @@ jobs:
         with:
           key: msrv
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo check --all-targets
       # Same disk discipline as the test job (#176) — msrv shares the root
       # disk with whatever else the runner is executing.
@@ -475,13 +534,16 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+    env:
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: vaapi
           cache-targets: false
-      - run: cargo nextest run --features vaapi,mkv-demux,mp4-demux,vpx,h264
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo nextest run --features vaapi,mkv-demux,mp4-demux,vpx,h264 $(python3 scripts/ci_changes.py --tests vaapi,mkv-demux,mp4-demux,vpx,h264)
       - run: cargo clippy --all-targets --features vaapi,mkv-demux,mp4-demux,vpx,h264 -- -D warnings
 
   # The feature union the crossterm player used to carry (#277). Every feature
@@ -506,6 +568,7 @@ jobs:
         with:
           key: feature-union
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo clippy --all-targets --features mp4-demux,mkv-demux,vpx,av1-decode,opus,h264,display,display-gpu,simd-colorspace,audio-aac,audio-vorbis,eac3,alsa,vaapi -- -D warnings
 
   # The *degraded* zenoh build (#230): `zenoh` without `zenoh-unstable`.
@@ -525,13 +588,16 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+    env:
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: zenoh-degraded
           cache-targets: false
-      - run: cargo nextest run --features zenoh
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo nextest run --features zenoh $(python3 scripts/ci_changes.py --tests zenoh)
       - run: cargo clippy --all-targets --features zenoh -- -D warnings
 
   # The SIMD colorspace arms (the `yuv` crate) are a second implementation of
@@ -544,13 +610,16 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+    env:
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: simd
           cache-targets: false
-      - run: cargo nextest run --features simd-colorspace
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo nextest run --features simd-colorspace $(python3 scripts/ci_changes.py --tests simd-colorspace)
       - run: cargo clippy --all-targets --features simd-colorspace -- -D warnings
 
   docs:
@@ -566,6 +635,7 @@ jobs:
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo doc --no-deps --features "$SENSOR_FEATURES,image-codecs,http-server"
 
   # Compile-check the Vulkan Video GPU path (no runner has a capable GPU, so
@@ -578,17 +648,20 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+    env:
+      CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
         with:
           key: vulkan
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Most of what `vulkan-video` gates is CPU-only and testable without a
       # GPU: slice-header parsing, POC computation, reference marking, the std
       # struct marshalling. `tests/vulkan_decode_tests.rs` green-skips when no
       # capable device is present, so the whole set is safe to run here.
-      - run: cargo nextest run --features image-jpeg,vulkan-video
+      - run: cargo nextest run --features image-jpeg,vulkan-video $(python3 scripts/ci_changes.py --tests image-jpeg,vulkan-video)
       - run: cargo check --all-targets --features image-jpeg,vulkan-video
 
   # The workspace members nothing builds. `default-members = ["."]` keeps a
@@ -608,6 +681,7 @@ jobs:
         with:
           key: workspace-members
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo clippy -p parallax-pipeline-macros --all-targets -- -D warnings
       - run: cargo clippy -p example-plugin --all-targets -- -D warnings
 
@@ -628,6 +702,7 @@ jobs:
         with:
           key: web
           cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Every run: these are what hold the core to "names no operating
       # system", and they cost one small crate.
       - run: cargo clippy -p parallax-pipeline-core --all-targets --features cbor -- -D warnings

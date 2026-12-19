@@ -50,6 +50,14 @@ check-sensor:
 ci-plan:
     python3 scripts/ci_changes.py --base origin/master
 
+# Which integration tests each CI test run of a pull request builds: every
+# one it can build in `test`'s default-feature run, and in every other only
+# what its features can change (`--tests`; `python3 scripts/ci_changes.py
+# --tests "f1,f2"` for one combo, with why each test is in). A scheduled or
+# manual run, or a change to CI or the build, builds them all everywhere.
+ci-test-plan:
+    python3 scripts/ci_changes.py --test-plan
+
 # The degraded zenoh build: `zenoh` WITHOUT `zenoh-unstable` (#230). Every
 # other recipe enables both, so this is the only one that asks whether the
 # no-matching-listener path still compiles and passes — `has_viewers()` failing
