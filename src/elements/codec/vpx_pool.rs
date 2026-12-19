@@ -22,8 +22,11 @@
 //! is reusable only when both are clear:
 //!
 //! - `in_libvpx`, set by the get callback and cleared by the release callback;
-//! - `in_pipeline`, set when a frame is emitted and cleared when the last
-//!   `Buffer` referencing it drops.
+//! - `in_pipeline`, a count of the frames emitted from it that a pipeline
+//!   `Buffer` still references. A count, not a flag (#570): VP9's
+//!   `show_existing_frame` outputs a buffer it output before, and the first
+//!   of the two frames to drop cleared the flag while the second was still
+//!   being read.
 //!
 //! Handing a buffer back to libvpx while the pipeline still reads it would let
 //! the decoder draw the next frame over one already on screen — the same class
@@ -64,14 +67,15 @@ pub(super) struct VpxFrameBuffer {
     len: usize,
     /// libvpx currently references this buffer.
     in_libvpx: AtomicBool,
-    /// A pipeline `Buffer` currently references this buffer.
-    in_pipeline: AtomicBool,
+    /// How many emitted frames a pipeline `Buffer` still references this
+    /// buffer through.
+    in_pipeline: AtomicUsize,
 }
 
 // SAFETY: the payload is only ever written by libvpx, and only while
-// `in_libvpx` is set and `in_pipeline` is not — the pool refuses to hand a
+// `in_libvpx` is set and `in_pipeline` is zero — the pool refuses to hand a
 // buffer out until both are clear, so a write and a read never overlap. The
-// flags themselves are atomic, and every field is otherwise immutable.
+// flag and the count are atomic, and every field is otherwise immutable.
 unsafe impl Send for VpxFrameBuffer {}
 unsafe impl Sync for VpxFrameBuffer {}
 
@@ -88,13 +92,13 @@ impl VpxFrameBuffer {
             ptr,
             len,
             in_libvpx: AtomicBool::new(false),
-            in_pipeline: AtomicBool::new(false),
+            in_pipeline: AtomicUsize::new(0),
         })
     }
 
     /// Whether neither holder references this buffer.
     fn is_free(&self) -> bool {
-        !self.in_libvpx.load(Ordering::Acquire) && !self.in_pipeline.load(Ordering::Acquire)
+        !self.in_libvpx.load(Ordering::Acquire) && self.in_pipeline.load(Ordering::Acquire) == 0
     }
 
     /// Grow in place to at least `len`, zeroing the new tail.
@@ -140,7 +144,7 @@ pub(super) struct PipelineHold(Arc<VpxFrameBuffer>);
 
 impl Drop for PipelineHold {
     fn drop(&mut self) {
-        self.0.in_pipeline.store(false, Ordering::Release);
+        self.0.in_pipeline.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -226,7 +230,7 @@ impl VpxFramePool {
             .iter()
             .find(|b| Arc::as_ptr(b) as *const std::ffi::c_void == fb_priv.cast_const())?
             .clone();
-        buf.in_pipeline.store(true, Ordering::Release);
+        buf.in_pipeline.fetch_add(1, Ordering::AcqRel);
         Some(PipelineHold(buf))
     }
 
@@ -390,6 +394,34 @@ mod tests {
             "both holders done, so the slot recycles"
         );
         assert_eq!(pool.len(), 1, "and no second allocation was needed");
+    }
+
+    /// A buffer emitted twice is pinned until both frames are done with it
+    /// (#570). VP9's `show_existing_frame` outputs a buffer again; with a
+    /// flag, the first frame to drop freed it, and libvpx could decode into
+    /// a picture the second was still showing.
+    #[test]
+    fn a_buffer_shown_twice_stays_pinned_until_both_frames_drop() {
+        let pool = VpxFramePool::new();
+        let buf = pool.acquire(1024).expect("acquire");
+        let fb_priv = priv_of(&buf);
+        let first = pool.claim_for_pipeline(fb_priv).expect("first showing");
+        let second = pool.claim_for_pipeline(fb_priv).expect("shown again");
+        pool.release(fb_priv);
+        drop(buf);
+
+        // Asked of the buffer itself, not of which one `acquire` picks
+        // (review 1048).
+        let pooled = pool.find(fb_priv).expect("still pooled");
+        drop(first);
+        assert!(!pooled.is_free(), "the second showing still reads it");
+        let next = pool.acquire(1024).expect("acquire");
+        assert_ne!(next.span().0, pooled.span().0, "so it is not handed out");
+        pool.release(priv_of(&next));
+        drop(next);
+
+        drop(second);
+        assert!(pooled.is_free(), "free once both frames are done with it");
     }
 
     #[test]

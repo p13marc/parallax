@@ -309,6 +309,14 @@ it did before #537. Frozen at `NONE`, the resume folded `NONE` into the
 offset, and the clock read `NONE` from then on. A resume that finds no
 reading folds nothing in.
 
+### Fixed: `VpxDecoder` no longer hands libvpx a frame that is still on screen (#570)
+
+A pooled frame buffer marked "in the pipeline" with a flag. VP9's
+`show_existing_frame` outputs a buffer it has output before, so the flag
+was set twice and cleared by the first of the two frames to drop. libvpx
+could then decode into a picture the second frame was still showing. The
+pool now counts the frames that hold a buffer.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
