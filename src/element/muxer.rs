@@ -278,6 +278,10 @@ struct PadState {
     /// Whether anything has been pushed: a `DISCONT` on a pad's first buffer
     /// breaks nothing.
     started: bool,
+    /// A `DISCONT` came on a buffer that states no PTS and is still to be
+    /// judged: the pad's next stated time is, as if it carried the flag
+    /// (#678).
+    discont_pending: bool,
     /// The PTS of this pad's first buffer behind a break the merge has
     /// written past — its old tail, or a pad that never flagged the break.
     behind_since: ClockTime,
@@ -295,6 +299,7 @@ impl PadState {
             caps: Caps::any(),
             timeline: 0,
             started: false,
+            discont_pending: false,
             behind_since: ClockTime::NONE,
             warned_behind: false,
         }
@@ -377,9 +382,15 @@ pub struct CollectedInput {
 /// written past it its buffers are due as soon as they arrive (see
 /// [`MuxerSyncState::pop_next`]).
 ///
+/// A flag on a buffer that states no PTS is judged at the pad's next stated
+/// time — the one it would inherit is the old timeline's — and the pad stays
+/// where it is until then (#678).
+///
 /// A head is placed by its decode time when the buffer
-/// states one (and it is not later than the PTS, which no decode time is),
-/// else by its PTS. Ties go to video, then to the lower pad — a keyframe and
+/// states one (and it is not later than the buffer's PTS, which no decode
+/// time is; a buffer that states no PTS has none it could be later than),
+/// else by its queued PTS: its own, or its predecessor's when it states none
+/// (#557). Ties go to video, then to the lower pad — a keyframe and
 /// the audio frame that shares its time come out keyframe first,
 /// deterministically, where the pads' hash order used to decide.
 fn decode_key(
@@ -389,10 +400,18 @@ fn decode_key(
     pad: PadId,
 ) -> (ClockTime, bool, u32) {
     // `pts` is the queued one: the buffer's own, or its predecessor's where
-    // it states none (#557).
+    // it states none (#557). The decode time is checked against the
+    // buffer's own (#678): its predecessor's PTS says nothing about when it
+    // decodes, and an unstamped frame that decodes at 40 ms went out at its
+    // predecessor's 0, ahead of the audio at 20. `NONE` is `u64::MAX`, so a
+    // stated decode time is always earlier than an unstated PTS.
     let dts = metadata.dts;
     // A decode time of zero is one (#357): only `NONE` is "not stated".
-    let decode = if dts.is_some() && dts < pts { dts } else { pts };
+    let decode = if dts.is_some() && dts < metadata.pts {
+        dts
+    } else {
+        pts
+    };
     (decode, stream_type != StreamType::Video, pad.0)
 }
 
@@ -488,6 +507,10 @@ impl MuxerSyncState {
     /// there is no started pad to judge it against, or when its timestamp
     /// is more than [`TIMELINE_JUMP`] from where they are. Short of that it
     /// is a gap on this pad — the other pads count on the same clock.
+    ///
+    /// A flagged buffer that states no PTS has no time to be judged at: the
+    /// pad's next stated time is, as if it carried the flag, and until then
+    /// the pad stays on the timeline it is on (#678).
     pub fn push(&mut self, pad_id: PadId, buffer: Buffer) -> Result<()> {
         let state = self
             .pads
@@ -509,11 +532,20 @@ impl MuxerSyncState {
         } else {
             state.last_pts
         };
-        let moved = (buffer.metadata().is_discont() && state.started)
+        // A flag is judged at a time the pad states (#678). The one an
+        // unstamped buffer inherits is its predecessor's, on the old
+        // timeline: judged there, a backward jump read as "not moved", or a
+        // pad joining the others' break carried its old high-water mark
+        // onto the new timeline, where after a backward jump it was neither
+        // due nor late and held the pad. So the flag waits for the pad's
+        // next stated time.
+        let flagged = (buffer.metadata().is_discont() || state.discont_pending) && state.started;
+        let moved = (flagged && stated)
             .then(|| self.timeline_after(pad_id, state.timeline, pts))
             .flatten();
         let crossed = self.crossed;
         let state = self.pads.get_mut(&pad_id).expect("looked up above");
+        state.discont_pending = flagged && !stated;
         // A discontinuity starts this pad's next timeline, on which the
         // furthest it has reached is where it is now — the old high-water
         // mark would read as "past the target" for the whole span of a
@@ -568,7 +600,8 @@ impl MuxerSyncState {
     }
 
     /// The timeline a `DISCONT` at `pts` moves `pad` (now on `own`) to, if
-    /// it is a break at all.
+    /// it is a break at all. `pts` is one the pad stated: an unstamped flag
+    /// waits for one ([`push`](Self::push)).
     ///
     /// The other pads count on the same clock: a flag that leaves the pad
     /// near where they are is a gap on this pad — lost packets, an encoder
@@ -576,6 +609,7 @@ impl MuxerSyncState {
     /// write a discontinuity where there is none and order the pads by
     /// arrival until the end, the flagged one always last.
     fn timeline_after(&self, pad: PadId, own: u32, pts: ClockTime) -> Option<u32> {
+        debug_assert!(pts.is_some(), "a flag is judged at a stated time");
         let others = || {
             self.pads
                 .iter()
@@ -596,9 +630,6 @@ impl MuxerSyncState {
         else {
             return Some(own + 1);
         };
-        if pts.is_none() {
-            return None;
-        }
         let gap = ClockTime::from_nanos(pts.nanos().abs_diff(position.nanos()));
         if gap > TIMELINE_JUMP {
             Some(own + 1)
@@ -793,6 +824,7 @@ impl MuxerSyncState {
             state.eos = false;
             state.timeline = 0;
             state.started = false;
+            state.discont_pending = false;
             state.behind_since = ClockTime::NONE;
             state.warned_behind = false;
         }
@@ -1364,6 +1396,148 @@ mod tests {
                 (StreamType::Audio, 100),
                 (StreamType::Video, 120),
             ]
+        );
+    }
+
+    /// What came out, in order: stream, PTS in ms (`None` unstamped) and
+    /// timeline.
+    fn merged(inputs: &[CollectedInput]) -> Vec<(StreamType, Option<u64>, u32)> {
+        inputs
+            .iter()
+            .map(|input| {
+                let pts = input.buffer.metadata().pts;
+                (
+                    input.stream_type,
+                    pts.is_some().then(|| pts.millis()),
+                    input.timeline,
+                )
+            })
+            .collect()
+    }
+
+    /// A buffer that states no PTS but a decode time is placed by that
+    /// decode time (#678). Since #557 it is queued at its predecessor's
+    /// PTS, and the decode time was checked against that instead of the
+    /// buffer's own: a frame that decodes at 40 ms went out at 0, ahead of
+    /// the audio at 20 ms.
+    #[test]
+    fn an_unstamped_buffer_that_states_a_dts_is_placed_by_it() {
+        let run = |dts: ClockTime| {
+            let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+            let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+            let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+            let mut first = make_buffer(0, 0);
+            first.metadata_mut().dts = ClockTime::ZERO;
+            sync.push(video, first).unwrap();
+            let mut second = make_unstamped(1);
+            second.metadata_mut().dts = dts;
+            sync.push(video, second).unwrap();
+            sync.push(audio, make_buffer(20, 0)).unwrap();
+            merged(&sync.flush())
+        };
+
+        assert_eq!(
+            run(ClockTime::from_millis(40)),
+            [
+                (StreamType::Video, Some(0), 0),
+                (StreamType::Audio, Some(20), 0),
+                (StreamType::Video, None, 0),
+            ],
+            "it decodes at 40 ms, after the audio at 20"
+        );
+        // Stating neither, it still goes with its predecessor (#557).
+        assert_eq!(
+            run(ClockTime::NONE),
+            [
+                (StreamType::Video, Some(0), 0),
+                (StreamType::Video, None, 0),
+                (StreamType::Audio, Some(20), 0),
+            ]
+        );
+    }
+
+    /// A `DISCONT` buffer that states no PTS has no time to judge the flag
+    /// by (#678): it was judged at its predecessor's, on the old timeline,
+    /// so a pad that jumped back from 10 s was read as not having moved,
+    /// and its new timeline was merged ahead of the other pad's old tail.
+    /// The pad's next stated time decides, as if it carried the flag.
+    #[test]
+    fn an_unstamped_discont_is_judged_at_the_pads_next_stated_time() {
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+        sync.push(video, make_buffer(10_000, 0)).unwrap();
+        sync.push(audio, make_buffer(10_000, 0)).unwrap();
+        sync.push(audio, make_buffer(10_020, 1)).unwrap();
+        sync.push(video, discont(make_unstamped(1))).unwrap();
+        sync.push(video, make_buffer(0, 2)).unwrap();
+        sync.push(audio, discont(make_buffer(20, 2))).unwrap();
+        assert_eq!(
+            merged(&sync.flush()),
+            [
+                (StreamType::Video, Some(10_000), 0),
+                (StreamType::Video, None, 0),
+                (StreamType::Audio, Some(10_000), 0),
+                (StreamType::Audio, Some(10_020), 0),
+                (StreamType::Video, Some(0), 1),
+                (StreamType::Audio, Some(20), 1),
+            ]
+        );
+
+        // With no other pad to judge it against the flag is taken at its
+        // word, still at the next stated time: the new timeline starts on
+        // a buffer that says where it is, which a muxer can follow.
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        sync.push(video, make_buffer(10_000, 0)).unwrap();
+        sync.push(video, discont(make_unstamped(1))).unwrap();
+        sync.push(video, make_unstamped(2)).unwrap();
+        sync.push(video, make_buffer(0, 3)).unwrap();
+        assert_eq!(sync.pads[&video].last_pts, ClockTime::ZERO);
+        assert_eq!(
+            merged(&sync.flush()),
+            [
+                (StreamType::Video, Some(10_000), 0),
+                (StreamType::Video, None, 0),
+                (StreamType::Video, None, 0),
+                (StreamType::Video, Some(0), 1),
+            ]
+        );
+    }
+
+    /// An unstamped `DISCONT` on a pad behind a break the others have
+    /// written (#678) used to move the pad at once, queued at its old
+    /// high-water mark on the new timeline: after a backward jump that head
+    /// was neither late nor due, and held its pad for the whole span of
+    /// the jump. It stays on the old timeline, late and due at once, and
+    /// the pad crosses with its next stated time.
+    #[test]
+    fn an_unstamped_discont_behind_a_written_break_does_not_hold_its_pad() {
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+        sync.push(video, make_buffer(10_000, 0)).unwrap();
+        sync.push(audio, make_buffer(10_000, 0)).unwrap();
+        sync.push(audio, discont(make_buffer(0, 1))).unwrap();
+        let limit = Some(ClockTime::from_millis(10_000));
+        while sync.pop_next(limit).is_some() {}
+        assert_eq!(sync.crossed, 1);
+
+        sync.push(video, discont(make_unstamped(1))).unwrap();
+        sync.push(video, make_buffer(40, 2)).unwrap();
+        let limit = Some(ClockTime::from_millis(40));
+        let taken: Vec<CollectedInput> = std::iter::from_fn(|| sync.pop_next(limit)).collect();
+        assert_eq!(
+            merged(&taken),
+            [
+                (StreamType::Video, None, 0),
+                (StreamType::Video, Some(40), 1)
+            ]
+        );
+        assert_eq!(
+            sync.pads[&video].last_pts,
+            ClockTime::from_millis(40),
+            "the pad is where its new timeline is, not at the old high-water mark"
         );
     }
 }

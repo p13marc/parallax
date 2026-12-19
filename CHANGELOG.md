@@ -362,6 +362,25 @@ whitespace, `!` or the end of the string). Anything else is a bare string.
 - A Matroska backward seek answered `cue time * TimestampScale` unchecked.
   It saturates now, as block times already did.
 
+### Fixed: a muxer judges an unstamped `DISCONT` at the next stated time, and places an unstamped buffer by its DTS (#678)
+
+Two cases the #557 fix left in `MuxerSyncState`, where an unstamped buffer
+is queued at its predecessor's PTS:
+
+- A `DISCONT` buffer that states no PTS was judged at that inherited time,
+  which is on the old timeline. A pad that jumped back was read as not
+  having moved, so its new timeline was merged ahead of the other pads'
+  old tail. A pad joining a break the others had written carried its old
+  high-water mark onto the new timeline, where it held the pad for the
+  whole span of the jump. The flag is now judged at the pad's next stated
+  time, as if that buffer carried it. The unstamped buffers before it stay
+  on the timeline the pad is on. `TsDemux` flags the first access unit
+  after a timeline change, stamped or not.
+- An unstamped buffer that states a DTS had that DTS checked against the
+  inherited PTS, so a later one was ignored and the buffer went out at its
+  predecessor's time, ahead of other pads' buffers that decode before it.
+  It is placed by its DTS again. It is still due with its predecessor.
+
 ### Fixed: a buffer without a PTS no longer stalls a muxer's interleave (#557)
 
 `MuxerSyncState` took a buffer's PTS as given, and `ClockTime::NONE` is
