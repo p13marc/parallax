@@ -109,6 +109,26 @@ entry of size zero, which a caller reading the frame's first byte would
 panic on. Such an entry is now skipped, so every frame it yields has at
 least one byte.
 
+### Fixed: a `start()` that fails posts no end of stream, and one in the error state starts nothing (#755, #756)
+
+`Executor::start` held a share of the run's live count from before
+`prepare()` to its end, and every error it returned dropped that share with
+nothing recorded. The last share dropped declares the end of the stream, so
+a failed `prepare()` or negotiation, a muxer's pad check or a refused
+real-time thread put an `Eos` on the pipeline's bus for a stream that never
+ran, and a `start()` tried again on the same pipeline took it along to its
+handle, where `wait_for_eos_or_error` returned at once. A `start()` that
+fails now posts neither `Eos` nor an `Error` of its own: what went wrong is
+the error it returns. (A task it had already spawned may have run and
+failed before `start()` gave up; that task's own `Error` stands.)
+
+`start()` on a pipeline in the `Error` state (`Pipeline::set_error`)
+spawned every task, and in hybrid mode the real-time thread and the task
+that drives it, before `activate()` refused the state. The tasks were left
+detached behind the error with the elements moved out of the pipeline, and
+the driver task looped for good. Such a pipeline is now refused before
+anything is spawned, with an error that names the way back, `suspend()`.
+
 ### Fixed: a VP9 superframe is walked to its keyframe (#614)
 
 The stream's depth (and the WebCodecs codec string) was read from an

@@ -83,7 +83,7 @@ Feature-gated code is NOT compiled by default — after touching gated modules (
 ### States (PipeWire-inspired)
 
 `Suspended <-> Idle <-> Running`, plus `Error` (recover via Suspended).
-`prepare()` (validate+negotiate+allocate; converter policy applies), `activate()`, `pause()`, `suspend()`. `run()`/`start()` auto-prepare from Suspended.
+`prepare()` (validate+negotiate+allocate; converter policy applies), `activate()`, `pause()`, `suspend()`. `run()`/`start()` auto-prepare from Suspended and refuse `Error` before spawning anything (#756); a `start()` that fails posts nothing terminal of its own on the bus (#755).
 
 ### Execution
 

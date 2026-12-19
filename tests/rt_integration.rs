@@ -1537,6 +1537,54 @@ fn test_rt_processing_allocation_free() {
     }
 }
 
+/// #756: a hybrid pipeline in the error state starts nothing. `start()`
+/// used to spawn the tasks, the RT thread and the task that drives it
+/// before `activate()` refused the state, and nothing held a handle to the
+/// driver task: an interval loop that never ends. The RT element had gone
+/// to the thread, so the pipeline could not be started again.
+#[tokio::test(flavor = "current_thread")]
+async fn test_a_hybrid_start_in_the_error_state_spawns_nothing() {
+    let rt_count = Arc::new(AtomicU64::new(0));
+    let sink_count = Arc::new(AtomicU64::new(0));
+    let num_buffers = 20u64;
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(num_buffers));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", rt_count.clone()));
+    let sink = pipeline.add_sink("sink", CountingSink::new(sink_count.clone()));
+    pipeline.link(src, rt_elem).unwrap();
+    pipeline.link(rt_elem, sink).unwrap();
+    pipeline.set_error();
+
+    let executor = Executor::with_config(ExecutorConfig::hybrid());
+    assert!(executor.start(&mut pipeline).is_err());
+    // Time for a task that had been spawned to run, and to end if it can.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks(),
+        0,
+        "a task outlived the refused start"
+    );
+    assert!(
+        pipeline.get_element::<RtDoubler>("rt").is_some(),
+        "the RT element was taken out of the pipeline"
+    );
+
+    // Suspended, it starts, and runs the whole stream through the RT thread.
+    pipeline.suspend().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        executor.run(&mut pipeline),
+    )
+    .await
+    .expect("the recovered pipeline never finished")
+    .unwrap();
+    assert_eq!(rt_count.load(Ordering::Relaxed), num_buffers);
+    assert_eq!(sink_count.load(Ordering::Relaxed), num_buffers);
+}
+
 /// #480: an element that fails on the RT thread ends the run with its error,
 /// as it would from a task — it used to be a log line, and the run ended as
 /// a clean end of stream.

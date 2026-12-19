@@ -345,6 +345,70 @@ async fn an_aborted_pipeline_posts_no_terminal_message() {
     }
 }
 
+/// A `start()` that fails ran nothing, so it posts neither `Eos` nor `Error`
+/// (#755). The seed share of the live count dropped on the way out with
+/// nothing recorded, and the last share out declares `Eos`: a stream end
+/// that never happened, left on the bus the pipeline keeps.
+#[tokio::test]
+async fn a_start_that_fails_posts_no_terminal_message() {
+    // Empty, so `prepare()` refuses it.
+    let mut pipeline = Pipeline::new();
+    assert!(Executor::new().start(&mut pipeline).is_err());
+
+    let mut bus = pipeline
+        .take_bus()
+        .expect("a failed start leaves the bus in the pipeline");
+    while let Some(msg) = bus.poll() {
+        assert!(
+            !matches!(msg.kind, MessageKind::Eos | MessageKind::Error { .. }),
+            "a start that failed posted a terminal message: {:?}",
+            msg.kind
+        );
+    }
+}
+
+/// A `start()` tried again on the same pipeline hears only its own run end.
+/// The bus moves to the new handle, and the stale `Eos` of the failed start
+/// used to move with it, so `wait_for_eos_or_error` returned before the run
+/// had begun (#755).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_tried_again_reports_only_its_own_end() {
+    let mut pipeline = Pipeline::new();
+    assert!(Executor::new().start(&mut pipeline).is_err());
+
+    let src = pipeline.add_source("src", NullSource::new(5));
+    let sink = pipeline.add_sink("sink", NullSink::new());
+    pipeline.link(src, sink).unwrap();
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().expect("the bus moves to the handle");
+    tokio::time::timeout(LIMIT, handle.wait())
+        .await
+        .expect("the run never ended")
+        .unwrap();
+
+    let mut kinds = Vec::new();
+    while let Some(msg) = bus.poll() {
+        kinds.push(msg.kind);
+    }
+    let terminal: Vec<usize> = (0..kinds.len())
+        .filter(|&i| matches!(kinds[i], MessageKind::Eos | MessageKind::Error { .. }))
+        .collect();
+    let running = kinds.iter().position(|kind| {
+        matches!(
+            kind,
+            MessageKind::StateChanged {
+                old: PipelineState::Idle,
+                new: PipelineState::Running
+            }
+        )
+    });
+    assert_eq!(terminal.len(), 1, "one run, one end: {kinds:?}");
+    assert!(
+        running.is_some_and(|running| running < terminal[0]),
+        "the end came before the run began: {kinds:?}"
+    );
+}
+
 /// The `Error` arm of `run_with_bus` was unreachable twice over: nothing posted
 /// `Error`, and the drain ran after `handle.wait().await?` had already returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

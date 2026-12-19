@@ -756,6 +756,58 @@ async fn test_pipeline_state_transitions() {
     handle.wait().await.unwrap();
 }
 
+/// A pipeline in the error state is refused before anything is spawned
+/// (#756). `start()` used to spawn every task, moving each element out of
+/// the pipeline, and only then let `activate()` refuse the state: the tasks
+/// were left detached behind the `Err`, and the pipeline could not be
+/// recovered, its elements gone.
+#[tokio::test]
+async fn a_pipeline_in_the_error_state_does_not_start() {
+    use parallax::pipeline::PipelineState;
+    use parallax::pipeline::bus::MessageKind;
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(10));
+    let sink = pipeline.add_sink("sink", NullSink::new());
+    pipeline.link(src, sink).unwrap();
+    pipeline.set_error();
+
+    let message = match Executor::new().start(&mut pipeline) {
+        Ok(_) => panic!("a pipeline in the error state must not start"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        pipeline.get_element::<NullSource>("src").is_some(),
+        "src was taken out of the pipeline"
+    );
+    assert!(
+        pipeline.get_element::<NullSink>("sink").is_some(),
+        "sink was taken out of the pipeline"
+    );
+    assert!(message.contains("suspend()"), "{message}");
+    assert_eq!(pipeline.state(), PipelineState::Error);
+
+    // Nothing ran, so nothing ended.
+    let mut bus = pipeline.take_bus().unwrap();
+    while let Some(msg) = bus.poll() {
+        assert!(
+            !matches!(msg.kind, MessageKind::Eos | MessageKind::Error { .. }),
+            "a refused start posted a terminal message: {:?}",
+            msg.kind
+        );
+    }
+
+    // The way back the message names.
+    pipeline.suspend().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Executor::new().run(&mut pipeline),
+    )
+    .await
+    .expect("the recovered pipeline never finished")
+    .unwrap();
+}
+
 /// Test pipeline abort emits stopped event.
 #[tokio::test]
 async fn test_pipeline_abort_event() {

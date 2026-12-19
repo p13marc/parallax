@@ -152,7 +152,7 @@ Suspended <──> Idle <──> Running
 | `pause()` | Running → Idle | stop processing, keep resources |
 | `suspend()` | Idle → Suspended | release resources |
 
-`prepare_with_auto_converters()` is `prepare()` with converter auto-insertion enabled for that call. `run()`/`start()` auto-prepare a `Suspended` pipeline. The PipeWire insight applies: "paused" and "stopped" are the same state (Idle) — the difference is intent.
+`prepare_with_auto_converters()` is `prepare()` with converter auto-insertion enabled for that call. `run()`/`start()` auto-prepare a `Suspended` pipeline, and refuse one in `Error` before anything is spawned: `suspend()` it, then start it again. The PipeWire insight applies: "paused" and "stopped" are the same state (Idle) — the difference is intent.
 
 ## Running
 
@@ -296,7 +296,7 @@ let mut rx = bus.subscribe();
 
 Elements post via their `BusHandle` (`ctx.post_message(...)` in produce/consume contexts, or typed helpers `post_error`, `post_tags`, `post_buffering`, …). See `examples/51_bus_messages.rs`.
 
-**Terminal messages.** A run posts exactly one — `Eos`, or `Error` with `msg.source` naming the element that failed — never both, and never twice however many elements a single failure takes down. An aborted run posts neither: there is no `Aborted` message, and an `Eos` would claim the stream ran out when the caller cut it off. That is what makes `bus.wait_for_eos_or_error()` terminate.
+**Terminal messages.** A run posts exactly one — `Eos`, or `Error` with `msg.source` naming the element that failed — never both, and never twice however many elements a single failure takes down; that is what makes `bus.wait_for_eos_or_error()` terminate. An aborted run posts neither: there is no `Aborted` message, and an `Eos` would claim the stream ran out when the caller cut it off. Nor does a `start()` that fails, since no run began: its error is the return value, and a `start()` tried again finds no stale `Eos` on the bus. (A task it had already spawned may have run and failed before `start()` gave up; that task's own `Error` stands.)
 
 `pipeline.run_with_bus(handler)` delivers messages to the handler *as they arrive*, not after the run; returning `false` cooperatively stops the pipeline, and an `Error` message stops it and becomes the call's error.
 

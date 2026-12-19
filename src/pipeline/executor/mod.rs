@@ -563,9 +563,10 @@ impl TerminalOutcome {
         }
     }
 
-    /// The pipeline was torn down. Deliberately silent on the bus: there is no
-    /// `MessageKind::Aborted`, and an `Eos` here would claim the stream ran out
-    /// when the caller cut it off.
+    /// The pipeline was torn down, or `start()` failed (see [`Unstarted`]).
+    /// Deliberately silent on the bus: there is no `MessageKind::Aborted`,
+    /// and an `Eos` here would claim the stream ran out when the caller cut
+    /// it off, or when it never ran.
     fn abort(&self) {
         self.record(EndReason::Aborted);
     }
@@ -629,6 +630,41 @@ impl Drop for TaskGuard {
 
         if self.outcome.live.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.outcome.finish();
+        }
+    }
+}
+
+/// Until `start()` hands out its handle, a way out of it ends the run as
+/// `Aborted`, which posts nothing on the bus (#755).
+///
+/// The seed share is held for the whole of `start()`, and every early
+/// return used to drop it with nothing recorded. The last share out declares
+/// `Eos`, so a `prepare()` that failed, or a spawn the system refused, put an
+/// `Eos` for a stream that never ran on the bus, which the pipeline still
+/// holds then; a `start()` tried again took it along to its handle, and
+/// `Bus::wait_for_eos_or_error` returned before the run began. An `Error`
+/// would do the same harm, and the caller already has the `Err`.
+///
+/// Declared after the seed, so it drops first, while the seed still holds
+/// the count above zero. A task that ran and failed before `start()` gave up
+/// has recorded and posted its own error first, which stands: that task ran.
+struct Unstarted(Option<Arc<TerminalOutcome>>);
+
+impl Unstarted {
+    fn new(outcome: &Arc<TerminalOutcome>) -> Self {
+        Self(Some(outcome.clone()))
+    }
+
+    /// `start()` succeeded: from here on the run records its own end.
+    fn started(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        if let Some(outcome) = self.0.take() {
+            outcome.abort();
         }
     }
 }
@@ -1525,8 +1561,9 @@ pub struct Executor {
 /// [`keep`](Self::keep), which is what an early return does, it aborts them,
 /// so a `start()` that returns an error leaves nothing of the run behind
 /// (#536). The checks that can be made before spawning are made there
-/// (`check_before_spawning`); this covers what is left, an eventfd or a
-/// thread the system refuses.
+/// (`check_before_spawning`, and the error state at the top of `start()`,
+/// #756); this covers what is left, an eventfd or a thread the system
+/// refuses.
 ///
 /// No sink is given its goodbye on this exit (#623). The aborted tasks run
 /// no `finish()`, as after `PipelineHandle::abort`. The elements already
@@ -1582,7 +1619,30 @@ impl Executor {
     }
 
     /// Start the pipeline and return a handle.
+    ///
+    /// A `Suspended` pipeline is prepared first. One in the `Error` state is
+    /// refused before anything is spawned (#756): recover it with
+    /// [`Pipeline::suspend`], then start it.
+    ///
+    /// # Errors
+    ///
+    /// A `start()` that fails leaves nothing running (#536) and posts nothing
+    /// terminal of its own on the bus (#755): no run began, so there is no
+    /// `Eos` or `Error` for [`Bus::wait_for_eos_or_error`] to find, then or
+    /// after the `start()` is tried again. What went wrong is the returned
+    /// error. The one exception is a task that was already spawned and ran
+    /// and failed before `start()` gave up: its own `Error` stands.
     pub fn start(&self, pipeline: &mut Pipeline) -> Result<PipelineHandle> {
+        // Before anything is spawned (#756). `activate()` refuses this state
+        // too, but it runs last: by then every task was spawned and every
+        // element moved out of the pipeline, and in hybrid mode the task that
+        // drives the RT thread was looping with no handle left to stop it.
+        if pipeline.state() == PipelineState::Error {
+            return Err(Error::Pipeline(
+                "cannot start from the error state; call suspend() first".into(),
+            ));
+        }
+
         // Create event sender
         let events = EventSender::new(256);
 
@@ -1624,8 +1684,11 @@ impl Executor {
         let outcome = TerminalOutcome::new(bus_handle.clone(), shutdown.clone());
         // The seed share, held for the whole of `start()`. Without it, a source
         // that runs dry before its siblings are even spawned would take the live
-        // count to zero and declare EOS for the whole graph.
+        // count to zero and declare EOS for the whole graph. `unstarted` is
+        // declared after it, so on every `Err` out of `start()` it records the
+        // silent `Aborted` before the seed drops into an `Eos` (#755).
         let seed = TaskGuard::new(&outcome, "<pipeline>");
+        let unstarted = Unstarted::new(&outcome);
         if old_state == PipelineState::Suspended {
             pipeline.prepare()?;
             events.send_state_changed(old_state, PipelineState::Idle);
@@ -1822,14 +1885,17 @@ impl Executor {
             driver.start_async()
         });
 
-        // Activate (Idle → Running)
+        // Activate (Idle → Running). Not refused here: the error state was
+        // refused before anything was spawned (#756), and a suspended pipeline
+        // was prepared to Idle above. Were it refused, the tasks are already
+        // spawned and kept: abort them, the RT driver task with them, as an
+        // earlier failure's are (#536), and `unstarted` ends the run silently.
         let idle_state = pipeline.state();
         if let Err(e) = pipeline.activate() {
-            // The tasks are already spawned. Say what happened before returning,
-            // or they drop their guards into a spurious EOS.
-            outcome.fail("<pipeline>", &e);
+            drop(Spawned(tasks.into_iter().chain(rt_driver_task).collect()));
             return Err(e);
         }
+        unstarted.started();
         events.send_state_changed(idle_state, PipelineState::Running);
         bus_handle.post_state_changed(idle_state, PipelineState::Running);
         events.send(PipelineEvent::Started);

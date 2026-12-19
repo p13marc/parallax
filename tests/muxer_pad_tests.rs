@@ -21,6 +21,7 @@ use parallax::error::Result;
 use parallax::format::Caps;
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
+use parallax::pipeline::bus::MessageKind;
 use parallax::pipeline::{Executor, Pipeline};
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -453,7 +454,7 @@ async fn more_inputs_than_pads_fails_at_start() {
         Err(e) => e.to_string(),
     };
     assert!(message.contains("3 sink pad"), "{message}");
-    nothing_was_started(&pipeline, 4).await;
+    nothing_was_started(&mut pipeline, 4).await;
 }
 
 /// Two links into one named pad: two streams on one track, and whichever
@@ -474,14 +475,18 @@ async fn two_inputs_on_one_named_pad_fail_at_start() {
         Err(e) => e.to_string(),
     };
     assert!(message.contains("'audio'"), "{message}");
-    nothing_was_started(&pipeline, 2).await;
+    nothing_was_started(&mut pipeline, 2).await;
 }
 
 /// #536: a `start()` that fails leaves the pipeline as it was. The check
 /// used to come while the tasks were being spawned, after the sources'
 /// tasks: they ran on behind the error, with their elements taken out of
 /// the pipeline.
-async fn nothing_was_started(pipeline: &Pipeline, sources: u8) {
+///
+/// #755: and it reports no end of a run on the bus. The muxer's check comes
+/// after `prepare()`, and the bus held `StateChanged { Suspended -> Idle }`
+/// and then an `Eos` for a stream that never ran.
+async fn nothing_was_started(pipeline: &mut Pipeline, sources: u8) {
     // Time for a task that had been spawned to run.
     tokio::time::sleep(Duration::from_millis(50)).await;
     for i in 0..sources {
@@ -489,6 +494,14 @@ async fn nothing_was_started(pipeline: &Pipeline, sources: u8) {
             .get_element::<TaggedSource>(&format!("src-{i}"))
             .unwrap_or_else(|| panic!("src-{i} was taken out of the pipeline"));
         assert_eq!(source.produced, 0, "src-{i} ran after start() failed");
+    }
+    let mut bus = pipeline.take_bus().expect("the bus stays in the pipeline");
+    while let Some(msg) = bus.poll() {
+        assert!(
+            !matches!(msg.kind, MessageKind::Eos | MessageKind::Error { .. }),
+            "a start that failed posted a terminal message: {:?}",
+            msg.kind
+        );
     }
 }
 
