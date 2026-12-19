@@ -278,6 +278,11 @@ impl PausableClock {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, PauseState> {
+        // This module's unit tests only, compiled out of every other build:
+        // a thread that asked is told the lock is held elsewhere, so a test
+        // can tell a pause that waits on it from a slow one (#785).
+        #[cfg(test)]
+        tests::before_lock(&self.state);
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1098,6 +1103,43 @@ mod tests {
         }
     }
 
+    /// What a thread that overtakes a reading says first.
+    #[derive(Debug, PartialEq)]
+    enum Overtaker {
+        /// It asked for the clock's lock, found it held, and waits for it.
+        Waits,
+        /// Its pause and its resume are done.
+        Finished,
+    }
+
+    thread_local! {
+        /// Where `PausableClock::state` tells this thread that the lock it
+        /// is about to take is held. Only the thread that wants to know
+        /// sets it, so the tests that run beside it are left alone.
+        static TELL_HELD: std::cell::RefCell<Option<std::sync::mpsc::Sender<Overtaker>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The seam `PausableClock::state` calls before it locks (#785). From
+    /// outside, a thread that waits on a held lock looks like a slow one;
+    /// asked first with `try_lock`, the lock says which it is.
+    ///
+    /// Every `PausableClock` in this crate's unit tests goes through it, so
+    /// it must never fail: `try_with` leaves it inert on a thread whose
+    /// thread-locals are being torn down, where `with_borrow` would panic
+    /// (and a panic in a thread-local's destructor aborts the test binary).
+    pub(super) fn before_lock(state: &std::sync::Mutex<PauseState>) {
+        let _ = TELL_HELD.try_with(|tell| {
+            let tell = tell.borrow();
+            let Some(tell) = tell.as_ref() else { return };
+            // The guard an `Ok` carries is dropped here, before the lock.
+            let held = matches!(state.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            if held {
+                let _ = tell.send(Overtaker::Waits);
+            }
+        });
+    }
+
     /// A reading that a pause and a resume overtake never goes back (#537,
     /// #684). Its inner time and its offset have to come from the same side
     /// of a resume. A reading that took the inner time, then the offset a
@@ -1106,9 +1148,12 @@ mod tests {
     ///
     /// The reader is held between the two. Then a pause and a resume run
     /// on another thread, which here wait for the reading, as they must.
-    /// Where they do not wait, they finish in the time the test leaves
-    /// them, and the reading goes back to zero. A slow machine can only
-    /// make this pass, never fail: the pause and resume then come late.
+    /// The test goes on at whichever that thread says first: that its
+    /// pause waits on the clock's lock, or that the pause and the resume
+    /// are done. Where they do not wait, they finish, and the reading goes
+    /// back to zero. One of the two always comes, however busy the
+    /// machine (#785): the test used to give them 100 ms instead, and a
+    /// machine too slow to finish them in that time passed with the bug.
     #[test]
     fn a_reading_a_resume_overtakes_does_not_go_back() {
         let inner = Arc::new(ParkingClock {
@@ -1126,18 +1171,22 @@ mod tests {
             std::thread::spawn(move || clock.now())
         };
         inner.parked.wait();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (tell, told) = std::sync::mpsc::channel();
         let overtaker = {
             let (clock, inner) = (clock.clone(), inner.clone());
             std::thread::spawn(move || {
+                TELL_HELD.set(Some(tell.clone()));
                 clock.pause();
                 inner.value.store(3_000_000_000, Ordering::Release);
                 clock.resume();
-                let _ = done_tx.send(());
+                let _ = tell.send(Overtaker::Finished);
             })
         };
-        // Time for the pause and resume to finish, if nothing holds them.
-        let _ = done_rx.recv_timeout(Duration::from_millis(100));
+        // Not a time the outcome depends on: one of the two answers always
+        // comes. The bound only keeps a hang from lasting for ever.
+        let first = told
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the overtaker neither waited on the lock nor finished");
         inner.release.wait();
         let reading = reader.join().unwrap();
         overtaker.join().unwrap();
@@ -1145,6 +1194,11 @@ mod tests {
         assert!(
             reading >= froze_at,
             "the reading went back by the paused span: {reading} < {froze_at}"
+        );
+        assert_eq!(
+            first,
+            Overtaker::Waits,
+            "the pause did not wait for the reading inside the inner clock"
         );
         assert_eq!(clock.now(), froze_at, "the clock goes on where it froze");
     }
