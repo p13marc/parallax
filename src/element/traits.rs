@@ -811,9 +811,13 @@ pub trait Sink: Send {
     /// instead loses the error (a `Drop` cannot return one) and, for anything
     /// that blocks, strands a Tokio worker (gotcha 15).
     ///
-    /// Called at most once, and not at all when the pipeline is `abort()`ed —
-    /// aborting kills the tasks outright, so `Drop` must stay a correct, if
-    /// silent, backstop for anything that must not be left half-written.
+    /// Called at most once, and not at all on two exits that kill the tasks
+    /// outright: when the pipeline is `abort()`ed (a sink on a real-time
+    /// thread excepted: the thread tells it `Aborted` on its way out), and
+    /// when `Executor::start` fails after spawning them, because the system
+    /// refused the real-time thread or its eventfd (#623). So `Drop` must
+    /// stay a correct, if silent, backstop for anything that must not be
+    /// left half-written.
     ///
     /// `Sink` is the *synchronous* author trait, so its hook is synchronous
     /// too: the same call runs on the executor's async side wrapped by the

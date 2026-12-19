@@ -55,7 +55,7 @@ Feature-gated code is NOT compiled by default — after touching gated modules (
 
 **ExecutionHints** — declare via the profiles (`ExecutionHints::rt_safe()`, `io_bound()`, `cpu_intensive()`, `low_latency()`, …). There is **no `Affinity` type/`affinity()` method** — scheduling derives purely from hints.
 
-**Flush**: at EOS the author-trait `flush()` drains buffered data. A `Muxer` is called until `Ok(None)`; a `Transform::flush` is called ONCE and returns everything (`Output::drain` turns a one-at-a-time drain into that). **Terminal goodbye**: a sink's last act is `finish(EndReason)`, awaited from every exit, never in `Drop`. Detail for both: `src/pipeline/CLAUDE.md`.
+**Flush**: at EOS the author-trait `flush()` drains buffered data. A `Muxer` is called until `Ok(None)`; a `Transform::flush` is called ONCE and returns everything (`Output::drain` turns a one-at-a-time drain into that). **Terminal goodbye**: a sink's last act is `finish(EndReason)`, awaited from every exit but two (an `abort()` of a task, a `start()` that fails after spawning), never in `Drop`. Detail for both: `src/pipeline/CLAUDE.md`.
 
 **Runtime control** (`src/control/`): `Executor::start()` *moves* elements into their tasks, so the only way to mutate a live element is an `Arc<Atomic*>` handle cloned **before** `start()` — `control()` on every `Controllable` element. The roster is in `src/pipeline/CLAUDE.md`.
 

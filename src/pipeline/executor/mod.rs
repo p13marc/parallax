@@ -1518,6 +1518,19 @@ pub struct Executor {
 /// (#536). The checks that can be made before spawning are made there
 /// (`check_before_spawning`); this covers what is left, an eventfd or a
 /// thread the system refuses.
+///
+/// No sink is given its goodbye on this exit (#623). The aborted tasks run
+/// no `finish()`, as after `PipelineHandle::abort`. The elements already
+/// taken out for the real-time thread are dropped unfinished too, with the
+/// `rt_elements` map when the eventfd is refused and with the thread's
+/// closure when the thread is; after an abort, that thread would have told
+/// its sinks `Aborted` on its way out. So a sink whose half-written state
+/// would be unreadable keeps its `Drop` as the backstop, as it does for an
+/// abort. The goodbye cannot be given here: `start()` is sync, so awaiting
+/// `finish()` under `finish_timeout` would mean blocking inside the
+/// caller's runtime (on a current-thread one, the tasks could then never
+/// run), and letting the tasks wind down on their own would leave the run
+/// going behind the `Err`, which is what #536 removed.
 #[derive(Default)]
 struct Spawned(Vec<JoinHandle<Result<()>>>);
 
@@ -1919,7 +1932,8 @@ impl Executor {
 
         // Spawn async tasks for the async portion of the graph
         // Aborted if what follows fails: the data thread's eventfd or the
-        // thread itself (#536).
+        // thread itself (#536). No sink, here or on the thread, is given
+        // its goodbye then (#623, see `Spawned`).
         let tasks = Spawned(self.spawn_tasks_for_partition(
             pipeline, partition, channels, scheduler, clock_info, events, stop, outcome, runtime,
         )?);
