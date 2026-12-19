@@ -57,6 +57,17 @@ with no fixed rate goes on by the time between the two frames' arrivals.
 A stamp less than a frame behind (and less than 50 ms) is jitter, not a
 restart, and is left as it is.
 
+### Fixed: `PipeWireSink` queues audio in a ring, not a `Vec` per buffer (#605)
+
+`consume` copied every buffer into a new `Vec<u8>` of its size, and a
+filled gap or a rate other than 1 into a `Vec` of silence: one heap
+allocation per buffer, the size of the payload, against the allocation
+rule. The FIFO is now a byte ring allocated when the stream is configured
+(twice the queue limit at the longest cycle a default graph runs, 8192
+frames at 48 kHz) and grown only by a graph configured past that.
+Silence is written into it directly. `enqueue` pushes in pieces of at most
+the queue limit, so a second of gap does not grow the ring to a second.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented

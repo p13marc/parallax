@@ -16,7 +16,8 @@
 //!
 //! Audio is carried across quanta in a [`Fifo`]: the process callback takes
 //! whole frames from it and pads an underrun with silence, so a pipeline buffer
-//! of any size plays every sample exactly once. The FIFO holds at most
+//! of any size plays every sample exactly once. It is a ring allocated for the
+//! stream, so a buffer costs one copy and no allocation. The FIFO holds at most
 //! [`QUEUE_LATENCY`] of audio; `consume` waits for space, which is where the
 //! pipeline's back-pressure comes from.
 //!
@@ -38,7 +39,6 @@
 //! than moving the audio later for good, and the picture waits with it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -113,10 +113,16 @@ const MAX_GAP: Duration = Duration::from_secs(1);
 ///
 /// A byte stream of whole frames: `consume` only pushes whole frames, so
 /// taking any whole number of frames leaves it aligned.
+///
+/// Held in a ring allocated for the stream and grown only by a burst larger
+/// than any before it (#605): a buffer costs the one copy into the ring and
+/// nothing from the heap, which is the allocation rule. It was a queue of
+/// `Vec`s, one the size of each buffer.
 #[derive(Debug, Default)]
 struct Fifo {
-    chunks: VecDeque<Vec<u8>>,
-    /// Bytes of the front chunk already handed to the device.
+    /// `queued` bytes from `head`, wrapping at the end.
+    ring: Vec<u8>,
+    /// Where the next byte handed to the device is.
     head: usize,
     /// Bytes queued and not yet handed over.
     queued: usize,
@@ -130,38 +136,102 @@ struct Fifo {
 }
 
 impl Fifo {
-    fn push(&mut self, data: Vec<u8>) {
-        if data.is_empty() {
-            return;
-        }
-        self.queued += data.len();
-        self.chunks.push_back(data);
+    /// Queue a copy of `data`.
+    fn push(&mut self, data: &[u8]) {
+        let (first, second) = self.tail(data.len());
+        let split = first.len();
+        first.copy_from_slice(&data[..split]);
+        second.copy_from_slice(&data[split..]);
+    }
+
+    /// Queue `len` bytes of `silence`.
+    fn push_silence(&mut self, silence: u8, len: usize) {
+        let (first, second) = self.tail(len);
+        first.fill(silence);
+        second.fill(silence);
     }
 
     fn clear(&mut self) {
-        self.chunks.clear();
         self.head = 0;
         self.queued = 0;
     }
 
+    /// Room for `len` bytes past the queue, counted as queued: the part up
+    /// to the end of the ring, and the part that wraps to its start.
+    fn tail(&mut self, len: usize) -> (&mut [u8], &mut [u8]) {
+        if len == 0 {
+            return (&mut [], &mut []);
+        }
+        self.reserve(self.queued + len);
+        let start = (self.head + self.queued) % self.ring.len();
+        self.queued += len;
+        let first = len.min(self.ring.len() - start);
+        let (wrapped, rest) = self.ring.split_at_mut(start);
+        (&mut rest[..first], &mut wrapped[..len - first])
+    }
+
+    /// The queued bytes, in order: up to the end of the ring, then from its
+    /// start.
+    fn queued_spans(&self) -> (&[u8], &[u8]) {
+        let first = self.queued.min(self.ring.len() - self.head);
+        (
+            &self.ring[self.head..self.head + first],
+            &self.ring[..self.queued - first],
+        )
+    }
+
+    /// Make the ring hold `bytes`. Grows by powers of two, so a stream whose
+    /// bursts creep up reallocates a handful of times, not on each one.
+    fn reserve(&mut self, bytes: usize) {
+        if bytes <= self.ring.len() {
+            return;
+        }
+        let mut ring = vec![0; bytes.next_power_of_two()];
+        let (first, second) = self.queued_spans();
+        ring[..first.len()].copy_from_slice(first);
+        ring[first.len()..self.queued].copy_from_slice(second);
+        self.ring = ring;
+        self.head = 0;
+    }
+
     /// Copy queued audio into `out`, front first; returns how many bytes.
     fn take_into(&mut self, out: &mut [u8]) -> usize {
-        let mut written = 0;
-        while written < out.len() {
-            let Some(front) = self.chunks.front() else {
-                break;
-            };
-            let n = (front.len() - self.head).min(out.len() - written);
-            out[written..written + n].copy_from_slice(&front[self.head..self.head + n]);
-            written += n;
-            self.head += n;
-            if self.head == front.len() {
-                self.chunks.pop_front();
-                self.head = 0;
-            }
+        let n = self.queued.min(out.len());
+        if n == 0 {
+            return 0;
         }
-        self.queued -= written;
-        written
+        let (first, second) = self.queued_spans();
+        let from_first = n.min(first.len());
+        out[..from_first].copy_from_slice(&first[..from_first]);
+        out[from_first..n].copy_from_slice(&second[..n - from_first]);
+        self.head = (self.head + n) % self.ring.len();
+        self.queued -= n;
+        n
+    }
+}
+
+/// What [`PipeWireSink::enqueue`] queues: audio, or frames of silence.
+#[derive(Debug, Clone, Copy)]
+enum Chunk<'a> {
+    Audio(&'a [u8]),
+    /// This many bytes of the format's silence.
+    Silence(usize),
+}
+
+impl Chunk<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Audio(data) => data.len(),
+            Self::Silence(len) => len,
+        }
+    }
+
+    /// The `len` bytes from `offset`.
+    fn piece(self, offset: usize, len: usize) -> Self {
+        match self {
+            Self::Audio(data) => Self::Audio(&data[offset..offset + len]),
+            Self::Silence(_) => Self::Silence(len),
+        }
     }
 }
 
@@ -348,6 +418,24 @@ fn quantum_frames(rate: u32) -> u32 {
 fn queue_limit(format: &AudioFormat, cycle_frames: u64) -> usize {
     let frames = u64::from(format.sample_rate) * QUEUE_LATENCY.as_millis() as u64 / 1000;
     (frames + cycle_frames) as usize * format.bytes_per_frame()
+}
+
+/// The longest cycle a graph runs by default: PipeWire's
+/// `clock.max-quantum`, 8192 frames at 48 kHz, in frames of a stream at
+/// `rate` (the graph resamples a stream at another rate).
+fn max_cycle_frames(rate: u32) -> u64 {
+    (u64::from(rate) * 8192).div_ceil(48_000).max(8192)
+}
+
+/// The ring `configure` reserves for `format`: room for the queue at the
+/// longest cycle and a piece pushed onto a full one (`enqueue` pushes while
+/// the queue is under its limit, a piece at most the limit long), so no
+/// buffer grows it. Reserved for a cycle of nothing, the limit `enqueue`
+/// learns from the graph's cycle outgrew it, and the ring was reallocated
+/// under the lock the playback thread takes (#605, before review). A graph
+/// configured past the default maximum grows it once.
+fn ring_bytes(format: &AudioFormat) -> usize {
+    2 * queue_limit(format, max_cycle_frames(format.sample_rate))
 }
 
 /// How long `bytes` of `format` take to play.
@@ -1014,6 +1102,9 @@ impl PipeWireSink {
             let mut fifo = lock(&self.shared.fifo);
             fifo.base = self.shared.position.frames_at(played);
             fifo.handed = 0;
+            // Room for the queue and a piece pushed onto a full one (see
+            // `enqueue`), allocated here and not on the first buffers.
+            fifo.reserve(ring_bytes(&format));
             // The last cycle was counted at the old stream's rate; the new
             // stream's first cycle says what it takes.
             self.shared.cycle_frames.store(0, Ordering::Relaxed);
@@ -1049,20 +1140,49 @@ impl PipeWireSink {
         Ok(())
     }
 
-    /// Queue `data` for the device, waiting while the queue is full.
+    /// Queue `chunk` for the device, waiting while the queue is full.
+    ///
+    /// Pushed in pieces of at most the queue's limit, each once there is
+    /// room, so the ring never holds more than twice the limit: a second of
+    /// silence for a gap, or a buffer longer than the queue, does not grow it
+    /// to its own size (#605).
     async fn enqueue(
         &mut self,
         ctx: &ConsumeContext<'_>,
         format: &AudioFormat,
-        data: Vec<u8>,
+        chunk: Chunk<'_>,
     ) -> Result<()> {
         let limit = queue_limit(format, self.shared.cycle_frames.load(Ordering::Relaxed));
+        // The limit is whole frames, so every piece is.
+        let mut offset = 0;
+        while offset < chunk.len() {
+            let len = (chunk.len() - offset).min(limit.max(format.bytes_per_frame()));
+            self.push_when_room(ctx, format, limit, chunk.piece(offset, len))
+                .await?;
+            offset += len;
+        }
+        Ok(())
+    }
+
+    /// Push `piece` once the queue is under `limit`.
+    async fn push_when_room(
+        &mut self,
+        ctx: &ConsumeContext<'_>,
+        format: &AudioFormat,
+        limit: usize,
+        piece: Chunk<'_>,
+    ) -> Result<()> {
         let mut waited = Duration::ZERO;
         loop {
             {
                 let mut fifo = lock(&self.shared.fifo);
                 if fifo.queued < limit {
-                    fifo.push(data);
+                    match piece {
+                        Chunk::Audio(data) => fifo.push(data),
+                        Chunk::Silence(len) => {
+                            fifo.push_silence(format.sample_format.silence_byte(), len);
+                        }
+                    }
                     self.stall_warned = false;
                     return Ok(());
                 }
@@ -1231,8 +1351,8 @@ impl AsyncSink for PipeWireSink {
             match action {
                 Realign::None => {}
                 Realign::Silence(gap) => {
-                    let silence = vec![format.sample_format.silence_byte(); gap * frame_size];
-                    self.enqueue(ctx, &format, silence).await?;
+                    self.enqueue(ctx, &format, Chunk::Silence(gap * frame_size))
+                        .await?;
                     tracing::debug!("pipewiresink: filled a {gap}-frame gap with silence");
                 }
                 Realign::Trim(overlap) => {
@@ -1264,13 +1384,10 @@ impl AsyncSink for PipeWireSink {
             if frames == 0 {
                 return Ok(());
             }
-            (
-                vec![format.sample_format.silence_byte(); frames * frame_size],
-                frames,
-            )
+            (Chunk::Silence(frames * frame_size), frames)
         } else {
             self.announce_rate(ctx, 1.0);
-            (data.to_vec(), data.len() / frame_size)
+            (Chunk::Audio(data), data.len() / frame_size)
         };
         self.enqueue(ctx, &format, queued).await?;
         // Where the next sample is due: where this one landed, plus what was
@@ -1446,7 +1563,7 @@ mod tests {
     fn fifo_of(chunks: &[&[u8]]) -> Fifo {
         let mut fifo = Fifo::default();
         for chunk in chunks {
-            fifo.push(chunk.to_vec());
+            fifo.push(chunk);
         }
         fifo
     }
@@ -1581,7 +1698,94 @@ mod tests {
         );
         assert_eq!(out, [4, 4, 5, 5, 6, 6]);
         assert_eq!(fifo.queued, 0);
-        assert!(fifo.chunks.is_empty());
+    }
+
+    /// #605: a stream plays through the ring the sink allocated for it.
+    /// Each buffer was copied into a `Vec` of its own size, and a gap into a
+    /// `Vec` of silence.
+    #[test]
+    fn a_stream_plays_without_asking_the_heap() {
+        let mut fifo = Fifo::default();
+        fifo.reserve(4096);
+        let ring = (fifo.ring.as_ptr(), fifo.ring.len());
+
+        let audio: Vec<u8> = (0..=255u8).cycle().take(960 * 500).collect();
+        let (mut expected, mut heard) = (Vec::new(), Vec::new());
+        let mut out = [0u8; 1024];
+        for (i, buffer) in audio.chunks(960).enumerate() {
+            if i % 7 == 3 {
+                fifo.push_silence(0x80, 96);
+                expected.extend_from_slice(&[0x80; 96]);
+            }
+            fifo.push(buffer);
+            expected.extend_from_slice(buffer);
+            // The device takes quanta that are not the buffers' size, so the
+            // queue wraps at a different place every time round.
+            while fifo.queued >= 2048 {
+                let fill = fill_quantum(&mut fifo, &mut out, 0, true);
+                heard.extend_from_slice(&out[..fill.audio]);
+            }
+        }
+        while fifo.queued > 0 {
+            let fill = fill_quantum(&mut fifo, &mut out, 0, true);
+            heard.extend_from_slice(&out[..fill.audio]);
+        }
+        assert_eq!(heard, expected, "every byte once, in order");
+        assert_eq!(
+            (fifo.ring.as_ptr(), fifo.ring.len()),
+            ring,
+            "the ring the stream started with"
+        );
+    }
+
+    /// The ring `configure` reserves holds what `enqueue` can push at any
+    /// cycle up to the default maximum (#605, before review). Reserved for a
+    /// cycle of nothing, a 5.1 stream on a 1024-frame quantum peaked at
+    /// 136704 bytes in a 131072-byte ring and was reallocated mid-stream.
+    #[test]
+    fn the_reserved_ring_holds_a_full_queue_and_a_piece() {
+        for (format, graph_cycle) in [
+            (AudioFormat::new(48_000, 6, SampleFormat::S16Le), 1024),
+            (AudioFormat::new(48_000, 2, SampleFormat::S16Le), 4096),
+            (AudioFormat::new(48_000, 6, SampleFormat::F32Le), 8192),
+            (AudioFormat::new(96_000, 2, SampleFormat::F32Le), 8192),
+            (AudioFormat::new(44_100, 2, SampleFormat::S16Le), 8192),
+        ] {
+            // The cycle in the stream's frames, as `process` counts it.
+            let cycle = (u64::from(format.sample_rate) * graph_cycle).div_ceil(48_000);
+            let limit = queue_limit(&format, cycle);
+            let frame = format.bytes_per_frame();
+            let mut fifo = Fifo::default();
+            fifo.reserve(ring_bytes(&format));
+            let ring = (fifo.ring.as_ptr(), fifo.ring.len());
+            // Just under the limit, then a piece as long as it.
+            fifo.push_silence(0, limit - frame);
+            fifo.push_silence(0, limit);
+            assert_eq!(
+                (fifo.ring.as_ptr(), fifo.ring.len()),
+                ring,
+                "{format:?} at {graph_cycle} frames a cycle"
+            );
+        }
+    }
+
+    /// A burst larger than the ring grows it, and what was queued keeps its
+    /// order across the wrap.
+    #[test]
+    fn a_burst_larger_than_the_ring_grows_it_in_order() {
+        let mut fifo = Fifo::default();
+        fifo.reserve(8);
+        fifo.push(&[0; 6]);
+        let mut out = [0u8; 6];
+        fifo.take_into(&mut out);
+        // Queued from byte 6 and wrapping: 6, 7 | 0, 1.
+        fifo.push(&[1, 2, 3, 4]);
+        fifo.push(&[5, 6, 7, 8, 9, 10]);
+        assert_eq!(fifo.ring.len(), 16);
+        let mut out = [0u8; 10];
+        assert_eq!(fifo.take_into(&mut out), 10);
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(fifo.take_into(&mut out), 0);
     }
 
     #[test]
@@ -1616,7 +1820,7 @@ mod tests {
         fill_quantum(&mut fifo, &mut out, 0, true);
         fifo.clear();
         assert_eq!(fifo.queued, 0);
-        fifo.push(vec![5, 6]);
+        fifo.push(&[5, 6]);
         fill_quantum(&mut fifo, &mut out, 0, true);
         assert_eq!(out, [5, 6], "nothing of the cleared chunk survives");
     }
