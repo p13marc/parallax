@@ -67,7 +67,17 @@ const MAX_PENDING_METADATA: usize = 64;
 /// is silently growing, and it is deliberately *not* handled by dropping:
 /// a skipped access unit is a reference frame the decoder never sees, and
 /// everything after it decodes wrong until the next keyframe.
+///
+/// When it fills because a pool of travelling frames is dry, the pool grows
+/// instead of the run ending, up to [`MAX_POOL_GROWTH`] times what the budget
+/// sized (#664, `VaapiDecoder::make_room`).
 const MAX_PENDING_INPUT: usize = 8;
+
+/// The most a pool of travelling frames may grow to, as a multiple of what
+/// the budget sized, when something downstream keeps more frames than the
+/// graph declares (#664). A consumer that never lets a frame go would
+/// otherwise grow it until memory ran out.
+const MAX_POOL_GROWTH: usize = 2;
 
 /// How many times an access unit may make no progress before its tail is
 /// abandoned.
@@ -197,8 +207,10 @@ where
 ///
 /// Not clamped by memory as an arena is (#575, before review). An arena
 /// that runs out sheds a buffer; a decoder whose pool runs out cannot
-/// decline its input, and the run ends, so a pool smaller than the graph
-/// downstream is the failure this exists to remove. An 8K NV12 frame is
+/// decline its input, so a pool smaller than the graph downstream is the
+/// failure this exists to remove. (A pool of travelling frames that runs dry
+/// all the same grows, `VaapiDecoder::make_room`, but only once its input
+/// queue has filled: a stall that many frames long, #664.) An 8K NV12 frame is
 /// 50 MB: the arenas' 512 MiB ceiling affords ten, fewer than a default
 /// link holds. Past that ceiling the cost is said once
 /// ([`pool_size_warning`]): a smaller `channel_capacity` lowers it.
@@ -224,11 +236,28 @@ fn pool_size_warning(frames: usize, frame_bytes: usize) -> Option<String> {
     })
 }
 
+/// How many frames a dry pool grows to, or `None` when it may not grow
+/// (#664).
+///
+/// Only a pool of travelling frames grows: with a readback copy a frame is
+/// back in the pool once copied, so nothing downstream can keep one. It must
+/// also be sized (the geometry is known), have no frame free, and be under
+/// `cap`. It grows by the input queue's depth, so every access unit waiting
+/// there can be decoded, and never past `cap`.
+fn grow_to(frames: usize, free: usize, frames_travel: bool, cap: usize) -> Option<usize> {
+    (frames_travel && frames > 0 && free == 0 && frames < cap)
+        .then(|| (frames + MAX_PENDING_INPUT).min(cap))
+}
+
 /// A hardware video decoder, whatever codec it was built for.
 pub struct VaapiDecoder {
     decoder: Box<dyn StatelessVideoDecoder<Handle = Handle>>,
     codec: Codec,
     pool: VaFramePool,
+    /// What [`pool_size`] asked for at the last
+    /// [`resize_pool`](Self::resize_pool). A dry pool of travelling frames
+    /// grows to [`MAX_POOL_GROWTH`] times it, no further (#664).
+    pool_target: usize,
     /// Output arena for the readback copy.
     output: OutputArena,
     /// What the executor said the graph downstream can hold. The readback
@@ -414,6 +443,7 @@ impl VaapiDecoder {
                 Resolution::from((0, 0)),
                 VaFrameFormat::Nv12,
             ),
+            pool_target: 0,
             output: OutputArena::new(defaults::VIDEO_DECODER_SLOT_COUNT),
             pending_meta: InFlight::new(MAX_PENDING_METADATA),
             ready: VecDeque::new(),
@@ -461,14 +491,11 @@ impl VaapiDecoder {
         }
         let frame_bytes =
             coded.width as usize * coded.height as usize * 3 / 2 * format.bytes_per_sample();
-        let frames = pool_size(
-            info.min_num_frames,
-            self.negotiated == Some(crate::memory::MemoryType::DmaBuf),
-            self.budget,
-        );
+        let frames = pool_size(info.min_num_frames, self.frames_travel(), self.budget);
         if let Some(warning) = pool_size_warning(frames, frame_bytes) {
             tracing::warn!("{warning}");
         }
+        self.pool_target = frames;
         self.pool.reserve(frames)
     }
 
@@ -709,20 +736,139 @@ impl VaapiDecoder {
             .unwrap_or_default()
     }
 
+    /// The decoded frame `handle` holds, as the link takes it: the frame
+    /// itself where frames travel, a copy in the readback arena otherwise.
+    fn frame_out(&mut self, handle: &Handle) -> Result<Buffer> {
+        if self.frames_travel() {
+            self.handle_to_dmabuf(handle)
+        } else {
+            self.handle_to_buffer(handle)
+        }
+    }
+
     /// Emit the oldest decoded frame that the current segment wants.
     fn next_output(&mut self) -> Result<Option<Buffer>> {
         while let Some(handle) = self.ready.pop_front() {
-            let buffer = if self.negotiated == Some(crate::memory::MemoryType::DmaBuf) {
-                self.handle_to_dmabuf(&handle)?
-            } else {
-                self.handle_to_buffer(&handle)?
-            };
+            let buffer = self.frame_out(&handle)?;
             if self.clip.clips(buffer.metadata().pts) {
                 continue;
             }
             return Ok(Some(buffer));
         }
         Ok(None)
+    }
+
+    /// Every decoded frame the current segment wants, oldest first.
+    ///
+    /// All of them, not one a call (#664). After a stall the decoder finishes
+    /// several frames at once, and handed over one a call they stayed in
+    /// `ready` until the end of the stream: that many frames late, each
+    /// holding a pool frame no budget counts.
+    ///
+    /// The readback arena may have fewer slots free than there are frames: an
+    /// H.264 decoder gives up the frames waiting for reorder together, at an
+    /// IDR. A frame that finds no slot after others have left goes back to
+    /// the front of `ready` for the next call; dropped here, it would be lost
+    /// with nothing recording it, since the executor sees no `PoolExhausted`
+    /// to shed. Nothing of it is claimed yet (the slot is taken before its
+    /// metadata). Only when no frame can leave at all does the error go out,
+    /// and that frame is shed as before, so `ready` cannot grow behind a
+    /// consumer that keeps every slot.
+    fn ready_output(&mut self) -> Result<Output> {
+        let mut out = Output::None;
+        while let Some(handle) = self.ready.pop_front() {
+            let frame = match self.frame_out(&handle) {
+                Ok(frame) => frame,
+                Err(Error::PoolExhausted) if !out.is_empty() => {
+                    self.ready.push_front(handle);
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            if self.clip.clips(frame.metadata().pts) {
+                continue;
+            }
+            out = match out {
+                Output::None => Output::Single(frame),
+                Output::Single(first) => Output::Multiple(vec![first, frame]),
+                Output::Multiple(mut frames) => {
+                    frames.push(frame);
+                    Output::Multiple(frames)
+                }
+            };
+        }
+        Ok(out)
+    }
+
+    /// Make room in the input queue for one more access unit (#664).
+    ///
+    /// A full queue means the decoder found no frame to decode into for
+    /// `MAX_PENDING_INPUT` access units. Downstream may have let frames go
+    /// since the last call, so the decoder is offered the queue again first.
+    /// Downstream lets them go on its own threads, so a frame may also come
+    /// free between a pump that stalled and the look at the pool: a stall
+    /// with a frame free is pumped once more before it counts.
+    ///
+    /// If the pool is still dry and its frames travel, something downstream
+    /// keeps more decoded frames than the graph declared: the budget the pool
+    /// follows is a floor, not a guarantee. The pool then grows rather than
+    /// the run ending, since a decoder cannot decline its input and
+    /// `PoolExhausted` would make the executor shed it. It grows to
+    /// [`MAX_POOL_GROWTH`] times what the budget sized and no further, so a
+    /// consumer that never lets a frame go ends the run instead of exhausting
+    /// memory. With a readback copy a frame is back in the pool once copied,
+    /// so a dry pool there is no consumer's doing, and it stays an error.
+    fn make_room(&mut self) -> Result<()> {
+        let mut pumped_with_a_free_frame = false;
+        while self.pending_input.len() >= MAX_PENDING_INPUT {
+            self.pump()?;
+            if self.pending_input.len() < MAX_PENDING_INPUT {
+                break;
+            }
+            let (from, free) = (self.pool.len(), self.pool.available());
+            let cap = self.pool_target.saturating_mul(MAX_POOL_GROWTH);
+            match grow_to(from, free, self.frames_travel(), cap) {
+                Some(to) => {
+                    tracing::warn!(
+                        "vaapi: the decoder found no free frame for {MAX_PENDING_INPUT} access \
+                         units: something downstream keeps more decoded frames than the graph \
+                         declares (its retained_buffers()). The frame pool grows from {from} \
+                         to {to} frames, at most {cap}"
+                    );
+                    self.pool.reserve(to)?;
+                }
+                None if free > 0 && !pumped_with_a_free_frame => pumped_with_a_free_frame = true,
+                None => return Err(self.starved(cap)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The error for an input queue that stays full: a dry pool grown to its
+    /// `cap` says who holds the frames, anything else what the pool holds.
+    fn starved(&self, cap: usize) -> Error {
+        let (frames, free) = (self.pool.len(), self.pool.available());
+        if self.frames_travel() && frames > 0 && free == 0 && frames >= cap {
+            Error::Element(format!(
+                "vaapi: {MAX_PENDING_INPUT} access units are queued and the decoder has \
+                 taken none of them — the frame pool has grown to {frames} frames ({free} \
+                 free), {MAX_POOL_GROWTH} times the {} sized for the codec's references and \
+                 what the graph downstream declares it holds, and something downstream keeps \
+                 more decoded frames than its retained_buffers() says",
+                self.pool_target
+            ))
+        } else {
+            Error::Element(format!(
+                "vaapi: {MAX_PENDING_INPUT} access units are queued and the decoder has \
+                 taken none of them, with the frame pool at {frames} frames ({free} free)"
+            ))
+        }
+    }
+
+    /// Whether the decoded frames themselves travel downstream (a link that
+    /// negotiated dma-bufs), rather than a copy of them.
+    fn frames_travel(&self) -> bool {
+        self.negotiated == Some(crate::memory::MemoryType::DmaBuf)
     }
 
     /// How many frames the pool holds — diagnostics and tests.
@@ -798,15 +944,7 @@ impl Transform for VaapiDecoder {
         // correctly-sized `resize_pool`; until then an allocation request
         // answers `None`, which is the ordinary back-pressure stall.
 
-        if self.pending_input.len() >= MAX_PENDING_INPUT {
-            return Err(Error::Element(format!(
-                "vaapi: {MAX_PENDING_INPUT} access units are queued and the decoder has \
-                 taken none of them — the frame pool ({} frames, {} free) is too small \
-                 for what this graph holds downstream",
-                self.pool.len(),
-                self.pool.available(),
-            )));
-        }
+        self.make_room()?;
 
         self.push_meta(buffer.metadata().clone());
         self.pending_input.push_back(PendingAu {
@@ -816,7 +954,7 @@ impl Transform for VaapiDecoder {
         });
         self.eos_drained = false;
         self.pump()?;
-        self.next_output().map(Output::from)
+        self.ready_output()
     }
 
     fn flush(&mut self) -> Result<Output> {
@@ -961,6 +1099,35 @@ mod tests {
         assert_eq!(pool_size(12, true, Some(budget)), 12 + 26);
         assert!(pool_size_warning(38, nv12_8k).is_some());
         assert!(pool_size_warning(27, nv12_1080p).is_none());
+    }
+
+    /// A dry pool of travelling frames grows by the input queue's depth, to
+    /// its cap and no further; nothing else grows (#664).
+    #[test]
+    fn only_a_dry_pool_of_travelling_frames_grows_and_only_to_its_cap() {
+        let cap = MAX_POOL_GROWTH * 18;
+        assert_eq!(grow_to(18, 0, true, cap), Some(18 + MAX_PENDING_INPUT));
+        assert_eq!(
+            grow_to(cap - 2, 0, true, cap),
+            Some(cap),
+            "the last step stops at the cap"
+        );
+        assert_eq!(grow_to(cap, 0, true, cap), None, "at the cap the run ends");
+        assert_eq!(
+            grow_to(18, 1, true, cap),
+            None,
+            "a frame is free: the stall is not the pool's"
+        );
+        assert_eq!(
+            grow_to(18, 0, false, cap),
+            None,
+            "a read-back frame is in the pool again once copied"
+        );
+        assert_eq!(
+            grow_to(0, 0, true, cap),
+            None,
+            "no geometry yet: nothing to grow"
+        );
     }
 
     /// An access unit of `len` bytes, PTS `pts`.

@@ -8,10 +8,13 @@
 
 #![cfg(all(feature = "vaapi", feature = "mkv-demux"))]
 
-use parallax::element::{Demuxer, DemuxerProduce, Transform};
+use parallax::buffer::Buffer;
+use parallax::element::{Demuxer, DemuxerProduce, Output, Transform};
 use parallax::elements::VaapiDecoder;
 use parallax::elements::demux::MkvDemux;
 use parallax::format::PixelFormat;
+use parallax::memory::{MemoryType, OutputBudget};
+use std::collections::VecDeque;
 use std::io::Cursor;
 
 const VP9_OPUS_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp9_opus.webm");
@@ -23,6 +26,10 @@ const VP9_10BIT_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp9_10bit.webm");
 const VP9_10BIT_PATTERN_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp9_10bit_pattern.webm");
 #[cfg(feature = "h264")]
 const H264_AAC_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_aac.mkv");
+/// Twenty 64x64 frames of H.264 with B-frames and an IDR every fifth frame
+/// (`fixtures/make_h264_gop5_bframes.sh`): the decoder holds frames back for
+/// reorder and gives up those still waiting at each IDR, together.
+const H264_GOP5_BFRAMES_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_gop5_bframes.mkv");
 #[cfg(feature = "vpx")]
 const VP8_VORBIS_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp8_vorbis.webm");
 const HEVC_MKV: &[u8] = include_bytes!("fixtures/tiny_hevc.mkv");
@@ -39,9 +46,9 @@ struct Frame {
 
 /// Drive a decoder over the whole fixture, including the EOS drain.
 ///
-/// The decoder hands over at most one buffer per call, so one that has
-/// several frames ready gives them up across later calls — and whatever is
-/// still held at the end comes out of `flush`, all at once.
+/// Every buffer of each call's output is taken: a decoder may hand over
+/// several frames for one access unit (VA-API does after a stall, #664), and
+/// whatever it still holds at the end comes out of `flush`, all at once.
 fn drive(dec: impl Transform, webm: &[u8]) -> Vec<Frame> {
     drive_all(dec, &[webm])
 }
@@ -50,7 +57,7 @@ fn drive(dec: impl Transform, webm: &[u8]) -> Vec<Frame> {
 /// stream whose format changes at each file's first keyframe.
 fn drive_all(mut dec: impl Transform, files: &[&[u8]]) -> Vec<Frame> {
     let mut frames = Vec::new();
-    let push = |out: parallax::buffer::Buffer, frames: &mut Vec<Frame>| {
+    let push = |out: Buffer, frames: &mut Vec<Frame>| {
         let (w, h) = out.metadata().video_dims().unwrap();
         let format = out.metadata().video_pixel_format().unwrap();
         frames.push(Frame {
@@ -68,7 +75,7 @@ fn drive_all(mut dec: impl Transform, files: &[&[u8]]) -> Vec<Frame> {
             match demux.produce().expect("demux") {
                 DemuxerProduce::Routed(routed) => {
                     for (_, buf) in routed {
-                        if let Some(out) = dec.transform(buf).expect("decode").into_single() {
+                        for out in dec.transform(buf).expect("decode") {
                             push(out, &mut frames);
                         }
                     }
@@ -91,6 +98,17 @@ fn vp9_hw() -> Option<VaapiDecoder> {
         Ok(dec) => Some(dec),
         Err(e) => {
             eprintln!("skipping: no VA-API VP9 decoder here — {e}");
+            None
+        }
+    }
+}
+
+/// [`vp9_hw`] for H.264, which a patent-free driver build leaves out.
+fn h264_hw() -> Option<VaapiDecoder> {
+    match VaapiDecoder::h264() {
+        Ok(dec) => Some(dec),
+        Err(e) => {
+            eprintln!("skipping: no VA-API H.264 decoder here — {e}");
             None
         }
     }
@@ -125,6 +143,116 @@ fn vp9_decodes_the_whole_fixture_on_hardware() {
     assert_eq!(pts[0], 0);
 }
 
+/// What [`hold_newest`] saw.
+struct Held {
+    /// Frames that came out.
+    emitted: usize,
+    /// The most frames one call handed over.
+    most_at_once: usize,
+    /// The pool the decoder reserved at the stream's first keyframe.
+    sized: usize,
+    /// What ended the run early, if anything did.
+    error: Option<parallax::Error>,
+    /// Frames whose pixels changed while the consumer held them: a surface
+    /// the pool decoded into again, or one a growth rebuilt (review 1110).
+    overwritten: usize,
+}
+
+/// A frame's pixels, to tell whether they changed while it was held.
+fn digest(frame: &Buffer) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    frame.as_bytes().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Keep the newest `keep` of `held` after taking every buffer of `out`
+/// (#696: a frame left in an `Output` of several is a frame lost); how many
+/// `out` held. A frame let go is checked first: its pixels must be the ones
+/// it came out with.
+fn keep_newest(
+    held: &mut VecDeque<(Buffer, u64)>,
+    keep: usize,
+    out: Output,
+    overwritten: &mut usize,
+) -> usize {
+    let mut taken = 0;
+    for frame in out {
+        taken += 1;
+        let came_out_as = digest(&frame);
+        held.push_back((frame, came_out_as));
+        if held.len() > keep
+            && let Some((oldest, came_out_as)) = held.pop_front()
+            && digest(&oldest) != came_out_as
+        {
+            *overwritten += 1;
+        }
+    }
+    taken
+}
+
+/// Decode the VP9 fixture `passes` times over, on a dma-buf link with
+/// `budget`, into a consumer that keeps the newest `keep(sized)` frames —
+/// `sized` being the pool the decoder reserved at the first keyframe — and
+/// then flush.
+fn hold_newest(
+    dec: &mut VaapiDecoder,
+    budget: OutputBudget,
+    passes: usize,
+    keep: impl Fn(usize) -> usize,
+) -> Held {
+    dec.set_negotiated_memory(MemoryType::DmaBuf);
+    dec.set_output_budget(budget);
+    let mut held = VecDeque::new();
+    let mut run = Held {
+        emitted: 0,
+        most_at_once: 0,
+        sized: 0,
+        error: None,
+        overwritten: 0,
+    };
+    for _ in 0..passes {
+        let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
+            .expect("fixture parses")
+            .video_only();
+        loop {
+            match demux.produce().expect("demux") {
+                DemuxerProduce::Routed(routed) => {
+                    for (_, buf) in routed {
+                        let out = match dec.transform(buf) {
+                            Ok(out) => out,
+                            Err(e) => {
+                                run.error = Some(e);
+                                return run;
+                            }
+                        };
+                        if run.sized == 0 {
+                            run.sized = dec.pool_size();
+                        }
+                        let taken =
+                            keep_newest(&mut held, keep(run.sized), out, &mut run.overwritten);
+                        run.emitted += taken;
+                        run.most_at_once = run.most_at_once.max(taken);
+                    }
+                }
+                DemuxerProduce::Eos => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    match dec.flush() {
+        Ok(out) => {
+            run.emitted += keep_newest(&mut held, keep(run.sized), out, &mut run.overwritten);
+        }
+        Err(e) => run.error = Some(e),
+    }
+    run.overwritten += held
+        .iter()
+        .filter(|(frame, came_out_as)| digest(frame) != *came_out_as)
+        .count();
+    run
+}
+
 /// On a dma-buf link the decoded surfaces travel, and the pool follows the
 /// executor's budget (#575). It held the references plus six whatever the
 /// graph could hold, so a link of 16 ran it dry: the decoder stalled with
@@ -132,24 +260,101 @@ fn vp9_decodes_the_whole_fixture_on_hardware() {
 /// run ended with "the frame pool … is too small".
 #[test]
 fn travelling_frames_are_reserved_by_the_budget() {
-    use parallax::memory::{MemoryType, OutputBudget};
+    let Some(mut dec) = vp9_hw() else { return };
+    let budget = OutputBudget::new(16, 3);
+    // What a full link and its margin hold: the newest `budget.slots()`.
+    let run = hold_newest(&mut dec, budget, 3, |_| budget.slots());
 
+    assert!(
+        run.error.is_none(),
+        "a frame pool as deep as the graph: {:?}",
+        run.error
+    );
+    assert_eq!(run.emitted, 30, "every frame of three passes");
+    // The budget sized it. A dry pool now grows (#664), which would hide a
+    // pool sized short of the graph again, so this says it never had to.
+    assert_eq!(dec.pool_size(), run.sized, "the pool did not have to grow");
+}
+
+/// The budget is a floor, not a guarantee (#664): a consumer that keeps more
+/// decoded frames than it declares runs the pool dry. The decoder cannot
+/// decline its input, so its queue filled and the run ended with "the frame
+/// pool … is too small". The pool grows past the budget instead, up to
+/// twice what the budget sized.
+#[test]
+fn a_consumer_holding_more_than_it_declares_grows_the_pool() {
+    let Some(mut dec) = vp9_hw() else { return };
+    // The smallest budget: the pool is the references plus six. The consumer
+    // keeps six more frames than that whole pool, which leaves the
+    // references room under twice it.
+    let run = hold_newest(&mut dec, OutputBudget::new(1, 1), 3, |sized| sized + 6);
+
+    assert!(
+        run.error.is_none(),
+        "a dry pool grows rather than ending the run: {:?}",
+        run.error
+    );
+    assert_eq!(run.emitted, 30, "every frame of three passes");
+    // The frames held while the pool grew are the ones it grew around:
+    // growing adds surfaces and leaves those alone (review 1110).
+    assert_eq!(
+        run.overwritten, 0,
+        "a frame changed while downstream held it"
+    );
+    let grown = dec.pool_size();
+    assert!(
+        grown > run.sized && grown <= 2 * run.sized,
+        "the pool grew from {} to {grown}, at most twice",
+        run.sized
+    );
+    // The access units queued while the pool was dry decode together once
+    // it grows, and their frames leave together: handed over one a call,
+    // they stayed in the decoder that many frames late, holding surfaces.
+    assert!(
+        run.most_at_once > 1,
+        "the frames decoded after the stall left one a call"
+    );
+}
+
+/// The growth has a cap (#664): a consumer that never lets a frame go must
+/// not grow the pool until memory runs out. At twice what the budget sized,
+/// the run ends, and the error names the cause.
+#[test]
+fn a_consumer_that_never_lets_go_ends_the_run_at_the_cap() {
+    let Some(mut dec) = vp9_hw() else { return };
+    let run = hold_newest(&mut dec, OutputBudget::new(1, 1), 6, |_| usize::MAX);
+
+    let error = run
+        .error
+        .expect("a pool that may not grow without bound ends the run");
+    assert!(
+        error.to_string().contains("retained_buffers"),
+        "the error says a consumer keeps more than it declares: {error}"
+    );
+    assert_eq!(
+        dec.pool_size(),
+        2 * run.sized,
+        "the pool grew to its cap and no further"
+    );
+    assert!(run.emitted < 60, "{} frames came out of 60", run.emitted);
+}
+
+/// A queue that filled while the consumer held every frame resumes once it
+/// lets go (#664). The decoder is offered its queue again before a full one
+/// is judged; it was judged first, so the call after the consumer let go
+/// ended the run with "the frame pool … is too small", every frame of the
+/// pool free.
+#[test]
+fn a_full_queue_resumes_once_the_consumer_lets_go() {
+    // The decoder queues this many access units before it calls the queue
+    // full (`MAX_PENDING_INPUT`).
+    const QUEUE: usize = 8;
     let Some(mut dec) = vp9_hw() else { return };
     dec.set_negotiated_memory(MemoryType::DmaBuf);
-    let budget = OutputBudget::new(16, 3);
-    dec.set_output_budget(budget);
-
-    // What a full link and its margin hold: the newest `budget.slots()`.
-    let mut held = std::collections::VecDeque::new();
-    let mut emitted = 0;
-    let mut hold = |out: parallax::buffer::Buffer| {
-        emitted += 1;
-        held.push_back(out);
-        if held.len() > budget.slots() {
-            held.pop_front();
-        }
-    };
-    for _ in 0..3 {
+    dec.set_output_budget(OutputBudget::new(1, 1));
+    let mut held = Vec::new();
+    let (mut emitted, mut empty_calls, mut sized, mut let_go) = (0, 0, 0, false);
+    for _ in 0..4 {
         let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
             .expect("fixture parses")
             .video_only();
@@ -159,9 +364,21 @@ fn travelling_frames_are_reserved_by_the_budget() {
                     for (_, buf) in routed {
                         let out = dec
                             .transform(buf)
-                            .expect("a frame pool as deep as the graph");
-                        if let Some(out) = out.into_single() {
-                            hold(out);
+                            .expect("a queue the decoder can drain does not end the run");
+                        if sized == 0 {
+                            sized = dec.pool_size();
+                        }
+                        empty_calls = if out.is_empty() { empty_calls + 1 } else { 0 };
+                        emitted += out.len();
+                        // Every frame is held until the pool has run dry and
+                        // the queue has filled behind it; then all of them go,
+                        // and every frame after is let go at once.
+                        if !let_go {
+                            held.extend(out);
+                        }
+                        if !let_go && empty_calls == QUEUE {
+                            held.clear();
+                            let_go = true;
                         }
                     }
                 }
@@ -170,10 +387,91 @@ fn travelling_frames_are_reserved_by_the_budget() {
             }
         }
     }
-    for out in dec.flush().expect("flush") {
-        hold(out);
+    emitted += dec.flush().expect("flush").len();
+
+    assert!(let_go, "the pool ran dry and the queue filled behind it");
+    assert_eq!(emitted, 40, "every frame of four passes");
+    assert_eq!(dec.pool_size(), sized, "the pool did not have to grow");
+}
+
+/// Decode `file` on a link that takes the readback copy, its arena sized by
+/// `budget` (the floor without one), into a consumer that keeps the newest
+/// `keep` frames; then let them all go and flush. The PTS of every frame
+/// that came out, in milliseconds and in order, and the most frames one call
+/// handed over.
+fn read_back(
+    dec: &mut VaapiDecoder,
+    budget: Option<OutputBudget>,
+    keep: usize,
+    file: &[u8],
+) -> (Vec<u64>, usize) {
+    dec.set_negotiated_memory(MemoryType::Cpu);
+    if let Some(budget) = budget {
+        dec.set_output_budget(budget);
     }
-    assert_eq!(emitted, 30, "every frame of three passes");
+    let mut held = VecDeque::new();
+    let (mut pts, mut most_at_once) = (Vec::new(), 0);
+    let mut demux = MkvDemux::new(Cursor::new(file.to_vec()))
+        .expect("fixture parses")
+        .video_only();
+    loop {
+        match demux.produce().expect("demux") {
+            DemuxerProduce::Routed(routed) => {
+                for (_, buf) in routed {
+                    let out = dec.transform(buf).expect("decode");
+                    most_at_once = most_at_once.max(out.len());
+                    for frame in out {
+                        pts.push(frame.metadata().pts.nanos() / 1_000_000);
+                        held.push_back(frame);
+                        if held.len() > keep {
+                            held.pop_front();
+                        }
+                    }
+                }
+            }
+            DemuxerProduce::Eos => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    held.clear();
+    for frame in dec.flush().expect("flush") {
+        pts.push(frame.metadata().pts.nanos() / 1_000_000);
+    }
+    (pts, most_at_once)
+}
+
+/// A frame that finds no readback slot waits for the next call (#664,
+/// review). The decoder hands over every frame it has finished, and an
+/// H.264 decoder finishes several at an IDR, which gives up the frames
+/// waiting for reorder: VA-API's holds back a whole group of pictures, five
+/// frames here. With one slot free, each call let one frame leave and
+/// dropped the next, and nothing recorded it, since the executor saw no
+/// `PoolExhausted` to shed: four frames of twenty were lost. Handed over one
+/// a call, as before #664, the rest waited in the decoder; they wait there
+/// again now.
+#[test]
+fn a_burst_larger_than_the_free_readback_slots_loses_no_frame() {
+    let every_frame: Vec<u64> = (0..20).map(|n| n * 100).collect();
+    {
+        let Some(mut dec) = h264_hw() else { return };
+        // With room for everything, the frames an IDR gives up leave together.
+        let (pts, most_at_once) = read_back(&mut dec, None, 0, H264_GOP5_BFRAMES_MKV);
+        assert_eq!(pts, every_frame, "every frame, in order");
+        assert!(
+            most_at_once > 1,
+            "the frames an IDR gives up left one a call"
+        );
+    }
+    let Some(mut dec) = h264_hw() else { return };
+    // Five slots; once the consumer holds four, one is free at each call.
+    let budget = OutputBudget::new(4, 1);
+    let (pts, _) = read_back(
+        &mut dec,
+        Some(budget),
+        budget.slots() - 1,
+        H264_GOP5_BFRAMES_MKV,
+    );
+    assert_eq!(pts, every_frame, "every frame, in order");
 }
 
 /// The frame is not merely the right size — it is the right *picture*.
@@ -387,13 +685,7 @@ fn vp8_hardware_decode_is_bit_exact_with_software() {
 #[cfg(feature = "h264")]
 #[test]
 fn h264_hardware_decode_is_bit_exact_with_software() {
-    let hw_dec = match VaapiDecoder::h264() {
-        Ok(dec) => dec,
-        Err(e) => {
-            eprintln!("skipping: no VA-API H.264 decoder here — {e}");
-            return;
-        }
-    };
+    let Some(hw_dec) = h264_hw() else { return };
     let hw = drive(hw_dec, H264_AAC_MKV);
     let sw = drive(
         parallax::elements::H264Decoder::new().expect("software H.264"),

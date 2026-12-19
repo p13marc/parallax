@@ -750,6 +750,29 @@ a raw one is shorter than its picture, and the first converter that checks
 its input ended the run. A frame flagged as an error, or too short for its
 layout, is now dropped with a warning.
 
+### Fixed: a dry VA-API frame pool grows instead of ending the run (#664)
+
+On a dma-buf link the decoded surfaces travel, and since #575 the pool
+reserves what the executor's budget says the graph holds. That budget is a
+floor, not a guarantee: a consumer that keeps more decoded frames than its
+`retained_buffers()` declares (an application holding the frames it pulled
+from an `AppSink`, say) still ran the pool dry. The decoder cannot decline
+an access unit, so its input queue filled and the run ended with "the frame
+pool … is too small". When the queue fills now, the decoder first retries
+what is queued, since downstream may have let frames go since the last call
+(the old check came before that retry). If the pool is still dry, it grows
+by the queue's depth, with a warning, up to twice what the budget sized.
+Past that the run ends with an error that says something downstream keeps
+more frames than it declares. A readback link keeps the error, since a
+copied frame is back in the pool at once.
+
+`VaapiDecoder` also hands over every frame it has finished with the call
+that finished it, where it gave one per call. After a stall the frames it
+decoded at once stayed in its queue until the end of the stream, each one
+holding a surface and arriving that many frames late. On a readback link a
+frame that finds no free slot in the output arena, once others have left,
+waits in the decoder for the next call.
+
 ### Fixed: the VA-API frame pool follows the output budget when its frames travel (#575)
 
 On a dma-buf link the decoded surfaces ride the pipeline, but the pool held
