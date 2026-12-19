@@ -183,10 +183,14 @@ impl AudioResample {
     }
 
     /// Cubic interpolation resampling.
+    ///
+    /// Not clamped (#584): an integer output saturates in `write_sample`,
+    /// and a float output keeps peaks past full scale, as the linear kernel
+    /// and the converter do.
     fn resample_cubic(&mut self, input: &[f64]) -> Vec<f64> {
         // Four taps: one before the position, and two after.
         self.interpolate(input, 2, |taps, frac| {
-            cubic_interpolate(taps[0], taps[1], taps[2], taps[3], frac).clamp(-1.0, 1.0)
+            cubic_interpolate(taps[0], taps[1], taps[2], taps[3], frac)
         })
     }
 
@@ -264,104 +268,12 @@ impl AudioResample {
 
     /// Read a single sample as f64.
     fn read_sample(&self, data: &[u8], offset: usize) -> f64 {
-        match self.format {
-            SampleFormat::U8 => (data[offset] as f64 - 128.0) / 128.0,
-            SampleFormat::S16Le => {
-                i16::from_le_bytes([data[offset], data[offset + 1]]) as f64 / 32768.0
-            }
-            SampleFormat::S16Be => {
-                i16::from_be_bytes([data[offset], data[offset + 1]]) as f64 / 32768.0
-            }
-            SampleFormat::S32Le => {
-                i32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]) as f64
-                    / 2147483648.0
-            }
-            SampleFormat::S32Be => {
-                i32::from_be_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]) as f64
-                    / 2147483648.0
-            }
-            SampleFormat::F32Le => f32::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ]) as f64,
-            SampleFormat::F32Be => f32::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ]) as f64,
-            SampleFormat::F64Le => f64::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]),
-            SampleFormat::F64Be => f64::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]),
-        }
+        super::audio::read_sample(self.format, data, offset)
     }
 
     /// Write a single sample.
     fn write_sample(&self, data: &mut [u8], offset: usize, value: f64) {
-        let value = value.clamp(-1.0, 1.0);
-
-        match self.format {
-            SampleFormat::U8 => {
-                data[offset] = ((value * 128.0) + 128.0).round() as u8;
-            }
-            SampleFormat::S16Le => {
-                let v = (value * 32767.0).round() as i16;
-                data[offset..offset + 2].copy_from_slice(&v.to_le_bytes());
-            }
-            SampleFormat::S16Be => {
-                let v = (value * 32767.0).round() as i16;
-                data[offset..offset + 2].copy_from_slice(&v.to_be_bytes());
-            }
-            SampleFormat::S32Le => {
-                let v = (value * 2147483647.0).round() as i32;
-                data[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            SampleFormat::S32Be => {
-                let v = (value * 2147483647.0).round() as i32;
-                data[offset..offset + 4].copy_from_slice(&v.to_be_bytes());
-            }
-            SampleFormat::F32Le => {
-                data[offset..offset + 4].copy_from_slice(&(value as f32).to_le_bytes());
-            }
-            SampleFormat::F32Be => {
-                data[offset..offset + 4].copy_from_slice(&(value as f32).to_be_bytes());
-            }
-            SampleFormat::F64Le => {
-                data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-            }
-            SampleFormat::F64Be => {
-                data[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
-            }
-        }
+        super::audio::write_sample(self.format, data, offset, value)
     }
 }
 
@@ -477,6 +389,36 @@ mod tests {
             );
         }
         samples
+    }
+
+    /// A float stream past full scale keeps its peaks through both kernels
+    /// (#584, before review): the cubic one clamped to ±1.0 while the
+    /// linear one and the converter did not.
+    #[test]
+    fn a_float_peak_past_full_scale_survives_either_kernel() {
+        let input: Vec<u8> = std::iter::repeat_n(1.5f32, 512)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        for quality in [ResampleQuality::Fast, ResampleQuality::Medium] {
+            let mut resampler = AudioResample::new(44_100, 48_000, 1, SampleFormat::F32Le)
+                .unwrap()
+                .with_quality(quality);
+            let mut output = vec![0u8; resampler.output_size(input.len()) + 64];
+            let written = resampler.resample(&input, &mut output).unwrap();
+            // Past the start, where the kernel still reads the silent history.
+            let steady: Vec<f32> = output[64..written]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            assert!(!steady.is_empty());
+            assert!(
+                steady.iter().all(|&v| (v - 1.5).abs() < 1e-6),
+                "{quality:?}: {:?}",
+                &steady[..4]
+            );
+        }
     }
 
     /// The history is four frames from construction, through a reset and

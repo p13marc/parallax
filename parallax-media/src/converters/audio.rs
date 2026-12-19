@@ -6,6 +6,84 @@ use crate::error::{Error, Result};
 
 pub use parallax_core::format::SampleFormat;
 
+/// One sample of `format` at `offset`, as a value in -1.0..1.0 (a float
+/// sample as it is, beyond that range included).
+///
+/// An integer sample is scaled by the same power of two that
+/// [`write_sample`] scales back by (#584): 32768 for 16 bits, 2^31 for 32,
+/// 128 for `U8`. Reading with 32768 and writing with 32767 moved every
+/// sample, so even a byte-order-only conversion was not bit-exact.
+pub(crate) fn read_sample(format: SampleFormat, data: &[u8], offset: usize) -> f64 {
+    let b2 = || [data[offset], data[offset + 1]];
+    let b4 = || {
+        [
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]
+    };
+    let b8 = || {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&data[offset..offset + 8]);
+        bytes
+    };
+    match format {
+        SampleFormat::U8 => (data[offset] as f64 - 128.0) / 128.0,
+        SampleFormat::S16Le => i16::from_le_bytes(b2()) as f64 / I16_SCALE,
+        SampleFormat::S16Be => i16::from_be_bytes(b2()) as f64 / I16_SCALE,
+        SampleFormat::S32Le => i32::from_le_bytes(b4()) as f64 / I32_SCALE,
+        SampleFormat::S32Be => i32::from_be_bytes(b4()) as f64 / I32_SCALE,
+        SampleFormat::F32Le => f32::from_le_bytes(b4()) as f64,
+        SampleFormat::F32Be => f32::from_be_bytes(b4()) as f64,
+        SampleFormat::F64Le => f64::from_le_bytes(b8()),
+        SampleFormat::F64Be => f64::from_be_bytes(b8()),
+    }
+}
+
+/// Write `value` as one sample of `format` at `offset`: the inverse of
+/// [`read_sample`].
+///
+/// An integer format saturates at its range (1.0 is one step past the
+/// largest sample). A float format takes the value as it is, unclamped: a
+/// float stream may go past full scale, and a conversion between float
+/// formats should not cut it.
+pub(crate) fn write_sample(format: SampleFormat, data: &mut [u8], offset: usize, value: f64) {
+    // `as` saturates a float at the integer's range, and NaN becomes 0.
+    match format {
+        SampleFormat::U8 => data[offset] = (value * 128.0 + 128.0).round() as u8,
+        SampleFormat::S16Le => {
+            let v = (value * I16_SCALE).round() as i16;
+            data[offset..offset + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        SampleFormat::S16Be => {
+            let v = (value * I16_SCALE).round() as i16;
+            data[offset..offset + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        SampleFormat::S32Le => {
+            let v = (value * I32_SCALE).round() as i32;
+            data[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        SampleFormat::S32Be => {
+            let v = (value * I32_SCALE).round() as i32;
+            data[offset..offset + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        SampleFormat::F32Le => {
+            data[offset..offset + 4].copy_from_slice(&(value as f32).to_le_bytes());
+        }
+        SampleFormat::F32Be => {
+            data[offset..offset + 4].copy_from_slice(&(value as f32).to_be_bytes());
+        }
+        SampleFormat::F64Le => data[offset..offset + 8].copy_from_slice(&value.to_le_bytes()),
+        SampleFormat::F64Be => data[offset..offset + 8].copy_from_slice(&value.to_be_bytes()),
+    }
+}
+
+/// Full scale of a 16-bit sample: 2^15.
+const I16_SCALE: f64 = 32768.0;
+/// Full scale of a 32-bit sample: 2^31.
+const I32_SCALE: f64 = 2147483648.0;
+
 /// Audio channel layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ChannelLayout {
@@ -120,133 +198,21 @@ impl AudioConvert {
 
     /// Read a sample as normalized f64 (-1.0 to 1.0).
     fn read_normalized(&self, data: &[u8], sample_idx: usize) -> f64 {
-        let offset = sample_idx * self.input_format.bytes_per_sample();
-
-        match self.input_format {
-            SampleFormat::U8 => {
-                let v = data[offset];
-                (v as f64 - 128.0) / 128.0
-            }
-            SampleFormat::S16Le => {
-                let v = i16::from_le_bytes([data[offset], data[offset + 1]]);
-                v as f64 / 32768.0
-            }
-            SampleFormat::S16Be => {
-                let v = i16::from_be_bytes([data[offset], data[offset + 1]]);
-                v as f64 / 32768.0
-            }
-            SampleFormat::S32Le => {
-                let v = i32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]);
-                v as f64 / 2147483648.0
-            }
-            SampleFormat::S32Be => {
-                let v = i32::from_be_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]);
-                v as f64 / 2147483648.0
-            }
-            SampleFormat::F32Le => {
-                let v = f32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]);
-                v as f64
-            }
-            SampleFormat::F32Be => {
-                let v = f32::from_be_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]);
-                v as f64
-            }
-            SampleFormat::F64Le => f64::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]),
-            SampleFormat::F64Be => f64::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]),
-        }
+        read_sample(
+            self.input_format,
+            data,
+            sample_idx * self.input_format.bytes_per_sample(),
+        )
     }
 
     /// Write a normalized f64 (-1.0 to 1.0) as the output format.
     fn write_normalized(&self, data: &mut [u8], sample_idx: usize, value: f64) {
-        let offset = sample_idx * self.output_format.bytes_per_sample();
-
-        // Clamp to valid range
-        let value = value.clamp(-1.0, 1.0);
-
-        match self.output_format {
-            SampleFormat::U8 => {
-                let v = ((value * 128.0) + 128.0).round() as u8;
-                data[offset] = v;
-            }
-            SampleFormat::S16Le => {
-                let v = (value * 32767.0).round() as i16;
-                let bytes = v.to_le_bytes();
-                data[offset] = bytes[0];
-                data[offset + 1] = bytes[1];
-            }
-            SampleFormat::S16Be => {
-                let v = (value * 32767.0).round() as i16;
-                let bytes = v.to_be_bytes();
-                data[offset] = bytes[0];
-                data[offset + 1] = bytes[1];
-            }
-            SampleFormat::S32Le => {
-                let v = (value * 2147483647.0).round() as i32;
-                let bytes = v.to_le_bytes();
-                data[offset..offset + 4].copy_from_slice(&bytes);
-            }
-            SampleFormat::S32Be => {
-                let v = (value * 2147483647.0).round() as i32;
-                let bytes = v.to_be_bytes();
-                data[offset..offset + 4].copy_from_slice(&bytes);
-            }
-            SampleFormat::F32Le => {
-                let v = value as f32;
-                let bytes = v.to_le_bytes();
-                data[offset..offset + 4].copy_from_slice(&bytes);
-            }
-            SampleFormat::F32Be => {
-                let v = value as f32;
-                let bytes = v.to_be_bytes();
-                data[offset..offset + 4].copy_from_slice(&bytes);
-            }
-            SampleFormat::F64Le => {
-                let bytes = value.to_le_bytes();
-                data[offset..offset + 8].copy_from_slice(&bytes);
-            }
-            SampleFormat::F64Be => {
-                let bytes = value.to_be_bytes();
-                data[offset..offset + 8].copy_from_slice(&bytes);
-            }
-        }
+        write_sample(
+            self.output_format,
+            data,
+            sample_idx * self.output_format.bytes_per_sample(),
+            value,
+        )
     }
 }
 
@@ -368,108 +334,12 @@ impl AudioChannelMix {
 
     /// Read a sample as f64.
     fn read_sample(&self, data: &[u8], offset: usize) -> f64 {
-        match self.sample_format {
-            SampleFormat::U8 => (data[offset] as f64 - 128.0) / 128.0,
-            SampleFormat::S16Le => {
-                i16::from_le_bytes([data[offset], data[offset + 1]]) as f64 / 32768.0
-            }
-            SampleFormat::S16Be => {
-                i16::from_be_bytes([data[offset], data[offset + 1]]) as f64 / 32768.0
-            }
-            SampleFormat::S32Le => {
-                i32::from_le_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]) as f64
-                    / 2147483648.0
-            }
-            SampleFormat::S32Be => {
-                i32::from_be_bytes([
-                    data[offset],
-                    data[offset + 1],
-                    data[offset + 2],
-                    data[offset + 3],
-                ]) as f64
-                    / 2147483648.0
-            }
-            SampleFormat::F32Le => f32::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ]) as f64,
-            SampleFormat::F32Be => f32::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ]) as f64,
-            SampleFormat::F64Le => f64::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]),
-            SampleFormat::F64Be => f64::from_be_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]),
-        }
+        read_sample(self.sample_format, data, offset)
     }
 
     /// Write a f64 sample.
     fn write_sample(&self, data: &mut [u8], offset: usize, value: f64) {
-        let value = value.clamp(-1.0, 1.0);
-
-        match self.sample_format {
-            SampleFormat::U8 => {
-                data[offset] = ((value * 128.0) + 128.0).round() as u8;
-            }
-            SampleFormat::S16Le => {
-                let v = (value * 32767.0).round() as i16;
-                let bytes = v.to_le_bytes();
-                data[offset] = bytes[0];
-                data[offset + 1] = bytes[1];
-            }
-            SampleFormat::S16Be => {
-                let v = (value * 32767.0).round() as i16;
-                let bytes = v.to_be_bytes();
-                data[offset] = bytes[0];
-                data[offset + 1] = bytes[1];
-            }
-            SampleFormat::S32Le => {
-                let v = (value * 2147483647.0).round() as i32;
-                data[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            SampleFormat::S32Be => {
-                let v = (value * 2147483647.0).round() as i32;
-                data[offset..offset + 4].copy_from_slice(&v.to_be_bytes());
-            }
-            SampleFormat::F32Le => {
-                data[offset..offset + 4].copy_from_slice(&(value as f32).to_le_bytes());
-            }
-            SampleFormat::F32Be => {
-                data[offset..offset + 4].copy_from_slice(&(value as f32).to_be_bytes());
-            }
-            SampleFormat::F64Le => {
-                data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-            }
-            SampleFormat::F64Be => {
-                data[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
-            }
-        }
+        write_sample(self.sample_format, data, offset, value)
     }
 }
 
@@ -523,9 +393,53 @@ mod tests {
         let s1 = i16::from_le_bytes([output[2], output[3]]);
         let s2 = i16::from_le_bytes([output[4], output[5]]);
 
-        assert_eq!(s0, -32767);
+        // -1.0 is the most negative sample; 1.0 is one step past the most
+        // positive, which saturates.
+        assert_eq!(s0, -32768);
         assert_eq!(s1, 0);
         assert_eq!(s2, 32767);
+    }
+
+    /// A conversion that changes only the byte order is bit-exact, and so
+    /// is a widening one and the way back (#584). Read as `v / 32768` and
+    /// written as `v * 32767`, S16LE → S16BE turned 32767 into 32766 and
+    /// -32768 into -32767.
+    #[test]
+    fn a_conversion_that_loses_nothing_changes_nothing() {
+        let s16: Vec<i16> = vec![i16::MIN, -12345, -1, 0, 1, 12345, i16::MAX];
+        let le: Vec<u8> = s16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let convert = |from, to, input: &[u8]| {
+            let conv = AudioConvert::new(from, to, 1).unwrap();
+            let mut out = vec![0u8; conv.output_size(input.len())];
+            conv.convert(input, &mut out).unwrap();
+            out
+        };
+
+        let be = convert(SampleFormat::S16Le, SampleFormat::S16Be, &le);
+        let expected: Vec<u8> = s16.iter().flat_map(|v| v.to_be_bytes()).collect();
+        assert_eq!(be, expected, "S16LE -> S16BE");
+
+        for wide in [
+            SampleFormat::S32Le,
+            SampleFormat::F32Le,
+            SampleFormat::F64Be,
+        ] {
+            let there = convert(SampleFormat::S16Le, wide, &le);
+            let back = convert(wide, SampleFormat::S16Le, &there);
+            assert_eq!(back, le, "S16LE -> {wide:?} -> S16LE");
+        }
+
+        // A float past full scale is not cut between float formats.
+        let over: Vec<u8> = [1.5f32, -2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let swapped = convert(SampleFormat::F32Le, SampleFormat::F32Be, &over);
+        let expected: Vec<u8> = [1.5f32, -2.0]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        assert_eq!(swapped, expected, "F32LE -> F32BE");
     }
 
     #[test]

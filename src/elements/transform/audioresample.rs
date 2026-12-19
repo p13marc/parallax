@@ -6,13 +6,18 @@ use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{AudioResample, ResampleQuality, SampleFormat};
 use crate::element::{Output, Transform};
 use crate::error::Result;
-use crate::format::Caps;
+use crate::format::{AudioFormat, Caps, MediaFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
 /// Audio resampling element.
 ///
 /// This element converts audio between different sample rates. It's commonly
 /// used to resample 48kHz audio to 44.1kHz for CD quality output.
+///
+/// The input's rate, channel count and sample format are read from each
+/// buffer's `Metadata.format` (`AudioRaw`); the constructor's are used only
+/// for a buffer that states none. The output says what it is: `AudioRaw` at
+/// the output rate (#568).
 ///
 /// # Example
 ///
@@ -35,8 +40,9 @@ pub struct AudioResampleElement {
     format: SampleFormat,
     /// Resampling quality
     quality: ResampleQuality,
-    /// Cached resampler (created on first buffer)
-    resampler: Option<AudioResample>,
+    /// Cached resampler, and the input it was built for: rebuilt when a
+    /// buffer states another.
+    resampler: Option<(AudioResample, AudioFormat)>,
     /// Output buffer for resampling
     output_buffer: Vec<u8>,
     /// Element name
@@ -95,29 +101,31 @@ impl AudioResampleElement {
         self
     }
 
-    /// Initialize the resampler if needed.
-    fn ensure_resampler(&mut self) -> Result<()> {
-        if self.resampler.is_some() {
-            return Ok(());
+    /// The resampler for this input, built (or rebuilt) when the input is
+    /// not the one the cached resampler was built for.
+    fn ensure_resampler(&mut self, input: AudioFormat) -> Result<()> {
+        let current = matches!(&self.resampler, Some((_, built)) if *built == input);
+        // A stream that changes rate, channels or sample format mid-flight
+        // gets a new resampler. The old one's few frames of history are
+        // dropped, not flushed: they are the old format's, and the new
+        // kernel starts from silence as at the start of a stream.
+        if !current {
+            let resampler = AudioResample::new(
+                input.sample_rate,
+                self.output_rate,
+                u32::from(input.channels),
+                input.sample_format,
+            )?
+            .with_quality(self.quality);
+            tracing::info!(
+                "AudioResample: {}Hz -> {}Hz ({} channels, {:?})",
+                input.sample_rate,
+                self.output_rate,
+                input.channels,
+                input.sample_format
+            );
+            self.resampler = Some((resampler, input));
         }
-
-        let resampler = AudioResample::new(
-            self.input_rate,
-            self.output_rate,
-            self.channels,
-            self.format,
-        )?
-        .with_quality(self.quality);
-
-        tracing::info!(
-            "AudioResample: {}Hz -> {}Hz ({} channels, {:?})",
-            self.input_rate,
-            self.output_rate,
-            self.channels,
-            self.format
-        );
-
-        self.resampler = Some(resampler);
         Ok(())
     }
 }
@@ -141,10 +149,14 @@ impl Transform for AudioResampleElement {
             input_data.len()
         );
 
-        // Initialize resampler on first buffer
-        self.ensure_resampler()?;
-
-        let resampler = self.resampler.as_mut().unwrap();
+        // What the buffer says it is wins over what the element was told.
+        let input = match buffer.metadata().format {
+            Some(MediaFormat::AudioRaw(audio)) => audio,
+            _ => AudioFormat::new(self.input_rate, self.channels as u16, self.format),
+        };
+        let output_format = AudioFormat::new(self.output_rate, input.channels, input.sample_format);
+        self.ensure_resampler(input)?;
+        let (resampler, _) = self.resampler.as_mut().expect("just built");
 
         // Calculate output size and resize buffer with some extra headroom
         // The output_size() is an approximation; we add padding for rounding
@@ -166,7 +178,11 @@ impl Transform for AudioResampleElement {
         slot.data_mut()[..written].copy_from_slice(&self.output_buffer[..written]);
 
         let handle = MemoryHandle::with_len(slot, written);
-        let output = Buffer::new(handle, buffer.metadata().clone());
+        // The output's own rate, not the input's: a sink that trusts the
+        // buffer played a 44.1 → 48 kHz resample at 44.1 (#568).
+        let mut metadata = buffer.metadata().clone();
+        metadata.format = Some(MediaFormat::AudioRaw(output_format));
+        let output = Buffer::new(handle, metadata);
 
         Ok(Output::single(output))
     }
@@ -192,7 +208,7 @@ impl AudioResampleElement {
     /// One buffer of what is still held; `None` when there is no more.
     fn flush_one(&mut self) -> Result<Option<Buffer>> {
         // Reset resampler state for next stream
-        if let Some(ref mut resampler) = self.resampler {
+        if let Some((resampler, _)) = self.resampler.as_mut() {
             resampler.reset();
         }
         Ok(None)
@@ -204,6 +220,45 @@ mod tests {
     use super::*;
     use crate::memory::SharedArena;
     use crate::metadata::Metadata;
+
+    /// The input rate is what the buffer says, and the output says the rate
+    /// it is at (#568). The element resampled from the rate it was built
+    /// with and passed the input's `Metadata.format` on, so a sink that
+    /// trusts the buffer played a 44.1 → 48 kHz resample at 44.1.
+    #[test]
+    fn the_output_states_its_own_rate() {
+        // Told nothing about the input: the default is 48 kHz, the buffer
+        // is 24 kHz, and the output is asked for at 48.
+        let mut element = AudioResampleElement::new().with_output_rate(48_000);
+        let samples = vec![0.25f32; 2_400];
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let arena = SharedArena::new(bytes.len(), 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..bytes.len()].copy_from_slice(&bytes);
+        let mut metadata = Metadata::from_sequence(0);
+        metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
+            24_000,
+            1,
+            SampleFormat::F32Le,
+        )));
+        let buffer = Buffer::new(MemoryHandle::with_len(slot, bytes.len()), metadata);
+
+        let out = element.transform(buffer).unwrap().into_single().unwrap();
+        assert_eq!(
+            out.metadata().format,
+            Some(MediaFormat::AudioRaw(AudioFormat::new(
+                48_000,
+                1,
+                SampleFormat::F32Le
+            )))
+        );
+        // Twice the rate, about twice the samples (the filter holds a few).
+        let frames = out.len() / 4;
+        assert!(
+            (4_700..=4_800).contains(&frames),
+            "{frames} frames from 2400 at 24 kHz"
+        );
+    }
 
     #[test]
     fn test_same_rate_passthrough() {

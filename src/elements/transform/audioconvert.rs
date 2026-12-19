@@ -6,13 +6,18 @@ use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{AudioConvert, SampleFormat};
 use crate::element::{Output, Transform};
 use crate::error::Result;
-use crate::format::Caps;
+use crate::format::{AudioFormat, Caps, MediaFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
 /// Audio format conversion element.
 ///
 /// This element converts audio samples between different formats. It's commonly
 /// used to convert integer samples to float for processing, or vice versa.
+///
+/// The input's sample format and channel count are read from each buffer's
+/// `Metadata.format` (`AudioRaw`); the constructor's are used only for a
+/// buffer that states none. The output says what it is: `AudioRaw` with the
+/// output sample format (#568).
 ///
 /// # Example
 ///
@@ -30,8 +35,9 @@ pub struct AudioConvertElement {
     output_format: SampleFormat,
     /// Number of channels
     channels: u32,
-    /// Cached converter (created on first buffer)
-    converter: Option<AudioConvert>,
+    /// Cached converter, and the (input, channels) it was built for: rebuilt
+    /// when a buffer states another.
+    converter: Option<(AudioConvert, SampleFormat, u32)>,
     /// Output buffer for conversion
     output_buffer: Vec<u8>,
     /// Element name
@@ -76,22 +82,20 @@ impl AudioConvertElement {
         self
     }
 
-    /// Initialize the converter if needed.
-    fn ensure_converter(&mut self) -> Result<()> {
-        if self.converter.is_some() {
-            return Ok(());
+    /// The converter for this input, built (or rebuilt) when the input is
+    /// not the one the cached converter was built for.
+    fn ensure_converter(&mut self, input: SampleFormat, channels: u32) -> Result<()> {
+        let current = matches!(&self.converter, Some((_, i, c)) if (*i, *c) == (input, channels));
+        if !current {
+            let converter = AudioConvert::new(input, self.output_format, channels)?;
+            tracing::info!(
+                "AudioConvert: {:?} -> {:?} ({} channels)",
+                input,
+                self.output_format,
+                channels
+            );
+            self.converter = Some((converter, input, channels));
         }
-
-        let converter = AudioConvert::new(self.input_format, self.output_format, self.channels)?;
-
-        tracing::info!(
-            "AudioConvert: {:?} -> {:?} ({} channels)",
-            self.input_format,
-            self.output_format,
-            self.channels
-        );
-
-        self.converter = Some(converter);
         Ok(())
     }
 }
@@ -115,10 +119,16 @@ impl Transform for AudioConvertElement {
             input_data.len()
         );
 
-        // Initialize converter on first buffer
-        self.ensure_converter()?;
-
-        let converter = self.converter.as_ref().unwrap();
+        // What the buffer says it is wins over what the element was told.
+        let declared = match buffer.metadata().format {
+            Some(MediaFormat::AudioRaw(audio)) => Some(audio),
+            _ => None,
+        };
+        let input = declared.map_or(self.input_format, |a| a.sample_format);
+        let channels = declared.map_or(self.channels, |a| u32::from(a.channels));
+        let output_format = self.output_format;
+        self.ensure_converter(input, channels)?;
+        let (converter, _, _) = self.converter.as_ref().expect("just built");
 
         // Calculate output size and resize buffer
         let output_size = converter.output_size(input_data.len());
@@ -134,7 +144,17 @@ impl Transform for AudioConvertElement {
         slot.data_mut()[..written].copy_from_slice(&self.output_buffer[..written]);
 
         let handle = MemoryHandle::with_len(slot, written);
-        let output = Buffer::new(handle, buffer.metadata().clone());
+        // The output's own format, not the input's: a sink that trusts the
+        // buffer played an F32 → S16 conversion as F32 (#568).
+        let mut metadata = buffer.metadata().clone();
+        if let Some(audio) = declared {
+            metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
+                audio.sample_rate,
+                audio.channels,
+                output_format,
+            )));
+        }
+        let output = Buffer::new(handle, metadata);
 
         Ok(Output::single(output))
     }
@@ -157,6 +177,46 @@ mod tests {
     use super::*;
     use crate::memory::SharedArena;
     use crate::metadata::Metadata;
+
+    /// The input is what the buffer says, and the output says what it is
+    /// (#568). The element read the format it was built with and passed the
+    /// input's `Metadata.format` on, so a sink that trusts the buffer played
+    /// an F32 → S16 conversion as F32.
+    #[test]
+    fn the_output_states_its_own_format() {
+        // Told nothing about the input: the default is S16, the buffer is F32.
+        let mut element = AudioConvertElement::new().with_output_format(SampleFormat::S16Le);
+        let samples = [0.5f32, -0.5, 1.0, -1.0];
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let arena = SharedArena::new(bytes.len(), 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..bytes.len()].copy_from_slice(&bytes);
+        let mut metadata = Metadata::from_sequence(0);
+        metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
+            44_100,
+            2,
+            SampleFormat::F32Le,
+        )));
+        let buffer = Buffer::new(MemoryHandle::with_len(slot, bytes.len()), metadata);
+
+        let out = element.transform(buffer).unwrap().into_single().unwrap();
+        assert_eq!(
+            out.metadata().format,
+            Some(MediaFormat::AudioRaw(AudioFormat::new(
+                44_100,
+                2,
+                SampleFormat::S16Le
+            )))
+        );
+        let got: Vec<i16> = out
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(got, [16384, -16384, 32767, -32768], "read as F32");
+    }
 
     #[test]
     fn test_s16_to_f32_conversion() {

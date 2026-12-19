@@ -369,6 +369,31 @@ converter cannot read is `UnsupportedPixelFormat`, and a stated format
 without dimensions is an error. Size detection is kept only for a buffer
 that states no format to an element told none.
 
+### Fixed: `audioconvert` and `audioresample` read their input from the buffer and state their output (#568)
+
+Both elements took their input format and rate from the constructor, and
+copied the input's `Metadata.format` onto their output. `PipeWireSink`
+trusts the buffer's format over its pinned one, so an `audioconvert`
+inserted to turn F32 into S16 was played as F32, and an `audioresample`
+from 44.1 to 48 kHz was played at 44.1. Each now reads the input's
+`AudioRaw` from the buffer, using the constructor values only for a buffer
+that states none, and rebuilds its converter when the input changes. The
+output is stamped with its own `AudioRaw`: the output sample format, or the
+output rate.
+
+### Fixed: the audio converters scale a sample the same way in and out (#584)
+
+`AudioConvert`, the channel mixer and the resampler read an integer sample
+as `v / 32768` and wrote it as `v * 32767`, so every conversion moved
+samples. S16LE → S16BE turned 32767 into 32766 and -32768 into -32767. One
+pair of functions now reads and writes for all three, by the same power of
+two both ways. A byte-order-only conversion and a widening one (and the way
+back) are bit-exact. -1.0 is now written as the most negative sample
+(-32768, it was -32767). A float output is no longer clamped to ±1.0, so a
+float stream past full scale keeps its peaks; that includes the resampler's
+cubic kernel (`ResampleQuality::Medium`, the default), which clamped while
+the linear one did not.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
