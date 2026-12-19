@@ -692,6 +692,22 @@ float stream past full scale keeps its peaks; that includes the resampler's
 cubic kernel (`ResampleQuality::Medium`, the default), which clamped while
 the linear one did not.
 
+### Fixed: `V4l2Src`'s dma-buf path sends the bytes the driver filled, and drops unfinished frames (#663)
+
+The dma-buf path dequeued through the `v4l` crate, which keeps what the
+driver says of a buffer to itself outside `next()`. So an exported buffer
+went out at the driver's whole `sizeimage`: an MJPG frame of 50 kB came
+with the rest of the buffer, stale bytes, as on the CPU path before #580.
+A frame the driver flagged as an error, or filled short, went on too, at
+the whole buffer's length, its unfilled rows what an earlier frame left
+there: a torn picture. `V4l2Src` now makes the `VIDIOC_DQBUF` call itself
+and keeps or drops a frame by the CPU path's rule: a compressed frame is
+sliced to `bytesused`, a raw one keeps the whole buffer its plane layout
+addresses, and an unfinished one is dropped with a warning, its buffer
+queued to the driver again. Its PTS and `sequence` now come from the
+driver too, as on the CPU path; they were the clock read at dequeue and a
+count of the source's own.
+
 ### Fixed: `V4l2Src` sends the bytes the driver filled, and drops row padding (#580)
 
 The `v4l` crate hands back the whole mapped buffer, and `V4l2Src` copied all
@@ -707,8 +723,7 @@ Taking `bytesused` at its word exposed frames the driver gave up on part-way
 (uvcvideo returns them with `nodrop=1`, its default, flagged as an error):
 a raw one is shorter than its picture, and the first converter that checks
 its input ended the run. A frame flagged as an error, or too short for its
-layout, is now dropped with a warning. The dma-buf path does not see
-`bytesused` yet (#663).
+layout, is now dropped with a warning.
 
 ### Fixed: the VA-API frame pool follows the output budget when its frames travel (#575)
 

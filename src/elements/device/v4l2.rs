@@ -253,9 +253,6 @@ pub struct V4l2Src {
     driver_queued: u32,
     /// Whether the explicit-QBUF/STREAMON path has started.
     dmabuf_streaming: bool,
-    /// Our own frame counter for dmabuf mode (the v4l crate keeps the
-    /// driver's per-buffer metadata private outside `next()`).
-    dmabuf_sequence: u64,
     /// What the downstream link negotiated (#145): dmabuf is emitted ONLY
     /// when this says `MemoryType::DmaBuf`; `None` (no negotiation ran)
     /// keeps the CPU copy path — safe by default.
@@ -434,7 +431,6 @@ impl V4l2Src {
             dmabuf_release_rx,
             driver_queued: 0,
             dmabuf_streaming: false,
-            dmabuf_sequence: 0,
             negotiated_memory: None,
             flow_state: None,
             frames_dropped: 0,
@@ -596,8 +592,9 @@ impl V4l2Src {
         }
     }
 
-    /// What the frame copy needs to know about the picture: the raw format
-    /// and the driver's layout when its rows are padded.
+    /// What the frame copy, and the rule that keeps or drops a frame on
+    /// either path, need to know about the picture: the raw format and the
+    /// driver's layout when its rows are padded.
     fn frame_shape(&self) -> FrameShape {
         let raw = crate::converters::PixelFormat::from_fourcc(&self.fourcc);
         FrameShape {
@@ -677,10 +674,9 @@ impl V4l2Src {
     /// is the true backpressure depth, and all-slots-downstream surfaces
     /// as `WouldBlock` rather than a deadlocked dequeue.
     ///
-    /// The v4l crate keeps per-buffer driver metadata private outside
-    /// `next()`, so PTS comes from CLOCK_MONOTONIC at dequeue (the same
-    /// clock V4L2 stamps with; the in-kernel queue latency is the error
-    /// bound) and `sequence` from our own counter.
+    /// The buffer comes back through [`dequeue`], with what the driver said
+    /// of it, and [`dmabuf_frame`](Self::dmabuf_frame) makes the frame of
+    /// it.
     fn produce_dmabuf(&mut self) -> Result<ProduceResult> {
         use v4l::io::traits::{CaptureStream, Stream as _};
 
@@ -709,35 +705,26 @@ impl V4l2Src {
             return Ok(ProduceResult::WouldBlock);
         }
 
-        let index = CaptureStream::dequeue(stream).map_err(DeviceError::V4l2)? as u32;
+        let (index, meta) = dequeue(stream).map_err(DeviceError::V4l2)?;
         self.driver_queued -= 1;
+        Ok(match self.dmabuf_frame(index, &meta) {
+            Some(frame) => ProduceResult::OwnBuffer(frame),
+            None => ProduceResult::WouldBlock,
+        })
+    }
 
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: plain clock_gettime into a valid timespec.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        // Casts kept for portability: the libc time types differ per target.
-        #[allow(clippy::unnecessary_cast)]
-        let now_usec = ts.tv_sec as i64 * 1_000_000 + ts.tv_nsec as i64 / 1_000;
-        let _ = self.first_timestamp_usec.compare_exchange(
-            i64::MIN,
-            now_usec,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
-        let first = self.first_timestamp_usec.load(Ordering::SeqCst);
-        let pts = ClockTime::from_nanos(((now_usec - first).max(0) as u64) * 1_000);
-
-        let mut metadata = Metadata::new().with_pts(pts);
-        metadata.sequence = self.dmabuf_sequence;
-        self.dmabuf_sequence += 1;
-        if self.frame_duration > ClockTime::ZERO {
-            metadata.duration = self.frame_duration;
-        }
-        self.stamp_geometry(&mut metadata, true);
-
+    /// The buffer a dequeued dma-buf frame leaves as, from what the driver
+    /// said of it (#663), or `None` for a frame the driver did not finish.
+    ///
+    /// The frame is timed and numbered by the driver, and kept or dropped
+    /// by [`FrameShape::filled`], as on the CPU path. A compressed frame is
+    /// the `bytesused` bytes the driver filled. A raw one is the whole
+    /// buffer: the plane layout it is stamped with says where its rows are,
+    /// and those must be addressable for every row's stride. A dropped
+    /// frame's slot goes when this returns, and its last drop sends `index`
+    /// back to be queued to the driver again on the next `produce`.
+    fn dmabuf_frame(&mut self, index: u32, meta: &v4l::buffer::Metadata) -> Option<Buffer> {
+        let shape = self.frame_shape();
         let slot = std::sync::Arc::new(DmaBufSlot::with_release(
             std::sync::Arc::clone(&self.dmabuf_segments[index as usize]),
             index,
@@ -748,11 +735,83 @@ impl V4l2Src {
                 }
             }),
         ));
-        Ok(ProduceResult::OwnBuffer(Buffer::new(
-            MemoryHandle::from_dmabuf(slot),
-            metadata,
-        )))
+        // Every frame dequeued is timed, whether or not it is kept: the
+        // first one sets the origin the rest are measured from.
+        let pts = Self::calculate_pts(&self.first_timestamp_usec, &meta.timestamp);
+
+        let memory = match shape.filled(slot.segment().size(), meta) {
+            Filled::Frame(_) if shape.raw.is_some() => MemoryHandle::from_dmabuf(slot),
+            Filled::Frame(len) => MemoryHandle::from_dmabuf_with_len(slot, 0, len),
+            Filled::Unfinished { len, flagged } => {
+                self.count_unfinished(len, flagged);
+                return None;
+            }
+        };
+
+        let mut metadata = Metadata::new().with_pts(pts);
+        metadata.sequence = u64::from(meta.sequence);
+        if self.frame_duration > ClockTime::ZERO {
+            metadata.duration = self.frame_duration;
+        }
+        self.stamp_geometry(&mut metadata, true);
+        Some(Buffer::new(memory, metadata))
     }
+
+    /// Count a frame the driver did not finish (#580), and say so on the
+    /// first, the second, the fourth and so on.
+    fn count_unfinished(&mut self, len: usize, flagged: bool) {
+        self.frames_dropped_incomplete += 1;
+        if self.frames_dropped_incomplete.is_power_of_two() {
+            tracing::warn!(
+                "v4l2src: dropping a frame the driver did not finish ({} bytes{}; {} so far)",
+                len,
+                if flagged { ", flagged as an error" } else { "" },
+                self.frames_dropped_incomplete
+            );
+        }
+    }
+}
+
+/// Take a filled buffer back from the driver (`VIDIOC_DQBUF`), with what
+/// the driver said of it: the bytes it filled, its flags, when the frame
+/// was captured and its number.
+///
+/// `CaptureStream::dequeue` makes the same call but keeps all that to
+/// itself: only `next()` hands it out, and `next()` first queues the
+/// previous buffer again, which on the dma-buf path may still be
+/// downstream. Waits for a buffer as the crate does, with no timeout.
+fn dequeue(stream: &MmapStream<'_>) -> std::io::Result<(u32, v4l::buffer::Metadata)> {
+    use v4l::v4l_sys::v4l2_buffer;
+
+    let handle = stream.handle();
+    // The fd is non-blocking: wait until the driver has a buffer to give.
+    handle.poll(libc::POLLIN, -1)?;
+    let mut buf = v4l2_buffer {
+        type_: Type::VideoCapture as u32,
+        memory: v4l::Memory::Mmap as u32,
+        // SAFETY: a plain C struct, for which all zeroes is a valid value
+        // (the crate's own dequeue starts from the same).
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: VIDIOC_DQBUF takes a `v4l2_buffer`, which `buf` is, and it
+    // outlives the call; the fd is the device's, open while the stream is.
+    unsafe {
+        v4l::v4l2::ioctl(
+            handle.fd(),
+            v4l::v4l2::vidioc::VIDIOC_DQBUF,
+            (&mut buf as *mut v4l2_buffer).cast(),
+        )?;
+    }
+    Ok((
+        buf.index,
+        v4l::buffer::Metadata {
+            bytesused: buf.bytesused,
+            flags: buf.flags.into(),
+            field: buf.field,
+            timestamp: buf.timestamp.into(),
+            sequence: buf.sequence,
+        },
+    ))
 }
 
 impl Drop for V4l2Src {
@@ -826,37 +885,24 @@ impl Source for V4l2Src {
             .as_mut()
             .ok_or_else(|| DeviceError::NotFound("device closed".to_string()))?;
 
-        // Capture a frame. The mapping is the driver's whole buffer; the
-        // frame is its first `bytesused` bytes (#580: an MJPG frame of 50 kB
-        // left as the whole `sizeimage`, the rest stale bytes).
-        let (buffer, meta) = stream.next().map_err(DeviceError::V4l2)?;
-        let buffer = frame_bytes(buffer, meta.bytesused);
-        let len = shape.len(buffer.len());
-
-        let timestamp = meta.timestamp;
+        // Capture a frame. The mapping is the driver's whole buffer, and
+        // what the driver said of it decides how much of it is the frame.
+        let (mapping, meta) = stream.next().map_err(DeviceError::V4l2)?;
         let sequence = meta.sequence;
         // Every frame dequeued is timed, whether or not it finds a slot:
         // the first one sets the origin the rest are measured from.
-        let pts = Self::calculate_pts(&self.first_timestamp_usec, &timestamp);
+        let pts = Self::calculate_pts(&self.first_timestamp_usec, &meta.timestamp);
 
         // A frame the driver flags as bad, or one too short for its picture,
         // is dropped (#580, before review): the next is a whole one.
-        if meta.flags.contains(v4l::buffer::Flags::ERROR) || !shape.complete(buffer.len()) {
-            self.frames_dropped_incomplete += 1;
-            if self.frames_dropped_incomplete.is_power_of_two() {
-                tracing::warn!(
-                    "v4l2src: dropping a frame the driver did not finish ({} bytes{}; {} so far)",
-                    buffer.len(),
-                    if meta.flags.contains(v4l::buffer::Flags::ERROR) {
-                        ", flagged as an error"
-                    } else {
-                        ""
-                    },
-                    self.frames_dropped_incomplete
-                );
+        let buffer = match shape.filled(mapping.len(), meta) {
+            Filled::Frame(len) => &mapping[..len],
+            Filled::Unfinished { len, flagged } => {
+                self.count_unfinished(len, flagged);
+                return Ok(ProduceResult::WouldBlock);
             }
-            return Ok(ProduceResult::WouldBlock);
-        }
+        };
+        let len = shape.len(buffer.len());
 
         // One copy: from the driver's mapping into the memory the frame
         // leaves in (#381). The mapping goes back to the driver on the next
@@ -1055,16 +1101,6 @@ impl V4l2Src {
     }
 }
 
-/// The frame in a dequeued mapping: its first `bytesused` bytes. Zero, which
-/// some drivers report, means the driver did not say, and the whole mapping
-/// is the frame.
-fn frame_bytes(mapping: &[u8], bytesused: u32) -> &[u8] {
-    match bytesused as usize {
-        0 => mapping,
-        used => &mapping[..used.min(mapping.len())],
-    }
-}
-
 /// The layout the driver wrote a raw frame in, when its rows are padded
 /// (`bytesperline` past the packed row); `None` when it is packed or the
 /// driver gave no stride.
@@ -1097,6 +1133,12 @@ fn driver_layout(
             },
         ]),
         PixelFormat::I420 => {
+            // Half the luma pitch, as V4L2 defines it. An odd luma pitch is
+            // one V4L2 leaves undefined (drivers align it far past that),
+            // and half of it, rounded down, still holds a chroma row:
+            // `stride` is past the packed row, so its half is at least half
+            // the width rounded up (review 1063, #663). Taking an odd pitch
+            // as packed instead would shear the picture again.
             let chroma = stride / 2;
             let chroma_rows = rows.div_ceil(2);
             PlaneLayout::from_planes(&[
@@ -1134,7 +1176,39 @@ struct FrameShape {
     height: u32,
 }
 
+/// What a dequeued buffer holds, by what the driver said of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filled {
+    /// A whole frame: the first this many bytes of the buffer.
+    Frame(usize),
+    /// A frame the driver did not finish: flagged as an error, or filled
+    /// short of its picture. `len` is what it did fill.
+    Unfinished { len: usize, flagged: bool },
+}
+
 impl FrameShape {
+    /// What a dequeued buffer of `mapping` bytes holds: the one rule both
+    /// paths keep or drop a frame by, the copy and the dma-buf (#663).
+    ///
+    /// The frame is the buffer's first `bytesused` bytes (#580: an MJPG
+    /// frame of 50 kB left as the whole `sizeimage`, the rest stale bytes).
+    /// Zero, which some drivers report, means the driver did not say, and
+    /// the whole buffer is the frame. One the driver flagged as an error,
+    /// or too short for its picture ([`complete`](Self::complete)), is
+    /// unfinished.
+    fn filled(&self, mapping: usize, meta: &v4l::buffer::Metadata) -> Filled {
+        let len = match meta.bytesused as usize {
+            0 => mapping,
+            used => used.min(mapping),
+        };
+        let flagged = meta.flags.contains(v4l::buffer::Flags::ERROR);
+        if flagged || !self.complete(len) {
+            Filled::Unfinished { len, flagged }
+        } else {
+            Filled::Frame(len)
+        }
+    }
+
     /// Whether `frame` bytes hold a whole picture. A raw frame shorter than
     /// its layout is one the driver gave up on part-way (uvcvideo hands
     /// those back with `nodrop=1`, its default); sent on, it ended the run
@@ -1189,10 +1263,21 @@ mod tests {
     /// and the rest is what an earlier frame left there.
     #[test]
     fn the_frame_is_what_the_driver_filled() {
-        let mapping = vec![0xAAu8; 600_000];
-        assert_eq!(frame_bytes(&mapping, 50_000).len(), 50_000);
-        assert_eq!(frame_bytes(&mapping, 0).len(), 600_000, "0: not said");
-        assert_eq!(frame_bytes(&mapping, 700_000).len(), 600_000, "clamped");
+        let mjpg = FrameShape {
+            raw: None,
+            padded: None,
+            width: 640,
+            height: 480,
+        };
+        let filled = |bytesused| {
+            mjpg.filled(
+                600_000,
+                &dequeued(bytesused, v4l::buffer::Flags::empty(), 0, 0),
+            )
+        };
+        assert_eq!(filled(50_000), Filled::Frame(50_000));
+        assert_eq!(filled(0), Filled::Frame(600_000), "0: not said");
+        assert_eq!(filled(700_000), Filled::Frame(600_000), "clamped");
     }
 
     /// A frame the driver flagged, or filled short of its layout, is
@@ -1209,6 +1294,27 @@ mod tests {
         let yuyv = shape(Some(PixelFormat::Yuyv));
         assert!(yuyv.complete(640 * 480 * 2));
         assert!(!yuyv.complete(400_000), "short of 614400");
+        // What the driver said: short, or flagged however full.
+        let full = 640 * 480 * 2;
+        let filled = |bytesused, flags| yuyv.filled(full, &dequeued(bytesused, flags, 0, 0));
+        assert_eq!(
+            filled(400_000, v4l::buffer::Flags::empty()),
+            Filled::Unfinished {
+                len: 400_000,
+                flagged: false
+            }
+        );
+        assert_eq!(
+            filled(full as u32, v4l::buffer::Flags::ERROR),
+            Filled::Unfinished {
+                len: full,
+                flagged: true
+            }
+        );
+        assert_eq!(
+            filled(full as u32, v4l::buffer::Flags::empty()),
+            Filled::Frame(full)
+        );
         // A compressed frame is as long as the driver says.
         assert!(shape(None).complete(50_000));
         // Padded: the layout's own length.
@@ -1292,6 +1398,164 @@ mod tests {
         assert!(driver_layout(PixelFormat::Yuyv, 6, 2, 0).is_none());
     }
 
+    /// A source with no device behind it, over two memfd stand-ins for the
+    /// buffers a driver exports: the dma-buf path from the dequeue on,
+    /// without a camera (#663).
+    fn dmabuf_src(
+        fourcc: &[u8; 4],
+        width: u32,
+        height: u32,
+        stride: u32,
+        mapping: usize,
+    ) -> V4l2Src {
+        let dmabuf_segments = (0..2)
+            .map(|_| {
+                let fd = rustix::fs::memfd_create("v4l2src-test", rustix::fs::MemfdFlags::CLOEXEC)
+                    .expect("memfd");
+                rustix::fs::ftruncate(&fd, mapping as u64).expect("size the memfd");
+                std::sync::Arc::new(DmaBufSegment::from_fd(fd, mapping).expect("map it"))
+            })
+            .collect();
+        let (dmabuf_release_tx, dmabuf_release_rx) = std::sync::mpsc::channel();
+        V4l2Src {
+            device: None,
+            stream: None,
+            path: PathBuf::from("/dev/video-test"),
+            width,
+            height,
+            fourcc: *fourcc,
+            supported_formats: Vec::new(),
+            framerate: Some((30, 1)),
+            frame_duration: ClockTime::from_nanos(33_333_333),
+            driver_buffer_size: Some(mapping),
+            stride,
+            output: OutputArena::new(defaults::VIDEO_CAPTURE_SLOT_COUNT),
+            dmabuf_export: true,
+            dmabuf_segments,
+            dmabuf_release_tx,
+            dmabuf_release_rx,
+            driver_queued: 0,
+            dmabuf_streaming: true,
+            negotiated_memory: Some(MemoryType::DmaBuf),
+            flow_state: None,
+            frames_dropped: 0,
+            first_timestamp_usec: AtomicI64::new(i64::MIN),
+            frames_dropped_incomplete: 0,
+        }
+    }
+
+    /// What a driver says of a buffer it hands back: `usec` into its
+    /// hundredth second.
+    fn dequeued(
+        bytesused: u32,
+        flags: v4l::buffer::Flags,
+        usec: i64,
+        sequence: u32,
+    ) -> v4l::buffer::Metadata {
+        v4l::buffer::Metadata {
+            bytesused,
+            flags,
+            timestamp: v4l::timestamp::Timestamp::new(100, usec),
+            sequence,
+            ..Default::default()
+        }
+    }
+
+    /// A compressed frame on the dma-buf path is the part of the exported
+    /// buffer the driver filled (#663). An MJPG frame of 50 kB went out as
+    /// the driver's whole `sizeimage`, the rest stale bytes: what #580 fixed
+    /// on the CPU path.
+    #[test]
+    fn a_compressed_dmabuf_frame_is_what_the_driver_filled() {
+        use v4l::buffer::Flags;
+        let mut src = dmabuf_src(b"MJPG", 640, 480, 0, 600_000);
+
+        let frame = src
+            .dmabuf_frame(0, &dequeued(50_000, Flags::empty(), 0, 0))
+            .expect("a whole frame");
+        assert_eq!(frame.memory_type(), MemoryType::DmaBuf);
+        assert_eq!(frame.len(), 50_000);
+
+        // Zero: the driver did not say, and the frame is the whole buffer.
+        let frame = src
+            .dmabuf_frame(1, &dequeued(0, Flags::empty(), 33_333, 1))
+            .expect("a whole frame");
+        assert_eq!(frame.len(), 600_000, "0: not said");
+    }
+
+    /// A frame the driver did not finish is dropped on the dma-buf path, as
+    /// on the CPU path since #580, and its buffer goes back to the driver
+    /// (#663). It was sent on at the whole buffer's length, its unfilled
+    /// rows what an earlier frame left there: a torn picture. Dropped
+    /// without going back, it would leave the driver's rotation for good,
+    /// and capture would stall.
+    #[test]
+    fn an_unfinished_dmabuf_frame_goes_back_to_the_driver() {
+        use crate::converters::PixelFormat;
+        use v4l::buffer::Flags;
+        let full = 640 * 480 * 2;
+        let mut src = dmabuf_src(b"YUYV", 640, 480, 1280, full);
+
+        // Filled short of its picture.
+        let short = src.dmabuf_frame(1, &dequeued(400_000, Flags::empty(), 0, 0));
+        assert!(short.is_none(), "a short frame is dropped");
+        assert_eq!(src.dmabuf_release_rx.try_recv(), Ok(1), "and queued again");
+        // Full, but flagged as an error.
+        let flagged = src.dmabuf_frame(0, &dequeued(full as u32, Flags::ERROR, 33_333, 1));
+        assert!(flagged.is_none(), "a flagged frame is dropped");
+        assert_eq!(src.dmabuf_release_rx.try_recv(), Ok(0), "and queued again");
+        assert_eq!(src.frames_dropped_incomplete, 2);
+
+        // A whole raw frame leaves as the whole buffer: its planes say where
+        // its rows are, and they are addressable for every row's stride.
+        let frame = src
+            .dmabuf_frame(1, &dequeued(full as u32, Flags::empty(), 66_666, 2))
+            .expect("a whole frame");
+        assert_eq!(frame.len(), full);
+        assert_eq!(frame.metadata().video_dims(), Some((640, 480)));
+        assert!(src.dmabuf_release_rx.try_recv().is_err(), "held downstream");
+        drop(frame);
+        assert_eq!(src.dmabuf_release_rx.try_recv(), Ok(1), "released");
+
+        // Padded rows: whole at its layout's length, which is what decides.
+        let layout = driver_layout(PixelFormat::Nv12, 6, 4, 16).unwrap();
+        let mapping = layout.full_span_len(PixelFormat::Nv12, 6, 4);
+        let mut src = dmabuf_src(b"NV12", 6, 4, 16, mapping);
+        let frame = src
+            .dmabuf_frame(0, &dequeued(64 + 16 + 6, Flags::empty(), 0, 0))
+            .expect("whole at its layout's length");
+        assert_eq!(frame.len(), mapping);
+        assert_eq!(frame.metadata().plane_layout(), Some(layout));
+        assert!(
+            src.dmabuf_frame(1, &dequeued(64 + 6, Flags::empty(), 33_333, 1))
+                .is_none(),
+            "short of its layout"
+        );
+    }
+
+    /// A frame on the dma-buf path is timed and numbered by the driver, as
+    /// on the CPU path (#663). The `v4l` crate's dequeue kept that to
+    /// itself, so the time was read off the clock when the frame was
+    /// dequeued, and the number counted by the source.
+    #[test]
+    fn a_dmabuf_frame_is_timed_by_the_driver() {
+        use v4l::buffer::Flags;
+        let mut src = dmabuf_src(b"MJPG", 640, 480, 0, 600_000);
+
+        let first = src
+            .dmabuf_frame(0, &dequeued(50_000, Flags::empty(), 0, 41))
+            .expect("a whole frame");
+        let second = src
+            .dmabuf_frame(1, &dequeued(50_000, Flags::empty(), 33_333, 42))
+            .expect("a whole frame");
+        assert_eq!(
+            (first.metadata().sequence, second.metadata().sequence),
+            (41, 42)
+        );
+        assert_eq!(first.metadata().pts, ClockTime::ZERO);
+        assert_eq!(second.metadata().pts, ClockTime::from_nanos(33_333_000));
+    }
+
     /// The arena must be sized from the driver's sizeimage, not the
     /// per-fourcc estimate — a 640x480 MJPG frame can exceed width*height
     /// (observed: 614989 bytes vs a 307200 estimate), which used to panic
@@ -1309,6 +1573,43 @@ mod tests {
         // sizeimage is a byte bound for the negotiated frame; it can never be
         // smaller than the old MJPG estimate that caused the overflow.
         assert!(driver >= (src.width * src.height) as usize);
+    }
+
+    /// On a camera, a dma-buf MJPG frame is the JPEG the driver filled, not
+    /// its whole buffer (#663), and the buffers keep going round as each
+    /// frame is let go: what the device-free tests above cannot reach, the
+    /// dequeue itself.
+    #[test]
+    #[ignore = "needs a V4L2 capture device"]
+    fn a_dmabuf_mjpg_frame_is_the_jpeg_on_a_camera() {
+        let devices = enumerate_devices().expect("enumerate");
+        let dev = devices.first().expect("no V4L2 capture device present");
+        let config = V4l2Config {
+            fourcc: Some("MJPG".to_string()),
+            dmabuf_export: true,
+            ..V4l2Config::default()
+        };
+        let buffers = config.buffer_count as usize;
+        let mut src = V4l2Src::with_config(dev.path.to_str().unwrap(), config).expect("open");
+        assert_eq!(&src.fourcc, b"MJPG", "the camera has no MJPG");
+        src.set_negotiated_memory(MemoryType::DmaBuf);
+        let size = src
+            .driver_buffer_size
+            .expect("driver reported no sizeimage");
+
+        let mut frames = 0;
+        for _ in 0..200 {
+            if let ProduceResult::OwnBuffer(frame) = src.produce_dmabuf().expect("produce") {
+                let jpeg = frame.as_bytes();
+                assert!(jpeg.len() < size, "{} of {size} bytes", jpeg.len());
+                assert_eq!(jpeg[..2], [0xFF, 0xD8], "starts at the JPEG's SOI");
+                frames += 1;
+                if frames == 3 * buffers {
+                    break;
+                }
+            }
+        }
+        assert_eq!(frames, 3 * buffers, "the buffers went round");
     }
 
     #[test]
