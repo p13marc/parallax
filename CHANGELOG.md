@@ -709,6 +709,17 @@ now reads as empty.
   key replaced the first, which was never emitted. Each key now has a queue,
   and items with one key pair in the order they arrived (#546).
 
+### Fixed: `libcamerasrc` counts a frame dropped for a full arena apart from backpressure (#631)
+
+Since #558, `LibCameraSrc` added without memory to write into copies each
+frame into an arena of its own, and drops the frame when no slot is free.
+It counted that drop in `frames_dropped()`, beside frames dropped because
+downstream was busy, and logged nothing, so a budget too small for what
+downstream holds looked like a slow consumer. The new
+`frames_dropped_arena_full()` counts those drops, a warning is logged at the
+1st, 2nd, 4th, 8th… of them, and `frames_dropped()` counts backpressure drops
+only, as its documentation says.
+
 ### Fixed: `fdsrc` and `libcamerasrc` no longer panic as the factory adds them (#558)
 
 Both sources wrote into memory the pipeline hands a source added with an

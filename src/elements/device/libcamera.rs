@@ -330,9 +330,11 @@ pub struct LibCameraSrc {
     first_timestamp_ns: AtomicI64,
     /// Flow state handle for downstream backpressure monitoring.
     flow_state: Option<FlowStateHandle>,
-    /// Frames dropped due to backpressure, or because the source's own arena
-    /// was full.
+    /// Frames dropped due to backpressure.
     frames_dropped: u64,
+    /// Frames dropped because the source's own arena had no free slot
+    /// (#631): its output budget is too small for what downstream holds.
+    frames_dropped_arena_full: u64,
     /// Where a frame goes when the source was added without memory to write
     /// into (#558).
     output: OutputArena,
@@ -436,6 +438,7 @@ impl LibCameraSrc {
             first_timestamp_ns: AtomicI64::new(i64::MIN),
             flow_state: None,
             frames_dropped: 0,
+            frames_dropped_arena_full: 0,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT).grow_to_fit(),
         })
     }
@@ -733,6 +736,18 @@ impl LibCameraSrc {
     pub fn frames_dropped(&self) -> u64 {
         self.frames_dropped
     }
+
+    /// Get the number of frames dropped because the source's own arena had
+    /// no free slot.
+    ///
+    /// That arena holds a frame when the source was added without memory to
+    /// write into, and it is sized by the executor's output budget. A count
+    /// here, rather than in [`frames_dropped`](Self::frames_dropped), says
+    /// the budget is too small for what downstream holds, not that the
+    /// consumer is slow.
+    pub fn frames_dropped_arena_full(&self) -> u64 {
+        self.frames_dropped_arena_full
+    }
 }
 
 impl Drop for LibCameraSrc {
@@ -787,8 +802,16 @@ impl AsyncSource for LibCameraSrc {
                 }
                 let Some(mut slot) = self.output.try_acquire(len, "libcamerasrc")? else {
                     // A live source: a frame with nowhere to go is dropped,
-                    // as one is under backpressure above.
-                    self.frames_dropped += 1;
+                    // as one is under backpressure above, but counted apart
+                    // (#631): this one says the budget is too small.
+                    self.frames_dropped_arena_full += 1;
+                    if self.frames_dropped_arena_full.is_power_of_two() {
+                        tracing::warn!(
+                            "libcamerasrc: dropping a frame, the source's own arena is full \
+                             ({len} bytes; {} so far)",
+                            self.frames_dropped_arena_full
+                        );
+                    }
                     return Ok(ProduceResult::WouldBlock);
                 };
                 slot.data_mut()[..len].copy_from_slice(&frame.data);
@@ -882,6 +905,100 @@ mod tests {
         assert_eq!(reduce_fraction(1_000_000, 50_000), (20, 1));
         assert_eq!(reduce_fraction(1_000_000, 66666), (500_000, 33333));
         assert_eq!(reduce_fraction(30, 0), (1, 0)); // gcd(30, 0) = 30; no panic
+    }
+
+    /// A source with no camera behind it: its frames come from the returned
+    /// sender, as the capture thread would send them. Nothing is opened.
+    fn without_camera() -> (LibCameraSrc, tokio_mpsc::Sender<CapturedFrame>) {
+        let (frame_tx, frame_rx) = tokio_mpsc::channel(4);
+        let (shutdown_tx, _) = std_mpsc::sync_channel(1);
+        let src = LibCameraSrc {
+            receiver: frame_rx,
+            shutdown: shutdown_tx,
+            thread: None,
+            config: LibCameraConfig::default(),
+            negotiated: NegotiatedInfo {
+                width: 8,
+                height: 8,
+                frame_size: 64,
+                frame_duration_us: None,
+            },
+            framerate: None,
+            frame_duration: ClockTime::ZERO,
+            camera_id: "test".to_string(),
+            first_timestamp_ns: AtomicI64::new(i64::MIN),
+            flow_state: None,
+            frames_dropped: 0,
+            frames_dropped_arena_full: 0,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT).grow_to_fit(),
+        };
+        (src, frame_tx)
+    }
+
+    fn frame(sequence: u64) -> CapturedFrame {
+        CapturedFrame {
+            data: vec![7; 64],
+            timestamp_ns: 1_000_000 * sequence as i64,
+            sequence,
+        }
+    }
+
+    /// A frame dropped because the source's own arena is full is counted
+    /// apart from one dropped under backpressure (#631): the first says the
+    /// budget is too small, the second that the consumer is slow.
+    #[tokio::test]
+    async fn libcamera_counts_an_arena_full_drop_apart_from_backpressure() {
+        let (mut src, frames) = without_camera();
+        // One slot, as an executor budget of one buffer sizes it.
+        src.set_output_budget(OutputBudget::new(1, 0));
+        let flow = crate::pipeline::flow::new_flow_state();
+        src.set_flow_state(flow.clone());
+        for sequence in 0..3 {
+            frames.send(frame(sequence)).await.unwrap();
+        }
+
+        // Downstream is busy: the frame is dropped under backpressure.
+        flow.set_signal(crate::pipeline::flow::FlowSignal::Busy);
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx).await.unwrap(),
+            ProduceResult::WouldBlock
+        ));
+        assert_eq!(src.frames_dropped(), 1);
+
+        // Downstream is ready again; the next frame takes the one slot, and
+        // is held, as a consumer holds it.
+        flow.set_signal(crate::pipeline::flow::FlowSignal::Ready);
+        let mut ctx = ProduceContext::without_buffer();
+        let held = match src.produce(&mut ctx).await.unwrap() {
+            ProduceResult::OwnBuffer(buffer) => buffer,
+            _ => panic!("expected the frame in the source's own arena"),
+        };
+
+        // The third has nowhere to go: dropped, but not as backpressure.
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx).await.unwrap(),
+            ProduceResult::WouldBlock
+        ));
+        assert_eq!(
+            src.frames_dropped(),
+            1,
+            "an arena-full drop is not backpressure"
+        );
+        assert_eq!(flow.frames_dropped(), 1, "nor a drop on the link");
+        assert_eq!(src.frames_dropped_arena_full(), 1);
+
+        // Once the consumer lets go, frames flow again.
+        drop(held);
+        frames.send(frame(3)).await.unwrap();
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx).await.unwrap(),
+            ProduceResult::OwnBuffer(_)
+        ));
+        assert_eq!(src.frames_dropped(), 1);
+        assert_eq!(src.frames_dropped_arena_full(), 1);
     }
 
     /// Resolve the hardware-test camera id from `PARALLAX_LIBCAMERA_TEST_DEVICE`
