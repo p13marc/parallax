@@ -23,6 +23,27 @@ pub(crate) mod dmabuf_import;
 #[cfg(feature = "display-gpu")]
 pub(crate) mod wgpu_backend;
 
+/// Refuse a frame the upload paths cannot read as rows (#577).
+///
+/// A dma-buf whose modifier is not linear (a VA-API frame is Y-tiled) is
+/// readable through [`Buffer::as_bytes`], but its bytes are tiles, not a
+/// picture: only an import told the modifier can draw it. When import is
+/// unavailable or has failed, uploading it showed garbage. `memorycopy`
+/// refuses such a frame for the same reason.
+pub(crate) fn uploadable(frame: &DisplayFrame) -> Result<()> {
+    if let Some(slot) = frame.data.memory().dmabuf_slot()
+        && !slot.is_linear()
+    {
+        return Err(Error::Element(format!(
+            "autovideosink: cannot upload a dma-buf with modifier {:#x} — it is not laid \
+             out as rows, and only an import that knows the modifier can draw it (import \
+             is unavailable here, or it failed)",
+            slot.modifier()
+        )));
+    }
+    Ok(())
+}
+
 /// Frame data sent to the display thread.
 ///
 /// Carries the pipeline `Buffer` itself — a clone is three atomic
@@ -220,6 +241,7 @@ impl CpuBackend {
     /// only catches a frame whose buffer ends tight against its last row.
     fn convert_yuv(&mut self, frame: &DisplayFrame) -> Result<()> {
         use crate::converters::{PixelFormat, VideoConvert};
+        uploadable(frame)?;
         if !self.warned_yuv {
             self.warned_yuv = true;
             tracing::warn!(
@@ -295,6 +317,7 @@ impl RenderBackend for CpuBackend {
         let src: &[u8] = match frame.format {
             PixelFormat::Bgra | PixelFormat::Rgba => {
                 debug_assert!(frame.layout.is_none(), "no strided RGB producers exist");
+                uploadable(frame)?;
                 frame.data.as_bytes()
             }
             _ => &self.scratch,
@@ -443,6 +466,51 @@ fn blit_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame in a dma-buf with `modifier`, or the slot's default (as a
+    /// V4L2 export is built) for `None`.
+    fn dmabuf_frame(modifier: Option<u64>) -> DisplayFrame {
+        let (w, h) = (64u32, 32u32);
+        let len = (w * h * 3 / 2) as usize;
+        let fd = rustix::fs::memfd_create("tiled", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::fs::ftruncate(&fd, len as u64).unwrap();
+        let segment = crate::memory::DmaBufSegment::from_fd(fd, len).unwrap();
+        let slot = crate::memory::DmaBufSlot::new(segment);
+        let slot = match modifier {
+            Some(modifier) => slot.with_modifier(modifier),
+            None => slot,
+        };
+        DisplayFrame {
+            generation: 0,
+            data: Buffer::new(
+                crate::buffer::MemoryHandle::from_dmabuf(std::sync::Arc::new(slot)),
+                crate::metadata::Metadata::new(),
+            ),
+            width: w,
+            height: h,
+            format: PixelFormat::Nv12,
+            layout: None,
+            color: None,
+            display: None,
+        }
+    }
+
+    /// A tiled dma-buf is refused by the upload paths, not drawn as rows
+    /// (#577); a linear one is uploaded as before, and so is one whose
+    /// producer stated no modifier (review 1067): a slot is linear unless
+    /// told otherwise.
+    #[test]
+    fn a_tiled_dma_buf_is_not_uploaded_as_rows() {
+        let tiled = dmabuf_frame(Some(crate::memory::I915_FORMAT_MOD_Y_TILED));
+        let err = uploadable(&tiled).expect_err("tiled");
+        assert!(err.to_string().contains("modifier"), "{err}");
+        assert!(uploadable(&dmabuf_frame(Some(crate::memory::DRM_FORMAT_MOD_LINEAR))).is_ok());
+        assert!(
+            uploadable(&dmabuf_frame(None)).is_ok(),
+            "no modifier stated"
+        );
+        assert!(uploadable(&white_frame(4, 4)).is_ok(), "arena memory");
+    }
 
     /// An arena-backed frame of `w`x`h` with every byte `fill`, for blits.
     fn filled_frame(w: u32, h: u32, fill: u8, format: PixelFormat) -> DisplayFrame {

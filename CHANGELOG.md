@@ -24,6 +24,14 @@ track's position at that time names, so one landing covers every track. A
 file whose cues name only other tracks now seeks without an index, as a
 cue-less file does.
 
+### Fixed: `AutoVideoSink` refuses to upload a tiled dma-buf (#577)
+
+When importing a dma-buf failed, the GPU backend fell back to uploading,
+and the CPU backend always uploads. Both read the frame's bytes as rows
+without checking its modifier, so a VA-API frame (Y-tiled) was shown as
+garbage. A dma-buf whose modifier is not linear is now an error on the
+upload paths, naming the modifier, as `memorycopy` already refuses one.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented

@@ -615,6 +615,7 @@ impl WgpuBackend {
     /// any repack. `Queue::write_texture` has no row-alignment
     /// requirement.
     fn upload(&self, frame: &DisplayFrame) -> Result<()> {
+        super::uploadable(frame)?;
         let textures = self.textures.as_ref().expect("ensure_textures ran");
         let data = frame.data.as_bytes();
 

@@ -1043,6 +1043,9 @@ fn run_display_loop(
         cursor: (f64, f64),
         /// Frames stamped below this were retired by a flushing seek.
         display_generation: Arc<AtomicU64>,
+        /// Renders failed in a row, for a warning that does not repeat
+        /// every frame.
+        render_failures: u64,
     }
 
     impl VideoApp {
@@ -1242,10 +1245,24 @@ fn run_display_loop(
             };
 
             let size = window.inner_size();
-            if let Err(e) = backend.render(frame, (size.width, size.height)) {
+            match backend.render(frame, (size.width, size.height)) {
+                Ok(()) => self.render_failures = 0,
                 // One frame failing to present is a glitch, not a teardown;
                 // persistent failure shows up as a black window plus logs.
-                tracing::warn!("autovideosink: {} render failed: {e}", backend.name());
+                // A frame that cannot be drawn at all (a tiled dma-buf
+                // once import is off, #577) fails every frame, so the run
+                // is said at powers of two rather than sixty times a
+                // second (review 1068).
+                Err(e) => {
+                    self.render_failures += 1;
+                    if self.render_failures.is_power_of_two() {
+                        tracing::warn!(
+                            "autovideosink: {} render failed ({} in a row): {e}",
+                            backend.name(),
+                            self.render_failures
+                        );
+                    }
+                }
             }
         }
     }
@@ -1275,6 +1292,7 @@ fn run_display_loop(
         is_fullscreen: false,
         cursor: (0.0, 0.0),
         display_generation,
+        render_failures: 0,
     };
 
     event_loop
