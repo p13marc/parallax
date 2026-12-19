@@ -374,6 +374,29 @@ predecessor (it is queued at the pad's furthest point, zero before
 anything was stated), and the first target is the first buffer's queued
 time, so a mux whose inputs never state a time still starts.
 
+### Fixed: `DashSink` says where its timeline starts, writes equal segments as one line, and logs a file it cannot delete (#669, #680)
+
+`DashSink` wrote each segment's `S@t` from the fragment's own timestamp,
+but no `presentationTimeOffset`, so presentation time zero was timestamp
+zero. A stream whose first timestamp was 3600 s (a TS remux that does not
+rebase, a recording begun after a seek) listed every segment after a
+static presentation had ended, and a live one an hour after its
+`availabilityStartTime`. The `SegmentTemplate` now states
+`presentationTimeOffset`, the first segment's start (`0` for a stream that
+starts at zero), and a live window that slides past that segment keeps it.
+
+A static manifest lists every segment and is written again at every cut,
+and it wrote one `S` per segment: 21,600 lines a Representation for a day
+of four-second segments. Segments of one length, back to back, are now one
+`S` with a repeat count (`r`). A segment of another length, or one that
+does not start where the run ends, starts a new `S` with its own `t`.
+
+A live stream that ended before its first segment wrote
+`timeShiftBufferDepth="PT-0.000S"`; the attribute is left out now. A
+segment file that could not be deleted when it left the live window was
+passed over in silence; it is logged now (`warn!`), unless it was already
+gone.
+
 ### Fixed: `DashSink` numbers a slid window from its first segment, and a static manifest keeps every segment (#553)
 
 `DashSink` wrote `startNumber="1"` whatever it listed. Once a live window

@@ -210,6 +210,17 @@ impl DashRepresentation {
 /// - `manifest.mpd` - MPD manifest
 /// - `init.mp4` - Initialization segment (codec parameters)
 /// - `chunk_XXXXXX.m4s` - Media segments
+///
+/// # Timeline
+///
+/// The manifest's `SegmentTimeline` counts the stream's own timestamps in
+/// nanoseconds, so like the fragments' `tfdt` (in each track's timescale)
+/// it starts where the stream does, not at zero, and its
+/// `presentationTimeOffset` is the first segment's start: presentation
+/// time zero is where the stream began, whatever its first timestamp was.
+/// Equal segments back to back are one `S` with a repeat count (`r`), so a
+/// regular stream's manifest stays one line a Representation however long
+/// it runs (#669).
 pub struct DashSink {
     /// Configuration.
     config: DashConfig,
@@ -242,6 +253,29 @@ pub struct DashSink {
     availability_start_time: Option<String>,
     /// Total duration for VOD.
     total_duration: f64,
+    /// Where the first segment starts on the stream's timeline, in
+    /// nanoseconds: presentation time zero, the manifest's
+    /// `presentationTimeOffset` (#669). Kept apart from `segments` because
+    /// a live window slides past that segment, and the offset must not
+    /// move with it.
+    timeline_origin: Option<i64>,
+}
+
+/// One `S` of a `SegmentTimeline`: `repeat + 1` segments of `duration`
+/// nanoseconds each, back to back from `start` (#669).
+#[derive(Debug, Clone, Copy)]
+struct TimelineRun {
+    start: i64,
+    duration: i64,
+    /// The `S@r`: how many segments follow the first.
+    repeat: i64,
+}
+
+impl TimelineRun {
+    /// Where the run's last segment ends.
+    fn end(&self) -> i64 {
+        self.start + self.duration * (self.repeat + 1)
+    }
 }
 
 impl DashSink {
@@ -283,6 +317,7 @@ impl DashSink {
             total_bytes: 0,
             availability_start_time,
             total_duration: 0.0,
+            timeline_origin: None,
         })
     }
 
@@ -360,7 +395,10 @@ impl DashSink {
             ));
             // What the window holds: without it a client reads the time
             // shift as unbounded, and may start further back than is kept.
-            if self.config.segment_window > 0 {
+            // With nothing listed (a stream that ended before its first
+            // segment) there is no window to state: the sum of no
+            // durations wrote `PT-0.000S` (#680).
+            if self.config.segment_window > 0 && !self.segments.is_empty() {
                 let window: f64 = self.segments.iter().map(|s| s.duration).sum();
                 mpd.push_attribute(("timeShiftBufferDepth", format!("PT{window:.3}S").as_str()));
             }
@@ -540,6 +578,16 @@ impl DashSink {
 
         // Timescale (nanoseconds to match our PTS)
         st.push_attribute(("timescale", "1000000000"));
+        // Where presentation time zero is on the stream's timeline: its
+        // first segment. Each `S@t` below, like the `tfdt` inside the
+        // fragment, is the stream's own timestamp, which need not start
+        // at zero (a TS remux, a recording begun after a seek). Without
+        // the offset a stream opening at 3600 s listed every segment after
+        // a six-second presentation had ended, and a live one an hour
+        // after its `availabilityStartTime` (#669).
+        if let Some(origin) = self.timeline_origin {
+            st.push_attribute(("presentationTimeOffset", origin.to_string().as_str()));
+        }
         st.push_attribute(("initialization", self.config.init_segment_name.as_str()));
         st.push_attribute((
             "media",
@@ -563,13 +611,13 @@ impl DashSink {
                 .write_event(Event::Start(stl))
                 .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
 
-            for segment in &self.segments {
+            for run in self.timeline() {
                 let mut s = BytesStart::new("S");
-                s.push_attribute(("t", segment.start_pts.to_string().as_str()));
-                s.push_attribute((
-                    "d",
-                    (segment.end_pts - segment.start_pts).to_string().as_str(),
-                ));
+                s.push_attribute(("t", run.start.to_string().as_str()));
+                s.push_attribute(("d", run.duration.to_string().as_str()));
+                if run.repeat > 0 {
+                    s.push_attribute(("r", run.repeat.to_string().as_str()));
+                }
                 writer
                     .write_event(Event::Empty(s))
                     .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
@@ -587,6 +635,32 @@ impl DashSink {
         Ok(())
     }
 
+    /// The listed segments as `SegmentTimeline` runs (#669): a segment as
+    /// long as the run before it, starting where that run ends, is one more
+    /// repeat of it. A static manifest lists the whole recording and is
+    /// written again at every cut, and one `S` per segment made a day of
+    /// four-second segments 21,600 lines a Representation. Segments cut at
+    /// a fixed duration on regular keyframes are one line now; irregular
+    /// ones (keyframes at scene cuts) are still one each. Every run states
+    /// its `t`, so a timeline that went back (#355) stays explicit.
+    fn timeline(&self) -> Vec<TimelineRun> {
+        let mut runs: Vec<TimelineRun> = Vec::new();
+        for segment in &self.segments {
+            let duration = segment.end_pts - segment.start_pts;
+            match runs.last_mut() {
+                Some(run) if run.duration == duration && run.end() == segment.start_pts => {
+                    run.repeat += 1;
+                }
+                _ => runs.push(TimelineRun {
+                    start: segment.start_pts,
+                    duration,
+                    repeat: 0,
+                }),
+            }
+        }
+        runs
+    }
+
     /// List a finished segment, and slide a live window past the oldest.
     /// The last segment counts too: `finalize` used to list it beyond the
     /// window. A static manifest lists the whole recording (#553).
@@ -595,7 +669,15 @@ impl DashSink {
     /// as ffmpeg's `extra_window_size` does (#553, before review). Deleted
     /// at once, before the manifest that no longer lists it was written,
     /// it was gone for a client that had just been told to start there.
+    /// A file that cannot be deleted then is logged (#680); one already
+    /// gone is not.
+    ///
+    /// The first segment ever listed sets the timeline's origin, the
+    /// manifest's `presentationTimeOffset` (#669). A segment after a break
+    /// back in time (#355) can start before it; that timeline would need a
+    /// Period of its own, which the sink does not write.
     fn add_segment(&mut self, segment: SegmentInfo) {
+        self.timeline_origin.get_or_insert(segment.start_pts);
         self.total_duration += segment.duration;
         self.segments.push_back(segment);
         self.total_segments += 1;
@@ -607,8 +689,14 @@ impl DashSink {
                 }
             }
             while self.retired.len() > window {
-                if let Some(path) = self.retired.pop_front() {
-                    let _ = fs::remove_file(&path);
+                if let Some(path) = self.retired.pop_front()
+                    && let Err(e) = fs::remove_file(&path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        "DashSink: retired segment {} left on disk: {e}",
+                        path.display()
+                    );
                 }
             }
         }
@@ -991,6 +1079,240 @@ mod tests {
         assert_eq!(listed, 6, "a static manifest is the whole recording");
         assert_eq!(on_disk, [1, 2, 3, 4, 5, 6]);
         assert!(mpd.contains(r#"startNumber="1""#), "{mpd}");
+    }
+
+    /// A sink writing to `dir`, one-second segments, its init segment
+    /// already taken.
+    fn opened(dir: &tempfile::TempDir, is_live: bool, segment_window: u32) -> DashSink {
+        let mut sink = DashSink::new(DashConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 1.0,
+            segment_window,
+            is_live,
+            ..Default::default()
+        })
+        .unwrap();
+        Sink::consume(
+            &mut sink,
+            &ConsumeContext::new(&fragment(
+                b"ftyp+moov",
+                0,
+                crate::metadata::BufferFlags::HEADER,
+            )),
+        )
+        .unwrap();
+        sink
+    }
+
+    /// One fragment at `pts_ms`, where a segment may start.
+    fn sync_point(sink: &mut DashSink, pts_ms: u64) {
+        Sink::consume(
+            sink,
+            &ConsumeContext::new(&fragment(
+                b"moof+mdat",
+                pts_ms,
+                crate::metadata::BufferFlags::SYNC_POINT,
+            )),
+        )
+        .unwrap();
+    }
+
+    /// The manifest the sink wrote to `dir`.
+    fn manifest(dir: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(dir.path().join("manifest.mpd")).unwrap()
+    }
+
+    /// The `S` elements of a manifest's (first) timeline, as written.
+    fn timeline(mpd: &str) -> Vec<&str> {
+        let first = mpd.split("</SegmentTimeline>").next().unwrap_or_default();
+        first
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("<S "))
+            .collect()
+    }
+
+    /// Every value of the attribute `name` in `mpd`, in order.
+    fn attribute<'a>(mpd: &'a str, name: &str) -> Vec<&'a str> {
+        let key = format!(" {name}=\"");
+        mpd.split(key.as_str())
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect()
+    }
+
+    /// A stream that does not start at zero is offset to it (#669).
+    ///
+    /// `S@t` is the fragment's own timestamp, and so is the `tfdt` inside
+    /// it, but the manifest said nothing of where presentation time zero
+    /// was on that timeline: a stream opening at 3600 s (a TS remux that
+    /// does not rebase) listed every segment an hour after a six-second
+    /// presentation had ended, and a live one an hour after its
+    /// `availabilityStartTime`. The offset is the first segment's start,
+    /// and a live window that slides past that segment keeps it.
+    #[test]
+    fn a_timeline_that_does_not_start_at_zero_is_offset() {
+        const START_MS: u64 = 3_600_000;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = opened(&dir, false, 2);
+        for second in 0..6 {
+            sync_point(&mut sink, START_MS + second * 1000);
+        }
+        sink.finalize().unwrap();
+        let mpd = manifest(&dir);
+        assert_eq!(
+            attribute(&mpd, "presentationTimeOffset"),
+            ["3600000000000"],
+            "{mpd}"
+        );
+        assert_eq!(
+            attribute(&mpd, "mediaPresentationDuration"),
+            ["PT6.000S"],
+            "{mpd}"
+        );
+        // The first segment is at presentation time zero, and the last
+        // ends where the presentation does.
+        let offset: i64 = attribute(&mpd, "presentationTimeOffset")[0]
+            .parse()
+            .unwrap();
+        let start: i64 = attribute(&mpd, "t")[0].parse().unwrap();
+        assert_eq!(start - offset, 0, "{mpd}");
+        let end: i64 = sink.segments.back().unwrap().end_pts;
+        assert_eq!(end - offset, 6_000_000_000, "{mpd}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = opened(&dir, true, 2);
+        for second in 0..6 {
+            sync_point(&mut sink, START_MS + second * 1000);
+        }
+        sink.finalize().unwrap();
+        let mpd = manifest(&dir);
+        assert!(mpd.contains(r#"startNumber="5""#), "{mpd}");
+        assert_eq!(attribute(&mpd, "t")[0], "3604000000000", "{mpd}");
+        assert_eq!(
+            attribute(&mpd, "presentationTimeOffset"),
+            ["3600000000000"],
+            "the offset stays where the stream began: {mpd}"
+        );
+    }
+
+    /// A run of equal segments is one `S` with a repeat count (#669).
+    ///
+    /// A static manifest lists the whole recording, and it is written again
+    /// at every cut: one `S` per segment was 21,600 lines a Representation
+    /// for a day of four-second segments. Segments cut at a fixed duration
+    /// on regular keyframes are now one line. A segment of another length,
+    /// or one that does not start where the run ends (the stream went back,
+    /// #355), starts a new `S` with its own `t`.
+    #[test]
+    fn a_regular_timeline_is_run_length_encoded() {
+        let run = |pts_ms: &[u64]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut sink = opened(&dir, false, 0);
+            for &pts in pts_ms {
+                sync_point(&mut sink, pts);
+            }
+            sink.finalize().unwrap();
+            manifest(&dir)
+        };
+
+        let mpd = run(&[0, 1000, 2000, 3000, 4000, 5000]);
+        assert_eq!(
+            timeline(&mpd),
+            [r#"<S t="0" d="1000000000" r="5"/>"#],
+            "{mpd}"
+        );
+
+        // 1 + 1, then 1.5, then 1 + 1.
+        let mpd = run(&[0, 1000, 2000, 3500, 4500]);
+        assert_eq!(
+            timeline(&mpd),
+            [
+                r#"<S t="0" d="1000000000" r="1"/>"#,
+                r#"<S t="2000000000" d="1500000000"/>"#,
+                r#"<S t="3500000000" d="1000000000" r="1"/>"#,
+            ],
+            "{mpd}"
+        );
+
+        // Four seconds, then the stream starts again at zero: the same
+        // length, but not where the run ends.
+        let mpd = run(&[0, 1000, 2000, 3000, 0, 1000]);
+        assert_eq!(
+            timeline(&mpd),
+            [
+                r#"<S t="0" d="1000000000" r="3"/>"#,
+                r#"<S t="0" d="1000000000" r="1"/>"#,
+            ],
+            "{mpd}"
+        );
+    }
+
+    /// A live stream that ends before its first segment states no time
+    /// shift (#680): there is no window to state, and the sum of no
+    /// durations wrote `timeShiftBufferDepth="PT-0.000S"`.
+    #[test]
+    fn a_live_manifest_with_no_segment_states_no_time_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = opened(&dir, true, 2);
+        sink.finalize().unwrap();
+        let mpd = manifest(&dir);
+        assert!(!mpd.contains("timeShiftBufferDepth"), "{mpd}");
+        assert!(!mpd.contains("presentationTimeOffset"), "{mpd}");
+        assert!(timeline(&mpd).is_empty(), "{mpd}");
+    }
+
+    /// A retired segment the sink cannot delete is logged (#680); one
+    /// already gone is not. The error was dropped, so a file left behind
+    /// in a live output directory went unseen.
+    #[test]
+    fn a_retired_segment_that_cannot_be_removed_is_logged() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // A window of one: a segment leaves the list when the next is
+        // listed, and its file goes when the one after that leaves.
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = opened(&dir, true, 1);
+        for second in 0..3 {
+            sync_point(&mut sink, second * 1000);
+        }
+        // Segment 1 has left the list and segment 2 is listed; the next
+        // two cuts delete their files. The first cannot be deleted (a
+        // directory took its name), the second is gone already.
+        let first = dir.path().join("chunk_000001.m4s");
+        std::fs::remove_file(&first).unwrap();
+        std::fs::create_dir(&first).unwrap();
+        std::fs::remove_file(dir.path().join("chunk_000002.m4s")).unwrap();
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            // Deletes segment 1's file, then segment 2's.
+            sync_point(&mut sink, 3000);
+            sync_point(&mut sink, 4000);
+        });
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("chunk_000001.m4s"), "logged: {log:?}");
+        assert!(!log.contains("chunk_000002.m4s"), "logged: {log:?}");
+        assert!(first.is_dir());
     }
 
     #[test]
