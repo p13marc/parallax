@@ -110,6 +110,16 @@ ahead of what is heard by the graph's latency. A pause, a seek and a new
 stream treat that count as they treat a report. After 32 cycles of audio
 with no report the sink warns, once per stream, from its own task.
 
+### Fixed: a sink parked on an idle channel holds for a pause (#615)
+
+A sink task saw the pause gate only at the top of its loop, so one parked
+in `recv()` on an empty link saw it with the next message, and consumed
+that message first. In the player, the first picture after a seek that
+landed while paused could reach the screen before the seek did, which
+`seek_held` promises it will not (#615's CI flake). A parked sink now also
+wakes when the gate changes, and holds what arrives while paused like any
+other sink.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented

@@ -155,6 +155,10 @@ pub(super) fn spawn_sink_task(
             // message taken while holding the end, to go round again.
             let mut answered: u64 = 0;
             let mut replay: Option<Message> = None;
+            // The pause gate, which a parked sink also waits on (#615); shut
+            // when the executor drops its end, so it never wakes in a loop.
+            let mut pause_rx = pause_rx;
+            let mut pause_open = true;
             // Standard path: read from the link channel
             loop {
                 wind_down.hold_if_cut().await;
@@ -169,14 +173,16 @@ pub(super) fn spawn_sink_task(
                 // flush: it replays right after resume. Eos/Error end the
                 // hold — a run that has ended stays ended, paused or not.
                 //
-                // A sink parked in `recv()` on an idle channel sees the gate
-                // only with the next message; during playback the channel is
-                // never idle, and an idle sink has nothing to silence.
+                // A sink parked on an idle channel wakes for the gate as well
+                // (#615). It used to see the gate only with the next message,
+                // which it consumed first: the first picture after a seek
+                // that landed while paused was presented while paused.
                 let msg = if let Some(msg) = replay.take() {
                     Some(msg)
                 } else if *pause_rx.borrow() {
                     let _ = element.handle_downstream_event(Event::Pause);
                     let mut stashed: Option<Message> = None;
+                    let mut closed = false;
                     while *pause_rx.borrow() {
                         // Upstream events must keep moving while paused — a
                         // seek lands during pause by design (#71), and since
@@ -264,13 +270,29 @@ pub(super) fn spawn_sink_task(
                             // AND every sender is gone, so buffered messages
                             // still drain first. The recv below reports the
                             // close to the normal teardown arm.
-                            Err(TryRecvError::Disconnected) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                closed = true;
+                                break;
+                            }
                         }
                     }
                     let _ = element.handle_downstream_event(Event::Resume);
                     match stashed {
-                        Some(m) => Some(m),
-                        None => rx.recv().await,
+                        // An abort un-pauses before it cancels the tasks, so
+                        // the drain can end under a cut: the held message
+                        // waits for the cancel like any other (#400).
+                        Some(m) => {
+                            wind_down.hold_if_cut().await;
+                            Some(m)
+                        }
+                        // Closed: the recv answers `None` at once, for the
+                        // teardown arm.
+                        None if closed => rx.recv().await,
+                        // Nothing held: round again, to the wait that also
+                        // reads the upstream inbox and the gate. A bare
+                        // `recv()` here left a seek sent after the resume
+                        // waiting for data that would come only after it.
+                        None => continue,
                     }
                 } else if up_rx.is_some() {
                     // Upstream events enter the graph here (#163): the sink
@@ -279,13 +301,22 @@ pub(super) fn spawn_sink_task(
                     // sources. `biased` polls the inbox first so control
                     // outruns queued data; both receives are cancel-safe, so
                     // the losing branch simply resumes next iteration.
+                    // The gate's arm answers `None`: round again, to the
+                    // paused drain above if the gate closed.
                     let incoming = {
                         let rx_up = up_rx.as_mut().expect("checked above");
                         tokio::select! {
                             biased;
-                            ev = rx_up.recv() => Incoming::Upstream(ev),
-                            msg = rx.recv() => Incoming::Data(msg),
+                            ev = rx_up.recv() => Some(Incoming::Upstream(ev)),
+                            changed = pause_rx.changed(), if pause_open => {
+                                pause_open = changed.is_ok();
+                                None
+                            }
+                            msg = rx.recv() => Some(Incoming::Data(msg)),
                         }
+                    };
+                    let Some(incoming) = incoming else {
+                        continue;
                     };
                     match incoming {
                         Incoming::Upstream(Some(event)) => {
@@ -315,6 +346,19 @@ pub(super) fn spawn_sink_task(
                         }
                         Incoming::Data(msg) => msg,
                     }
+                } else if pause_open {
+                    let msg = tokio::select! {
+                        biased;
+                        changed = pause_rx.changed() => {
+                            pause_open = changed.is_ok();
+                            None
+                        }
+                        msg = rx.recv() => Some(msg),
+                    };
+                    let Some(msg) = msg else {
+                        continue;
+                    };
+                    msg
                 } else {
                     rx.recv().await
                 };

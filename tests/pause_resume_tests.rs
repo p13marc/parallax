@@ -271,9 +271,7 @@ async fn a_paused_sink_delivers_pause_resume_and_replays_the_stash() {
             // The first consume is long enough that the test's pause() —
             // issued a few ms after "buf:1000" appears — deterministically
             // lands while this buffer is in flight and the rest of the burst
-            // is still queued. If the sink went idle first, Pause delivery
-            // would defer to the next message (the documented caveat) and
-            // the test would race.
+            // is still queued: what this test is about is the stash.
             if self.first {
                 self.first = false;
                 std::thread::sleep(Duration::from_millis(150));
@@ -407,6 +405,112 @@ async fn a_paused_sink_delivers_pause_resume_and_replays_the_stash() {
             .any(|e| e.starts_with("buf:")),
         "a buffer was consumed between Pause and Resume: {log:?}"
     );
+}
+
+/// #615: a sink parked on an idle channel holds for a pause too. It saw the
+/// gate only with the next message, and consumed that message first: a
+/// buffer still in a transform when the pipeline paused (the first picture
+/// after a seek that landed while paused, in the player) was presented
+/// while paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_sink_holds_what_arrives_while_paused() {
+    use parallax::element::{AsyncTransform, ConsumeContext, Output, Sink};
+    use parallax::event::Event;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    /// Says when it has a buffer, and holds it until the test lets go.
+    /// Awaiting, not blocking: a blocked worker can stall the runtime's
+    /// timers, and the test's own waits with them.
+    struct Held {
+        busy: Arc<AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncTransform for Held {
+        async fn transform(&mut self, buffer: Buffer) -> parallax::error::Result<Output> {
+            self.busy.store(true, Ordering::Release);
+            self.release.notified().await;
+            Ok(Output::single(buffer))
+        }
+    }
+
+    struct LoggingSink(Arc<Mutex<Vec<String>>>);
+
+    impl Sink for LoggingSink {
+        fn consume(&mut self, ctx: &ConsumeContext) -> parallax::error::Result<()> {
+            let pts = ctx.metadata().pts.nanos();
+            self.0.lock().unwrap().push(format!("buf:{pts}"));
+            Ok(())
+        }
+
+        fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+            self.0.lock().unwrap().push(format!("ev:{}", event.name()));
+            Some(event)
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let busy = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(4);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let slow = pipeline.add_async_transform(
+        "held",
+        Held {
+            busy: busy.clone(),
+            release: release.clone(),
+        },
+    );
+    let sink = pipeline.add_sink("sink", LoggingSink(log.clone()));
+    pipeline.link(src, slow).unwrap();
+    pipeline.link(slow, sink).unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+
+    // The sink is idle, parked on an empty channel, while the one buffer is
+    // in the transform; the pause lands then.
+    src_handle
+        .push_buffer(buffer_with_pts(1_000))
+        .await
+        .unwrap();
+    wait_until(
+        || busy.load(Ordering::Acquire),
+        "the transform takes the buffer",
+    )
+    .await;
+    handle.pause();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the idle sink sees the pause",
+    )
+    .await;
+    // The transform lets go and sends while paused: held, not consumed.
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let seen = |log: &[String]| -> Vec<String> {
+        log.iter()
+            .filter(|e| e.starts_with("buf:") || *e == "ev:pause" || *e == "ev:resume")
+            .cloned()
+            .collect()
+    };
+    let snapshot = seen(&log.lock().unwrap());
+    assert_eq!(snapshot, ["ev:pause"], "consumed while paused");
+
+    handle.resume();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:1000"),
+        "the buffer after resume",
+    )
+    .await;
+    src_handle.end_stream();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+    let log = seen(&log.lock().unwrap());
+    assert_eq!(log, ["ev:pause", "ev:resume", "buf:1000"]);
 }
 
 /// Pausing a pipeline whose Block links are completely full must not
