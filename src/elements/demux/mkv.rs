@@ -419,29 +419,6 @@ pub struct MkvTrack {
     pub label: super::TrackLabel,
 }
 
-/// VP9 uncompressed-header keyframe probe (profiles 0–3).
-///
-/// Used only when the container stores the frame in a BlockGroup without a
-/// keyframe flag; WebM normally uses SimpleBlocks where the flag is present.
-fn vp9_is_keyframe(data: &[u8]) -> bool {
-    let Some(&b0) = data.first() else {
-        return false;
-    };
-    if b0 >> 6 != 0b10 {
-        return false; // not a frame marker
-    }
-    let profile = ((b0 >> 5) & 1) | (((b0 >> 4) & 1) << 1);
-    // Bit cursor after frame_marker + profile bits (profile 3 has a reserved bit).
-    let mut bit = if profile == 3 { 5 } else { 4 };
-    let get = |i: u32| (b0 >> (7 - i)) & 1;
-    let show_existing = get(bit);
-    bit += 1;
-    if show_existing == 1 {
-        return false;
-    }
-    get(bit) == 0 // frame_type: 0 = KEY_FRAME
-}
-
 // ============================================================================
 // MkvDemux
 // ============================================================================
@@ -1367,8 +1344,9 @@ impl<R: Read + Seek> MkvDemux<R> {
                 }
                 false
             }
-            MkvCodec::Vp8 => data.first().is_some_and(|b| b & 1 == 0),
-            MkvCodec::Vp9 => vp9_is_keyframe(data),
+            // Bytes that are not a frame header are no keyframe.
+            MkvCodec::Vp8 => crate::codec::vpx::vp8_is_keyframe(data).unwrap_or(false),
+            MkvCodec::Vp9 => crate::codec::vpx::vp9_is_keyframe(data).unwrap_or(false),
             // AV1 keyframe detection needs OBU parsing; treat unknown as
             // non-key so seek resync waits for a flagged frame.
             _ if codec.is_video() => false,
@@ -2134,17 +2112,61 @@ mod tests {
         assert!(parse_avcc(&[1, 0, 0, 0, 0xff, 0xe1, 0x00]).is_err());
     }
 
+    /// A VPx frame with no keyframe flag, which is what a BlockGroup gives,
+    /// is read by the core's probes in `codec::vpx` (#768). Bytes that are
+    /// not a frame header are no keyframe, and a flag from the container
+    /// wins over the bitstream.
     #[test]
-    fn vp8_vp9_keyframe_probe() {
-        // VP8: bit 0 of the first byte is 0 for keyframes.
-        assert!(MkvCodec::Vp8.is_video());
-        // VP9 keyframe: marker 0b10, profile 0, show_existing 0, frame_type 0.
-        assert!(vp9_is_keyframe(&[0b1000_0000]));
-        // Non-key (frame_type = 1).
-        assert!(!vp9_is_keyframe(&[0b1000_0100]));
-        // show_existing_frame set.
-        assert!(!vp9_is_keyframe(&[0b1000_1000]));
-        // Bad marker.
-        assert!(!vp9_is_keyframe(&[0b0100_0000]));
+    fn a_vpx_frame_without_a_flag_is_read_by_the_core_probe() {
+        use crate::codec::vpx;
+        let path = format!(
+            "{}/tests/fixtures/tiny_vp9_opus.webm",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let demux = MkvDemux::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+
+        // The probes read a frame's first byte only, so the 256 first bytes
+        // are every case.
+        for b in 0..=u8::MAX {
+            let frame = [b, 0, 0];
+            assert_eq!(
+                demux.is_keyframe(&MkvCodec::Vp9, None, &frame),
+                vpx::vp9_is_keyframe(&frame).unwrap_or(false),
+                "VP9 {b:#010b}"
+            );
+            assert_eq!(
+                demux.is_keyframe(&MkvCodec::Vp8, None, &frame),
+                vpx::vp8_is_keyframe(&frame).unwrap_or(false),
+                "VP8 {b:#010b}"
+            );
+        }
+
+        // VP9, profile 0 then profile 3, which spends a reserved bit before
+        // show_existing_frame: a keyframe, an inter frame, a show-existing
+        // frame. Then a bad frame marker.
+        for (byte, key) in [
+            (0b1000_0000, true),
+            (0b1000_0100, false),
+            (0b1000_1000, false),
+            (0b1011_0000, true),
+            (0b1011_0010, false),
+            (0b1011_0100, false),
+            (0b0100_0000, false),
+        ] {
+            assert_eq!(
+                demux.is_keyframe(&MkvCodec::Vp9, None, &[byte]),
+                key,
+                "VP9 {byte:#010b}"
+            );
+        }
+        // VP8: frame_type is bit 0, inverted.
+        assert!(demux.is_keyframe(&MkvCodec::Vp8, None, &[0x00]));
+        assert!(!demux.is_keyframe(&MkvCodec::Vp8, None, &[0x01]));
+        // An empty frame says nothing, so it is not a keyframe.
+        assert!(!demux.is_keyframe(&MkvCodec::Vp9, None, &[]));
+        assert!(!demux.is_keyframe(&MkvCodec::Vp8, None, &[]));
+        // The container's flag wins.
+        assert!(demux.is_keyframe(&MkvCodec::Vp9, Some(true), &[0b1000_0100]));
+        assert!(!demux.is_keyframe(&MkvCodec::Vp9, Some(false), &[0b1000_0000]));
     }
 }
