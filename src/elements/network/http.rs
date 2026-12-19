@@ -13,12 +13,13 @@
 //!
 //! [`HttpSrc::open`] issues the first `GET` and waits for its headers. That
 //! response answers everything the pipeline asks before a byte has flowed —
-//! is the server seekable (`206`, or `Accept-Ranges: bytes`), how long is
-//! the resource — and it is the response `produce` then reads: opening does
-//! not cost a request of its own. `Executor::start`, which is synchronous,
-//! therefore does no network I/O; it used to block for up to the timeout
-//! against a server that had stopped answering, because the blocking client
-//! this replaced could only probe from inside `is_seekable(&self)`.
+//! is the server seekable (a `206` with a `Content-Range`, or
+//! `Accept-Ranges: bytes`), how long is the resource — and it is the
+//! response `produce` then reads: opening does not cost a request of its
+//! own. `Executor::start`, which is synchronous, therefore does no network
+//! I/O; it used to block for up to the timeout against a server that had
+//! stopped answering, because the blocking client this replaced could only
+//! probe from inside `is_seekable(&self)`.
 //!
 //! Requires the `http` feature flag.
 
@@ -123,8 +124,8 @@ pub(crate) struct HttpStream {
     timeout: Option<Duration>,
     /// Status of the most recent response.
     pub(crate) status_code: Option<u16>,
-    /// The server honours `Range` requests: it answered 206, or advertised
-    /// `Accept-Ranges: bytes`.
+    /// The server honours `Range` requests: it answered a 206 that says
+    /// where its bytes start, or advertised `Accept-Ranges: bytes`.
     pub(crate) seekable: bool,
     /// Total resource length from `Content-Range` (206) or `Content-Length`
     /// (200); `None` for chunked/unknown.
@@ -223,18 +224,41 @@ impl HttpStream {
         // A 206 says which bytes it carries, and HTTP lets a server choose
         // other ones than were asked for (#579). Taken for the bytes from
         // `position`, a different start shifts the stream, and the cache
-        // records them at the wrong offset.
-        if status == 206
-            && let Some(start) = response
+        // records them at the wrong offset. So does a start that cannot be
+        // read (#670): every request asks for one range, and RFC 9110
+        // § 15.3.7 has the 206 for one range carry a `Content-Range`. From
+        // the first byte such an answer's body is read as a 200's is there.
+        // Its length is not: a 206's total comes from `Content-Range` alone,
+        // so with none it stays unknown. Nor is it an offer of ranges
+        // (`seekable`, below).
+        let start = if status == 206 {
+            response
                 .header("content-range")
                 .and_then(parse_content_range_start)
-            && start != self.position
-        {
-            self.state = StreamState::Idle;
-            return Err(Error::Element(format!(
-                "HTTP server answered a request for byte {} with the bytes from {start}",
-                self.position
-            )));
+        } else {
+            None
+        };
+        match start {
+            Some(start) if start != self.position => {
+                self.state = StreamState::Idle;
+                return Err(Error::Element(format!(
+                    "HTTP server answered a request for byte {} with the bytes from {start}",
+                    self.position
+                )));
+            }
+            None if status == 206 && self.position > 0 => {
+                self.state = StreamState::Idle;
+                let said = response.header("content-range").map_or_else(
+                    || "no Content-Range".to_string(),
+                    |v| format!("Content-Range: {v}"),
+                );
+                return Err(Error::Element(format!(
+                    "HTTP server answered a request for byte {} with a 206 that does not say \
+                     where its bytes start ({said})",
+                    self.position
+                )));
+            }
+            _ => {}
         }
 
         let accept_ranges = response
@@ -261,7 +285,10 @@ impl HttpStream {
                 total_len.map_or_else(|| "unknown".to_string(), |total| total.to_string())
             )));
         }
-        self.seekable = status == 206 || accept_ranges;
+        // A 206 that does not say where its bytes start offers no ranges,
+        // whatever its `Accept-Ranges` says: the answer to every seek past
+        // the first byte would be refused (review 1109).
+        self.seekable = start.is_some() || (accept_ranges && status != 206);
         self.total_len = total_len;
         self.continuing = None;
         self.state = StreamState::Open(response);
@@ -1255,6 +1282,18 @@ mod tests {
         src.handle_upstream_event(&Event::Seek(seek))
     }
 
+    /// `produce` until it fails, with nothing produced first.
+    async fn produce_error(src: &mut HttpSrc) -> Error {
+        loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await {
+                Ok(ProduceResult::WouldBlock) => tokio::task::yield_now().await,
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => return e,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn http_src_streams_body_to_eos() {
         let body = body_of(1000);
@@ -1558,14 +1597,7 @@ mod tests {
                 position: Some(100)
             }
         ));
-        let err = loop {
-            let mut ctx = ProduceContext::without_buffer();
-            match src.produce(&mut ctx).await {
-                Ok(ProduceResult::WouldBlock) => continue,
-                Ok(other) => panic!("unexpected {other:?}"),
-                Err(e) => break e,
-            }
-        };
+        let err = produce_error(&mut src).await;
         assert!(
             err.to_string().contains("ignored Range"),
             "unexpected error: {err}"
@@ -1692,15 +1724,108 @@ mod tests {
             seek(&mut src, SeekEvent::new_bytes(100)),
             EventResult::Handled { .. }
         ));
+        let err = produce_error(&mut src).await;
+        assert!(err.to_string().contains("bytes from 0"), "{err}");
+    }
+
+    /// A 206 that does not say where its bytes start is refused past the
+    /// first byte (#670). Every request asks for one range, and RFC 9110
+    /// has a 206 for one range say which bytes it carries. Taken for the
+    /// bytes asked for, an answer with no readable `Content-Range` shifted
+    /// the stream as silently as one that starts elsewhere.
+    #[tokio::test]
+    async fn a_range_without_a_readable_start_is_refused() {
+        for unreadable in [None, Some("garbage"), Some("bytes */300")] {
+            let served = body_of(300);
+            // A proper answer from the first byte, so the source is
+            // seekable; past it, the whole resource as a 206 whose start
+            // cannot be read.
+            let server = serve_with(move |request| match request.range_start {
+                None | Some(0) => {
+                    Response::status(206, served.clone()).header("Content-Range", "bytes 0-299/300")
+                }
+                Some(_) => match unreadable {
+                    Some(value) => {
+                        Response::status(206, served.clone()).header("Content-Range", value)
+                    }
+                    None => Response::status(206, served.clone()),
+                },
+            });
+            let mut src = open(&server).await;
+            assert!(matches!(
+                seek(&mut src, SeekEvent::new_bytes(100)),
+                EventResult::Handled { .. }
+            ));
+            let err = produce_error(&mut src).await.to_string();
+            assert!(
+                err.contains("byte 100") && err.contains("does not say where"),
+                "{unreadable:?}: {err}"
+            );
+            // Read again, it is refused again: the refusal left the stream
+            // where it was (review 1022).
+            let again = produce_error(&mut src).await.to_string();
+            assert!(
+                again.contains("does not say where"),
+                "{unreadable:?}: {again}"
+            );
+        }
+    }
+
+    /// The rest of a short answer must say where it starts too (#670). It
+    /// was refused already, but as a resource that changed size, which it
+    /// had not.
+    #[tokio::test]
+    async fn a_continuation_without_a_readable_start_is_refused() {
+        let body = body_of(300);
+        let served = body.clone();
+        let server = serve_with(move |request| match request.range_start {
+            None | Some(0) => Response::status(206, served[..100].to_vec())
+                .header("Content-Range", "bytes 0-99/300"),
+            Some(start) => Response::status(206, served[start as usize..].to_vec()),
+        });
+        let mut src = open(&server).await;
+        let mut out = Vec::new();
         let err = loop {
             let mut ctx = ProduceContext::without_buffer();
             match src.produce(&mut ctx).await {
-                Ok(ProduceResult::WouldBlock) => continue,
-                Ok(other) => panic!("unexpected {other:?}"),
-                Err(e) => break e,
+                Ok(ProduceResult::OwnBuffer(buffer)) => out.extend_from_slice(buffer.as_bytes()),
+                Ok(ProduceResult::WouldBlock) => tokio::task::yield_now().await,
+                Ok(other) => panic!("unexpected {other:?} after {} bytes", out.len()),
+                Err(e) => break e.to_string(),
             }
         };
-        assert!(err.to_string().contains("bytes from 0"), "{err}");
+        assert_eq!(out, body[..100]);
+        assert!(
+            err.contains("byte 100") && err.contains("does not say where"),
+            "{err}"
+        );
+    }
+
+    /// From the first byte, the body of a 206 that does not say where it
+    /// starts is read as a 200's is there (#670): those are the bytes a 200
+    /// carries, and a server that leaves out the header can still be
+    /// played. It is no offer of ranges, though: the answer to every seek
+    /// would be refused, so the seek is, up front.
+    #[tokio::test]
+    async fn a_first_answer_without_a_readable_start_is_read_but_not_seekable() {
+        // Not with `Accept-Ranges: bytes` either (review 1109): it is the
+        // answers that cannot be placed.
+        let advertised =
+            serve_with(|_| Response::status(206, body_of(300)).header("Accept-Ranges", "bytes"));
+        assert!(!open(&advertised).await.is_seekable());
+
+        let body = body_of(300);
+        let served = body.clone();
+        let server = serve_with(move |_| Response::status(206, served.clone()));
+        let mut src = open(&server).await;
+        assert!(!src.is_seekable());
+        assert!(matches!(
+            seek(&mut src, SeekEvent::new_bytes(100)),
+            EventResult::Error
+        ));
+        let mut out = Vec::new();
+        drain(&mut src, &mut out).await;
+        assert_eq!(out, body);
     }
 
     /// A 404 page must never stream as data. The blocking client this

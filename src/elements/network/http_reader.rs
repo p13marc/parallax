@@ -512,7 +512,7 @@ impl Drop for HttpReader {
 
 #[cfg(test)]
 mod tests {
-    use super::super::http::testserver::{ServerOpts, serve};
+    use super::super::http::testserver::{Response, ServerOpts, serve, serve_with};
     use super::*;
     use std::io::{Read, Seek};
 
@@ -649,6 +649,39 @@ mod tests {
         reader.read_exact(&mut head).unwrap();
         assert_eq!(head[..], body[..500]);
         assert_eq!(server.requests(), 1);
+    }
+
+    /// A 206 that does not say where its bytes start is no offer of ranges
+    /// (#670). When it still states a total the file is read front to back,
+    /// as from a server that ignores `Range`; when it states none it is
+    /// refused at open, as a file of unstated length is.
+    #[test]
+    fn a_206_without_a_readable_start_is_read_in_order() {
+        let body = body_of(200_000);
+        let served = body.clone();
+        let server = serve_with(move |_| {
+            Response::status(206, served.clone())
+                .header("Content-Range", format!("bytes */{}", served.len()))
+        });
+        let mut reader = open(server.url());
+        assert!(!reader.is_ranged());
+        let mut tail = [0u8; 500];
+        reader.seek(SeekFrom::End(-500)).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        assert_eq!(tail[..], body[body.len() - 500..]);
+        let mut head = [0u8; 500];
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(head[..], body[..500]);
+        assert_eq!(server.requests(), 1);
+
+        let served = body_of(1000);
+        let server = serve_with(move |_| Response::status(206, served.clone()));
+        let refused = HttpReader::open(server.url()).err().expect("it is refused");
+        assert!(
+            refused.to_string().contains("how long the file is"),
+            "{refused}"
+        );
     }
 
     #[test]

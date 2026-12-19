@@ -279,6 +279,31 @@ RTCP never arrives, which `RtspUnknownRtcpSsrc::Drop` can cause.
 **Breaking:** `RtspStats` has a new public field, `frames_unanchored`. A
 struct literal must name it, or end in `..Default::default()`.
 
+### Fixed: an HTTP 206 that does not say where its bytes start is refused past byte zero (#670)
+
+`HttpSrc`, `HttpCacheSrc` and `HttpReader` refused a 206 whose
+`Content-Range` starts somewhere other than the byte asked for (#579), but
+a 206 with no `Content-Range`, or one whose start could not be read, was
+still taken for the bytes asked for. After a seek, a server that answered
+with the whole resource that way shifted the stream, and the cache stored
+those bytes at the wrong offset. Every request asks for one range, and HTTP
+requires the 206 for one range to say which bytes it carries, so past byte
+zero that answer is now an error, like one that starts elsewhere. The
+continuation of a short answer was refused already, but by an error saying
+the resource had changed size; the error now says what is wrong.
+
+From the first byte the body of such an answer is still read, as a 200's
+is, but it no longer counts as support for ranges. Unless the server also
+sends `Accept-Ranges: bytes`, `HttpSrc` and `HttpCacheSrc` are not seekable
+against it: `PipelineHandle::seek` refuses a seek up front, where the
+source would otherwise accept it only to refuse the server's answer, and
+end the run. That includes a seek into `HttpCacheSrc`'s cache, which
+worked before: as with a server that refuses ranges outright, the cache is
+now reached only by a seek sent with `send_event_upstream`. `HttpReader`
+reads such a file front to back when the answer still states a total
+(`Content-Range: bytes */N`), and refuses it at open, as before, when it
+does not.
+
 ### Fixed: an HTTP range answer is checked against the request, and a short answer is continued (#579)
 
 `HttpSrc` and `HttpCacheSrc` took a 206 as the bytes from the position they

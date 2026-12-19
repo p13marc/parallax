@@ -406,7 +406,7 @@ impl crate::control::Controllable for HttpCacheSrc {
 
 #[cfg(test)]
 mod tests {
-    use super::super::http::testserver::{ServerOpts, range_server_counted};
+    use super::super::http::testserver::{Response, ServerOpts, range_server_counted, serve_with};
     use super::*;
     use std::net::SocketAddr;
 
@@ -587,6 +587,41 @@ mod tests {
         drain_to_eos(&mut src, &mut replay).await;
         assert_eq!(replay, body[500..]);
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A server whose 206 does not say where its bytes start offers no
+    /// ranges (#670), so the source is not seekable and
+    /// `PipelineHandle::seek` does not reach it. As for a server that
+    /// refuses ranges outright, a seek sent upstream is still served from
+    /// the cache, and one outside it is refused up front.
+    #[tokio::test]
+    async fn a_206_without_a_readable_start_offers_no_ranges() {
+        let body = body_of(3_000);
+        let served = body.clone();
+        let server = serve_with(move |_| Response::status(206, served.clone()));
+        let mut src = src_for(server.addr).await;
+        assert!(!src.is_seekable());
+
+        let mut all = Vec::new();
+        drain_until(&mut src, &mut all, 1_000).await;
+        // Not downloaded yet, and the server cannot be asked for it.
+        let seek = SeekEvent::new_bytes(2_500);
+        assert!(matches!(
+            src.handle_upstream_event(&Event::Seek(seek)),
+            EventResult::Error
+        ));
+        drain_to_eos(&mut src, &mut all).await;
+        assert_eq!(all, body);
+
+        let seek = SeekEvent::new_bytes(500);
+        assert!(matches!(
+            src.handle_upstream_event(&Event::Seek(seek)),
+            EventResult::Handled { .. }
+        ));
+        let mut replay = Vec::new();
+        drain_to_eos(&mut src, &mut replay).await;
+        assert_eq!(replay, body[500..]);
+        assert_eq!(server.requests(), 1);
     }
 
     /// Full pipeline: a runtime backward byte seek is absorbed by the cache
