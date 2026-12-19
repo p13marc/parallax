@@ -394,6 +394,24 @@ float stream past full scale keeps its peaks; that includes the resampler's
 cubic kernel (`ResampleQuality::Medium`, the default), which clamped while
 the linear one did not.
 
+### Fixed: `V4l2Src` sends the bytes the driver filled, and drops row padding (#580)
+
+The `v4l` crate hands back the whole mapped buffer, and `V4l2Src` copied all
+of it. An MJPG frame of 50 kB left as the driver's whole `sizeimage`, the
+rest stale bytes, over the network too. Only the first `bytesused` bytes
+are copied now. A driver that pads rows (`bytesperline` past the packed
+row) produced sheared pictures under packed geometry. The copy now drops
+the padding, so the frame leaves packed, as its metadata says. On the
+dma-buf path, where the frame stays where the driver wrote it, the layout
+is declared with `set_video_planes`.
+
+Taking `bytesused` at its word exposed frames the driver gave up on part-way
+(uvcvideo returns them with `nodrop=1`, its default, flagged as an error):
+a raw one is shorter than its picture, and the first converter that checks
+its input ended the run. A frame flagged as an error, or too short for its
+layout, is now dropped with a warning. The dma-buf path does not see
+`bytesused` yet (#663).
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

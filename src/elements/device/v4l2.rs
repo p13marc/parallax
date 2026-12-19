@@ -233,6 +233,9 @@ pub struct V4l2Src {
     /// The authoritative frame-size bound — per-fourcc estimates are only a
     /// fallback (compressed MJPG frames routinely exceed width*height).
     driver_buffer_size: Option<usize>,
+    /// The driver's `bytesperline` for the first plane (0 when it says
+    /// nothing): rows may be padded past the picture's width (#580).
+    stride: u32,
     /// Arena for buffer allocation (per-source to avoid contention).
     output: OutputArena,
     /// Whether to export buffers as DMA-BUF file descriptors.
@@ -264,6 +267,8 @@ pub struct V4l2Src {
     /// First V4L2 timestamp in microseconds (for relative PTS calculation).
     /// i64::MIN indicates "not yet set".
     first_timestamp_usec: AtomicI64,
+    /// Frames dropped because the driver did not finish them (#580).
+    frames_dropped_incomplete: u64,
 }
 
 /// Convert a V4L2 timestamp to microseconds since epoch.
@@ -350,6 +355,7 @@ impl V4l2Src {
         // `size` is the driver's sizeimage — the guaranteed upper bound for a
         // dequeued frame. Some drivers report 0; treat that as unknown.
         let driver_buffer_size = (format.size > 0).then_some(format.size as usize);
+        let stride = format.stride;
 
         // Frame rate: VIDIOC_S_PARM takes a time-per-frame interval, the
         // inverse of fps. Drivers clamp to the nearest supported rate, so
@@ -420,6 +426,7 @@ impl V4l2Src {
             framerate,
             frame_duration,
             driver_buffer_size,
+            stride,
             output: OutputArena::new(defaults::VIDEO_CAPTURE_SLOT_COUNT),
             dmabuf_export: config.dmabuf_export,
             dmabuf_segments,
@@ -432,6 +439,7 @@ impl V4l2Src {
             flow_state: None,
             frames_dropped: 0,
             first_timestamp_usec: AtomicI64::new(i64::MIN),
+            frames_dropped_incomplete: 0,
         })
     }
 
@@ -567,14 +575,39 @@ impl V4l2Src {
     /// infer it from the buffer size. Compressed captures (MJPG) get nothing:
     /// their bytes are not raw video, and claiming a `VideoRaw` format for them
     /// would be a lie that a decoder then has to undo.
-    fn stamp_geometry(&self, metadata: &mut Metadata) {
+    ///
+    /// `strided` is for a frame that leaves where the driver wrote it (the
+    /// dma-buf path): its rows are as far apart as the driver put them, and
+    /// the layout says so. A frame copied into the arena was repacked on
+    /// the way ([`FrameShape::copy`]) and is packed.
+    fn stamp_geometry(&self, metadata: &mut Metadata, strided: bool) {
         let Some(pixel_format) = crate::converters::PixelFormat::from_fourcc(&self.fourcc) else {
             return;
         };
 
-        metadata.set_video_dims(self.width, self.height, pixel_format);
+        match driver_layout(pixel_format, self.width, self.height, self.stride) {
+            Some(layout) if strided => {
+                metadata.set_video_planes(self.width, self.height, pixel_format, layout);
+            }
+            _ => metadata.set_video_dims(self.width, self.height, pixel_format),
+        }
         if let Some((num, den)) = self.framerate {
             metadata.set_framerate(crate::format::Framerate::new(num, den));
+        }
+    }
+
+    /// What the frame copy needs to know about the picture: the raw format
+    /// and the driver's layout when its rows are padded.
+    fn frame_shape(&self) -> FrameShape {
+        let raw = crate::converters::PixelFormat::from_fourcc(&self.fourcc);
+        FrameShape {
+            raw,
+            padded: raw.and_then(|format| {
+                driver_layout(format, self.width, self.height, self.stride)
+                    .map(|layout| (format, layout))
+            }),
+            width: self.width,
+            height: self.height,
         }
     }
 
@@ -703,7 +736,7 @@ impl V4l2Src {
         if self.frame_duration > ClockTime::ZERO {
             metadata.duration = self.frame_duration;
         }
-        self.stamp_geometry(&mut metadata);
+        self.stamp_geometry(&mut metadata, true);
 
         let slot = std::sync::Arc::new(DmaBufSlot::with_release(
             std::sync::Arc::clone(&self.dmabuf_segments[index as usize]),
@@ -785,21 +818,45 @@ impl Source for V4l2Src {
             .preferred_buffer_size()
             .unwrap_or(self.width as usize * self.height as usize * 4);
         self.output.set_min_slot_size(slot_size);
+        // Read before the stream is borrowed: the frame borrows it.
+        let shape = self.frame_shape();
 
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| DeviceError::NotFound("device closed".to_string()))?;
 
-        // Capture a frame
+        // Capture a frame. The mapping is the driver's whole buffer; the
+        // frame is its first `bytesused` bytes (#580: an MJPG frame of 50 kB
+        // left as the whole `sizeimage`, the rest stale bytes).
         let (buffer, meta) = stream.next().map_err(DeviceError::V4l2)?;
-        let len = buffer.len();
+        let buffer = frame_bytes(buffer, meta.bytesused);
+        let len = shape.len(buffer.len());
 
         let timestamp = meta.timestamp;
         let sequence = meta.sequence;
         // Every frame dequeued is timed, whether or not it finds a slot:
         // the first one sets the origin the rest are measured from.
         let pts = Self::calculate_pts(&self.first_timestamp_usec, &timestamp);
+
+        // A frame the driver flags as bad, or one too short for its picture,
+        // is dropped (#580, before review): the next is a whole one.
+        if meta.flags.contains(v4l::buffer::Flags::ERROR) || !shape.complete(buffer.len()) {
+            self.frames_dropped_incomplete += 1;
+            if self.frames_dropped_incomplete.is_power_of_two() {
+                tracing::warn!(
+                    "v4l2src: dropping a frame the driver did not finish ({} bytes{}; {} so far)",
+                    buffer.len(),
+                    if meta.flags.contains(v4l::buffer::Flags::ERROR) {
+                        ", flagged as an error"
+                    } else {
+                        ""
+                    },
+                    self.frames_dropped_incomplete
+                );
+            }
+            return Ok(ProduceResult::WouldBlock);
+        }
 
         // One copy: from the driver's mapping into the memory the frame
         // leaves in (#381). The mapping goes back to the driver on the next
@@ -818,7 +875,7 @@ impl Source for V4l2Src {
             let Some(mut slot) = self.output.try_acquire(len, "v4l2src")? else {
                 return Ok(ProduceResult::WouldBlock);
             };
-            slot.data_mut()[..len].copy_from_slice(buffer);
+            shape.copy(buffer, &mut slot.data_mut()[..len])?;
 
             let handle = MemoryHandle::with_len(slot, len);
 
@@ -827,15 +884,15 @@ impl Source for V4l2Src {
             if self.frame_duration > ClockTime::ZERO {
                 metadata.duration = self.frame_duration;
             }
-            self.stamp_geometry(&mut metadata);
+            self.stamp_geometry(&mut metadata, false);
 
             return Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)));
         }
 
-        ctx.output()[..len].copy_from_slice(buffer);
+        shape.copy(buffer, &mut ctx.output()[..len])?;
         ctx.set_pts(pts);
         ctx.set_sequence(sequence as u64);
-        self.stamp_geometry(ctx.metadata_mut());
+        self.stamp_geometry(ctx.metadata_mut(), false);
 
         Ok(ProduceResult::Produced(len))
     }
@@ -998,9 +1055,242 @@ impl V4l2Src {
     }
 }
 
+/// The frame in a dequeued mapping: its first `bytesused` bytes. Zero, which
+/// some drivers report, means the driver did not say, and the whole mapping
+/// is the frame.
+fn frame_bytes(mapping: &[u8], bytesused: u32) -> &[u8] {
+    match bytesused as usize {
+        0 => mapping,
+        used => &mapping[..used.min(mapping.len())],
+    }
+}
+
+/// The layout the driver wrote a raw frame in, when its rows are padded
+/// (`bytesperline` past the packed row); `None` when it is packed or the
+/// driver gave no stride.
+///
+/// The single-planar API gives one `bytesperline`, for the first plane; the
+/// others follow it as V4L2 defines them for each format: NV12's chroma rows
+/// are as wide as its luma rows, I420's half as wide, and each plane starts
+/// where the one before it ends.
+fn driver_layout(
+    format: crate::converters::PixelFormat,
+    width: u32,
+    height: u32,
+    bytesperline: u32,
+) -> Option<crate::format::PlaneLayout> {
+    use crate::converters::PixelFormat;
+    use crate::format::{PlaneDesc, PlaneLayout};
+
+    let packed = PlaneLayout::packed(format, width, height);
+    let stride = bytesperline as usize;
+    if stride == 0 || stride <= packed.planes()[0].stride {
+        return None;
+    }
+    let rows = height as usize;
+    let layout = match format {
+        PixelFormat::Nv12 | PixelFormat::P010 => PlaneLayout::from_planes(&[
+            PlaneDesc { offset: 0, stride },
+            PlaneDesc {
+                offset: stride * rows,
+                stride,
+            },
+        ]),
+        PixelFormat::I420 => {
+            let chroma = stride / 2;
+            let chroma_rows = rows.div_ceil(2);
+            PlaneLayout::from_planes(&[
+                PlaneDesc { offset: 0, stride },
+                PlaneDesc {
+                    offset: stride * rows,
+                    stride: chroma,
+                },
+                PlaneDesc {
+                    offset: stride * rows + chroma * chroma_rows,
+                    stride: chroma,
+                },
+            ])
+        }
+        _ if packed.planes().len() == 1 => {
+            PlaneLayout::from_planes(&[PlaneDesc { offset: 0, stride }])
+        }
+        // `PixelFormat::from_fourcc` maps no other planar format, so no
+        // frame gets here today. One added there needs its layout here, or
+        // its padded frames go out sheared (review 1062).
+        _ => return None,
+    };
+    Some(layout)
+}
+
+/// How a dequeued frame goes into the memory it leaves in.
+struct FrameShape {
+    /// The raw format the frame is in; `None` for a compressed one, which
+    /// is as long as the driver says.
+    raw: Option<crate::converters::PixelFormat>,
+    /// A raw format whose rows the driver padded, and its layout: the copy
+    /// drops the padding, so the frame leaves packed.
+    padded: Option<(crate::converters::PixelFormat, crate::format::PlaneLayout)>,
+    width: u32,
+    height: u32,
+}
+
+impl FrameShape {
+    /// Whether `frame` bytes hold a whole picture. A raw frame shorter than
+    /// its layout is one the driver gave up on part-way (uvcvideo hands
+    /// those back with `nodrop=1`, its default); sent on, it ended the run
+    /// at the first converter that checks its input.
+    fn complete(&self, frame: usize) -> bool {
+        let needed =
+            match (self.padded, self.raw) {
+                (Some((format, layout)), _) => layout.required_len(format, self.width, self.height),
+                (None, Some(format)) => {
+                    crate::format::PlaneLayout::packed(format, self.width, self.height)
+                        .required_len(format, self.width, self.height)
+                }
+                (None, None) => return true,
+            };
+        frame >= needed
+    }
+
+    /// The bytes the frame takes once copied, from the `frame` bytes the
+    /// driver wrote.
+    fn len(&self, frame: usize) -> usize {
+        match self.padded {
+            Some((format, _)) => crate::format::PlaneLayout::packed(
+                format,
+                self.width,
+                self.height,
+            )
+            .required_len(format, self.width, self.height),
+            None => frame,
+        }
+    }
+
+    /// Copy the frame into `dst` (as long as [`len`](Self::len) said).
+    fn copy(&self, frame: &[u8], dst: &mut [u8]) -> Result<()> {
+        match self.padded {
+            Some((format, layout)) => {
+                layout
+                    .repack_into(frame, format, self.width, self.height, dst)
+                    .map_err(|e| crate::error::Error::Element(format!("v4l2src: {e}")))?;
+            }
+            None => dst.copy_from_slice(frame),
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame is the part of the mapping the driver filled (#580). The
+    /// mapping is the whole `sizeimage`; an MJPG frame is a fraction of it,
+    /// and the rest is what an earlier frame left there.
+    #[test]
+    fn the_frame_is_what_the_driver_filled() {
+        let mapping = vec![0xAAu8; 600_000];
+        assert_eq!(frame_bytes(&mapping, 50_000).len(), 50_000);
+        assert_eq!(frame_bytes(&mapping, 0).len(), 600_000, "0: not said");
+        assert_eq!(frame_bytes(&mapping, 700_000).len(), 600_000, "clamped");
+    }
+
+    /// A frame the driver flagged, or filled short of its layout, is
+    /// incomplete, and is dropped rather than shown with stale rows (#580).
+    #[test]
+    fn a_frame_the_driver_did_not_finish_is_incomplete() {
+        use crate::converters::PixelFormat;
+        let shape = |raw| FrameShape {
+            raw,
+            padded: None,
+            width: 640,
+            height: 480,
+        };
+        let yuyv = shape(Some(PixelFormat::Yuyv));
+        assert!(yuyv.complete(640 * 480 * 2));
+        assert!(!yuyv.complete(400_000), "short of 614400");
+        // A compressed frame is as long as the driver says.
+        assert!(shape(None).complete(50_000));
+        // Padded: the layout's own length.
+        let padded = FrameShape {
+            raw: Some(PixelFormat::Nv12),
+            padded: Some((
+                PixelFormat::Nv12,
+                driver_layout(PixelFormat::Nv12, 6, 4, 16).unwrap(),
+            )),
+            width: 6,
+            height: 4,
+        };
+        assert!(padded.complete(64 + 16 + 6));
+        assert!(!padded.complete(64 + 6));
+    }
+
+    /// Padded rows are dropped on the copy, so the frame leaves packed, as
+    /// its metadata says (#580). The copy took the padding along, under
+    /// packed geometry: every row after the first was sheared.
+    #[test]
+    fn padded_rows_leave_packed() {
+        use crate::converters::PixelFormat;
+        use crate::format::PlaneLayout;
+
+        // 6x2 YUYV (12 bytes a row) with rows 16 bytes apart; NV12 and I420
+        // 6x4 with a 16-byte luma stride.
+        for (format, width, height) in [
+            (PixelFormat::Yuyv, 6, 2),
+            (PixelFormat::Nv12, 6, 4),
+            (PixelFormat::I420, 6, 4),
+        ] {
+            let layout = driver_layout(format, width, height, 16).expect("padded");
+            let packed = PlaneLayout::packed(format, width, height);
+            // A frame in the driver's layout: each used byte is its index in
+            // the packed frame, the padding 0xEE.
+            let mut driver = vec![0xEEu8; layout.full_span_len(format, width, height)];
+            let mut expected = Vec::new();
+            for (plane, dense) in layout
+                .resolved(format, width, height)
+                .zip(packed.resolved(format, width, height))
+            {
+                for row in 0..plane.rows {
+                    for x in 0..plane.row_bytes {
+                        let value = (dense.offset + row * dense.row_bytes + x) as u8;
+                        driver[plane.offset + row * plane.stride + x] = value;
+                        expected.push(value);
+                    }
+                }
+            }
+
+            let shape = FrameShape {
+                raw: Some(format),
+                padded: Some((format, layout)),
+                width,
+                height,
+            };
+            let len = shape.len(driver.len());
+            let mut out = vec![0u8; len];
+            shape.copy(&driver, &mut out).unwrap();
+            assert_eq!(out, expected, "{format:?}");
+        }
+
+        // The layouts themselves, as V4L2 defines the single-planar formats
+        // (review: the copy above checks the repack against the layout,
+        // not the layout against V4L2). (offset, stride) per plane.
+        for (format, height, planes) in [
+            (PixelFormat::Yuyv, 2, vec![(0, 16)]),
+            (PixelFormat::Nv12, 4, vec![(0, 16), (64, 16)]),
+            (PixelFormat::I420, 4, vec![(0, 16), (64, 8), (80, 8)]),
+        ] {
+            let layout = driver_layout(format, 6, height, 16).expect("padded");
+            let got: Vec<(usize, usize)> = layout
+                .resolved(format, 6, height)
+                .map(|plane| (plane.offset, plane.stride))
+                .collect();
+            assert_eq!(got, planes, "{format:?}");
+        }
+
+        // Packed rows, or no stride from the driver: nothing to undo.
+        assert!(driver_layout(PixelFormat::Yuyv, 6, 2, 12).is_none());
+        assert!(driver_layout(PixelFormat::Yuyv, 6, 2, 0).is_none());
+    }
 
     /// The arena must be sized from the driver's sizeimage, not the
     /// per-fourcc estimate — a 640x480 MJPG frame can exceed width*height

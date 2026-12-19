@@ -822,8 +822,9 @@ impl Metadata {
 
     /// Declare a strided frame: geometry plus an explicit per-plane layout
     /// (#194). Same format handling as
-    /// [`set_video_dims`](Self::set_video_dims); only External-emitting
-    /// producers (e.g. dav1d without the de-stride copy) need this.
+    /// [`set_video_dims`](Self::set_video_dims); only a producer whose
+    /// frames leave where they were written needs this: External ones
+    /// (dav1d without the de-stride copy) and dma-buf ones (VA-API, V4L2).
     pub fn set_video_planes(
         &mut self,
         width: u32,
