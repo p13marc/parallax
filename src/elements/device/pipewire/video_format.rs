@@ -10,18 +10,6 @@ use spa::param::video::{VideoFormat, VideoInfoRaw};
 use crate::clock::ClockTime;
 use crate::format::{Framerate, PixelFormat};
 
-/// The packed RGB formats a capture stream offers, best first. Each has a
-/// [`PixelFormat`] that holds its bytes as they are, so the copy out of
-/// PipeWire's buffer is the only one.
-pub(in crate::elements::device) const RGB_FORMATS: [VideoFormat; 6] = [
-    VideoFormat::BGRx,
-    VideoFormat::BGRA,
-    VideoFormat::RGBx,
-    VideoFormat::RGBA,
-    VideoFormat::RGB,
-    VideoFormat::BGR,
-];
-
 /// What a camera stream offers (#444): the packed 4:2:2 formats a UVC
 /// camera sends raw — YUY2 is what the usual laptop webcam has — then the
 /// RGB ones, for a virtual camera. MJPG is compressed, and not offered.
@@ -248,9 +236,6 @@ mod tests {
 
     #[test]
     fn every_offered_format_has_a_pixel_format_that_holds_it() {
-        for format in RGB_FORMATS {
-            assert!(pixel_format(format).is_some(), "{format:?}");
-        }
         assert_eq!(pixel_format(VideoFormat::RGB), Some(PixelFormat::Rgb24));
         assert_eq!(pixel_format(VideoFormat::BGRx), Some(PixelFormat::Bgra));
         assert_eq!(pixel_format(VideoFormat::NV12), None, "not offered here");
@@ -338,8 +323,6 @@ mod tests {
 
     #[test]
     fn the_offer_is_a_pod_pipewire_can_read() {
-        let bytes = enum_format_pod(&RGB_FORMATS).unwrap();
-        assert!(spa::pod::Pod::from_bytes(&bytes).is_some());
         let bytes = enum_format_pod(&CAMERA_FORMATS).unwrap();
         assert!(spa::pod::Pod::from_bytes(&bytes).is_some());
         assert!(enum_format_pod(&[]).is_err());

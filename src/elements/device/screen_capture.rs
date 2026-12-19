@@ -40,6 +40,7 @@ use ashpd::desktop::screencast::{
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use pipewire as pw;
 use pw::spa;
+use spa::param::video::VideoFormat;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::buffer::Buffer;
@@ -54,6 +55,19 @@ use crate::pipeline::flow::FlowStateHandle;
 use super::DeviceError;
 use super::pipewire::video_format;
 use super::pipewire::{Capture, CaptureState, POLL_SLICE, VIDEO_QUEUE, budget_for};
+
+/// The packed RGB formats the stream offers the compositor, best first.
+/// Each has a [`PixelFormat`] that holds its bytes as they are, so the copy
+/// out of PipeWire's buffer is the only one, and each is one the source's
+/// caps declare. A camera's offer is `video_format::CAMERA_FORMATS`.
+const RGB_FORMATS: [VideoFormat; 6] = [
+    VideoFormat::BGRx,
+    VideoFormat::BGRA,
+    VideoFormat::RGBx,
+    VideoFormat::RGBA,
+    VideoFormat::RGB,
+    VideoFormat::BGR,
+];
 
 /// Screen capture source type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -433,7 +447,7 @@ impl ScreenCaptureSrc {
             .register()
             .map_err(|e| format!("Failed to register listener: {}", e))?;
 
-        let format_bytes = video_format::enum_format_pod(&video_format::RGB_FORMATS)?;
+        let format_bytes = video_format::enum_format_pod(&RGB_FORMATS)?;
         let format_pod = spa::pod::Pod::from_bytes(&format_bytes)
             .ok_or_else(|| "Failed to create format pod".to_string())?;
         let mut params = [format_pod];
@@ -621,6 +635,7 @@ impl Drop for ScreenCaptureSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::FormatCaps;
 
     #[test]
     fn test_config_defaults() {
@@ -665,6 +680,41 @@ mod tests {
         assert!(!config.show_cursor);
         assert_eq!(config.restore_token, Some("test_token_123".to_string()));
         assert_eq!(config.max_frames, Some(100));
+    }
+
+    /// What the stream offers is what the source declares (#657: the offer
+    /// lives here, beside its one reader): every format offered has a
+    /// [`PixelFormat`] that holds it, the caps list exactly those, and the
+    /// offer is a pod PipeWire can read.
+    #[test]
+    fn the_offer_is_what_the_caps_declare() {
+        let offered: Vec<PixelFormat> = RGB_FORMATS
+            .iter()
+            .map(|&format| {
+                video_format::pixel_format(format).unwrap_or_else(|| panic!("{format:?}"))
+            })
+            .collect();
+        let caps = ScreenCaptureSrc::default_config().output_media_caps();
+        let [cap] = caps.capabilities() else {
+            panic!("one capability: {caps:?}");
+        };
+        let FormatCaps::VideoRaw(video) = &cap.format else {
+            panic!("raw video: {:?}", cap.format);
+        };
+        let CapsValue::List(declared) = &video.pixel_format else {
+            panic!("a list of pixel formats: {:?}", video.pixel_format);
+        };
+        for format in &offered {
+            assert!(
+                declared.contains(format),
+                "{format:?} offered, not declared"
+            );
+        }
+        for format in declared {
+            assert!(offered.contains(format), "{format:?} declared, not offered");
+        }
+        let bytes = video_format::enum_format_pod(&RGB_FORMATS).unwrap();
+        assert!(spa::pod::Pod::from_bytes(&bytes).is_some());
     }
 
     #[test]

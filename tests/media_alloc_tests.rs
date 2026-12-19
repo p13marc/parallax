@@ -1555,4 +1555,102 @@ mod heap_share {
         let large = send("WebSocketSink (512 kB)", 512 * 1024);
         same_at_any_size(&small, &large);
     }
+
+    /// `PipeWireSink` playing into a PipeWire sink (#702): the whole
+    /// per-buffer path on this thread — `consume`, the gap fill, `enqueue`,
+    /// the push into the ring under its lock, the wait for room. The ring is
+    /// reserved when the stream is configured (#605), so in steady state a
+    /// buffer costs the one copy into it and nothing from the heap. Each
+    /// buffer used to be copied into a `Vec` of its own size, and each gap
+    /// into a `Vec` of silence: a share of 1 or more. The unit test beside
+    /// the ring (`a_stream_plays_through_the_ring_it_started_with`) holds the
+    /// ring alone, and would pass an allocation next to it.
+    ///
+    /// The process callback runs on PipeWire's thread, which this allocator
+    /// does not count; the records it reads are reserved with the ring, and
+    /// a unit test holds that (`a_reported_delay_does_not_size_the_ring`).
+    ///
+    /// Needs a PipeWire daemon and a sink it may play to, named by
+    /// `PARALLAX_PIPEWIRE_SINK`: a null sink, never a speaker, made as
+    /// `tests/pipewire_clock_tests.rs` says. CI's PipeWire job has no daemon,
+    /// so it builds this and skips it; asked for with `--ignored` and no
+    /// variable, it fails saying so.
+    ///
+    /// ```text
+    /// PARALLAX_PIPEWIRE_SINK=parallax-smoke cargo test --features pipewire \
+    ///   --test media_alloc_tests pipewire_sink_heap_share -- --ignored --nocapture
+    /// ```
+    #[cfg(feature = "pipewire")]
+    #[test]
+    #[ignore = "needs PARALLAX_PIPEWIRE_SINK: a PipeWire sink to play to"]
+    fn pipewire_sink_heap_share() {
+        use parallax::element::{AsyncSink, ConsumeContext};
+        use parallax::elements::PipeWireSink;
+        use parallax::event::{Event, SegmentEvent};
+        use parallax::format::{AudioFormat, MediaFormat, SampleFormat};
+        use parallax::pipeline::EndReason;
+        use std::time::Duration;
+
+        // 40 ms of 48 kHz stereo F32 a buffer, the spacing `buffers` stamps.
+        // Every fifth is 10 ms of it, so the next one starts 30 ms after it
+        // ends: a gap longer than a quantum, which the sink fills with
+        // silence.
+        const FRAME: usize = 2 * 4;
+        const FULL: usize = 1_920 * FRAME;
+        const SHORT: usize = 480 * FRAME;
+        // The first configures the stream; past a few more the queue is at
+        // its limit, and every buffer waits for the device to take one.
+        const WARM: usize = 20;
+
+        let target = std::env::var("PARALLAX_PIPEWIRE_SINK")
+            .ok()
+            .filter(|name| !name.is_empty())
+            .expect("PARALLAX_PIPEWIRE_SINK must name a sink to play to (a null sink)");
+        let format = MediaFormat::AudioRaw(AudioFormat::new(48_000, 2, SampleFormat::F32Le));
+        let input = buffers(80, FULL, |n, data| {
+            // Silence, in case the sink is not the null one it should be.
+            data.fill(0);
+            let mut metadata = Metadata::new();
+            metadata.format = Some(format.clone());
+            (if n % 5 == 4 { SHORT } else { FULL }, metadata)
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sink = PipeWireSink::audio(Some(&target)).expect("the PipeWire daemon");
+        // A Time segment, so the buffers have a running time and a gap is
+        // one.
+        sink.handle_downstream_event(Event::Segment(SegmentEvent::new_time(
+            ClockTime::ZERO,
+            None,
+        )));
+
+        // Under a deadline: a stream that is not linked takes nothing, and
+        // the sink would wait for room for ever.
+        let mut input = input.into_iter();
+        let warm: Vec<Buffer> = input.by_ref().take(WARM).collect();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                for unit in &warm {
+                    sink.consume(&ConsumeContext::new(unit)).await.unwrap();
+                }
+            })
+            .await
+            .expect("the warm-up played within 10 s: is the stream linked to the sink?");
+        });
+        drop(warm);
+
+        let measured = steady("PipeWireSink (40 ms of F32)", input.collect(), 0, |unit| {
+            let len = unit.len() as u64;
+            runtime
+                .block_on(sink.consume(&ConsumeContext::new(&unit)))
+                .unwrap();
+            (1, len)
+        });
+        // Drop what is queued rather than wait for it to play.
+        runtime.block_on(sink.finish(EndReason::Aborted)).unwrap();
+        measured.within(super::PAYLOAD_FREE, "");
+    }
 }

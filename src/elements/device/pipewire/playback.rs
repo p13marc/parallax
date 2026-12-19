@@ -2185,11 +2185,18 @@ mod tests {
         assert_eq!(fifo.queued, 0);
     }
 
-    /// #605: a stream plays through the ring the sink allocated for it.
-    /// Each buffer was copied into a `Vec` of its own size, and a gap into a
-    /// `Vec` of silence.
+    /// #605: a stream plays through the ring the sink reserved for it, every
+    /// byte once and in order, and the ring is never reallocated. Each buffer
+    /// was copied into a `Vec` of its own size, and a gap into a `Vec` of
+    /// silence.
+    ///
+    /// This holds the ring, not the heap: an allocation beside the `Fifo`
+    /// would pass it. The heap traffic of the whole per-buffer path —
+    /// `consume`, `enqueue`, `push_when_room` — is measured by
+    /// `pipewire_sink_heap_share` in `tests/media_alloc_tests.rs` (#702),
+    /// which needs a PipeWire daemon and so runs only by hand.
     #[test]
-    fn a_stream_plays_without_asking_the_heap() {
+    fn a_stream_plays_through_the_ring_it_started_with() {
         let mut fifo = Fifo::default();
         fifo.reserve(4096);
         let ring = (fifo.ring.as_ptr(), fifo.ring.len());
