@@ -57,6 +57,37 @@ with no fixed rate goes on by the time between the two frames' arrivals.
 A stamp less than a frame behind (and less than 50 ms) is jitter, not a
 restart, and is left as it is.
 
+### Fixed: `PipeWireSink`'s clock is exact at a coarse quantum: no late frames at start-up or across a pause (#611)
+
+At a 170 ms graph cycle (`node.force-quantum=8192`), the clock the sink
+provides read behind and then stepped forward. Paced video dropped frames:
+two at start-up and five across a pause.
+
+- **Silence counted as content.** A report computed `handed − ahead`, so
+  silence in flight (the padding of a short first quantum, the silence of a
+  pause) counted as content. The sink now records each buffer it hands the
+  device (where it starts, its silence, its content). A report maps the
+  device's position to content exactly. A report taken in silence is dated
+  when the content resumes, so the clock holds through the silence and runs
+  from there; with nothing after it (an underrun) the clock stalls.
+- **Padding goes first.** A short quantum is padded at the front, so its
+  audio runs on into the next quantum without a gap.
+- **The pause takes the tail back.** What the graph already held when the
+  pause came plays out after the clock froze, and a stream flush cannot
+  recall it. The first paused cycle now rewinds the FIFO's ring to the
+  frozen position (the ring keeps what the graph holds behind its head). The
+  tail plays again after the resume and the clock does not step. The cost is
+  hearing up to a quantum plus the graph's delay twice.
+- **The resume holds the clock** until the first report after it, rather
+  than interpolating from a report taken before the pause. The paused flag
+  comes down only after the clock is unfrozen and stalled, so no report can
+  land in between.
+- **Records are kept until heard.** A report reads the device's position
+  through every buffer it may still be playing, up to 256 of them, where
+  sixteen did not cover a Bluetooth sink's delay at a small quantum. A
+  position before the stream's first frame is silence, so a first quantum
+  the queue filled no longer starts the clock a cycle early.
+
 ### Fixed: `PipeWireSink` queues audio in a ring, not a `Vec` per buffer (#605)
 
 `consume` copied every buffer into a new `Vec<u8>` of its size, and a

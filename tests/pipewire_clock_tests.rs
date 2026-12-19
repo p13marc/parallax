@@ -12,6 +12,11 @@
 //! pw-cli destroy <id>
 //! ```
 //!
+//! Run them at a coarse quantum too, with `node.force-quantum=8192` added to
+//! the null sink's props: a 170 ms graph cycle at 48 kHz, where a clock that
+//! counts silence as content, or audio played out after a pause, is several
+//! video frames out and shows as late frames (#611).
+//!
 //! The tests are `#[ignore]`d, so a run without a sink reports them as
 //! ignored rather than passed; asked for with `--ignored` and no variable,
 //! they fail saying so. The audio is silence, and the sink is told not to
