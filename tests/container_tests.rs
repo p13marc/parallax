@@ -6,6 +6,12 @@
 // MP4 Demuxer Tests
 // ============================================================================
 
+/// Milliseconds as the muxer's times.
+#[cfg(feature = "mp4-demux")]
+fn ms(n: u64) -> parallax::clock::ClockTime {
+    parallax::clock::ClockTime::from_millis(n)
+}
+
 #[cfg(feature = "mp4-demux")]
 mod mp4_demux_tests {
     use parallax::elements::demux::{Mp4Codec, Mp4TrackType};
@@ -51,6 +57,7 @@ mod mp4_demux_tests {
 
 #[cfg(feature = "mp4-demux")]
 mod mp4_mux_tests {
+    use super::ms;
     use std::io::Cursor;
 
     use parallax::elements::mux::{
@@ -62,7 +69,7 @@ mod mp4_mux_tests {
     fn test_mp4_mux_config_h264() {
         let config = Mp4MuxConfig::h264();
         assert_eq!(config.major_brand, "isom");
-        assert_eq!(config.timescale, 1000);
+        assert_eq!(config.timescale, 90_000);
         assert!(config.compatible_brands.contains(&"avc1".to_string()));
     }
 
@@ -178,11 +185,11 @@ mod mp4_mux_tests {
 
         // Write some video samples (30fps = 33ms per frame)
         let frame_data = vec![0u8; 1000]; // Dummy frame data
-        mux.write_video_sample(video_track, &frame_data, 0, 33, true)
+        mux.write_video_sample(video_track, &frame_data, ms(0), ms(0), ms(33), true)
             .expect("Should write keyframe");
-        mux.write_video_sample(video_track, &frame_data, 33, 33, false)
+        mux.write_video_sample(video_track, &frame_data, ms(33), ms(33), ms(33), false)
             .expect("Should write P-frame");
-        mux.write_video_sample(video_track, &frame_data, 66, 33, false)
+        mux.write_video_sample(video_track, &frame_data, ms(66), ms(66), ms(33), false)
             .expect("Should write P-frame");
 
         // Check stats
@@ -207,7 +214,7 @@ mod mp4_mux_tests {
         // Write some audio samples (AAC frame ~23ms at 44100Hz)
         let audio_data = vec![0u8; 512]; // Dummy AAC frame
         for i in 0..10 {
-            mux.write_audio_sample(audio_track, &audio_data, i * 23, 23)
+            mux.write_audio_sample(audio_track, &audio_data, ms(i * 23), ms(23))
                 .expect("Should write audio sample");
         }
 
@@ -233,7 +240,7 @@ mod mp4_mux_tests {
             .expect("Should add video track");
 
         let frame_data = vec![0u8; 100];
-        mux.write_video_sample(video_track, &frame_data, 0, 33, true)
+        mux.write_video_sample(video_track, &frame_data, ms(0), ms(0), ms(33), true)
             .expect("Should write frame");
 
         // Finish the file
@@ -287,6 +294,7 @@ mod mp4_mux_tests {
 
 #[cfg(feature = "mp4-demux")]
 mod mp4_roundtrip_tests {
+    use super::ms;
     use std::io::Cursor;
 
     use parallax::elements::demux::{Mp4Codec, Mp4Demux, Mp4TrackType};
@@ -311,11 +319,11 @@ mod mp4_roundtrip_tests {
         let frame2 = vec![0x00, 0x00, 0x00, 0x01, 0x41]; // P frame marker
         let frame3 = vec![0x00, 0x00, 0x00, 0x01, 0x41]; // P frame marker
 
-        mux.write_video_sample(video_track, &frame1, 0, 33, true)
+        mux.write_video_sample(video_track, &frame1, ms(0), ms(0), ms(33), true)
             .unwrap();
-        mux.write_video_sample(video_track, &frame2, 33, 33, false)
+        mux.write_video_sample(video_track, &frame2, ms(33), ms(33), ms(33), false)
             .unwrap();
-        mux.write_video_sample(video_track, &frame3, 66, 33, false)
+        mux.write_video_sample(video_track, &frame3, ms(66), ms(66), ms(33), false)
             .unwrap();
 
         let output = mux.finish().expect("Should finalize");
@@ -389,7 +397,7 @@ mod mp4_roundtrip_tests {
         // Write some audio frames (dummy AAC data, ~23ms each)
         for i in 0..5 {
             let audio_data = vec![0xFF, 0xF1, 0x50, 0x80]; // AAC ADTS header start
-            mux.write_audio_sample(audio_track, &audio_data, i * 23, 23)
+            mux.write_audio_sample(audio_track, &audio_data, ms(i * 23), ms(23))
                 .unwrap();
         }
 
@@ -444,17 +452,17 @@ mod mp4_roundtrip_tests {
         let video_data = vec![0u8; 100];
         let audio_data = vec![0u8; 50];
 
-        mux.write_video_sample(video_track, &video_data, 0, 33, true)
+        mux.write_video_sample(video_track, &video_data, ms(0), ms(0), ms(33), true)
             .unwrap();
-        mux.write_audio_sample(audio_track, &audio_data, 0, 21)
+        mux.write_audio_sample(audio_track, &audio_data, ms(0), ms(21))
             .unwrap();
-        mux.write_video_sample(video_track, &video_data, 33, 33, false)
+        mux.write_video_sample(video_track, &video_data, ms(33), ms(33), ms(33), false)
             .unwrap();
-        mux.write_audio_sample(audio_track, &audio_data, 21, 21)
+        mux.write_audio_sample(audio_track, &audio_data, ms(21), ms(21))
             .unwrap();
-        mux.write_video_sample(video_track, &video_data, 66, 33, false)
+        mux.write_video_sample(video_track, &video_data, ms(66), ms(66), ms(33), false)
             .unwrap();
-        mux.write_audio_sample(audio_track, &audio_data, 42, 21)
+        mux.write_audio_sample(audio_track, &audio_data, ms(42), ms(21))
             .unwrap();
 
         let output = mux.finish().expect("Should finalize");
@@ -510,12 +518,12 @@ mod mp4_roundtrip_tests {
         for i in 0..20u64 {
             let is_key = i % 5 == 0;
             let data = if is_key { &keyframe } else { &delta };
-            mux.write_video_sample(video_track, data, i * 100, 100, is_key)
+            mux.write_video_sample(video_track, data, ms(i * 100), ms(i * 100), ms(100), is_key)
                 .unwrap();
         }
         let audio_data = vec![0xFFu8, 0xF1, 0x50, 0x80];
         for i in 0..95u64 {
-            mux.write_audio_sample(audio_track, &audio_data, i * 21, 21)
+            mux.write_audio_sample(audio_track, &audio_data, ms(i * 21), ms(21))
                 .unwrap();
         }
 
@@ -738,7 +746,7 @@ mod mp4_roundtrip_tests {
         // all zero, then the END element (0b111) padding the fourth byte.
         for i in 0..5u64 {
             // 1024 samples at 48 kHz ≈ 21 ms per frame.
-            mux.write_audio_sample(audio_track, &[0x00, 0x00, 0x00, 0x07], i * 21, 21)
+            mux.write_audio_sample(audio_track, &[0x00, 0x00, 0x00, 0x07], ms(i * 21), ms(21))
                 .unwrap();
         }
         let mp4_data = mux.finish().expect("Should finalize").into_inner();
@@ -887,7 +895,7 @@ mod mp4_roundtrip_tests {
                 let pts = (gop * 7 + shown) * 100 + 100;
                 let is_key = i == 0;
                 let data = if is_key { &keyframe } else { &delta };
-                mux.write_sample(video_track, data, pts, dts, 100, is_key)
+                mux.write_sample(video_track, data, ms(pts), ms(dts), ms(100), is_key)
                     .unwrap();
                 written.push((pts, dts));
             }

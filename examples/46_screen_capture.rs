@@ -114,11 +114,9 @@ async fn main() -> Result<()> {
         .threads(0); // 0 = auto-detect (uses all available cores)
     let encoder = H264Encoder::new(encoder_config)?;
 
-    // 4. MP4 muxer (transform, not sink - outputs complete MP4 on flush)
-    // The muxer writes the size it is given into the file's header, whatever
-    // the screen is: it does not read it from the stream yet (#590).
-    let mp4_config = Mp4MuxTransformConfig::new(1920, 1080).with_framerate(framerate);
-    let mp4_mux = Mp4MuxTransform::new(mp4_config);
+    // 4. MP4 muxer (transform, not sink - outputs complete MP4 on flush).
+    //    It takes the picture size and each frame's timing from the stream.
+    let mp4_mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
 
     // 5. File sink to write the MP4 data
     let output_filename = "screen_capture.mp4";

@@ -118,6 +118,25 @@ impl<'a> BitReader<'a> {
         self.bits(1).map(|b| b == 1)
     }
 
+    /// An unsigned Exp-Golomb code, `ue(v)` (H.264 9.1). `None` past the end
+    /// or for a code of more than 32 bits.
+    pub(super) fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while !self.flag()? {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some(((1u64 << zeros) - 1 + u64::from(self.bits(zeros)?)) as u32)
+    }
+
+    /// A signed Exp-Golomb code, `se(v)` (H.264 9.1.1).
+    pub(super) fn se(&mut self) -> Option<i32> {
+        let k = i64::from(self.ue()?);
+        Some(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) } as i32)
+    }
+
     /// Skip `n` bits, which may be more than a `bits` call can return.
     pub(super) fn skip(&mut self, n: u32) -> Option<()> {
         let end = self.bit.checked_add(n as usize)?;
@@ -207,6 +226,19 @@ mod tests {
     fn fixture(name: &str) -> Vec<u8> {
         let path = format!("{}/../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    /// The longest Exp-Golomb code a stream can send is read, not a panic
+    /// (review 1042): 31 leading zeros, then 31 bits, the most `ue` lets
+    /// through, give 2^32 - 2. A 32nd zero, or a code cut short, is `None`.
+    #[test]
+    fn the_longest_exp_golomb_code_is_read_and_a_longer_one_refused() {
+        let longest = [0, 0, 0, 0x01, 0xFF, 0xFF, 0xFF, 0xFE];
+        assert_eq!(BitReader::new(&longest).ue(), Some(u32::MAX - 1));
+        assert_eq!(BitReader::new(&longest).se(), Some(-i32::MAX));
+        assert_eq!(BitReader::new(&[0, 0, 0, 0, 0xFF]).ue(), None);
+        assert_eq!(BitReader::new(&[0, 0, 0, 0x01, 0xFF]).ue(), None);
+        assert_eq!(BitReader::new(&[0; 4]).ue(), None);
     }
 
     #[test]

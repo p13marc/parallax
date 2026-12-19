@@ -252,6 +252,48 @@ more, and the live manifest states `timeShiftBufferDepth` (the window's
 span). The file was deleted before the manifest that drops it was written,
 so a client told to start at the oldest segment could find it gone.
 
+### Fixed: `Mp4Mux` times samples by their timestamps, and the MP4 elements take the picture size from the stream (#554, #590)
+
+**Breaking.**
+
+- `Mp4Mux`'s writers take `ClockTime`s:
+  `write_sample(track, data, pts, dts, duration, sync)`,
+  `write_video_sample(track, data, pts, dts, duration, key)`,
+  `write_video_sample_annex_b(...)` likewise, and
+  `write_audio_sample(track, data, pts, duration)`. They used to take
+  milliseconds.
+- `Mp4FileSinkConfig::new()` and `Mp4MuxTransformConfig::new()` take no
+  size, and `with_framerate` is gone from both. The stream states both.
+- `Mp4MuxConfig::timescale`, the movie's timescale, defaults to 90 000
+  instead of 1000. The `mp4` crate adds each sample's duration to
+  `mvhd`/`tkhd` in it, rounding down every time, so in milliseconds a 30 fps
+  frame counted 33 ms and a 300 s file's header said 297 s.
+- A stream with B-frames whose decode times are not stated (its DTS is its
+  PTS, as Matroska input gives) is refused at its first B-frame. It used to
+  be written, presented in decode order. #650 tracks deriving them.
+- So is a stream whose decode time does not advance from one sample to the
+  next. A producer that stamps nothing (every `pts` ZERO) used to be timed
+  by its frame count; now each sample would last no time at all.
+- `Mp4MuxStats::video_samples`/`audio_samples` count every sample written,
+  by its track's kind. `write_sample` used to count none, and only the
+  typed writers counted.
+
+The `mp4` crate writes a sample's duration and ignores its start time.
+`Mp4FileSink` and `Mp4MuxTransform` gave every frame
+`(1000 / framerate) as u64` milliseconds and wrote PTS as DTS. So a 30 fps
+recording ran 1 % short, a dropped frame closed up, and a B-frame stream
+was presented in decode order. A track now counts in its own timescale
+(90 kHz for video, the sample rate for audio). Each sample lasts until the
+next one's decode time; a track's last sample takes its stated duration,
+or else the one before it. PTS − DTS is written as the composition offset.
+
+The size written into `tkhd`/`avc1` came from the constructor whatever the
+stream was, so a 2560×1440 screen recorded as 1920×1080 (example 46). It
+now comes from the first keyframe's `Metadata::coded_video_dims`, or else
+from its SPS (the new `parallax_core::codec::h264::sps_picture_size`), which
+is where an MPEG-TS stream states it. A stream with neither is an error.
+Both elements now begin the file at a keyframe even when given codec data.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

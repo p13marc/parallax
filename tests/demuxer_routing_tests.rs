@@ -15,6 +15,12 @@ use parallax::metadata::Metadata;
 use parallax::pipeline::{Executor, Pipeline};
 use std::sync::OnceLock;
 
+/// Milliseconds as the MP4 muxer's times.
+#[cfg(feature = "mp4-demux")]
+fn ms(n: u64) -> parallax::clock::ClockTime {
+    parallax::clock::ClockTime::from_millis(n)
+}
+
 fn arena() -> &'static SharedArena {
     static ARENA: OnceLock<SharedArena> = OnceLock::new();
     ARENA.get_or_init(|| SharedArena::new(64, 512).unwrap())
@@ -212,9 +218,9 @@ async fn mp4_demux_source_routes_av_branches() {
     let delta = [0x00, 0x00, 0x00, 0x02, 0x41, 0x9A];
     for i in 0..6u64 {
         let data: &[u8] = if i == 0 { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, i == 0)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), i == 0)
             .unwrap();
-        mux.write_audio_sample(audio, &[0xAAu8, 0xBB], i * 100, 100)
+        mux.write_audio_sample(audio, &[0xAAu8, 0xBB], ms(i * 100), ms(100))
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();
@@ -289,8 +295,9 @@ async fn mp4_demux_source_loops_at_eos() {
         mux.write_video_sample(
             video,
             &[0x00, 0x00, 0x00, 0x02, 0x65, 0xAA],
-            i * 100,
-            100,
+            ms(i * 100),
+            ms(i * 100),
+            ms(100),
             true,
         )
         .unwrap();
@@ -352,8 +359,9 @@ fn mp4_demux_source_loop_switches_at_runtime() {
         mux.write_video_sample(
             video,
             &[0x00, 0x00, 0x00, 0x02, 0x65, 0xAA],
-            i * 100,
-            100,
+            ms(i * 100),
+            ms(i * 100),
+            ms(100),
             true,
         )
         .unwrap();
@@ -430,7 +438,7 @@ async fn mp4_demux_source_seeks_at_runtime() {
     for i in 0..20u64 {
         let is_key = i.is_multiple_of(5);
         let data: &[u8] = if is_key { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, is_key)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), is_key)
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();
@@ -541,7 +549,7 @@ async fn mp4_demux_source_snap_after_seeks_at_runtime() {
     for i in 0..20u64 {
         let is_key = i.is_multiple_of(5);
         let data: &[u8] = if is_key { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, is_key)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), is_key)
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();
@@ -1030,7 +1038,7 @@ async fn mp4_fast_forward_emits_keyframes_only() {
     for i in 0..20u64 {
         let is_key = i.is_multiple_of(5);
         let data: &[u8] = if is_key { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, is_key)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), is_key)
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();
@@ -1160,7 +1168,7 @@ async fn mp4_segment_seek_loops_gaplessly() {
     for i in 0..20u64 {
         let is_key = i.is_multiple_of(5);
         let data: &[u8] = if is_key { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, is_key)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), is_key)
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();
@@ -1323,7 +1331,7 @@ async fn mp4_plain_seek_with_stop_ends_at_stop() {
     for i in 0..20u64 {
         let is_key = i.is_multiple_of(5);
         let data: &[u8] = if is_key { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, is_key)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), is_key)
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();
@@ -1408,7 +1416,7 @@ async fn mp4_reverse_seek_walks_keyframes_backward() {
     for i in 0..20u64 {
         let is_key = i.is_multiple_of(5);
         let data: &[u8] = if is_key { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, is_key)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), is_key)
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();
@@ -1531,7 +1539,7 @@ async fn mp4_accurate_seek_segment_starts_at_the_request() {
     for i in 0..20u64 {
         let is_key = i.is_multiple_of(5);
         let data: &[u8] = if is_key { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, is_key)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), is_key)
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();

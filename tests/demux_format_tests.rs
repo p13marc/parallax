@@ -25,6 +25,12 @@ use parallax::format::{MediaFormat, VideoCodec};
 use parallax::metadata::Metadata;
 use parallax::pipeline::{Executor, Pipeline};
 
+/// Milliseconds as the MP4 muxer's times.
+#[cfg(feature = "mp4-demux")]
+fn ms(n: u64) -> parallax::clock::ClockTime {
+    parallax::clock::ClockTime::from_millis(n)
+}
+
 /// The codec a buffer declares, whichever way it was declared.
 fn declared_codec(meta: &Metadata) -> Option<VideoCodec> {
     match meta.format {
@@ -138,9 +144,9 @@ async fn mp4_stamps_codec_and_geometry_on_both_branches() {
     let delta = [0x00, 0x00, 0x00, 0x02, 0x41, 0x9A];
     for i in 0..6u64 {
         let data: &[u8] = if i == 0 { &keyframe } else { &delta };
-        mux.write_video_sample(video, data, i * 100, 100, i == 0)
+        mux.write_video_sample(video, data, ms(i * 100), ms(i * 100), ms(100), i == 0)
             .unwrap();
-        mux.write_audio_sample(audio, &[0xAAu8, 0xBB], i * 100, 100)
+        mux.write_audio_sample(audio, &[0xAAu8, 0xBB], ms(i * 100), ms(100))
             .unwrap();
     }
     let mp4_data = mux.finish().unwrap().into_inner();

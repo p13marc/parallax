@@ -33,14 +33,16 @@
 //! let audio_config = Mp4AudioTrackConfig::aac(44100, 2);
 //! let audio_track = mux.add_audio_track(audio_config)?;
 //!
-//! // Write samples
-//! mux.write_sample(video_track, &video_data, pts, dts, is_keyframe)?;
-//! mux.write_sample(audio_track, &audio_data, pts, dts, true)?;
+//! // Write samples: times are `ClockTime`s. A sample lasts until the next
+//! // one's decode time; the duration given is used only for a track's last.
+//! mux.write_sample(video_track, &video_data, pts, dts, duration, is_keyframe)?;
+//! mux.write_sample(audio_track, &audio_data, pts, pts, duration, true)?;
 //!
 //! // Finalize
 //! mux.finish()?;
 //! ```
 
+use crate::clock::ClockTime;
 use crate::error::{Error, Result};
 
 use mp4::{
@@ -62,7 +64,13 @@ pub struct Mp4MuxConfig {
     pub minor_version: u32,
     /// Compatible brands (default: ["isom", "iso2", "avc1", "mp41"]).
     pub compatible_brands: Vec<String>,
-    /// Timescale (ticks per second, default: 1000).
+    /// The movie's timescale (ticks per second, default: 90 000): what
+    /// `mvhd` and `tkhd` count the duration in. A track counts its samples
+    /// in its own: 90 kHz for video, the sample rate for audio. The `mp4`
+    /// crate adds each sample's duration to the header in this timescale,
+    /// rounding down every time, so it should divide the tracks' evenly:
+    /// counted in milliseconds, a 30 fps frame of 3000 ticks was 33 ms, and
+    /// the header said 297 s for a 300 s file.
     pub timescale: u32,
 }
 
@@ -77,7 +85,7 @@ impl Default for Mp4MuxConfig {
                 "avc1".to_string(),
                 "mp41".to_string(),
             ],
-            timescale: 1000,
+            timescale: VIDEO_TIMESCALE,
         }
     }
 }
@@ -99,7 +107,7 @@ impl Mp4MuxConfig {
                 "hev1".to_string(),
                 "mp41".to_string(),
             ],
-            timescale: 1000,
+            timescale: VIDEO_TIMESCALE,
         }
     }
 
@@ -109,7 +117,7 @@ impl Mp4MuxConfig {
             major_brand: "isom".to_string(),
             minor_version: 512,
             compatible_brands: vec!["isom".to_string(), "iso2".to_string(), "mp41".to_string()],
-            timescale: 1000,
+            timescale: VIDEO_TIMESCALE,
         }
     }
 }
@@ -296,7 +304,7 @@ pub struct Mp4MuxStats {
 ///
 /// // Write video frames
 /// for frame in frames {
-///     mux.write_video_sample(video_track, &frame.data, frame.pts_ms, frame.is_keyframe)?;
+///     mux.write_video_sample(video_track, &frame.data, frame.pts, frame.dts, frame.duration, frame.is_keyframe)?;
 /// }
 ///
 /// // Finalize the file
@@ -305,15 +313,57 @@ pub struct Mp4MuxStats {
 pub struct Mp4Mux<W: Write + Seek> {
     writer: Mp4Writer<W>,
     stats: Mp4MuxStats,
-    #[allow(dead_code)]
-    timescale: u32,
-    track_count: u32,
+    tracks: Vec<TrackState>,
     /// Where a sample is put together for the `mp4` crate, which takes
     /// each one as a `Bytes`. One allocation, the size of the largest
-    /// sample so far: a sample is split off the front and frozen, the
-    /// writer copies it to the file and lets go, and with nothing else
-    /// holding the storage the next sample takes it back from the start.
+    /// sample so far: once a sample is complete it trades places with its
+    /// track's `open_bytes`, and the storage it trades for comes back from
+    /// the start once the crate has let the sample it held go.
     scratch: bytes::BytesMut,
+}
+
+/// A video track's timescale: the MPEG clock, which every common frame rate
+/// divides — 30000/1001 fps is 3003 ticks a frame (#554: the track counted
+/// whole milliseconds, so 30 fps ran 1 % short).
+const VIDEO_TIMESCALE: u32 = 90_000;
+
+/// Samples in an AAC frame: an audio sample nothing came after lasts this
+/// long, short of anything better.
+const AAC_FRAME: u32 = 1024;
+
+/// One track's place in the file.
+#[derive(Debug)]
+struct TrackState {
+    /// Ticks per second its samples are counted in.
+    timescale: u32,
+    video: bool,
+    /// The newest sample. The `mp4` crate writes a sample's duration, and
+    /// nothing else of its time, so a sample waits here until the next one's
+    /// decode time says how long it is.
+    open: Option<OpenSample>,
+    /// The open sample's bytes.
+    open_bytes: bytes::BytesMut,
+    /// The last duration a sample was given, for a last sample that states
+    /// none.
+    last_duration: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenSample {
+    /// Decode time, in the track's timescale.
+    dts: u64,
+    /// Presentation minus decode time, in the track's timescale.
+    cts: i32,
+    sync: bool,
+    /// What the producer said it lasts: read only if nothing comes after.
+    stated: ClockTime,
+    dts_ns: ClockTime,
+}
+
+/// `ns` nanoseconds in `timescale` ticks, rounded. Durations are differences
+/// of these, so rounding never accumulates.
+fn ticks(ns: u64, timescale: u32) -> u64 {
+    ((u128::from(ns) * u128::from(timescale) + 500_000_000) / 1_000_000_000) as u64
 }
 
 impl<W: Write + Seek> Mp4Mux<W> {
@@ -348,13 +398,12 @@ impl<W: Write + Seek> Mp4Mux<W> {
         Ok(Self {
             writer: mp4_writer,
             stats: Mp4MuxStats::default(),
-            timescale: config.timescale,
-            track_count: 0,
+            tracks: Vec::new(),
             scratch: bytes::BytesMut::new(),
         })
     }
 
-    /// Add a video track to the MP4 file.
+    /// Add a video track to the MP4 file, counted at 90 kHz.
     ///
     /// Returns the track ID (1-based).
     pub fn add_video_track(&mut self, config: Mp4VideoTrackConfig) -> Result<u32> {
@@ -374,18 +423,10 @@ impl<W: Write + Seek> Mp4Mux<W> {
                 height: config.height,
             }),
         };
-
-        let track_config = TrackConfig::from(media_config);
-
-        self.writer
-            .add_track(&track_config)
-            .map_err(|e| Error::Config(format!("Failed to add video track: {}", e)))?;
-
-        self.track_count += 1;
-        Ok(self.track_count)
+        self.add_track(media_config, VIDEO_TIMESCALE, true, "video")
     }
 
-    /// Add an audio track to the MP4 file.
+    /// Add an audio track to the MP4 file, counted at its sample rate.
     ///
     /// Returns the track ID (1-based).
     pub fn add_audio_track(&mut self, config: Mp4AudioTrackConfig) -> Result<u32> {
@@ -403,15 +444,35 @@ impl<W: Write + Seek> Mp4Mux<W> {
                 })
             }
         };
+        if config.sample_rate == 0 {
+            return Err(Error::Config("mp4mux: an audio track at 0 Hz".into()));
+        }
+        self.add_track(media_config, config.sample_rate, false, "audio")
+    }
 
-        let track_config = TrackConfig::from(media_config);
-
+    fn add_track(
+        &mut self,
+        media_config: MediaConfig,
+        timescale: u32,
+        video: bool,
+        kind: &str,
+    ) -> Result<u32> {
+        // The crate gives every track a timescale of 1000 (its own "XXX").
+        let track_config = TrackConfig {
+            timescale,
+            ..TrackConfig::from(media_config)
+        };
         self.writer
             .add_track(&track_config)
-            .map_err(|e| Error::Config(format!("Failed to add audio track: {}", e)))?;
-
-        self.track_count += 1;
-        Ok(self.track_count)
+            .map_err(|e| Error::Config(format!("Failed to add {kind} track: {e}")))?;
+        self.tracks.push(TrackState {
+            timescale,
+            video,
+            open: None,
+            open_bytes: bytes::BytesMut::new(),
+            last_duration: 0,
+        });
+        Ok(self.tracks.len() as u32)
     }
 
     /// Convert sample rate to AAC frequency index.
@@ -462,76 +523,178 @@ impl<W: Write + Seek> Mp4Mux<W> {
 
     /// Write a sample to a track.
     ///
+    /// A sample lasts until the next sample of its track is decoded, so it
+    /// is written when that one arrives — or by [`finish`](Self::finish),
+    /// which gives the last one `duration`.
+    ///
     /// # Arguments
     ///
     /// * `track_id` - The track ID (returned from `add_video_track` or `add_audio_track`).
     /// * `data` - The sample data (encoded frame).
-    /// * `pts_ms` - Presentation timestamp in milliseconds.
-    /// * `dts_ms` - Decode timestamp in milliseconds (use same as PTS if no B-frames).
-    /// * `duration_ms` - Duration of this sample in milliseconds.
+    /// * `pts` - When the sample is presented.
+    /// * `dts` - When it is decoded: the PTS, unless frames are reordered.
+    /// * `duration` - How long the producer says it lasts, `ZERO` or `NONE`
+    ///   if it says nothing. Only a track's last sample reads it.
     /// * `is_sync` - Whether this is a sync point (keyframe for video, always true for audio).
+    ///
+    /// # Errors
+    ///
+    /// A sample with no PTS or DTS, a decode time that goes back, and a
+    /// gap or a reordering too large for the file's 32-bit fields.
     pub fn write_sample(
         &mut self,
         track_id: u32,
         data: &[u8],
-        pts_ms: u64,
-        dts_ms: u64,
-        duration_ms: u32,
+        pts: ClockTime,
+        dts: ClockTime,
+        duration: ClockTime,
         is_sync: bool,
     ) -> Result<()> {
         self.scratch.clear();
         self.scratch.extend_from_slice(data);
-        self.write_scratch(track_id, pts_ms, dts_ms, duration_ms, is_sync)
+        self.take_scratch(track_id, pts, dts, duration, is_sync)
     }
 
-    /// Write what is in `scratch` as one sample.
-    fn write_scratch(
+    /// Take what is in `scratch` as the track's newest sample, which writes
+    /// the one before it.
+    fn take_scratch(
         &mut self,
         track_id: u32,
-        pts_ms: u64,
-        dts_ms: u64,
-        duration_ms: u32,
+        pts: ClockTime,
+        dts: ClockTime,
+        stated: ClockTime,
         is_sync: bool,
     ) -> Result<()> {
-        // The sample used to be a fresh `Bytes` copy of the caller's slice
-        // — and for H.264 a copy of a `Vec` the AVCC conversion had just
-        // made: two allocations the size of the sample, per sample (#381).
-        let bytes = self.scratch.split().freeze();
-        let len = bytes.len();
-        let sample = Mp4Sample {
-            start_time: dts_ms,
-            duration: duration_ms,
-            rendering_offset: (pts_ms as i64 - dts_ms as i64) as i32,
-            is_sync,
-            bytes,
-        };
+        let index = (track_id as usize)
+            .checked_sub(1)
+            .filter(|&i| i < self.tracks.len())
+            .ok_or_else(|| Error::Config(format!("mp4mux: there is no track {track_id}")))?;
+        if pts.is_none() || dts.is_none() {
+            return Err(Error::Element(format!(
+                "mp4mux: a sample on track {track_id} with no timestamp"
+            )));
+        }
+        let track = &self.tracks[index];
+        let (dts_ticks, pts_ticks) = (
+            ticks(dts.nanos(), track.timescale),
+            ticks(pts.nanos(), track.timescale),
+        );
+        let cts = i32::try_from(pts_ticks as i64 - dts_ticks as i64).map_err(|_| {
+            Error::Element(format!(
+                "mp4mux: PTS {pts} and DTS {dts} are too far apart for a sample's offset"
+            ))
+        })?;
+        if let Some(open) = track.open {
+            // A decode time that does not advance would close the held
+            // sample at a duration of zero: every frame of a producer that
+            // stamps nothing (`pts` ZERO throughout) shown at one instant.
+            // That is refused, not written (review 1043).
+            if dts_ticks == open.dts {
+                return Err(Error::Element(format!(
+                    "mp4mux: two samples on track {track_id} decode at {dts}. Each sample's \
+                     duration is the gap to the next one's decode time, so a stream must \
+                     state when each of its buffers is due"
+                )));
+            }
+            let Some(gap) = dts_ticks.checked_sub(open.dts) else {
+                return Err(Error::Element(format!(
+                    "mp4mux: track {track_id}'s decode time went back from {} to {dts}. \
+                     A stream with B-frames needs its decode times stated, and a producer \
+                     that gives its PTS as the DTS (Matroska input) cannot be muxed to MP4 \
+                     yet (#650)",
+                    open.dts_ns
+                )));
+            };
+            let duration = u32::try_from(gap).map_err(|_| {
+                Error::Element(format!(
+                    "mp4mux: a gap of {gap} ticks on track {track_id} does not fit a sample \
+                     duration"
+                ))
+            })?;
+            self.write_open(index, duration)?;
+        }
 
-        let written = self.writer.write_sample(track_id, &sample);
-        // Let go before anything else: it is what gives `scratch` its
-        // storage back.
-        drop(sample);
-        written.map_err(|e| Error::Config(format!("Failed to write sample: {}", e)))?;
-
+        let len = self.scratch.len() as u64;
+        let track = &mut self.tracks[index];
+        std::mem::swap(&mut track.open_bytes, &mut self.scratch);
+        track.open = Some(OpenSample {
+            dts: dts_ticks,
+            cts,
+            sync: is_sync,
+            stated,
+            dts_ns: dts,
+        });
         self.stats.samples_written += 1;
-        self.stats.bytes_written += len as u64;
-
+        self.stats.bytes_written += len;
         if is_sync {
             self.stats.keyframes += 1;
         }
-
+        if track.video {
+            self.stats.video_samples += 1;
+        } else {
+            self.stats.audio_samples += 1;
+        }
         Ok(())
+    }
+
+    /// Write track `index`'s open sample, `duration` ticks long.
+    fn write_open(&mut self, index: usize, duration: u32) -> Result<()> {
+        let track = &mut self.tracks[index];
+        let Some(open) = track.open.take() else {
+            return Ok(());
+        };
+        // The sample used to be a fresh `Bytes` copy of the caller's slice
+        // — and for H.264 a copy of a `Vec` the AVCC conversion had just
+        // made: two allocations the size of the sample, per sample (#381).
+        let sample = Mp4Sample {
+            start_time: open.dts,
+            duration,
+            rendering_offset: open.cts,
+            is_sync: open.sync,
+            bytes: track.open_bytes.split().freeze(),
+        };
+        let written = self.writer.write_sample(index as u32 + 1, &sample);
+        // Let go before anything else: it is what gives `open_bytes` its
+        // storage back.
+        drop(sample);
+        written.map_err(|e| Error::Config(format!("Failed to write sample: {}", e)))?;
+        track.last_duration = duration;
+        Ok(())
+    }
+
+    /// How long track `index`'s last sample lasts: what it said, else what
+    /// the one before it lasted, else a frame at 30 fps or an AAC frame.
+    fn last_duration(&self, index: usize) -> u32 {
+        let track = &self.tracks[index];
+        let stated = track
+            .open
+            .map(|open| open.stated)
+            .filter(|d| d.is_some() && *d > ClockTime::ZERO);
+        if let Some(stated) = stated {
+            return ticks(stated.nanos(), track.timescale).min(u64::from(u32::MAX)) as u32;
+        }
+        if track.last_duration > 0 {
+            return track.last_duration;
+        }
+        if track.video {
+            VIDEO_TIMESCALE / 30
+        } else {
+            AAC_FRAME
+        }
     }
 
     /// Write an H.264 or HEVC access unit given in Annex-B form: each start
     /// code becomes the 4-byte length MP4 stores, as
     /// [`annex_b_to_avcc`](crate::codec::annexb::annex_b_to_avcc) would make
     /// it, without the sample existing anywhere but on its way to the file.
+    /// Times as [`write_sample`](Self::write_sample).
     pub fn write_video_sample_annex_b(
         &mut self,
         track_id: u32,
         access_unit: &[u8],
-        pts_ms: u64,
-        duration_ms: u32,
+        pts: ClockTime,
+        dts: ClockTime,
+        duration: ClockTime,
         is_keyframe: bool,
     ) -> Result<()> {
         self.scratch.clear();
@@ -540,78 +703,51 @@ impl<W: Write + Seek> Mp4Mux<W> {
                 .extend_from_slice(&(nal.data.len() as u32).to_be_bytes());
             self.scratch.extend_from_slice(nal.data);
         }
-        self.write_video_scratch(track_id, pts_ms, duration_ms, is_keyframe)
+        self.take_scratch(track_id, pts, dts, duration, is_keyframe)
     }
 
-    /// Write what is in `scratch` as one video sample, decoded when it is
-    /// shown. The one way a video sample is counted, whichever form the
-    /// caller had it in.
-    fn write_video_scratch(
-        &mut self,
-        track_id: u32,
-        pts_ms: u64,
-        duration_ms: u32,
-        is_keyframe: bool,
-    ) -> Result<()> {
-        self.write_scratch(track_id, pts_ms, pts_ms, duration_ms, is_keyframe)?;
-        self.stats.video_samples += 1;
-        Ok(())
-    }
-
-    /// Write a video sample with automatic timestamp handling.
-    ///
-    /// # Arguments
-    ///
-    /// * `track_id` - The video track ID.
-    /// * `data` - The encoded video frame data.
-    /// * `pts_ms` - Presentation timestamp in milliseconds.
-    /// * `duration_ms` - Duration of this frame in milliseconds.
-    /// * `is_keyframe` - Whether this is a keyframe (IDR frame).
+    /// Write a video sample already in the form MP4 stores. Times as
+    /// [`write_sample`](Self::write_sample).
     pub fn write_video_sample(
         &mut self,
         track_id: u32,
         data: &[u8],
-        pts_ms: u64,
-        duration_ms: u32,
+        pts: ClockTime,
+        dts: ClockTime,
+        duration: ClockTime,
         is_keyframe: bool,
     ) -> Result<()> {
-        self.scratch.clear();
-        self.scratch.extend_from_slice(data);
-        self.write_video_scratch(track_id, pts_ms, duration_ms, is_keyframe)
+        self.write_sample(track_id, data, pts, dts, duration, is_keyframe)
     }
 
-    /// Write an audio sample.
-    ///
-    /// Audio samples are always sync points.
-    ///
-    /// # Arguments
-    ///
-    /// * `track_id` - The audio track ID.
-    /// * `data` - The encoded audio frame data.
-    /// * `pts_ms` - Presentation timestamp in milliseconds.
-    /// * `duration_ms` - Duration of this audio frame in milliseconds.
+    /// Write an audio sample, decoded when it is presented and always a
+    /// sync point. Times as [`write_sample`](Self::write_sample).
     pub fn write_audio_sample(
         &mut self,
         track_id: u32,
         data: &[u8],
-        pts_ms: u64,
-        duration_ms: u32,
+        pts: ClockTime,
+        duration: ClockTime,
     ) -> Result<()> {
-        self.write_sample(track_id, data, pts_ms, pts_ms, duration_ms, true)?;
-        self.stats.audio_samples += 1;
-        Ok(())
+        self.write_sample(track_id, data, pts, pts, duration, true)
     }
 
-    /// Get muxer statistics.
+    /// Get muxer statistics: the samples taken, the newest of each track
+    /// included, which is written once the next one or `finish` says how
+    /// long it is.
     pub fn stats(&self) -> &Mp4MuxStats {
         &self.stats
     }
 
     /// Finalize the MP4 file.
     ///
-    /// This writes the moov box and completes the file.
+    /// This writes each track's last sample and the moov box.
     /// The muxer cannot be used after calling this method.
     pub fn finish(mut self) -> Result<W> {
+        for index in 0..self.tracks.len() {
+            let duration = self.last_duration(index);
+            self.write_open(index, duration)?;
+        }
         self.writer
             .write_end()
             .map_err(|e| Error::Config(format!("Failed to finalize MP4: {}", e)))?;
@@ -624,7 +760,7 @@ impl<W: Write + Seek> std::fmt::Debug for Mp4Mux<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mp4Mux")
             .field("stats", &self.stats)
-            .field("track_count", &self.track_count)
+            .field("tracks", &self.tracks.len())
             .finish()
     }
 }
@@ -638,15 +774,112 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
+/// The H.264 track [`Mp4FileSink`] and [`Mp4MuxTransform`] write: set up
+/// from the first keyframe — its parameter sets, unless given, and its
+/// picture size from `Metadata::coded_video_dims`, which every encoder and
+/// container demuxer in the tree stamps (#590: the size was taken at
+/// construction, and a 2560×1440 stream was written as whatever the
+/// constructor said) — and timed by each access unit's own PTS and DTS
+/// (#554: by a frame count at a fixed whole-millisecond duration).
+struct H264Track<W: Write + Seek> {
+    muxer: Option<Mp4Mux<W>>,
+    track: u32,
+    frames: u64,
+    /// What came before the first keyframe, and was not written.
+    skipped: u64,
+}
+
+impl<W: Write + Seek> H264Track<W> {
+    fn new() -> Self {
+        Self {
+            muxer: None,
+            track: 0,
+            frames: 0,
+            skipped: 0,
+        }
+    }
+
+    /// Write `buffer`, an Annex-B access unit. `open` makes what the file
+    /// is written to, once there is a keyframe to begin it with.
+    fn take(
+        &mut self,
+        buffer: &Buffer,
+        codec_data: (&Option<Vec<u8>>, &Option<Vec<u8>>),
+        what: &str,
+        open: impl FnOnce() -> Result<W>,
+    ) -> Result<()> {
+        let data = buffer.as_bytes();
+        let meta = buffer.metadata();
+        let keyframe = meta.is_keyframe() || crate::codec::annexb::has_idr(data);
+        if self.muxer.is_none() {
+            if !keyframe {
+                self.skipped += 1;
+                tracing::debug!("{what}: waiting for a keyframe");
+                return Ok(());
+            }
+            let (sps, pps) = match codec_data {
+                (Some(sps), Some(pps)) => (sps.clone(), pps.clone()),
+                _ => match crate::codec::annexb::extract_param_sets(data) {
+                    (Some(sps), Some(pps)) => (sps, pps),
+                    _ => {
+                        self.skipped += 1;
+                        tracing::debug!("{what}: waiting for a keyframe with SPS and PPS");
+                        return Ok(());
+                    }
+                },
+            };
+            // Metadata first; the SPS for a producer that stamps no
+            // geometry, as the MPEG-TS demuxer does.
+            let Some((width, height)) = meta
+                .coded_video_dims()
+                .or_else(|| crate::codec::h264::sps_picture_size(&sps))
+            else {
+                return Err(Error::Element(format!(
+                    "{what}: the H.264 stream states its picture size neither in \
+                     Metadata::coded_video_dims nor in a readable SPS"
+                )));
+            };
+            let size = |n: u32| {
+                u16::try_from(n).map_err(|_| {
+                    Error::Element(format!("{what}: a {width}x{height} picture is too large"))
+                })
+            };
+            // Sized before the file is opened, so a refused stream leaves
+            // no empty file behind.
+            let (width_px, height_px) = (size(width)?, size(height)?);
+            let mut muxer = Mp4Mux::new(open()?, Mp4MuxConfig::h264())?;
+            self.track = muxer
+                .add_video_track(Mp4VideoTrackConfig::h264(width_px, height_px, &sps, &pps))?;
+            self.muxer = Some(muxer);
+            tracing::info!("{what}: H.264 {width}x{height}");
+        }
+        let muxer = self.muxer.as_mut().expect("set up above");
+        // Annex-B in, the length-prefixed form MP4 stores out — converted
+        // on the way to the file.
+        muxer.write_video_sample_annex_b(
+            self.track,
+            data,
+            meta.pts,
+            meta.effective_dts(),
+            meta.duration,
+            keyframe,
+        )?;
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// Write the last sample and the `moov`; `None` if nothing was written.
+    fn finish(&mut self) -> Result<Option<W>> {
+        self.muxer.take().map(Mp4Mux::finish).transpose()
+    }
+}
+
 /// Configuration for the MP4 file sink.
-#[derive(Debug, Clone)]
+///
+/// It holds no picture size, frame rate or timing (#554, #590): the stream
+/// states them.
+#[derive(Debug, Clone, Default)]
 pub struct Mp4FileSinkConfig {
-    /// Video width in pixels.
-    pub width: u16,
-    /// Video height in pixels.
-    pub height: u16,
-    /// Frame rate (frames per second).
-    pub framerate: f32,
     /// H.264 SPS data (extracted from first keyframe if not provided).
     pub sps: Option<Vec<u8>>,
     /// H.264 PPS data (extracted from first keyframe if not provided).
@@ -655,20 +888,8 @@ pub struct Mp4FileSinkConfig {
 
 impl Mp4FileSinkConfig {
     /// Create a new MP4 file sink configuration.
-    pub fn new(width: u16, height: u16) -> Self {
-        Self {
-            width,
-            height,
-            framerate: 30.0,
-            sps: None,
-            pps: None,
-        }
-    }
-
-    /// Set the frame rate.
-    pub fn with_framerate(mut self, fps: f32) -> Self {
-        self.framerate = fps;
-        self
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Set the H.264 SPS/PPS data.
@@ -681,17 +902,19 @@ impl Mp4FileSinkConfig {
 
 /// MP4 file sink element for H.264 video.
 ///
-/// This element writes H.264 encoded video frames to an MP4 file.
-/// It automatically extracts SPS/PPS from the first keyframe and
-/// creates a properly formatted MP4 file.
+/// This element writes H.264 encoded video frames to an MP4 file. The file
+/// begins at the first keyframe; its parameter sets come from that keyframe
+/// unless given, and its picture size from that buffer's
+/// `Metadata::coded_video_dims` (an error if it has none). Each frame is
+/// timed by its own PTS and DTS, so a dropped frame leaves its gap and a
+/// B-frame stream is presented in order.
 ///
 /// # Example
 ///
 /// ```rust,ignore
 /// use parallax::elements::mux::{Mp4FileSink, Mp4FileSinkConfig};
 ///
-/// let config = Mp4FileSinkConfig::new(1920, 1080).with_framerate(30.0);
-/// let sink = Mp4FileSink::new("output.mp4", config)?;
+/// let sink = Mp4FileSink::new("output.mp4", Mp4FileSinkConfig::new())?;
 ///
 /// // Use in pipeline
 /// pipeline.add_sink("mp4sink", sink);
@@ -699,31 +922,17 @@ impl Mp4FileSinkConfig {
 pub struct Mp4FileSink {
     path: PathBuf,
     config: Mp4FileSinkConfig,
-    muxer: Option<Mp4Mux<BufWriter<File>>>,
-    video_track: Option<u32>,
-    frame_count: u64,
-    frame_duration_ms: u64,
-    /// Extracted SPS from first keyframe
-    sps: Option<Vec<u8>>,
-    /// Extracted PPS from first keyframe
-    pps: Option<Vec<u8>>,
+    track: H264Track<BufWriter<File>>,
 }
 
 impl Mp4FileSink {
-    /// Create a new MP4 file sink.
+    /// Create a new MP4 file sink. The file is created at the first
+    /// keyframe.
     pub fn new<P: AsRef<Path>>(path: P, config: Mp4FileSinkConfig) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let frame_duration_ms = (1000.0 / config.framerate) as u64;
-
         Ok(Self {
-            path,
+            path: path.as_ref().to_path_buf(),
             config,
-            muxer: None,
-            video_track: None,
-            frame_count: 0,
-            frame_duration_ms,
-            sps: None,
-            pps: None,
+            track: H264Track::new(),
         })
     }
 
@@ -745,33 +954,9 @@ impl Mp4FileSink {
         crate::codec::annexb::annex_b_to_avcc(data)
     }
 
-    /// Initialize the muxer with the given SPS/PPS.
-    fn initialize_muxer(&mut self, sps: &[u8], pps: &[u8]) -> Result<()> {
-        let file = File::create(&self.path)?;
-        let writer = BufWriter::new(file);
-
-        let mut muxer = Mp4Mux::new(writer, Mp4MuxConfig::h264())?;
-
-        let video_config =
-            Mp4VideoTrackConfig::h264(self.config.width, self.config.height, sps, pps);
-        let track_id = muxer.add_video_track(video_config)?;
-
-        self.muxer = Some(muxer);
-        self.video_track = Some(track_id);
-
-        tracing::info!(
-            "MP4 muxer initialized: {}x{} @ {} fps",
-            self.config.width,
-            self.config.height,
-            self.config.framerate
-        );
-
-        Ok(())
-    }
-
     /// Get the number of frames written.
     pub fn frame_count(&self) -> u64 {
-        self.frame_count
+        self.track.frames
     }
 
     /// Finalize and close the MP4 file.
@@ -787,11 +972,10 @@ impl Mp4FileSink {
     /// share. Idempotent — the muxer is taken, so a second call does nothing,
     /// which is what lets `Drop` stay a backstop for an aborted pipeline.
     fn finalize(&mut self) -> Result<()> {
-        if let Some(muxer) = self.muxer.take() {
-            muxer.finish()?;
+        if self.track.finish()?.is_some() {
             tracing::info!(
                 "MP4 file finalized: {} frames written to {:?}",
-                self.frame_count,
+                self.track.frames,
                 self.path
             );
         }
@@ -813,71 +997,16 @@ impl Sink for Mp4FileSink {
     }
 
     fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
-        let data = ctx.buffer().as_bytes();
-
-        // Check if this is a keyframe (contains SPS/PPS or IDR NAL)
-        let is_keyframe = data.len() > 4 && {
-            // Look for IDR NAL unit (type 5) or SPS (type 7)
-            let mut found_idr = false;
-            let mut i = 0;
-            while i + 4 < data.len() {
-                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
-                    let nal_type = data[i + 4] & 0x1F;
-                    if nal_type == 5 || nal_type == 7 {
-                        found_idr = true;
-                        break;
-                    }
-                    i += 4;
-                } else {
-                    i += 1;
-                }
-            }
-            found_idr
-        };
-
-        // If muxer not initialized, try to extract SPS/PPS from this frame
-        if self.muxer.is_none() {
-            // Try config first
-            let (sps, pps) = if self.config.sps.is_some() && self.config.pps.is_some() {
-                (
-                    self.config.sps.clone().unwrap(),
-                    self.config.pps.clone().unwrap(),
-                )
-            } else {
-                // Extract from frame data
-                let (extracted_sps, extracted_pps) = Self::extract_sps_pps(data);
-                match (extracted_sps, extracted_pps) {
-                    (Some(s), Some(p)) => (s, p),
-                    _ => {
-                        // Can't initialize yet, skip this frame
-                        tracing::debug!("Waiting for keyframe with SPS/PPS...");
-                        return Ok(());
-                    }
-                }
-            };
-
-            self.sps = Some(sps.clone());
-            self.pps = Some(pps.clone());
-            self.initialize_muxer(&sps, &pps)?;
+        let path = &self.path;
+        self.track.take(
+            ctx.buffer(),
+            (&self.config.sps, &self.config.pps),
+            "mp4filesink",
+            || Ok(BufWriter::new(File::create(path)?)),
+        )?;
+        if self.track.frames > 0 && self.track.frames.is_multiple_of(30) {
+            tracing::debug!("MP4: {} frames written", self.track.frames);
         }
-
-        let muxer = self.muxer.as_mut().unwrap();
-        let track_id = self.video_track.unwrap();
-
-        // Calculate PTS and duration
-        let pts_ms = self.frame_count * self.frame_duration_ms;
-        let duration_ms = self.frame_duration_ms as u32;
-
-        // Write sample
-        // Annex-B in, the length-prefixed form MP4 stores out — converted
-        // on the way to the file.
-        muxer.write_video_sample_annex_b(track_id, data, pts_ms, duration_ms, is_keyframe)?;
-        self.frame_count += 1;
-
-        if self.frame_count.is_multiple_of(30) {
-            tracing::debug!("MP4: {} frames written", self.frame_count);
-        }
-
         Ok(())
     }
 
@@ -898,9 +1027,7 @@ impl Sink for Mp4FileSink {
 /// a file at all.
 impl Drop for Mp4FileSink {
     fn drop(&mut self) {
-        if let Some(muxer) = self.muxer.take()
-            && let Err(e) = muxer.finish()
-        {
+        if let Err(e) = self.track.finish() {
             tracing::error!("Failed to finalize MP4 file: {}", e);
         }
     }
@@ -911,15 +1038,11 @@ impl std::fmt::Debug for Mp4FileSink {
         f.debug_struct("Mp4FileSink")
             .field("path", &self.path)
             .field("config", &self.config)
-            .field("frame_count", &self.frame_count)
-            .field("initialized", &self.muxer.is_some())
+            .field("frame_count", &self.track.frames)
+            .field("initialized", &self.track.muxer.is_some())
             .finish()
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 // ============================================================================
 // MP4 Mux Transform Element
@@ -932,14 +1055,11 @@ use crate::metadata::Metadata;
 use std::io::Cursor;
 
 /// Configuration for the MP4 mux transform.
-#[derive(Debug, Clone)]
+///
+/// It holds no picture size, frame rate or timing (#554, #590): the stream
+/// states them.
+#[derive(Debug, Clone, Default)]
 pub struct Mp4MuxTransformConfig {
-    /// Video width in pixels.
-    pub width: u16,
-    /// Video height in pixels.
-    pub height: u16,
-    /// Frame rate (frames per second).
-    pub framerate: f32,
     /// H.264 SPS data (extracted from first keyframe if not provided).
     pub sps: Option<Vec<u8>>,
     /// H.264 PPS data (extracted from first keyframe if not provided).
@@ -948,20 +1068,8 @@ pub struct Mp4MuxTransformConfig {
 
 impl Mp4MuxTransformConfig {
     /// Create a new MP4 mux transform configuration.
-    pub fn new(width: u16, height: u16) -> Self {
-        Self {
-            width,
-            height,
-            framerate: 30.0,
-            sps: None,
-            pps: None,
-        }
-    }
-
-    /// Set the frame rate.
-    pub fn with_framerate(mut self, fps: f32) -> Self {
-        self.framerate = fps;
-        self
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Set the H.264 SPS/PPS data.
@@ -977,6 +1085,7 @@ impl Mp4MuxTransformConfig {
 /// This element muxes H.264 encoded video frames into MP4 container format.
 /// Unlike `Mp4FileSink`, this element does NOT write to disk - it outputs
 /// the MP4 data as buffers that can be sent to any sink (file, network, etc.).
+/// Its track is set up and timed as `Mp4FileSink`'s is.
 ///
 /// **Important**: MP4 format requires seeking, so this element buffers all
 /// input frames in memory and outputs the complete MP4 file on `flush()`.
@@ -988,25 +1097,14 @@ impl Mp4MuxTransformConfig {
 /// use parallax::elements::mux::{Mp4MuxTransform, Mp4MuxTransformConfig};
 /// use parallax::elements::io::FileSink;
 ///
-/// let config = Mp4MuxTransformConfig::new(1920, 1080).with_framerate(30.0);
-/// let mux = Mp4MuxTransform::new(config);
+/// let mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
 /// let sink = FileSink::new("output.mp4");
 ///
 /// // Pipeline: ... -> H264Encoder -> Mp4MuxTransform -> FileSink
 /// ```
 pub struct Mp4MuxTransform {
     config: Mp4MuxTransformConfig,
-    /// In-memory buffer for MP4 data
-    buffer: Cursor<Vec<u8>>,
-    /// The muxer (initialized when SPS/PPS is available)
-    muxer: Option<Mp4Mux<Cursor<Vec<u8>>>>,
-    video_track: Option<u32>,
-    frame_count: u64,
-    frame_duration_ms: u64,
-    /// Extracted SPS from first keyframe
-    sps: Option<Vec<u8>>,
-    /// Extracted PPS from first keyframe
-    pps: Option<Vec<u8>>,
+    track: H264Track<Cursor<Vec<u8>>>,
     /// Whether we've already flushed
     flushed: bool,
 }
@@ -1014,137 +1112,29 @@ pub struct Mp4MuxTransform {
 impl Mp4MuxTransform {
     /// Create a new MP4 mux transform.
     pub fn new(config: Mp4MuxTransformConfig) -> Self {
-        let frame_duration_ms = (1000.0 / config.framerate) as u64;
-
         Self {
             config,
-            buffer: Cursor::new(Vec::new()),
-            muxer: None,
-            video_track: None,
-            frame_count: 0,
-            frame_duration_ms,
-            sps: None,
-            pps: None,
+            track: H264Track::new(),
             flushed: false,
         }
     }
 
-    /// Initialize the muxer with the given SPS/PPS.
-    fn initialize_muxer(&mut self, sps: &[u8], pps: &[u8]) -> Result<()> {
-        // Take the current buffer and create a fresh one
-        let buffer = std::mem::replace(&mut self.buffer, Cursor::new(Vec::new()));
-        self.buffer = buffer;
-
-        let mut muxer = Mp4Mux::new(
-            Cursor::new(Vec::with_capacity(1024 * 1024)), // Pre-allocate 1MB
-            Mp4MuxConfig::h264(),
-        )?;
-
-        let video_config =
-            Mp4VideoTrackConfig::h264(self.config.width, self.config.height, sps, pps);
-        let track_id = muxer.add_video_track(video_config)?;
-
-        self.muxer = Some(muxer);
-        self.video_track = Some(track_id);
-
-        tracing::info!(
-            "MP4 mux transform initialized: {}x{} @ {} fps",
-            self.config.width,
-            self.config.height,
-            self.config.framerate
-        );
-
-        Ok(())
-    }
-
     /// Get the number of frames muxed.
     pub fn frame_count(&self) -> u64 {
-        self.frame_count
-    }
-
-    /// Check if a NAL unit is a keyframe (contains SPS, PPS, or IDR).
-    fn is_keyframe(data: &[u8]) -> bool {
-        if data.len() <= 4 {
-            return false;
-        }
-
-        let mut i = 0;
-        while i + 4 < data.len() {
-            if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
-                let nal_type = data[i + 4] & 0x1F;
-                if nal_type == 5 || nal_type == 7 {
-                    // IDR or SPS
-                    return true;
-                }
-                i += 4;
-            } else {
-                i += 1;
-            }
-        }
-        false
+        self.track.frames
     }
 }
 
 impl Transform for Mp4MuxTransform {
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        let data = buffer.as_bytes();
-
-        let is_keyframe = Self::is_keyframe(data);
-
-        // If muxer not initialized, try to extract SPS/PPS from this frame
-        if self.muxer.is_none() {
-            // Try config first
-            let (sps, pps) = if self.config.sps.is_some() && self.config.pps.is_some() {
-                (
-                    self.config.sps.clone().unwrap(),
-                    self.config.pps.clone().unwrap(),
-                )
-            } else {
-                // Extract from frame data
-                let (extracted_sps, extracted_pps) = Mp4FileSink::extract_sps_pps(data);
-                match (extracted_sps, extracted_pps) {
-                    (Some(s), Some(p)) => (s, p),
-                    _ => {
-                        // Can't initialize yet, skip this frame
-                        tracing::debug!("MP4 mux: waiting for keyframe with SPS/PPS...");
-                        return Ok(Output::none());
-                    }
-                }
-            };
-
-            self.sps = Some(sps.clone());
-            self.pps = Some(pps.clone());
-            self.initialize_muxer(&sps, &pps)?;
-        }
-
-        let muxer = self.muxer.as_mut().unwrap();
-        let track_id = self.video_track.unwrap();
-
-        // Use buffer PTS if available, otherwise calculate from frame count
-        // This ensures proper timing when frames are dropped or arrive at variable rate
-        let pts_ms = {
-            let buffer_pts = buffer.metadata().pts;
-            if buffer_pts.is_some() && buffer_pts.millis() > 0 {
-                buffer_pts.millis()
-            } else {
-                // Fallback: calculate from frame count (for sources without PTS)
-                self.frame_count * self.frame_duration_ms
-            }
-        };
-        let duration_ms = self.frame_duration_ms as u32;
-
-        // Write sample
-        // Annex-B in, the length-prefixed form MP4 stores out — converted
-        // on the way to the file.
-        muxer.write_video_sample_annex_b(track_id, data, pts_ms, duration_ms, is_keyframe)?;
-        self.frame_count += 1;
-
-        if self.frame_count.is_multiple_of(30) {
-            tracing::debug!(
-                "MP4 mux: {} frames buffered, last pts={}ms",
-                self.frame_count,
-                pts_ms
-            );
+        self.track.take(
+            &buffer,
+            (&self.config.sps, &self.config.pps),
+            "mp4mux",
+            || Ok(Cursor::new(Vec::with_capacity(1024 * 1024))),
+        )?;
+        if self.track.frames > 0 && self.track.frames.is_multiple_of(30) {
+            tracing::debug!("MP4 mux: {} frames buffered", self.track.frames);
         }
 
         // Don't output anything during processing - MP4 requires all data for moov
@@ -1186,41 +1176,36 @@ impl Mp4MuxTransform {
         }
         self.flushed = true;
 
-        if let Some(muxer) = self.muxer.take() {
-            // Finalize the muxer and get the complete MP4 data
-            let cursor = muxer.finish()?;
-            let mp4_data = cursor.into_inner();
-
-            tracing::info!(
-                "MP4 mux: finalized {} frames, {} bytes",
-                self.frame_count,
-                mp4_data.len()
-            );
-
-            if mp4_data.is_empty() {
-                return Ok(None);
-            }
-
-            // Deliberately a bare one-slot arena rather than an `OutputArena`
-            // (#91): it is sized to the finalized MP4 and acquired immediately,
-            // so `PoolExhausted` is unreachable — and routing a whole-file
-            // output through the executor's shed path would silently truncate
-            // the file, which is far worse than failing.
-            let arena = SharedArena::new(mp4_data.len(), 1)
-                .map_err(|e| Error::AllocationFailed(format!("Failed to create arena: {}", e)))?;
-
-            let mut slot = arena.acquire().ok_or(Error::PoolExhausted)?;
-
-            slot.data_mut()[..mp4_data.len()].copy_from_slice(&mp4_data);
-
-            let handle = MemoryHandle::with_len(slot, mp4_data.len());
-            let buffer = Buffer::new(handle, Metadata::new());
-
-            Ok(Some(buffer))
-        } else {
+        let Some(cursor) = self.track.finish()? else {
             tracing::warn!("MP4 mux: no muxer initialized, no output");
-            Ok(None)
+            return Ok(None);
+        };
+        let mp4_data = cursor.into_inner();
+
+        tracing::info!(
+            "MP4 mux: finalized {} frames, {} bytes",
+            self.track.frames,
+            mp4_data.len()
+        );
+
+        if mp4_data.is_empty() {
+            return Ok(None);
         }
+
+        // Deliberately a bare one-slot arena rather than an `OutputArena`
+        // (#91): it is sized to the finalized MP4 and acquired immediately,
+        // so `PoolExhausted` is unreachable — and routing a whole-file
+        // output through the executor's shed path would silently truncate
+        // the file, which is far worse than failing.
+        let arena = SharedArena::new(mp4_data.len(), 1)
+            .map_err(|e| Error::AllocationFailed(format!("Failed to create arena: {}", e)))?;
+
+        let mut slot = arena.acquire().ok_or(Error::PoolExhausted)?;
+
+        slot.data_mut()[..mp4_data.len()].copy_from_slice(&mp4_data);
+
+        let handle = MemoryHandle::with_len(slot, mp4_data.len());
+        Ok(Some(Buffer::new(handle, Metadata::new())))
     }
 }
 
@@ -1228,8 +1213,8 @@ impl std::fmt::Debug for Mp4MuxTransform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mp4MuxTransform")
             .field("config", &self.config)
-            .field("frame_count", &self.frame_count)
-            .field("initialized", &self.muxer.is_some())
+            .field("frame_count", &self.track.frames)
+            .field("initialized", &self.track.muxer.is_some())
             .field("flushed", &self.flushed)
             .finish()
     }
@@ -1244,7 +1229,7 @@ mod tests {
     fn test_mp4_mux_config_default() {
         let config = Mp4MuxConfig::default();
         assert_eq!(config.major_brand, "isom");
-        assert_eq!(config.timescale, 1000);
+        assert_eq!(config.timescale, 90_000);
     }
 
     #[test]
@@ -1291,13 +1276,18 @@ mod tests {
                 ))
                 .unwrap();
             for n in 0..40usize {
-                let (unit, pts, key) = (unit(n), n as u64 * 40, n.is_multiple_of(5));
+                let (unit, key) = (unit(n), n.is_multiple_of(5));
+                let (pts, frame) = (
+                    ClockTime::from_millis(n as u64 * 40),
+                    ClockTime::from_millis(40),
+                );
                 if annex_b {
-                    mux.write_video_sample_annex_b(track, &unit, pts, 40, key)
+                    mux.write_video_sample_annex_b(track, &unit, pts, pts, frame, key)
                         .unwrap();
                 } else {
                     let avcc = crate::codec::annexb::annex_b_to_avcc(&unit);
-                    mux.write_video_sample(track, &avcc, pts, 40, key).unwrap();
+                    mux.write_video_sample(track, &avcc, pts, pts, frame, key)
+                        .unwrap();
                 }
             }
             assert_eq!(mux.stats().video_samples, 40);
@@ -1347,14 +1337,182 @@ mod tests {
 
     #[test]
     fn test_mp4_mux_transform_config() {
-        let config = Mp4MuxTransformConfig::new(1920, 1080)
-            .with_framerate(60.0)
-            .with_codec_data(vec![1, 2, 3], vec![4, 5, 6]);
-
-        assert_eq!(config.width, 1920);
-        assert_eq!(config.height, 1080);
-        assert_eq!(config.framerate, 60.0);
+        let config = Mp4MuxTransformConfig::new().with_codec_data(vec![1, 2, 3], vec![4, 5, 6]);
         assert_eq!(config.sps, Some(vec![1, 2, 3]));
         assert_eq!(config.pps, Some(vec![4, 5, 6]));
+    }
+
+    /// An access unit in Annex-B, stamped as an encoder stamps it.
+    fn access_unit(key: bool, pts_ms: u64, dts_ms: u64) -> Buffer {
+        let mut data = if key {
+            vec![
+                0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65,
+            ]
+        } else {
+            vec![0, 0, 0, 1, 0x41]
+        };
+        data.extend((0..200).map(|i| 0x80 | (i as u8 & 0x3f)));
+        let arena = SharedArena::new(data.len(), 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..data.len()].copy_from_slice(&data);
+        let mut meta = Metadata::from_pts(ClockTime::from_millis(pts_ms));
+        meta.dts = ClockTime::from_millis(dts_ms);
+        meta.set_coded_video_dims(crate::format::VideoCodec::H264, 2560, 1440);
+        if key {
+            meta = meta.keyframe();
+        }
+        Buffer::new(MemoryHandle::with_len(slot, data.len()), meta)
+    }
+
+    /// The file is timed by the stream and sized by it (#554, #590).
+    ///
+    /// Frames 40 ms apart, decoded in the order I P B B, then one dropped:
+    /// each sample lasts until the next one's decode time, at 90 kHz, and
+    /// its presentation is offset from its decode time. The track was
+    /// counted in whole milliseconds from a frame count at a fixed 30 fps,
+    /// so every sample lasted 33 ms, the gap closed up and the B-frames
+    /// were presented in decode order; and its size was the constructor's.
+    #[test]
+    fn the_file_is_timed_and_sized_by_the_stream() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        // (keyframe, pts, dts) in milliseconds; 160 ms is missing.
+        let frames = [
+            (true, 80, 0),
+            (false, 200, 40),
+            (false, 120, 80),
+            (false, 160, 120),
+            (false, 280, 200),
+            (false, 320, 240),
+        ];
+        for (key, pts, dts) in frames {
+            let mut unit = access_unit(key, pts, dts);
+            if dts == 240 {
+                // Not the 40 ms the samples before it last: the last
+                // sample takes the duration it states.
+                unit.metadata_mut().duration = ClockTime::from_millis(20);
+            }
+            assert!(mux.transform(unit).unwrap().is_empty());
+        }
+        let file = mux.flush().unwrap().into_iter().next().expect("the file");
+        let bytes = file.as_bytes().to_vec();
+
+        let mut reader = mp4::Mp4Reader::read_header(Cursor::new(&bytes), bytes.len() as u64)
+            .expect("a readable MP4");
+        let track = reader.tracks().get(&1).expect("the video track");
+        assert_eq!((track.width(), track.height()), (2560, 1440));
+        assert_eq!(track.timescale(), 90_000);
+
+        let got: Vec<(u64, u32, i32)> = (1..=frames.len() as u32)
+            .map(|id| {
+                let sample = reader.read_sample(1, id).unwrap().unwrap();
+                (sample.start_time, sample.duration, sample.rendering_offset)
+            })
+            .collect();
+        // (decode time, duration, presentation offset) in 90 kHz ticks.
+        assert_eq!(
+            got,
+            [
+                (0, 3_600, 7_200),
+                (3_600, 3_600, 14_400),
+                (7_200, 3_600, 3_600),
+                (10_800, 7_200, 3_600),
+                (18_000, 3_600, 7_200),
+                (21_600, 1_800, 7_200),
+            ]
+        );
+    }
+
+    /// The header lasts as long as the samples do (#554, before review).
+    /// The `mp4` crate adds each sample's duration to `mvhd`/`tkhd` in the
+    /// movie's timescale, rounding down: counted in milliseconds, a 30 fps
+    /// frame of 3000 ticks was 33 ms, and the header ran 1 % short.
+    #[test]
+    fn the_header_lasts_as_long_as_the_samples() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        let frames = 30u64;
+        for n in 0..frames {
+            let at = ClockTime::from_nanos(n * 1_000_000_000 / 30);
+            let mut unit = access_unit(n == 0, 0, 0);
+            let meta = unit.metadata_mut();
+            meta.pts = at;
+            meta.dts = at;
+            meta.duration = ClockTime::from_nanos(1_000_000_000 / 30);
+            assert!(mux.transform(unit).unwrap().is_empty());
+        }
+        let file = mux.flush().unwrap().into_iter().next().expect("the file");
+        let bytes = file.as_bytes().to_vec();
+        let mut reader = mp4::Mp4Reader::read_header(Cursor::new(&bytes), bytes.len() as u64)
+            .expect("a readable MP4");
+        let samples: u64 = (1..=frames as u32)
+            .map(|id| u64::from(reader.read_sample(1, id).unwrap().unwrap().duration))
+            .sum();
+        assert!(
+            samples.abs_diff(90_000) <= 1,
+            "{samples} ticks for one second"
+        );
+        assert_eq!(reader.moov.mvhd.timescale, 90_000);
+        assert_eq!(reader.moov.mvhd.duration, samples, "the movie header");
+        let track = reader.tracks().get(&1).expect("the video track");
+        assert_eq!(track.trak.tkhd.duration, samples, "the track header");
+    }
+
+    /// A stream whose producer stamps no picture size is sized by its SPS
+    /// (#590, before review): the MPEG-TS demuxer stamps no geometry, and
+    /// TS → MP4 was refused.
+    #[test]
+    fn a_stream_without_a_stated_size_is_sized_by_its_sps() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        // ffmpeg/libx264's SPS for 1920x1080, cropped from 68 macroblock rows.
+        let sps = [
+            0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x44, 0x00,
+            0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c, 0x60, 0xc6, 0x58,
+        ];
+        let mut data = vec![0, 0, 0, 1];
+        data.extend_from_slice(&sps);
+        data.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65]);
+        data.extend((0..200).map(|i| 0x80 | (i as u8 & 0x3f)));
+        let arena = SharedArena::new(data.len(), 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..data.len()].copy_from_slice(&data);
+        let mut meta = Metadata::from_pts(ClockTime::ZERO).keyframe();
+        meta.dts = ClockTime::ZERO;
+        meta.duration = ClockTime::from_millis(40);
+        assert!(meta.coded_video_dims().is_none());
+        let unit = Buffer::new(MemoryHandle::with_len(slot, data.len()), meta);
+        assert!(mux.transform(unit).unwrap().is_empty());
+
+        let file = mux.flush().unwrap().into_iter().next().expect("the file");
+        let bytes = file.as_bytes().to_vec();
+        let reader = mp4::Mp4Reader::read_header(Cursor::new(&bytes), bytes.len() as u64)
+            .expect("a readable MP4");
+        let track = reader.tracks().get(&1).expect("the video track");
+        assert_eq!((track.width(), track.height()), (1920, 1080));
+    }
+
+    /// A stream that states its picture size neither in `Metadata` nor in
+    /// a readable SPS is refused, not written at a size made up for it
+    /// (#590).
+    #[test]
+    fn a_stream_without_a_picture_size_is_refused() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        let mut unit = access_unit(true, 0, 0);
+        unit.metadata_mut().coded = None;
+        let error = mux.transform(unit).unwrap_err().to_string();
+        assert!(error.contains("picture size"), "{error}");
+    }
+
+    /// A stream whose decode time does not advance is refused (review
+    /// 1043): its held sample would close at a duration of zero, and a
+    /// producer that stamps nothing (every `pts` ZERO) would be written as
+    /// one instant. Before #554 the frame count timed it.
+    #[test]
+    fn a_decode_time_that_does_not_advance_is_refused() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        mux.transform(access_unit(true, 0, 0)).unwrap();
+        let error = mux
+            .transform(access_unit(false, 0, 0))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("decode at"), "{error}");
     }
 }

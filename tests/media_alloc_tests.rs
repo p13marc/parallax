@@ -1359,8 +1359,15 @@ mod heap_share {
 
         let dir = tempfile::tempdir().unwrap();
         let mut sink =
-            Mp4FileSink::new(dir.path().join("out.mp4"), Mp4FileSinkConfig::new(640, 360)).unwrap();
-        let measured = steady("Mp4FileSink", access_units(150), 30, |unit| {
+            Mp4FileSink::new(dir.path().join("out.mp4"), Mp4FileSinkConfig::new()).unwrap();
+        // The sink takes its size and its timing from the stream (#554, #590).
+        let mut units = access_units(150);
+        for (n, unit) in units.iter_mut().enumerate() {
+            let meta = unit.metadata_mut();
+            meta.pts = parallax::clock::ClockTime::from_millis(n as u64 * 40);
+            meta.set_coded_video_dims(parallax::format::VideoCodec::H264, 640, 360);
+        }
+        let measured = steady("Mp4FileSink", units, 30, |unit| {
             let len = unit.len() as u64;
             sink.consume(&ConsumeContext::new(&unit)).unwrap();
             (1, len)
