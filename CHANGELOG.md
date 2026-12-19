@@ -223,16 +223,17 @@ timeline and the rest some 56 years later, with no `DISCONT` and no new
 segment. A paced sink waited decades for the next frame, and a recording got
 a 56-year gap.
 
-The session's first buffer out now decides, for the whole session, whether
-it is pulled with `next_buffer` or `next_frame`. Frames dropped before it
-(joining mid-GOP, `next_buffer`'s keyframe gate drops them) decide
-nothing. If that buffer's stream already had a report, every timestamp is a
-wallclock, and a stream still without its own report is dropped until it
-has one. Otherwise every timestamp stays relative. Later reports are still
-kept in `StreamInfo::sender_report`, and `RtspSenderReport::to_unix_nanos`
-maps with them. A reconnect keeps the session's timeline: on a wallclock
-session each stream's frames wait for the new connection's first report,
-one RTCP interval, instead of the session going relative for good.
+The session's first buffer out, whichever of `next_buffer` or `next_frame`
+pulls it, now decides the timeline for the whole session. Frames dropped
+before it (joining mid-GOP, `next_buffer`'s keyframe gate drops them)
+decide nothing. If that buffer's stream already had a report, every
+timestamp is a wallclock, and a stream still without its own report is
+dropped until it has one. Otherwise every timestamp stays relative. Later
+reports are still kept in `StreamInfo::sender_report`, and
+`RtspSenderReport::to_unix_nanos` maps with them. A reconnect keeps the
+session's timeline: on a wallclock session each stream's frames wait for
+the new connection's first report, one RTCP interval, instead of the
+session going relative for good.
 
 Frames dropped for want of a report are counted in the new
 `RtspStats::frames_unanchored`. `frames_dropped` still counts only frames

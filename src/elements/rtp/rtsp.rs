@@ -2081,7 +2081,8 @@ mod tests {
     /// A reconnect keeps the session's timeline (#564, before review). The
     /// new connection's streams have no report for a few seconds; deciding
     /// again would have made every wallclock session relative at its first
-    /// reconnect, for good. Their frames wait for the report instead.
+    /// reconnect, for good. Their frames wait for the report instead, and
+    /// the report puts them back on the wallclock (#666).
     #[test]
     fn a_reconnect_keeps_the_timeline() {
         let mut mapping = PtsMapping::default();
@@ -2092,14 +2093,20 @@ mod tests {
         mapping.commit(mapping.mapped_on());
 
         mapping.reconnected();
-        let fresh = video_stream(None);
+        let mut fresh = video_stream(None);
         assert_eq!(
             mapping.map(0, Some(&fresh), 90_000, 90_000),
             None,
             "no report yet on the new connection: dropped, not relative"
         );
-        mapping.commit(mapping.mapped_on());
-        assert_eq!(mapping.timeline, Some(Timeline::Wallclock));
+        // The new connection's first report, dated ten seconds later, anchors
+        // its new RTP origin: RTP 180_000 is one second after the report's.
+        fresh.sender_report = RtspSenderReport::from_ntp((ntp_secs + 10) << 32, 90_000);
+        assert_eq!(
+            mapping.map(0, Some(&fresh), 180_000, 90_000),
+            Some(1_704_067_211_000_000_000),
+            "the new connection's report puts the stream back on the wallclock"
+        );
     }
 
     fn handle_over(
