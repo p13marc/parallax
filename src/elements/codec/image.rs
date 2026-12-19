@@ -240,10 +240,7 @@ mod jpeg_codec {
             // A grayscale picture is asked for as one: zune-jpeg writes RGB
             // unless told otherwise, three bytes for each grey one.
             if info.components == 1 {
-                decoder.set_options(
-                    zune_jpeg::zune_core::options::DecoderOptions::default()
-                        .jpeg_set_out_colorspace(ColorSpace::Luma),
-                );
+                ask_for_luma(&mut decoder);
             }
 
             // Decode pixels
@@ -297,6 +294,17 @@ mod jpeg_codec {
         fn execution_hints(&self) -> ExecutionHints {
             ExecutionHints::cpu_intensive()
         }
+    }
+
+    /// Asks `decoder` to write luma, one byte a pixel.
+    ///
+    /// The request is made from the decoder's own options, not from
+    /// `DecoderOptions::default()` (#690), so a limit or a strictness it
+    /// was built with is kept. `DecoderOptions` is `Copy`: the builder
+    /// works on a copy.
+    pub(super) fn ask_for_luma(decoder: &mut ZuneJpegDecoder<std::io::Cursor<&[u8]>>) {
+        let options = decoder.options().jpeg_set_out_colorspace(ColorSpace::Luma);
+        decoder.set_options(options);
     }
 
     /// JPEG encoder using the jpeg-encoder crate (pure Rust, SIMD on x86).
@@ -977,6 +985,32 @@ mod tests {
                     "{color:?}: the bytes are what the label says"
                 );
             }
+        }
+
+        /// Asking for luma keeps the decoder's other options (#690). The
+        /// request was built from `DecoderOptions::default()`, which a
+        /// decoder made by `ZuneJpegDecoder::new` holds anyway, so nothing
+        /// showed; a limit or strictness the decoder was built with would
+        /// have been dropped for a grey picture.
+        #[test]
+        fn asking_for_luma_keeps_the_decoders_options() {
+            use zune_jpeg::zune_core::colorspace::ColorSpace;
+            use zune_jpeg::zune_core::options::DecoderOptions;
+
+            let jpeg = jpeg_of(jpeg_encoder::ColorType::Luma, 1);
+            let mut decoder = zune_jpeg::JpegDecoder::new_with_options(
+                std::io::Cursor::new(&jpeg[..]),
+                DecoderOptions::default()
+                    .set_max_width(64)
+                    .set_strict_mode(true),
+            );
+            jpeg_codec::ask_for_luma(&mut decoder);
+            let options = decoder.options();
+            assert_eq!(options.jpeg_get_out_colorspace(), ColorSpace::Luma);
+            assert_eq!(options.max_width(), 64, "the width limit is kept");
+            assert!(options.strict_mode(), "strict mode is kept");
+            let pixels = decoder.decode().expect("a grey picture");
+            assert_eq!(pixels.len(), (W * H) as usize, "one byte a pixel");
         }
 
         /// #44: the preview branch's byte cost must be readable on a running

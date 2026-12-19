@@ -1957,7 +1957,7 @@ mod tests {
     /// A packet larger than the slots the arena was built with is written,
     /// not refused (#569). The arena is built at the 1 MiB floor by a flat
     /// frame's small packet; then noise, which does not compress: given
-    /// 200 Mbit/s, a 1920×1080 frame of it is about 2 MB. (openh264 itself
+    /// 200 Mbit/s, a 1920×1080 frame of it is over 1.5 MB. (openh264 itself
     /// refuses noise under `Off` and `Quality` rate control, for its own
     /// buffer's sake.)
     #[test]
