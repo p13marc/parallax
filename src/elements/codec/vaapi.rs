@@ -543,7 +543,7 @@ impl VaapiDecoder {
             let codec = self.codec;
             let outcome = drive_input(&mut self.pending_input, &mut self.refusals, |data, pts| {
                 if codec == Codec::Vp9
-                    && let Some(header) = crate::codec::vpx::Vp9KeyframeHeader::parse(data)
+                    && let Some(header) = crate::codec::vpx::Vp9KeyframeHeader::find(data)
                 {
                     *depth = header.bit_depth;
                 }

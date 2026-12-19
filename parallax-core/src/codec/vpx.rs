@@ -54,6 +54,84 @@ pub fn vp9_is_keyframe(data: &[u8]) -> Option<bool> {
     Some((b >> (show_existing_shift - 1)) & 0x01 == 0)
 }
 
+/// The frames of a VP9 chunk: those of a superframe in order, or the chunk
+/// itself when it has no superframe index (VP9 bitstream spec, Annex B).
+///
+/// A superframe ends in an index: a marker byte `0b110mmfff` (`mm` + 1
+/// bytes per size, `fff` + 1 frames), the frame sizes little-endian, and
+/// the marker again. An index that does not add up (the marker absent at
+/// its start, sizes past the frames) is not one, and the chunk is one
+/// frame.
+pub fn vp9_frames(chunk: &[u8]) -> Vp9Frames<'_> {
+    match superframe_index(chunk) {
+        Some((frames, sizes, size_bytes)) => Vp9Frames {
+            rest: frames,
+            sizes,
+            size_bytes,
+        },
+        None => Vp9Frames {
+            rest: chunk,
+            sizes: &[],
+            size_bytes: 0,
+        },
+    }
+}
+
+/// The frames of a VP9 chunk; see [`vp9_frames`].
+#[derive(Debug, Clone)]
+pub struct Vp9Frames<'a> {
+    /// What is left of the frames.
+    rest: &'a [u8],
+    /// The sizes still to read, `size_bytes` each; empty for a chunk with
+    /// no index, which is one frame (`size_bytes == 0`).
+    sizes: &'a [u8],
+    size_bytes: usize,
+}
+
+impl<'a> Iterator for Vp9Frames<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.size_bytes == 0 {
+            // No index: the chunk once, if there is anything to it.
+            return (!self.rest.is_empty()).then(|| std::mem::take(&mut self.rest));
+        }
+        let (size, sizes) = self.sizes.split_at_checked(self.size_bytes)?;
+        self.sizes = sizes;
+        let (frame, rest) = self.rest.split_at_checked(little_endian(size))?;
+        self.rest = rest;
+        Some(frame)
+    }
+}
+
+/// A superframe's frames, its sizes and the bytes per size; `None` when the
+/// chunk carries no valid index.
+fn superframe_index(chunk: &[u8]) -> Option<(&[u8], &[u8], usize)> {
+    let &marker = chunk.last()?;
+    if marker & 0xe0 != 0xc0 {
+        return None;
+    }
+    let count = usize::from(marker & 0x07) + 1;
+    let size_bytes = usize::from((marker >> 3) & 0x03) + 1;
+    let start = chunk.len().checked_sub(2 + size_bytes * count)?;
+    if chunk[start] != marker {
+        return None;
+    }
+    let sizes = &chunk[start + 1..chunk.len() - 1];
+    let total = sizes
+        .chunks_exact(size_bytes)
+        .try_fold(0usize, |sum, size| sum.checked_add(little_endian(size)))?;
+    (total <= start).then(|| (&chunk[..start], sizes, size_bytes))
+}
+
+/// An unsigned little-endian number of up to four bytes.
+fn little_endian(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rev()
+        .fold(0usize, |n, &b| (n << 8) | usize::from(b))
+}
+
 /// What a VP9 keyframe's uncompressed header says about its stream.
 ///
 /// Only a keyframe carries this: the colour configuration and the frame size
@@ -97,6 +175,21 @@ impl Vp9KeyframeHeader {
     ///   frame_height_minus_1  f(16)
     /// ```
     pub fn parse(data: &[u8]) -> Option<Self> {
+        Self::parse_frame(data)
+    }
+
+    /// The header of the keyframe in a chunk, which may be a superframe
+    /// (#614): the first of its frames that is a keyframe.
+    /// [`parse`](Self::parse) reads one frame, and a superframe's first
+    /// frame need not be its keyframe.
+    ///
+    /// What a container block or a decoder's access unit holds is a chunk,
+    /// so this is what reads one; the AV1 twin is `SequenceHeader::find`.
+    pub fn find(chunk: &[u8]) -> Option<Self> {
+        vp9_frames(chunk).find_map(Self::parse_frame)
+    }
+
+    fn parse_frame(data: &[u8]) -> Option<Self> {
         use super::webcodecs::BitReader;
 
         if !vp9_is_keyframe(data)? {
@@ -182,6 +275,80 @@ impl Vp9KeyframeHeader {
 #[cfg(test)]
 mod header_tests {
     use super::*;
+
+    /// `frames` as a superframe with `size_bytes` bytes per size.
+    fn superframe(frames: &[&[u8]], size_bytes: usize) -> Vec<u8> {
+        let marker = 0xc0 | ((size_bytes as u8 - 1) << 3) | (frames.len() as u8 - 1);
+        let mut out: Vec<u8> = frames.concat();
+        out.push(marker);
+        for frame in frames {
+            out.extend_from_slice(&frame.len().to_le_bytes()[..size_bytes]);
+        }
+        out.push(marker);
+        out
+    }
+
+    /// A superframe is walked to its keyframe (#614). Only the first frame
+    /// was read, so a keyframe that changed the depth after a hidden frame
+    /// went unseen, and a VA-API pool was allocated at the old depth.
+    #[test]
+    fn the_keyframe_of_a_superframe_is_found_wherever_it_is() {
+        // A hidden non-key frame (marker 10, profile 0, inter, show_frame
+        // 0), then a 10-bit profile 2 keyframe of 64x64
+        // (`a_profile_2_keyframe_reads_its_bit_depth_first`).
+        let inter: &[u8] = &[0x84, 0x00, 0x40, 0x92];
+        let key = keyframe(0x92, &[0x20, 0x01, 0xf8, 0x01, 0xf8]);
+        for size_bytes in 1..=4 {
+            let chunk = superframe(&[inter, &key], size_bytes);
+            let frames: Vec<&[u8]> = vp9_frames(&chunk).collect();
+            assert_eq!(frames, [inter, &key[..]], "{size_bytes} bytes a size");
+            let header = Vp9KeyframeHeader::find(&chunk).expect("the keyframe");
+            assert_eq!(Some(header), Vp9KeyframeHeader::parse(&key));
+            assert_eq!(header.bit_depth, 10);
+        }
+        // A chunk with no index is one frame.
+        assert_eq!(vp9_frames(&key).count(), 1);
+        assert_eq!(
+            Vp9KeyframeHeader::find(&key),
+            Vp9KeyframeHeader::parse(&key)
+        );
+        // An index that does not add up is not one: sizes past the frames.
+        let mut bad = superframe(&[inter, &key], 1);
+        let n = bad.len();
+        bad[n - 2] = 0xff;
+        assert_eq!(vp9_frames(&bad).count(), 1);
+        assert_eq!(vp9_frames(&[]).count(), 0);
+        // The marker must open the index too (before review).
+        let mut unopened = superframe(&[inter, &key], 1);
+        let n = unopened.len();
+        unopened[n - 4] ^= 0x01;
+        assert_eq!(vp9_frames(&unopened).collect::<Vec<_>>(), [&unopened[..]]);
+        // A frame whose last byte looks like a marker is still one frame.
+        let mut tail = key.clone();
+        tail.push(0xc0);
+        assert_eq!(vp9_frames(&tail).collect::<Vec<_>>(), [&tail[..]]);
+    }
+
+    /// A superframe as libvpx writes one (`tests/fixtures/codec/make.sh`):
+    /// a hidden alt-ref, then the frame shown, sizes two bytes each.
+    #[test]
+    fn a_libvpx_superframe_is_split_into_its_frames() {
+        let path = format!(
+            "{}/../tests/fixtures/codec/vp9_superframe.bin",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let chunk = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let frames: Vec<&[u8]> = vp9_frames(&chunk).collect();
+        assert_eq!(frames.len(), 2);
+        // The index: marker, two sizes of two bytes, marker.
+        assert_eq!(frames[0].len() + frames[1].len() + 6, chunk.len());
+        assert_eq!(frames[0].as_ptr(), chunk.as_ptr());
+        let show_frame = |frame: &[u8]| frame[0] & 0x02 != 0;
+        assert!(!show_frame(frames[0]), "the alt-ref is hidden");
+        assert!(show_frame(frames[1]));
+        // Neither is a keyframe.
+        assert_eq!(Vp9KeyframeHeader::find(&chunk), None);
+    }
 
     /// A keyframe header: profile, then colour config and size as given.
     fn keyframe(first: u8, rest: &[u8]) -> Vec<u8> {

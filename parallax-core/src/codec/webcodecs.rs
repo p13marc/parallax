@@ -81,7 +81,7 @@ pub fn codec_string(
         VideoCodec::H265 => h265_codec_string(access_unit),
         // One profile as far as a browser is concerned, and nothing to read.
         VideoCodec::Vp8 => Some("vp8".to_owned()),
-        VideoCodec::Vp9 => vpx::Vp9KeyframeHeader::parse(access_unit).map(|h| h.codec_string()),
+        VideoCodec::Vp9 => vpx::Vp9KeyframeHeader::find(access_unit).map(|h| h.codec_string()),
         VideoCodec::Av1 => av1::SequenceHeader::find(access_unit).map(|h| h.codec_string()),
         VideoCodec::Mjpeg => return Err(CodecStringError::NotAVideoDecoderCodec),
     })

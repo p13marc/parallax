@@ -1313,6 +1313,10 @@ impl Engine {
             .as_ref()
             .expect("probe guarantees a video track");
         let height = video.height;
+        // A depth the probe could not find is taken as 8 on purpose: that is
+        // how a VP9 track went to VA-API before the depth was read at all,
+        // and a 10-bit keyframe on a GPU without Profile 2 now fails with an
+        // error naming the cause (#614), where it used to fail obscurely.
         let depth = video.bit_depth.unwrap_or(8);
         let mut decoder = String::new();
         let dec = match &video.codec {

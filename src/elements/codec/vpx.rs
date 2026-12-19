@@ -545,7 +545,7 @@ impl Transform for VpxDecoder {
         if err != ffi::vpx_codec_err_t::VPX_CODEC_OK {
             // libvpx's own words for this are its generic ones; say why.
             if self.codec == VpxCodec::Vp9
-                && let Some(header) = crate::codec::vpx::Vp9KeyframeHeader::parse(data)
+                && let Some(header) = crate::codec::vpx::Vp9KeyframeHeader::find(data)
                 && header.bit_depth > 8
                 && !Self::decodes_high_bit_depth()
             {

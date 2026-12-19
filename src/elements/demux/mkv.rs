@@ -269,9 +269,7 @@ fn bit_depth_of(
         MkvCodec::Av1 => codec_private
             .and_then(crate::codec::av1::Av1Config::parse)
             .map(|config| config.bit_depth()),
-        MkvCodec::Vp9 => first_frame
-            .and_then(crate::codec::vpx::Vp9KeyframeHeader::parse)
-            .map(|header| header.bit_depth),
+        MkvCodec::Vp9 => first_frame.and_then(vp9_head_depth),
         _ => None,
     };
     from_stream.or_else(|| {
@@ -1987,6 +1985,15 @@ mod position_tests {
     }
 }
 
+/// The depth a VP9 track's first block states, from `head`: at most the
+/// block's first `FIRST_FRAME_BYTES` (64). A superframe's index is at the
+/// end of the block, out of reach, so only the first frame is read here.
+/// `Vp9KeyframeHeader::find` would take the head's last bytes for an index
+/// (#614, before review).
+fn vp9_head_depth(head: &[u8]) -> Option<u8> {
+    crate::codec::vpx::Vp9KeyframeHeader::parse(head).map(|header| header.bit_depth)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2019,6 +2026,21 @@ mod tests {
                 "{fixture}"
             );
         }
+    }
+
+    /// The probe reads a block's first 64 bytes, too few for a superframe's
+    /// index, so it reads the first frame as it is (#614, before review).
+    /// Read as a superframe, a head whose last bytes look like an index was
+    /// cut to a five-byte "frame" and gave no depth.
+    #[test]
+    fn a_block_head_is_read_as_its_first_frame() {
+        // A 10-bit profile 2 keyframe of 64x64, then bytes that end like an
+        // index of one frame of five bytes.
+        let mut head = vec![0x92, 0x49, 0x83, 0x42, 0x20, 0x01, 0xf8, 0x01, 0xf8];
+        head.resize(64, 0);
+        head[61..].copy_from_slice(&[0xc0, 0x05, 0xc0]);
+        assert_eq!(vp9_head_depth(&head), Some(10));
+        assert_eq!(crate::codec::vpx::Vp9KeyframeHeader::find(&head), None);
     }
 
     #[test]

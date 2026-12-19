@@ -50,4 +50,30 @@ vcl = [s for s in starts if (data[data.index(b"\x00\x00\x01", s) + 3] >> 1) & 0x
 open(f"{out}/hevc_key.h265", "wb").write(data[:vcl[1]])
 open(f"{out}/hevc_delta.h265", "wb").write(data[vcl[1]:])
 PY
+# A VP9 superframe, the one fixture here that is encoded: no container
+# fixture has one. libvpx writes a hidden alt-ref and the next frame shown
+# as one chunk when it places alt-refs, which its two-pass mode does.
+for pass in 1 2; do
+    ffmpeg -v error -y -f lavfi -i testsrc2=size=64x64:rate=10 -frames:v 30 \
+        -pix_fmt yuv420p -c:v libvpx-vp9 -b:v 100k -auto-alt-ref 1 -lag-in-frames 25 \
+        -pass "$pass" -passlogfile "$tmp/vp9pass" -f ivf "$tmp/vp9_alt.ivf"
+done
+python3 - "$tmp/vp9_alt.ivf" "$here/vp9_superframe.bin" <<'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+at = struct.unpack("<H", data[6:8])[0]
+while at < len(data):
+    size = struct.unpack("<I", data[at:at + 4])[0]
+    frame = data[at + 12:at + 12 + size]
+    at += 12 + size
+    marker = frame[-1]
+    if marker & 0xE0 == 0xC0:
+        index = 2 + ((marker >> 3 & 3) + 1) * ((marker & 7) + 1)
+        if len(frame) >= index and frame[-index] == marker:
+            open(sys.argv[2], "wb").write(frame)
+            break
+else:
+    sys.exit("libvpx wrote no superframe")
+PY
+
 ls -l "$here"

@@ -32,6 +32,18 @@ without checking its modifier, so a VA-API frame (Y-tiled) was shown as
 garbage. A dma-buf whose modifier is not linear is now an error on the
 upload paths, naming the modifier, as `memorycopy` already refuses one.
 
+### Fixed: a VP9 superframe is walked to its keyframe (#614)
+
+The stream's depth (and the WebCodecs codec string) was read from an
+access unit's first frame only. A VP9 superframe
+carries several frames, so a keyframe that changed the depth behind a
+hidden frame went unseen, and `VaapiDecoder` allocated frames at the old
+depth. `codec::vpx::vp9_frames` walks a superframe's index, and
+`Vp9KeyframeHeader::find` reads the first of its frames that is a keyframe.
+The VA-API and libvpx decoders and the codec string use it. The MKV probe
+does not: it reads a block's first 64 bytes, and a superframe's index is at
+the end of the block.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented
