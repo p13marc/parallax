@@ -169,6 +169,21 @@ last sample. With a heartbeat shorter than the stream timeout, the heartbeat
 fired every time and the stream timeout never did, against its own doc. The
 stream timeout now runs from the last sample, across heartbeats.
 
+### Fixed: LL-HLS edge cases from #602's reviews (#608)
+
+- A playlist with both a Twitch prefetch and an LL-HLS `PART` preload hint,
+  and no part listed after its last segment, got both: the prefetch took
+  the next sequence number, and the hint opened a segment in progress one
+  sequence further on. `MediaPlaylist::promote_hints` now counts a `PART`
+  preload hint as the segment in progress it becomes, so the two are
+  exclusive whichever is promoted first. Both look at the first `PART`
+  hint that has a URI: `promote_preload_hint` took the first `PART` hint,
+  and gave up on one without a URI.
+- A blocking reload stripped every `_HLS_` query parameter from the
+  playlist's address, including one the address came with. Only the
+  directives a reload adds (`_HLS_msn`, `_HLS_part`, `_HLS_skip`) are
+  stripped now.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

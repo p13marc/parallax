@@ -381,11 +381,18 @@ impl MediaPlaylist {
     /// ([`in_progress`](Self::in_progress), LL-HLS parts): its parts
     /// already describe the edge, and it holds the sequence number a hint
     /// would take, so the two would share it and the segment in progress
-    /// could no longer be reached by it.
+    /// could no longer be reached by it. A `PART` preload hint counts as
+    /// one, listed or not yet: it is the first part of a segment in
+    /// progress, and [`promote_preload_hint`](Self::promote_preload_hint)
+    /// makes it one (#608).
     pub fn promote_hints(&mut self) -> usize {
         let hints: Vec<String> = self.prefetch_hints().map(str::to_string).collect();
         self.vendor.retain(|(name, _)| name != TWITCH_PREFETCH);
-        if self.end_list || self.in_progress.is_some() {
+        let part_hinted = self
+            .preload_hints
+            .iter()
+            .any(|hint| hint.kind == "PART" && !hint.uri.is_empty());
+        if self.end_list || self.in_progress.is_some() || part_hinted {
             return 0;
         }
         for uri in &hints {
@@ -511,11 +518,19 @@ impl MediaPlaylist {
     /// playlist by its URI. Consumed, so this can be called twice; a
     /// finished playlist has nothing upcoming.
     pub fn promote_preload_hint(&mut self) -> bool {
-        let Some(at) = self.preload_hints.iter().position(|h| h.kind == "PART") else {
+        // The first `PART` hint with a URI, the one `promote_hints` defers
+        // to: a hint without one names nothing to fetch (before review, the
+        // first `PART` hint was taken, and a URI-less one ahead of a real
+        // one left neither promotion to run).
+        let Some(at) = self
+            .preload_hints
+            .iter()
+            .position(|h| h.kind == "PART" && !h.uri.is_empty())
+        else {
             return false;
         };
         let hint = self.preload_hints.remove(at);
-        if self.end_list || hint.uri.is_empty() {
+        if self.end_list {
             return false;
         }
         let part = PartialSegment {
@@ -1899,6 +1914,53 @@ s7.ts
         );
         let writing = playlist.segment_or_in_progress(8).expect("in progress");
         assert_eq!(writing.parts.len(), 1);
+    }
+
+    /// #608: a prefetch hint and a `PART` preload hint with no part listed
+    /// after the last segment. Promoted prefetch first, the prefetch took the
+    /// next sequence number and the hint opened a segment in progress one
+    /// further on. The preload hint is the segment in progress, whichever
+    /// is promoted first.
+    #[test]
+    fn a_prefetch_beside_a_preload_hint_is_not_promoted() {
+        let text = "#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-PART-INF:PART-TARGET=0.5
+#EXT-X-MEDIA-SEQUENCE:7
+#EXTINF:2,
+s7.ts
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"s8.0.ts\"
+#EXT-X-TWITCH-PREFETCH:s8.ts
+";
+        let mut prefetch_first = media(text);
+        assert_eq!(prefetch_first.promote_hints(), 0);
+        assert!(prefetch_first.promote_preload_hint());
+        let mut hint_first = media(text);
+        assert!(hint_first.promote_preload_hint());
+        assert_eq!(hint_first.promote_hints(), 0);
+        for playlist in [prefetch_first, hint_first] {
+            assert_eq!(playlist.end_sequence(), 8);
+            let writing = playlist.segment_or_in_progress(8).expect("in progress");
+            assert_eq!(writing.parts[0].uri, "s8.0.ts");
+        }
+
+        // A hint with no URI ahead of the real one (before review): the
+        // prefetch deferred to the real one, and the preload promotion took
+        // the URI-less one and gave up, so neither ran.
+        let text = text.replace(
+            "#EXT-X-PRELOAD-HINT:TYPE=PART,",
+            "#EXT-X-PRELOAD-HINT:TYPE=PART\n#EXT-X-PRELOAD-HINT:TYPE=PART,",
+        );
+        let mut prefetch_first = media(&text);
+        assert_eq!(prefetch_first.promote_hints(), 0);
+        assert!(prefetch_first.promote_preload_hint());
+        let mut hint_first = media(&text);
+        assert!(hint_first.promote_preload_hint());
+        assert_eq!(hint_first.promote_hints(), 0);
+        for playlist in [prefetch_first, hint_first] {
+            let writing = playlist.segment_or_in_progress(8).expect("in progress");
+            assert_eq!(writing.parts[0].uri, "s8.0.ts");
+        }
     }
 
     /// A part or a hint that cannot be read costs that part or hint, not the

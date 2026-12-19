@@ -4511,10 +4511,9 @@ fn serve_ll(origin: Arc<Mutex<LlOrigin>>) -> TestServer {
                 Response::status(206, body)
                     .header("Content-Range", format!("bytes {start}-{}/{len}", end - 1))
             }
-            (Some(start), None) if origin.lock().unwrap().refusals > 0 => {
+            (Some(_), None) if origin.lock().unwrap().refusals > 0 => {
                 let mut o = origin.lock().unwrap();
                 o.refusals -= 1;
-                let _ = start;
                 let page = b"<html>416 Range Not Satisfiable</html>".repeat(len / 16);
                 Response::status(416, page).header("Content-Range", format!("bytes */{len}"))
             }
@@ -4567,6 +4566,9 @@ fn serve_ll(origin: Arc<Mutex<LlOrigin>>) -> TestServer {
                     len.to_string()
                 };
                 let origin = origin.clone();
+                // Capped like `hold`: a regression that never publishes the
+                // whole segment ends the answer, not the test run.
+                let deadline = Instant::now() + Duration::from_secs(5);
                 Response::status(206, Vec::new())
                     .header(
                         "Content-Range",
@@ -4577,7 +4579,7 @@ fn serve_ll(origin: Arc<Mutex<LlOrigin>>) -> TestServer {
                             {
                                 let mut o = origin.lock().unwrap();
                                 let available = o.available(segment);
-                                if sent >= len {
+                                if sent >= len || Instant::now() >= deadline {
                                     return None;
                                 }
                                 if available > sent {
@@ -5158,6 +5160,17 @@ fn delivery_directives_are_added_and_taken_away() {
     assert_eq!(
         without_directives("http://o/live.m3u8"),
         "http://o/live.m3u8"
+    );
+}
+
+/// #608: only the directives a blocking reload adds are stripped, not every
+/// `_HLS_` parameter: one the address came with is the address's own.
+#[test]
+fn an_hls_parameter_the_address_came_with_stays() {
+    use super::playlist::without_directives;
+    assert_eq!(
+        without_directives("http://o/live.m3u8?_HLS_token=t&_HLS_msn=4&_HLS_skip=YES"),
+        "http://o/live.m3u8?_HLS_token=t"
     );
 }
 

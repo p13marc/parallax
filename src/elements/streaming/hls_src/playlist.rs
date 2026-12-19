@@ -121,8 +121,13 @@ pub(super) fn with_directives(url: &str, msn: u64, part: Option<usize>) -> Strin
     out + &fragment
 }
 
-/// `url` without the delivery directives (`_HLS_…` query parameters) a
-/// blocking reload put in it.
+/// The query parameters a blocking reload puts in a playlist's address
+/// (draft-pantos-hls-rfc8216bis §6.2.5).
+const DIRECTIVES: [&str; 3] = ["_HLS_msn", "_HLS_part", "_HLS_skip"];
+
+/// `url` without the delivery directives a blocking reload put in it. Any
+/// other parameter stays, an `_HLS_` one the address came with included
+/// (#608).
 pub(super) fn without_directives(url: &str) -> String {
     let (head, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
     let Some((path, query)) = head.split_once('?') else {
@@ -130,7 +135,10 @@ pub(super) fn without_directives(url: &str) -> String {
     };
     let kept: Vec<&str> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && !pair.starts_with("_HLS_"))
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
+            !pair.is_empty() && !DIRECTIVES.contains(&name)
+        })
         .collect();
     if kept.is_empty() {
         format!("{path}{fragment}")

@@ -599,6 +599,16 @@ fn part_key(part: &m3u8::PartialSegment) -> PartKey {
     (part.uri.clone(), part.byte_range.map(|range| range.offset))
 }
 
+/// What one download asks for: `range` of `uri`, named `what` in messages,
+/// and whether it is a part (#608: `begin` took these as four of its
+/// arguments, two of them `bool`s side by side).
+struct Fetch<'a> {
+    uri: &'a str,
+    range: Option<m3u8::PartRange>,
+    what: String,
+    part: bool,
+}
+
 /// What the follower starts next.
 pub(super) enum Unit {
     /// A whole segment.
@@ -1070,9 +1080,13 @@ impl Follower {
             offset,
             length: Some(length),
         });
-        let what = format!("segment {}", segment.sequence);
-        let discont = segment.discontinuity;
-        self.begin(&segment.uri, range, what, place, discont, false, init)
+        let fetch = Fetch {
+            uri: &segment.uri,
+            range,
+            what: format!("segment {}", segment.sequence),
+            part: false,
+        };
+        self.begin(fetch, place, segment.discontinuity, init)
     }
 
     /// Start part `index` of `segment`.
@@ -1085,37 +1099,38 @@ impl Follower {
         self.counters.parts_started.fetch_add(1, Ordering::Relaxed);
         let place = self.part_place(segment, index);
         let part = &segment.parts[index];
-        let what = format!("part {} of segment {}", index, segment.sequence);
+        let fetch = Fetch {
+            uri: &part.uri,
+            range: part.byte_range,
+            what: format!("part {} of segment {}", index, segment.sequence),
+            part: true,
+        };
         // The segment's discontinuity is before its first part.
-        let discont = index == 0 && segment.discontinuity;
-        self.begin(&part.uri, part.byte_range, what, place, discont, true, init)
+        self.begin(fetch, place, index == 0 && segment.discontinuity, init)
     }
 
-    /// Start downloading `uri` (`range` of it) as the download at `place`.
+    /// Start `fetch` as the download at `place`.
     fn begin(
         &mut self,
-        uri: &str,
-        range: Option<m3u8::PartRange>,
-        what: String,
+        fetch: Fetch<'_>,
         place: Place,
         discont: bool,
-        part: bool,
         init: Option<(MapKey, Bytes)>,
     ) -> Download {
         let (tx, parts) = mpsc::unbounded_channel();
         let pending = self.counters.started(self.generation, place.duration);
-        let task = match join(&self.media_url, uri) {
+        let task = match join(&self.media_url, fetch.uri) {
             Ok(url) => {
                 let job = SegmentJob {
-                    what: format!("{what} ({})", redact(&url)),
+                    what: format!("{} ({})", fetch.what, redact(&url)),
                     loader: self.loader.clone(),
                     url,
-                    byte_range: range,
+                    byte_range: fetch.range,
                     retries: self.config.segment_retries,
                     timeout: self.config.timeout,
                     counters: self.counters.clone(),
                     pending: pending.clone(),
-                    part,
+                    part: fetch.part,
                 };
                 Some(AbortOnDrop(tokio::spawn(job.run(tx))))
             }
