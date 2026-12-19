@@ -27,7 +27,7 @@ use super::converters::{
 use crate::buffer::Buffer;
 use crate::element::{Output, Transform};
 use crate::error::Result;
-use crate::format::FormatCaps;
+use crate::format::{AudioFormatCaps, CapsValue, FormatCaps, SampleFormat};
 use crate::memory::MemoryType;
 use std::sync::Arc;
 
@@ -265,6 +265,39 @@ fn target_geometry(request: &ConversionRequest) -> Option<(u32, u32)> {
     Some((caps.width.fixate()?, caps.height.fixate()?))
 }
 
+/// Both ends of an audio request, when both are raw audio.
+fn audio_ends(request: &ConversionRequest) -> Option<(&AudioFormatCaps, &AudioFormatCaps)> {
+    match (&request.input, &request.output) {
+        (FormatCaps::AudioRaw(input), FormatCaps::AudioRaw(output)) => Some((input, output)),
+        _ => None,
+    }
+}
+
+/// The sample format a converted audio link delivers: one both ends accept
+/// when they share one, and the downstream end's when they do not (the
+/// converter changes it).
+fn target_sample_format(request: &ConversionRequest) -> Option<SampleFormat> {
+    let (input, output) = audio_ends(request)?;
+    match input.sample_format.intersect(&output.sample_format) {
+        Some(shared) => shared.fixate(),
+        None => output.sample_format.fixate(),
+    }
+}
+
+/// The channel count a converted audio link delivers: the downstream end's
+/// when the ends disagree (the converter mixes to it), the one count both
+/// name when they agree on one, and `None` when they leave it open, for the
+/// input's to pass. Never a count the input already meets picked out of a
+/// list: a stereo stream into a sink taking mono or stereo stays stereo.
+fn target_channels(request: &ConversionRequest) -> Option<u16> {
+    let (input, output) = audio_ends(request)?;
+    match input.channels.intersect(&output.channels) {
+        None => output.channels.fixate(),
+        Some(CapsValue::Fixed(channels)) => Some(channels),
+        Some(_) => None,
+    }
+}
+
 // ============================================================================
 // Registry builder
 // ============================================================================
@@ -323,18 +356,20 @@ pub fn builtin_registry() -> ConverterRegistry {
         cost: 3,
         factory: Arc::new(|request: &ConversionRequest| {
             let mut element = crate::elements::transform::AudioConvertElement::new();
-            if let FormatCaps::AudioRaw(caps) = &request.input
-                && let Some(format) = caps.sample_format.fixate()
-            {
-                element = element.with_input_format(format);
-            }
-            if let FormatCaps::AudioRaw(caps) = &request.output {
+            // The input, for a buffer that states none.
+            if let FormatCaps::AudioRaw(caps) = &request.input {
                 if let Some(format) = caps.sample_format.fixate() {
-                    element = element.with_output_format(format);
+                    element = element.with_input_format(format);
                 }
                 if let Some(channels) = caps.channels.fixate() {
-                    element = element.with_channels(u32::from(channels));
+                    element = element.with_channels(channels);
                 }
+            }
+            if let Some(format) = target_sample_format(request) {
+                element = element.with_output_format(format);
+            }
+            if let Some(channels) = target_channels(request) {
+                element = element.with_output_channels(channels);
             }
             Box::new(element)
         }),
@@ -358,13 +393,24 @@ pub fn builtin_registry() -> ConverterRegistry {
             {
                 element = element.with_input_rate(rate);
             }
-            if let FormatCaps::AudioRaw(caps) = &request.output {
-                if let Some(rate) = caps.sample_rate.fixate() {
-                    element = element.with_output_rate(rate);
-                }
-                if let Some(channels) = caps.channels.fixate() {
-                    element = element.with_channels(u32::from(channels));
-                }
+            if let FormatCaps::AudioRaw(caps) = &request.output
+                && let Some(rate) = caps.sample_rate.fixate()
+            {
+                element = element.with_output_rate(rate);
+            }
+            // The channels and sample format that reach it, for a buffer
+            // that states none: what `audioconvert` delivers when the link
+            // needs one too (it runs first: the planner breaks the tie on
+            // cost), the input's otherwise. The resampler changes neither.
+            if let Some(format) = target_sample_format(request) {
+                element = element.with_format(format);
+            }
+            let channels = target_channels(request).or_else(|| match &request.input {
+                FormatCaps::AudioRaw(caps) => caps.channels.fixate(),
+                _ => None,
+            });
+            if let Some(channels) = channels {
+                element = element.with_channels(channels);
             }
             Box::new(element)
         }),
@@ -534,6 +580,68 @@ mod tests {
             output_memory: MemoryType::Cpu,
         });
         assert_eq!(element.name(), "audioresample");
+    }
+
+    /// The audio factories change a property only where the ends disagree
+    /// (#653): the sink's choice then, the one value both name otherwise,
+    /// and nothing picked out of a list the input already meets.
+    #[test]
+    fn the_audio_targets_change_only_what_disagrees() {
+        let request = |input: AudioFormatCaps, output: AudioFormatCaps| ConversionRequest {
+            input: FormatCaps::AudioRaw(input),
+            output: FormatCaps::AudioRaw(output),
+            input_memory: MemoryType::Cpu,
+            output_memory: MemoryType::Cpu,
+        };
+        let channels = |channels| AudioFormatCaps {
+            channels,
+            ..AudioFormatCaps::any()
+        };
+        let mono_or_stereo = || CapsValue::List(vec![1, 2]);
+
+        let cases = [
+            (CapsValue::Fixed(1), CapsValue::Fixed(2), Some(2)),
+            (CapsValue::Fixed(2), CapsValue::Fixed(1), Some(1)),
+            (CapsValue::Fixed(2), mono_or_stereo(), Some(2)),
+            (CapsValue::Any, CapsValue::Fixed(2), Some(2)),
+            (CapsValue::Any, mono_or_stereo(), None),
+            (CapsValue::Any, CapsValue::Any, None),
+        ];
+        for (input, output, expected) in cases {
+            let label = format!("{input:?} -> {output:?}");
+            assert_eq!(
+                target_channels(&request(channels(input), channels(output))),
+                expected,
+                "{label}"
+            );
+        }
+
+        let formats = |input, output| {
+            target_sample_format(&request(
+                AudioFormatCaps {
+                    sample_format: input,
+                    ..AudioFormatCaps::any()
+                },
+                AudioFormatCaps {
+                    sample_format: output,
+                    ..AudioFormatCaps::any()
+                },
+            ))
+        };
+        let float_or_s16 = || CapsValue::List(vec![SampleFormat::F32Le, SampleFormat::S16Le]);
+        assert_eq!(
+            formats(
+                CapsValue::Fixed(SampleFormat::F32Le),
+                CapsValue::Fixed(SampleFormat::S16Le)
+            ),
+            Some(SampleFormat::S16Le)
+        );
+        assert_eq!(
+            formats(CapsValue::Fixed(SampleFormat::S16Le), float_or_s16()),
+            Some(SampleFormat::S16Le),
+            "an S16 input a sink takes stays S16"
+        );
+        assert_eq!(formats(CapsValue::Any, CapsValue::Any), None);
     }
 
     #[test]

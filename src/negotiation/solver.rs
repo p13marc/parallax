@@ -5,7 +5,7 @@ use super::converters::{
     diff_caps,
 };
 use super::error::NegotiationError;
-use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MediaFormat};
+use crate::format::{CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MediaFormat};
 use crate::memory::MemoryType;
 use std::collections::HashMap;
 
@@ -257,6 +257,14 @@ impl NegotiationSolver {
                     let Some(CapsConflict::Axes(needed)) = diff_caps(source_cap, sink_cap) else {
                         continue; // Incompatible media kinds: no converter can help
                     };
+                    // `audioconvert` covers a channel conflict only between
+                    // mono and stereo; 5.1 into stereo is `audiodownmix`'s,
+                    // which nothing inserts. Planned anyway, the converter
+                    // failed on its first buffer (#653's review): refuse it
+                    // here, so `prepare()` says so.
+                    if !channels_mixable(source_cap, sink_cap) {
+                        continue;
+                    }
 
                     let mut source_memory = source_cap.memory.fixate().unwrap_or(MemoryType::Cpu);
                     let sink_memory = sink_cap.memory.fixate().unwrap_or(MemoryType::Cpu);
@@ -422,6 +430,22 @@ enum LinkResult {
         negotiation: LinkNegotiation,
         converter: Box<ConverterInsertion>,
     },
+}
+
+/// Whether a raw-audio pair's channel counts agree, or disagree only in a
+/// way the inserted `audioconvert` mixes: both ends can be mono or stereo.
+/// Any other pair (or a pair that is not raw audio) is not this function's
+/// to refuse.
+fn channels_mixable(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> bool {
+    let (FormatCaps::AudioRaw(a), FormatCaps::AudioRaw(b)) = (&source.format, &sink.format) else {
+        return true;
+    };
+    if a.channels.intersect(&b.channels).is_some() {
+        return true;
+    }
+    let mono_or_stereo = CapsValue::Range { min: 1, max: 2 };
+    a.channels.intersect(&mono_or_stereo).is_some()
+        && b.channels.intersect(&mono_or_stereo).is_some()
 }
 
 #[cfg(test)]

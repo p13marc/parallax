@@ -101,7 +101,7 @@ When two elements do not intersect, the solver works out *which axes* they disag
 
 If the registry cannot cover **every** conflicting axis, negotiation **fails**. It never emits a partial chain: that would leave a pipeline running and quietly wrong.
 
-Each converter is handed a `ConversionRequest` describing both ends of the link, so it configures itself for the actual target (a sink that wants I420 gets an I420 converter).
+Each converter is handed a `ConversionRequest` describing both ends of the link, so it configures itself for the actual target (a sink that wants I420 gets an I420 converter). An audio channel conflict is mixed by `audioconvert`, mono ↔ stereo; a count it cannot mix (5.1 into stereo) is an error at the first buffer that names `audiodownmix`, which negotiation does not insert.
 
 **Honest limitation**: auto-insertion only fires when the *source* side pins the property in question. `AppSrc` and most transforms declare `Any`, and `Any ∩ Fixed = Fixed` never conflicts — so no converter is needed and none is inserted. It fires for `V4l2Src`/`ScreenCaptureSrc`-rooted graphs and for `EncoderElement`, which pin geometry.
 

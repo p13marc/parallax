@@ -272,15 +272,15 @@ async fn main() -> Result<()> {
     println!("--- Example 2: Audio S16 -> F32 ---");
     {
         let sample_rate = 48000;
-        let channels = 2;
+        let channels: u16 = 2;
         let duration_ms = 50; // 50ms of audio
 
-        let arena = SharedArena::new((sample_rate / 100 * channels * 2) as usize, 8)?;
+        let arena = SharedArena::new((sample_rate / 100 * u32::from(channels) * 2) as usize, 8)?;
         let mut pipeline = Pipeline::new();
 
         let src = pipeline.add_source_with_arena(
             "s16_src",
-            S16AudioSource::new(sample_rate, channels, duration_ms),
+            S16AudioSource::new(sample_rate, u32::from(channels), duration_ms),
             arena,
         );
 
@@ -307,17 +307,17 @@ async fn main() -> Result<()> {
     {
         let input_rate = 48000;
         let output_rate = 44100;
-        let channels = 1;
+        let channels: u16 = 1;
         let duration_ms = 100; // 100ms of audio
 
-        let arena = SharedArena::new((input_rate / 100 * channels * 4) as usize, 8)?;
+        let arena = SharedArena::new((input_rate / 100 * u32::from(channels) * 4) as usize, 8)?;
         let mut pipeline = Pipeline::new();
 
         // For resampling, we need F32 samples
         // First convert S16 -> F32, then resample
         let src = pipeline.add_source_with_arena(
             "s16_src",
-            S16AudioSource::new(input_rate, channels, duration_ms),
+            S16AudioSource::new(input_rate, u32::from(channels), duration_ms),
             arena,
         );
 

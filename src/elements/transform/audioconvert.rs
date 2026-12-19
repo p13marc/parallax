@@ -1,44 +1,58 @@
 //! Audio format conversion element.
 //!
-//! Converts between audio sample formats (e.g., S16 -> F32).
+//! Converts between audio sample formats (e.g., S16 -> F32), and between
+//! mono and stereo.
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::converters::{AudioConvert, SampleFormat};
+use crate::converters::{AudioChannelMix, AudioConvert, ChannelLayout, SampleFormat};
 use crate::element::{Output, Transform};
-use crate::error::Result;
-use crate::format::{AudioFormat, Caps, MediaFormat};
+use crate::error::{Error, Result};
+use crate::format::{
+    AudioFormat, AudioFormatCaps, CapsValue, ElementMediaCaps, FormatMemoryCap, MediaFormat,
+    MemoryCaps,
+};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
 /// Audio format conversion element.
 ///
 /// This element converts audio samples between different formats. It's commonly
 /// used to convert integer samples to float for processing, or vice versa.
+/// Told an output channel count ([`with_output_channels`](Self::with_output_channels)),
+/// it also mixes mono into stereo (each sample on both channels) and stereo
+/// into mono (the average of the two); a count it cannot mix, such as 5.1
+/// into stereo, is an error at the first buffer, naming `audiodownmix`.
 ///
 /// The input's sample format and channel count are read from each buffer's
 /// `Metadata.format` (`AudioRaw`); the constructor's are used only for a
 /// buffer that states none. The output says what it is: `AudioRaw` with the
-/// output sample format (#568).
+/// output sample format (#568) and channel count (#653).
+///
+/// Its caps say the same (#654): it takes any rate, channel count and sample
+/// format, and gives the output sample format, the output channel count when
+/// one is set (any otherwise: the input's passes through), and any rate.
 ///
 /// # Example
 ///
 /// ```rust,ignore
-/// // Convert S16 stereo to F32
+/// // Convert S16 mono to F32 stereo
 /// let element = AudioConvertElement::new()
 ///     .with_input_format(SampleFormat::S16Le)
 ///     .with_output_format(SampleFormat::F32Le)
-///     .with_channels(2);
+///     .with_channels(1)
+///     .with_output_channels(2);
 /// ```
 pub struct AudioConvertElement {
-    /// Input sample format (required)
+    /// Input sample format, for a buffer that states none
     input_format: SampleFormat,
     /// Output sample format
     output_format: SampleFormat,
-    /// Number of channels
-    channels: u32,
-    /// Cached converter, and the (input, channels) it was built for: rebuilt
-    /// when a buffer states another.
-    converter: Option<(AudioConvert, SampleFormat, u32)>,
-    /// Output buffer for conversion
+    /// Input channel count, for a buffer that states none
+    channels: u16,
+    /// Output channel count; `None` keeps the input's
+    output_channels: Option<u16>,
+    /// Cached conversion, rebuilt when a buffer states another input.
+    stage: Option<Stage>,
+    /// Scratch for the sample-format conversion when channels are mixed after it
     output_buffer: Vec<u8>,
     /// Element name
     name: String,
@@ -46,16 +60,28 @@ pub struct AudioConvertElement {
     output: OutputArena,
 }
 
+/// The conversion from one input sample format and channel count.
+struct Stage {
+    input: SampleFormat,
+    channels: u16,
+    convert: AudioConvert,
+    /// The channel mix after it, in the output sample format, when the
+    /// channel count changes.
+    mix: Option<AudioChannelMix>,
+}
+
 impl AudioConvertElement {
     /// Create a new audio convert element.
     ///
-    /// Defaults to S16LE input, F32LE output, stereo.
+    /// Defaults to S16LE input, F32LE output, stereo in and the input's
+    /// channel count out.
     pub fn new() -> Self {
         Self {
             input_format: SampleFormat::S16Le,
             output_format: SampleFormat::F32Le,
             channels: 2,
-            converter: None,
+            output_channels: None,
+            stage: None,
             output_buffer: Vec::new(),
             name: "audioconvert".to_string(),
             output: OutputArena::new(defaults::TRANSFORM_SLOT_COUNT)
@@ -64,7 +90,7 @@ impl AudioConvertElement {
         }
     }
 
-    /// Set the input sample format.
+    /// Set the input sample format, used for a buffer that states none.
     pub fn with_input_format(mut self, format: SampleFormat) -> Self {
         self.input_format = format;
         self
@@ -76,26 +102,58 @@ impl AudioConvertElement {
         self
     }
 
-    /// Set the number of channels.
-    pub fn with_channels(mut self, channels: u32) -> Self {
+    /// Set the input channel count, used for a buffer that states none.
+    pub fn with_channels(mut self, channels: u16) -> Self {
         self.channels = channels;
         self
     }
 
-    /// The converter for this input, built (or rebuilt) when the input is
-    /// not the one the cached converter was built for.
-    fn ensure_converter(&mut self, input: SampleFormat, channels: u32) -> Result<()> {
-        let current = matches!(&self.converter, Some((_, i, c)) if (*i, *c) == (input, channels));
-        if !current {
-            let converter = AudioConvert::new(input, self.output_format, channels)?;
-            tracing::info!(
-                "AudioConvert: {:?} -> {:?} ({} channels)",
-                input,
-                self.output_format,
-                channels
-            );
-            self.converter = Some((converter, input, channels));
+    /// Set the output channel count: mono and stereo are mixed into each
+    /// other. Unset, the output keeps the input's count.
+    pub fn with_output_channels(mut self, channels: u16) -> Self {
+        self.output_channels = Some(channels);
+        self
+    }
+
+    /// The conversion for this input, built (or rebuilt) when the input is
+    /// not the one the cached conversion was built for.
+    fn ensure_stage(&mut self, input: SampleFormat, channels: u16) -> Result<()> {
+        let current = matches!(&self.stage, Some(s) if (s.input, s.channels) == (input, channels));
+        if current {
+            return Ok(());
         }
+        let output_channels = self.output_channels.unwrap_or(channels);
+        let convert = AudioConvert::new(input, self.output_format, u32::from(channels))?;
+        let mix = if output_channels == channels {
+            None
+        } else {
+            let layout = |count: u16| match count {
+                1 => Some(ChannelLayout::Mono),
+                2 => Some(ChannelLayout::Stereo),
+                _ => None,
+            };
+            let (Some(from), Some(to)) = (layout(channels), layout(output_channels)) else {
+                return Err(Error::Config(format!(
+                    "{}: cannot mix {channels} channels into {output_channels}: it mixes \
+                     mono and stereo only (audiodownmix folds 5.1 and 7.1 into stereo)",
+                    self.name
+                )));
+            };
+            Some(AudioChannelMix::new(from, to, self.output_format))
+        };
+        tracing::info!(
+            "AudioConvert: {:?} -> {:?} ({} -> {} channels)",
+            input,
+            self.output_format,
+            channels,
+            output_channels
+        );
+        self.stage = Some(Stage {
+            input,
+            channels,
+            convert,
+            mix,
+        });
         Ok(())
     }
 }
@@ -125,23 +183,34 @@ impl Transform for AudioConvertElement {
             _ => None,
         };
         let input = declared.map_or(self.input_format, |a| a.sample_format);
-        let channels = declared.map_or(self.channels, |a| u32::from(a.channels));
+        let channels = declared.map_or(self.channels, |a| a.channels);
         let output_format = self.output_format;
-        self.ensure_converter(input, channels)?;
-        let (converter, _, _) = self.converter.as_ref().expect("just built");
+        let output_channels = self.output_channels.unwrap_or(channels);
+        self.ensure_stage(input, channels)?;
+        let stage = self.stage.as_ref().expect("just built");
 
-        // Calculate output size and resize buffer
-        let output_size = converter.output_size(input_data.len());
-        self.output_buffer.resize(output_size, 0);
-
-        // Convert
-        let written = converter.convert(input_data, &mut self.output_buffer)?;
-
-        // Create output buffer
-        let mut slot = self.output.acquire(written, &self.name)?;
-
-        // Copy converted data
-        slot.data_mut()[..written].copy_from_slice(&self.output_buffer[..written]);
+        // The sample format first, then the channels: an upmix copies
+        // samples already converted, and a downmix averages them in the
+        // output format.
+        let converted_len = stage.convert.output_size(input_data.len());
+        let (slot, written) = match &stage.mix {
+            None => {
+                let mut slot = self.output.acquire(converted_len, &self.name)?;
+                let written = stage
+                    .convert
+                    .convert(input_data, &mut slot.data_mut()[..converted_len])?;
+                (slot, written)
+            }
+            Some(mix) => {
+                self.output_buffer.resize(converted_len, 0);
+                let converted = stage.convert.convert(input_data, &mut self.output_buffer)?;
+                let converted = &self.output_buffer[..converted];
+                let mixed_len = mix.output_size(converted.len());
+                let mut slot = self.output.acquire(mixed_len, &self.name)?;
+                let written = mix.mix(converted, &mut slot.data_mut()[..mixed_len])?;
+                (slot, written)
+            }
+        };
 
         let handle = MemoryHandle::with_len(slot, written);
         // The output's own format, not the input's: a sink that trusts the
@@ -150,7 +219,7 @@ impl Transform for AudioConvertElement {
         if let Some(audio) = declared {
             metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
                 audio.sample_rate,
-                audio.channels,
+                output_channels,
                 output_format,
             )));
         }
@@ -163,12 +232,26 @@ impl Transform for AudioConvertElement {
         &self.name
     }
 
-    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
-        Caps::audio_raw_any().into()
+    /// Any rate, channel count and sample format: every one is read.
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        ElementMediaCaps::single(FormatMemoryCap::new(
+            AudioFormatCaps::any().into(),
+            MemoryCaps::cpu_only(),
+        ))
     }
 
-    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
-        Caps::audio_raw_any().into()
+    /// The output sample format, the output channel count when one is set,
+    /// and the input's rate, which a per-link declaration can only say as
+    /// any (as `videoconvert` says its geometry).
+    fn output_media_caps(&self) -> ElementMediaCaps {
+        let caps = AudioFormatCaps {
+            sample_rate: CapsValue::Any,
+            channels: self
+                .output_channels
+                .map_or(CapsValue::Any, CapsValue::Fixed),
+            sample_format: CapsValue::Fixed(self.output_format),
+        };
+        ElementMediaCaps::single(FormatMemoryCap::new(caps.into(), MemoryCaps::cpu_only()))
     }
 }
 
@@ -177,6 +260,133 @@ mod tests {
     use super::*;
     use crate::memory::SharedArena;
     use crate::metadata::Metadata;
+
+    /// A buffer holding `bytes`, stating `format` when given one.
+    fn audio_buffer(bytes: &[u8], format: Option<AudioFormat>) -> Buffer {
+        let arena = SharedArena::new(bytes.len(), 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..bytes.len()].copy_from_slice(bytes);
+        let mut metadata = Metadata::from_sequence(0);
+        metadata.format = format.map(MediaFormat::AudioRaw);
+        Buffer::new(MemoryHandle::with_len(slot, bytes.len()), metadata)
+    }
+
+    /// The sample format and the channel count change in one element (#653):
+    /// S16 mono in, F32 stereo out, each sample on both channels, and the
+    /// output says so.
+    #[test]
+    fn mono_s16_becomes_stereo_f32() {
+        let mut element = AudioConvertElement::new()
+            .with_output_format(SampleFormat::F32Le)
+            .with_output_channels(2);
+        let bytes: Vec<u8> = [16384i16, -32768, 0]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let buffer = audio_buffer(
+            &bytes,
+            Some(AudioFormat::new(48_000, 1, SampleFormat::S16Le)),
+        );
+
+        let out = element.transform(buffer).unwrap().into_single().unwrap();
+        assert_eq!(
+            out.metadata().format,
+            Some(MediaFormat::AudioRaw(AudioFormat::new(
+                48_000,
+                2,
+                SampleFormat::F32Le
+            )))
+        );
+        let got: Vec<f32> = out
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(got, [0.5, 0.5, -1.0, -1.0, 0.0, 0.0]);
+    }
+
+    /// Stereo into mono is the average of the two channels.
+    #[test]
+    fn stereo_becomes_mono() {
+        let mut element = AudioConvertElement::new()
+            .with_output_format(SampleFormat::S16Le)
+            .with_output_channels(1);
+        let bytes: Vec<u8> = [1000i16, 3000, -200, 200]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let buffer = audio_buffer(
+            &bytes,
+            Some(AudioFormat::new(44_100, 2, SampleFormat::S16Le)),
+        );
+
+        let out = element.transform(buffer).unwrap().into_single().unwrap();
+        let got: Vec<i16> = out
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(got, [2000, 0]);
+        assert_eq!(
+            out.metadata().format,
+            Some(MediaFormat::AudioRaw(AudioFormat::new(
+                44_100,
+                1,
+                SampleFormat::S16Le
+            )))
+        );
+    }
+
+    /// A count it cannot mix is an error naming the element that can, never
+    /// the input's bytes passed through under the output's channel count.
+    #[test]
+    fn surround_into_stereo_is_an_error() {
+        let mut element = AudioConvertElement::new()
+            .with_output_format(SampleFormat::S16Le)
+            .with_output_channels(2);
+        let buffer = audio_buffer(
+            &[0u8; 24],
+            Some(AudioFormat::new(48_000, 6, SampleFormat::S16Le)),
+        );
+
+        let error = element.transform(buffer).unwrap_err().to_string();
+        assert!(error.contains("audiodownmix"), "{error}");
+    }
+
+    /// The caps say what the element takes and gives (#654): any input, and
+    /// the output's sample format, with the channel count only when one is
+    /// set. They were `Caps::audio_raw_any()` on both pads, which is
+    /// Fixed(0 Hz, 0 channels, S16) whatever the output format.
+    #[test]
+    fn the_caps_state_the_output_format() {
+        let any = AudioFormatCaps::any();
+        let caps = |element: &AudioConvertElement| {
+            let format = |caps: ElementMediaCaps| match &caps.capabilities()[0].format {
+                crate::format::FormatCaps::AudioRaw(audio) => audio.clone(),
+                other => panic!("not audio: {other:?}"),
+            };
+            (
+                format(element.input_media_caps()),
+                format(element.output_media_caps()),
+            )
+        };
+
+        let element = AudioConvertElement::new().with_output_format(SampleFormat::S16Le);
+        let (input, output) = caps(&element);
+        assert_eq!(input, any);
+        assert_eq!(output, any.clone().with_format(SampleFormat::S16Le));
+
+        let element = element.with_output_channels(2);
+        let (_, output) = caps(&element);
+        assert_eq!(
+            output,
+            any.with_format(SampleFormat::S16Le).with_channels(2)
+        );
+    }
 
     /// The input is what the buffer says, and the output says what it is
     /// (#568). The element read the format it was built with and passed the

@@ -6,7 +6,10 @@ use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{AudioResample, ResampleQuality, SampleFormat};
 use crate::element::{Output, Transform};
 use crate::error::Result;
-use crate::format::{AudioFormat, Caps, MediaFormat};
+use crate::format::{
+    AudioFormat, AudioFormatCaps, CapsValue, ElementMediaCaps, FormatMemoryCap, MediaFormat,
+    MemoryCaps,
+};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
 /// Audio resampling element.
@@ -17,7 +20,13 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 /// The input's rate, channel count and sample format are read from each
 /// buffer's `Metadata.format` (`AudioRaw`); the constructor's are used only
 /// for a buffer that states none. The output says what it is: `AudioRaw` at
-/// the output rate (#568).
+/// the output rate (#568), in the input's channel count and sample format.
+///
+/// Its caps say the same (#654): it takes any rate, channel count and sample
+/// format, and gives the output rate with any channel count and sample
+/// format, the input's passing through. An element that only passes a
+/// property on can say no more than that in a per-link declaration, as
+/// `videoscale` does for the pixel format.
 ///
 /// # Example
 ///
@@ -34,9 +43,9 @@ pub struct AudioResampleElement {
     input_rate: u32,
     /// Output sample rate
     output_rate: u32,
-    /// Number of channels
-    channels: u32,
-    /// Sample format
+    /// Input channel count, for a buffer that states none
+    channels: u16,
+    /// Input sample format, for a buffer that states none
     format: SampleFormat,
     /// Resampling quality
     quality: ResampleQuality,
@@ -71,7 +80,7 @@ impl AudioResampleElement {
         }
     }
 
-    /// Set the input sample rate.
+    /// Set the input sample rate, used for a buffer that states none.
     pub fn with_input_rate(mut self, rate: u32) -> Self {
         self.input_rate = rate;
         self
@@ -83,13 +92,13 @@ impl AudioResampleElement {
         self
     }
 
-    /// Set the number of channels.
-    pub fn with_channels(mut self, channels: u32) -> Self {
+    /// Set the input channel count, used for a buffer that states none.
+    pub fn with_channels(mut self, channels: u16) -> Self {
         self.channels = channels;
         self
     }
 
-    /// Set the sample format.
+    /// Set the input sample format, used for a buffer that states none.
     pub fn with_format(mut self, format: SampleFormat) -> Self {
         self.format = format;
         self
@@ -152,7 +161,7 @@ impl Transform for AudioResampleElement {
         // What the buffer says it is wins over what the element was told.
         let input = match buffer.metadata().format {
             Some(MediaFormat::AudioRaw(audio)) => audio,
-            _ => AudioFormat::new(self.input_rate, self.channels as u16, self.format),
+            _ => AudioFormat::new(self.input_rate, self.channels, self.format),
         };
         let output_format = AudioFormat::new(self.output_rate, input.channels, input.sample_format);
         self.ensure_resampler(input)?;
@@ -195,12 +204,22 @@ impl Transform for AudioResampleElement {
         &self.name
     }
 
-    fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
-        Caps::audio_raw(self.input_rate, self.channels as u16, self.format).into()
+    /// Any rate, channel count and sample format: every one is read.
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        ElementMediaCaps::single(FormatMemoryCap::new(
+            AudioFormatCaps::any().into(),
+            MemoryCaps::cpu_only(),
+        ))
     }
 
-    fn output_media_caps(&self) -> crate::format::ElementMediaCaps {
-        Caps::audio_raw(self.output_rate, self.channels as u16, self.format).into()
+    /// The output rate, in whatever channel count and sample format came in.
+    fn output_media_caps(&self) -> ElementMediaCaps {
+        let caps = AudioFormatCaps {
+            sample_rate: CapsValue::Fixed(self.output_rate),
+            channels: CapsValue::Any,
+            sample_format: CapsValue::Any,
+        };
+        ElementMediaCaps::single(FormatMemoryCap::new(caps.into(), MemoryCaps::cpu_only()))
     }
 }
 
@@ -257,6 +276,28 @@ mod tests {
         assert!(
             (4_700..=4_800).contains(&frames),
             "{frames} frames from 2400 at 24 kHz"
+        );
+    }
+
+    /// The caps say what the element takes and gives (#654): any input, and
+    /// the output rate with the channels and sample format left to the
+    /// input. They pinned the constructor's rate, channels and format on the
+    /// input and its F32 default on the output, whatever the buffer was.
+    #[test]
+    fn the_caps_state_the_output_rate() {
+        let element = AudioResampleElement::new()
+            .with_input_rate(48_000)
+            .with_output_rate(44_100)
+            .with_channels(u16::MAX)
+            .with_format(SampleFormat::S16Le);
+        let format = |caps: ElementMediaCaps| match &caps.capabilities()[0].format {
+            crate::format::FormatCaps::AudioRaw(audio) => audio.clone(),
+            other => panic!("not audio: {other:?}"),
+        };
+        assert_eq!(format(element.input_media_caps()), AudioFormatCaps::any());
+        assert_eq!(
+            format(element.output_media_caps()),
+            AudioFormatCaps::any().with_rate(44_100)
         );
     }
 

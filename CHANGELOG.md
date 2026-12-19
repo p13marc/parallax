@@ -466,6 +466,47 @@ converter cannot read is `UnsupportedPixelFormat`, and a stated format
 without dimensions is an error. Size detection is kept only for a buffer
 that states no format to an element told none.
 
+### Fixed: `audioconvert` mixes a channel conflict, and the audio converters declare what they emit (#653, #654, #693)
+
+Negotiation covered a channel-count conflict, such as a mono source into a
+device pinned at stereo, with an `audioconvert`. That element converted
+sample formats only, so the mono bytes reached the device unchanged and
+played as stereo at twice the speed. `AudioConvertElement` now mixes mono
+into stereo and stereo into mono (`with_output_channels`, parse property
+`out-channels`), and the planner tells it the sink's count. The planner
+inserts it for a channel conflict only between mono and stereo: any other
+(5.1 into stereo) fails `prepare()` with no common format, since no inserted
+converter mixes it. Given another count by hand, `audioconvert` fails at the
+first buffer, naming `audiodownmix`, and never passes it through.
+
+The caps of both converters did not say what they emit. `audioconvert`
+declared Fixed(0 Hz, 0 channels, S16) on both pads, so one placed by hand
+next to a pinned source or sink conflicted, and `prepare()` failed under
+`Deny` asking for the converter already there. `audioresample` pinned its
+input to the rate, channels and format it was built with, and declared F32
+out while it emits the input's format, so an auto-inserted one left an
+F32 → S16 conflict pending that did not exist. Each now takes any rate,
+channel count and sample format, and declares only what it sets:
+`audioconvert` its output sample format (and channel count, when set),
+`audioresample` its output rate. A per-link declaration cannot say "the
+input's", so an explicit resampler between an F32 source and an S16 sink
+is no longer refused at negotiation; an `audioconvert` is what that link
+needs, as before. For the same reason an `audioconvert` placed by hand
+between ends that disagree on rate, or on channels without
+`out-channels`, is not refused either: it passes those through. An
+auto-inserted one is always told the sink's count. What such a link
+carries says what it is, and `AlsaSink`, which writes its bytes as they
+come, now refuses a buffer that states a rate, channel count or sample
+format its device does not play, naming both, instead of playing mono at
+double speed or F32 as noise. `PipeWireSink` opens its stream in the
+format the first buffer states.
+
+Break: `AudioResampleElement::with_channels` and
+`AudioConvertElement::with_channels` take a `u16`, the type of
+`AudioFormat::channels`, and are the count for a buffer that states none.
+A `channels=` parse property above 65535 is a parse error; `audioresample`
+used to wrap it, declaring 4464 channels for 70000 (#693).
+
 ### Fixed: `audioconvert` and `audioresample` read their input from the buffer and state their output (#568)
 
 Both elements took their input format and rate from the constructor, and

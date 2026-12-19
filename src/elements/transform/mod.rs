@@ -11,7 +11,7 @@
 //! - [`VideoConvertElement`]: Convert between pixel formats (YUYV -> RGBA, etc.)
 //!
 //! ## Audio Processing
-//! - [`AudioConvertElement`]: Convert between sample formats (S16 -> F32, etc.)
+//! - [`AudioConvertElement`]: Convert between sample formats (S16 -> F32, etc.), and mono <-> stereo
 //! - [`AudioResampleElement`]: Convert between sample rates (48kHz -> 44.1kHz)
 //!
 //! ## Batching

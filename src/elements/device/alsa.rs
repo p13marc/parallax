@@ -1182,6 +1182,31 @@ impl AlsaSink {
 
 impl AsyncSink for AlsaSink {
     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+        // A buffer that says what it is must be what the device plays: the
+        // bytes are written as they come, so mono into a stereo device
+        // played at double speed, and F32 into an S16 one as noise. A link
+        // `prepare()` passes can still carry it, since `audioconvert`
+        // without `out-channels` and `audioresample` pass the channel count
+        // and sample format through (#653's review).
+        if let Some(MediaFormat::AudioRaw(stated)) = ctx.metadata().format {
+            let device = &self.format;
+            if u32::from(stated.channels) != device.channels
+                || stated.sample_format != device.format
+                || (stated.sample_rate != 0 && stated.sample_rate != device.sample_rate)
+            {
+                return Err(crate::error::Error::Element(format!(
+                    "alsasink: the buffer is {} Hz, {} channel(s), {:?}, and the device plays \
+                     {} Hz, {} channel(s), {:?}: convert in front of it (audioconvert with \
+                     out-channels for the channel count, audioresample for the rate)",
+                    stated.sample_rate,
+                    stated.channels,
+                    stated.sample_format,
+                    device.sample_rate,
+                    device.channels,
+                    device.format,
+                )));
+            }
+        }
         let data = ctx.input();
         let frames = data.len() / self.frame_size;
 
@@ -1531,6 +1556,46 @@ mod tests {
         fn name(&self) -> &str {
             "fixed"
         }
+    }
+
+    /// A buffer that states a format the device does not play is refused,
+    /// naming both, and nothing is written: mono into a stereo device used
+    /// to play at double speed, and `prepare()` passes a hand-placed
+    /// `audioconvert` without `out-channels` between the two (#653's
+    /// review). One that states the device's format, or none, plays.
+    #[tokio::test]
+    async fn a_buffer_the_device_does_not_play_is_refused() {
+        let Ok(mut sink) = AlsaSink::new("null", AlsaFormat::default()) else {
+            eprintln!("skipping: no ALSA null device");
+            return;
+        };
+        let arena = crate::memory::SharedArena::new(4096, 4).unwrap();
+        let buffer = |format: Option<AudioFormat>| {
+            let slot = arena.acquire().unwrap();
+            let mut metadata = crate::metadata::Metadata::new();
+            metadata.format = format.map(MediaFormat::AudioRaw);
+            crate::buffer::Buffer::new(crate::buffer::MemoryHandle::with_len(slot, 4096), metadata)
+        };
+
+        let mono = buffer(Some(AudioFormat::new(48_000, 1, SampleFormat::S16Le)));
+        let err = sink
+            .consume(&ConsumeContext::new(&mono))
+            .await
+            .expect_err("a mono buffer into a stereo device");
+        let message = err.to_string();
+        assert!(
+            message.contains("1 channel(s)") && message.contains("2 channel(s)"),
+            "{message}"
+        );
+        let float = buffer(Some(AudioFormat::new(48_000, 2, SampleFormat::F32Le)));
+        assert!(sink.consume(&ConsumeContext::new(&float)).await.is_err());
+        assert_eq!(sink.written_frames, 0, "nothing refused was played");
+
+        let stereo = buffer(Some(AudioFormat::new(48_000, 2, SampleFormat::S16Le)));
+        sink.consume(&ConsumeContext::new(&stereo)).await.unwrap();
+        let unstated = buffer(None);
+        sink.consume(&ConsumeContext::new(&unstated)).await.unwrap();
+        assert_eq!(sink.written_frames, 2 * 1024, "both played");
     }
 
     /// The master holds its first buffer for the playout delay (#347); a

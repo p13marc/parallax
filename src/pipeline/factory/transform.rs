@@ -158,8 +158,11 @@ fn create_audioconvert(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(fmt) = props.get_enum("to", super::SAMPLE_FORMATS)? {
         element = element.with_output_format(fmt);
     }
-    if let Some(ch) = props.get_u32("channels")? {
+    if let Some(ch) = props.get_u16("channels")? {
         element = element.with_channels(ch);
+    }
+    if let Some(ch) = props.get_u16("out-channels")? {
+        element = element.with_output_channels(ch);
     }
     Ok(DynAsyncElement::new_box(TransformAdapter::new(element)))
 }
@@ -170,7 +173,7 @@ fn create_audioresample(props: &Props) -> Result<Box<DynAsyncElement<'static>>> 
     let mut element = AudioResampleElement::new()
         .with_input_rate(props.req_u32("in-rate")?)
         .with_output_rate(props.req_u32("out-rate")?);
-    if let Some(ch) = props.get_u32("channels")? {
+    if let Some(ch) = props.get_u16("channels")? {
         element = element.with_channels(ch);
     }
     if let Some(fmt) = props.get_enum("format", super::SAMPLE_FORMATS)? {
@@ -357,6 +360,24 @@ mod tests {
                 let error = Pipeline::parse(&line).expect_err(&line).to_string();
                 assert!(error.contains("accepted: rgb"), "{line}: {error}");
             }
+        }
+    }
+
+    /// A channel count is a `u16`, as `AudioFormat::channels` is (#693): one
+    /// past it is a parse error, not a count that wraps to 4464.
+    #[test]
+    fn a_channel_count_past_u16_is_a_parse_error() {
+        for element in [
+            "audioresample in-rate=48000 out-rate=44100 channels",
+            "audioconvert channels",
+            "audioconvert out-channels",
+        ] {
+            let line = format!("nullsource ! {element}=70000 ! nullsink");
+            let error = Pipeline::parse(&line).expect_err(&line).to_string();
+            assert!(error.contains("16-bit"), "{line}: {error}");
+
+            let line = format!("nullsource ! {element}=65535 ! nullsink");
+            Pipeline::parse(&line).expect(&line);
         }
     }
 }
