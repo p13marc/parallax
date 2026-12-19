@@ -394,8 +394,7 @@ fn determine_element_strategy(hints: &ExecutionHints) -> ElementStrategy {
 /// Raising the flag alone is not enough: a *paused* pipeline holds its
 /// producer and sink loops on the pause gate and its pacers against a frozen
 /// clock, so none of them would ever observe the flag. `begin()` therefore
-/// also resumes — the hooks are installed by `start()` once the pause
-/// plumbing exists.
+/// also resumes — the pause state is installed by `start()` once it exists.
 struct Shutdown {
     /// Checked by producer loops between `produce()` calls. Kept as its own
     /// `Arc` so the existing task plumbing that carries a bare
@@ -408,13 +407,8 @@ struct Shutdown {
     /// Its own `Arc` because a data thread reads it too (#514): it is how
     /// that thread tells an abort's stop from a cooperative one.
     cut: Arc<AtomicBool>,
-    unpause: std::sync::OnceLock<UnpauseHooks>,
-}
-
-struct UnpauseHooks {
-    pause_tx: watch::Sender<bool>,
-    pausable: Option<Arc<crate::clock::PausableClock>>,
-    sync: Option<Arc<crate::pipeline::SyncBase>>,
+    /// The pause state `begin()` un-pauses through, installed by `start()`.
+    pause: std::sync::OnceLock<Arc<PauseControl>>,
 }
 
 impl Shutdown {
@@ -422,7 +416,7 @@ impl Shutdown {
         Arc::new(Self {
             stop: Arc::new(AtomicBool::new(false)),
             cut: Arc::new(AtomicBool::new(false)),
-            unpause: std::sync::OnceLock::new(),
+            pause: std::sync::OnceLock::new(),
         })
     }
 
@@ -439,46 +433,110 @@ impl Shutdown {
         }
     }
 
-    fn install_unpause(
-        &self,
-        pause_tx: watch::Sender<bool>,
-        pausable: Option<Arc<crate::clock::PausableClock>>,
-        sync: Option<Arc<crate::pipeline::SyncBase>>,
-    ) {
-        let _ = self.unpause.set(UnpauseHooks {
-            pause_tx,
-            pausable,
-            sync,
-        });
+    fn install_pause(&self, pause: Arc<PauseControl>) {
+        let _ = self.pause.set(pause);
     }
 
     /// Ask the whole pipeline to wind down: raise the cooperative stop flag
     /// and, if the pipeline is paused, resume it so the gated loops and
     /// frozen-clock pacers can actually reach their stop checks.
     fn begin(&self) {
+        // The flag goes up before the un-pause takes the pause lock, so a
+        // `pause()` racing this one either lands first and is undone here
+        // or comes after and sees the flag: a run winding down stays
+        // unpaused (#668). The un-pause posts no `StateChanged`.
         self.stop.store(true, Ordering::Release);
-        let Some(hooks) = self.unpause.get() else {
+        let Some(pause) = self.pause.get() else {
             return;
         };
-        if *hooks.pause_tx.borrow() {
-            // Clock first, mirroring PipelineHandle::resume — a woken sink
-            // paces against running time immediately.
-            if let Some(clock) = &hooks.pausable {
-                clock.resume();
-            }
-            if let Some(sync) = &hooks.sync {
-                sync.set_paused(false);
-            }
-            hooks.pause_tx.send_replace(false);
-        }
+        pause.set(false, || {});
         // Same reasoning as the un-pause, one step further: a sink paced
         // against a device clock stalls forever if that device stops, and on
         // the way down it always does. Detaching lets every paced branch
         // drain its tail instead of deadlocking the teardown against a
         // producer blocked on its full link (`PausableClock::detach`).
-        if let Some(clock) = &hooks.pausable {
+        if let Some(clock) = &pause.clock {
             clock.detach();
         }
+    }
+}
+
+/// The pause state, and the one way to change it (#668).
+///
+/// A pause is in three places: the gate the producer and sink loops hold
+/// on, the [`PausableClock`](crate::clock::PausableClock) the paced sinks
+/// wait against, and the paused bit of
+/// [`SyncBase`](crate::pipeline::SyncBase), which tells a paced sink that
+/// a motionless clock is meant. They used to be written one at a time, and
+/// two transitions on two threads interleaved: a `pause()` inside a
+/// `resume()` found the gate open, paused a clock that was still frozen
+/// (which does nothing), and closed the gate, and the resume then started
+/// the clock. The sinks were held while the clock ran, and the next resume
+/// released them late by the whole span.
+///
+/// So [`set`](Self::set) changes all three under the gate's own lock,
+/// which [`watch::Sender::send_if_modified`] holds around its closure, and
+/// it is the only writer of any of them: `pause()`, `resume()` and the
+/// wind-down's un-pause.
+struct PauseControl {
+    /// Watched by the producer and sink loops; `true` while paused.
+    gate: watch::Sender<bool>,
+    /// The shared clock wrapper, when the pipeline has a started clock.
+    clock: Option<Arc<crate::clock::PausableClock>>,
+    /// The shared running-time base, when the pipeline has a clock.
+    sync: Option<Arc<crate::pipeline::SyncBase>>,
+    /// The wind-down's flag (`Shutdown::stop`): a run winding down is not
+    /// paused. `begin()` un-pauses so that the held loops can reach their
+    /// stop checks (#191), and a pause after it would hold them again.
+    stopping: Arc<AtomicBool>,
+}
+
+impl PauseControl {
+    /// Pause or resume, unless it already is, or it is a pause and the run
+    /// is winding down.
+    ///
+    /// The clock, then `SyncBase`, then the gate. A pause freezes the clock
+    /// first: from then on nothing is presented, so the few buffers a
+    /// source not yet gated still produces just queue. A resume starts it
+    /// first, so a sink the gate wakes paces against running time at once.
+    /// `announce` runs inside the transition too, so the `StateChanged`
+    /// messages come in the order the transitions did. Nothing in here may
+    /// read the gate, whose lock it holds, or wait.
+    ///
+    /// So a reader of the gate (a sink's `borrow()`, the RT data thread's
+    /// `borrow_and_update()`) is held up for one transition at most, and
+    /// that is short and bounded: the clock's freeze or start is one
+    /// reading of the inner clock under `PausableClock`'s mutex (an inner
+    /// clock must not wait, and every clock in the tree is atomics), then
+    /// an atomic store in `SyncBase`, then a broadcast send of the bus
+    /// message, which never waits for a receiver (review 1107).
+    fn set(&self, paused: bool, announce: impl FnOnce()) {
+        self.gate.send_if_modified(|gate| {
+            if *gate == paused || (paused && self.stopping.load(Ordering::Acquire)) {
+                return false;
+            }
+            if let Some(clock) = &self.clock {
+                if paused {
+                    clock.pause();
+                } else {
+                    clock.resume();
+                }
+            }
+            // Tell the paced sinks the freeze is deliberate: a sink that
+            // gives up on a motionless clock (#265, `StallWatch`) must not
+            // give up on this one — stalling is the whole point of a pause.
+            if let Some(sync) = &self.sync {
+                sync.set_paused(paused);
+            }
+            *gate = paused;
+            announce();
+            true
+        });
+    }
+
+    /// Whether the pipeline is paused.
+    fn is_paused(&self) -> bool {
+        *self.gate.borrow()
     }
 }
 
@@ -831,8 +889,9 @@ pub struct PipelineHandle {
     /// Seek format conversions declared by mid-graph elements, snapshotted
     /// at start; see [`query_seekable`](Self::query_seekable).
     translations: Vec<crate::pipeline::seek::SeekTranslation>,
-    /// Pause gate watched by the source loops (see [`pause`](Self::pause)).
-    pause_tx: watch::Sender<bool>,
+    /// The pause gate, clock and `SyncBase` bit, changed together (see
+    /// [`pause`](Self::pause)).
+    pause: Arc<PauseControl>,
     /// The shared clock wrapper, when the pipeline has a started clock.
     pausable: Option<Arc<crate::clock::PausableClock>>,
     /// The shared running-time base distributed to the elements, for the
@@ -1384,30 +1443,29 @@ impl PipelineHandle {
     /// backpressure, and staying live is what lets a flushing seek propagate
     /// while paused. Posts `StateChanged{Running → Idle}` on the bus.
     ///
+    /// A run that is winding down — after [`stop`](Self::stop), an abort,
+    /// a fatal error or a sink's [`Error::Shutdown`] — is not paused: the
+    /// call does nothing and posts nothing. The wind-down un-pauses so the
+    /// held loops reach their stop checks, and a pause after it would hold
+    /// them again.
+    ///
+    /// Safe from several threads at once: `pause`, [`resume`](Self::resume)
+    /// and the wind-down's un-pause each change the gate and the clock as
+    /// one step (#668), and `pause`/`resume` post their `StateChanged` in
+    /// that same step, so they always agree. The wind-down's un-pause posts
+    /// none.
+    ///
     /// Limits: an element blocked *inside* `process`/`process_source`
     /// observes the gate only when that call returns — the same caveat as
     /// [`stop`](Self::stop) — and RT-scheduled nodes see no gate at all.
     pub fn pause(&self) {
-        if *self.pause_tx.borrow() {
-            return;
-        }
-        // Clock first, then the gate: from the freeze on, nothing is presented,
-        // so the few buffers a not-yet-gated source still produces just queue.
-        if let Some(clock) = &self.pausable {
-            clock.pause();
-        }
-        // Tell the paced sinks the freeze is deliberate: a sink that gives up
-        // on a motionless clock (#265, `StallWatch`) must not give up on this
-        // one — stalling is the whole point of a pause.
-        if let Some(sync) = &self.sync {
-            sync.set_paused(true);
-        }
-        self.pause_tx.send_replace(true);
-        self.events
-            .send_state_changed(PipelineState::Running, PipelineState::Idle);
-        if let Some(bus) = &self.bus_handle {
-            bus.post_state_changed(PipelineState::Running, PipelineState::Idle);
-        }
+        self.pause.set(true, || {
+            self.events
+                .send_state_changed(PipelineState::Running, PipelineState::Idle);
+            if let Some(bus) = &self.bus_handle {
+                bus.post_state_changed(PipelineState::Running, PipelineState::Idle);
+            }
+        });
     }
 
     /// Resume a paused pipeline. Idempotent.
@@ -1418,26 +1476,18 @@ impl PipelineHandle {
     /// [`Event::Resume`] to its element and replays the buffer it held
     /// during the pause. Posts `StateChanged{Idle → Running}`.
     pub fn resume(&self) {
-        if !*self.pause_tx.borrow() {
-            return;
-        }
-        self.pause_tx.send_replace(false);
-        if let Some(clock) = &self.pausable {
-            clock.resume();
-        }
-        if let Some(sync) = &self.sync {
-            sync.set_paused(false);
-        }
-        self.events
-            .send_state_changed(PipelineState::Idle, PipelineState::Running);
-        if let Some(bus) = &self.bus_handle {
-            bus.post_state_changed(PipelineState::Idle, PipelineState::Running);
-        }
+        self.pause.set(false, || {
+            self.events
+                .send_state_changed(PipelineState::Idle, PipelineState::Running);
+            if let Some(bus) = &self.bus_handle {
+                bus.post_state_changed(PipelineState::Idle, PipelineState::Running);
+            }
+        });
     }
 
     /// Whether the pipeline is currently paused by [`pause`](Self::pause).
     pub fn is_paused(&self) -> bool {
-        *self.pause_tx.borrow()
+        self.pause.is_paused()
     }
 
     /// The pipeline's aggregate declared latency (#184), snapshotted at
@@ -1717,13 +1767,15 @@ impl Executor {
 
         // Runtime-control state, filled in as the tasks spawn.
         let (pause_tx, pause_rx) = watch::channel(false);
+        let pause = Arc::new(PauseControl {
+            gate: pause_tx,
+            clock: pausable.clone(),
+            sync: clock_info.as_ref().map(|(_, sync)| Arc::clone(sync.base())),
+            stopping: Arc::clone(&shutdown.stop),
+        });
         // #191: a wind-down must be able to un-pause, or gated loops and
         // frozen-clock pacers never observe the stop flag.
-        shutdown.install_unpause(
-            pause_tx.clone(),
-            pausable.clone(),
-            clock_info.as_ref().map(|(_, sync)| Arc::clone(sync.base())),
-        );
+        shutdown.install_pause(Arc::clone(&pause));
         let mut runtime = RuntimeControls {
             controls: Vec::new(),
             upstream_entries: Vec::new(),
@@ -1855,7 +1907,7 @@ impl Executor {
             controls: runtime.controls,
             upstream_entries: runtime.upstream_entries,
             translations: runtime.translations,
-            pause_tx,
+            pause,
             pausable,
             sync: clock_info.map(|(_, sync)| Arc::clone(sync.base())),
             position: runtime.position,

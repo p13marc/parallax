@@ -469,6 +469,26 @@ from its SPS (the new `parallax_core::codec::h264::sps_picture_size`), which
 is where an MPEG-TS stream states it. A stream with neither is an error.
 Both elements now begin the file at a keyframe even when given codec data.
 
+### Fixed: `pause()` and `resume()` on two threads leave the gate and the clock agreeing (#668)
+
+`PipelineHandle::pause()` and `resume()` take `&self`, but they wrote the
+pause gate, the clock and `SyncBase`'s paused bit one at a time. A pause
+on another thread that landed inside a resume found the gate already
+open, paused a clock that was still frozen (which does nothing), and
+closed the gate; the resume then started the clock. The sinks were held
+while the clock ran, the last `StateChanged` said `Running`, and the next
+resume released the held buffers late by the whole span. The wind-down's
+un-pause wrote them the same way. Each of the three is now one step under
+the gate's own lock, so the gate and the clock always agree, and so do the
+`StateChanged` messages `pause()` and `resume()` post (the wind-down's
+un-pause posts none, as before).
+
+A change of behaviour: `pause()` on a run that is winding down (after
+`stop()`, an abort, a fatal error or a sink's `Error::Shutdown`) now does
+nothing and posts nothing. The wind-down un-pauses so that the held loops
+can reach their stop checks (#191), and a pause after it held them again,
+which is the hang that un-pause is there to prevent.
+
 ### Fixed: `PausableClock` neither goes back during a resume nor counts a pause twice (#537)
 
 `PausableClock` kept its freeze point and its offset in two atomics. A

@@ -346,7 +346,7 @@ let pos = handle.position();       // where in the content the last-presented fr
 handle.resume();                   // gap-free: running time continues where it froze
 ```
 
-Pause freezes the shared clock, so clock-paced sinks (e.g. `AutoVideoSink` with `sync`) stall mid-wait and resume without a burst of late frames; sources stop producing until resumed. Both post `MessageKind::StateChanged` (`Running ↔ Idle`). `position()` re-anchors on a runtime seek and falls back to running time before the first frame is presented.
+Pause freezes the shared clock, so clock-paced sinks (e.g. `AutoVideoSink` with `sync`) stall mid-wait and resume without a burst of late frames; sources stop producing until resumed. Both post `MessageKind::StateChanged` (`Running ↔ Idle`), and both may be called from several threads at once: each changes the gate, the clock and the message together, so they always agree. Once the run is winding down (`stop()`, an abort, a fatal error), `pause()` does nothing. `position()` re-anchors on a runtime seek and falls back to running time before the first frame is presented.
 
 A cooperative `stop()` additionally **detaches** the clock: one provided by a device stops when the device does, which is correct during playback and a deadlock on the way down, so from that point it runs at wall rate (never backwards — the device still wins while it plays out) and every paced branch can drain its tail.
 

@@ -1078,6 +1078,77 @@ mod tests {
         );
     }
 
+    /// A clock that can hold its next reader up after it has read the time,
+    /// as the scheduler can: the reader has its time and has not finished.
+    struct ParkingClock {
+        value: AtomicU64,
+        park_next: std::sync::atomic::AtomicBool,
+        parked: std::sync::Barrier,
+        release: std::sync::Barrier,
+    }
+
+    impl Clock for ParkingClock {
+        fn now(&self) -> ClockTime {
+            let value = self.value.load(Ordering::Acquire);
+            if self.park_next.swap(false, Ordering::AcqRel) {
+                self.parked.wait();
+                self.release.wait();
+            }
+            ClockTime::from_nanos(value)
+        }
+    }
+
+    /// A reading that a pause and a resume overtake never goes back (#537,
+    /// #684). Its inner time and its offset have to come from the same side
+    /// of a resume. A reading that took the inner time, then the offset a
+    /// resume had grown in between, took away a pause its time had not
+    /// seen, and read earlier than where the clock froze.
+    ///
+    /// The reader is held between the two. Then a pause and a resume run
+    /// on another thread, which here wait for the reading, as they must.
+    /// Where they do not wait, they finish in the time the test leaves
+    /// them, and the reading goes back to zero. A slow machine can only
+    /// make this pass, never fail: the pause and resume then come late.
+    #[test]
+    fn a_reading_a_resume_overtakes_does_not_go_back() {
+        let inner = Arc::new(ParkingClock {
+            value: AtomicU64::new(1_000_000_000),
+            park_next: std::sync::atomic::AtomicBool::new(false),
+            parked: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        });
+        let clock = Arc::new(PausableClock::new(inner.clone()));
+        let froze_at = clock.now();
+
+        inner.park_next.store(true, Ordering::Release);
+        let reader = {
+            let clock = clock.clone();
+            std::thread::spawn(move || clock.now())
+        };
+        inner.parked.wait();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let overtaker = {
+            let (clock, inner) = (clock.clone(), inner.clone());
+            std::thread::spawn(move || {
+                clock.pause();
+                inner.value.store(3_000_000_000, Ordering::Release);
+                clock.resume();
+                let _ = done_tx.send(());
+            })
+        };
+        // Time for the pause and resume to finish, if nothing holds them.
+        let _ = done_rx.recv_timeout(Duration::from_millis(100));
+        inner.release.wait();
+        let reading = reader.join().unwrap();
+        overtaker.join().unwrap();
+
+        assert!(
+            reading >= froze_at,
+            "the reading went back by the paused span: {reading} < {froze_at}"
+        );
+        assert_eq!(clock.now(), froze_at, "the clock goes on where it froze");
+    }
+
     /// An inner clock with no reading leaves the offset alone (#537, before
     /// review): a pause frozen at `NONE` folded `NONE` into the offset at
     /// the resume, and the clock read `NONE` from then on.

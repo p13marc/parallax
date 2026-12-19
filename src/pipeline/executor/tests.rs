@@ -563,3 +563,148 @@ async fn a_buffer_delivered_across_one_bridge_is_its_consumers_alone() {
         "and nothing else holds it once the other lets go"
     );
 }
+
+// ---- Pause transitions (#668) -----------------------------------------
+
+/// A running pipeline whose source ends at once: the pause state lives in
+/// the handle, so these tests need it started but need nothing to flow.
+fn started_handle() -> PipelineHandle {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_node(
+        "src",
+        DynAsyncElement::new_box(SourceAdapter::new(CountingSource { count: 0, max: 0 })),
+    );
+    let sink = pipeline.add_node(
+        "sink",
+        DynAsyncElement::new_box(SinkAdapter::new(CountingSink {
+            received: Arc::new(AtomicU64::new(0)),
+        })),
+    );
+    pipeline.link(src, sink).unwrap();
+    Executor::new().start(&mut pipeline).unwrap()
+}
+
+/// The `to` of the last `StateChanged` the handle sent.
+fn last_state_change(events: &mut crate::pipeline::EventReceiver) -> Option<PipelineState> {
+    std::iter::from_fn(|| events.try_recv())
+        .filter_map(|event| match event {
+            PipelineEvent::StateChanged { to, .. } => Some(to),
+            _ => None,
+        })
+        .last()
+}
+
+/// A waker that, the first time it is woken, lets another thread go and
+/// waits for it to finish. Whatever woke it stands still meanwhile, at the
+/// point where it wakes the gate's watchers.
+struct Interject {
+    go: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    done: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl std::task::Wake for Interject {
+    fn wake(self: Arc<Self>) {
+        let go = self.go.lock().unwrap().take();
+        if let Some(go) = go {
+            let _ = go.send(());
+            let _ = self
+                .done
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+/// A `pause()` on another thread that lands inside a `resume()` leaves the
+/// gate, the clock, `SyncBase` and the last `StateChanged` saying the same
+/// thing (#668). `resume()` opened the gate, then resumed the clock: a
+/// pause in between found the gate open, paused a clock that was still
+/// frozen (nothing), and closed the gate; the resume then ran the clock.
+/// The sinks were held while the clock ran, and the next resume released
+/// them late by the whole span.
+///
+/// The pause is made to land there, not hoped for: a watcher of the gate is
+/// woken by the resume when it opens the gate, and its waker runs the pause
+/// to its end before it lets the resume go on.
+#[tokio::test]
+async fn a_pause_inside_a_resume_leaves_the_gate_and_the_clock_agreeing() {
+    let handle = started_handle();
+    handle.pause();
+    let mut events = handle.subscribe();
+
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let waker = std::task::Waker::from(Arc::new(Interject {
+        go: std::sync::Mutex::new(Some(go_tx)),
+        done: std::sync::Mutex::new(done_rx),
+    }));
+    let mut gate = handle.pause.gate.subscribe();
+    let mut changed = std::pin::pin!(gate.changed());
+    assert!(
+        changed
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending(),
+        "nothing has changed the gate yet"
+    );
+
+    let interjected = std::thread::scope(|scope| {
+        let handle = &handle;
+        let pauser = scope.spawn(move || {
+            if go_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                return false;
+            }
+            handle.pause();
+            let _ = done_tx.send(());
+            true
+        });
+        handle.resume();
+        pauser.join().unwrap()
+    });
+    assert!(interjected, "the resume never woke the gate's watcher");
+
+    // The pause came last, so the pipeline is paused, all of it.
+    assert!(handle.is_paused(), "the gate is open after the last pause");
+    assert!(
+        handle.pausable.as_ref().unwrap().is_paused(),
+        "the gate says paused and the clock runs"
+    );
+    assert!(
+        handle.sync.as_ref().unwrap().is_paused(),
+        "the gate says paused and SyncBase says it is not"
+    );
+    assert_eq!(
+        last_state_change(&mut events),
+        Some(PipelineState::Idle),
+        "the last StateChanged does not say paused"
+    );
+    handle.abort_and_wait().await;
+}
+
+/// A run winding down is never paused (#668). The wind-down un-pauses, so
+/// the gated loops reach their stop checks (#191); a `pause()` after it
+/// held them again, the hang that un-pause is there to prevent.
+#[tokio::test]
+async fn a_pause_after_stop_does_nothing() {
+    let handle = started_handle();
+    let mut events = handle.subscribe();
+    handle.stop();
+    handle.pause();
+
+    assert!(!handle.is_paused(), "a stopping run was paused");
+    assert!(
+        !handle.pausable.as_ref().unwrap().is_paused(),
+        "a stopping run's clock was frozen"
+    );
+    assert!(!handle.sync.as_ref().unwrap().is_paused());
+    assert_eq!(
+        last_state_change(&mut events),
+        None,
+        "a pause that did nothing said it did"
+    );
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the stopped run ends")
+        .unwrap();
+}
