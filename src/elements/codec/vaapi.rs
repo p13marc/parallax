@@ -15,8 +15,9 @@
 //!
 //! # Probe, then fall back
 //!
-//! [`VaapiDecoder::new`] returns `Err` unless a display opens *and*
-//! advertises decode for the codec. Callers are expected to fall back to
+//! [`VaapiDecoder::open`] (and `vp9()`, `vp8()`, `h264()`, which call it)
+//! returns `Err` unless a display opens *and* advertises decode for the
+//! codec. Callers are expected to fall back to
 //! the software decoder on that error rather than treating it as fatal —
 //! which codecs are available depends on the driver package, not just the
 //! hardware (see [`crate::gpu::vaapi`]).
