@@ -63,6 +63,16 @@ pub struct HlsConfig {
     pub segment_duration: f64,
     /// Number of segments to keep in playlist for live streams (default: 5).
     /// Set to 0 for VOD (all segments kept).
+    ///
+    /// A segment that leaves the playlist keeps its file while a client
+    /// that read a playlist listing it may still ask for it, for
+    /// `playlist_length + 1` more segments. That is RFC 8216 §6.2.2's bound
+    /// (its own length and the playlist's) when the segments are equally
+    /// long; one longer than those after it, such as a force-cut segment,
+    /// goes sooner than the RFC allows. The file is deleted once the
+    /// playlist of that later cut has been written. A file that cannot be
+    /// deleted is logged; the files still kept when the stream ends stay on
+    /// disk.
     pub playlist_length: u32,
     /// Playlist filename (default: "playlist.m3u8").
     pub playlist_name: String,
@@ -177,6 +187,9 @@ pub struct HlsSink {
     boundary_detector: SegmentBoundaryDetector,
     /// Recent segments for playlist.
     segments: VecDeque<Listed>,
+    /// Files of segments that have left the live window, oldest first,
+    /// kept until a client can no longer ask for them (#748).
+    retired: VecDeque<PathBuf>,
     /// What the playlist will say of the segment being written.
     open: Marks,
     /// `#EXT-X-DISCONTINUITY` tags that have slid out of the window with
@@ -228,6 +241,7 @@ impl HlsSink {
             segment_writer,
             boundary_detector,
             segments: VecDeque::new(),
+            retired: VecDeque::new(),
             open: Marks::default(),
             discontinuity_sequence: 0,
             date_anchor: None,
@@ -381,12 +395,12 @@ impl HlsSink {
             if let Some(segment_info) = self.segment_writer.finalize(end)? {
                 self.list(segment_info);
 
-                // Remove old segments for live streams
+                // Slide a live window. What leaves it is not deleted yet: a
+                // client may have just read the playlist that listed it.
                 if self.config.playlist_length > 0 {
                     while self.segments.len() > self.config.playlist_length as usize {
                         if let Some(old) = self.segments.pop_front() {
-                            // Delete old segment file
-                            let _ = fs::remove_file(&old.info.path);
+                            self.retired.push_back(old.info.path);
                             self.media_sequence += 1;
                             // Its tag went with it.
                             if old.marks.discontinuity {
@@ -396,14 +410,45 @@ impl HlsSink {
                     }
                 }
 
-                // Update playlist
+                // Update playlist, and only then delete the files it has
+                // long stopped listing: a cut whose playlist cannot be
+                // written deletes nothing.
                 self.write_playlist()?;
+                self.delete_retired();
             }
         }
 
         // Start new segment
         let is_keyframe = self.last_keyframe_pts == Some(pts);
         self.open_segment(pts, is_keyframe, broke)
+    }
+
+    /// Delete the files of segments that left the live window long enough
+    /// ago (#748).
+    ///
+    /// RFC 8216 §6.2.2: a segment removed from the playlist must stay
+    /// available for its own duration and that of the longest playlist that
+    /// listed it. Counted in segments, as here, that is `playlist_length + 1`
+    /// cuts after it left — exact when the segments are equally long, short
+    /// of the RFC for a segment longer than those that follow it (a
+    /// force-cut one, say). It used to be deleted at once, before the
+    /// playlist that no longer listed it was written, so a client that had
+    /// just been told to start at the oldest segment asked for a file that
+    /// was gone. A file already gone is passed over; one that cannot be
+    /// deleted is logged, where the error used to be dropped.
+    fn delete_retired(&mut self) {
+        let keep = self.config.playlist_length as usize + 1;
+        while self.retired.len() > keep {
+            if let Some(path) = self.retired.pop_front()
+                && let Err(e) = fs::remove_file(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    "HlsSink: retired segment {} left on disk: {e}",
+                    path.display()
+                );
+            }
+        }
     }
 
     /// Start writing the segment that begins at `pts`.
@@ -641,6 +686,7 @@ mod tests {
             config,
             segment_writer: SegmentWriter::new(dir.path().to_path_buf(), "seg", "ts").unwrap(),
             boundary_detector: SegmentBoundaryDetector::new(6.0),
+            retired: VecDeque::new(),
             open: Marks::default(),
             discontinuity_sequence: 0,
             date_anchor: None,
@@ -729,6 +775,7 @@ mod tests {
             config,
             segment_writer: SegmentWriter::new(dir.path().to_path_buf(), "seg", "ts").unwrap(),
             boundary_detector: SegmentBoundaryDetector::new(6.0),
+            retired: VecDeque::new(),
             open: Marks::default(),
             discontinuity_sequence: 0,
             date_anchor: None,
@@ -1041,5 +1088,199 @@ mod tests {
                 .iter()
                 .all(|s| s.program_date_time.is_none())
         );
+    }
+
+    // ---- #748 ---------------------------------------------------------
+
+    /// A live sink writing one-second segments into `dir`, listing the last
+    /// `playlist_length` of them.
+    fn live_sink_in(dir: &tempfile::TempDir, playlist_length: u32) -> HlsSink {
+        HlsSink::new(HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 1.0,
+            playlist_length,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// The segments the playlist on disk lists, by file name; none before
+    /// one has been written.
+    fn listed_on_disk(dir: &tempfile::TempDir) -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(dir.path().join("playlist.m3u8")) else {
+            return Vec::new();
+        };
+        match m3u8::parse(&text).unwrap() {
+            Playlist::Media(playlist) => playlist.segments.into_iter().map(|s| s.uri).collect(),
+            Playlist::Master(_) => panic!("a media playlist"),
+        }
+    }
+
+    /// The number in a segment's file name.
+    fn number(uri: &str) -> u64 {
+        uri.trim_start_matches("segment_")
+            .trim_end_matches(".ts")
+            .parse()
+            .unwrap()
+    }
+
+    /// Which of `segment_000001.ts` up to `segment_{last}.ts` are on disk.
+    fn segments_on_disk(dir: &tempfile::TempDir, last: u64) -> Vec<u64> {
+        (1..=last)
+            .filter(|n| dir.path().join(format!("segment_{n:06}.ts")).exists())
+            .collect()
+    }
+
+    /// A segment that leaves a live playlist stays on disk for as long as a
+    /// client that read a playlist listing it may still ask for it: its own
+    /// length and the playlist's (RFC 8216 §6.2.2), `playlist_length + 1`
+    /// segments. It was deleted the moment it left, before the playlist
+    /// that no longer lists it was written, so a client that had just been
+    /// told to start at the oldest segment asked for a file that was gone.
+    #[test]
+    fn a_segment_that_leaves_the_playlist_stays_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = live_sink_in(&dir, 2);
+        // Every playlist a client could have read, oldest first.
+        let mut read: Vec<Vec<String>> = Vec::new();
+        for second in 0..8u64 {
+            read.extend(Some(listed_on_disk(&dir)).filter(|listed| !listed.is_empty()));
+            // A second of stream, a keyframe first: past the first second
+            // it closes segment `second`, and the playlist is written again.
+            feed(&mut sink, second * 1_000, 10, |m| m);
+            // The last three playlists — read a moment ago, or as long ago
+            // as a playlist lasts and a segment — list nothing that is gone.
+            for (cuts, listed) in read.iter().rev().take(3).enumerate() {
+                for uri in listed {
+                    assert!(
+                        dir.path().join(uri).exists(),
+                        "{uri}, listed by the playlist {} cut(s) back, is gone \
+                         once segment {second} is closed",
+                        cuts + 1
+                    );
+                }
+            }
+            // And nothing else is kept: on disk is what those list, what the
+            // new one lists, and the segment being written.
+            let now = listed_on_disk(&dir);
+            let mut kept: Vec<u64> = read
+                .iter()
+                .rev()
+                .take(3)
+                .chain([&now])
+                .flatten()
+                .map(|uri| number(uri))
+                .chain([second + 1])
+                .collect();
+            kept.sort_unstable();
+            kept.dedup();
+            assert_eq!(
+                segments_on_disk(&dir, second + 2),
+                kept,
+                "once segment {second} is closed"
+            );
+        }
+
+        // Seven segments closed and the eighth open: two listed, the three
+        // that left last kept.
+        assert_eq!(segments_on_disk(&dir, 9), [3, 4, 5, 6, 7, 8]);
+        // The window itself moves as it did.
+        assert_eq!(
+            listed_on_disk(&dir),
+            ["segment_000006.ts", "segment_000007.ts"]
+        );
+        assert_eq!(sink.stats().media_sequence, 6);
+
+        // The end of the stream deletes nothing: a client may be playing
+        // the last playlist but one.
+        sink.finalize().unwrap();
+        assert_eq!(segments_on_disk(&dir, 9), [3, 4, 5, 6, 7, 8]);
+    }
+
+    /// A retired segment the sink cannot delete is logged; one already gone
+    /// is not. The error was dropped, so a file left behind in a live
+    /// output directory went unseen.
+    #[test]
+    fn a_retired_segment_that_cannot_be_removed_is_logged() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // A window of one: a segment leaves the playlist when the next is
+        // closed, and its file goes two cuts after that.
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = live_sink_in(&dir, 1);
+        feed(&mut sink, 0, 10, |m| m);
+        feed(&mut sink, 1_000, 10, |m| m);
+        // Segment 1 is closed and listed. A directory takes its name, so it
+        // cannot be deleted.
+        let first = dir.path().join("segment_000001.ts");
+        std::fs::remove_file(&first).unwrap();
+        std::fs::create_dir(&first).unwrap();
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            // Closes segment 2: segment 1 leaves the playlist.
+            feed(&mut sink, 2_000, 10, |m| m);
+            // Segment 2's file goes before the sink deletes it.
+            std::fs::remove_file(dir.path().join("segment_000002.ts")).unwrap();
+            // Segment 1's file is deleted at the fourth cut, segment 2's at
+            // the fifth.
+            for second in 3..6u64 {
+                feed(&mut sink, second * 1_000, 10, |m| m);
+            }
+        });
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("segment_000001.ts"), "logged: {log:?}");
+        assert!(!log.contains("segment_000002.ts"), "logged: {log:?}");
+        assert!(first.is_dir());
+        // Segment 3 is kept still, and 6 is being written.
+        assert_eq!(segments_on_disk(&dir, 7), [1, 3, 4, 5, 6]);
+    }
+
+    /// The files go after the playlist is written, never before: a cut
+    /// whose playlist cannot be written deletes nothing, since clients are
+    /// still reading the one before it.
+    #[test]
+    fn a_playlist_that_cannot_be_written_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = live_sink_in(&dir, 1);
+        for second in 0..4u64 {
+            feed(&mut sink, second * 1_000, 10, |m| m);
+        }
+        // Segments 1 and 2 have left the playlist; the next cut would delete
+        // segment 1's file. But the playlist cannot be written: a directory
+        // took its name.
+        let playlist = dir.path().join("playlist.m3u8");
+        std::fs::remove_file(&playlist).unwrap();
+        std::fs::create_dir(&playlist).unwrap();
+
+        let arena = SharedArena::new(64, 1).unwrap();
+        let cut = Buffer::new(
+            MemoryHandle::with_len(arena.acquire().unwrap(), 64),
+            Metadata::from_sequence(40)
+                .with_pts(ClockTime::from_millis(4_000))
+                .keyframe(),
+        );
+        let err = sink.consume(&ConsumeContext::new(&cut)).unwrap_err();
+        assert!(err.to_string().contains("playlist"), "{err}");
+        // Segment 4 closed and segment 3 retired, and nothing deleted.
+        assert_eq!(segments_on_disk(&dir, 5), [1, 2, 3, 4]);
     }
 }

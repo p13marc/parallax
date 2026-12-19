@@ -154,6 +154,23 @@ with no fixed rate goes on by the time between the two frames' arrivals.
 A stamp less than a frame behind (and less than 50 ms) is jitter, not a
 restart, and is left as it is.
 
+### Fixed: `HlsSink` keeps a segment that left the live playlist until no client can still ask for it, and logs a file it cannot delete (#748)
+
+When a live window slid, `HlsSink` deleted the oldest segment's file at
+once, before it wrote the playlist that no longer listed it. A client that
+had just read the previous playlist and started at its oldest segment
+asked for a file that was gone. The file now stays for
+`playlist_length + 1` more segments — RFC 8216 §6.2.2 keeps a removed
+segment available for its own duration and that of the playlist that
+listed it, which this count meets when the segments are equally long (a
+segment longer than those after it, such as a force-cut one, goes sooner)
+— and it is deleted only after a playlist has been written, so a cut
+whose playlist cannot be written deletes nothing. A file that could not be
+deleted was passed over in silence; it is logged now (`warn!`), unless it
+was already gone. A live output directory holds `playlist_length + 1` more
+segment files than before, and those still kept when the stream ends stay
+there.
+
 ### Fixed: `PipeWireSink`'s clock is exact at a coarse quantum: no late frames at start-up or across a pause (#611)
 
 At a 170 ms graph cycle (`node.force-quantum=8192`), the clock the sink
