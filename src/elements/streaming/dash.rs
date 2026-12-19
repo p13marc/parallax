@@ -55,8 +55,11 @@ pub struct DashConfig {
     pub output_dir: PathBuf,
     /// Target segment duration in seconds (default: 4.0).
     pub segment_duration: f64,
-    /// Number of segments to keep for live streams (default: 5).
-    /// Set to 0 for VOD (all segments kept).
+    /// Number of segments a live stream lists (default: 5); 0 keeps every
+    /// one. A segment that leaves the list stays on disk for one window
+    /// more, for a client that read the manifest before, so up to twice
+    /// this many are on disk. A static manifest (`is_live: false`) keeps
+    /// every segment whatever this says: it is the whole recording (#553).
     pub segment_window: u32,
     /// Manifest filename (default: "manifest.mpd").
     pub manifest_name: String,
@@ -216,6 +219,9 @@ pub struct DashSink {
     boundary_detector: SegmentBoundaryDetector,
     /// Recent segments for manifest.
     segments: VecDeque<SegmentInfo>,
+    /// Files of segments that left a live window, kept for one window more
+    /// before they are deleted (#553, before review).
+    retired: VecDeque<PathBuf>,
     /// Current buffer for accumulating data.
     current_buffer: Vec<u8>,
     /// Current segment start PTS.
@@ -266,6 +272,7 @@ impl DashSink {
             segment_writer,
             boundary_detector,
             segments: VecDeque::new(),
+            retired: VecDeque::new(),
             current_buffer: Vec::with_capacity(1024 * 1024), // 1MB initial
             current_pts: 0,
             last_keyframe_pts: None,
@@ -351,6 +358,12 @@ impl DashSink {
                 "minimumUpdatePeriod",
                 format!("PT{}S", self.config.segment_duration).as_str(),
             ));
+            // What the window holds: without it a client reads the time
+            // shift as unbounded, and may start further back than is kept.
+            if self.config.segment_window > 0 {
+                let window: f64 = self.segments.iter().map(|s| s.duration).sum();
+                mpd.push_attribute(("timeShiftBufferDepth", format!("PT{window:.3}S").as_str()));
+            }
         } else {
             mpd.push_attribute(("type", "static"));
             mpd.push_attribute((
@@ -533,7 +546,11 @@ impl DashSink {
             // The name `SegmentWriter` gives each file: `{prefix}_{:06}.m4s`.
             format!("{}_$Number%06d$.m4s", self.config.segment_prefix).as_str(),
         ));
-        st.push_attribute(("startNumber", "1"));
+        // The number of the first segment listed: once a live window has
+        // slid, `$Number$` counted from 1 named files already deleted
+        // (#553).
+        let first = self.segments.front().map_or(1, |segment| segment.sequence);
+        st.push_attribute(("startNumber", first.to_string().as_str()));
 
         writer
             .write_event(Event::Start(st))
@@ -570,6 +587,33 @@ impl DashSink {
         Ok(())
     }
 
+    /// List a finished segment, and slide a live window past the oldest.
+    /// The last segment counts too: `finalize` used to list it beyond the
+    /// window. A static manifest lists the whole recording (#553).
+    ///
+    /// A segment that leaves the window keeps its file for one window more,
+    /// as ffmpeg's `extra_window_size` does (#553, before review). Deleted
+    /// at once, before the manifest that no longer lists it was written,
+    /// it was gone for a client that had just been told to start there.
+    fn add_segment(&mut self, segment: SegmentInfo) {
+        self.total_duration += segment.duration;
+        self.segments.push_back(segment);
+        self.total_segments += 1;
+        if self.config.is_live && self.config.segment_window > 0 {
+            let window = self.config.segment_window as usize;
+            while self.segments.len() > window {
+                if let Some(old) = self.segments.pop_front() {
+                    self.retired.push_back(old.path);
+                }
+            }
+            while self.retired.len() > window {
+                if let Some(path) = self.retired.pop_front() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
     /// Rotate to a new segment.
     fn rotate_segment(&mut self, pts: i64) -> Result<()> {
         // Finalize current segment if open
@@ -590,21 +634,7 @@ impl DashSink {
                 pts
             };
             if let Some(segment_info) = self.segment_writer.finalize(end)? {
-                self.total_duration += segment_info.duration;
-                self.segments.push_back(segment_info);
-                self.total_segments += 1;
-
-                // Remove old segments for live streams
-                if self.config.segment_window > 0 {
-                    while self.segments.len() > self.config.segment_window as usize {
-                        if let Some(old) = self.segments.pop_front() {
-                            // Delete old segment file
-                            let _ = fs::remove_file(&old.path);
-                        }
-                    }
-                }
-
-                // Update manifest
+                self.add_segment(segment_info);
                 self.write_manifest()?;
             }
         }
@@ -646,9 +676,7 @@ impl DashSink {
                 .segment_writer
                 .finalize(self.boundary_detector.segment_end())?
         {
-            self.total_duration += segment_info.duration;
-            self.segments.push_back(segment_info);
-            self.total_segments += 1;
+            self.add_segment(segment_info);
         }
 
         // Write final manifest
@@ -905,6 +933,64 @@ mod tests {
         }
         // The init segment once, then 210 fragments — every byte, once.
         assert_eq!(stats.total_bytes, 9 + 210 * 9);
+    }
+
+    /// A live window that has slid numbers its first segment where it is,
+    /// and a static manifest does not slide at all (#553). `startNumber`
+    /// was always 1, so once the window slid a client asked for
+    /// `chunk_000001.m4s`, deleted by then; and with the defaults a
+    /// recording's static manifest kept only its last five segments.
+    #[test]
+    fn the_listed_segments_are_numbered_from_the_first_kept() {
+        use crate::metadata::BufferFlags;
+
+        let run = |is_live: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut sink = DashSink::new(DashConfig {
+                output_dir: dir.path().to_path_buf(),
+                segment_duration: 1.0,
+                segment_window: 2,
+                is_live,
+                ..Default::default()
+            })
+            .unwrap();
+            Sink::consume(
+                &mut sink,
+                &ConsumeContext::new(&fragment(b"ftyp+moov", 0, BufferFlags::HEADER)),
+            )
+            .unwrap();
+            // A sync point a second for six seconds: six one-second segments.
+            for second in 0..6u64 {
+                Sink::consume(
+                    &mut sink,
+                    &ConsumeContext::new(&fragment(
+                        b"moof+mdat",
+                        second * 1000,
+                        BufferFlags::SYNC_POINT,
+                    )),
+                )
+                .unwrap();
+            }
+            sink.finalize().unwrap();
+            let mpd = sink.generate_mpd().unwrap();
+            let on_disk = (1..=6)
+                .filter(|n| dir.path().join(format!("chunk_{n:06}.m4s")).exists())
+                .collect::<Vec<_>>();
+            (mpd, sink.segments.len(), on_disk)
+        };
+
+        let (mpd, listed, on_disk) = run(true);
+        assert_eq!(listed, 2);
+        // Two listed, and the two that left last still on disk for a client
+        // that read the manifest before (before review: [5, 6]).
+        assert_eq!(on_disk, [3, 4, 5, 6]);
+        assert!(mpd.contains(r#"startNumber="5""#), "{mpd}");
+        assert!(mpd.contains(r#"timeShiftBufferDepth="PT2.000S""#), "{mpd}");
+
+        let (mpd, listed, on_disk) = run(false);
+        assert_eq!(listed, 6, "a static manifest is the whole recording");
+        assert_eq!(on_disk, [1, 2, 3, 4, 5, 6]);
+        assert!(mpd.contains(r#"startNumber="1""#), "{mpd}");
     }
 
     #[test]

@@ -237,6 +237,21 @@ predecessor (it is queued at the pad's furthest point, zero before
 anything was stated), and the first target is the first buffer's queued
 time, so a mux whose inputs never state a time still starts.
 
+### Fixed: `DashSink` numbers a slid window from its first segment, and a static manifest keeps every segment (#553)
+
+`DashSink` wrote `startNumber="1"` whatever it listed. Once a live window
+slid past its first segment, clients asked for `chunk_000001.m4s`, which
+was deleted by then, and got 404s. The window also slid for a static
+manifest (`is_live: false`). With the defaults, a recording listed and
+kept only its last five segments. `startNumber` is now the first listed
+segment's number; only a live stream slides; and the final segment counts
+against the window like the others (`finalize` used to list it beyond it).
+
+A segment that leaves a live window now keeps its file for one window
+more, and the live manifest states `timeShiftBufferDepth` (the window's
+span). The file was deleted before the manifest that drops it was written,
+so a client told to start at the oldest segment could find it gone.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
