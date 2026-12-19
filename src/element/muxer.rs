@@ -384,10 +384,13 @@ pub struct CollectedInput {
 /// deterministically, where the pads' hash order used to decide.
 fn decode_key(
     metadata: &crate::metadata::Metadata,
+    pts: ClockTime,
     stream_type: StreamType,
     pad: PadId,
 ) -> (ClockTime, bool, u32) {
-    let (pts, dts) = (metadata.pts, metadata.dts);
+    // `pts` is the queued one: the buffer's own, or its predecessor's where
+    // it states none (#557).
+    let dts = metadata.dts;
     // A decode time of zero is one (#357): only `NONE` is "not stated".
     let decode = if dts.is_some() && dts < pts { dts } else { pts };
     (decode, stream_type != StreamType::Video, pad.0)
@@ -495,7 +498,17 @@ impl MuxerSyncState {
             return Err(Error::Element(format!("Pad {:?} already at EOS", pad_id)));
         }
 
-        let pts = buffer.metadata().pts;
+        // A buffer that states no time is due with its predecessor (#557):
+        // `NONE` is `u64::MAX`, and taken as a time it became the pad's
+        // furthest point, which nothing passes again, or the first target,
+        // which no interval ever reached. `TsDemux` leaves the second
+        // access unit of a PES unstamped.
+        let stated = buffer.metadata().pts.is_some();
+        let pts = if stated {
+            buffer.metadata().pts
+        } else {
+            state.last_pts
+        };
         let moved = (buffer.metadata().is_discont() && state.started)
             .then(|| self.timeline_after(pad_id, state.timeline, pts))
             .flatten();
@@ -538,7 +551,13 @@ impl MuxerSyncState {
             timeline: state.timeline,
         };
 
-        // Initialize target PTS from first buffer
+        // The first target is the first buffer's queued time: its own, or
+        // for one that states none its pad's last, zero before anything
+        // was stated (so a leading unstamped buffer goes first), never
+        // `NONE`, which no interval reached (#557). Waiting for a stated
+        // time instead held a mux whose inputs state none until the end
+        // (review 1036); the driver jumps a target nothing is due at to the
+        // oldest buffer queued.
         if !self.started {
             self.target_pts = ts_buf.pts;
             self.started = true;
@@ -713,7 +732,12 @@ impl MuxerSyncState {
                 // buffers stuck behind it.
                 let late = head.timeline < self.crossed;
                 (late || limit.is_none_or(|limit| head.pts <= limit)).then(|| {
-                    let key = decode_key(head.buffer.metadata(), state.info.stream_type, *pad);
+                    let key = decode_key(
+                        head.buffer.metadata(),
+                        head.pts,
+                        state.info.stream_type,
+                        *pad,
+                    );
                     (pad, (head.timeline, key))
                 })
             })
@@ -977,6 +1001,66 @@ mod tests {
 
         // Ready (loose mode only needs video)
         assert!(sync.ready_to_output());
+    }
+
+    fn make_unstamped(seq: u64) -> Buffer {
+        let mut buffer = make_buffer(0, seq);
+        buffer.metadata_mut().pts = ClockTime::NONE;
+        buffer
+    }
+
+    /// A buffer that states no time is due with its predecessor (#557). As a
+    /// time, `NONE` was the pad's furthest point for good, so the pad always
+    /// read as past the target, and a stream that began unstamped made it
+    /// the first target, which no interval reached.
+    #[test]
+    fn an_unstamped_buffer_is_due_with_its_predecessor() {
+        let config = || {
+            MuxerSyncConfig::new()
+                .with_mode(SyncMode::Strict)
+                .with_interval_ms(40)
+        };
+        let mut sync = MuxerSyncState::new(config());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+
+        sync.push(video, make_buffer(0, 0)).unwrap();
+        sync.push(video, make_unstamped(1)).unwrap();
+        // The video pad has reached 0, not the end of time: at the first
+        // target nothing is due until audio has been heard from.
+        sync.push(audio, make_buffer(0, 2)).unwrap();
+        assert_eq!(sync.collect_for_output().len(), 3);
+        sync.advance();
+        assert!(
+            !sync.ready_to_output(),
+            "video has stated nothing past 0, so the 40 ms interval waits for it"
+        );
+        sync.push(video, make_buffer(40, 3)).unwrap();
+        sync.push(audio, make_buffer(40, 4)).unwrap();
+        assert!(sync.ready_to_output());
+
+        // A stream that begins unstamped starts at zero, its leading
+        // buffer first; nothing else is due until the target reaches the
+        // first stamped one.
+        let mut sync = MuxerSyncState::new(config());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        sync.push(video, make_unstamped(0)).unwrap();
+        sync.push(video, make_buffer(1_000, 1)).unwrap();
+        assert_eq!(sync.target_pts(), ClockTime::ZERO);
+        assert_eq!(sync.collect_for_output().len(), 1);
+        sync.advance_to(sync.oldest_pts().unwrap());
+        assert_eq!(sync.collect_for_output().len(), 1);
+
+        // Inputs that never state a time start too, everything due at zero
+        // (review 1036): waiting for a stated time held them to the end.
+        let mut sync = MuxerSyncState::new(config());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+        sync.push(video, make_unstamped(0)).unwrap();
+        sync.push(audio, make_unstamped(1)).unwrap();
+        sync.push(video, make_unstamped(2)).unwrap();
+        assert!(sync.ready_to_output());
+        assert_eq!(sync.collect_for_output().len(), 3);
     }
 
     #[test]

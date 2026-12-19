@@ -225,6 +225,18 @@ whitespace, `!` or the end of the string). Anything else is a bare string.
 - A Matroska backward seek answered `cue time * TimestampScale` unchecked.
   It saturates now, as block times already did.
 
+### Fixed: a buffer without a PTS no longer stalls a muxer's interleave (#557)
+
+`MuxerSyncState` took a buffer's PTS as given, and `ClockTime::NONE` is
+`u64::MAX`. An unstamped buffer became its pad's furthest point, which no
+later buffer passed, so the pad always read as past the target. An
+unstamped first buffer became the first target, which no interval
+reached. `TsDemux` leaves the second access unit of a PES unstamped, so
+`tsdemux ! tsmux` hit it. An unstamped buffer is now due with its
+predecessor (it is queued at the pad's furthest point, zero before
+anything was stated), and the first target is the first buffer's queued
+time, so a mux whose inputs never state a time still starts.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
