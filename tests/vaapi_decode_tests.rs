@@ -32,6 +32,7 @@ const H264_AAC_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_aac.mkv");
 const H264_GOP5_BFRAMES_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_gop5_bframes.mkv");
 #[cfg(feature = "vpx")]
 const VP8_VORBIS_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp8_vorbis.webm");
+#[cfg(feature = "mp4-demux")]
 const HEVC_MKV: &[u8] = include_bytes!("fixtures/tiny_hevc.mkv");
 #[cfg(feature = "mp4-demux")]
 const HEVC_MP4: &[u8] = include_bytes!("fixtures/tiny_hevc.mp4");
