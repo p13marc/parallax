@@ -615,6 +615,10 @@ impl AsyncRtpSrc {
     }
 
     /// Receive an RTP packet asynchronously.
+    ///
+    /// `Ok(None)` is a datagram that gave no buffer: filtered out by payload
+    /// type or SSRC, not RTP at all, or with no output slot free. Each is
+    /// counted in [`stats`](Self::stats); none ends the stream (#561).
     pub async fn recv(&mut self) -> Result<Option<Buffer>> {
         let mut recv_buf = vec![0u8; self.buffer_size];
 
@@ -628,7 +632,14 @@ impl AsyncRtpSrc {
             Ok(p) => p,
             Err(e) => {
                 self.stats.packets_dropped += 1;
-                return Err(Error::Element(format!("RTP parse error: {}", e)));
+                if self.stats.packets_dropped.is_power_of_two() {
+                    tracing::warn!(
+                        "{}: dropping a datagram that is not RTP ({e}, {} dropped)",
+                        self.name,
+                        self.stats.packets_dropped
+                    );
+                }
+                return Ok(None);
             }
         };
 
@@ -1123,6 +1134,25 @@ mod tests {
         assert_eq!(rtp.pt, 111);
 
         sender.await.unwrap();
+    }
+
+    /// A datagram that is not RTP gives no buffer and is counted; the
+    /// receiver goes on to the next (#561). It used to be an `Err`.
+    #[tokio::test]
+    async fn the_async_receiver_drops_a_datagram_that_is_not_rtp() {
+        let mut src = AsyncRtpSrc::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = src.local_addr().unwrap();
+        let garbage = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        garbage.send_to(&[0x80], recv_addr).await.unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), src.recv()).await;
+        assert!(first.unwrap().unwrap().is_none());
+        assert_eq!(src.stats().packets_dropped, 1);
+
+        let mut sink = AsyncRtpSink::connect(recv_addr).await.unwrap();
+        sink.send(make_buffer(b"after")).await.unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(2), src.recv()).await;
+        assert_eq!(next.unwrap().unwrap().unwrap().as_bytes(), b"after");
     }
 
     #[test]

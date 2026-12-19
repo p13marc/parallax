@@ -67,6 +67,15 @@ thousand tracks), and anything else in it is stepped over by its header, so
 a large box cannot hide them. A warning says when track defaults past the
 cap are not read.
 
+### Fixed: a corrupt Opus packet, or a datagram that is not RTP, no longer ends an RTP run (#561)
+
+`RtpOpusDepay` returned an error on a payload it could not read, and so did
+`AsyncRtpSrc::recv` on a datagram that did not parse as RTP. In a pipeline,
+an element's error ends the run, so anyone who could send one datagram to
+the port could stop it. Both now drop the packet, count it (`errors`,
+`packets_dropped`) and warn at a falling rate, as the H.264, H.265, VP8 and
+VP9 depayloaders already did. `RtpSrc` does the same since #572.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

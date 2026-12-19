@@ -1428,8 +1428,17 @@ impl Transform for RtpOpusDepay {
                 Ok(Output::single(Buffer::new(handle, metadata)))
             }
             Err(e) => {
+                // One corrupt datagram is not the end of a stream (#561):
+                // dropped and counted, like the other depayloaders'.
                 self.stats.errors += 1;
-                Err(Error::Element(format!("Opus depacketize error: {}", e)))
+                if is_power_of_ten(self.stats.errors) {
+                    tracing::warn!(
+                        "{}: dropping an undecodable Opus packet ({e}, {} total)",
+                        self.name,
+                        self.stats.errors
+                    );
+                }
+                Ok(Output::none())
             }
         }
     }
@@ -2110,6 +2119,22 @@ mod tests {
         assert_eq!(output.as_bytes(), &opus_data);
         assert_eq!(depay.stats().packets_in, 1);
         assert_eq!(depay.stats().frames_out, 1);
+    }
+
+    /// A packet the Opus depayloader cannot read is dropped and counted, not
+    /// the end of the run (#561): an empty payload is what the `rtp` crate
+    /// refuses, and anyone who can reach the port can send one.
+    #[test]
+    fn an_undecodable_opus_packet_is_dropped_not_fatal() {
+        let mut depay = RtpOpusDepay::new();
+        let out = depay.transform(create_test_buffer(&[])).unwrap();
+        assert!(out.into_single().is_none());
+        assert_eq!(depay.stats().errors, 1);
+
+        // And the stream goes on.
+        let frame = [0xFCu8, 0x01, 0x02];
+        let out = depay.transform(create_test_buffer(&frame)).unwrap();
+        assert_eq!(out.into_single().expect("frame out").as_bytes(), frame);
     }
 
     #[test]
