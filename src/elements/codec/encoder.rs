@@ -280,6 +280,20 @@ impl Rav1eEncoder {
         Ok(())
     }
 
+    /// Start over: a flush (a seek) left the stream the context was encoding.
+    /// rav1e takes no frame after its context is flushed, and the executor
+    /// flushes on every `FlushStart` (#565), so the next frame builds a new
+    /// context. What the old one made and nothing took is dropped with it.
+    fn forget(&mut self) {
+        self.context = None;
+        self.dims = None;
+        self.ready.clear();
+        self.inputs.clear();
+        self.ids.clear();
+        self.sent = 0;
+        self.flushed = false;
+    }
+
     /// The context, or an error naming why there isn't one.
     fn context_mut(&mut self) -> Result<&mut rav1e::Context<u8>> {
         self.context
@@ -523,6 +537,19 @@ impl Transform for Rav1eEncoder {
     fn execution_hints(&self) -> ExecutionHints {
         ExecutionHints::cpu_intensive() // Pure Rust, memory-safe, CPU intensive
     }
+
+    /// A flush starts the encoder over (#565): rav1e takes no frame after a
+    /// drain, and the executor drains on every `FlushStart`, so the next
+    /// frame builds a new context.
+    fn handle_downstream_event(
+        &mut self,
+        event: crate::event::Event,
+    ) -> Option<crate::event::Event> {
+        if matches!(event, crate::event::Event::FlushStart) {
+            self.forget();
+        }
+        Some(event)
+    }
 }
 
 impl Rav1eEncoder {
@@ -575,6 +602,10 @@ impl VideoEncoder for Rav1eEncoder {
     fn flush(&mut self, out: &mut dyn PacketSink) -> Result<()> {
         self.drain_context()?;
         self.deliver(out)
+    }
+
+    fn reset(&mut self) {
+        self.forget();
     }
 
     fn accepts_strided_input(&self) -> bool {
@@ -685,6 +716,27 @@ mod tests {
             out.push(buffer);
         }
         (out, before_flush)
+    }
+
+    /// After a seek the encoder takes frames again, and the end of stream
+    /// still drains them (#565). The executor flushes on `FlushStart` and
+    /// throws the answer away; that flush finished rav1e's context, which
+    /// refuses frames from then on, so the first frame after a seek failed.
+    #[test]
+    fn a_seek_starts_the_encoder_over() {
+        let mut encoder = Rav1eEncoder::new(Rav1eConfig::default().speed(10)).unwrap();
+        for buffer in frames(64, 0, 6) {
+            encoder.transform(buffer).unwrap();
+        }
+        // The seek: a drain thrown away, then the event.
+        let _ = Transform::flush(&mut encoder).unwrap();
+        assert!(
+            Transform::handle_downstream_event(&mut encoder, crate::event::Event::FlushStart)
+                .is_some()
+        );
+
+        let (out, _) = encode_all(&mut encoder, frames(64, 100, 6));
+        assert_eq!(out.len(), 6, "every frame after the seek comes out");
     }
 
     /// Low latency is a packet out for (nearly) every frame in, in order:

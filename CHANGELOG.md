@@ -324,6 +324,26 @@ The encoder's arena built its slots at the first packet's size, with a
 as a keyframe at 4K or a high bitrate, was an error, and the run ended on
 it. The arena now grows to the packet (`grow_to_fit`).
 
+### Fixed: a seek no longer uses up a video encoder's end-of-stream drain (#565)
+
+The executor calls `flush()` on every `FlushStart` and discards the answer.
+`EncoderElement` latched `flushed` on that call, so after the first seek of
+a run the real end of stream drained nothing and the encoder's tail was
+lost. rav1e also refuses frames once its context is flushed, so the first
+frame after a seek failed with `EnoughData`. `EncoderElement` now handles
+`FlushStart` the way `AudioEncoderElement` does: it calls the encoder's new
+`VideoEncoder::reset()`, forgets the frames waiting for their packets, and
+re-arms the latch. `reset` is defaulted, a no-op for encoders that take
+frames after a drain. `Rav1eEncoder` overrides it, and its own
+`Transform`, to start a new context.
+
+After a seek the element also asks for a keyframe at its first frame: the
+flush dropped the packets in flight, and an encoder that keeps its GOP
+across a reset (openh264, V4L2 M2M) sent deltas a decoder could not use
+until its next scheduled keyframe, which by default never comes. Packets a
+failed drain left behind are forgotten too, rather than handed out after
+the seek with times from before it.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
