@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::format::{AudioCodec, MediaFormat, VideoCodec};
 use crate::metadata::{BufferFlags, Metadata};
 use crate::output::UnitStore;
+use crate::reorder::{MAX_REORDER_DEPTH, ReorderClock};
 
 /// Video is counted in 90 kHz ticks, as MPEG has always counted it.
 const VIDEO_TIMESCALE: u32 = 90_000;
@@ -64,6 +65,10 @@ enum Setup {
         pps: Vec<u8>,
         width: u16,
         height: u16,
+        /// How many frames the stream holds back, as its SPS states (0 if
+        /// it does not say): what decode times are derived at for a stream
+        /// that states none.
+        reorder_depth: u32,
     },
     Aac(AdtsConfig),
 }
@@ -98,6 +103,12 @@ struct Track {
     /// The bytes of `samples`, then of `open`.
     data: Vec<u8>,
     last_duration: u32,
+    /// Whether a buffer of the track has stated its decode time.
+    states_dts: bool,
+    /// What derives the decode times of an H.264 track that states none,
+    /// and the lead-in it adds to them (below, in `take_video`). Once a
+    /// track derives, it derives to its end.
+    derived: Option<(ReorderClock, i64)>,
 }
 
 /// Where a track stood before a buffer was taken. A buffer is taken whole
@@ -114,6 +125,8 @@ struct Mark {
     last_duration: u32,
     timescale: u32,
     set_up: bool,
+    states_dts: bool,
+    derived: Option<(ReorderClock, i64)>,
 }
 
 impl Track {
@@ -125,6 +138,8 @@ impl Track {
             last_duration: self.last_duration,
             timescale: self.timescale,
             set_up: self.setup.is_some(),
+            states_dts: self.states_dts,
+            derived: self.derived,
         }
     }
 
@@ -136,6 +151,8 @@ impl Track {
         self.open = mark.open;
         self.last_duration = mark.last_duration;
         self.timescale = mark.timescale;
+        self.states_dts = mark.states_dts;
+        self.derived = mark.derived;
         if !mark.set_up {
             self.setup = None;
         }
@@ -157,6 +174,8 @@ impl Track {
             open: None,
             data: Vec::new(),
             last_duration: 0,
+            states_dts: false,
+            derived: None,
         }
     }
 
@@ -467,16 +486,27 @@ impl<S: UnitStore> FMp4Writer<S> {
                     Error::Element(format!("fmp4mux: a {width}x{height} picture is too large"))
                 })
             };
+            let reorder_depth = crate::codec::h264::sps_max_num_reorder_frames(&sps)
+                .filter(|&depth| depth <= MAX_REORDER_DEPTH)
+                .unwrap_or(0);
             track.setup = Some(Setup::H264 {
                 sps,
                 pps,
                 width: size(width)?,
                 height: size(height)?,
+                reorder_depth,
             });
         }
-        let Some(Setup::H264 { sps, pps, .. }) = &track.setup else {
+        let Some(Setup::H264 {
+            sps,
+            pps,
+            reorder_depth,
+            ..
+        }) = &track.setup
+        else {
             unreachable!("a video track is set up as H.264");
         };
+        let reorder_depth = *reorder_depth;
 
         let start = track.data.len();
         for nal in annexb::nal_units(au) {
@@ -497,14 +527,62 @@ impl<S: UnitStore> FMp4Writer<S> {
             .map_err(|_| Error::Element("fmp4mux: an H.264 access unit over 4 GiB".into()))?;
 
         let pts_ns = meta.pts;
-        let dts_ns = meta.effective_dts();
-        if pts_ns.is_none() || dts_ns.is_none() {
+        if pts_ns.is_none() {
             return Err(Error::Element(
                 "fmp4mux: an H.264 access unit with no timestamp".into(),
             ));
         }
-        let dts = ticks(dts_ns.nanos(), track.timescale);
         let pts = ticks(pts_ns.nanos(), track.timescale);
+        // A stream that states no decode times (Matroska input, #650) and
+        // reorders as deep as its SPS says is given them as `Mp4Mux` gives
+        // them: ffmpeg's rule (`ReorderClock`), from its first buffer to
+        // its last, a decode time stated later ignored. They are moved on
+        // by the clock's lead-in, so the first frame decodes when it is
+        // shown and none is before zero; a B-frame then decodes after it is
+        // shown, a negative composition offset, which `trun` version 1
+        // carries. Each frame is presented at its own time, with no edit
+        // list. Any other stream that states none decodes at its PTS.
+        let derives = track.derived.is_some()
+            || (meta.dts.is_none() && !track.states_dts && reorder_depth > 0);
+        let (dts, dts_ns) = if derives {
+            let (mut clock, lead) = match track.derived {
+                Some(derived) => derived,
+                None => {
+                    let frame = meta
+                        .duration
+                        .to_option()
+                        .map(|d| ticks(d.nanos(), track.timescale))
+                        .filter(|&d| d > 0)
+                        .unwrap_or(u64::from(VIDEO_TIMESCALE / 30))
+                        .min(u64::from(u32::MAX)) as i64;
+                    let clock = ReorderClock::new(reorder_depth, frame)
+                        .expect("a depth the SPS reader bounds, and a frame of a tick or more");
+                    (clock, i64::from(reorder_depth) * frame)
+                }
+            };
+            let pts_ticks = i64::try_from(pts).map_err(|_| {
+                Error::Element(format!("fmp4mux: {pts_ns} is past what MP4 counts"))
+            })?;
+            let decode = clock.next(pts_ticks).ok_or_else(|| {
+                Error::Element(format!(
+                    "fmp4mux: the H.264 track states no decode times, and they cannot be \
+                     derived: the frame at {pts_ns} is shown no later than the frame before it \
+                     is decoded. The stream reorders deeper than its SPS says \
+                     (max_num_reorder_frames={reorder_depth}), shows a frame twice, or starts \
+                     with frames shown before its first"
+                ))
+            })?;
+            track.derived = Some((clock, lead));
+            // The clock's first decode time is the first PTS less the
+            // lead-in, and they only grow: with it added back, none is
+            // before the first PTS.
+            let dts = u64::try_from(decode + lead).unwrap_or(0);
+            (dts, ClockTime::from_nanos(nanos(dts, track.timescale)))
+        } else {
+            let dts_ns = meta.effective_dts();
+            (ticks(dts_ns.nanos(), track.timescale), dts_ns)
+        };
+        track.states_dts |= meta.dts.is_some();
         let cts = i32::try_from(pts as i64 - dts as i64)
             .map_err(|_| Error::Element("fmp4mux: PTS and DTS too far apart".into()))?;
         track.push(
@@ -726,6 +804,7 @@ impl<S: UnitStore> FMp4Writer<S> {
                     pps,
                     width,
                     height,
+                    ..
                 } => mp4::MediaConfig::AvcConfig(mp4::AvcConfig {
                     width: *width,
                     height: *height,

@@ -369,6 +369,63 @@ more, and the live manifest states `timeShiftBufferDepth` (the window's
 span). The file was deleted before the manifest that drops it was written,
 so a client told to start at the oldest segment could find it gone.
 
+### Fixed: a Matroska stream with B-frames muxes to MP4, its decode times derived from its SPS (#650, #682)
+
+**Breaking:** `MkvDemux` no longer states a decode time. Matroska stores
+presentation times only, and the demuxer gave every buffer its PTS as its
+DTS, so `Mp4Mux` could not tell such a stream from one decoded in the order
+it is shown. An x264 file with B-frames through `Mp4FileSink` or
+`Mp4MuxTransform` ended the run at its first B-frame with "decode time went
+back", and through `FMp4Mux` the same. Its buffers now carry `dts` =
+`ClockTime::NONE`. Nothing else that reads a decode time changes: the muxer
+interleave, `TsMux` and the wire already took a missing DTS as the PTS.
+
+`Mp4Mux` works out the decode times of a stream that states none. On an
+H.264 track whose SPS states how many frames the stream holds back
+(`max_num_reorder_frames`, which x264 writes), it derives them as ffmpeg
+does for the same input: each frame's decode time is the (depth + 1)-th
+latest presentation time so far, and the first `depth` frames are decoded a
+frame apart before the first is shown. That applies to any H.264 producer
+that states no DTS and whose SPS states a depth above zero, not only to
+Matroska. A track that derives does so to its last sample, and ignores a
+decode time stated later, which would be on another time base. A stream
+that reorders deeper than its SPS says, or repeats a presentation time, is
+refused, never written wrong. On every other track (another codec, audio,
+an SPS that does not say), a sample with no DTS is decoded at its PTS, and
+so is one on a track that has stated a DTS before: an MPEG-TS PES leaves out
+the DTS of a B-frame decoded when it is shown.
+
+`Mp4Mux` writes an edit list. The file counts a track's decode times from
+its first, so a track whose first frame is shown after it is decoded (any
+B-frame stream, derived or stated) was presented that much late against
+the audio beside it: an MPEG-TS remux by one to three frames. Such a track
+now gets an `edts` with one edit that starts it at its earliest
+presentation time, as ffmpeg writes; a track with nothing to shift gets
+none, and its file is what it was. `Mp4DemuxSource` already honoured edit
+lists, so a file the muxer writes reads back at the times it was given;
+like ffmpeg's x264 output, its first frames then share a DTS of zero. An
+edit lasts from the first frame shown to the end of the last, and the
+track's `tkhd` and the movie's `mvhd` say so.
+
+`FMp4Writer` (`FMp4Mux`, and through it `DashSink`'s input) derives decode
+times the same way, from the H.264 track's SPS, moved on by the lead-in so
+the first frame decodes when it is shown: a B-frame then has a negative
+composition offset, which `trun` version 1 carries, and every frame is
+presented at its own time with no edit list, as CMAF packagers write it.
+ffmpeg's demuxer reads such fragments one frame late (it delays a track
+with negative offsets by the most negative), which `FMp4Demux` and the
+specification do not. `write_sample` used to refuse
+a `NONE` DTS outright. `parallax_core::codec::h264::sps_max_num_reorder_frames`
+reads the SPS, and `parallax_media::reorder::ReorderClock` is the deriver.
+
+Also from the review of #554 (#682): `Mp4MuxConfig::timescale` says that at
+its 90 kHz default a 44.1 kHz AAC frame is not a whole number of ticks, so
+such a track's `tkhd` (and `mvhd`) runs 0.04 % short while its own sample
+table is exact, and what to set instead. The elements' `Debug` and finalize
+log show how many buffers before the first keyframe were left out, and
+`with_codec_data` says the parameter sets are passed with their header
+bytes.
+
 ### Fixed: `Mp4Mux` times samples by their timestamps, and the MP4 elements take the picture size from the stream (#554, #590)
 
 **Breaking.**
@@ -386,8 +443,9 @@ so a client told to start at the oldest segment could find it gone.
   `mvhd`/`tkhd` in it, rounding down every time, so in milliseconds a 30 fps
   frame counted 33 ms and a 300 s file's header said 297 s.
 - A stream with B-frames whose decode times are not stated (its DTS is its
-  PTS, as Matroska input gives) is refused at its first B-frame. It used to
-  be written, presented in decode order. #650 tracks deriving them.
+  PTS, as Matroska input gave) is refused at its first B-frame. It used to
+  be written, presented in decode order. Since #650 they are derived for an
+  H.264 stream whose SPS states its reorder depth (above).
 - So is a stream whose decode time does not advance from one sample to the
   next. A producer that stamps nothing (every `pts` ZERO) used to be timed
   by its frame count; now each sample would last no time at all.

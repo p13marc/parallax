@@ -115,6 +115,72 @@ fn a_stream_comes_back_sample_for_sample() {
     }
 }
 
+/// An x264 stream with B-frames read from Matroska, which states no decode
+/// times, muxes to fragmented MP4 (#650): the writer derives them from the
+/// reorder depth its SPS states (2), the first frame decoded when it is
+/// shown and each B-frame after (a negative composition offset), and every
+/// frame comes back at its own presentation time. It took the missing DTS
+/// as the PTS and refused the first B-frame: "decode time went back".
+#[cfg(feature = "mkv-demux")]
+#[test]
+fn a_matroska_stream_with_b_frames_muxes_to_fragmented_mp4() {
+    use parallax::element::DemuxerProduce;
+    let file = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tiny_h264_bframes.mkv"),
+    )
+    .expect("fixture");
+    let mut demux = parallax::elements::MkvDemux::new(std::io::Cursor::new(file)).unwrap();
+    let mut video = Vec::new();
+    loop {
+        match demux.produce().unwrap() {
+            DemuxerProduce::Routed(routed) => {
+                video.extend(routed.into_iter().map(|(_, b)| (VIDEO, b)));
+            }
+            DemuxerProduce::Eos => break,
+            DemuxerProduce::WouldBlock => unreachable!("MkvDemux never blocks"),
+        }
+    }
+    assert_eq!(video.len(), 24);
+    assert!(video.iter().all(|(_, b)| b.metadata().dts.is_none()));
+    assert!(
+        video
+            .windows(2)
+            .any(|w| w[1].1.metadata().pts < w[0].1.metadata().pts),
+        "the fixture reorders"
+    );
+
+    let out = mux_all(FMp4Mux::new().with_video(), &video);
+    let bytes = concat(&out);
+    // A B-frame decodes after it is shown: its offset is negative, which
+    // only a version 1 `trun` carries (a version 0 one is unsigned).
+    let truns: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == b"trun")
+        .map(|(at, _)| at)
+        .collect();
+    assert!(!truns.is_empty());
+    assert!(
+        truns.iter().all(|&at| bytes[at + 4] == 1),
+        "every trun is version 1"
+    );
+    let (_, back) = read_back(&bytes);
+    assert_eq!(back.len(), video.len());
+    for (i, ((_, sent), (_, got))) in video.iter().zip(&back).enumerate() {
+        let (sent, got) = (sent.metadata(), got.metadata());
+        assert_eq!(sent.pts, got.pts, "frame {i}: presented at its own time");
+        assert_eq!(sent.is_keyframe(), got.is_keyframe(), "frame {i}: sync");
+    }
+    let decode: Vec<_> = back.iter().map(|(_, b)| b.metadata().dts).collect();
+    assert!(decode.windows(2).all(|w| w[0] < w[1]), "{decode:?}");
+    assert_eq!(
+        decode[0],
+        back[0].1.metadata().pts,
+        "the first decodes when shown"
+    );
+}
+
 /// A buffer the muxer refuses leaves nothing behind (#411's review): a
 /// video access unit and a raw AAC unit, each stamped behind its track, are
 /// refused mid-stream, and the stream around them still comes back sample

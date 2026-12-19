@@ -30,10 +30,14 @@
 //! pipeline.link_pads(node, "audio", audio_decode, "sink")?;
 //! ```
 //!
-//! Matroska blocks carry presentation timestamps only, so `dts == pts` on
-//! every buffer. H.264 WEB-DL streams mux in decode order with B-frame
-//! reordering expressed purely through the PTS sequence; downstream decoders
-//! that reorder (openh264 does) handle this.
+//! Matroska blocks carry presentation timestamps only, so no buffer states a
+//! decode time: `dts` is `ClockTime::NONE` on every one (#650). H.264 WEB-DL
+//! streams mux in decode order with B-frame reordering expressed purely
+//! through the PTS sequence; downstream decoders that reorder (openh264
+//! does) handle this, and `Mp4Mux` derives the decode times an MP4 needs
+//! from the reorder depth the SPS states. It used to state the PTS as the
+//! DTS, which a muxer could not tell from a stream decoded in the order it
+//! is shown.
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
@@ -1262,10 +1266,10 @@ impl<R: Read + Seek> MkvDemux<R> {
 
         let mut metadata = Metadata::new();
         metadata.stream_id = track as u32;
+        // Matroska blocks carry presentation time only, so `dts` stays
+        // `NONE` (see module docs).
         if let Some(pts) = pts_ns {
             metadata.pts = ClockTime::from_nanos(pts);
-            // Matroska blocks carry presentation time only (see module docs).
-            metadata.dts = ClockTime::from_nanos(pts);
         } else {
             metadata.pts = ClockTime::NONE;
         }

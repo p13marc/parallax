@@ -1290,3 +1290,37 @@ fn the_frames_of_a_lace_are_not_all_at_the_block_time() {
         [frame(b"one", Some(0), None), frame(b"two", Some(0), None)]
     );
 }
+
+/// Matroska stores presentation times only, and the demuxer says so: no
+/// buffer states a decode time (#650). It used to give each buffer its PTS
+/// as its DTS, which a muxer could not tell from a stream that really is
+/// decoded in the order it is shown, so `Mp4Mux` refused a B-frame stream
+/// at its first B-frame instead of working its decode times out.
+#[test]
+fn matroska_states_no_decode_time() {
+    use parallax::element::{Demuxer, DemuxerProduce};
+
+    for (what, file) in [("H.264 + AAC", H264_AAC_MKV), ("VP9 + Opus", VP9_OPUS_WEBM)] {
+        let mut demux = open(file);
+        let mut seen = 0;
+        loop {
+            match demux.produce().expect("produce") {
+                DemuxerProduce::Routed(routed) => {
+                    for (_, buffer) in routed {
+                        let meta = buffer.metadata();
+                        assert!(
+                            meta.dts.is_none(),
+                            "{what}: a DTS of {} on the buffer at {}",
+                            meta.dts,
+                            meta.pts
+                        );
+                        seen += 1;
+                    }
+                }
+                DemuxerProduce::Eos => break,
+                DemuxerProduce::WouldBlock => panic!("MkvDemux never blocks"),
+            }
+        }
+        assert!(seen > 10, "{what}: {seen} buffers");
+    }
+}

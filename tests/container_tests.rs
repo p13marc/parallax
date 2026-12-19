@@ -908,6 +908,11 @@ mod mp4_roundtrip_tests {
     /// #304: `start_time` is decode time, so a demuxer that stamped it as the
     /// PTS handed a decoder monotonic times in decode order — and a
     /// reordering decoder dropped half the frames as late.
+    ///
+    /// The fixture's first frame is shown 100 ms after it is decoded, so the
+    /// muxer gives the track an edit list that starts it there: every time
+    /// comes back 100 ms earlier than written, a decode time before the
+    /// first frame clamped at zero (`sample_times_ns`).
     #[test]
     fn b_frames_come_back_on_their_composition_times() {
         let (mp4_data, written) = b_frame_fixture();
@@ -919,10 +924,10 @@ mod mp4_roundtrip_tests {
             let sample = demux.read_sample(video_id).unwrap().unwrap();
             assert_eq!(
                 sample.pts_ns,
-                pts_ms * 1_000_000,
+                (pts_ms - 100) * 1_000_000,
                 "PTS of the sample decoded at {dts_ms} ms"
             );
-            assert_eq!(sample.dts_ns, dts_ms * 1_000_000);
+            assert_eq!(sample.dts_ns, dts_ms.saturating_sub(100) * 1_000_000);
             // The buffer carries the same pair: it is what a decoder sees.
             let meta = sample.buffer.metadata();
             assert_eq!(meta.pts.nanos(), sample.pts_ns);
@@ -940,12 +945,13 @@ mod mp4_roundtrip_tests {
             .expect("Should create demuxer");
         let video_id = demux.video_track_id().unwrap();
 
-        // The second GOP's I frame is decoded at 700 ms and shown at 800 ms.
+        // The second GOP's I frame is decoded at 600 ms and shown at 700 ms
+        // (written at 700 and 800; the edit list takes 100 ms off).
         let point = demux
             .seek_to_time(video_id, 1_000_000_000, SeekSnap::Before)
             .unwrap();
         assert!(point.is_sync);
-        assert_eq!(point.time_ns, 800_000_000);
+        assert_eq!(point.time_ns, 700_000_000);
 
         let sample = demux.read_sample(video_id).unwrap().unwrap();
         assert!(sample.is_keyframe);
@@ -953,9 +959,9 @@ mod mp4_roundtrip_tests {
     }
 
     /// The target is presentation time and `stts` is decode time. The second
-    /// I frame is decoded at 700 ms and shown at 800 ms, so a target between
-    /// the two found it in `stts` and landed on it: `SeekSnap::Before`
-    /// answering 50 ms *after* what it was asked for.
+    /// I frame is decoded at 600 ms and shown at 700 ms (after the edit
+    /// list), so a target between the two found it in `stts` and landed on
+    /// it: `SeekSnap::Before` answering 50 ms *after* what it was asked for.
     #[test]
     fn a_seek_resolves_its_target_on_the_clock_it_reports_on() {
         let (mp4_data, _) = b_frame_fixture();
@@ -968,17 +974,17 @@ mod mp4_roundtrip_tests {
             point.time_ns / 1_000_000
         };
 
-        // Not yet shown at 750 ms, so the keyframe before it is the answer —
-        // the first I frame, shown at 100 ms.
-        assert_eq!(land(750, SeekSnap::Before), 100);
-        assert_eq!(land(750, SeekSnap::After), 800);
+        // Not yet shown at 650 ms, so the keyframe before it is the answer —
+        // the first I frame, shown at zero.
+        assert_eq!(land(650, SeekSnap::Before), 0);
+        assert_eq!(land(650, SeekSnap::After), 700);
         // On its presentation time exactly, both directions agree.
-        assert_eq!(land(800, SeekSnap::Before), 800);
-        assert_eq!(land(800, SeekSnap::After), 800);
-        // Nearest measures on the same clock: 500 ms is 400 from the first
+        assert_eq!(land(700, SeekSnap::Before), 700);
+        assert_eq!(land(700, SeekSnap::After), 700);
+        // Nearest measures on the same clock: 400 ms is 400 from the first
         // keyframe and 300 from the second.
-        assert_eq!(land(500, SeekSnap::Nearest), 800);
-        assert_eq!(land(400, SeekSnap::Nearest), 100);
+        assert_eq!(land(400, SeekSnap::Nearest), 700);
+        assert_eq!(land(300, SeekSnap::Nearest), 0);
     }
 
     /// #305: a muxed file rewritten so that its `avc1` entry has a `pasp`
@@ -1047,5 +1053,159 @@ mod mp4_roundtrip_tests {
             .map(|n| n.nal_type())
             .collect();
         assert_eq!(nal_types, vec![7, 8, 5]);
+    }
+}
+
+// ============================================================================
+// Matroska to MP4 (#650)
+// ============================================================================
+
+#[cfg(all(feature = "mp4-demux", feature = "mkv-demux"))]
+mod mkv_to_mp4_tests {
+    use std::io::Cursor;
+
+    use parallax::element::{Demuxer, DemuxerProduce};
+    use parallax::elements::demux::{MkvDemux, Mp4Demux};
+    use parallax::elements::mux::{
+        Mp4AudioTrackConfig, Mp4FileSink, Mp4FileSinkConfig, Mp4Mux, Mp4MuxConfig,
+        Mp4VideoTrackConfig,
+    };
+    use parallax::format::MediaFormat;
+    use parallax::metadata::Metadata;
+    use parallax::pipeline::Pipeline;
+
+    /// x264 with B-frames, made by `fixtures/make_h264_bframes.sh`.
+    const H264_BFRAMES_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_bframes.mkv");
+    const H264_AAC_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_aac.mkv");
+    const VP9_OPUS_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp9_opus.webm");
+
+    /// The bytes and metadata of every buffer `MkvDemux` gives for `file`,
+    /// in order: copied, as holding the buffers would hold its arena.
+    fn demux_all(file: &[u8]) -> Vec<(Vec<u8>, Metadata)> {
+        let mut demux = MkvDemux::new(Cursor::new(file.to_vec())).expect("the file opens");
+        let mut out = Vec::new();
+        loop {
+            match demux.produce().expect("produce") {
+                DemuxerProduce::Routed(routed) => out.extend(
+                    routed
+                        .into_iter()
+                        .map(|(_, b)| (b.as_bytes().to_vec(), b.metadata().clone())),
+                ),
+                DemuxerProduce::Eos => return out,
+                DemuxerProduce::WouldBlock => panic!("MkvDemux never blocks"),
+            }
+        }
+    }
+
+    /// `(pts, dts)` in nanoseconds of every sample of the MP4's video or
+    /// audio track, in decode order.
+    fn mp4_times(bytes: Vec<u8>, video: bool) -> Vec<(u64, u64)> {
+        let len = bytes.len() as u64;
+        let mut demux = Mp4Demux::new(Cursor::new(bytes), len).expect("a readable MP4");
+        let track = if video {
+            demux.video_track_id()
+        } else {
+            demux.audio_track_id()
+        }
+        .expect("the track");
+        let mut out = Vec::new();
+        while let Some(sample) = demux.read_sample(track).unwrap() {
+            out.push((sample.pts_ns, sample.dts_ns));
+        }
+        out
+    }
+
+    /// An x264 stream with B-frames remuxes from Matroska to MP4 (#650).
+    /// Matroska states no decode times; the muxer gives them from the
+    /// reorder depth the SPS states (2), as ffmpeg does, and every frame is
+    /// presented at its own time. It ended the run at the first B-frame:
+    /// "decode time went back". Then, with no edit list, it presented every
+    /// frame two frames late (review 1105).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_matroska_stream_with_b_frames_remuxes_to_mp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remux.mp4");
+        let mut pipeline = Pipeline::new();
+        let demux = MkvDemux::new(Cursor::new(H264_BFRAMES_MKV.to_vec())).unwrap();
+        let demux = pipeline.add_demuxer("mkvdemux", demux);
+        let sink = Mp4FileSink::new(&path, Mp4FileSinkConfig::new()).unwrap();
+        let sink = pipeline.add_sink("mp4filesink", sink);
+        pipeline.link_pads(demux, "video", sink, "sink").unwrap();
+        pipeline.run().await.expect("the remux runs to its end");
+
+        let mkv: Vec<(u64, u64)> = demux_all(H264_BFRAMES_MKV)
+            .iter()
+            .map(|(_, m)| (m.pts.nanos(), m.duration.nanos()))
+            .collect();
+        let mp4 = mp4_times(std::fs::read(&path).unwrap(), true);
+        assert_eq!((mkv.len(), mp4.len()), (24, 24));
+        assert!(
+            mkv.windows(2).any(|w| w[1].0 < w[0].0),
+            "the fixture reorders"
+        );
+        // The decode times never run back, and advance once past the two
+        // frames decoded before the first is shown, which the demuxer clamps
+        // at zero (`sample_times_ns`).
+        assert!(mp4.windows(2).all(|w| w[0].1 <= w[1].1), "{mp4:?}");
+        assert!(mp4[2..].windows(2).all(|w| w[0].1 < w[1].1), "{mp4:?}");
+        assert!(mp4.iter().all(|(pts, dts)| dts <= pts), "{mp4:?}");
+        // The edit list takes the decode delay away: every frame is
+        // presented when the Matroska file shows it.
+        let presented: Vec<u64> = mp4.iter().map(|(pts, _)| *pts).collect();
+        let stored: Vec<u64> = mkv.iter().map(|(pts, _)| *pts).collect();
+        assert_eq!(presented, stored);
+    }
+
+    /// Matroska tracks that do not reorder still mux to MP4 now that the
+    /// demuxer states no DTS (#650): `Mp4Mux` decodes a sample that states
+    /// none at its PTS on a track it cannot derive decode times for — VP9
+    /// and AAC here — so a caller that hands it `Metadata::dts` as it comes
+    /// is not refused.
+    #[test]
+    fn matroska_tracks_that_do_not_reorder_still_mux_to_mp4() {
+        let video = |(_, m): &(Vec<u8>, Metadata)| matches!(m.format, Some(MediaFormat::Video(_)));
+        let audio = |(_, m): &(Vec<u8>, Metadata)| matches!(m.format, Some(MediaFormat::Audio(_)));
+
+        let vp9: Vec<_> = demux_all(VP9_OPUS_WEBM).into_iter().filter(video).collect();
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::vp9()).unwrap();
+        let track = mux
+            .add_video_track(Mp4VideoTrackConfig::vp9(64, 64))
+            .unwrap();
+        for (bytes, m) in &vp9 {
+            mux.write_video_sample(track, bytes, m.pts, m.dts, m.duration, m.is_keyframe())
+                .unwrap();
+        }
+        let file = mux.finish().unwrap().into_inner();
+        let presented: Vec<u64> = mp4_times(file, true).iter().map(|(pts, _)| *pts).collect();
+        let first = vp9[0].1.pts.nanos();
+        let stored: Vec<u64> = vp9.iter().map(|(_, m)| m.pts.nanos() - first).collect();
+        assert!(stored.len() > 5);
+        assert_eq!(presented, stored, "VP9");
+
+        let demux = MkvDemux::new(Cursor::new(H264_AAC_MKV.to_vec())).unwrap();
+        let info = demux.audio_track().unwrap().audio_info.clone().unwrap();
+        let aac: Vec<_> = demux_all(H264_AAC_MKV).into_iter().filter(audio).collect();
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+        let channels = info.channels as u8;
+        let track = mux
+            .add_audio_track(Mp4AudioTrackConfig::aac(info.sample_rate, channels))
+            .unwrap();
+        for (bytes, m) in &aac {
+            mux.write_sample(track, bytes, m.pts, m.dts, m.duration, true)
+                .unwrap();
+        }
+        let file = mux.finish().unwrap().into_inner();
+        let presented = mp4_times(file, false);
+        assert!(aac.len() > 5);
+        assert_eq!(presented.len(), aac.len());
+        let first = aac[0].1.pts.nanos();
+        for ((pts, _), (_, m)) in presented.iter().zip(&aac) {
+            // A 44.1 kHz tick is 22.7 µs.
+            let stored = m.pts.nanos() - first;
+            assert!(
+                pts.abs_diff(stored) < 25_000,
+                "AAC at {stored} ns written at {pts}"
+            );
+        }
     }
 }

@@ -31,6 +31,7 @@ pub mod mp4;
 pub mod output;
 #[cfg(feature = "mpeg-ts")]
 pub mod packed_audio;
+pub mod reorder;
 #[cfg(feature = "mpeg-ts")]
 pub mod ts;
 pub mod ts_mux;
