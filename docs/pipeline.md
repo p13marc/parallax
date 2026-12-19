@@ -505,6 +505,7 @@ The source checks `should_produce()` before doing capture work and skips the fra
 
 - **`FlowSignal`**: `Ready` | `Busy`, polled by the source via `FlowStateHandle::should_produce()`
 - **`WaterMarks`**: high/low occupancy thresholds (default 80%/20% of the link capacity)
+- **`FlowStateHandle::backpressure_events()`**: how many times the signal went `Busy`. That is an upper bound on how often the link backed up: a side of the link that set `Busy` on a stale reading reads the link again and takes it back at once (#534), and that brief `Busy` still counts, because a gated source may have skipped a frame on it
 
 All device sources (`ScreenCaptureSrc`, `V4l2Src`, `LibCameraSrc`, `PipeWireSrc`, `AlsaSrc`) accept `set_flow_state`. In custom sources, check `flow_state.should_produce()` in `produce()` and return `ProduceResult::WouldBlock` when skipping. See `examples/47_flow_control.rs`.
 

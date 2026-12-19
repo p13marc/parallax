@@ -108,14 +108,28 @@ impl SharedFlowState {
     /// published (#632). Counted after, a reader that saw `Busy` could read
     /// the count as 0. The count stands only if this call is the one that
     /// moves the signal; a call that loses the race takes its count back.
+    /// A later move back to `Ready` does not take it back, which is why
+    /// [`backpressure_events`](Self::backpressure_events) can over-count.
     #[inline]
     pub fn set_signal(&self, signal: FlowSignal) {
         if signal != FlowSignal::Busy {
             self.signal.store(signal as u32, Ordering::Release);
             return;
         }
+        self.enter_busy(self.signal.load(Ordering::Acquire));
+    }
+
+    /// The move into `Busy`, by a setter that last read the signal as
+    /// `current`.
+    ///
+    /// Split from [`set_signal`](Self::set_signal) so that a test can replay
+    /// a setter that read `Ready` before another setter published `Busy`: its
+    /// exchange fails, and it takes its count back (#634). A weak exchange can
+    /// also fail with the signal unchanged; the count is then taken back and
+    /// added again on the next turn, so it still ends one up.
+    #[inline]
+    fn enter_busy(&self, mut current: u32) {
         let busy = FlowSignal::Busy as u32;
-        let mut current = self.signal.load(Ordering::Acquire);
         while current != busy {
             self.backpressure_events.fetch_add(1, Ordering::Relaxed);
             match self.signal.compare_exchange_weak(
@@ -149,7 +163,16 @@ impl SharedFlowState {
         self.frames_dropped.load(Ordering::Relaxed)
     }
 
-    /// Get the number of backpressure events.
+    /// Get the number of backpressure events: the moves of the signal into
+    /// `Busy`.
+    ///
+    /// Read it as an upper bound on how often the link backed up, not an
+    /// exact count. Every move into `Busy` counts, including one taken back
+    /// at once: on a monitored link, a side that decided `Busy` on a stale
+    /// reading reads the link again after its write and returns the signal
+    /// to `Ready` (#534). That `Busy` stays counted, because a gated source
+    /// may have seen it and skipped a frame, and whoever sees `Busy` sees
+    /// its event counted (#632).
     pub fn backpressure_events(&self) -> u64 {
         self.backpressure_events.load(Ordering::Relaxed)
     }
@@ -194,11 +217,16 @@ impl LinkFlowMonitor {
     /// Busy on an empty link. A source gated on the signal then sends nothing,
     /// the receiver has nothing to receive, nobody samples again, and the link
     /// is Busy for good (#534). Read again after its own write, the sender
-    /// sees the drain and takes the signal back.
+    /// sees the drain and takes the signal back. The `Busy` it takes back
+    /// stays counted (see [`SharedFlowState::backpressure_events`]).
     ///
     /// The fences make the two sides' store-then-read sequences (the channel
     /// operation then the signal, the signal then the channel) see at least
-    /// one of each other's stores.
+    /// one of each other's stores. Each turn of the loop costs two `SeqCst`
+    /// fences, so a send or receive (an empty `try_recv` included) on a
+    /// monitored link pays two, one that changes the signal four, and a
+    /// `Busy` taken back six. That is little next to the channel operation
+    /// itself; a link nobody monitors has no monitor and pays nothing.
     ///
     /// The loop ends: a second turn needs the occupancy to have crossed the
     /// whole band between the marks since the reading before, which takes
@@ -277,6 +305,7 @@ impl Default for WaterMarks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_flow_signal_conversions() {
@@ -319,14 +348,30 @@ mod tests {
         assert_eq!(state.frames_dropped(), 2);
     }
 
+    /// Wait until `ready` holds: spin for a while, then yield. When two
+    /// threads that wait on each other with a bare spin share a core, each
+    /// handover waits for the spinner's timeslice to end: 20 000 rounds of
+    /// `busy_is_seen_with_its_event_counted` took over three minutes on one
+    /// core (#634). With a core each, the handover comes within the spins
+    /// and the wait stays as tight as a bare spin.
+    fn wait_until(ready: impl Fn() -> bool) {
+        const SPINS: u32 = 1 << 10;
+        let mut spins = 0;
+        while !ready() {
+            if spins < SPINS {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// Whoever sees `Busy` sees its event counted (#632). The signal was
     /// published first and counted after, so a reader in between read
     /// `Busy` with no event: a flaky `backpressure_tests` assertion.
     #[test]
     fn busy_is_seen_with_its_event_counted() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         const ROUNDS: usize = 20_000;
         let states: Arc<Vec<SharedFlowState>> =
             Arc::new((0..ROUNDS).map(|_| SharedFlowState::new()).collect());
@@ -337,9 +382,7 @@ mod tests {
             std::thread::spawn(move || {
                 for (i, state) in states.iter().enumerate() {
                     // Publish while the reader is already watching this one.
-                    while reader_at.load(Ordering::Acquire) < i {
-                        std::hint::spin_loop();
-                    }
+                    wait_until(|| reader_at.load(Ordering::Acquire) >= i);
                     state.set_signal(FlowSignal::Busy);
                 }
             })
@@ -347,15 +390,77 @@ mod tests {
         let mut uncounted = 0;
         for (i, state) in states.iter().enumerate() {
             reader_at.store(i, Ordering::Release);
-            while state.signal() != FlowSignal::Busy {
-                std::hint::spin_loop();
-            }
+            wait_until(|| state.signal() == FlowSignal::Busy);
             if state.backpressure_events() == 0 {
                 uncounted += 1;
             }
         }
         writer.join().unwrap();
         assert_eq!(uncounted, 0, "Busy seen before its event was counted");
+    }
+
+    /// A setter that loses the race into `Busy` takes its count back (#634).
+    /// It read `Ready`, and another setter published `Busy` before its
+    /// exchange, so the exchange fails; if the count stayed, one move into
+    /// `Busy` would count twice. Replayed here without threads, so it does
+    /// not depend on the race being hit.
+    #[test]
+    fn a_setter_that_loses_the_race_into_busy_takes_its_count_back() {
+        let state = SharedFlowState::new();
+        // The winner.
+        state.set_signal(FlowSignal::Busy);
+        // The loser, which read the signal before the winner published.
+        state.enter_busy(FlowSignal::Ready as u32);
+
+        assert_eq!(state.signal(), FlowSignal::Busy);
+        assert_eq!(
+            state.backpressure_events(),
+            1,
+            "one move into Busy, counted once"
+        );
+    }
+
+    /// Two setters released into `Busy` together count one event (#634):
+    /// both may read `Ready` and count, one exchange wins, and the loser
+    /// takes its count back. Whether a round races depends on the cores;
+    /// the replay above is the guard that does not.
+    #[test]
+    fn setters_racing_into_busy_count_one_event() {
+        const ROUNDS: usize = 2_000;
+        let states: Arc<Vec<SharedFlowState>> =
+            Arc::new((0..ROUNDS).map(|_| SharedFlowState::new()).collect());
+        // `go` releases both setters into round `go - 1` at once; `done`
+        // counts the setters that have finished a round.
+        let go = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+
+        let setters: Vec<_> = (0..2)
+            .map(|_| {
+                let (states, go, done) = (states.clone(), go.clone(), done.clone());
+                std::thread::spawn(move || {
+                    for (i, state) in states.iter().enumerate() {
+                        wait_until(|| go.load(Ordering::Acquire) > i);
+                        state.set_signal(FlowSignal::Busy);
+                        done.fetch_add(1, Ordering::Release);
+                    }
+                })
+            })
+            .collect();
+        for round in 1..=ROUNDS {
+            go.store(round, Ordering::Release);
+            wait_until(|| done.load(Ordering::Acquire) == 2 * round);
+        }
+        for setter in setters {
+            setter.join().unwrap();
+        }
+        let miscounted = states
+            .iter()
+            .filter(|state| state.backpressure_events() != 1)
+            .count();
+        assert_eq!(
+            miscounted, 0,
+            "rounds whose move into Busy did not count once, of {ROUNDS}"
+        );
     }
 
     #[test]
@@ -435,7 +540,8 @@ mod tests {
             FlowSignal::Ready,
             "an empty link must not be left Busy"
         );
-        // The Busy that was taken back still counts as an event.
+        // The Busy that was taken back still counts as an event: the count
+        // is an upper bound (`SharedFlowState::backpressure_events`).
         assert_eq!(state.backpressure_events(), 1);
     }
 
