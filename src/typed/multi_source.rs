@@ -623,7 +623,7 @@ mod tests {
     }
 
     /// #544: with items still unmatched when both inputs end, the source
-    /// span for ever instead of answering the end of the stream.
+    /// spun forever instead of answering the end of the stream.
     #[test]
     fn a_temporal_join_ends_with_items_left_unmatched() {
         let left = from_iter(vec![

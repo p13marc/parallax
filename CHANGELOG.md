@@ -695,7 +695,7 @@ now reads as empty.
 
 ### Fixed: typed sources lost items and one never ended (#544, #545, #546)
 
-- `temporal_join` sources span for ever at the end of their inputs when an
+- `temporal_join` sources spun forever at the end of their inputs when an
   item was still unmatched, and never answered the end of the stream. Plain
   `try_emit` waits for input that could still match, and under `Interpolate`
   it emits nothing at all. The new `TemporalJoin::finish` emits what still

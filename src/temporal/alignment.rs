@@ -819,12 +819,12 @@ mod tests {
         while let Some(result) = join.finish_interpolated() {
             out.push(result);
         }
+        assert_eq!(out.len(), 4, "two left items and two right ones: {out:?}");
         assert!(
             matches!(out[0], JoinResult::Matched("inside", b) if (b - 15.0).abs() < 1e-9),
             "{out:?}"
         );
         assert!(matches!(out[1], JoinResult::LeftOnly("after")), "{out:?}");
-        assert_eq!(out.len(), 4, "two left items and two right ones: {out:?}");
 
         let mut join = make();
         assert!(matches!(
