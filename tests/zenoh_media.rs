@@ -1147,6 +1147,78 @@ async fn a_stream_timeout_ends_a_stream_through_its_heartbeats() {
     assert!(began.elapsed() >= Duration::from_millis(300));
 }
 
+/// A pause does not end a stream whose publisher is live (#672).
+///
+/// To a source, a pause is a gap between `produce` calls: the executor's pause
+/// gate sits between them, and so does a send blocked on a full link. The
+/// stream timeout runs on through that gap — it judges the publisher, which a
+/// pause here does not stop — so what keeps a live stream open is that the
+/// samples published meanwhile wait in the receive queue and are taken even
+/// though the deadline has already passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_does_not_end_a_stream_whose_publisher_is_live() {
+    let (src, mut sink, _key) = parallax_pair("pause-live").await;
+    let mut src = src.with_stream_timeout(Duration::from_millis(300));
+
+    sink.consume(&ConsumeContext::new(&buffer(b"before", Metadata::new())))
+        .await
+        .expect("publish");
+    assert_eq!(next_buffer(&mut src).await.as_bytes(), b"before");
+
+    // Paused for twice the stream timeout, while the publisher goes on.
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sink.consume(&ConsumeContext::new(&buffer(b"during", Metadata::new())))
+            .await
+            .expect("publish");
+    }
+
+    let mut ctx = ProduceContext::without_buffer();
+    let result = tokio::time::timeout(Duration::from_secs(5), src.produce(&mut ctx))
+        .await
+        .expect("a queued sample is there to take")
+        .expect("no error");
+    match result {
+        ProduceResult::OwnBuffer(b) => assert_eq!(b.as_bytes(), b"during"),
+        other => panic!("a live publisher's queued sample must win, got {other:?}"),
+    }
+}
+
+/// The other half of #672: the pause counts. A publisher silent for longer
+/// than the stream timeout, across a gap in which `produce` was not called,
+/// ends the stream at the next `produce` at once — not a whole timeout later,
+/// as it would if the gap were forgiven.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publisher_silent_through_a_pause_ends_the_stream_on_resume() {
+    let timeout = Duration::from_millis(400);
+    let (src, mut sink, _key) = parallax_pair("pause-silent").await;
+    let mut src = src.with_stream_timeout(timeout);
+
+    sink.consume(&ConsumeContext::new(&buffer(b"last", Metadata::new())))
+        .await
+        .expect("publish");
+    assert_eq!(next_buffer(&mut src).await.as_bytes(), b"last");
+
+    // Paused for twice the stream timeout; the publisher says nothing.
+    tokio::time::sleep(2 * timeout).await;
+
+    let asked = std::time::Instant::now();
+    let mut ctx = ProduceContext::without_buffer();
+    let result = tokio::time::timeout(Duration::from_secs(5), src.produce(&mut ctx))
+        .await
+        .expect("the stream timeout must fire")
+        .expect("a timeout is a clean end, not an error");
+    assert!(matches!(result, ProduceResult::Eos), "got {result:?}");
+    // Not counting the pause would wait a whole timeout more: anything
+    // under three quarters of one tells the two apart, with room for a
+    // loaded runner's stall.
+    assert!(
+        asked.elapsed() < timeout * 3 / 4,
+        "the pause counts toward the stream timeout, yet the verdict took {:?}",
+        asked.elapsed()
+    );
+}
+
 /// The heartbeat's empty TIMEOUT buffer is a defect on `@media`: the plane's
 /// samples are whole access units, and a decoder cannot tell a zero-length
 /// "heartbeat" apart from a malformed frame.

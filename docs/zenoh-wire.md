@@ -279,7 +279,12 @@ catches — a publisher that is alive, silent, and never coming back:
   `@media` the heartbeat emits **no buffer at all**, only a rate-limited
   warning: the plane's samples are whole access units, so a zero-length one
   flagged `TIMEOUT` is a malformed frame a decoder cannot tell apart from a
-  real one.
+  real one. The stream timeout is wall time from the last sample the source
+  took off its receive queue, and a pause of the receiving pipeline counts
+  (#672): it judges the publisher, which the pause does not stop, and a
+  sample published meanwhile is waiting when the pipeline resumes and is
+  taken first. So only a publisher silent for longer than `d` ends the
+  stream.
 
 ## Copies (#226)
 

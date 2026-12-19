@@ -280,7 +280,11 @@ is an error, not a loop.
 `with_stream_timeout` afresh in every `produce`, and kept no record of the
 last sample. With a heartbeat shorter than the stream timeout, the heartbeat
 fired every time and the stream timeout never did, against its own doc. The
-stream timeout now runs from the last sample, across heartbeats.
+stream timeout now runs from the last sample, across heartbeats. It is wall
+time from the last sample the source took off its receive queue, so a pause
+of the receiving pipeline counts toward it (#672): a sample published during
+the pause is waiting when the pipeline resumes and is taken first, and only a
+publisher silent for longer than the timeout ends the stream.
 
 ### Fixed: LL-HLS edge cases from #602's reviews (#608)
 

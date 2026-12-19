@@ -610,8 +610,18 @@ pub struct ZenohSrc {
     /// End the stream after this long with no sample at all (#224). Distinct
     /// from `timeout`, which is a heartbeat and keeps the stream open.
     stream_timeout: Option<Duration>,
-    /// When the last sample arrived, or the first `produce` began waiting:
-    /// the stream timeout runs from here, across `produce` calls (#576).
+    /// When `produce` last took a sample off the receive queue, or when the
+    /// first `produce` began waiting: the stream timeout runs from here, in
+    /// wall time, across `produce` calls (#576).
+    ///
+    /// Taken, not arrived (#672): a backlog of up to `DEFAULT_RECV_QUEUE`
+    /// samples keeps it fresh until the pipeline has drained it, which only
+    /// delays the verdict. Time outside `produce` counts, on purpose — a
+    /// pause, a send blocked on a full link — because the timeout judges the
+    /// publisher, and none of those stops it. A sample published meanwhile
+    /// waits in the queue, and `tokio::time::timeout` polls its future before
+    /// its deadline, so that sample is taken even once the deadline has
+    /// passed: a live publisher never trips the timeout, however long the gap.
     last_sample: Option<Instant>,
     /// What to do when the publisher's liveliness token disappears.
     on_publisher_loss: PublisherLoss,
@@ -815,6 +825,16 @@ impl ZenohSrc {
     ///
     /// The two compose: a heartbeat can fire many times inside one stream
     /// timeout, and only the stream timeout ends anything.
+    ///
+    /// It is wall time, counted from the last sample this source took off its
+    /// receive queue, and a pause of the receiving pipeline counts toward it
+    /// (#672): it judges the publisher, which a pause here does not stop. A
+    /// sample published during the pause is waiting when the pipeline resumes
+    /// and is taken first, so only a publisher silent for longer than the
+    /// timeout ends the stream — and the source can reach that verdict while
+    /// the pipeline is still paused. Samples still queued when the publisher
+    /// falls silent (the receive queue holds a few) delay the verdict until
+    /// the pipeline has taken them.
     pub fn with_stream_timeout(mut self, timeout: Duration) -> Self {
         self.stream_timeout = Some(timeout);
         self
@@ -1137,9 +1157,9 @@ impl AsyncSource for ZenohSrc {
 
             // Two independent clocks (#224). The heartbeat keeps the stream
             // open and runs afresh in every `produce`; only the stream
-            // timeout ends it, and it runs from the last sample (#576). Armed
-            // afresh too, a heartbeat shorter than it fired first every time
-            // and the stream never ended.
+            // timeout ends it, and it runs from the last sample taken, in
+            // wall time (#576, #672). Armed afresh too, a heartbeat shorter
+            // than it fired first every time and the stream never ended.
             let since = *self.last_sample.get_or_insert_with(Instant::now);
             let stream_left = self
                 .stream_timeout
