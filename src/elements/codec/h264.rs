@@ -486,11 +486,13 @@ impl H264Encoder {
     pub fn new(config: H264EncoderConfig) -> Result<Self> {
         let encoder = build_encoder(&config)?;
 
-        // Sized by the executor from link capacity, with a 1 MiB slot floor:
-        // an encoded frame is usually well under that, but a keyframe at high
-        // bitrate is not, and slot size is fixed once the arena is built.
-        let output =
-            OutputArena::new(defaults::VIDEO_ENCODER_SLOT_COUNT).with_min_slot_size(1024 * 1024);
+        // Sized by the executor from link capacity, with a 1 MiB slot floor
+        // that an encoded frame is usually well under. A keyframe at 4K or a
+        // high bitrate is not, and the arena grows to it (#569: a packet
+        // over the slot was an error, and the run ended on it).
+        let output = OutputArena::new(defaults::VIDEO_ENCODER_SLOT_COUNT)
+            .with_min_slot_size(1024 * 1024)
+            .grow_to_fit();
 
         Ok(Self {
             encoder,
@@ -1950,6 +1952,46 @@ mod tests {
         let config = H264EncoderConfig::high_quality();
         assert_eq!(config.qp, 20);
         assert_eq!(config.keyframe_interval, 120);
+    }
+
+    /// A packet larger than the slots the arena was built with is written,
+    /// not refused (#569). The arena is built at the 1 MiB floor by a flat
+    /// frame's small packet; then noise, which does not compress: given
+    /// 200 Mbit/s, a 1920×1080 frame of it is about 2 MB. (openh264 itself
+    /// refuses noise under `Off` and `Quality` rate control, for its own
+    /// buffer's sake.)
+    #[test]
+    fn a_packet_over_a_mebibyte_is_written() {
+        let (width, height) = (1920usize, 1080usize);
+        let mut state = 0x2545_f491_u32;
+        let noise: Vec<u8> = (0..width * height * 3 / 2)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let mut encoder = H264Encoder::new(
+            H264EncoderConfig::new()
+                .rate_control(RateControlMode::Bitrate)
+                .bitrate(200_000_000),
+        )
+        .unwrap();
+        // A flat frame first: its small packet builds the arena at the floor.
+        let flat = vec![128u8; noise.len()];
+        encoder
+            .transform(yuv_buffer(&flat, width as u32, height as u32))
+            .unwrap();
+        let out = encoder
+            .transform(yuv_buffer(&noise, width as u32, height as u32))
+            .expect("a packet larger than the arena's slots is not an error");
+        let packet = out.into_iter().next().expect("one packet");
+        assert!(
+            packet.len() > 1024 * 1024,
+            "the test needs a packet over the floor, got {} bytes",
+            packet.len()
+        );
     }
 
     /// Count IDR NAL units (type 5) in an Annex-B bitstream.

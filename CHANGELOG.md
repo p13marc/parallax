@@ -317,6 +317,13 @@ was set twice and cleared by the first of the two frames to drop. libvpx
 could then decode into a picture the second frame was still showing. The
 pool now counts the frames that hold a buffer.
 
+### Fixed: `H264Encoder` writes a packet larger than its arena's slots (#569)
+
+The encoder's arena built its slots at the first packet's size, with a
+1 MiB floor, and never grew them. A larger packet later in the stream, such
+as a keyframe at 4K or a high bitrate, was an error, and the run ended on
+it. The arena now grows to the packet (`grow_to_fit`).
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
