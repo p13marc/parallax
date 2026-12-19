@@ -235,6 +235,8 @@ Default search paths for `load_plugin_by_name`: the current directory, `/usr/lib
 
 Failure modes surface as `PluginError`: `LoadFailed`, `MissingEntryPoint`, `NullDescriptor`, `AbiMismatch { expected, actual }`, `InvalidDescriptor`, `ElementNotFound`, `CreateFailed`.
 
+A library that loads stays mapped for the rest of the process. `unload_plugin` removes the plugin from the registry, so no new elements can be made from it, but it does not close the library: elements it already made may still be running. Loading the same file again maps nothing new; it takes one more reference on the library already mapped.
+
 ### Using plugin elements in `Pipeline::parse`
 
 Attach the registry to an `ElementFactory` and plugin element names become parseable (built-ins take precedence):

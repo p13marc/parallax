@@ -102,16 +102,22 @@ pub type CreateElementFn = unsafe extern "C" fn() -> *mut c_void;
 /// The pointer must have been created by the corresponding `CreateElementFn`.
 pub type DestroyElementFn = unsafe extern "C" fn(*mut c_void);
 
-/// A C string from a descriptor, or `default` when the pointer is null or the
-/// bytes are not UTF-8. `validate` refuses a null name or version, but the
-/// author and the descriptions are optional, and reading a null one used to
-/// dereference it (#542).
+/// The C string a descriptor field points to, or `default` when the pointer
+/// is null or the bytes are not UTF-8. `validate` refuses a null name or
+/// version, but the author and the descriptions are optional, and reading a
+/// null one used to dereference it (#542).
+///
+/// The field is taken by reference so that the string borrows from the
+/// descriptor holding it: `CStr::from_ptr` alone would hand library memory
+/// back with whatever lifetime the caller asked for, `'static` included
+/// (#627).
 ///
 /// # Safety
 ///
-/// `ptr` must be null or point to a null-terminated string that outlives the
-/// returned reference.
-unsafe fn c_str(ptr: *const c_char, default: &str) -> &str {
+/// `*field` must be null or point to a null-terminated string that stays
+/// valid while `field` is borrowed.
+unsafe fn c_str<'a>(field: &'a *const c_char, default: &'static str) -> &'a str {
+    let ptr = *field;
     if ptr.is_null() {
         return default;
     }
@@ -146,10 +152,12 @@ impl ElementDescriptor {
     ///
     /// # Safety
     ///
-    /// The `name` pointer must be valid and null-terminated.
+    /// The `name` pointer must be null or valid and null-terminated. Null
+    /// reads as `"unknown"`; `PluginDescriptor::validate` refuses a plugin
+    /// with a null element name, so a loaded plugin never shows it.
     pub unsafe fn name_str(&self) -> &str {
-        // SAFETY: Caller guarantees `name` is valid and null-terminated.
-        unsafe { c_str(self.name, "unknown") }
+        // SAFETY: Caller guarantees `name` is null or valid and null-terminated.
+        unsafe { c_str(&self.name, "unknown") }
     }
 
     /// Get the description as a Rust string.
@@ -160,7 +168,7 @@ impl ElementDescriptor {
     /// Null reads as empty: the field is optional.
     pub unsafe fn description_str(&self) -> &str {
         // SAFETY: Caller guarantees `description` is null or valid and null-terminated.
-        unsafe { c_str(self.description, "") }
+        unsafe { c_str(&self.description, "") }
     }
 
     /// Create an element instance.
@@ -235,20 +243,24 @@ impl PluginDescriptor {
     ///
     /// # Safety
     ///
-    /// The `name` pointer must be valid and null-terminated.
+    /// The `name` pointer must be null or valid and null-terminated. Null
+    /// reads as `"unknown"`; `validate` refuses a null name, so a loaded
+    /// plugin never shows it.
     pub unsafe fn name_str(&self) -> &str {
-        // SAFETY: Caller guarantees `name` is valid and null-terminated.
-        unsafe { c_str(self.name, "unknown") }
+        // SAFETY: Caller guarantees `name` is null or valid and null-terminated.
+        unsafe { c_str(&self.name, "unknown") }
     }
 
     /// Get version as a Rust string.
     ///
     /// # Safety
     ///
-    /// The `version` pointer must be valid and null-terminated.
+    /// The `version` pointer must be null or valid and null-terminated. Null
+    /// reads as `"0.0.0"`; `validate` refuses a null version, so a loaded
+    /// plugin never shows it.
     pub unsafe fn version_str(&self) -> &str {
-        // SAFETY: Caller guarantees `version` is valid and null-terminated.
-        unsafe { c_str(self.version, "0.0.0") }
+        // SAFETY: Caller guarantees `version` is null or valid and null-terminated.
+        unsafe { c_str(&self.version, "0.0.0") }
     }
 
     /// Get author as a Rust string.
@@ -259,7 +271,7 @@ impl PluginDescriptor {
     /// reads as empty: the field is optional.
     pub unsafe fn author_str(&self) -> &str {
         // SAFETY: Caller guarantees `author` is null or valid and null-terminated.
-        unsafe { c_str(self.author, "") }
+        unsafe { c_str(&self.author, "") }
     }
 
     /// Get description as a Rust string.
@@ -270,19 +282,21 @@ impl PluginDescriptor {
     /// Null reads as empty: the field is optional.
     pub unsafe fn description_str(&self) -> &str {
         // SAFETY: Caller guarantees `description` is null or valid and null-terminated.
-        unsafe { c_str(self.description, "") }
+        unsafe { c_str(&self.description, "") }
     }
 
     /// Get the slice of element descriptors.
     ///
     /// # Safety
     ///
-    /// The `elements` pointer must be valid and point to `num_elements` items.
+    /// The `elements` pointer must be null or point to `num_elements` valid
+    /// descriptors. Null, or a count of zero, reads as no elements.
     pub unsafe fn elements(&self) -> &[ElementDescriptor] {
         if self.elements.is_null() || self.num_elements == 0 {
             &[]
         } else {
-            // SAFETY: Caller guarantees `elements` points to valid array.
+            // SAFETY: not null here, and the caller guarantees it points to
+            // `num_elements` valid descriptors.
             unsafe { std::slice::from_raw_parts(self.elements, self.num_elements as usize) }
         }
     }
@@ -291,7 +305,8 @@ impl PluginDescriptor {
     ///
     /// # Safety
     ///
-    /// All pointer fields must be valid.
+    /// The `elements` pointer must be null or point to `num_elements`
+    /// descriptors. The string pointers are only checked for null, not read.
     pub unsafe fn validate(&self) -> Result<(), &'static str> {
         if self.abi_version != PARALLAX_ABI_VERSION {
             return Err("ABI version mismatch");
@@ -344,7 +359,10 @@ impl PluginInfo {
     ///
     /// # Safety
     ///
-    /// The descriptor must be valid and all its pointers must be valid.
+    /// Every string pointer of the descriptor and of its elements must be
+    /// null or valid and null-terminated, and `elements` must be null or
+    /// point to `num_elements` descriptors. A null string reads as the
+    /// accessor's default (`name_str`, `version_str`, …).
     pub unsafe fn from_descriptor(desc: &PluginDescriptor) -> Self {
         // SAFETY: Caller guarantees descriptor is valid.
         let elements = unsafe {
@@ -508,6 +526,54 @@ mod tests {
         assert_eq!(info.description, "");
         assert_eq!(info.elements[0].name, "quiet");
         assert_eq!(info.elements[0].description, "");
+    }
+
+    /// #627: the name and version accessors read a null pointer as their
+    /// default, as their `# Safety` sections now say; `validate` is what
+    /// keeps a plugin with a null name or version from loading.
+    #[test]
+    fn a_null_name_or_version_reads_as_the_default_and_does_not_validate() {
+        unsafe extern "C" fn create() -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        let mut elements = [ElementDescriptor {
+            name: std::ptr::null(),
+            description: std::ptr::null(),
+            element_type: 1,
+            create,
+            destroy: None,
+        }];
+        let mut desc = PluginDescriptor {
+            abi_version: PARALLAX_ABI_VERSION,
+            name: std::ptr::null(),
+            version: std::ptr::null(),
+            author: std::ptr::null(),
+            description: std::ptr::null(),
+            num_elements: 1,
+            elements: elements.as_ptr(),
+        };
+        // SAFETY: every pointer is null or a static C string, and `elements`
+        // outlives each use of `desc`.
+        unsafe {
+            assert_eq!(desc.name_str(), "unknown");
+            assert_eq!(desc.version_str(), "0.0.0");
+            assert_eq!(desc.elements()[0].name_str(), "unknown");
+            let info = PluginInfo::from_descriptor(&desc);
+            assert_eq!(info.name, "unknown");
+            assert_eq!(info.version, "0.0.0");
+            assert_eq!(info.elements[0].name, "unknown");
+            assert_eq!(desc.validate(), Err("Plugin name is null"));
+
+            desc.name = c"terse".as_ptr();
+            assert_eq!(desc.validate(), Err("Plugin version is null"));
+
+            desc.version = c"1.0.0".as_ptr();
+            assert_eq!(desc.validate(), Err("Element name is null"));
+
+            elements[0].name = c"quiet".as_ptr();
+            desc.elements = elements.as_ptr();
+            assert_eq!(desc.validate(), Ok(()));
+        }
     }
 
     #[test]

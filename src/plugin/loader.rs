@@ -55,10 +55,15 @@ type PluginEntryPoint = unsafe extern "C" fn() -> *const PluginDescriptor;
 /// `Plugin`: unmapping the library when the `Plugin` was dropped (by
 /// `PluginRegistry::unload_plugin`, or by dropping the registry) left every
 /// element still running with code that was no longer there, from safe code.
+///
+/// Each load opens the library again and keeps that `dlopen` reference for
+/// good (#627). The dynamic loader maps a file once, so loading the same
+/// path again (after an unload, say) maps nothing new: it takes one more
+/// reference on a library that is never unmapped anyway. Nothing else of a
+/// load outlives its `Plugin`.
 pub struct Plugin {
-    /// The loaded library, never closed.
-    _library: &'static Library,
-    /// Pointer to the plugin descriptor (valid as long as library is loaded).
+    /// Pointer to the plugin descriptor, in the library's memory: valid for
+    /// the rest of the process, as the library is never closed.
     descriptor: *const PluginDescriptor,
     /// Cached plugin info.
     info: PluginInfo,
@@ -196,13 +201,12 @@ impl PluginLoader {
         let info = unsafe { PluginInfo::from_descriptor(desc) };
 
         // Validated: from here on the library stays mapped (see `Plugin`).
-        // One that failed a check above is closed when `library` drops, as
-        // nothing of it was handed out.
-        Ok(Plugin {
-            _library: Box::leak(Box::new(library)),
-            descriptor,
-            info,
-        })
+        // The handle is forgotten, so it is never closed, and nothing is
+        // kept for it: a handle leaked in a box cost one box per load of
+        // the same path (#627). One that failed a check above is closed when
+        // `library` drops, as nothing of it was handed out.
+        std::mem::forget(library);
+        Ok(Plugin { descriptor, info })
     }
 
     /// Load a plugin by name, searching in all search paths.
