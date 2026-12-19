@@ -164,6 +164,63 @@ async fn pause_and_resume_post_state_changes() {
     );
 }
 
+/// `stop()` on a paused run tells the bus the run left `Idle`, and has
+/// told it by the time it returns (#745). The wind-down opens the gate and
+/// plays the tail out; it used to post nothing, so the last `StateChanged`
+/// a player saw said the run was paused while it played out and ended.
+///
+/// What is on the bus when `stop()` returns is checked, not the order
+/// against the `Eos`: a paused source leaves its hold as soon as it sees
+/// the stop flag, which `stop()` raises before it opens the gate (#668),
+/// so on a loaded machine the run could in principle end in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_paused_posts_the_resume_before_it_returns() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(u64::MAX));
+    let sink = pipeline.add_sink("sink", NullSink::new());
+    pipeline.link(src, sink).unwrap();
+
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    handle.pause();
+    handle.stop();
+    assert!(!handle.is_paused(), "a stopping run is still paused");
+    let at_stop: Vec<MessageKind> = std::iter::from_fn(|| bus.poll()).map(|m| m.kind).collect();
+    let transitions: Vec<(PipelineState, PipelineState)> = at_stop
+        .iter()
+        .filter_map(|kind| match kind {
+            MessageKind::StateChanged { old, new } => Some((*old, *new)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        transitions.ends_with(&[
+            (PipelineState::Running, PipelineState::Idle),
+            (PipelineState::Idle, PipelineState::Running),
+        ]),
+        "the stop opened the gate and said nothing: {transitions:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("stop() while paused must not hang")
+        .unwrap();
+    let after: Vec<MessageKind> = std::iter::from_fn(|| bus.poll()).map(|m| m.kind).collect();
+    assert!(
+        !after
+            .iter()
+            .any(|kind| matches!(kind, MessageKind::StateChanged { .. })),
+        "the run changed state again after the stop: {after:?}"
+    );
+    assert!(
+        at_stop
+            .iter()
+            .chain(&after)
+            .any(|kind| matches!(kind, MessageKind::Eos)),
+        "the stopped run posted no Eos: {at_stop:?} {after:?}"
+    );
+}
+
 /// Pause gates a *source-style demuxer* — the topology where it used to gate
 /// nothing at all (#156): the player's only producer is `add_demuxer`, and
 /// `spawn_demuxer_task` had no pause_rx.

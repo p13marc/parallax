@@ -10,6 +10,25 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed: stopping a paused pipeline says it is running again (#745, #747)
+
+`PipelineHandle::stop()` on a paused run un-paused it, so that the held
+loops could reach their stop checks and the tail could play out, but it
+posted no `StateChanged`. The last one on the bus and on the event channel
+said `Running → Idle` while `is_paused()` said false, so a player that
+follows the bus showed "paused" for a run that was winding down. An abort,
+a fatal error and a sink's `Error::Shutdown` un-pause the same way, and
+were as silent. The wind-down's un-pause now posts `Idle → Running` on
+both, as `resume()` does, in the same step that opens the gate and starts
+the clock. `stop()` has posted it by the time it returns. A failure posts
+it on the bus before its `Error`; on the event channel the failing
+element's own `Error` comes first, because the element's task sends it
+before the failure ends the run. A run that was not paused posts nothing
+new: a consumer sees one more `StateChanged` only when a paused run ends.
+The pause state also has one owner now: `PipelineHandle` kept a second
+copy of the pause clock and `SyncBase` beside the step that keeps them in
+agreement with the gate (#668), and no longer does.
+
 ### Fixed: a Matroska seek lands only on the video track's cues (#555)
 
 `MkvDemux` read every cue point as a video keyframe, whatever track it
@@ -567,8 +586,7 @@ while the clock ran, the last `StateChanged` said `Running`, and the next
 resume released the held buffers late by the whole span. The wind-down's
 un-pause wrote them the same way. Each of the three is now one step under
 the gate's own lock, so the gate and the clock always agree, and so do the
-`StateChanged` messages `pause()` and `resume()` post (the wind-down's
-un-pause posts none, as before).
+`StateChanged` messages `pause()` and `resume()` post.
 
 A change of behaviour: `pause()` on a run that is winding down (after
 `stop()`, an abort, a fatal error or a sink's `Error::Shutdown`) now does

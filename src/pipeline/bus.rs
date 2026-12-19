@@ -764,6 +764,36 @@ impl BusHandle {
     pub fn post_eos(&self) {
         self.post(MessageKind::Eos);
     }
+
+    /// A handle that does not keep the bus open.
+    pub(crate) fn downgrade(&self) -> WeakBusHandle {
+        WeakBusHandle {
+            sender: self.sender.downgrade(),
+            source_name: self.source_name.clone(),
+        }
+    }
+}
+
+/// A [`BusHandle`] that does not keep the bus open: once every `BusHandle`
+/// is gone, [`Bus::next`] returns `None` whether or not one of these is
+/// still held.
+///
+/// For what outlives a run and still posts in it: the executor's pause
+/// state is reachable from a `Stopper`, which a caller may keep long after
+/// the run and the pipeline.
+pub(crate) struct WeakBusHandle {
+    sender: mpsc::WeakUnboundedSender<Message>,
+    source_name: String,
+}
+
+impl WeakBusHandle {
+    /// The handle, while any `BusHandle` of the bus is still held.
+    pub(crate) fn upgrade(&self) -> Option<BusHandle> {
+        self.sender.upgrade().map(|sender| BusHandle {
+            sender,
+            source_name: self.source_name.clone(),
+        })
+    }
 }
 
 impl fmt::Debug for BusHandle {

@@ -639,7 +639,7 @@ async fn a_pause_inside_a_resume_leaves_the_gate_and_the_clock_agreeing() {
         go: std::sync::Mutex::new(Some(go_tx)),
         done: std::sync::Mutex::new(done_rx),
     }));
-    let mut gate = handle.pause.gate.subscribe();
+    let mut gate = handle.pause.watch_gate();
     let mut changed = std::pin::pin!(gate.changed());
     assert!(
         changed
@@ -666,12 +666,14 @@ async fn a_pause_inside_a_resume_leaves_the_gate_and_the_clock_agreeing() {
 
     // The pause came last, so the pipeline is paused, all of it.
     assert!(handle.is_paused(), "the gate is open after the last pause");
-    assert!(
-        handle.pausable.as_ref().unwrap().is_paused(),
+    assert_eq!(
+        handle.pause.clock_is_paused(),
+        Some(true),
         "the gate says paused and the clock runs"
     );
-    assert!(
-        handle.sync.as_ref().unwrap().is_paused(),
+    assert_eq!(
+        handle.pause.sync_is_paused(),
+        Some(true),
         "the gate says paused and SyncBase says it is not"
     );
     assert_eq!(
@@ -693,11 +695,12 @@ async fn a_pause_after_stop_does_nothing() {
     handle.pause();
 
     assert!(!handle.is_paused(), "a stopping run was paused");
-    assert!(
-        !handle.pausable.as_ref().unwrap().is_paused(),
+    assert_eq!(
+        handle.pause.clock_is_paused(),
+        Some(false),
         "a stopping run's clock was frozen"
     );
-    assert!(!handle.sync.as_ref().unwrap().is_paused());
+    assert_eq!(handle.pause.sync_is_paused(), Some(false));
     assert_eq!(
         last_state_change(&mut events),
         None,
@@ -707,4 +710,118 @@ async fn a_pause_after_stop_does_nothing() {
         .await
         .expect("the stopped run ends")
         .unwrap();
+}
+
+/// The wind-down's un-pause says so, as every un-pause does (#745).
+/// `stop()` on a paused run opens the gate and plays the tail out, but it
+/// posted nothing: the last `StateChanged` said `Idle` while `is_paused()`
+/// said the run was not paused, and a player that follows the bus showed
+/// "paused" for a run that was ending.
+#[tokio::test]
+async fn a_stop_while_paused_posts_the_resume() {
+    let handle = started_handle();
+    let mut events = handle.subscribe();
+    handle.pause();
+    assert_eq!(last_state_change(&mut events), Some(PipelineState::Idle));
+
+    handle.stop();
+    assert!(!handle.is_paused(), "a stopping run is still paused");
+    assert_eq!(
+        last_state_change(&mut events),
+        Some(PipelineState::Running),
+        "the wind-down opened the gate and said nothing"
+    );
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the stopped run ends")
+        .unwrap();
+}
+
+/// An abort un-pauses through the same transition, and says so (#745).
+#[tokio::test]
+async fn an_abort_while_paused_posts_the_resume() {
+    let handle = started_handle();
+    let mut events = handle.subscribe();
+    handle.pause();
+    handle.abort_and_wait().await;
+    assert_eq!(
+        last_state_change(&mut events),
+        Some(PipelineState::Running),
+        "the abort opened the gate and said nothing"
+    );
+}
+
+/// A fatal error on a paused run says on the bus that the run left `Idle`
+/// before it says what failed (#745): the un-pause is the first step of the
+/// wind-down the error starts, so its `StateChanged` comes before the
+/// bus's `Error`. (On the event channel the failing task sends its own
+/// `Error` before it returns, and so before the outcome is recorded: there
+/// the `Error` comes first.)
+#[tokio::test]
+async fn a_fatal_error_while_paused_posts_the_resume_before_the_error() {
+    let mut handle = started_handle();
+    let mut bus = handle.take_bus().unwrap();
+    handle.pause();
+    // Nothing has yielded to the runtime, so the run has not ended on its
+    // own: this error is the outcome, and it starts the wind-down.
+    handle
+        .outcome
+        .fail("sink", &Error::Pipeline("the device went away".into()));
+    assert!(!handle.is_paused(), "a failed run is still paused");
+
+    let tail: Vec<String> = std::iter::from_fn(|| bus.poll())
+        .filter_map(|msg| match msg.kind {
+            crate::pipeline::bus::MessageKind::StateChanged { old, new } => {
+                Some(format!("{old:?} -> {new:?}"))
+            }
+            crate::pipeline::bus::MessageKind::Error { .. } => Some("Error".to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tail.ends_with(&[
+            "Running -> Idle".to_string(),
+            "Idle -> Running".to_string(),
+            "Error".to_string(),
+        ]),
+        "the bus did not say the run left Idle before it failed: {tail:?}"
+    );
+    handle.abort_and_wait().await;
+}
+
+/// A `Stopper` kept after the run holds neither of the run's channels
+/// open, and an `Ended` does not hold the event channel. Both reach
+/// `PauseControl`, which posts every pause transition (#745); strong
+/// senders there left an `EventReceiver` looping on `recv()`, and a `Bus`
+/// on `next()`, waiting for as long as either lived, after the tasks, the
+/// handle and the pipeline were gone.
+#[tokio::test]
+async fn a_kept_stopper_holds_neither_channel_open() {
+    let mut handle = started_handle();
+    let mut events = handle.subscribe();
+    let mut bus = handle.take_bus().unwrap();
+    let stopper = handle.stopper();
+    let ended = handle.ended();
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the run ends")
+        .unwrap();
+
+    let drained = tokio::time::timeout(Duration::from_secs(1), async {
+        while events.recv().await.is_some() {}
+    })
+    .await;
+    assert!(
+        drained.is_ok(),
+        "a kept Stopper and Ended held the event channel open"
+    );
+    // The outcome posts its own end on the bus and keeps a handle to it,
+    // so an `Ended` holds the bus; it goes first.
+    assert_eq!(ended.await, EndReason::Eos);
+    let drained = tokio::time::timeout(Duration::from_secs(1), async {
+        while bus.next().await.is_some() {}
+    })
+    .await;
+    assert!(drained.is_ok(), "a kept Stopper held the bus open");
+    drop(stopper);
 }

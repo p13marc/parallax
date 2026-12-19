@@ -441,11 +441,36 @@ impl EventSender {
             receiver: self.sender.subscribe(),
         }
     }
+
+    /// A sender that does not keep the channel open.
+    pub(crate) fn downgrade(&self) -> WeakEventSender {
+        WeakEventSender {
+            sender: self.sender.downgrade(),
+        }
+    }
 }
 
 impl Default for EventSender {
     fn default() -> Self {
         Self::new(256) // Default capacity
+    }
+}
+
+/// An [`EventSender`] that does not keep the channel open: once every
+/// `EventSender` is gone, a receiver's [`recv`](EventReceiver::recv)
+/// returns `None` whether or not one of these is still held.
+///
+/// For what outlives a run and still posts in it: the executor's pause
+/// state is reachable from a `Stopper` and an `Ended`, which a caller may
+/// keep long after the run.
+pub(crate) struct WeakEventSender {
+    sender: broadcast::WeakSender<PipelineEvent>,
+}
+
+impl WeakEventSender {
+    /// The sender, while any `EventSender` of the channel is still held.
+    pub(crate) fn upgrade(&self) -> Option<EventSender> {
+        self.sender.upgrade().map(|sender| EventSender { sender })
     }
 }
 
