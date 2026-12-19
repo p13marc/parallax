@@ -161,6 +161,14 @@ must state the same total: a resource that changed size while it was read
 is an error, not two versions joined. An answer that brings nothing at all
 is an error, not a loop.
 
+### Fixed: zenohsrc's stream timeout ends a silent stream even with a shorter heartbeat (#576)
+
+`ZenohSrc` armed the shorter of `with_timeout` (the heartbeat) and
+`with_stream_timeout` afresh in every `produce`, and kept no record of the
+last sample. With a heartbeat shorter than the stream timeout, the heartbeat
+fired every time and the stream timeout never did, against its own doc. The
+stream timeout now runs from the last sample, across heartbeats.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

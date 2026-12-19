@@ -1113,6 +1113,40 @@ async fn a_stream_timeout_ends_a_silent_stream() {
     assert!(matches!(result, ProduceResult::Eos), "got {result:?}");
 }
 
+/// A heartbeat shorter than the stream timeout does not hold the stream open
+/// (#576). Each `produce` armed the shorter of the two afresh, so the
+/// heartbeat fired every time and the stream timeout never did. Now the
+/// stream timeout runs from the last sample, across heartbeats.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_timeout_ends_a_stream_through_its_heartbeats() {
+    let (_pub_session, sub_session) = session_pair().await;
+    let mut src = ZenohSrc::with_session(sub_session.clone(), unique_key("heartbeat-verdict"))
+        .await
+        .expect("source")
+        .with_timeout(Duration::from_millis(50))
+        .with_stream_timeout(Duration::from_millis(300));
+
+    let began = std::time::Instant::now();
+    let mut heartbeats = 0;
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match src.produce(&mut ctx).await.expect("no error") {
+                ProduceResult::Eos => break,
+                ProduceResult::OwnBuffer(_) | ProduceResult::WouldBlock => heartbeats += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the stream timeout never fired ({heartbeats} heartbeats)"
+    );
+    assert!(heartbeats >= 2, "{heartbeats} heartbeats before the end");
+    assert!(began.elapsed() >= Duration::from_millis(300));
+}
+
 /// The heartbeat's empty TIMEOUT buffer is a defect on `@media`: the plane's
 /// samples are whole access units, and a decoder cannot tell a zero-length
 /// "heartbeat" apart from a malformed frame.

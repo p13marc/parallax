@@ -31,7 +31,7 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::{BufferFlags, Metadata};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zenoh::Session;
 use zenoh::key_expr::KeyExpr;
 
@@ -610,6 +610,9 @@ pub struct ZenohSrc {
     /// End the stream after this long with no sample at all (#224). Distinct
     /// from `timeout`, which is a heartbeat and keeps the stream open.
     stream_timeout: Option<Duration>,
+    /// When the last sample arrived, or the first `produce` began waiting:
+    /// the stream timeout runs from here, across `produce` calls (#576).
+    last_sample: Option<Instant>,
     /// What to do when the publisher's liveliness token disappears.
     on_publisher_loss: PublisherLoss,
     /// Fires once per liveliness `Delete`. Bounded: a flapping publisher must
@@ -711,6 +714,7 @@ impl ZenohSrc {
             waiting_for_keyframe: false,
             resync_on_discont: false,
             stream_timeout: None,
+            last_sample: None,
             on_publisher_loss: PublisherLoss::Wait,
             liveliness_rx,
             _liveliness: liveliness,
@@ -1132,9 +1136,15 @@ impl AsyncSource for ZenohSrc {
             }
 
             // Two independent clocks (#224). The heartbeat keeps the stream
-            // open; only the stream timeout ends it. Whichever is shorter
-            // fires first, and the loop re-arms the other.
-            let deadline = match (self.timeout, self.stream_timeout) {
+            // open and runs afresh in every `produce`; only the stream
+            // timeout ends it, and it runs from the last sample (#576). Armed
+            // afresh too, a heartbeat shorter than it fired first every time
+            // and the stream never ended.
+            let since = *self.last_sample.get_or_insert_with(Instant::now);
+            let stream_left = self
+                .stream_timeout
+                .map(|limit| limit.saturating_sub(since.elapsed()));
+            let deadline = match (self.timeout, stream_left) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
@@ -1144,10 +1154,14 @@ impl AsyncSource for ZenohSrc {
                     Ok(event) => event,
                     Err(_) => {
                         // The stream timeout is the verdict; the heartbeat is
-                        // not. When both are set, whichever the elapsed
-                        // deadline belonged to decides.
-                        if self.stream_timeout == Some(d) {
-                            tracing::warn!("{}: no sample for {d:?}, ending the stream", self.name);
+                        // not. When both are due, the verdict wins.
+                        if let Some(limit) = self.stream_timeout
+                            && stream_left == Some(d)
+                        {
+                            tracing::warn!(
+                                "{}: no sample for {limit:?}, ending the stream",
+                                self.name
+                            );
                             return Ok(ProduceResult::Eos);
                         }
                         return self.heartbeat(ctx);
@@ -1157,7 +1171,10 @@ impl AsyncSource for ZenohSrc {
             };
 
             let sample = match event {
-                WireEvent::Sample(sample) => sample,
+                WireEvent::Sample(sample) => {
+                    self.last_sample = Some(Instant::now());
+                    sample
+                }
                 WireEvent::Closed => return Ok(ProduceResult::Eos),
                 WireEvent::EndRequested => {
                     tracing::info!("{}: ending on request", self.name);
