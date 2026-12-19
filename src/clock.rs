@@ -245,13 +245,27 @@ impl Clock for SystemClock {
 /// and pick up without a burst of late frames.
 pub struct PausableClock {
     inner: Arc<dyn Clock>,
-    /// Inner-clock time at which the freeze began; `u64::MAX` while running.
-    paused_at: AtomicU64,
+    /// One lock for all of it (#537): as separate atomics, a reading that
+    /// fell inside a `resume` could take the frozen time with the grown
+    /// offset (time from before the pause), and two resumes both folded the
+    /// paused span in. `now` took a lock already, for `detached`.
+    ///
+    /// The inner clock is read under this lock, so its `now` must not wait,
+    /// nor take a lock that is held around a reading of this clock. Every
+    /// clock in the tree is atomics (`SystemClock`, the `AudioClock` the
+    /// audio sinks provide).
+    state: std::sync::Mutex<PauseState>,
+}
+
+#[derive(Debug, Default)]
+struct PauseState {
+    /// Inner-clock time at which the freeze began.
+    paused_at: Option<ClockTime>,
     /// Total time spent paused so far, subtracted from the inner clock.
-    offset: AtomicU64,
+    offset: ClockTime,
     /// Set when the pipeline is winding down: `(wall instant, reading)` at
-    /// the moment it detached. See [`detach`](Self::detach).
-    detached: std::sync::Mutex<Option<(std::time::Instant, ClockTime)>>,
+    /// the moment it detached. See [`detach`](PausableClock::detach).
+    detached: Option<(std::time::Instant, ClockTime)>,
 }
 
 impl PausableClock {
@@ -259,39 +273,54 @@ impl PausableClock {
     pub fn new(inner: Arc<dyn Clock>) -> Self {
         Self {
             inner,
-            paused_at: AtomicU64::new(u64::MAX),
-            offset: AtomicU64::new(0),
-            detached: std::sync::Mutex::new(None),
+            state: std::sync::Mutex::new(PauseState::default()),
         }
     }
 
-    /// Freeze the clock at the current instant. Idempotent.
+    fn state(&self) -> std::sync::MutexGuard<'_, PauseState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Freeze the clock at the current instant. Idempotent: a second pause
+    /// keeps the first freeze point.
+    ///
+    /// An inner clock with no reading yet (`NONE`) has no instant to freeze
+    /// at, and the pause does nothing: frozen at `NONE`, the resume folded
+    /// `NONE` into the offset and the clock read `NONE` for good.
     pub fn pause(&self) {
-        let now = self.inner.now().nanos();
-        // CAS from "running": a second pause() keeps the first freeze point.
-        let _ = self
-            .paused_at
-            .compare_exchange(u64::MAX, now, Ordering::AcqRel, Ordering::Acquire);
+        let mut state = self.state();
+        if state.paused_at.is_none() {
+            let now = self.inner.now();
+            if now.is_some() {
+                state.paused_at = Some(now);
+            }
+        }
     }
 
     /// Resume a frozen clock, folding the paused span into the offset so
     /// observed time continues gap-free. Idempotent.
+    ///
+    /// An inner clock with no reading at the resume folds nothing in: the
+    /// clock goes on from the inner clock's next reading, a jump forward by
+    /// the paused span rather than `NONE` for good. The inner clock is read
+    /// before the pause is cleared, so a panic there leaves it paused.
     pub fn resume(&self) {
-        let paused_at = self.paused_at.load(Ordering::Acquire);
-        if paused_at == u64::MAX {
+        let mut state = self.state();
+        let Some(paused_at) = state.paused_at else {
             return;
+        };
+        let now = self.inner.now();
+        state.paused_at = None;
+        if now.is_some() {
+            state.offset = state.offset.saturating_add(now.saturating_sub(paused_at));
         }
-        let paused_for = self.inner.now().nanos().saturating_sub(paused_at);
-        // Grow the offset *before* releasing the freeze: a reader between the
-        // two sees the frozen time with the new offset, which equals the
-        // resume instant — never a backwards jump.
-        self.offset.fetch_add(paused_for, Ordering::AcqRel);
-        self.paused_at.store(u64::MAX, Ordering::Release);
     }
 
     /// Whether the clock is currently frozen.
     pub fn is_paused(&self) -> bool {
-        self.paused_at.load(Ordering::Acquire) != u64::MAX
+        self.state().paused_at.is_some()
     }
 
     /// The pipeline is winding down: run at wall rate from here, whatever the
@@ -316,34 +345,30 @@ impl PausableClock {
     /// wall-rate reading and whatever the inner clock still reports, so a
     /// device that keeps playing out its buffer still wins.
     pub fn detach(&self) {
-        let now = self.now();
-        let mut guard = self
-            .detached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get_or_insert((std::time::Instant::now(), now));
+        let mut state = self.state();
+        if state.detached.is_none() {
+            let now = self.reading(&state);
+            state.detached = Some((std::time::Instant::now(), now));
+        }
+    }
+
+    /// The time `state` says it is. The inner clock is read under the
+    /// lock: read before it, a `resume` in between would subtract a paused
+    /// span longer than the time it read had seen.
+    fn reading(&self, state: &PauseState) -> ClockTime {
+        let raw = state.paused_at.unwrap_or_else(|| self.inner.now());
+        let reading = raw.saturating_sub(state.offset);
+        match state.detached {
+            Some((at, base)) => reading
+                .max(base.saturating_add(ClockTime::from_nanos(at.elapsed().as_nanos() as u64))),
+            None => reading,
+        }
     }
 }
 
 impl Clock for PausableClock {
     fn now(&self) -> ClockTime {
-        let paused_at = self.paused_at.load(Ordering::Acquire);
-        let raw = if paused_at == u64::MAX {
-            self.inner.now()
-        } else {
-            ClockTime::from_nanos(paused_at)
-        };
-        let reading =
-            raw.saturating_sub(ClockTime::from_nanos(self.offset.load(Ordering::Acquire)));
-        match *self
-            .detached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            Some((at, base)) => reading
-                .max(base.saturating_add(ClockTime::from_nanos(at.elapsed().as_nanos() as u64))),
-            None => reading,
-        }
+        self.reading(&self.state())
     }
 
     fn flags(&self) -> ClockFlags {
@@ -1011,6 +1036,68 @@ mod tests {
         fn now(&self) -> ClockTime {
             ClockTime::from_nanos(self.0.load(Ordering::Acquire))
         }
+    }
+
+    /// A clock that takes its time answering, as one that asks a device
+    /// does: long enough for two threads to be inside `resume` together.
+    struct SlowClock(AtomicU64);
+
+    impl Clock for SlowClock {
+        fn now(&self) -> ClockTime {
+            std::thread::sleep(Duration::from_millis(20));
+            ClockTime::from_nanos(self.0.load(Ordering::Acquire))
+        }
+    }
+
+    /// Two resumes fold the paused span in once (#537). A user's resume
+    /// against `Shutdown::begin`'s un-pause both added it, and the clock
+    /// stayed behind by the pause for good.
+    #[test]
+    fn two_resumes_at_once_fold_the_pause_in_once() {
+        let inner = Arc::new(SlowClock(AtomicU64::new(100)));
+        let clock = Arc::new(PausableClock::new(inner.clone()));
+        clock.pause();
+        inner.0.store(300, Ordering::Release);
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let resumes: Vec<_> = (0..2)
+            .map(|_| {
+                let (clock, start) = (clock.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    clock.resume();
+                })
+            })
+            .collect();
+        for resume in resumes {
+            resume.join().unwrap();
+        }
+        assert_eq!(
+            clock.now(),
+            ClockTime::from_nanos(100),
+            "the clock continues where it was paused"
+        );
+    }
+
+    /// An inner clock with no reading leaves the offset alone (#537, before
+    /// review): a pause frozen at `NONE` folded `NONE` into the offset at
+    /// the resume, and the clock read `NONE` from then on.
+    #[test]
+    fn an_inner_clock_without_a_reading_does_not_stop_this_one_for_good() {
+        let none = ClockTime::NONE.nanos();
+        let (inner, clock) = manual(none);
+        clock.pause();
+        assert!(!clock.is_paused(), "nothing to freeze at");
+        inner.0.store(500, Ordering::Release);
+        clock.resume();
+        assert_eq!(clock.now(), ClockTime::from_nanos(500));
+
+        // A resume that finds no reading folds nothing in.
+        clock.pause();
+        inner.0.store(none, Ordering::Release);
+        clock.resume();
+        assert!(!clock.is_paused());
+        inner.0.store(800, Ordering::Release);
+        assert_eq!(clock.now(), ClockTime::from_nanos(800));
     }
 
     fn manual(start: u64) -> (Arc<ManualClock>, PausableClock) {

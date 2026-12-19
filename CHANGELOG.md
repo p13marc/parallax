@@ -294,6 +294,21 @@ from its SPS (the new `parallax_core::codec::h264::sps_picture_size`), which
 is where an MPEG-TS stream states it. A stream with neither is an error.
 Both elements now begin the file at a keyframe even when given codec data.
 
+### Fixed: `PausableClock` neither goes back during a resume nor counts a pause twice (#537)
+
+`PausableClock` kept its freeze point and its offset in two atomics. A
+reading that fell inside `resume()` could take the frozen time with the
+already-grown offset, a time from before the pause. Two resumes at once (a
+user's resume against shutdown's un-pause) both added the paused span, and
+the clock stayed behind by it for good. The state is one mutex now, the one
+`now()` already took for its detached reading, and the inner clock is read
+under it.
+
+A pause while the inner clock has no reading (`NONE`) now does nothing, as
+it did before #537. Frozen at `NONE`, the resume folded `NONE` into the
+offset, and the clock read `NONE` from then on. A resume that finds no
+reading folds nothing in.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of
