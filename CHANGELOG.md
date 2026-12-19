@@ -184,6 +184,26 @@ stream timeout now runs from the last sample, across heartbeats.
   directives a reload adds (`_HLS_msn`, `_HLS_part`, `_HLS_skip`) are
   stripped now.
 
+### Fixed: four value faults in the core (#581, #583, #585, #586)
+
+- An SRT timestamp with a long fraction, padded with leading zeros so it
+  still parsed as a number, panicked the parser: ten to the power of the
+  extra digits overflowed from 23 digits (a panic in a debug build), and
+  from 67 it wrapped to zero in a release build, which then divided by it.
+  The first three digits are the milliseconds now, whatever follows them
+  (#581).
+- Two `FormatCaps::Text` caps never intersected, one codec on both sides
+  included (#583).
+- `Framerate` compared equal field by field but was ordered by value, so
+  `30/1` and `60/2` were ordered `Equal` yet not `==`, and two sources
+  stating one rate two ways failed to negotiate. Equality, ordering and the
+  hash are all by value now. A zero denominator is no rate, and sorts after
+  every rate (#585).
+- `ClockTime::from_micros`/`from_millis`/`from_secs`/`from_secs_nanos`
+  saturated to `u64::MAX`, which is `NONE` ("unset"), and
+  `From<Duration>` cut the nanoseconds to 64 bits, so `Duration::MAX`
+  became an arbitrary time. All of them stop at `ClockTime::MAX` (#586).
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

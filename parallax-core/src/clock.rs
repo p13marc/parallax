@@ -50,28 +50,37 @@ impl ClockTime {
         Self(ns)
     }
 
-    /// Create from microseconds.
+    /// Nanoseconds past the representable range stop at [`MAX`](Self::MAX),
+    /// as `saturating_add` does: `u64::MAX` is [`NONE`](Self::NONE), "unset",
+    /// and a time too large to hold is still a time (#586).
+    #[inline]
+    const fn clamped(ns: u64) -> Self {
+        if ns == u64::MAX { Self::MAX } else { Self(ns) }
+    }
+
+    /// Create from microseconds. Past the range, [`MAX`](Self::MAX).
     #[inline]
     pub const fn from_micros(us: u64) -> Self {
-        Self(us.saturating_mul(1_000))
+        Self::clamped(us.saturating_mul(1_000))
     }
 
-    /// Create from milliseconds.
+    /// Create from milliseconds. Past the range, [`MAX`](Self::MAX).
     #[inline]
     pub const fn from_millis(ms: u64) -> Self {
-        Self(ms.saturating_mul(1_000_000))
+        Self::clamped(ms.saturating_mul(1_000_000))
     }
 
-    /// Create from seconds.
+    /// Create from seconds. Past the range, [`MAX`](Self::MAX).
     #[inline]
     pub const fn from_secs(s: u64) -> Self {
-        Self(s.saturating_mul(1_000_000_000))
+        Self::clamped(s.saturating_mul(1_000_000_000))
     }
 
-    /// Create from seconds and nanoseconds.
+    /// Create from seconds and nanoseconds. Past the range,
+    /// [`MAX`](Self::MAX).
     #[inline]
     pub const fn from_secs_nanos(secs: u64, nanos: u32) -> Self {
-        Self(
+        Self::clamped(
             secs.saturating_mul(1_000_000_000)
                 .saturating_add(nanos as u64),
         )
@@ -238,10 +247,13 @@ impl std::ops::SubAssign for ClockTime {
     }
 }
 
+/// A `Duration` past what a `ClockTime` holds (some 584 years, and
+/// `Duration::MAX` as "forever") is [`ClockTime::MAX`], not its nanoseconds
+/// cut to 64 bits (#586).
 impl From<Duration> for ClockTime {
     #[inline]
     fn from(d: Duration) -> Self {
-        Self(d.as_nanos() as u64)
+        u64::try_from(d.as_nanos()).map_or(Self::MAX, Self::clamped)
     }
 }
 
@@ -265,5 +277,36 @@ impl std::fmt::Display for ClockTime {
             let ms = (self.0 / 1_000_000) % 1000;
             write!(f, "{}.{:03}s", secs, ms)
         }
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    /// Past the range is `MAX`, never `NONE` (#586): the constructors
+    /// saturated to `u64::MAX`, which is "unset", and `From<Duration>` cut
+    /// the nanoseconds to 64 bits.
+    #[test]
+    fn a_time_past_the_range_is_max_not_none() {
+        assert_eq!(ClockTime::from_secs(u64::MAX), ClockTime::MAX);
+        assert_eq!(ClockTime::from_millis(u64::MAX), ClockTime::MAX);
+        assert_eq!(ClockTime::from_micros(u64::MAX), ClockTime::MAX);
+        assert_eq!(ClockTime::from_secs_nanos(u64::MAX, 0), ClockTime::MAX);
+        // Exactly u64::MAX nanoseconds, without overflowing on the way.
+        assert_eq!(
+            ClockTime::from_secs_nanos(18_446_744_073, 709_551_615),
+            ClockTime::MAX
+        );
+        assert_eq!(ClockTime::from(Duration::MAX), ClockTime::MAX);
+        assert_eq!(
+            ClockTime::from(Duration::from_secs(1 << 40)),
+            ClockTime::MAX,
+            "34,000 years"
+        );
+        assert_eq!(
+            ClockTime::from(Duration::from_secs(2)),
+            ClockTime::from_secs(2)
+        );
     }
 }

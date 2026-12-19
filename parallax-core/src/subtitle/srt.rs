@@ -86,15 +86,18 @@ fn parse_stamp(stamp: &str) -> Option<ClockTime> {
         Some((clock, fraction)) => (clock, fraction),
         None => (stamp, "0"),
     };
-    // Milliseconds, but tolerate two or four digits rather than refusing.
-    let millis: u64 = fraction.parse().ok()?;
-    let millis = match fraction.len() {
-        0 => 0,
-        1 => millis * 100,
-        2 => millis * 10,
-        3 => millis,
-        _ => millis / 10u64.pow(fraction.len() as u32 - 3),
-    };
+    // Milliseconds, but tolerate fewer or more digits rather than refusing:
+    // the first three are the milliseconds, whatever follows them is finer
+    // than a cue is timed (#581: dividing by ten to the power of the extra
+    // digits overflowed, and a long enough fraction divided by zero).
+    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0u64, |ms, digit| ms * 10 + u64::from(digit - b'0'));
 
     let mut seconds = 0u64;
     for part in clock.split(':') {
@@ -107,6 +110,37 @@ fn parse_stamp(stamp: &str) -> Option<ClockTime> {
             .checked_mul(1_000_000_000)?
             .checked_add(millis * 1_000_000)?,
     ))
+}
+
+#[cfg(test)]
+mod fraction_tests {
+    use super::*;
+
+    /// A fraction of any length reads as its first three digits (#581). With
+    /// leading zeros, so that it still parsed as a `u64`, one of 23 digits
+    /// overflowed `10u64.pow` (a panic in a debug build), and in a release
+    /// build one of 67 wrapped the power to zero and divided by it.
+    #[test]
+    fn a_long_fraction_is_read_to_the_millisecond() {
+        let long = format!("00:00:01,{}", "0".repeat(66) + "1");
+        assert_eq!(parse_stamp(&long), Some(ClockTime::from_secs(1)));
+        let digits = format!("00:00:01,{}", "9".repeat(30));
+        assert_eq!(parse_stamp(&digits), Some(ClockTime::from_millis(1_999)));
+        assert_eq!(
+            parse_stamp("00:00:01,5"),
+            Some(ClockTime::from_millis(1_500))
+        );
+        assert_eq!(
+            parse_stamp("00:00:01,05"),
+            Some(ClockTime::from_millis(1_050))
+        );
+        assert_eq!(
+            parse_stamp("00:00:01,1234"),
+            Some(ClockTime::from_millis(1_123))
+        );
+        assert_eq!(parse_stamp("00:00:01,"), None);
+        assert_eq!(parse_stamp("00:00:01,1x"), None);
+    }
 }
 
 #[cfg(test)]

@@ -1315,7 +1315,11 @@ impl CodedVideoFormat {
 ///
 /// Using a fraction allows exact representation of common framerates
 /// like 29.97 fps (30000/1001) and 23.976 fps (24000/1001).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// Compared, ordered and hashed by value (#585): `30/1 == 60/2`. A zero
+/// denominator is no rate: `x/0` sorts after every rate, and `0/0` after
+/// that.
+#[derive(Clone, Copy, Debug)]
 pub struct Framerate {
     /// Numerator (frames).
     pub num: u32,
@@ -1364,6 +1368,36 @@ impl Default for Framerate {
     }
 }
 
+impl Framerate {
+    /// The fraction in lowest terms: what the comparisons and the hash read,
+    /// so that the rates they call equal hash alike. `x/0` is `1/0`, `0/0`
+    /// stays.
+    fn reduced(self) -> (u32, u32) {
+        if self.den == 0 {
+            return (self.num.min(1), 0);
+        }
+        let (mut a, mut b) = (self.num, self.den);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        (self.num / a, self.den / a)
+    }
+}
+
+impl PartialEq for Framerate {
+    fn eq(&self, other: &Self) -> bool {
+        self.reduced() == other.reduced()
+    }
+}
+
+impl Eq for Framerate {}
+
+impl std::hash::Hash for Framerate {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.reduced().hash(state);
+    }
+}
+
 impl PartialOrd for Framerate {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
@@ -1372,10 +1406,19 @@ impl PartialOrd for Framerate {
 
 impl Ord for Framerate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Compare as fractions: a/b vs c/d => a*d vs c*b
-        let lhs = (self.num as u64) * (other.den as u64);
-        let rhs = (other.num as u64) * (self.den as u64);
-        lhs.cmp(&rhs)
+        // No rate (a zero denominator) after every rate: cross-multiplying
+        // would call `0/0` equal to all of them.
+        match (self.den, other.den) {
+            (0, 0) => other.num.min(1).cmp(&self.num.min(1)),
+            (0, _) => std::cmp::Ordering::Greater,
+            (_, 0) => std::cmp::Ordering::Less,
+            // Compare as fractions: a/b vs c/d => a*d vs c*b
+            _ => {
+                let lhs = (self.num as u64) * (other.den as u64);
+                let rhs = (other.num as u64) * (self.den as u64);
+                lhs.cmp(&rhs)
+            }
+        }
     }
 }
 
@@ -2192,6 +2235,8 @@ impl FormatCaps {
             (Self::AudioRaw(a), Self::AudioRaw(b)) => Some(Self::AudioRaw(a.intersect(b)?)),
             (Self::Audio(a), Self::Audio(b)) if a == b => Some(Self::Audio(*a)),
             (Self::Rtp(a), Self::Rtp(b)) if a == b => Some(Self::Rtp(*a)),
+            // #583: there was no arm, so two `Text` caps never met.
+            (Self::Text(a), Self::Text(b)) if a == b => Some(Self::Text(*a)),
             (Self::MpegTs, Self::MpegTs) => Some(Self::MpegTs),
             (Self::Bytes, Self::Bytes) => Some(Self::Bytes),
             (Self::Bytes, other) | (other, Self::Bytes) => Some(other.clone()),
@@ -3041,6 +3086,49 @@ impl From<RtpFormat> for MediaFormat {
 impl From<MediaFormat> for Caps {
     fn from(f: MediaFormat) -> Self {
         Self::new(f)
+    }
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// One rate stated two ways is one rate (#585). `Ord` already said so
+    /// and `==` did not, so two sources stating 30 fps as `30/1` and `60/2`
+    /// failed to negotiate.
+    #[test]
+    fn one_rate_stated_two_ways_is_one_rate() {
+        let (a, b) = (Framerate::new(30, 1), Framerate::new(60, 2));
+        assert_eq!(a, b);
+        assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
+        assert_eq!(HashSet::from([a, b]).len(), 1);
+        assert!(
+            CapsValue::Fixed(a)
+                .intersect(&CapsValue::Fixed(b))
+                .is_some()
+        );
+        assert_ne!(a, Framerate::new(30_000, 1_001));
+        assert!(Framerate::new(30_000, 1_001) < a);
+
+        // No rate after every rate; `0/0` after `x/0`; transitive.
+        let (inf, nan, zero) = (
+            Framerate::new(5, 0),
+            Framerate::new(0, 0),
+            Framerate::new(0, 7),
+        );
+        assert!(a < inf && inf < nan && zero < a);
+        assert_eq!(inf, Framerate::new(9, 0));
+        assert_ne!(nan, zero);
+        assert_ne!(nan, a);
+    }
+
+    /// Two `Text` caps of one codec meet (#583); there was no arm for them.
+    #[test]
+    fn text_caps_of_one_codec_intersect() {
+        let utf8 = FormatCaps::Text(TextCodec::Utf8);
+        assert_eq!(utf8.intersect(&utf8), Some(utf8.clone()));
+        assert_eq!(utf8.intersect(&FormatCaps::Text(TextCodec::Ass)), None);
     }
 }
 
