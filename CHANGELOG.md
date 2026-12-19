@@ -31,6 +31,29 @@ cue-less file does.
 counted. That made `backpressure_tests::monitored_link_reports_busy_then_ready`
 flaky in CI. The event is now counted before the signal is published.
 
+### Fixed: a hostile fragment can no longer make the fMP4 demuxer stage unbounded memory (#548)
+
+`FMp4Demux` copied every sample a fragment listed out of the fragment's
+`mdat`, with nothing to bound the bytes. A run may list half a million
+samples, and each run states its own data offset, so every sample could name
+the whole `mdat` again. One fragment from a server staged the `mdat` once per
+sample. A fragment's samples together may now take at most what its `mdat`
+holds, counted as they lie in it. Samples past that, and empty samples, are
+counted as bad and dropped.
+The parameter sets put in front of entry points get a budget of the same
+size, except that each track's first entry point in a fragment always
+carries them: a tiny keyframe with large sets is legal, and nothing before
+it may have delivered them. A real fragment never meets either limit.
+Staged samples wait while there is no room downstream, and fragments that
+arrived meanwhile staged on top of them without limit. Past 64 MiB staged, a
+new fragment is now dropped (`FMp4DemuxStats::dropped_fragments`), and each
+pad's next unit is flagged discontinuous, so the decoder takes up the
+stream at the next keyframe.
+
+**Breaking:** `FMp4DemuxStats` (`parallax-pipeline-media`, re-exported by the
+engine) has a new public field, `dropped_fragments`. A struct literal must
+name it, or end in `..Default::default()`.
+
 ### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
 A buffer released in any process goes back to its arena through a ring of

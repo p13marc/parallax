@@ -86,6 +86,16 @@ const DEFAULT_FTYP: [u8; 16] = *b"\0\0\0\x10ftypisom\0\0\0\0";
 /// fragment — a run can state four billion samples in twelve bytes.
 const MAX_FRAGMENT_SAMPLES: usize = 1 << 19;
 
+/// The most staged bytes a new fragment is added to. Staged samples wait
+/// while the store has no room, and each fragment that arrives meanwhile
+/// stages on top (#548): with no limit, a stall downstream grew the staging
+/// for as long as the stream came in. Past this a fragment is dropped and
+/// the next one is flagged discontinuous, so the decoder takes up the stream
+/// at the next keyframe. Five fragments of two seconds of 4K at 50 Mbit/s.
+/// The check comes before a fragment is staged, so the most ever staged is
+/// this plus one fragment.
+const MAX_STAGED: usize = 64 << 20;
+
 /// `sample_is_non_sync_sample`, in a sample's flags (ISO 14496-12 §8.8.3.1).
 const NON_SYNC: u32 = 0x0001_0000;
 
@@ -477,8 +487,13 @@ pub struct FMp4DemuxStats {
     /// Samples emitted on the audio pad.
     pub audio_samples: u64,
     /// Samples a fragment listed that could not be emitted: outside its
-    /// `mdat`, or not what its track's configuration says it is.
+    /// `mdat`, empty, past what the `mdat` holds once the samples before
+    /// them are counted, not what its track's configuration says it is, or
+    /// in a fragment that was dropped.
     pub bad_samples: u64,
+    /// Fragments dropped whole: they arrived while 64 MiB was already staged
+    /// and waiting for room downstream.
+    pub dropped_fragments: u64,
 }
 
 /// A fed parser for fragmented MP4. See the module docs.
@@ -507,6 +522,8 @@ pub struct FMp4Parser<S: UnitStore = VecStore> {
     next_decode: HashMap<u32, u64>,
     /// One call's samples, back to back, and where each is.
     staging: Vec<u8>,
+    /// [`MAX_STAGED`], lowered by tests.
+    max_staged: usize,
     staged: Vec<Staged>,
     store: S,
     /// The next sample out on each pad starts a timeline.
@@ -543,6 +560,7 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
             timed: Vec::new(),
             next_decode: HashMap::new(),
             staging: Vec::new(),
+            max_staged: MAX_STAGED,
             staged: Vec::new(),
             store: S::default(),
             discont: [false; 2],
@@ -787,6 +805,23 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
     /// Copy a fragment's samples out of its `mdat`, interleaved by decode
     /// time across its tracks.
     fn stage(&mut self, samples: &[SampleRef], mdat_start: u64, mdat: &[u8]) {
+        if self.staging.len() >= self.max_staged {
+            self.stats.bad_samples += samples.len() as u64;
+            self.stats.dropped_fragments += 1;
+            // What follows does not continue what went out: each pad's next
+            // unit says so. The timeline goes on (`next_decode` advanced as
+            // the `moof` was read), so nothing re-anchors.
+            self.discont = [true; 2];
+            if self.stats.dropped_fragments.is_power_of_two() {
+                tracing::warn!(
+                    "fmp4demux: {} MiB staged and no room downstream — a fragment dropped \
+                     ({} so far)",
+                    self.staging.len() >> 20,
+                    self.stats.dropped_fragments
+                );
+            }
+            return;
+        }
         let Self {
             init,
             staging,
@@ -825,6 +860,32 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
         // and allocates to say it.
         timed.sort_unstable_by_key(|&(decode, listed, ..)| (decode, listed));
 
+        // What one fragment may stage (#548). Its samples together hold at
+        // most its `mdat`: a run may list half a million samples, and each
+        // may name the whole `mdat` again, so without this one fragment off
+        // the network staged its `mdat` once per sample. Samples that do
+        // not overlap can never add up to more, so a real fragment never
+        // meets the limit. The bytes are counted as they lie in the `mdat`:
+        // Annex-B start codes make a sample with one- or two-byte NAL lengths
+        // larger once staged (2.5 times at most), and charging that would
+        // refuse the end of a real fragment. Samples may overlap within the
+        // budget; overlap itself is not looked for. The parameter sets put
+        // in front of entry points may add as much again: a stream of tiny
+        // keyframes is legal, a copy of the sets per byte of `mdat` is not.
+        let mut data_left = mdat.len();
+        let mut sets_left = mdat.len();
+        // Each track's first entry point in the fragment carries the sets
+        // whatever the budget: nothing before it may have (the first
+        // fragment, or the first after a seek), and a tiny keyframe with
+        // large sets is legal. The budget charges the ones after it.
+        let mut entered: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
+        let refuse = |stats: &mut FMp4DemuxStats, why: &str| {
+            stats.bad_samples += 1;
+            if stats.bad_samples.is_power_of_two() {
+                tracing::warn!("fmp4demux: a sample {why} ({} so far)", stats.bad_samples);
+            }
+        };
+
         for &(_, _, pad, times, timescale, sample) in timed.iter() {
             let data = sample
                 .offset
@@ -832,28 +893,43 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
                 .and_then(|at| usize::try_from(at).ok())
                 .and_then(|at| mdat.get(at..)?.get(..sample.size as usize));
             let Some(data) = data else {
-                stats.bad_samples += 1;
-                if stats.bad_samples.is_power_of_two() {
-                    tracing::warn!(
-                        "fmp4demux: a sample lies outside its fragment's data ({} so far)",
-                        stats.bad_samples
-                    );
-                }
+                refuse(stats, "lies outside its fragment's data");
                 continue;
             };
+            if data.is_empty() {
+                // Nothing to decode, and a unit's worth of metadata (and
+                // parameter sets) to stage for it.
+                refuse(stats, "is empty");
+                continue;
+            }
+            if data.len() > data_left {
+                refuse(stats, "takes its fragment past the data it holds");
+                continue;
+            }
 
             let start = staging.len();
             if let Some(config) = init.tracks.nal_config(sample.track) {
                 // Length-prefixed NAL units, parameter sets out of band:
                 // Annex-B, with the sets in front of every entry point.
                 let Ok(len) = annexb::annex_b_len(data, config.length_size) else {
-                    stats.bad_samples += 1;
+                    refuse(stats, "is not length-prefixed NAL units");
                     continue;
                 };
+                // The sets this entry point carries, recorded only once the
+                // sample is staged: a refused one neither enters its track
+                // nor spends the budget.
+                let mut granted = None;
                 if sample.sync {
-                    for nal in &config.params {
-                        staging.extend_from_slice(&[0, 0, 0, 1]);
-                        staging.extend_from_slice(nal);
+                    let sets: usize = config.params.iter().map(|nal| 4 + nal.len()).sum();
+                    let first = !entered.contains(&sample.track);
+                    // Past the budget a later entry point goes without: the
+                    // decoder has the sets from the track's first.
+                    if first || sets <= sets_left {
+                        granted = Some((first, sets));
+                        for nal in &config.params {
+                            staging.extend_from_slice(&[0, 0, 0, 1]);
+                            staging.extend_from_slice(nal);
+                        }
                     }
                 }
                 let at = staging.len();
@@ -862,12 +938,20 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
                     .is_err()
                 {
                     staging.truncate(start);
-                    stats.bad_samples += 1;
+                    refuse(stats, "is not length-prefixed NAL units");
                     continue;
+                }
+                if let Some((first, sets)) = granted {
+                    if first {
+                        entered.push(sample.track);
+                    }
+                    sets_left = sets_left.saturating_sub(sets);
                 }
             } else {
                 staging.extend_from_slice(data);
             }
+            // Charged once staged: a sample refused on the way spends none.
+            data_left -= data.len();
 
             let mut metadata = init.tracks.sample_metadata(
                 sample.track,
@@ -1398,6 +1482,159 @@ mod tests {
         assert!(demux.push_all(&huge).unwrap().is_empty());
         let out = demux.push_all(H264[1]).unwrap();
         assert_eq!(on_pad(&out, VIDEO).len(), 25);
+    }
+
+    /// A fragment stages at most what its `mdat` holds (#548). Here a
+    /// thousand runs each place one sample over the whole `mdat`: every run
+    /// may state its own data offset, so nothing in a fragment stops its
+    /// samples overlapping. Each used to be staged in full, the `mdat` once
+    /// per sample, and a fragment may list half a million. The first is
+    /// read and the rest are refused. An empty sample is refused as well:
+    /// nothing to decode, and a unit's metadata to stage for it.
+    #[test]
+    fn a_fragment_stages_no_more_than_its_mdat_holds() {
+        const RUNS: usize = 1_000;
+        const PAYLOAD: usize = 4_096;
+        let mut demux = FMp4Demux::new();
+        feed(&mut demux, &H264[..1], usize::MAX);
+        let track = demux.init.as_ref().unwrap().video.unwrap();
+
+        // tfhd: default duration and size; the size is the whole mdat.
+        let tfhd = |size: u32| {
+            [
+                &[0, 0, 0, 0x18][..],
+                &track.to_be_bytes(),
+                &512u32.to_be_bytes(),
+                &size.to_be_bytes(),
+            ]
+            .concat()
+        };
+        let fragment = |size: u32| {
+            // Every run: one sample, at a data offset filled in below.
+            let trun = |offset: u32| {
+                [
+                    &[0, 0, 0, 1][..],
+                    &1u32.to_be_bytes(),
+                    &offset.to_be_bytes(),
+                ]
+                .concat()
+            };
+            let traf = |offset: u32| {
+                let mut traf = boxed(b"tfhd", &tfhd(size));
+                let mut tfdt = vec![1, 0, 0, 0];
+                tfdt.extend_from_slice(&0u64.to_be_bytes());
+                traf.extend(boxed(b"tfdt", &tfdt));
+                for _ in 0..RUNS {
+                    traf.extend(boxed(b"trun", &trun(offset)));
+                }
+                boxed(b"moof", &boxed(b"traf", &traf))
+            };
+            // The offset is from the moof's start to the mdat's payload.
+            let offset = (traf(0).len() + 8) as u32;
+            // One NAL unit filling the mdat: a length, then that many bytes.
+            let mut payload = ((PAYLOAD - 4) as u32).to_be_bytes().to_vec();
+            payload.resize(PAYLOAD, 0x41);
+            let mut out = traf(offset);
+            out.extend(boxed(b"mdat", &payload));
+            out
+        };
+
+        let out = demux.push_all(&fragment(PAYLOAD as u32)).unwrap();
+        let staged: usize = out.iter().map(|(_, unit)| unit.len()).sum();
+        assert_eq!(out.len(), 1, "one sample read, {staged} bytes staged");
+        assert!(staged <= 2 * PAYLOAD, "{staged} bytes staged");
+        assert_eq!(demux.stats().bad_samples, (RUNS - 1) as u64);
+
+        let before = demux.stats().bad_samples;
+        assert!(demux.push_all(&fragment(0)).unwrap().is_empty());
+        assert_eq!(
+            demux.stats().bad_samples - before,
+            RUNS as u64,
+            "empty samples"
+        );
+    }
+
+    /// A fragment's first keyframe carries the parameter sets even when they
+    /// are larger than its `mdat` (#548, review 1004): nothing before it may
+    /// have delivered them, as after a seek. The budget charges only the
+    /// entry points after it.
+    #[test]
+    fn a_tiny_first_keyframe_keeps_its_parameter_sets() {
+        let mut demux = FMp4Demux::new();
+        feed(&mut demux, &H264[..1], usize::MAX);
+        let track = demux.init.as_ref().unwrap().video.unwrap();
+        // One IDR NAL of four bytes, length-prefixed: eight bytes of mdat.
+        let payload = [0, 0, 0, 4, 0x65, 0x88, 0x80, 0x00];
+        // tfhd: default duration, size and flags (0: a sync sample).
+        let tfhd = [
+            &[0, 0, 0, 0x38][..],
+            &track.to_be_bytes(),
+            &512u32.to_be_bytes(),
+            &(payload.len() as u32).to_be_bytes(),
+            &0u32.to_be_bytes(),
+        ]
+        .concat();
+        let traf = |offset: u32| {
+            let mut traf = boxed(b"tfhd", &tfhd);
+            let mut tfdt = vec![1, 0, 0, 0];
+            tfdt.extend_from_slice(&0u64.to_be_bytes());
+            traf.extend(boxed(b"tfdt", &tfdt));
+            let trun = [
+                &[0, 0, 0, 1][..],
+                &1u32.to_be_bytes(),
+                &offset.to_be_bytes(),
+            ]
+            .concat();
+            traf.extend(boxed(b"trun", &trun));
+            boxed(b"moof", &boxed(b"traf", &traf))
+        };
+        let offset = (traf(0).len() + 8) as u32;
+        let mut fragment = traf(offset);
+        fragment.extend(boxed(b"mdat", &payload));
+
+        let out = demux.push_all(&fragment).unwrap();
+        assert_eq!(out.len(), 1);
+        let unit = out[0].1.as_bytes();
+        let sets: usize = {
+            let init = demux.init.as_ref().unwrap();
+            let config = init.tracks.nal_config(track).unwrap();
+            assert!(
+                config.params.iter().map(|nal| 4 + nal.len()).sum::<usize>() > payload.len(),
+                "the sets are larger than the mdat"
+            );
+            config.params.iter().map(|nal| 4 + nal.len()).sum()
+        };
+        assert_eq!(unit.len(), sets + 8, "the sets, then the IDR");
+        assert_eq!(&unit[sets..], &[0, 0, 0, 1, 0x65, 0x88, 0x80, 0x00]);
+    }
+
+    /// What waits for room is bounded across fragments (#548, review 1005):
+    /// a fragment that arrives while the limit's worth is staged is dropped,
+    /// and what was staged before it leaves whole once there is room.
+    #[test]
+    fn a_stall_downstream_stages_no_more_than_the_limit() {
+        use crate::output::testing::Moody;
+
+        let mut parser = FMp4Parser::<Moody>::new();
+        parser.store_mut().refuse = Some(false);
+        parser.push(H264[0]).unwrap();
+        parser.push(H264[1]).unwrap();
+        let staged = parser.staged();
+        assert!(staged > 0);
+        assert!(parser.take(|_, _| {}).unwrap().is_none(), "no room");
+
+        parser.max_staged = parser.staging.len();
+        let bytes = parser.staging.len();
+        parser.push(H264[2]).unwrap();
+        assert_eq!(parser.staged(), staged, "the next fragment is dropped");
+        assert_eq!(parser.staging.len(), bytes);
+        assert_eq!(parser.stats().dropped_fragments, 1);
+        assert_eq!(parser.discont, [true; 2], "what follows says so");
+
+        parser.store_mut().refuse = None;
+        let mut got = 0;
+        assert!(parser.take(|_, _| got += 1).unwrap().is_some());
+        assert_eq!(got, staged, "what was staged before leaves whole");
     }
 
     /// "None free" keeps the samples staged; a refusal is an error, and the
