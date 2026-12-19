@@ -998,11 +998,14 @@ pub trait Transform: Send {
 
     /// Flush any buffered data at end-of-stream.
     ///
-    /// Called by the executor when EOS is received. Transforms that buffer
-    /// data (like video encoders) should drain their internal buffers here.
-    ///
-    /// The executor will call this method repeatedly until it returns
-    /// `Ok(Output::None)`, allowing transforms to produce multiple outputs during flush.
+    /// Called **once**, at the end of the stream: by the transform's task
+    /// when EOS arrives, or by the RT thread when its stream ends.
+    /// Transforms that buffer data (like video encoders) must return
+    /// everything they still hold in that one call, as an `Output` of as many
+    /// buffers as it takes. A frame left for a second call is lost: nothing
+    /// calls `flush` again. [`Output::drain`] turns state that gives up one
+    /// buffer at a time (a reorder queue, an encoder's lookahead) into that
+    /// one `Output`.
     ///
     /// Default implementation returns `Ok(Output::None)` (no buffered data).
     fn flush(&mut self) -> Result<Output> {
