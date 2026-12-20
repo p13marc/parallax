@@ -215,6 +215,9 @@ pub fn vulkan_video_available() -> bool {
 /// A *display opens* — it says nothing about which codecs that display will
 /// decode, which varies with the driver package (see [`vaapi`]). Ask
 /// [`VaDisplay::supports_decode`] before choosing a hardware decoder.
+///
+/// The display it opens is the process's one ([`VaDisplay::open`], #733),
+/// and it stays open for the decoders that follow.
 #[cfg(feature = "vaapi")]
 pub fn vaapi_available() -> bool {
     vaapi::VaDisplay::open().is_some()

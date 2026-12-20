@@ -7,8 +7,8 @@
 //!
 //! # What lives here
 //!
-//! [`VaDisplay`] is the capability layer: opening a display, asking which
-//! codecs the driver will actually decode, and answering
+//! [`VaDisplay`] is the capability layer: opening the process's one display,
+//! asking which codecs the driver will actually decode, and answering
 //! [`vaapi_available`](crate::gpu::vaapi_available). The decoder elements
 //! themselves are in [`crate::elements::codec`], per the #160 codec-surface
 //! rule (video decoders implement `Transform` directly).
@@ -34,7 +34,7 @@
 //!   [`VaDisplay::supports_backend_init`] asks it first so the answer is a
 //!   fallback `Err` rather than a dead process (#200, #202).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cros_codecs::libva;
 
@@ -43,26 +43,58 @@ pub use frame::{VaFrame, VaFrameDescriptor, VaFrameFormat, VaFramePool};
 
 use super::Codec;
 
-/// A VA-API display, plus what it can decode.
+/// A handle to the process's VA-API display, plus what it can decode.
 ///
-/// Opening one costs a driver load, so callers keep it and share it across
-/// decoders (it is `Arc`-shared internally — `cros-codecs` takes
-/// `Arc<Display>`).
+/// There is one display per process (#733), shared by every decoder on every
+/// thread: [`open`](Self::open) initialises it on first use and hands every
+/// later caller the same one. A clone is another handle to it (an `Arc`, as
+/// `cros-codecs` takes `Arc<Display>`, and the driver's profile list).
+#[derive(Clone)]
 pub struct VaDisplay {
     display: Arc<libva::Display>,
     profiles: Vec<libva::VAProfile::Type>,
 }
 
 impl VaDisplay {
-    /// Open the default render node, falling back to whatever DRM device
-    /// answers.
+    /// The process's VA display, opened on first use and never closed.
+    ///
+    /// The first call opens one; every later call, from any thread, returns
+    /// a handle to that same display, which stays initialised until the
+    /// process exits. One display is not an economy but the fix for a crash
+    /// (#733): when every decoder opened its own, the last one to drop
+    /// terminated it, and that `vaTerminate` running while another thread
+    /// was inside `vaCreateConfig` on its own display took the process down
+    /// on iHD. With one display that is never terminated, there is no
+    /// teardown to race.
+    ///
+    /// `None` where no display opens: no DRM render node, no driver, or a
+    /// driver that will not list its profiles. A failure is not remembered;
+    /// the next call tries again.
+    pub fn open() -> Option<Self> {
+        static SHARED: Mutex<Option<VaDisplay>> = Mutex::new(None);
+        // Held through the first open, so two threads cannot both open one
+        // and leave the loser to terminate its own while the winner uses
+        // theirs. A failed open drops its display here too, while no other
+        // display exists.
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(display) = shared.as_ref() {
+            return Some(display.clone());
+        }
+        let display = Self::open_new()?;
+        *shared = Some(display.clone());
+        Some(display)
+    }
+
+    /// Open and initialise a display: the default render node, falling back
+    /// to whatever DRM device answers. Only [`open`](Self::open) calls it,
+    /// under its lock.
     ///
     /// `/dev/dri/renderD128` first because it is the unprivileged node —
     /// it needs no session, no seat and no compositor, which is what makes
     /// hardware decode usable from a headless process. `Display::open`
     /// walks every DRM device and is the fallback for boxes that number
     /// their render nodes differently.
-    pub fn open() -> Option<Self> {
+    fn open_new() -> Option<Self> {
         let display = libva::Display::open_drm_display("/dev/dri/renderD128")
             .ok()
             .or_else(libva::Display::open)?;
@@ -269,6 +301,51 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Every open is the same display, whichever thread asks and however
+    /// many ask at once (#733).
+    ///
+    /// Two displays in one process could tear each other down: one
+    /// decoder's last `Drop` ran `vaTerminate` while another thread was
+    /// inside `vaCreateConfig` on its own display, and iHD crashed the
+    /// process. A second display is how that starts, so there must never
+    /// be one.
+    #[test]
+    fn every_open_is_the_one_display() {
+        const THREADS: usize = 4;
+        let barrier = std::sync::Barrier::new(THREADS);
+        let opened: Vec<Option<VaDisplay>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        VaDisplay::open()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().expect("opening a display never panics"))
+                .collect()
+        });
+        if opened.iter().all(Option::is_none) {
+            eprintln!("skipping: no VA display");
+            return;
+        }
+        let mut displays: Vec<VaDisplay> = opened
+            .into_iter()
+            .map(|d| d.expect("one thread opened a display, so every thread does"))
+            .collect();
+        displays.push(VaDisplay::open().expect("a display that opened opens again"));
+        let first = displays[0].handle();
+        for other in &displays[1..] {
+            assert!(
+                Arc::ptr_eq(&first, &other.handle()),
+                "two opens gave two VA displays, and one's vaTerminate can \
+                 crash a thread using the other"
+            );
         }
     }
 

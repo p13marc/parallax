@@ -871,6 +871,26 @@ predecessor (it is queued at the pad's furthest point, zero before
 anything was stated), and the first target is the first buffer's queued
 time, so a mux whose inputs never state a time still starts.
 
+### Fixed: VA-API decoders share one display and no longer crash each other (#733)
+
+Every `VaapiDecoder`, and every `vaapi_available()`, opened a VA display of
+its own, and the last user of each terminated it. With decoders built and
+dropped on several threads at once, one display's `vaTerminate` could run
+while another thread was inside `vaCreateConfig` on its own display, and the
+iHD driver took the process down with a SIGSEGV. The VA-API tests hit it
+now and then under `cargo test`; with a test that builds and drops decoders
+on eight threads, the test binary crashed in 47 runs of 100. Two pipelines
+decoding on the GPU, or a probe while a decoder was dropped, had the same
+window. The process now has one display: `VaDisplay::open` initialises it
+on first use and from then on returns a handle to it, on any thread, and
+nothing terminates it. A failed open is not remembered, so the next call
+tries again.
+
+**Breaking:** `VaDisplay::open` no longer opens a display of the caller's own.
+It returns a handle to the process's display, which stays initialised (its
+driver loaded, its render node open) until the process exits, after every
+decoder is gone. `VaDisplay` is now `Clone`.
+
 ### Fixed: `DashSink` says where its timeline starts, writes equal segments as one line, and logs a file it cannot delete (#669, #680)
 
 `DashSink` wrote each segment's `S@t` from the fragment's own timestamp,

@@ -144,6 +144,36 @@ fn vp9_decodes_the_whole_fixture_on_hardware() {
     assert_eq!(pts[0], 0);
 }
 
+/// Decoders built, run and dropped on several threads at once, with the
+/// availability probe between them, all decode the whole fixture (#733).
+///
+/// Every decoder, and every `vaapi_available()`, used to open a VA display
+/// of its own, and the last user of each terminated it. One thread's
+/// `vaTerminate` then ran while another was inside `vaCreateConfig`, and
+/// iHD took the process down: now and then under `cargo test`, which runs
+/// this file's tests on parallel threads of one process, and in nearly half
+/// the runs once this test was added. This is that interleaving, many times
+/// over; the process now has one display, which nothing terminates.
+#[test]
+fn decoders_built_and_dropped_in_parallel() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 16;
+    if vp9_hw().is_none() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                for _ in 0..ROUNDS {
+                    assert!(parallax::gpu::vaapi_available());
+                    let dec = VaapiDecoder::vp9().expect("VP9 opened here a moment ago");
+                    assert_eq!(drive(dec, VP9_OPUS_WEBM).len(), 10, "all 10 frames");
+                }
+            });
+        }
+    });
+}
+
 /// What [`hold_newest`] saw.
 struct Held {
     /// Frames that came out.

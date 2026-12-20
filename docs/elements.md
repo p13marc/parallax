@@ -360,6 +360,12 @@ gotcha). That is why a VA-API frame cannot ride the pipeline as
 `MemoryType::External` the way a dav1d picture can: a `PlaneLayout` describes
 strides, not tiles.
 
+Every `VaapiDecoder` in a process runs on one VA display, opened by the first
+to ask for it and kept open until the process exits (#733). When each opened
+its own, decoders built and dropped on several threads at once could crash
+the driver: one display's teardown ran while another thread was using its
+own.
+
 ### Playing at the stream's speed, not the decoder's
 
 `AutoVideoSink` blits every frame the moment it arrives, so playback speed equals

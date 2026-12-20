@@ -359,6 +359,8 @@ impl VaapiDecoder {
     /// not a reason to stop: no DRM device, no driver, or a driver built
     /// without this codec.
     ///
+    /// Every decoder runs on the process's one VA display
+    /// ([`VaDisplay::open`]), whichever thread builds it (#733).
     pub fn open(codec: Codec) -> Result<Self> {
         let display = VaDisplay::open().ok_or_else(|| {
             Error::Element(
