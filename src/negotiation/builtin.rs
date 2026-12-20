@@ -23,6 +23,7 @@
 
 use super::converters::{
     ConversionRequest, ConvertAxes, ConverterElement, ConverterRegistry, ConverterSpec, FormatType,
+    audio_format_conflict,
 };
 use crate::buffer::Buffer;
 use crate::element::{Output, Transform};
@@ -310,13 +311,31 @@ fn audio_ends(request: &ConversionRequest) -> Option<(&AudioFormatCaps, &AudioFo
 
 /// The sample format a converted audio link delivers: one both ends accept
 /// when they share one, and the downstream end's when they do not (the
-/// converter changes it).
+/// converter changes it). `None` when neither end pins one, for the input's
+/// to pass (#741).
 fn target_sample_format(request: &ConversionRequest) -> Option<SampleFormat> {
     let (input, output) = audio_ends(request)?;
     match input.sample_format.intersect(&output.sample_format) {
         Some(shared) => shared.fixate(),
         None => output.sample_format.fixate(),
     }
+}
+
+/// Whether the planner puts an `audioconvert` on this link: the ends
+/// disagree on the sample format or on the channel count, by the rule
+/// `diff_caps` plans the `FORMAT` axis with.
+fn needs_audioconvert(request: &ConversionRequest) -> bool {
+    audio_ends(request).is_some_and(|(input, output)| audio_format_conflict(input, output))
+}
+
+/// The sample format the planner's `audioconvert` reads a buffer that
+/// states none as: the input end's when it pins one, S16 otherwise.
+fn audioconvert_input_format(request: &ConversionRequest) -> SampleFormat {
+    match &request.input {
+        FormatCaps::AudioRaw(caps) => caps.sample_format.fixate(),
+        _ => None,
+    }
+    .unwrap_or(SampleFormat::S16Le)
 }
 
 /// The channel count a converted audio link delivers: the downstream end's
@@ -390,19 +409,20 @@ pub fn builtin_registry() -> ConverterRegistry {
         axes: ConvertAxes::FORMAT,
         cost: 3,
         factory: Arc::new(|request: &ConversionRequest| {
-            let mut element = crate::elements::transform::AudioConvertElement::new();
             // The input, for a buffer that states none.
-            if let FormatCaps::AudioRaw(caps) = &request.input {
-                if let Some(format) = caps.sample_format.fixate() {
-                    element = element.with_input_format(format);
-                }
-                if let Some(channels) = caps.channels.fixate() {
-                    element = element.with_channels(channels);
-                }
+            let mut element = crate::elements::transform::AudioConvertElement::new()
+                .with_input_format(audioconvert_input_format(request));
+            if let FormatCaps::AudioRaw(caps) = &request.input
+                && let Some(channels) = caps.channels.fixate()
+            {
+                element = element.with_channels(channels);
             }
-            if let Some(format) = target_sample_format(request) {
-                element = element.with_output_format(format);
-            }
+            // When neither end pins a sample format, the link needs it for
+            // the channels alone, and it converts none (#741).
+            element = match target_sample_format(request) {
+                Some(format) => element.with_output_format(format),
+                None => element.keep_input_format(),
+            };
             if let Some(channels) = target_channels(request) {
                 element = element.with_output_channels(channels);
             }
@@ -437,7 +457,12 @@ pub fn builtin_registry() -> ConverterRegistry {
             // that states none: what `audioconvert` delivers when the link
             // needs one too (it runs first: the planner breaks the tie on
             // cost), the input's otherwise. The resampler changes neither.
-            if let Some(format) = target_sample_format(request) {
+            // An `audioconvert` that keeps the input's sample format (#741)
+            // delivers the one it read the buffer as.
+            let format = target_sample_format(request).or_else(|| {
+                needs_audioconvert(request).then(|| audioconvert_input_format(request))
+            });
+            if let Some(format) = format {
                 element = element.with_format(format);
             }
             let channels = target_channels(request).or_else(|| match &request.input {
@@ -677,6 +702,75 @@ mod tests {
             "an S16 input a sink takes stays S16"
         );
         assert_eq!(formats(CapsValue::Any, CapsValue::Any), None);
+    }
+
+    /// An `audioconvert` planned for the channels alone, between ends that
+    /// leave the sample format open, keeps the input's format and says so
+    /// (#741, #777). It kept the element's default output instead, F32, so
+    /// it converted an S16 stream that only needed mixing, and declared F32.
+    #[test]
+    fn a_channel_conflict_alone_keeps_the_sample_format() {
+        use crate::buffer::MemoryHandle;
+        use crate::format::{AudioFormat, MediaFormat};
+        use crate::memory::SharedArena;
+        use crate::metadata::Metadata;
+
+        let registry = builtin_registry();
+        let convert = registry
+            .candidates(
+                FormatType::AudioRaw,
+                FormatType::AudioRaw,
+                MemoryType::Cpu,
+                MemoryType::Cpu,
+            )
+            .iter()
+            .find(|c| c.info.name == "audioconvert")
+            .unwrap();
+        let mut element = (convert.factory)(&ConversionRequest {
+            input: FormatCaps::AudioRaw(AudioFormatCaps::any().with_channels(1)),
+            output: FormatCaps::AudioRaw(AudioFormatCaps::any().with_channels(2)),
+            input_memory: MemoryType::Cpu,
+            output_memory: MemoryType::Cpu,
+        });
+
+        assert_eq!(
+            element.output_media_caps().capabilities()[0].format,
+            FormatCaps::AudioRaw(AudioFormatCaps::any().with_channels(2)),
+            "the output's sample format is the input's: any"
+        );
+
+        let bytes: Vec<u8> = [16384i16, -32768]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let arena = SharedArena::new(bytes.len(), 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..bytes.len()].copy_from_slice(&bytes);
+        let mut metadata = Metadata::from_sequence(0);
+        metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
+            48_000,
+            1,
+            SampleFormat::S16Le,
+        )));
+        let buffer = Buffer::new(MemoryHandle::with_len(slot, bytes.len()), metadata);
+
+        let out = element.transform(buffer).unwrap().into_single().unwrap();
+        assert_eq!(
+            out.metadata().format,
+            Some(MediaFormat::AudioRaw(AudioFormat::new(
+                48_000,
+                2,
+                SampleFormat::S16Le
+            )))
+        );
+        let samples: Vec<i16> = out
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(samples, [16384, 16384, -32768, -32768]);
     }
 
     #[test]

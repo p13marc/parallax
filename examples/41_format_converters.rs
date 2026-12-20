@@ -386,7 +386,7 @@ async fn main() -> Result<()> {
         );
 
         // Audio: Convert S16 samples to F32
-        let audio_converter = AudioConvert::new(SampleFormat::S16Le, SampleFormat::F32Le, 1)?;
+        let audio_converter = AudioConvert::new(SampleFormat::S16Le, SampleFormat::F32Le);
 
         let s16_samples: Vec<i16> = vec![0, 16384, -16384, 32767, -32768];
         let s16_bytes: Vec<u8> = s16_samples.iter().flat_map(|s| s.to_le_bytes()).collect();

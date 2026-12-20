@@ -16,7 +16,7 @@
 //! emitted: it would leave a running pipeline quietly producing wrong frames.
 
 use crate::element::Transform;
-use crate::format::{FormatCaps, FormatMemoryCap, MediaFormat};
+use crate::format::{AudioFormatCaps, FormatCaps, FormatMemoryCap, MediaFormat};
 use crate::memory::MemoryType;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -160,6 +160,17 @@ pub enum CapsConflict {
     Incompatible,
 }
 
+/// Whether two raw-audio caps disagree on the [`ConvertAxes::FORMAT`]
+/// axis: on the sample format or on the channel count, both of which
+/// `audioconvert` changes. The one rule for `diff_caps` and for the
+/// `audioresample` factory, which has to know whether an `audioconvert`
+/// runs ahead of it to say what a buffer that states no format reaches it
+/// as (#741).
+pub(crate) fn audio_format_conflict(a: &AudioFormatCaps, b: &AudioFormatCaps) -> bool {
+    a.sample_format.intersect(&b.sample_format).is_none()
+        || a.channels.intersect(&b.channels).is_none()
+}
+
 /// Report which axes prevent `source` and `sink` caps from intersecting.
 ///
 /// Returns `None` when they already intersect — no converter is needed.
@@ -197,9 +208,7 @@ pub fn diff_caps(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> Option<Cap
             }
         }
         (FormatCaps::AudioRaw(a), FormatCaps::AudioRaw(b)) => {
-            if a.sample_format.intersect(&b.sample_format).is_none()
-                || a.channels.intersect(&b.channels).is_none()
-            {
+            if audio_format_conflict(a, b) {
                 axes |= ConvertAxes::FORMAT;
             }
             if a.sample_rate.intersect(&b.sample_rate).is_none() {

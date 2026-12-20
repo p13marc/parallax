@@ -391,11 +391,21 @@ fn a_conversion_that_never_settles_fails_prepare_naming_the_link() {
 /// Caps pinning one rate, channel count and sample format, the way an ALSA
 /// device does — it is opened in exactly one configuration.
 fn pinned_audio(rate: u32, channels: u16, sample_format: SampleFormat) -> ElementMediaCaps {
+    audio_caps(rate, channels, CapsValue::Fixed(sample_format))
+}
+
+/// Caps pinning one rate and channel count, and saying this of the sample
+/// format.
+fn audio_caps(
+    rate: u32,
+    channels: u16,
+    sample_format: CapsValue<SampleFormat>,
+) -> ElementMediaCaps {
     ElementMediaCaps::single(FormatMemoryCap::new(
         AudioFormatCaps {
             sample_rate: CapsValue::Fixed(rate),
             channels: CapsValue::Fixed(channels),
-            sample_format: CapsValue::Fixed(sample_format),
+            sample_format,
         }
         .into(),
         MemoryCaps::cpu_only(),
@@ -548,12 +558,16 @@ fn ramp_sample(frame: usize, channel: u16) -> i16 {
     (frame as i16) * 4 + (channel as i16) * 2 - 1000
 }
 
-/// A 48 kHz S16 source pinned at one channel count that writes a known
-/// ramp, and states its format on every buffer when `stamped`, the way a
-/// decoder does (unstamped, it is a source that leaves the converter to its
-/// fallbacks).
+/// An S16 source pinned at one channel count (and at 48 kHz unless told
+/// another) that writes a known ramp, and states its format on every
+/// buffer when `stamped`, the way a decoder does (unstamped, it is a source
+/// that leaves the converter to its fallbacks).
 struct RampAudioSource {
+    rate: u32,
     channels: u16,
+    /// What its caps say of the sample format; it writes S16 whatever they
+    /// say.
+    sample_format: CapsValue<SampleFormat>,
     stamped: bool,
     remaining: usize,
     next_frame: usize,
@@ -563,12 +577,21 @@ struct RampAudioSource {
 impl RampAudioSource {
     fn new(channels: u16, stamped: bool, buffers: usize) -> Self {
         Self {
+            rate: 48_000,
             channels,
+            sample_format: CapsValue::Fixed(SampleFormat::S16Le),
             stamped,
             remaining: buffers,
             next_frame: 0,
             arena: SharedArena::new(RAMP_FRAMES * usize::from(channels) * 2, 16).unwrap(),
         }
+    }
+
+    /// The same ramp at `rate`, with caps that leave the sample format open.
+    fn open_format_at(mut self, rate: u32) -> Self {
+        self.rate = rate;
+        self.sample_format = CapsValue::Any;
+        self
     }
 }
 
@@ -598,7 +621,7 @@ impl Source for RampAudioSource {
         let mut metadata = Metadata::from_sequence(self.remaining as u64);
         if self.stamped {
             metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
-                48_000,
+                self.rate,
                 self.channels,
                 SampleFormat::S16Le,
             )));
@@ -610,7 +633,7 @@ impl Source for RampAudioSource {
     }
 
     fn output_media_caps(&self) -> ElementMediaCaps {
-        pinned_audio(48_000, self.channels, SampleFormat::S16Le)
+        audio_caps(self.rate, self.channels, self.sample_format.clone())
     }
 }
 
@@ -622,11 +645,12 @@ struct Received {
     formats: Vec<Option<MediaFormat>>,
 }
 
-/// A pinned audio sink that keeps what it is handed.
+/// An audio sink pinned at one rate and channel count that keeps what it
+/// is handed.
 struct RecordingAudioSink {
     rate: u32,
     channels: u16,
-    sample_format: SampleFormat,
+    sample_format: CapsValue<SampleFormat>,
     received: Arc<Mutex<Received>>,
 }
 
@@ -647,7 +671,7 @@ impl Sink for RecordingAudioSink {
     }
 
     fn input_media_caps(&self) -> ElementMediaCaps {
-        pinned_audio(self.rate, self.channels, self.sample_format)
+        audio_caps(self.rate, self.channels, self.sample_format.clone())
     }
 }
 
@@ -655,15 +679,26 @@ impl Sink for RecordingAudioSink {
 /// channels (48 kHz S16 both) with auto-insertion allowed, and returns the
 /// converters inserted and what the sink received.
 async fn run_channel_mismatch(from: u16, to: u16, stamped: bool) -> (Vec<String>, Received) {
+    let sink = (48_000, to, CapsValue::Fixed(SampleFormat::S16Le));
+    run_into_recorder(RampAudioSource::new(from, stamped, 4), sink).await
+}
+
+/// Runs `source` into a [`RecordingAudioSink`] with this rate, channel count
+/// and sample format, with auto-insertion allowed, and returns the
+/// converters inserted and what the sink received.
+async fn run_into_recorder(
+    source: RampAudioSource,
+    (rate, channels, sample_format): (u32, u16, CapsValue<SampleFormat>),
+) -> (Vec<String>, Received) {
     let received = Arc::new(Mutex::new(Received::default()));
     let mut pipeline = Pipeline::new();
-    let src = pipeline.add_source("app", RampAudioSource::new(from, stamped, 4));
+    let src = pipeline.add_source("app", source);
     let sink = pipeline.add_sink(
         "alsasink",
         RecordingAudioSink {
-            rate: 48_000,
-            channels: to,
-            sample_format: SampleFormat::S16Le,
+            rate,
+            channels,
+            sample_format,
             received: received.clone(),
         },
     );
@@ -735,6 +770,84 @@ async fn a_channel_count_mismatch_downmixes_stereo_into_mono() {
     }
 }
 
+/// A channel conflict between ends that leave the sample format open is
+/// mixed in the input's format (#741, #777). The `audioconvert` the planner
+/// put on it kept its default output, F32, and so converted the S16 stream
+/// as well as mixing it, though nothing asked for F32. Run with the format
+/// stated on every buffer, and with none (the converter then reads the
+/// buffer as S16, its fallback, and keeps that).
+#[tokio::test]
+async fn a_channel_conflict_with_open_sample_formats_keeps_the_format() {
+    for stamped in [true, false] {
+        let source = RampAudioSource::new(1, stamped, 4).open_format_at(48_000);
+        let (inserted, received) = run_into_recorder(source, (48_000, 2, CapsValue::Any)).await;
+        assert_eq!(inserted.len(), 1, "{inserted:?}");
+        assert!(inserted[0].starts_with("auto_audioconvert"), "{inserted:?}");
+
+        if stamped {
+            let stereo_s16 = Some(MediaFormat::AudioRaw(AudioFormat::new(
+                48_000,
+                2,
+                SampleFormat::S16Le,
+            )));
+            assert!(
+                received.formats.iter().all(|f| *f == stereo_s16),
+                "the output stays S16: {:?}",
+                received.formats
+            );
+        }
+        let frames = 4 * RAMP_FRAMES;
+        assert_eq!(
+            received.samples.len(),
+            frames * 2,
+            "stamped={stamped}: {frames} mono S16 frames should arrive as {frames} stereo S16 frames"
+        );
+        for (i, frame) in received.samples.as_chunks::<2>().0.iter().enumerate() {
+            let expected = ramp_sample(i, 0);
+            assert_eq!(*frame, [expected, expected], "stamped={stamped}: frame {i}");
+        }
+    }
+}
+
+/// The same with the rate in conflict too: the planner chains an
+/// `audioconvert` and an `audioresample`, and the stream stays S16 through
+/// both (#741). For a buffer that states no format the resampler must read
+/// what the converter in front of it handed on, the S16 the converter read
+/// the buffer as; it read its own default, F32, once the converter stopped
+/// turning the stream into F32.
+#[tokio::test]
+async fn a_channel_and_rate_conflict_with_open_sample_formats_keeps_the_format() {
+    for stamped in [true, false] {
+        let source = RampAudioSource::new(1, stamped, 4).open_format_at(44_100);
+        let (inserted, received) = run_into_recorder(source, (48_000, 2, CapsValue::Any)).await;
+        assert_eq!(inserted.len(), 2, "{inserted:?}");
+        assert!(inserted[0].starts_with("auto_audioconvert"), "{inserted:?}");
+        assert!(
+            inserted[1].starts_with("auto_audioresample"),
+            "{inserted:?}"
+        );
+
+        // The resampler states its output whether or not its input did.
+        let stereo_s16 = Some(MediaFormat::AudioRaw(AudioFormat::new(
+            48_000,
+            2,
+            SampleFormat::S16Le,
+        )));
+        assert!(
+            !received.formats.is_empty() && received.formats.iter().all(|f| *f == stereo_s16),
+            "stamped={stamped}: the output stays S16: {:?}",
+            received.formats
+        );
+        assert!(!received.samples.is_empty(), "stamped={stamped}");
+        for (i, frame) in received.samples.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(
+                frame[0], frame[1],
+                "stamped={stamped}: frame {i} is the mono ramp on both channels"
+            );
+        }
+    }
+}
+
 /// A channel conflict `audioconvert` cannot mix is refused at `prepare()`,
 /// not planned: 5.1 into a stereo device got an `auto_audioconvert` that
 /// failed on its first buffer (#653's review). The error names both formats.
@@ -750,7 +863,7 @@ fn a_channel_conflict_no_converter_mixes_is_refused_at_prepare() {
         RecordingAudioSink {
             rate: 48_000,
             channels: 2,
-            sample_format: SampleFormat::S16Le,
+            sample_format: CapsValue::Fixed(SampleFormat::S16Le),
             received: Arc::new(Mutex::new(Received::default())),
         },
     );

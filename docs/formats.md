@@ -101,7 +101,7 @@ When two elements do not intersect, the solver works out *which axes* they disag
 
 If the registry cannot cover **every** conflicting axis, negotiation **fails**. It never emits a partial chain: that would leave a pipeline running and quietly wrong.
 
-Each converter is handed a `ConversionRequest` describing both ends of the link, so it configures itself for the actual target (a sink that wants I420 gets an I420 converter). An audio channel conflict is mixed by `audioconvert`, mono ↔ stereo; a count it cannot mix (5.1 into stereo) is an error at the first buffer that names `audiodownmix`, which negotiation does not insert.
+Each converter is handed a `ConversionRequest` describing both ends of the link, so it configures itself for the actual target (a sink that wants I420 gets an I420 converter). An audio channel conflict is mixed by `audioconvert`, mono ↔ stereo; a count it cannot mix (5.1 into stereo) is an error at the first buffer that names `audiodownmix`, which negotiation does not insert. Between ends that leave the sample format open, that `audioconvert` only mixes: the stream keeps its sample format (#741).
 
 The graph is negotiated again with the chains in it, and a converter can disagree with its own neighbour: a 10-bit P010 source into a smaller I420 sink is a downscale, so `videoscale` goes first, and the scaler takes no 10-bit format. `prepare()` inserts what each pass finds (here a `videoconvert` in front of the scaler) until a pass finds nothing, so a prepared pipeline has no `pending_converters()`; a graph that still needs converters after four rounds fails `prepare()` naming the links (#739).
 

@@ -115,30 +115,21 @@ impl ChannelLayout {
 
 /// Audio sample format converter.
 ///
-/// Converts between different audio sample formats (S16, F32, etc.)
+/// Converts between different audio sample formats (S16, F32, etc.), one
+/// sample at a time: it knows nothing of channels or frames, so it takes no
+/// channel count (#740). Changing the channel count is [`AudioChannelMix`].
 pub struct AudioConvert {
     input_format: SampleFormat,
     output_format: SampleFormat,
-    #[allow(dead_code)] // May be used for validation in future
-    channels: u32,
 }
 
 impl AudioConvert {
     /// Create a new audio format converter.
-    pub fn new(
-        input_format: SampleFormat,
-        output_format: SampleFormat,
-        channels: u32,
-    ) -> Result<Self> {
-        if channels == 0 {
-            return Err(Error::Config("Channels must be non-zero".into()));
-        }
-
-        Ok(Self {
+    pub fn new(input_format: SampleFormat, output_format: SampleFormat) -> Self {
+        Self {
             input_format,
             output_format,
-            channels,
-        })
+        }
     }
 
     /// Get the input format.
@@ -349,7 +340,7 @@ mod tests {
 
     #[test]
     fn test_s16_to_f32_conversion() {
-        let conv = AudioConvert::new(SampleFormat::S16Le, SampleFormat::F32Le, 1).unwrap();
+        let conv = AudioConvert::new(SampleFormat::S16Le, SampleFormat::F32Le);
 
         // -32768, 0, 32767
         let input = [0x00u8, 0x80, 0x00, 0x00, 0xFF, 0x7F];
@@ -377,7 +368,7 @@ mod tests {
 
     #[test]
     fn test_f32_to_s16_conversion() {
-        let conv = AudioConvert::new(SampleFormat::F32Le, SampleFormat::S16Le, 1).unwrap();
+        let conv = AudioConvert::new(SampleFormat::F32Le, SampleFormat::S16Le);
 
         // -1.0, 0.0, 1.0
         let mut input = vec![0u8; 12];
@@ -409,7 +400,7 @@ mod tests {
         let s16: Vec<i16> = vec![i16::MIN, -12345, -1, 0, 1, 12345, i16::MAX];
         let le: Vec<u8> = s16.iter().flat_map(|v| v.to_le_bytes()).collect();
         let convert = |from, to, input: &[u8]| {
-            let conv = AudioConvert::new(from, to, 1).unwrap();
+            let conv = AudioConvert::new(from, to);
             let mut out = vec![0u8; conv.output_size(input.len())];
             conv.convert(input, &mut out).unwrap();
             out
@@ -444,8 +435,8 @@ mod tests {
 
     #[test]
     fn test_s16_roundtrip() {
-        let to_f32 = AudioConvert::new(SampleFormat::S16Le, SampleFormat::F32Le, 1).unwrap();
-        let to_s16 = AudioConvert::new(SampleFormat::F32Le, SampleFormat::S16Le, 1).unwrap();
+        let to_f32 = AudioConvert::new(SampleFormat::S16Le, SampleFormat::F32Le);
+        let to_s16 = AudioConvert::new(SampleFormat::F32Le, SampleFormat::S16Le);
 
         let original: Vec<i16> = vec![-32768, -16384, 0, 16384, 32767];
         let mut input = vec![0u8; original.len() * 2];

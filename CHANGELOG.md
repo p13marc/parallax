@@ -348,6 +348,27 @@ ignored that before, and would now have given up at the bound.
 counted. That made `backpressure_tests::monitored_link_reports_busy_then_ready`
 flaky in CI. The event is now counted before the signal is published.
 
+### Fixed: an `audioconvert` planned for a channel conflict alone keeps the sample format (#741, #777, #740, #744)
+
+When negotiation covered a channel conflict with an `audioconvert` and
+neither end pinned a sample format, the converter kept its default output,
+F32. A mono S16 stream into a stereo sink that takes any format was mixed
+and also turned into F32, which nothing asked for. `AudioConvertElement`
+can now keep the input's sample format (`keep_input_format()`): it then
+only mixes, and its output caps leave the sample format open. The planner
+builds it that way when neither end pins one, and an `audioresample`
+chained behind it for a rate conflict reads a buffer that states no format
+as the converter did. `AudioConvertElement::new()` and the parse element
+`audioconvert` without `to=` still convert to F32. The
+`AudioConvertElement` row of docs/elements.md named `AudioDownmix` where
+the error it describes names `audiodownmix`; it names both now.
+
+**Breaking:** `parallax_media::converters::AudioConvert::new` (re-exported as
+`parallax::converters::AudioConvert`) no longer takes a channel count,
+which it never used, and returns the converter instead of a `Result`, since
+nothing in it can fail any more. `AudioConvertElement` still refuses a
+stream of 0 channels.
+
 ### Fixed: a hostile fragment can no longer make the fMP4 demuxer stage unbounded memory (#548)
 
 `FMp4Demux` copied every sample a fragment listed out of the fragment's

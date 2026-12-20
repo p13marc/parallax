@@ -27,8 +27,13 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 /// buffer that states none. The output says what it is: `AudioRaw` with the
 /// output sample format (#568) and channel count (#653).
 ///
+/// Told to keep the input's sample format
+/// ([`keep_input_format`](Self::keep_input_format)), it converts no sample
+/// format and only mixes: negotiation builds it that way for a channel
+/// conflict between ends that leave the sample format open (#741).
+///
 /// Its caps say the same (#654): it takes any rate, channel count and sample
-/// format, and gives the output sample format, the output channel count when
+/// format, and gives the output sample format and channel count, each when
 /// one is set (any otherwise: the input's passes through), and any rate.
 ///
 /// # Example
@@ -44,8 +49,8 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 pub struct AudioConvertElement {
     /// Input sample format, for a buffer that states none
     input_format: SampleFormat,
-    /// Output sample format
-    output_format: SampleFormat,
+    /// Output sample format; `None` keeps the input's
+    output_format: Option<SampleFormat>,
     /// Input channel count, for a buffer that states none
     channels: u16,
     /// Output channel count; `None` keeps the input's
@@ -78,7 +83,7 @@ impl AudioConvertElement {
     pub fn new() -> Self {
         Self {
             input_format: SampleFormat::S16Le,
-            output_format: SampleFormat::F32Le,
+            output_format: Some(SampleFormat::F32Le),
             channels: 2,
             output_channels: None,
             stage: None,
@@ -98,7 +103,16 @@ impl AudioConvertElement {
 
     /// Set the output sample format.
     pub fn with_output_format(mut self, format: SampleFormat) -> Self {
-        self.output_format = format;
+        self.output_format = Some(format);
+        self
+    }
+
+    /// Keep the input's sample format: the output is in the format each
+    /// buffer states (the input format set for one that states none), and
+    /// the caps leave the output's open. Only the channels are changed, when
+    /// an output count is set.
+    pub fn keep_input_format(mut self) -> Self {
+        self.output_format = None;
         self
     }
 
@@ -122,8 +136,17 @@ impl AudioConvertElement {
         if current {
             return Ok(());
         }
+        // The sample converter is told no channel count (#740), so a count
+        // with no samples in it is refused here.
+        if channels == 0 {
+            return Err(Error::Config(format!(
+                "{}: a stream of 0 channels",
+                self.name
+            )));
+        }
+        let output_format = self.output_format.unwrap_or(input);
         let output_channels = self.output_channels.unwrap_or(channels);
-        let convert = AudioConvert::new(input, self.output_format, u32::from(channels))?;
+        let convert = AudioConvert::new(input, output_format);
         let mix = if output_channels == channels {
             None
         } else {
@@ -139,12 +162,12 @@ impl AudioConvertElement {
                     self.name
                 )));
             };
-            Some(AudioChannelMix::new(from, to, self.output_format))
+            Some(AudioChannelMix::new(from, to, output_format))
         };
         tracing::info!(
             "AudioConvert: {:?} -> {:?} ({} -> {} channels)",
             input,
-            self.output_format,
+            output_format,
             channels,
             output_channels
         );
@@ -184,7 +207,7 @@ impl Transform for AudioConvertElement {
         };
         let input = declared.map_or(self.input_format, |a| a.sample_format);
         let channels = declared.map_or(self.channels, |a| a.channels);
-        let output_format = self.output_format;
+        let output_format = self.output_format.unwrap_or(input);
         let output_channels = self.output_channels.unwrap_or(channels);
         self.ensure_stage(input, channels)?;
         let stage = self.stage.as_ref().expect("just built");
@@ -240,16 +263,17 @@ impl Transform for AudioConvertElement {
         ))
     }
 
-    /// The output sample format, the output channel count when one is set,
-    /// and the input's rate, which a per-link declaration can only say as
-    /// any (as `videoconvert` says its geometry).
+    /// The output sample format and channel count, each when one is set,
+    /// and any otherwise: what passes through from the input, the rate
+    /// always, a per-link declaration can only say as any (as
+    /// `videoconvert` says its geometry).
     fn output_media_caps(&self) -> ElementMediaCaps {
         let caps = AudioFormatCaps {
             sample_rate: CapsValue::Any,
             channels: self
                 .output_channels
                 .map_or(CapsValue::Any, CapsValue::Fixed),
-            sample_format: CapsValue::Fixed(self.output_format),
+            sample_format: self.output_format.map_or(CapsValue::Any, CapsValue::Fixed),
         };
         ElementMediaCaps::single(FormatMemoryCap::new(caps.into(), MemoryCaps::cpu_only()))
     }
@@ -357,10 +381,10 @@ mod tests {
         assert!(error.contains("audiodownmix"), "{error}");
     }
 
-    /// The caps say what the element takes and gives (#654): any input, and
-    /// the output's sample format, with the channel count only when one is
-    /// set. They were `AudioFormat::default()` on both pads, which is
-    /// Fixed(0 Hz, 0 channels, S16) whatever the output format.
+    /// The caps say what the element takes and gives: any input, and the
+    /// output's sample format and channel count, each only when one is set
+    /// (#654, #741). They were `AudioFormat::default()` on both pads, which
+    /// is Fixed(0 Hz, 0 channels, S16) whatever the output format.
     #[test]
     fn the_caps_state_the_output_format() {
         let any = AudioFormatCaps::any();
@@ -384,8 +408,98 @@ mod tests {
         let (_, output) = caps(&element);
         assert_eq!(
             output,
-            any.with_format(SampleFormat::S16Le).with_channels(2)
+            any.clone()
+                .with_format(SampleFormat::S16Le)
+                .with_channels(2)
         );
+
+        // Keeping the input's sample format, it can say no more of it than
+        // any (#741).
+        let element = AudioConvertElement::new().keep_input_format();
+        let (_, output) = caps(&element);
+        assert_eq!(output, any);
+        let element = element.with_output_channels(2);
+        let (_, output) = caps(&element);
+        assert_eq!(output, any.with_channels(2));
+    }
+
+    /// Told to keep the input's sample format, it only mixes, in whatever
+    /// format each buffer states (#741): S16 mono comes out S16 stereo, and
+    /// F32 stereo comes out F32 mono.
+    #[test]
+    fn keeping_the_input_format_only_mixes() {
+        let mut element = AudioConvertElement::new()
+            .keep_input_format()
+            .with_output_channels(2);
+        let bytes: Vec<u8> = [16384i16, -32768]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let buffer = audio_buffer(
+            &bytes,
+            Some(AudioFormat::new(48_000, 1, SampleFormat::S16Le)),
+        );
+        let out = element.transform(buffer).unwrap().into_single().unwrap();
+        assert_eq!(
+            out.metadata().format,
+            Some(MediaFormat::AudioRaw(AudioFormat::new(
+                48_000,
+                2,
+                SampleFormat::S16Le
+            )))
+        );
+        let got: Vec<i16> = out
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(got, [16384, 16384, -32768, -32768]);
+
+        let mut element = AudioConvertElement::new()
+            .keep_input_format()
+            .with_output_channels(1);
+        let bytes: Vec<u8> = [0.25f32, 0.75, -1.0, 0.0]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let buffer = audio_buffer(
+            &bytes,
+            Some(AudioFormat::new(44_100, 2, SampleFormat::F32Le)),
+        );
+        let out = element.transform(buffer).unwrap().into_single().unwrap();
+        assert_eq!(
+            out.metadata().format,
+            Some(MediaFormat::AudioRaw(AudioFormat::new(
+                44_100,
+                1,
+                SampleFormat::F32Le
+            )))
+        );
+        let got: Vec<f32> = out
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(got, [0.5, -0.5]);
+    }
+
+    /// A buffer stating 0 channels is refused, not passed through. The
+    /// refusal was the sample converter's, which took a channel count only
+    /// to check it was not zero, and takes none since #740.
+    #[test]
+    fn a_stream_of_zero_channels_is_an_error() {
+        let mut element = AudioConvertElement::new();
+        let buffer = audio_buffer(
+            &[0u8; 4],
+            Some(AudioFormat::new(48_000, 0, SampleFormat::S16Le)),
+        );
+
+        let error = element.transform(buffer).unwrap_err().to_string();
+        assert!(error.contains("0 channels"), "{error}");
     }
 
     /// The input is what the buffer says, and the output says what it is
