@@ -52,7 +52,7 @@ use crate::clock::ClockTime;
 use crate::error::{Error, Result};
 
 use parallax_media::mp4::{TrackEdit, with_edit_lists};
-use parallax_media::reorder::{Decode, MAX_REORDER_DEPTH, ReorderClock};
+use parallax_media::reorder::{self, Decode, MAX_REORDER_DEPTH, MAX_TIED_RUN, ReorderClock};
 
 use mp4::{
     AacConfig, AudioObjectType, AvcConfig, ChannelConfig, MediaConfig, Mp4Config, Mp4Sample,
@@ -443,13 +443,6 @@ struct LeadSample {
     stated: ClockTime,
     len: usize,
 }
-
-/// The most samples a track holds in its `lead`. A derived lead-in is the
-/// first `reorder_depth`, at most [`MAX_REORDER_DEPTH`] (#717). A run that
-/// states one decode time (#716) is the samples a decoder holds back,
-/// decoded before the first frame is shown — stated at the time of the one
-/// after them by a demuxer that clamps — and that one: one more.
-const MAX_LEAD: usize = MAX_REORDER_DEPTH as usize + 1;
 
 /// `ns` nanoseconds in `timescale` ticks, rounded. Durations are differences
 /// of these, so rounding never accumulates.
@@ -987,7 +980,7 @@ impl<W: Write + Seek> Mp4Mux<W> {
                 // shown later than that, which no frame of the producer
                 // above is.
                 let held = track.lead.len() + usize::from(track.open.is_some());
-                if track.first_dts == Some(newest) && pts_ticks > newest && held < MAX_LEAD {
+                if track.first_dts == Some(newest) && pts_ticks > newest && held < MAX_TIED_RUN {
                     let track = &mut self.tracks[index];
                     if let Some(open) = track.open.take() {
                         // The first of them: its bytes are the first in
@@ -1073,15 +1066,15 @@ impl<W: Write + Seek> Mp4Mux<W> {
     /// The decode times of track `index`'s first samples, which stated the
     /// one time they share (#716): back from `next`, the decode time of the
     /// sample after them, or, once the stream has ended, the last of them
-    /// at the time they share. Each is decoded its stated duration (else
-    /// the track's fallback) before the one after it, and none later than
-    /// the time they share. `Mp4Demux` stamps each sample with its own
-    /// `stts` delta, so for its input these are the decode times it
-    /// clamped.
-    fn tied_lead_in(&self, index: usize, next: Option<i64>) -> [i64; MAX_LEAD] {
+    /// at the time they share ([`reorder::tied_lead_in`], which
+    /// `FMp4Writer` gives the same samples, #886). Each is decoded its
+    /// stated duration (else the track's fallback) before the one after it,
+    /// and none later than the time they share. `Mp4Demux` stamps each
+    /// sample with its own `stts` delta, so for its input these are the
+    /// decode times it clamped.
+    fn tied_lead_in(&self, index: usize, next: Option<i64>) -> [i64; MAX_TIED_RUN] {
         let track = &self.tracks[index];
-        let tie = track.first_dts.unwrap_or(0);
-        let lasts = |lead: &LeadSample| {
+        let lasts = track.lead.iter().map(|lead| {
             let stated = lead
                 .stated
                 .to_option()
@@ -1091,14 +1084,8 @@ impl<W: Write + Seek> Mp4Mux<W> {
                 .map_or(i64::from(track.fallback_duration), |d| {
                     d.min(u64::from(u32::MAX)) as i64
                 })
-        };
-        let mut times = [0; MAX_LEAD];
-        let mut after = next;
-        for (time, lead) in times.iter_mut().zip(&track.lead).rev() {
-            *time = after.map_or(tie, |after| (after - lasts(lead)).min(tie));
-            after = Some(*time);
-        }
-        times
+        });
+        reorder::tied_lead_in(track.first_dts.unwrap_or(0), lasts, next)
     }
 
     /// Give track `index`'s first samples, held in its `lead`, the decode
@@ -1121,7 +1108,7 @@ impl<W: Write + Seek> Mp4Mux<W> {
         }
         // Each one's decode time, offset, and the duration of the one
         // before it.
-        let mut times = [(0i64, 0i32, 0u32); MAX_LEAD];
+        let mut times = [(0i64, 0i32, 0u32); MAX_TIED_RUN];
         let mut before = None;
         let mut fits = true;
         for ((time, lead), dts) in times.iter_mut().zip(&track.lead).zip(decode) {

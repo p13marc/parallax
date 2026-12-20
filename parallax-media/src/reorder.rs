@@ -1,4 +1,5 @@
-//! Decode times for a stream that states none (#650).
+//! Decode times for a stream that states none (#650), or whose first ones a
+//! demuxer clamped (#886).
 //!
 //! Matroska stores presentation times only, so a stream read from it says
 //! when each frame is shown and not when it is decoded. A stream that
@@ -24,10 +25,67 @@
 //! At depth 0 a frame is decoded when it is presented: the decode time is
 //! the presentation time, which is what a muxer took for a stream that
 //! states none before it had this.
+//!
+//! A stream that does state its decode times may have lost its first ones:
+//! a demuxer that counts from zero clamps the frames decoded before the
+//! first is shown at zero, so they all state one time. [`tied_lead_in`]
+//! gives them back (#716, #886).
 
 /// The deepest reordering a stream can have: a decoder holds at most 16
 /// frames (H.264's `MaxDpbFrames`, HEVC's `MaxDpbSize`).
 pub const MAX_REORDER_DEPTH: u32 = 16;
+
+/// The most of a stream's first samples [`tied_lead_in`] decodes back: the
+/// [`MAX_REORDER_DEPTH`] frames a decoder holds back, decoded before the
+/// first frame is shown, and the one decoded when it is. A longer run that
+/// states one decode time is not a lead-in a demuxer clamped. A muxer that
+/// holds a derived lead-in (the first `depth` frames, [`ReorderClock`]) in
+/// the same place needs no more room.
+pub const MAX_TIED_RUN: usize = MAX_REORDER_DEPTH as usize + 1;
+
+/// The decode times of a stream's first samples, which all state one,
+/// `tie`, given back (#716, #886).
+///
+/// A reordered stream decodes its first frames before it shows the first,
+/// and a demuxer that counts from zero has no time to give them: `Mp4Demux`
+/// clamps them at zero, so the first two or three samples of an x264 MP4
+/// with B-frames state one decode time, and so do those `FMp4Demux` reads
+/// from a track an edit list shifted. Each was decoded what it lasts
+/// before the one after it, so they are decoded back from `next`, the
+/// decode time of the sample after them: each `lasts` (its duration, in
+/// the same ticks, in order) before the one after it, and none later than
+/// `tie`. With no `next` — the stream ended among them — the last is at
+/// `tie`. For `Mp4Demux` input these are the decode times it clamped.
+///
+/// The times are the first places of the array, one for each of `lasts`,
+/// of which at most [`MAX_TIED_RUN`] are read.
+///
+/// ```
+/// use parallax_media::reorder::tied_lead_in;
+/// // Three samples a demuxer stamped at 0, 512 ticks each, then one at 512:
+/// // the first two were decoded before zero.
+/// let times = tied_lead_in(0, [512, 512, 512], Some(512));
+/// assert_eq!(times[..3], [-1024, -512, 0]);
+/// ```
+pub fn tied_lead_in(
+    tie: i64,
+    lasts: impl IntoIterator<Item = i64>,
+    next: Option<i64>,
+) -> [i64; MAX_TIED_RUN] {
+    let mut durations = [0; MAX_TIED_RUN];
+    let mut held = 0;
+    for (slot, duration) in durations.iter_mut().zip(lasts) {
+        *slot = duration;
+        held += 1;
+    }
+    let mut times = [0; MAX_TIED_RUN];
+    let mut after = next;
+    for (time, &duration) in times[..held].iter_mut().zip(&durations[..held]).rev() {
+        *time = after.map_or(tie, |after| after.saturating_sub(duration).min(tie));
+        after = Some(*time);
+    }
+    times
+}
 
 /// When a frame is decoded, as [`ReorderClock::next`] says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +408,30 @@ mod tests {
         let mut shown = pts.clone();
         shown.sort_unstable();
         assert_eq!(&dts[2..], &shown[..shown.len() - 2]);
+    }
+
+    /// A tied run is decoded back from the decode time after it, each
+    /// sample what it lasts before the next, none later than the tie; from
+    /// the tie itself when the stream ended among them (#716, #886).
+    #[test]
+    fn a_tied_run_is_decoded_back_from_the_time_after_it() {
+        // x264 in MP4 at 12288 ticks a second, 512 a frame: what `Mp4Demux`
+        // clamps, given back.
+        assert_eq!(tied_lead_in(0, [512; 3], Some(512))[..3], [-1024, -512, 0]);
+        assert_eq!(tied_lead_in(0, [512; 3], None)[..3], [-1024, -512, 0]);
+        // Each its own duration, and a gap after them: none past the tie.
+        assert_eq!(
+            tied_lead_in(40, [40, 30, 20], Some(200))[..3],
+            [-30, 10, 40]
+        );
+        // A decode time after them nearer than the last lasts puts that one
+        // before the tie too.
+        assert_eq!(tied_lead_in(80, [40, 40], Some(100))[..2], [20, 60]);
+        // Past the bound, the rest is not read, and nothing is past the run.
+        let times = tied_lead_in(0, [1; MAX_TIED_RUN + 3], None);
+        assert_eq!(times[0], -(MAX_TIED_RUN as i64 - 1));
+        assert_eq!(times[MAX_TIED_RUN - 1], 0);
+        assert_eq!(tied_lead_in(0, [], Some(40)), [0; MAX_TIED_RUN]);
     }
 
     #[test]

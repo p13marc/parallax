@@ -117,6 +117,24 @@ impl UnitStore for MuxStore {
 /// frame is presented at its own time (#780; measured with ffmpeg and with
 /// Firefox's MSE).
 ///
+/// # First decode times a demuxer clamped at zero
+///
+/// A reordered stream decodes its first frames before it shows the first,
+/// and a demuxer that counts from zero clamps their decode times there:
+/// `Mp4Demux` reads an x264 MP4 with B-frames so, and [`FMp4Demux`] reads
+/// back a track shifted as above so. Their first samples state one decode
+/// time, and each but the last would last nothing. They are given back as
+/// `Mp4Mux` gives them back (#716, #886): a run of the track's first samples
+/// that state the first one's decode time, each after the first shown later
+/// than it, at most 17 (the 16 frames a decoder holds back and one more),
+/// is decoded back from the first decode time that advances, each its
+/// stated duration before the next. The track's timeline is moved on by
+/// the earliest, which is before zero, and the init segment's edit list
+/// takes it back off, as for a derived track. A tie that gives back no
+/// lead-in — every frame shown at the time it is decoded, as from a
+/// producer that stamps nothing, or a longer run — is written as stated,
+/// a sample of no duration, as before.
+///
 /// # The init segment waits for every track
 ///
 /// The `moov` describes every track — the H.264 parameter sets and picture
@@ -127,7 +145,13 @@ impl UnitStore for MuxStore {
 /// with a configuration, for raw AAC — which states nothing about itself).
 /// A declared track that ends without having said, or stays silent while
 /// ten seconds of the others go by, is left out of the init segment, with a
-/// warning, rather than holding the stream back for good.
+/// warning, rather than holding the stream back for good. A video track
+/// that states its decode times holds it back until its edit is known
+/// (above): to its second sample, or past a tied run at its start — at most
+/// 17 samples — or to the end of the stream. Nothing is cut meanwhile: no
+/// fragment ends before the video's second sample. One that states none —
+/// an encoder's, which decodes each frame when it is shown — has no edit to
+/// wait for, and does not hold it back.
 ///
 /// # Bytes
 ///

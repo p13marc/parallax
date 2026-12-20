@@ -1175,6 +1175,87 @@ mod mp4_remux_tests {
         assert_eq!(file_times(&file)[0], (0, -40_000_000));
     }
 
+    /// An x264 MP4 with B-frames remuxes through `FMp4Mux` (#886). Its
+    /// first three samples demux at DTS zero, the two decoded before it
+    /// clamped there; the fragmented muxer closed the first two at a
+    /// duration of zero, their decode times tied. It now decodes them back
+    /// from the first that advances, as `Mp4Mux` does (#716), and moves the
+    /// track's media timeline on by the earliest, which is before zero, with
+    /// an edit list taking it back off: the decode times it writes rise
+    /// from zero, no sample lasts nothing, and the fragments read back with
+    /// every frame at its own presentation time. The `mp4` crate reads the
+    /// boxes, so the check is not the tree reading itself.
+    #[test]
+    fn an_x264_mp4_with_b_frames_remuxes_through_fmp4mux() {
+        use parallax::element::{Demuxer, Muxer, MuxerInput, PadId};
+        use parallax::elements::{FMp4Demux, FMp4Mux};
+
+        let len = H264_BFRAMES_MP4.len() as u64;
+        let mut demux = Mp4Demux::new(Cursor::new(H264_BFRAMES_MP4.to_vec()), len).unwrap();
+        let track = demux.video_track_id().expect("a video track");
+        let mut mux = FMp4Mux::new().with_video();
+        let (mut source, mut stream) = (Vec::new(), Vec::new());
+        while let Some(s) = demux.read_sample(track).unwrap() {
+            source.push((s.pts_ns, s.dts_ns));
+            let out = mux.mux(MuxerInput::new(PadId(0), s.buffer));
+            if let Some(out) = out.expect("FMp4Mux takes what Mp4Demux reads") {
+                stream.extend_from_slice(out.as_bytes());
+            }
+        }
+        while let Some(out) = mux.flush().unwrap() {
+            stream.extend_from_slice(out.as_bytes());
+        }
+        assert_eq!(source.len(), 24);
+        assert!(
+            source[0].1 == source[2].1 && source[2].1 < source[3].1,
+            "the demuxer clamps the first two decode times: {source:?}"
+        );
+        // FMP4_FROM_MP4_KEEP=<file> keeps the stream, for ffprobe.
+        if let Some(keep) = std::env::var_os("FMP4_FROM_MP4_KEEP") {
+            std::fs::write(keep, &stream).unwrap();
+        }
+
+        let reader = mp4::Mp4Reader::read_header(Cursor::new(&stream), stream.len() as u64)
+            .expect("the mp4 crate reads the fragments");
+        // Each sample's decode time as the fragments write it: its tfdt plus
+        // the durations before it in its run.
+        let (mut decode, mut durations) = (Vec::new(), Vec::new());
+        for traf in reader.moofs.iter().flat_map(|moof| &moof.trafs) {
+            let mut at = traf.tfdt.as_ref().expect("a tfdt").base_media_decode_time;
+            for &duration in &traf.trun.as_ref().expect("a trun").sample_durations {
+                decode.push(at);
+                durations.push(duration);
+                at += u64::from(duration);
+            }
+        }
+        assert_eq!(decode.len(), source.len());
+        assert!(durations.iter().all(|&d| d > 0), "{durations:?}");
+        assert_eq!(decode[0], 0, "{decode:?}");
+        assert!(decode.windows(2).all(|w| w[0] < w[1]), "{decode:?}");
+        // The two frames decoded before zero (512 of the source's 12288
+        // ticks a second each, 3750 at 90 kHz), taken back off by the edit.
+        let edit = reader.moov.traks[0]
+            .edts
+            .as_ref()
+            .and_then(|e| e.elst.as_ref());
+        let edit = edit.expect("an edit list");
+        let entries: Vec<(u64, i64)> = edit
+            .entries
+            .iter()
+            .map(|e| (e.segment_duration, e.media_time as i64))
+            .collect();
+        assert_eq!(entries, [(0, 7500)]);
+
+        let mut demux = FMp4Demux::new();
+        let mut back: Vec<_> = demux.push(&stream).expect("demux").0.into_iter().collect();
+        back.extend(Demuxer::flush(&mut demux).expect("flush").0);
+        let back: Vec<(u64, u64)> = back
+            .iter()
+            .map(|(_, b)| (b.metadata().pts.nanos(), b.metadata().dts.nanos()))
+            .collect();
+        assert_eq!(back, source, "every frame read back at the source's times");
+    }
+
     /// The issue's own graph (#716): `Mp4DemuxSource` into `Mp4FileSink`,
     /// which ended the run at the second sample.
     #[tokio::test(flavor = "multi_thread")]

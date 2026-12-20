@@ -1333,6 +1333,39 @@ converter cannot read is `UnsupportedPixelFormat`, and a stated format
 without dimensions is an error. Size detection is kept only for a buffer
 that states no format to an element told none.
 
+### Fixed: `FMp4Mux` gives back first decode times a demuxer clamped at zero (#886)
+
+`FMp4Writer` (so `FMp4Mux`, and a `DashSink` fed by it) took a decode
+time equal to the one before it and closed that sample at a duration of
+zero. A reordered stream decodes its first frames before it shows the
+first, and a demuxer that counts from zero clamps their decode times
+there. So an x264 MP4 with B-frames read by `Mp4Demux`, or a derived
+B-frame stream that `FMp4Mux` wrote (#780) read back by `FMp4Demux`,
+starts with two or three samples that state one decode time, and each but
+the last was written lasting nothing. The writer now does what `Mp4Mux`
+does with the same samples (#716). It holds a run of a track's first
+samples that state the first one's decode time, each after the first shown
+later than it, at most 17 of them. At the first decode time that advances
+it decodes them back, each its stated duration before the next. Those
+times are before zero, which a fragment's `tfdt` cannot say, so the
+track's media timeline is moved on by the earliest, and the init segment
+carries an edit list that takes it back off, as for a derived track.
+ffprobe gives the x264 MP4 remuxed this way the source's packet times and
+a start of 0.000000, and it decodes to the source's frames. A derived
+stream muxed, read back and muxed again is written the same bytes both
+times. The two muxers share the arithmetic, now
+`parallax_media::reorder::tied_lead_in`.
+
+The edit is in the init segment, so for a video track that states its
+decode times the init segment now waits for the track's second sample, or
+for the end of a tied run at its start, or for the end of the stream. No
+fragment can end before then, and a stream whose first decode time is not
+tied is written the same bytes as before. A video track that states no
+decode times, such as an encoder's, cannot tie and does not hold the init
+segment back. A tie that gives back no lead-in is written as before: every
+frame shown at the time it is decoded, as from a producer that stamps
+nothing, or a run longer than 17.
+
 ### Fixed: `audioconvert` mixes a channel conflict, and the audio converters declare what they emit (#653, #654, #693)
 
 Negotiation covered a channel-count conflict, such as a mono source into a

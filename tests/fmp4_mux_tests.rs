@@ -201,6 +201,29 @@ fn a_stream_comes_back_sample_for_sample() {
     }
 }
 
+/// `tests/fixtures/tiny_h264_bframes.mkv`'s video, as `MkvDemux` gives it:
+/// x264 with B-frames, presentation times only.
+#[cfg(feature = "mkv-demux")]
+fn matroska_b_frames() -> Vec<(PadId, Buffer)> {
+    use parallax::element::DemuxerProduce;
+    let file = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tiny_h264_bframes.mkv"),
+    )
+    .expect("fixture");
+    let mut demux = parallax::elements::MkvDemux::new(std::io::Cursor::new(file)).unwrap();
+    let mut video = Vec::new();
+    loop {
+        match demux.produce().unwrap() {
+            DemuxerProduce::Routed(routed) => {
+                video.extend(routed.into_iter().map(|(_, b)| (VIDEO, b)));
+            }
+            DemuxerProduce::Eos => return video,
+            DemuxerProduce::WouldBlock => unreachable!("MkvDemux never blocks"),
+        }
+    }
+}
+
 /// An x264 stream with B-frames read from Matroska, which states no decode
 /// times, muxes to fragmented MP4 (#650): the writer derives them from the
 /// reorder depth its SPS states (2), and every frame comes back at its own
@@ -216,23 +239,7 @@ fn a_stream_comes_back_sample_for_sample() {
 #[cfg(feature = "mkv-demux")]
 #[test]
 fn a_matroska_stream_with_b_frames_muxes_to_fragmented_mp4() {
-    use parallax::element::DemuxerProduce;
-    let file = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/tiny_h264_bframes.mkv"),
-    )
-    .expect("fixture");
-    let mut demux = parallax::elements::MkvDemux::new(std::io::Cursor::new(file)).unwrap();
-    let mut video = Vec::new();
-    loop {
-        match demux.produce().unwrap() {
-            DemuxerProduce::Routed(routed) => {
-                video.extend(routed.into_iter().map(|(_, b)| (VIDEO, b)));
-            }
-            DemuxerProduce::Eos => break,
-            DemuxerProduce::WouldBlock => unreachable!("MkvDemux never blocks"),
-        }
-    }
+    let video = matroska_b_frames();
     assert_eq!(video.len(), 24);
     assert!(video.iter().all(|(_, b)| b.metadata().dts.is_none()));
     assert!(
@@ -297,25 +304,9 @@ fn a_matroska_stream_with_b_frames_muxes_to_fragmented_mp4() {
 #[test]
 fn a_matroska_stream_through_fragments_remuxes_to_mp4() {
     use parallax::codec::annexb::extract_param_sets;
-    use parallax::element::DemuxerProduce;
     use parallax::elements::demux::Mp4Demux;
     use parallax::elements::mux::{Mp4Mux, Mp4MuxConfig, Mp4VideoTrackConfig};
-    let file = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/tiny_h264_bframes.mkv"),
-    )
-    .expect("fixture");
-    let mut demux = parallax::elements::MkvDemux::new(std::io::Cursor::new(file)).unwrap();
-    let mut video = Vec::new();
-    loop {
-        match demux.produce().unwrap() {
-            DemuxerProduce::Routed(routed) => {
-                video.extend(routed.into_iter().map(|(_, b)| (VIDEO, b)));
-            }
-            DemuxerProduce::Eos => break,
-            DemuxerProduce::WouldBlock => unreachable!("MkvDemux never blocks"),
-        }
-    }
+    let video = matroska_b_frames();
     let fragments = concat(&mux_all(FMp4Mux::new().with_video(), &video));
     let (_, back) = read_back(&fragments);
     assert_eq!(back.len(), video.len());
@@ -355,6 +346,68 @@ fn a_matroska_stream_through_fragments_remuxes_to_mp4() {
         .map(|(_, b)| b.metadata().pts.nanos())
         .collect();
     assert_eq!(shown, want, "every frame at its own PTS");
+}
+
+/// A Matroska stream with B-frames through fragmented MP4 twice (#886):
+/// `FMp4Mux` derives its decode times and shifts the track by an edit list
+/// (#780), so `FMp4Demux` reads the first three back tied at zero, the
+/// lead-in's clamped there. The second `FMp4Mux` decodes them back from the
+/// first that advances and shifts the track by its own edit list: every
+/// frame is presented at its source PTS, no sample lasts nothing, the
+/// decode times it writes rise, and the stream is the first one's, byte for
+/// byte. It closed the first two at a duration of zero, their decode times
+/// tied.
+#[cfg(feature = "mkv-demux")]
+#[test]
+fn a_matroska_stream_through_fragments_twice_keeps_its_times() {
+    let video = matroska_b_frames();
+    let once = concat(&mux_all(FMp4Mux::new().with_video(), &video));
+    let (_, back) = read_back(&once);
+    let decode: Vec<_> = back.iter().map(|(_, b)| b.metadata().dts).collect();
+    assert!(
+        decode[0] == decode[2] && decode[2] < decode[3],
+        "the lead-in is clamped: {decode:?}"
+    );
+    let back: Vec<(PadId, Buffer)> = back.into_iter().map(|(_, b)| (VIDEO, b)).collect();
+    let twice = concat(&mux_all(FMp4Mux::new().with_video(), &back));
+    // FMP4_TWICE_KEEP=<file> keeps the stream, for ffprobe.
+    if let Some(keep) = std::env::var_os("FMP4_TWICE_KEEP") {
+        std::fs::write(keep, &twice).unwrap();
+    }
+
+    let (_, again) = read_back(&twice);
+    assert_eq!(again.len(), video.len());
+    for (i, (((_, sent), (_, given)), (_, got))) in video.iter().zip(&back).zip(&again).enumerate()
+    {
+        let (sent, given, got) = (sent.metadata(), given.metadata(), got.metadata());
+        assert!(got.duration > ClockTime::ZERO, "frame {i} lasts nothing");
+        assert_eq!(sent.pts, got.pts, "frame {i}: presented at its own time");
+        assert_eq!(given.dts, got.dts, "frame {i}: read back as it was given");
+    }
+    let (versions, times) = written_times(&twice);
+    assert!(
+        times.windows(2).all(|w| w[0].0 < w[1].0),
+        "the decode times written rise: {times:?}"
+    );
+    assert!(versions.iter().all(|&v| v == 0), "{versions:?}");
+    // The lead-in the first muxer derived, given back as the same edit: one,
+    // to the end of whatever the fragments bring.
+    let edits = edit_lists(&twice);
+    assert_eq!(edits, edit_lists(&once));
+    assert_eq!((edits.len(), edits[0].len()), (1, 1), "{edits:?}");
+    let (span, lead) = edits[0][0];
+    assert_eq!(span, 0);
+    let earliest = times.iter().map(|&(dts, cts)| dts as i64 + cts).min();
+    let first = video.iter().map(|(_, b)| b.metadata().pts).min().unwrap();
+    let ticks = |t: ClockTime| ((t.nanos() * 9 + 50_000) / 100_000) as i64;
+    assert_eq!(
+        earliest.map(|t| t - lead),
+        Some(ticks(first)),
+        "ffmpeg's start"
+    );
+    // What the second muxer was given is what the first one wrote, read
+    // back: it writes the same bytes.
+    assert!(twice == once, "the same stream, written twice");
 }
 
 /// A buffer the muxer refuses leaves nothing behind (#411's review): a

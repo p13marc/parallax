@@ -17,7 +17,7 @@ use crate::format::{AudioCodec, MediaFormat, VideoCodec};
 use crate::metadata::{BufferFlags, Metadata};
 use crate::mp4::{TrackEdit, with_edit_lists};
 use crate::output::UnitStore;
-use crate::reorder::{Decode, MAX_REORDER_DEPTH, ReorderClock};
+use crate::reorder::{Decode, MAX_REORDER_DEPTH, MAX_TIED_RUN, ReorderClock, tied_lead_in};
 
 /// Video is counted in 90 kHz ticks, as MPEG has always counted it.
 const VIDEO_TIMESCALE: u32 = 90_000;
@@ -87,15 +87,25 @@ struct Sample {
     dts_ns: ClockTime,
 }
 
-/// One of the first frames of an H.264 track whose decode times are
-/// derived, waiting for them: they are decoded before the earliest of the
-/// first `depth + 1` shown, which only the frame after them says (#717).
-/// Its bytes are in the track's `data` already.
+/// One of a video track's first samples, waiting for its decode time. Its
+/// bytes are in the track's `data` already.
+///
+/// On a track whose decode times are derived, the first `depth` frames:
+/// they are decoded before the earliest of the first `depth + 1` shown,
+/// which only the frame after them says (#717). On a track that states
+/// them, its first sample, and the run after it that states the same
+/// decode time, each shown later than it: a demuxer that counts from zero
+/// clamped them there, and they are decoded back from the first decode
+/// time that advances (#886).
 #[derive(Debug, Clone, Copy, Default)]
 struct Lead {
     /// Presentation time, in the track's timescale.
     pts: i64,
     pts_ns: ClockTime,
+    /// The decode time it states, in the track's timescale and as stated:
+    /// none (0 and `NONE`) for a derived frame.
+    dts: u64,
+    dts_ns: ClockTime,
     size: u32,
     sync: bool,
     /// What its buffer said it lasts.
@@ -122,19 +132,35 @@ struct Track {
     last_duration: u32,
     /// Whether a buffer of the track has stated its decode time.
     states_dts: bool,
-    /// What derives the decode times of an H.264 track that states none,
-    /// and the lead-in its media timeline is moved on by, which its edit
-    /// list takes back off (below, in `take_video`). A track derives from
-    /// its first sample, which also sets it up, or never, so the init
-    /// segment, which waits for every track to be set up, knows which
-    /// tracks have an edit. Once a track derives, it derives to its end.
-    derived: Option<(ReorderClock, i64)>,
-    /// The first `lead_len` are the track's first frames, in decode order,
-    /// while the clock says their decode times are not yet known: there is
-    /// no sample before them, and their bytes are all of `data`. Letting
-    /// them go sets `lead_len` to zero and leaves them where they are, so a
-    /// [`Mark`] that kept the count puts them back.
-    lead: [Lead; MAX_REORDER_DEPTH as usize],
+    /// What derives the decode times of an H.264 track that states none
+    /// (below, in `take_video`). A track derives from its first sample,
+    /// which also sets it up, or never; once it derives, it derives to its
+    /// end.
+    derived: Option<ReorderClock>,
+    /// How far the track's media timeline is moved on, in its timescale. A
+    /// fragmented track's decode times cannot be before zero, so a track
+    /// whose first ones are is written that much later, its decode and
+    /// composition times alike, and its edit list takes it back off
+    /// (`edit`): each frame is presented at its own time. A derived
+    /// track's lead-in (#780); for a track that states its decode times,
+    /// how far before zero its tied first samples are decoded back to
+    /// (#886). Zero for every other track.
+    shift: u64,
+    /// Whether `shift` is known, which the init segment, carrying the edit,
+    /// waits for: a derived track's at its first sample, which also sets it
+    /// up; a stated track's once the sample after its first says whether a
+    /// tied run follows, and once that run is let go if one does — at most
+    /// [`MAX_TIED_RUN`] samples on — or at the end of the stream; a track
+    /// whose first sample states no decode time and that does not derive
+    /// (an encoder's) at that sample, as no tie can form. An audio track has
+    /// none to know.
+    settled: bool,
+    /// The first `lead_len` are the track's first samples, in decode order,
+    /// while their decode times are not known ([`Lead`]): there is no sample
+    /// before them, and their bytes are all of `data`. Letting them go sets
+    /// `lead_len` to zero and leaves them where they are, so a [`Mark`] that
+    /// kept the count puts them back.
+    lead: [Lead; MAX_TIED_RUN],
     lead_len: usize,
 }
 
@@ -153,7 +179,9 @@ struct Mark {
     timescale: u32,
     set_up: bool,
     states_dts: bool,
-    derived: Option<(ReorderClock, i64)>,
+    derived: Option<ReorderClock>,
+    shift: u64,
+    settled: bool,
     lead_len: usize,
 }
 
@@ -168,6 +196,8 @@ impl Track {
             set_up: self.setup.is_some(),
             states_dts: self.states_dts,
             derived: self.derived,
+            shift: self.shift,
+            settled: self.settled,
             lead_len: self.lead_len,
         }
     }
@@ -183,6 +213,8 @@ impl Track {
         self.timescale = mark.timescale;
         self.states_dts = mark.states_dts;
         self.derived = mark.derived;
+        self.shift = mark.shift;
+        self.settled = mark.settled;
         self.lead_len = mark.lead_len;
         if !mark.set_up {
             self.setup = None;
@@ -207,7 +239,9 @@ impl Track {
             last_duration: 0,
             states_dts: false,
             derived: None,
-            lead: [Lead::default(); MAX_REORDER_DEPTH as usize],
+            shift: 0,
+            settled: kind == Kind::Audio,
+            lead: [Lead::default(); MAX_TIED_RUN],
             lead_len: 0,
         }
     }
@@ -252,23 +286,29 @@ impl Track {
         Ok(())
     }
 
-    /// Push the lead-in, its decode times now known: `clock`'s, moved on by
-    /// `lead` (`take_video`), and its composition times with them. Each
-    /// frame learns its duration from the next, the last from the frame
-    /// after the lead-in, or the end of the stream.
-    fn release_lead(&mut self, clock: &ReorderClock, lead: i64) -> Result<()> {
+    /// Hold one of the track's first samples back until its decode time is
+    /// known.
+    fn hold(&mut self, lead: Lead) {
+        self.lead[self.lead_len] = lead;
+        self.lead_len += 1;
+    }
+
+    /// Push the samples held back, their decode times now known:
+    /// `decode`'s, in order, moved on by `shift`, and their composition
+    /// times with them. Each learns its duration from the next, the last
+    /// from the sample after them, or the end of the stream.
+    fn release_lead(&mut self, decode: impl IntoIterator<Item = i64>) -> Result<()> {
         let held = std::mem::take(&mut self.lead_len);
-        for (k, decode) in clock.lead_in().take(held).enumerate() {
+        let shift = self.shift as i64;
+        for (k, decode) in decode.into_iter().take(held).enumerate() {
             let waiting = self.lead[k];
-            let dts = u64::try_from(decode + lead).unwrap_or(0);
-            let cts = i32::try_from(waiting.pts - decode)
-                .map_err(|_| Error::Element("fmp4mux: PTS and DTS too far apart".into()))?;
+            let dts = u64::try_from(decode + shift).unwrap_or(0);
             self.push(
                 Sample {
                     dts,
                     duration: 0,
                     size: waiting.size,
-                    cts,
+                    cts: offset(waiting.pts, decode)?,
                     sync: waiting.sync,
                     pts_ns: waiting.pts_ns,
                     dts_ns: ClockTime::from_nanos(nanos(dts, self.timescale)),
@@ -279,14 +319,112 @@ impl Track {
         Ok(())
     }
 
-    /// The track's edit, for the init segment: a track whose decode times
-    /// are derived is presented from the lead-in into its media timeline
-    /// on (`take_video`), to the end of whatever the fragments bring. Every
-    /// other track has none.
+    /// Take a sample that states its decode time (#886).
+    ///
+    /// A reordered stream decodes its first frames before it shows the
+    /// first, and a demuxer that counts from zero clamps their decode times
+    /// there: `Mp4Demux` reads an x264 MP4 so, and `FMp4Demux` a track a
+    /// derived lead-in shifted (#780). So the track's first sample waits for
+    /// the next, which says whether a run tied at its decode time follows:
+    /// samples that state the same time, each shown later than it, as
+    /// `Mp4Mux` holds them (#716), at most [`MAX_TIED_RUN`]. The first
+    /// decode time past them decodes them back, each what it states it
+    /// lasts (else the track's guess) before the one after it
+    /// ([`tied_lead_in`]), and the track's media timeline is moved on by the
+    /// earliest, if it is before zero: a fragmented track's decode time
+    /// cannot be. Anything else lets what waits go as stated — a first
+    /// sample alone, or a tie that gives back no lead-in: every frame shown
+    /// at the time it is decoded (a producer that stamps nothing), or a run
+    /// longer than a decoder holds back. A decode time that does not advance
+    /// then closes a sample at a duration of zero, as it always did. A track
+    /// whose first sample states no decode time — each frame decoded at its
+    /// PTS — holds nothing back: no tie can form.
+    fn take_stated(&mut self, sample: Lead) -> Result<()> {
+        // Refused now, not when the samples held with it are let go.
+        offset(sample.pts, sample.dts as i64)?;
+        if !self.states_dts {
+            // The track's first sample states no decode time, so each frame
+            // decodes when it is shown (an encoder's, whose SPS states no
+            // reorder depth): no tie can form, and there is no edit to wait
+            // for. `states_dts` already counts this sample, so only the
+            // first can settle the track here, with nothing held.
+            self.settled = true;
+        }
+        if !self.settled {
+            let Some(first) = self.lead[..self.lead_len].first() else {
+                // The track's first sample: the next says whether a run
+                // tied to it follows.
+                self.hold(sample);
+                return Ok(());
+            };
+            let tie = first.dts;
+            if sample.dts == tie && sample.pts > tie as i64 && self.lead_len < MAX_TIED_RUN {
+                self.hold(sample);
+                return Ok(());
+            }
+            if sample.dts > tie && self.lead_len > 1 {
+                self.untie(Some(sample.dts))?;
+            } else {
+                self.release_stated()?;
+            }
+            self.settled = true;
+        }
+        self.push_stated(sample)
+    }
+
+    /// Decode the samples held, a tied run, back from `next`, the decode
+    /// time after them, or from the tie at the end of the stream, and let
+    /// them go: the track's media timeline is moved on by the earliest, if
+    /// it is before zero.
+    fn untie(&mut self, next: Option<u64>) -> Result<()> {
+        let held = &self.lead[..self.lead_len];
+        let times = tied_lead_in(
+            held[0].dts as i64,
+            held.iter()
+                .map(|lead| i64::from(self.guess_duration(lead.stated))),
+            next.map(|next| next as i64),
+        );
+        self.shift = times[0].min(0).unsigned_abs();
+        self.release_lead(times)
+    }
+
+    /// Push the samples held as they were stated.
+    fn release_stated(&mut self) -> Result<()> {
+        let held = std::mem::take(&mut self.lead_len);
+        for k in 0..held {
+            self.push_stated(self.lead[k])?;
+        }
+        Ok(())
+    }
+
+    /// Push a sample at the decode time it states, moved on by `shift`,
+    /// presented as it states.
+    fn push_stated(&mut self, sample: Lead) -> Result<()> {
+        let dts = sample.dts + self.shift;
+        let dts_ns = match self.shift {
+            0 => sample.dts_ns,
+            _ => ClockTime::from_nanos(nanos(dts, self.timescale)),
+        };
+        self.push(
+            Sample {
+                dts,
+                duration: 0,
+                size: sample.size,
+                cts: offset(sample.pts, sample.dts as i64)?,
+                sync: sample.sync,
+                pts_ns: sample.pts_ns,
+                dts_ns,
+            },
+            sample.stated,
+        )
+    }
+
+    /// The track's edit, for the init segment: a track whose media timeline
+    /// is moved on (`shift`) is presented from that far into it on, to the
+    /// end of whatever the fragments bring. Every other track has none.
     fn edit(&self) -> Option<TrackEdit> {
-        let (_, lead) = self.derived?;
-        Some(TrackEdit {
-            media_time: u64::try_from(lead).ok().filter(|&lead| lead > 0)?,
+        (self.shift > 0).then_some(TrackEdit {
+            media_time: self.shift,
             span: 0,
             timescale: self.timescale,
         })
@@ -316,6 +454,14 @@ impl Track {
     fn bytes_of(&self, n: usize) -> usize {
         self.samples[..n].iter().map(|s| s.size as usize).sum()
     }
+}
+
+/// A sample's composition offset: presented at `pts`, decoded at `decode`,
+/// in its track's timescale.
+fn offset(pts: i64, decode: i64) -> Result<i32> {
+    pts.checked_sub(decode)
+        .and_then(|offset| i32::try_from(offset).ok())
+        .ok_or_else(|| Error::Element("fmp4mux: PTS and DTS too far apart".into()))
 }
 
 /// `ns` nanoseconds in `timescale` ticks, rounded.
@@ -366,7 +512,13 @@ pub struct FMp4MuxStats {
 /// counted), the audio at its first ADTS frame, or at construction when
 /// `with_audio` is given a configuration — raw AAC states nothing about
 /// itself. A track that ends without having said, or stays silent while ten
-/// seconds of the others go by, is left out, with a warning.
+/// seconds of the others go by, is left out, with a warning. A video track
+/// that states its decode times also holds it back until its edit is known
+/// (below): to its second sample, or past a tied run at its start — at most
+/// [`MAX_TIED_RUN`] samples — or to the end of the stream. Nothing is cut
+/// meanwhile, as no fragment ends before the video's second sample. One
+/// that states none — an encoder's, which decodes each frame when it is
+/// shown — has no edit to wait for, and does not hold it back.
 ///
 /// **A fragment the store has no room for is held**, whole, and written
 /// before anything else at the next `push` or `pop`; `push` answers
@@ -380,6 +532,19 @@ pub struct FMp4MuxStats {
 /// shown, so its timeline is moved on by that lead-in, and the init segment
 /// carries an edit list that takes it back off: each frame is presented at
 /// its own time (#780).
+///
+/// **First decode times a demuxer clamped at zero** — the frames a
+/// reordered stream decodes before it shows the first, which `Mp4Demux`
+/// reads from an x264 MP4 at zero, and `FMp4Demux` from a track shifted as
+/// above — are given back, as `Mp4Mux` gives them back (#716, #886): a run
+/// of a track's first samples that state the first one's decode time, each
+/// after the first shown later than it, at most [`MAX_TIED_RUN`], is
+/// decoded back from the first decode time that advances, each what it
+/// states it lasts before the next ([`tied_lead_in`]). The track's timeline
+/// is moved on by the earliest, before zero, and the init segment's edit
+/// list takes it back off. A tie that gives back no lead-in — every frame
+/// shown at the time it is decoded, or a longer run — is written as stated,
+/// a sample of no duration, as before.
 ///
 /// A track's decode time only moves forward: a timeline that restarts is an
 /// error. No HEVC, AV1 or Opus, one track of a kind, no `sidx`.
@@ -630,12 +795,14 @@ impl<S: UnitStore> FMp4Writer<S> {
         // and ffmpeg reads it (#780). Moving the decode times alone, each
         // B-frame decoded after it was shown, a negative offset, which
         // ffmpeg presents a frame late. Any other stream that states none
-        // decodes at its PTS.
+        // decodes at its PTS, and one that states them is taken as it
+        // states them, its first decode times given back if a demuxer
+        // clamped them (`Track::take_stated`, #886).
         let derives = track.derived.is_some()
             || (meta.dts.is_none() && !track.states_dts && reorder_depth > 0);
-        let (dts, dts_ns, offset) = if derives {
-            let (mut clock, lead) = match track.derived {
-                Some(derived) => derived,
+        let (dts, dts_ns, cts) = if derives {
+            let mut clock = match track.derived {
+                Some(clock) => clock,
                 None => {
                     let frame = meta
                         .duration
@@ -654,7 +821,11 @@ impl<S: UnitStore> FMp4Writer<S> {
                              of {frame} ticks"
                         ))
                     })?;
-                    (clock, i64::from(reorder_depth) * frame)
+                    // The lead-in, settled by the first sample, which also
+                    // sets the track up.
+                    track.shift = u64::from(reorder_depth) * frame.unsigned_abs();
+                    track.settled = true;
+                    clock
                 }
             };
             let pts_ticks = i64::try_from(pts).map_err(|_| {
@@ -668,38 +839,45 @@ impl<S: UnitStore> FMp4Writer<S> {
                      (max_num_reorder_frames={reorder_depth}), or shows a frame twice"
                 ))
             })?;
-            track.derived = Some((clock, lead));
+            track.derived = Some(clock);
             let Decode::At(decode) = decode else {
                 // One of the first `depth`: when it decodes waits for the
                 // frame after them (#717). Its bytes wait in `data`.
-                track.lead[track.lead_len] = Lead {
+                track.hold(Lead {
                     pts: pts_ticks,
                     pts_ns,
+                    dts: 0,
+                    dts_ns: ClockTime::NONE,
                     size,
                     sync,
                     stated: meta.duration,
-                };
-                track.lead_len += 1;
+                });
                 return Ok(());
             };
             // The frame after the lead-in: the frames held for it decode
             // now, the last of them a frame before it.
-            track.release_lead(&clock, lead)?;
+            track.release_lead(clock.lead_in())?;
             // The clock's first decode time is the earliest of the first
             // `depth + 1` PTS less the lead-in, and they only grow: with it
             // added back, none is before that PTS. The offset is the PTS
             // less the clock's own decode time, which is never after it.
-            let dts = u64::try_from(decode + lead).unwrap_or(0);
+            let dts = u64::try_from(decode + track.shift as i64).unwrap_or(0);
             let dts_ns = ClockTime::from_nanos(nanos(dts, track.timescale));
-            (dts, dts_ns, pts_ticks - decode)
+            (dts, dts_ns, offset(pts_ticks, decode)?)
         } else {
             let dts_ns = meta.effective_dts();
-            let dts = ticks(dts_ns.nanos(), track.timescale);
-            (dts, dts_ns, pts as i64 - dts as i64)
+            track.states_dts |= meta.dts.is_some();
+            return track.take_stated(Lead {
+                pts: pts as i64,
+                pts_ns,
+                dts: ticks(dts_ns.nanos(), track.timescale),
+                dts_ns,
+                size,
+                sync,
+                stated: meta.duration,
+            });
         };
         track.states_dts |= meta.dts.is_some();
-        let cts = i32::try_from(offset)
-            .map_err(|_| Error::Element("fmp4mux: PTS and DTS too far apart".into()))?;
         track.push(
             Sample {
                 dts,
@@ -877,7 +1055,12 @@ impl<S: UnitStore> FMp4Writer<S> {
                 track.data.clear();
             }
         }
-        if self.tracks.iter().any(|t| t.setup.is_none() && !t.absent)
+        // A track set up whose edit is not known yet (a stated video
+        // track's first samples, `Track::settled`) holds it back too.
+        if self
+            .tracks
+            .iter()
+            .any(|t| !t.absent && (t.setup.is_none() || !t.settled))
             || self.tracks.iter().all(|t| t.absent)
         {
             return Ok(false);
@@ -900,12 +1083,13 @@ impl<S: UnitStore> FMp4Writer<S> {
     /// (`avcC`, `esds`) are written exactly as `Mp4Mux` writes them — from a
     /// file with no samples, whose tables are therefore already empty.
     ///
-    /// A track whose decode times are derived gets an edit list, spliced in
-    /// as `Mp4Mux` splices its own (`with_edit_lists`): one edit, from the
-    /// lead-in on, of no stated duration — the fragments' length is not
-    /// known yet. Whether a track derives, and its lead-in, are settled by
-    /// its first sample, which is also what sets it up, so they are known
-    /// here: this runs once every track is set up or left out.
+    /// A track whose media timeline is moved on (`Track::shift`: a derived
+    /// lead-in, #780, or the tied first decode times of a stated track given
+    /// back before zero, #886) gets an edit list, spliced in as `Mp4Mux`
+    /// splices its own (`with_edit_lists`): one edit, from that far into its
+    /// media on, of no stated duration — the fragments' length is not known
+    /// yet. This runs once every track is set up and its shift known
+    /// (`Track::settled`), or left out.
     fn init_segment(&mut self) -> Result<Vec<u8>> {
         let crate_error = |e: mp4::Error| Error::Element(format!("fmp4mux: init segment: {e}"));
         let brand = |s: &str| s.parse::<mp4::FourCC>().expect("a four-letter brand");
@@ -1153,11 +1337,17 @@ impl<S: UnitStore> FMp4Writer<S> {
     fn close(&mut self) -> Result<()> {
         for track in &mut self.tracks {
             track.ended = true;
-            // A stream that ended within its reorder depth: its lead-in is
-            // decoded before the earliest frame it has.
-            if let Some((clock, lead)) = track.derived {
-                track.release_lead(&clock, lead)?;
+            // The samples still held: a derived lead-in that ended within
+            // its reorder depth, decoded before the earliest frame it has
+            // (#717); a stated track's first sample alone, as it states it,
+            // or a run tied to it, decoded back from the time they state,
+            // the last of them at it (#886).
+            match track.derived {
+                Some(clock) => track.release_lead(clock.lead_in())?,
+                None if track.lead_len > 1 => track.untie(None)?,
+                None => track.release_stated()?,
             }
+            track.settled = true;
             if let Some(open) = track.open.take() {
                 track.samples.push(open);
             }
@@ -1549,6 +1739,218 @@ mod tests {
         let shown: Vec<ClockTime> = read.iter().map(|(_, u)| u.metadata().pts).collect();
         let want = [0, 40, 80, 120, 200, 240].map(ClockTime::from_millis);
         assert_eq!(shown, want);
+    }
+
+    /// x264's I P B B P B B with a pyramid, 40 ms a frame: where each frame
+    /// is shown and where it is decoded, in frames, in decode order. The
+    /// first two decode before zero.
+    const SHOWN: [u64; 7] = [0, 3, 1, 2, 6, 4, 5];
+    const DECODED: [i64; 7] = [-2, -1, 0, 1, 2, 3, 4];
+
+    /// Frame `n` of [`SHOWN`], `at` milliseconds on, stating its decode time
+    /// as a demuxer that counts from zero states it: one before zero is
+    /// clamped there (`Mp4Demux`, `FMp4Demux`, #716).
+    fn clamped(n: usize, at: u64) -> (Vec<u8>, Metadata) {
+        let (au, mut meta) = access_unit(n as u8, n == 0, at + SHOWN[n] * 40);
+        meta.dts = ClockTime::from_millis(at + DECODED[n].max(0) as u64 * 40);
+        (au, meta)
+    }
+
+    /// The decode times a stream states, its first three tied at zero
+    /// (#886): `Mp4Demux` clamps an x264 MP4's lead-in there, and
+    /// `FMp4Demux` a derived track's (#780). They are decoded back from the
+    /// first that advances, each its stated duration before the next — the
+    /// source's — and the track's media timeline is moved on by the
+    /// earliest, before zero, which the init segment's edit list takes back
+    /// off: the form a derived track has. Each frame comes back at its own
+    /// time. The writer closed the first two at a duration of zero, their
+    /// decode times tied, and wrote no edit list.
+    #[test]
+    fn first_decode_times_a_demuxer_clamped_at_zero_are_given_back() {
+        let frames = (0..SHOWN.len()).map(|n| clamped(n, 0));
+        let stream = write_all(FMp4Writer::new(VecStore).with_video(), frames);
+
+        // The lead-in, two frames of 3600 ticks.
+        assert_eq!(edit_lists(&stream), [[(0, 7200)]], "one edit, to the end");
+        let (versions, times) = written_times(&stream);
+        assert_eq!(versions, [0], "nothing is negative: version 0");
+        let want: Vec<(u64, i64)> = DECODED
+            .iter()
+            .zip(&SHOWN)
+            .map(|(&d, &s)| (((d + 2) * 3600) as u64, (s as i64 - d) * 3600))
+            .collect();
+        assert_eq!(times, want, "the source's decode times, moved on");
+        assert!(times.windows(2).all(|w| w[0].0 < w[1].0), "{times:?}");
+
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        assert_eq!(read.len(), SHOWN.len());
+        for (n, (_, unit)) in read.iter().enumerate() {
+            let meta = unit.metadata();
+            assert_eq!(unit.as_bytes().last(), Some(&(0x80 | n as u8)), "frame {n}");
+            assert_eq!(meta.pts, ClockTime::from_millis(SHOWN[n] * 40), "frame {n}");
+            assert_eq!(meta.duration, ClockTime::from_millis(40), "frame {n}");
+            // Before zero, clamped there by the reader, as in the source.
+            let decode = ClockTime::from_millis(DECODED[n].max(0) as u64 * 40);
+            assert_eq!(meta.dts, decode, "frame {n}");
+        }
+    }
+
+    /// The init segment carries a stated track's edit, and only the sample
+    /// after the first says whether there is one (#886): it waits for the
+    /// first decode time that advances, past a tied run, or for the second
+    /// sample of a stream that does not tie. It went out with the first
+    /// sample, before a tie could be seen.
+    #[test]
+    fn the_init_segment_waits_for_a_stated_tracks_edit() {
+        let mut writer = FMp4Writer::new(VecStore).with_video();
+        for n in 0..3 {
+            let (au, meta) = clamped(n, 0);
+            writer.push(0, &au, &meta).unwrap();
+            assert!(writer.pop().is_none(), "frame {n}: the edit is not known");
+        }
+        let (au, meta) = clamped(3, 0);
+        writer.push(0, &au, &meta).unwrap();
+        let init = writer
+            .pop()
+            .expect("the init segment, at the decode time that advances");
+        assert!(init.metadata().flags.contains(BufferFlags::HEADER));
+        assert_eq!(edit_lists(init.as_bytes()), [[(0, 7200)]]);
+
+        // Decoded a frame apart from the first: no tie, no edit.
+        let mut writer = FMp4Writer::new(VecStore).with_video();
+        let mut push = |n: u8| {
+            let (au, mut meta) = access_unit(n, n == 0, u64::from(n) * 40);
+            meta.dts = meta.pts;
+            writer.push(0, &au, &meta).unwrap();
+            writer.pop()
+        };
+        assert!(
+            push(0).is_none(),
+            "the first sample says nothing of the next"
+        );
+        let init = push(1).expect("the init segment, at the second sample");
+        assert!(init.metadata().flags.contains(BufferFlags::HEADER));
+        assert!(edit_lists(init.as_bytes()).is_empty());
+    }
+
+    /// A track whose first sample states no decode time and that does not
+    /// derive them — an encoder's, its SPS stating no reorder depth —
+    /// decodes each frame when it is shown: no tie can form, and the init
+    /// segment goes out with the first sample. Only a track that states its
+    /// decode times waits for its edit (#886). The stream is the one written
+    /// for the same frames stating those decode times.
+    #[test]
+    fn the_init_segment_of_a_track_that_states_no_decode_times_waits_for_nothing() {
+        // An SPS cut short of its VUI: no reorder depth.
+        let sps = [0x67, 0x42, 0x00, 0x1e, 0xab];
+        let frames = || (0..5u8).map(|n| access_unit_with(&sps, n, n == 0, u64::from(n) * 40));
+        let mut writer = FMp4Writer::new(VecStore).with_video();
+        let (au, meta) = frames().next().unwrap();
+        assert!(meta.dts.is_none());
+        writer.push(0, &au, &meta).unwrap();
+        let init = writer
+            .pop()
+            .expect("the init segment, with the first sample");
+        assert!(init.metadata().flags.contains(BufferFlags::HEADER));
+        assert!(edit_lists(init.as_bytes()).is_empty());
+
+        let stated = frames().map(|(au, mut meta)| {
+            meta.dts = meta.pts;
+            (au, meta)
+        });
+        assert_eq!(
+            write_all(FMp4Writer::new(VecStore).with_video(), frames()),
+            write_all(FMp4Writer::new(VecStore).with_video(), stated)
+        );
+    }
+
+    /// A stream that ends while its first decode times are tied is decoded
+    /// back from the time they state, the last of them at it (#886).
+    #[test]
+    fn a_stream_that_ends_while_its_decode_times_are_tied_is_given_them_back() {
+        let frames = (0..3).map(|n| clamped(n, 0));
+        let stream = write_all(FMp4Writer::new(VecStore).with_video(), frames);
+        assert_eq!(edit_lists(&stream), [[(0, 7200)]]);
+        let (_, times) = written_times(&stream);
+        assert_eq!(times, [(0, 7200), (3600, 14_400), (7200, 3600)]);
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        let shown: Vec<ClockTime> = read.iter().map(|(_, u)| u.metadata().pts).collect();
+        assert_eq!(shown, [0, 120, 40].map(ClockTime::from_millis));
+    }
+
+    /// A tie past zero is decoded back too, and the track moved on only by
+    /// what is left before zero (#886). A sample refused meanwhile — its
+    /// decode time goes back from the tie — changes nothing: the run is
+    /// held as before, and the stream is written as if it had never come.
+    #[test]
+    fn a_sample_refused_while_decode_times_are_tied_changes_nothing() {
+        // Shown and decoded 40 ms on: the tie, and the third frame, at 40.
+        let frames = || (0..SHOWN.len()).map(|n| clamped(n, 40));
+        let mut writer = FMp4Writer::new(VecStore).with_video();
+        let mut stream = Vec::new();
+        for (n, (au, meta)) in frames().enumerate() {
+            writer.push(0, &au, &meta).unwrap();
+            if n == 1 {
+                let (au, mut meta) = access_unit(9, false, 200);
+                meta.dts = ClockTime::ZERO;
+                let error = writer.push(0, &au, &meta).unwrap_err().to_string();
+                assert!(error.contains("went back"), "{error}");
+            }
+            while let Some(unit) = writer.pop() {
+                stream.extend_from_slice(unit.as_bytes());
+            }
+        }
+        loop {
+            writer.finish().unwrap();
+            let Some(unit) = writer.pop() else { break };
+            stream.extend_from_slice(unit.as_bytes());
+        }
+        assert_eq!(
+            stream,
+            write_all(FMp4Writer::new(VecStore).with_video(), frames())
+        );
+        // The first frame decodes 40 ms before zero: one frame of lead-in.
+        assert_eq!(edit_lists(&stream), [[(0, 3600)]]);
+        let (_, times) = written_times(&stream);
+        let decode: Vec<u64> = times.iter().map(|&(dts, _)| dts).collect();
+        let want: Vec<u64> = DECODED.iter().map(|&d| ((d + 2) * 3600) as u64).collect();
+        assert_eq!(decode, want);
+    }
+
+    /// A stream that states one time for every frame, each shown at it — a
+    /// producer that stamps nothing — states no lead-in, and neither does a
+    /// tied run longer than a decoder holds back: each is written as it
+    /// always was, a sample closed at a duration of zero by a decode time
+    /// that does not advance, with no edit list (#886).
+    #[test]
+    fn decode_times_tied_with_no_lead_in_are_written_as_stated() {
+        let stamped_nothing = (0..4u8).map(|n| {
+            let (au, mut meta) = access_unit(n, n == 0, 0);
+            meta.dts = ClockTime::ZERO;
+            (au, meta)
+        });
+        let stream = write_all(FMp4Writer::new(VecStore).with_video(), stamped_nothing);
+        assert!(edit_lists(&stream).is_empty());
+        let (_, times) = written_times(&stream);
+        assert_eq!(times, [(0, 0); 4]);
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        let lasts: Vec<ClockTime> = read.iter().map(|(_, u)| u.metadata().duration).collect();
+        assert_eq!(lasts, [0, 0, 0, 40].map(ClockTime::from_millis));
+
+        // Eighteen frames decoded at zero, each shown later than the one
+        // before, then one decoded a frame on: one more than the run.
+        let long_run = (0..19u8).map(|n| {
+            let (au, mut meta) = access_unit(n, n == 0, u64::from(n) * 40);
+            meta.dts = ClockTime::from_millis(if n == 18 { 40 } else { 0 });
+            (au, meta)
+        });
+        let stream = write_all(FMp4Writer::new(VecStore).with_video(), long_run);
+        assert!(edit_lists(&stream).is_empty());
+        let (_, times) = written_times(&stream);
+        let decode: Vec<u64> = times.iter().map(|&(dts, _)| dts).collect();
+        let mut want = vec![0; 18];
+        want.push(3600);
+        assert_eq!(decode, want);
     }
 
     /// An open GOP that states no decode times (#717): the stream starts at
