@@ -51,7 +51,7 @@
 use crate::clock::ClockTime;
 use crate::error::{Error, Result};
 
-use parallax_media::reorder::{MAX_REORDER_DEPTH, ReorderClock};
+use parallax_media::reorder::{Decode, MAX_REORDER_DEPTH, ReorderClock};
 
 use mp4::{
     AacConfig, AudioObjectType, AvcConfig, ChannelConfig, MediaConfig, Mp4Config, Mp4Sample,
@@ -318,6 +318,14 @@ pub struct Mp4Mux<W: Write + Seek> {
     writer: Mp4Writer<Tail<W>>,
     /// Set by `finish`: the [`Tail`] holds what the crate writes from then
     /// on, so the moov can take an edit list before it reaches `W`.
+    ///
+    /// Shared, though only this thread ever sets or reads it: the crate's
+    /// `Mp4Writer` owns the `Tail` and gives no way back to it but
+    /// `into_writer`, which consumes the writer before the moov is written,
+    /// so the flag has to reach the `Tail` from outside. An `Arc` because
+    /// `Mp4Mux` must be `Send` — `Mp4FileSink` is a `Sink` and
+    /// `Mp4MuxTransform` a `Transform` — which an `Rc<Cell<bool>>` is not
+    /// (#786).
     hold: Arc<AtomicBool>,
     stats: Mp4MuxStats,
     tracks: Vec<TrackState>,
@@ -348,7 +356,8 @@ struct TrackState {
     /// nothing else of its time, so a sample waits here until the next one's
     /// decode time says how long it is.
     open: Option<OpenSample>,
-    /// The open sample's bytes.
+    /// The open sample's bytes; while `lead` waits, its samples', end to
+    /// end.
     open_bytes: bytes::BytesMut,
     /// The last duration a sample was given, for a last sample that states
     /// none.
@@ -369,6 +378,12 @@ struct TrackState {
     /// one: a decode time stated later is on another time base (review
     /// 1105).
     derived: Option<ReorderClock>,
+    /// The first `reorder_depth` samples of a track whose decode times are
+    /// derived, waiting for them: they are decoded before the earliest of
+    /// the first `reorder_depth + 1` shown, which only the sample after
+    /// them says (#717). They are the track's first, so none is open while
+    /// they wait. Empty from then on, and on every other track.
+    lead: Vec<LeadSample>,
     /// The first sample's decode time, and the earliest presentation time,
     /// in the track's timescale. The file counts decode times from the
     /// first, so a track whose first frame is shown after it is decoded
@@ -380,6 +395,18 @@ struct TrackState {
     /// its sample's duration, over the samples written. An edit lasts
     /// from the earliest presentation time to here.
     presented_end: i64,
+}
+
+impl TrackState {
+    /// Note a sample decoded at `dts` and presented at `pts`, both in the
+    /// track's timescale, for its edit.
+    fn place(&mut self, dts: i64, pts: i64) {
+        self.earliest_pts = match self.first_dts {
+            None => pts,
+            Some(_) => self.earliest_pts.min(pts),
+        };
+        self.first_dts.get_or_insert(dts);
+    }
 }
 
 /// One track's edit, for [`with_edit_lists`]: its media from `media_time`
@@ -401,6 +428,20 @@ struct OpenSample {
     sync: bool,
     /// What the producer said it lasts: read only if nothing comes after.
     stated: ClockTime,
+    /// How many of the track's `open_bytes` are its own: the first.
+    len: usize,
+}
+
+/// One of a derived track's lead-in samples, its decode time not yet known
+/// (#717). Its bytes are in the track's `open_bytes`, after those of the
+/// lead-in samples taken before it.
+#[derive(Debug, Clone, Copy)]
+struct LeadSample {
+    /// Presentation time, in the track's timescale.
+    pts: i64,
+    sync: bool,
+    stated: ClockTime,
+    len: usize,
 }
 
 /// `ns` nanoseconds in `timescale` ticks, rounded. Durations are differences
@@ -807,6 +848,7 @@ impl<W: Write + Seek> Mp4Mux<W> {
             reorder_depth: 0,
             states_dts: false,
             derived: None,
+            lead: Vec::new(),
             first_dts: None,
             earliest_pts: 0,
             presented_end: i64::MIN,
@@ -898,12 +940,16 @@ impl<W: Write + Seek> Mp4Mux<W> {
     /// for the same input: each frame's decode time is the (depth + 1)-th
     /// latest presentation time so far, and the first `depth` frames are
     /// decoded a frame apart (the first sample's `duration`, else 1/30 s)
-    /// before the first is shown. A track that derives does so from its
-    /// first sample to its last, and ignores a decode time stated later. On
-    /// every other track — another codec, audio, an SPS that does not say
-    /// — a sample is decoded when it is presented. Once a track has stated
-    /// a DTS, a sample that states none is decoded at its PTS: the stream
-    /// leaves out the ones equal to it, as an MPEG-TS PES does.
+    /// before the earliest of the first `depth + 1` is shown — the first
+    /// frame, unless the stream opens with frames shown before it (an open
+    /// GOP, #717). Those first `depth` samples are therefore written once
+    /// the one after them is taken, or by `finish`. A track that derives
+    /// does so from its first sample to its last, and ignores a decode time
+    /// stated later. On every other track — another codec, audio, an SPS
+    /// that does not say — a sample is decoded when it is presented. Once a
+    /// track has stated a DTS, a sample that states none is decoded at its
+    /// PTS: the stream leaves out the ones equal to it, as an MPEG-TS PES
+    /// does.
     ///
     /// The file counts each track's decode times from its first, so a track
     /// whose first frame is shown after it is decoded — derived or stated
@@ -917,7 +963,8 @@ impl<W: Write + Seek> Mp4Mux<W> {
     /// advance; presentation times that reorder deeper than the SPS says,
     /// or at all where nothing says how deep, when the decode times are not
     /// stated; and a gap or a reordering too large for the file's 32-bit
-    /// fields.
+    /// fields. A refused sample changes nothing: the track goes on as if it
+    /// had never come.
     pub fn write_sample(
         &mut self,
         track_id: u32,
@@ -977,20 +1024,34 @@ impl<W: Write + Seek> Mp4Mux<W> {
                         .map_or(track.fallback_duration, |d| {
                             d.min(u64::from(u32::MAX)) as u32
                         });
-                    ReorderClock::new(track.reorder_depth, i64::from(frame))
-                        .expect("a depth the SPS reader bounds, and a frame of a tick or more")
+                    // The SPS reader bounds the depth, but in another
+                    // function: one that did not would be refused here,
+                    // not panic (#786).
+                    ReorderClock::new(track.reorder_depth, i64::from(frame)).ok_or_else(|| {
+                        Error::Element(format!(
+                            "mp4mux: track {track_id} cannot derive decode times at a reorder \
+                             depth of {} (at most {MAX_REORDER_DEPTH}) and a frame of {frame} \
+                             ticks",
+                            track.reorder_depth
+                        ))
+                    })?
                 }
             };
-            let dts_ticks = clock.next(pts_ticks).ok_or_else(|| {
+            let decode = clock.next(pts_ticks).ok_or_else(|| {
                 Error::Element(format!(
                     "mp4mux: track {track_id} states no decode times, and they cannot be \
                      derived: the sample at {pts} is shown no later than the sample before \
                      it is decoded. The stream reorders deeper than its SPS says \
-                     (max_num_reorder_frames={}), shows a frame twice, or starts with frames \
-                     shown before its first",
+                     (max_num_reorder_frames={}), or shows a frame twice",
                     track.reorder_depth
                 ))
             })?;
+            let Decode::At(dts_ticks) = decode else {
+                // One of the first `depth`: when it decodes waits for the
+                // sample after them (#717).
+                self.hold_lead(index, clock, pts_ticks, is_sync, stated);
+                return Ok(());
+            };
             derived = Some(clock);
             dts_ticks
         };
@@ -1003,6 +1064,14 @@ impl<W: Write + Seek> Mp4Mux<W> {
                      from its decode time for a sample's offset"
                 ))
             })?;
+        if let Some(clock) = &derived
+            && !track.lead.is_empty()
+        {
+            // The sample after the lead-in: the samples held for it decode
+            // now, the last of them a frame before it.
+            self.release_lead(index, clock)?;
+        }
+        let track = &self.tracks[index];
         if let Some(open) = track.open {
             // A decode time that does not advance would close the held
             // sample at a duration of zero: every frame of a producer that
@@ -1035,7 +1104,7 @@ impl<W: Write + Seek> Mp4Mux<W> {
             self.write_open(index, duration)?;
         }
 
-        let len = self.scratch.len() as u64;
+        let len = self.scratch.len();
         let track = &mut self.tracks[index];
         std::mem::swap(&mut track.open_bytes, &mut self.scratch);
         track.open = Some(OpenSample {
@@ -1043,27 +1112,100 @@ impl<W: Write + Seek> Mp4Mux<W> {
             cts,
             sync: is_sync,
             stated,
+            len,
         });
         track.states_dts |= dts.is_some();
         if derived.is_some() {
             track.derived = derived;
         }
-        track.earliest_pts = match track.first_dts {
-            None => pts_ticks,
-            Some(_) => track.earliest_pts.min(pts_ticks),
-        };
-        track.first_dts.get_or_insert(dts_ticks);
+        track.place(dts_ticks, pts_ticks);
+        self.count(index, len, is_sync);
+        Ok(())
+    }
+
+    /// Hold the sample in `scratch` back as one of track `index`'s lead-in,
+    /// `clock` having said its decode time is not yet known (#717).
+    fn hold_lead(
+        &mut self,
+        index: usize,
+        clock: ReorderClock,
+        pts: i64,
+        sync: bool,
+        stated: ClockTime,
+    ) {
+        let len = self.scratch.len();
+        let track = &mut self.tracks[index];
+        track.open_bytes.extend_from_slice(&self.scratch);
+        track.lead.push(LeadSample {
+            pts,
+            sync,
+            stated,
+            len,
+        });
+        track.derived = Some(clock);
+        self.count(index, len, sync);
+    }
+
+    /// Give track `index`'s lead-in the decode times `clock` gives it now
+    /// (#717): each sample but the last is written, the one after it saying
+    /// how long it is, and the last is opened, for the next sample or
+    /// `finish` to close. Every offset and duration is checked before any
+    /// is written, so a refusal changes nothing.
+    fn release_lead(&mut self, index: usize, clock: &ReorderClock) -> Result<()> {
+        let track = &self.tracks[index];
+        // Each one's decode time, offset, and the duration of the one
+        // before it.
+        let mut times = [(0i64, 0i32, 0u32); MAX_REORDER_DEPTH as usize];
+        let mut before = None;
+        for ((time, lead), dts) in times.iter_mut().zip(&track.lead).zip(clock.lead_in()) {
+            let cts = lead
+                .pts
+                .checked_sub(dts)
+                .and_then(|cts| i32::try_from(cts).ok());
+            let gap = before.map_or(Some(0), |before| u32::try_from(dts - before).ok());
+            let (Some(cts), Some(gap)) = (cts, gap) else {
+                return Err(Error::Element(format!(
+                    "mp4mux: the first samples on track {} cannot be written: one is \
+                     presented too far from its decode time for a sample's offset, or they \
+                     decode too far apart for a sample's duration",
+                    index + 1
+                )));
+            };
+            before = Some(dts);
+            *time = (dts, cts, gap);
+        }
+        // They are the track's first samples: none is open before them.
+        debug_assert!(track.lead.is_empty() || track.open.is_none());
+        let lead = std::mem::take(&mut self.tracks[index].lead);
+        for (k, (lead, &(dts, cts, gap))) in lead.iter().zip(&times).enumerate() {
+            if k > 0 {
+                self.write_open(index, gap)?;
+            }
+            let track = &mut self.tracks[index];
+            track.open = Some(OpenSample {
+                dts,
+                cts,
+                sync: lead.sync,
+                stated: lead.stated,
+                len: lead.len,
+            });
+            track.place(dts, lead.pts);
+        }
+        Ok(())
+    }
+
+    /// Count a sample taken on track `index`.
+    fn count(&mut self, index: usize, len: usize, sync: bool) {
         self.stats.samples_written += 1;
-        self.stats.bytes_written += len;
-        if is_sync {
+        self.stats.bytes_written += len as u64;
+        if sync {
             self.stats.keyframes += 1;
         }
-        if track.video {
+        if self.tracks[index].video {
             self.stats.video_samples += 1;
         } else {
             self.stats.audio_samples += 1;
         }
-        Ok(())
     }
 
     /// Write track `index`'s open sample, `duration` ticks long.
@@ -1082,7 +1224,7 @@ impl<W: Write + Seek> Mp4Mux<W> {
             duration,
             rendering_offset: open.cts,
             is_sync: open.sync,
-            bytes: track.open_bytes.split().freeze(),
+            bytes: track.open_bytes.split_to(open.len).freeze(),
         };
         let written = self.writer.write_sample(index as u32 + 1, &sample);
         // Let go before anything else: it is what gives `open_bytes` its
@@ -1161,9 +1303,10 @@ impl<W: Write + Seek> Mp4Mux<W> {
         self.write_sample(track_id, data, pts, pts, duration, true)
     }
 
-    /// Get muxer statistics: the samples taken, the newest of each track
-    /// included, which is written once the next one or `finish` says how
-    /// long it is.
+    /// Get muxer statistics: the samples taken, those not yet written
+    /// included — the newest of each track, which is written once the next
+    /// one or `finish` says how long it is, and the first samples of a
+    /// track whose decode times are derived, while those wait (#717).
     pub fn stats(&self) -> &Mp4MuxStats {
         &self.stats
     }
@@ -1174,6 +1317,11 @@ impl<W: Write + Seek> Mp4Mux<W> {
     /// The muxer cannot be used after calling this method.
     pub fn finish(mut self) -> Result<W> {
         for index in 0..self.tracks.len() {
+            // A stream that ended within its reorder depth: its lead-in is
+            // decoded before the earliest frame it has.
+            if let Some(clock) = self.tracks[index].derived {
+                self.release_lead(index, &clock)?;
+            }
             let duration = self.last_duration(index);
             self.write_open(index, duration)?;
         }
@@ -2303,6 +2451,254 @@ mod tests {
         }
         let error = write(1).unwrap_err().to_string();
         assert!(error.contains("max_num_reorder_frames=2"), "{error}");
+    }
+
+    /// The last byte of every sample of `track` in `bytes`: which sample it
+    /// is, where a test writes its number there.
+    fn last_bytes(bytes: &[u8], track: u32) -> Vec<u8> {
+        let mut reader = mp4::Mp4Reader::read_header(Cursor::new(bytes), bytes.len() as u64)
+            .expect("a readable MP4");
+        let count = reader.sample_count(track).unwrap();
+        (1..=count)
+            .map(|id| {
+                *reader
+                    .read_sample(track, id)
+                    .unwrap()
+                    .unwrap()
+                    .bytes
+                    .last()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// An open GOP that states no decode times (#717): the stream starts at
+    /// a keyframe shown after the frames decoded behind it — a file cut at
+    /// an I-frame that is not an IDR. The lead-in goes before the earliest
+    /// of the first three frames shown, as ffmpeg puts it, so every frame
+    /// decodes no later than it is shown, and the edit list starts the
+    /// track at that frame. The lead-in hung off the first frame's time,
+    /// which left the frames shown before it no room: the stream was
+    /// refused at its second sample.
+    #[test]
+    fn an_open_gop_that_states_no_decode_times_is_given_them() {
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::h264()).unwrap();
+        let track = mux
+            .add_video_track(Mp4VideoTrackConfig::h264(
+                1920,
+                1080,
+                &X264_SPS,
+                &[0x68, 0xce],
+            ))
+            .unwrap();
+        // I B b b P B b b with a pyramid, 40 ms a frame: the I-frame is
+        // shown fourth, after the three decoded behind it.
+        for (n, shown) in [4u64, 2, 1, 3, 8, 6, 5, 7].into_iter().enumerate() {
+            mux.write_video_sample(
+                track,
+                &[0, 0, 0, 2, if n == 0 { 0x65 } else { 0x41 }, n as u8],
+                ClockTime::from_millis(shown * 40),
+                ClockTime::NONE,
+                ClockTime::from_millis(40),
+                n == 0,
+            )
+            .unwrap();
+        }
+        let bytes = mux.finish().unwrap().into_inner();
+        assert_eq!(last_bytes(&bytes, 1), [0, 1, 2, 3, 4, 5, 6, 7]);
+        // Decoded at -40, 0, 40 … 240 ms, each a frame long and presented
+        // at its own time.
+        assert_eq!(
+            samples(&bytes, 1),
+            [
+                (0, 3_600, 18_000),
+                (3_600, 3_600, 7_200),
+                (7_200, 3_600, 0),
+                (10_800, 3_600, 3_600),
+                (14_400, 3_600, 18_000),
+                (18_000, 3_600, 7_200),
+                (21_600, 3_600, 0),
+                (25_200, 3_600, 3_600),
+            ]
+        );
+        // From the earliest frame shown, 40 ms, for the eight frames.
+        assert_eq!(edits(&bytes), [Some((28_800, 7_200))]);
+    }
+
+    /// An open GOP that ends before the frame that fills the reorder window
+    /// (#717): its lead-in goes before the earliest frame it has.
+    #[test]
+    fn an_open_gop_that_ends_within_its_reorder_depth_is_timed_by_what_it_has() {
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::h264()).unwrap();
+        let track = mux
+            .add_video_track(Mp4VideoTrackConfig::h264(
+                1920,
+                1080,
+                &X264_SPS,
+                &[0x68, 0xce],
+            ))
+            .unwrap();
+        // An I-frame shown at 160 ms, then a B-frame at 80.
+        for (n, shown) in [4u64, 2].into_iter().enumerate() {
+            mux.write_video_sample(
+                track,
+                &[0, 0, 0, 1, if n == 0 { 0x65 } else { 0x41 }],
+                ClockTime::from_millis(shown * 40),
+                ClockTime::NONE,
+                ClockTime::from_millis(40),
+                n == 0,
+            )
+            .unwrap();
+        }
+        assert_eq!(mux.stats().video_samples, 2, "both taken");
+        let bytes = mux.finish().unwrap().into_inner();
+        // Decoded at 0 and 40 ms, two frames before the B-frame is shown.
+        assert_eq!(
+            samples(&bytes, 1),
+            [(0, 3_600, 14_400), (3_600, 3_600, 3_600)]
+        );
+        // From 80 ms to the end of the I-frame, at 200.
+        assert_eq!(edits(&bytes), [Some((10_800, 7_200))]);
+    }
+
+    /// A sample refused as the lead-in is let go changes nothing (#717):
+    /// the sample before it cannot be given an offset that fits, so it is
+    /// refused, and the samples held stay held for the next one to time.
+    #[test]
+    fn a_sample_refused_as_the_lead_in_is_let_go_changes_nothing() {
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::h264()).unwrap();
+        let track = mux
+            .add_video_track(Mp4VideoTrackConfig::h264(
+                1920,
+                1080,
+                &X264_SPS,
+                &[0x68, 0xce],
+            ))
+            .unwrap();
+        // Six and two-thirds hours in, past what a 32-bit offset at 90 kHz
+        // spans from zero.
+        let late = ClockTime::from_secs(24_000);
+        let ms = ClockTime::from_millis;
+        let mut write = |n: u8, pts: ClockTime| {
+            mux.write_video_sample(
+                track,
+                &[0, 0, 0, 2, if n == 0 { 0x65 } else { 0x41 }, n],
+                pts,
+                ClockTime::NONE,
+                ms(40),
+                n == 0,
+            )
+        };
+        write(0, late).unwrap();
+        write(1, late - ms(80)).unwrap();
+        let error = write(2, ClockTime::ZERO).unwrap_err().to_string();
+        assert!(error.contains("too far from its decode time"), "{error}");
+        write(3, late - ms(120)).unwrap();
+        assert_eq!(mux.stats().video_samples, 3, "the refused one is not taken");
+        let bytes = mux.finish().unwrap().into_inner();
+        assert_eq!(last_bytes(&bytes, 1), [0, 1, 3]);
+        assert_eq!(
+            samples(&bytes, 1),
+            [(0, 3_600, 18_000), (3_600, 3_600, 7_200), (7_200, 3_600, 0)]
+        );
+        assert_eq!(edits(&bytes), [Some((14_400, 7_200))]);
+    }
+
+    /// A sample refused because a later sample of the lead-in cannot be
+    /// written changes nothing either (#717): every held sample is checked
+    /// before the first is opened. The first sample held fits; the second,
+    /// shown a thousand seconds later, does not once the refused sample,
+    /// shown at zero, has the lead-in decode before it. The stream then goes
+    /// on, and the file is the one written without the refused sample.
+    #[test]
+    fn a_later_sample_of_the_lead_in_that_cannot_be_written_changes_nothing() {
+        let ms = ClockTime::from_millis;
+        // Each sample's number, and when it is shown. At 90 kHz, 23 000 s
+        // and two frames still fit a sample's offset; 24 000 s and one
+        // frame do not.
+        let stream = [
+            (0u8, ms(23_000_000)),
+            (1, ms(24_000_000)),
+            (2, ClockTime::ZERO),
+            (3, ms(23_000_040)),
+        ];
+        // The stream, without the sample `skipped` if one is; the sample
+        // `refused`, if one is, is written and refused.
+        let write = |skipped: Option<u8>, refused: Option<u8>| {
+            let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::h264()).unwrap();
+            let track = mux
+                .add_video_track(Mp4VideoTrackConfig::h264(
+                    1920,
+                    1080,
+                    &X264_SPS,
+                    &[0x68, 0xce],
+                ))
+                .unwrap();
+            for (n, pts) in stream.into_iter().filter(|&(n, _)| Some(n) != skipped) {
+                let written = mux.write_video_sample(
+                    track,
+                    &[0, 0, 0, 2, if n == 0 { 0x65 } else { 0x41 }, n],
+                    pts,
+                    ClockTime::NONE,
+                    ms(40),
+                    n == 0,
+                );
+                if Some(n) == refused {
+                    let error = written.unwrap_err().to_string();
+                    assert!(error.contains("first samples on track 1"), "{error}");
+                } else {
+                    written.unwrap();
+                }
+            }
+            assert_eq!(mux.stats().video_samples, 3);
+            mux.finish().unwrap().into_inner()
+        };
+        let bytes = write(None, Some(2));
+        let expected = write(Some(2), None);
+        assert_eq!(last_bytes(&bytes, 1), [0, 1, 3]);
+        // Decoded at 22 999.92, 22 999.96 and 23 000 s, the earliest of the
+        // three shown.
+        assert_eq!(
+            samples(&bytes, 1),
+            [
+                (0, 3_600, 7_200),
+                (3_600, 3_600, 90_003_600),
+                (7_200, 3_600, 3_600)
+            ]
+        );
+        assert_eq!(samples(&bytes, 1), samples(&expected, 1));
+        assert_eq!(edits(&bytes), edits(&expected));
+    }
+
+    /// A reorder depth past what a decoder holds is an error, not a panic
+    /// (#786). The SPS reader bounds the depth before it gets here, but
+    /// that guard is in another function; a second source of depths (HEVC's
+    /// SPS, #715) that skipped it would have panicked the pipeline.
+    #[test]
+    fn a_reorder_depth_past_a_decoders_buffer_is_an_error() {
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::h264()).unwrap();
+        let track = mux
+            .add_video_track(Mp4VideoTrackConfig::h264(
+                1920,
+                1080,
+                &X264_SPS,
+                &[0x68, 0xce],
+            ))
+            .unwrap();
+        mux.tracks[0].reorder_depth = MAX_REORDER_DEPTH + 1;
+        let error = mux
+            .write_video_sample(
+                track,
+                &[0, 0, 0, 1, 0x65],
+                ClockTime::ZERO,
+                ClockTime::NONE,
+                ClockTime::from_millis(40),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reorder depth of 17"), "{error}");
+        assert_eq!(mux.stats().samples_written, 0, "nothing taken");
     }
 
     /// A track whose decode times cannot be derived — one that is not

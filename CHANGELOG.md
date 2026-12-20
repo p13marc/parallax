@@ -308,6 +308,33 @@ the port could stop it. Both now drop the packet, count it (`errors`,
 `packets_dropped`) and warn at a falling rate, as the H.264, H.265, VP8 and
 VP9 depayloaders already did. `RtpSrc` does the same since #572.
 
+### Fixed: an H.264 stream that opens with frames shown before its first keyframe muxes to MP4 (#717, #786)
+
+**Breaking:** `parallax_media::reorder::ReorderClock::next` returns
+`Option<Decode>` instead of `Option<i64>`. It answers `Decode::Pending` for
+the first `depth` frames and `Decode::At(dts)` from then on, and the new
+`ReorderClock::lead_in` gives the pending frames' decode times.
+
+A stream that states no decode times (Matroska input) was refused when it
+started at a keyframe shown after the frames decoded behind it: an open GOP,
+as in a file cut at an I-frame that is not an IDR. `Mp4Mux` (and so
+`Mp4FileSink` and `Mp4MuxTransform`) and `FMp4Writer` (and so `FMp4Mux`, and
+a `DashSink` fed by it) stopped at its second or third frame with "starts
+with frames shown before its first". The derived decode times of the first
+`depth` frames hung off the first frame's presentation time, which left no
+room for frames shown before it. They now go where ffmpeg puts them, a frame
+apart before the earliest of the first `depth + 1` frames shown, so every
+frame is kept. `Mp4Mux` decodes each no later than it is shown, and its edit
+list starts the track at that frame; `FMp4Writer` moves them all on by the
+lead-in, as it did (#780). Those first `depth` samples are written once the
+frame after them arrives, or at the end of the stream. A stream whose first
+frame is also its earliest, such as x264's default closed GOP, is timed
+exactly as before.
+
+A reorder depth above 16, more than a decoder holds, would have panicked
+both muxers. Only the SPS reader's bound, in another function, kept one from
+reaching them. It is now an error that names the depth.
+
 ### Fixed: the RTP jitter buffer reorders for the whole stream, and a late packet no longer stops it (#562)
 
 `RtpJitterBuffer` had three faults:

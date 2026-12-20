@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::format::{AudioCodec, MediaFormat, VideoCodec};
 use crate::metadata::{BufferFlags, Metadata};
 use crate::output::UnitStore;
-use crate::reorder::{MAX_REORDER_DEPTH, ReorderClock};
+use crate::reorder::{Decode, MAX_REORDER_DEPTH, ReorderClock};
 
 /// Video is counted in 90 kHz ticks, as MPEG has always counted it.
 const VIDEO_TIMESCALE: u32 = 90_000;
@@ -86,6 +86,21 @@ struct Sample {
     dts_ns: ClockTime,
 }
 
+/// One of the first frames of an H.264 track whose decode times are
+/// derived, waiting for them: they are decoded before the earliest of the
+/// first `depth + 1` shown, which only the frame after them says (#717).
+/// Its bytes are in the track's `data` already.
+#[derive(Debug, Clone, Copy, Default)]
+struct Lead {
+    /// Presentation time, in the track's timescale.
+    pts: i64,
+    pts_ns: ClockTime,
+    size: u32,
+    sync: bool,
+    /// What its buffer said it lasts.
+    stated: ClockTime,
+}
+
 #[derive(Debug)]
 struct Track {
     kind: Kind,
@@ -100,7 +115,8 @@ struct Track {
     samples: Vec<Sample>,
     /// The newest sample: the next one's decode time says how long it is.
     open: Option<Sample>,
-    /// The bytes of `samples`, then of `open`.
+    /// The bytes of `samples`, then of `open`; while the lead-in waits,
+    /// its frames'.
     data: Vec<u8>,
     last_duration: u32,
     /// Whether a buffer of the track has stated its decode time.
@@ -109,6 +125,13 @@ struct Track {
     /// and the lead-in it adds to them (below, in `take_video`). Once a
     /// track derives, it derives to its end.
     derived: Option<(ReorderClock, i64)>,
+    /// The first `lead_len` are the track's first frames, in decode order,
+    /// while the clock says their decode times are not yet known: there is
+    /// no sample before them, and their bytes are all of `data`. Letting
+    /// them go sets `lead_len` to zero and leaves them where they are, so a
+    /// [`Mark`] that kept the count puts them back.
+    lead: [Lead; MAX_REORDER_DEPTH as usize],
+    lead_len: usize,
 }
 
 /// Where a track stood before a buffer was taken. A buffer is taken whole
@@ -127,6 +150,7 @@ struct Mark {
     set_up: bool,
     states_dts: bool,
     derived: Option<(ReorderClock, i64)>,
+    lead_len: usize,
 }
 
 impl Track {
@@ -140,11 +164,13 @@ impl Track {
             set_up: self.setup.is_some(),
             states_dts: self.states_dts,
             derived: self.derived,
+            lead_len: self.lead_len,
         }
     }
 
-    /// Back to `mark`. Taking a buffer only appends samples and bytes and
-    /// replaces `open`, so this is exact.
+    /// Back to `mark`. Taking a buffer only appends samples, bytes and
+    /// lead-in frames, replaces `open`, and lets the lead-in go by its
+    /// count, so this is exact.
     fn restore(&mut self, mark: Mark) {
         self.data.truncate(mark.data);
         self.samples.truncate(mark.samples);
@@ -153,6 +179,7 @@ impl Track {
         self.timescale = mark.timescale;
         self.states_dts = mark.states_dts;
         self.derived = mark.derived;
+        self.lead_len = mark.lead_len;
         if !mark.set_up {
             self.setup = None;
         }
@@ -176,6 +203,8 @@ impl Track {
             last_duration: 0,
             states_dts: false,
             derived: None,
+            lead: [Lead::default(); MAX_REORDER_DEPTH as usize],
+            lead_len: 0,
         }
     }
 
@@ -216,6 +245,32 @@ impl Track {
         let mut sample = sample;
         sample.duration = self.guess_duration(stated);
         self.open = Some(sample);
+        Ok(())
+    }
+
+    /// Push the lead-in, its decode times now known: `clock`'s, moved on by
+    /// `lead` (`take_video`). Each frame learns its duration from the next,
+    /// the last from the frame after the lead-in, or the end of the stream.
+    fn release_lead(&mut self, clock: &ReorderClock, lead: i64) -> Result<()> {
+        let held = std::mem::take(&mut self.lead_len);
+        for (k, decode) in clock.lead_in().take(held).enumerate() {
+            let waiting = self.lead[k];
+            let dts = u64::try_from(decode + lead).unwrap_or(0);
+            let cts = i32::try_from(waiting.pts - dts as i64)
+                .map_err(|_| Error::Element("fmp4mux: PTS and DTS too far apart".into()))?;
+            self.push(
+                Sample {
+                    dts,
+                    duration: 0,
+                    size: waiting.size,
+                    cts,
+                    sync: waiting.sync,
+                    pts_ns: waiting.pts_ns,
+                    dts_ns: ClockTime::from_nanos(nanos(dts, self.timescale)),
+                },
+                waiting.stated,
+            )?;
+        }
         Ok(())
     }
 
@@ -537,8 +592,10 @@ impl<S: UnitStore> FMp4Writer<S> {
         // reorders as deep as its SPS says is given them as `Mp4Mux` gives
         // them: ffmpeg's rule (`ReorderClock`), from its first buffer to
         // its last, a decode time stated later ignored. They are moved on
-        // by the clock's lead-in, so the first frame decodes when it is
-        // shown and none is before zero; a B-frame then decodes after it is
+        // by the clock's lead-in, so the first frame decodes when the
+        // earliest of the first `depth + 1` is shown — itself, unless the
+        // stream opens with frames shown before it (an open GOP, #717) —
+        // and none is before zero; a B-frame then decodes after it is
         // shown, a negative composition offset, which `trun` version 1
         // carries. Each frame is presented at its own time, with no edit
         // list. Any other stream that states none decodes at its PTS.
@@ -555,8 +612,16 @@ impl<S: UnitStore> FMp4Writer<S> {
                         .filter(|&d| d > 0)
                         .unwrap_or(u64::from(VIDEO_TIMESCALE / 30))
                         .min(u64::from(u32::MAX)) as i64;
-                    let clock = ReorderClock::new(reorder_depth, frame)
-                        .expect("a depth the SPS reader bounds, and a frame of a tick or more");
+                    // The SPS reader bounds the depth, but at the first
+                    // keyframe: a depth that came another way would be
+                    // refused here, not panic (#786).
+                    let clock = ReorderClock::new(reorder_depth, frame).ok_or_else(|| {
+                        Error::Element(format!(
+                            "fmp4mux: the H.264 track cannot derive decode times at a reorder \
+                             depth of {reorder_depth} (at most {MAX_REORDER_DEPTH}) and a frame \
+                             of {frame} ticks"
+                        ))
+                    })?;
                     (clock, i64::from(reorder_depth) * frame)
                 }
             };
@@ -568,14 +633,29 @@ impl<S: UnitStore> FMp4Writer<S> {
                     "fmp4mux: the H.264 track states no decode times, and they cannot be \
                      derived: the frame at {pts_ns} is shown no later than the frame before it \
                      is decoded. The stream reorders deeper than its SPS says \
-                     (max_num_reorder_frames={reorder_depth}), shows a frame twice, or starts \
-                     with frames shown before its first"
+                     (max_num_reorder_frames={reorder_depth}), or shows a frame twice"
                 ))
             })?;
             track.derived = Some((clock, lead));
-            // The clock's first decode time is the first PTS less the
-            // lead-in, and they only grow: with it added back, none is
-            // before the first PTS.
+            let Decode::At(decode) = decode else {
+                // One of the first `depth`: when it decodes waits for the
+                // frame after them (#717). Its bytes wait in `data`.
+                track.lead[track.lead_len] = Lead {
+                    pts: pts_ticks,
+                    pts_ns,
+                    size,
+                    sync,
+                    stated: meta.duration,
+                };
+                track.lead_len += 1;
+                return Ok(());
+            };
+            // The frame after the lead-in: the frames held for it decode
+            // now, the last of them a frame before it.
+            track.release_lead(&clock, lead)?;
+            // The clock's first decode time is the earliest of the first
+            // `depth + 1` PTS less the lead-in, and they only grow: with it
+            // added back, none is before that PTS.
             let dts = u64::try_from(decode + lead).unwrap_or(0);
             (dts, ClockTime::from_nanos(nanos(dts, track.timescale)))
         } else {
@@ -1009,6 +1089,11 @@ impl<S: UnitStore> FMp4Writer<S> {
     fn close(&mut self) -> Result<()> {
         for track in &mut self.tracks {
             track.ended = true;
+            // A stream that ended within its reorder depth: its lead-in is
+            // decoded before the earliest frame it has.
+            if let Some((clock, lead)) = track.derived {
+                track.release_lead(&clock, lead)?;
+            }
             if let Some(open) = track.open.take() {
                 track.samples.push(open);
             }
@@ -1149,6 +1234,242 @@ mod tests {
                 unit.metadata().pts
             );
         }
+    }
+
+    /// ffmpeg/libx264's SPS for 1920x1080 with two B-frames and a pyramid:
+    /// `max_num_reorder_frames` is 2.
+    const X264_SPS: [u8; 27] = [
+        0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x44, 0x00, 0x00,
+        0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c, 0x60, 0xc6, 0x58,
+    ];
+
+    /// Access unit `n` in Annex B, shown at `shown_ms` and stating no
+    /// decode time, as Matroska gives it: a keyframe opens with the SPS
+    /// above. Its last byte says which unit it is.
+    fn access_unit(n: u8, key: bool, shown_ms: u64) -> (Vec<u8>, Metadata) {
+        let mut au = Vec::new();
+        if key {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(&X264_SPS);
+            au.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65]);
+        } else {
+            au.extend_from_slice(&[0, 0, 0, 1, 0x41]);
+        }
+        au.extend_from_slice(&[0x80 | n; 8]);
+        let mut meta = Metadata::from_pts(ClockTime::from_millis(shown_ms));
+        meta.duration = ClockTime::from_millis(40);
+        meta.set_coded_video_dims(VideoCodec::H264, 1920, 1080);
+        if key {
+            meta = meta.keyframe();
+        }
+        (au, meta)
+    }
+
+    /// An open GOP that states no decode times (#717): the stream starts at
+    /// a keyframe shown after the frames decoded behind it. The lead-in
+    /// goes before the earliest of the first three frames shown, as
+    /// `Mp4Mux` puts it, so the decode times rise from that frame's time and
+    /// every frame comes back at its own; a fragment cut at the next
+    /// keyframe holds each frame's own bytes. The lead-in hung off the
+    /// first frame's time, and the second frame was refused.
+    #[test]
+    fn an_open_gop_that_states_no_decode_times_is_given_them() {
+        let mut writer = FMp4Writer::new(VecStore)
+            .with_video()
+            .with_fragment_duration(Duration::from_millis(1));
+        // I B b b P B b b with a pyramid, then a keyframe and three
+        // P-frames: where each is shown, in frames of 40 ms.
+        let shown = [4u64, 2, 1, 3, 8, 6, 5, 7, 9, 10, 11, 12];
+        let mut stream = Vec::new();
+        for (n, &shown) in shown.iter().enumerate() {
+            let (au, meta) = access_unit(n as u8, n % 8 == 0, shown * 40);
+            writer.push(0, &au, &meta).unwrap();
+            while let Some(unit) = writer.pop() {
+                stream.extend_from_slice(unit.as_bytes());
+            }
+        }
+        loop {
+            writer.finish().unwrap();
+            let Some(unit) = writer.pop() else { break };
+            stream.extend_from_slice(unit.as_bytes());
+        }
+        assert_eq!(
+            writer.stats().fragments,
+            2,
+            "at the second keyframe, and the end"
+        );
+
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        assert_eq!(read.len(), shown.len());
+        for (n, ((_, unit), &shown)) in read.iter().zip(&shown).enumerate() {
+            let meta = unit.metadata();
+            assert_eq!(unit.as_bytes().last(), Some(&(0x80 | n as u8)), "frame {n}");
+            assert_eq!(meta.pts, ClockTime::from_millis(shown * 40), "frame {n}");
+            // A frame apart from 40 ms, the earliest frame shown.
+            assert_eq!(
+                meta.dts,
+                ClockTime::from_millis(40 + n as u64 * 40),
+                "frame {n}"
+            );
+        }
+    }
+
+    /// A fragment cut while the lead-in is held takes none of its bytes
+    /// (#717, review 1122): the frames held are no sample yet, so a cut,
+    /// which takes the bytes of the samples it ends, leaves them where they
+    /// are. Here the frame that fills the reorder window is itself a
+    /// keyframe and a fragment is due at every keyframe, so a cut comes the
+    /// moment the lead-in is let go, and every frame comes back with its
+    /// own bytes and times.
+    #[test]
+    fn a_cut_when_the_lead_in_is_let_go_keeps_each_frame_its_bytes() {
+        let mut writer = FMp4Writer::new(VecStore)
+            .with_video()
+            .with_fragment_duration(Duration::from_millis(1));
+        // Reorder depth 2: frames 0 and 1 wait for frame 2, a keyframe.
+        // Where each is shown, in frames of 40 ms, and which are keyframes.
+        let frames = [
+            (2u64, true),
+            (1, false),
+            (3, true),
+            (4, false),
+            (5, true),
+            (6, false),
+        ];
+        let mut stream = Vec::new();
+        let mut cuts = Vec::new();
+        for (n, &(shown, key)) in frames.iter().enumerate() {
+            let (au, meta) = access_unit(n as u8, key, shown * 40);
+            writer.push(0, &au, &meta).unwrap();
+            if n < 2 {
+                assert_eq!(writer.tracks[0].lead_len, n + 1, "frame {n} is held");
+                assert!(writer.tracks[0].samples.is_empty() && writer.tracks[0].open.is_none());
+            }
+            while let Some(unit) = writer.pop() {
+                stream.extend_from_slice(unit.as_bytes());
+            }
+            cuts.push(writer.stats().fragments);
+        }
+        loop {
+            writer.finish().unwrap();
+            let Some(unit) = writer.pop() else { break };
+            stream.extend_from_slice(unit.as_bytes());
+        }
+        // The first fragment ends at frame 2, the keyframe that let the
+        // lead-in go: it is cut as soon as that frame is pushed.
+        assert_eq!(cuts, [0, 0, 1, 1, 2, 2]);
+
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        assert_eq!(read.len(), frames.len());
+        for (n, ((_, unit), &(shown, _))) in read.iter().zip(&frames).enumerate() {
+            let meta = unit.metadata();
+            assert_eq!(unit.as_bytes().last(), Some(&(0x80 | n as u8)), "frame {n}");
+            assert_eq!(meta.pts, ClockTime::from_millis(shown * 40), "frame {n}");
+            // A frame apart from 40 ms, the earliest of the first three.
+            assert_eq!(
+                meta.dts,
+                ClockTime::from_millis(40 + n as u64 * 40),
+                "frame {n}"
+            );
+        }
+    }
+
+    /// A frame refused as the lead-in is let go leaves the lead-in
+    /// waiting (#717): the frame before it cannot be given an offset that
+    /// fits, so the buffer is refused, and the frames held stay held, with
+    /// their bytes, for the next frame to time.
+    #[test]
+    fn a_frame_refused_as_the_lead_in_is_let_go_leaves_it_waiting() {
+        let mut writer = FMp4Writer::new(VecStore).with_video();
+        // Six and two-thirds hours in, past what a 32-bit offset at 90 kHz
+        // spans from zero.
+        let late = 24_000_000;
+        let mut push = |n: u8, shown_ms: u64| {
+            let (au, meta) = access_unit(n, n == 0, shown_ms);
+            writer.push(0, &au, &meta)
+        };
+        push(0, late).unwrap();
+        push(1, late - 80).unwrap();
+        let error = push(2, 0).unwrap_err().to_string();
+        assert!(error.contains("too far apart"), "{error}");
+        push(3, late - 120).unwrap();
+        let mut stream = Vec::new();
+        loop {
+            writer.finish().unwrap();
+            let Some(unit) = writer.pop() else { break };
+            stream.extend_from_slice(unit.as_bytes());
+        }
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        let got: Vec<(u8, u64)> = read
+            .iter()
+            .map(|(_, unit)| {
+                let meta = unit.metadata();
+                (
+                    *unit.as_bytes().last().unwrap(),
+                    meta.pts.nanos() / 1_000_000,
+                )
+            })
+            .collect();
+        assert_eq!(got, [(0x80, late), (0x81, late - 80), (0x83, late - 120)]);
+    }
+
+    /// An open GOP that ends before the frame that fills the reorder
+    /// window (#717): the end of the stream lets the frames held go, their
+    /// lead-in before the earliest frame there is. Nothing else times them:
+    /// without it, their bytes stayed staged and no fragment carried them.
+    #[test]
+    fn an_open_gop_that_ends_within_its_reorder_depth_is_timed_by_what_it_has() {
+        let mut writer = FMp4Writer::new(VecStore).with_video();
+        let mut stream = Vec::new();
+        // An I-frame shown at 160 ms, then a B-frame at 80.
+        for (n, shown) in [4u64, 2].into_iter().enumerate() {
+            let (au, meta) = access_unit(n as u8, n == 0, shown * 40);
+            writer.push(0, &au, &meta).unwrap();
+            while let Some(unit) = writer.pop() {
+                stream.extend_from_slice(unit.as_bytes());
+            }
+        }
+        loop {
+            writer.finish().unwrap();
+            let Some(unit) = writer.pop() else { break };
+            stream.extend_from_slice(unit.as_bytes());
+        }
+        assert_eq!(writer.stats().fragments, 1);
+        assert_eq!(writer.stats().samples, 2);
+
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        let got: Vec<(u8, ClockTime, ClockTime)> = read
+            .iter()
+            .map(|(_, unit)| {
+                let meta = unit.metadata();
+                (*unit.as_bytes().last().unwrap(), meta.pts, meta.dts)
+            })
+            .collect();
+        let ms = ClockTime::from_millis;
+        // The lead-in, two frames and one before the B-frame is shown (0
+        // and 40 ms), moved on by its two frames: decoded at 80 and 120 ms.
+        assert_eq!(got, [(0x80, ms(160), ms(80)), (0x81, ms(80), ms(120))]);
+    }
+
+    /// A reorder depth past what a decoder holds is an error, not a panic
+    /// (#786), and the access unit's bytes, staged before the depth is
+    /// read, are taken back. The SPS reader bounds the depth when the track
+    /// is set up, but a second source of depths (HEVC's SPS, #715) that
+    /// skipped that guard would have panicked the pipeline.
+    #[test]
+    fn a_reorder_depth_past_a_decoders_buffer_is_an_error() {
+        let mut writer = FMp4Writer::new(VecStore).with_video();
+        writer.tracks[0].setup = Some(Setup::H264 {
+            sps: X264_SPS.to_vec(),
+            pps: vec![0x68, 0xce],
+            width: 1920,
+            height: 1080,
+            reorder_depth: MAX_REORDER_DEPTH + 1,
+        });
+        let (au, meta) = access_unit(0, true, 0);
+        let error = writer.push(0, &au, &meta).unwrap_err().to_string();
+        assert!(error.contains("reorder depth of 17"), "{error}");
+        assert!(writer.tracks[0].data.is_empty(), "nothing left staged");
     }
 
     /// A store with no room holds a fragment back, whole, and it is written

@@ -9,10 +9,17 @@
 //!
 //! [`ReorderClock`] does it the way ffmpeg does for the same input, given
 //! `depth`, how many frames the stream holds back (an H.264 SPS states it as
-//! `max_num_reorder_frames`): the decode time of the `n`-th frame is the
-//! `depth + 1`-th largest presentation time among the first `n + 1`. It
-//! needs no frame after the one being timed, and its state is a fixed array:
-//! a muxer that holds no sample back can use it, and it allocates nothing.
+//! `max_num_reorder_frames`). From frame `depth` on (counting from zero),
+//! the decode time of the `n`-th frame is the `depth + 1`-th largest
+//! presentation time among the first `n + 1`; it needs no frame after the
+//! one being timed. The first `depth` frames are decoded a frame apart
+//! before the earliest presentation time among the first `depth + 1`, which
+//! leaves room for an open GOP's leading frames, shown before the keyframe
+//! the stream starts with (#717). So their decode times wait for frame
+//! `depth`: [`next`](ReorderClock::next) answers [`Decode::Pending`] for
+//! them, and [`lead_in`](ReorderClock::lead_in) gives them once it has come.
+//! A muxer holds those first samples back, and no others. The clock's state
+//! is a fixed array, and it allocates nothing.
 //!
 //! At depth 0 a frame is decoded when it is presented: the decode time is
 //! the presentation time, which is what a muxer took for a stream that
@@ -22,44 +29,57 @@
 /// frames (H.264's `MaxDpbFrames`, HEVC's `MaxDpbSize`).
 pub const MAX_REORDER_DEPTH: u32 = 16;
 
+/// When a frame is decoded, as [`ReorderClock::next`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decode {
+    /// One of the first `depth` frames, decoded before the earliest of the
+    /// first `depth + 1` shown, which only frame `depth` says.
+    /// [`ReorderClock::lead_in`] gives their decode times once it has come.
+    Pending,
+    /// At this time.
+    At(i64),
+}
+
 /// Derives the decode times of a stream that states none from its
 /// presentation times, in decode order. See the [module docs](self).
 ///
 /// Times are ticks of whatever clock the caller counts in, signed: the
-/// first `depth` frames are decoded before the first frame is presented,
-/// and if that is at zero their decode times are negative.
+/// first `depth` frames are decoded before the earliest of the first
+/// `depth + 1` is presented, and if that is at zero their decode times are
+/// negative.
 ///
 /// ```
-/// use parallax_media::reorder::ReorderClock;
-/// // I P B B, 40 ticks a frame, held back one frame: the B-frames are shown
-/// // before the P-frame that was decoded ahead of them.
+/// use parallax_media::reorder::{Decode, ReorderClock};
+/// // An open GOP, 40 ticks a frame, held back one frame: the stream starts
+/// // at an I-frame shown after the two B-frames decoded behind it.
 /// let mut clock = ReorderClock::new(1, 40).unwrap();
-/// let decode: Vec<i64> = [0, 120, 40, 80]
-///     .into_iter()
-///     .map(|pts| clock.next(pts).unwrap())
-///     .collect();
-/// assert_eq!(decode, [-40, 0, 40, 80]);
+/// assert_eq!(clock.next(80), Some(Decode::Pending));
+/// // The B-frame shown first is the earliest of the first two: the
+/// // I-frame is decoded a frame before it.
+/// assert_eq!(clock.next(0), Some(Decode::At(0)));
+/// assert_eq!(clock.lead_in().collect::<Vec<_>>(), [-40]);
+/// assert_eq!(clock.next(40), Some(Decode::At(40)));
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct ReorderClock {
     depth: usize,
-    /// The spacing of the decode times before the window has filled.
+    /// The spacing of the first `depth` decode times.
     frame: i64,
     /// The `depth + 1` largest presentation times so far, ascending, in the
     /// first `held` places: once it is full, the first is the newest decode
     /// time.
     window: [i64; MAX_REORDER_DEPTH as usize + 1],
     held: usize,
-    /// The first frame's presentation time.
-    first: Option<i64>,
-    /// The newest decode time given.
-    last: Option<i64>,
+    /// The smallest of the first `depth + 1` presentation times, once they
+    /// have all come: frame `depth`'s decode time, and what the first
+    /// `depth` are decoded before.
+    anchor: Option<i64>,
 }
 
 impl ReorderClock {
     /// A clock for a stream that holds back up to `depth` frames. `frame`,
     /// a frame's duration in ticks, spaces the decode times of the first
-    /// `depth` frames, which come before the first frame is presented.
+    /// `depth` frames.
     ///
     /// `None` if `depth` is more than [`MAX_REORDER_DEPTH`] or `frame` is
     /// not positive.
@@ -69,8 +89,7 @@ impl ReorderClock {
             frame,
             window: [0; MAX_REORDER_DEPTH as usize + 1],
             held: 0,
-            first: None,
-            last: None,
+            anchor: None,
         })
     }
 
@@ -79,19 +98,20 @@ impl ReorderClock {
         self.depth as u32
     }
 
-    /// The decode time of the next frame in decode order, presented at
-    /// `pts`.
+    /// When the next frame in decode order, presented at `pts`, is decoded:
+    /// [`Decode::Pending`] for each of the first `depth`, then
+    /// [`Decode::At`].
     ///
     /// `None`, and nothing changed, if the presentation times do not fit a
     /// reordering `depth` frames deep: a frame presented at or before the
     /// decode time of the frame decoded before it, which a stream that
     /// reorders deeper than it says gives, and so does one that repeats a
-    /// presentation time. Every decode time given is later than the one
-    /// before it, and no later than its frame's presentation time.
-    pub fn next(&mut self, pts: i64) -> Option<i64> {
+    /// presentation time. Every decode time given, the lead-in's included,
+    /// is later than the one before it, and no later than its frame's
+    /// presentation time.
+    pub fn next(&mut self, pts: i64) -> Option<Decode> {
         let mut next = *self;
-        let first = *next.first.get_or_insert(pts);
-        if next.held <= next.depth {
+        if next.anchor.is_none() {
             // Still filling: the window holds every time so far. A time
             // already in it is a repeat, which no reordering gives.
             let at = next.window[..next.held].partition_point(|&t| t < pts);
@@ -101,9 +121,22 @@ impl ReorderClock {
             next.window.copy_within(at..next.held, at + 1);
             next.window[at] = pts;
             next.held += 1;
+            // The lead-in is decoded before the smallest time so far, and
+            // must not run off the clock.
+            let lead = (next.depth as i64).checked_mul(next.frame)?;
+            next.window[0].checked_sub(lead)?;
+            if next.held <= next.depth {
+                *self = next;
+                return Some(Decode::Pending);
+            }
+            // Frame `depth`: decoded at the smallest of the first `depth +
+            // 1` times, which every frame before it is shown no earlier
+            // than.
+            next.anchor = Some(next.window[0]);
         } else {
             // The smallest of the window gives way, and the newcomer takes
-            // its place in the order.
+            // its place in the order: the new smallest is later than the
+            // old, and no later than the newcomer.
             let window = &next.window[..=next.depth];
             if pts <= window[0] || window.binary_search(&pts).is_ok() {
                 return None;
@@ -115,20 +148,23 @@ impl ReorderClock {
                 i += 1;
             }
         }
-        let dts = if next.held <= next.depth {
-            // The frame decoded `k`-th of the first `depth`, one frame
-            // apart and the last of them one frame before the first shown.
-            let ahead = (next.depth - (next.held - 1)) as i64;
-            first.checked_sub(ahead.checked_mul(next.frame)?)?
-        } else {
-            next.window[0]
-        };
-        if dts > pts || next.last.is_some_and(|last| dts <= last) {
-            return None;
-        }
-        next.last = Some(dts);
         *self = next;
-        Some(dts)
+        Some(Decode::At(self.window[0]))
+    }
+
+    /// The decode times of the frames [`next`](Self::next) answered
+    /// [`Decode::Pending`], in decode order: a frame apart, the last of them
+    /// a frame before the earliest of the first `depth + 1` frames shown.
+    ///
+    /// Final once frame `depth` has come. Before, they are what they are if
+    /// the stream ends there: before the earliest frame shown so far. Empty
+    /// at depth 0, and before any frame.
+    pub fn lead_in(&self) -> impl Iterator<Item = i64> + use<> {
+        let anchor = self.anchor.unwrap_or(self.window[0]);
+        let (depth, frame) = (self.depth as i64, self.frame);
+        // `next` refused any time that would take `anchor - depth * frame`
+        // off the clock.
+        (0..self.held.min(self.depth) as i64).map(move |k| anchor - (depth - k) * frame)
     }
 }
 
@@ -139,17 +175,32 @@ mod tests {
     #[test]
     fn a_repeated_presentation_time_is_refused_while_the_window_fills() {
         let mut clock = ReorderClock::new(2, 40).unwrap();
-        assert_eq!(clock.next(0), Some(-80));
+        assert_eq!(clock.next(0), Some(Decode::Pending));
         assert_eq!(clock.next(0), None, "a repeat, before the window is full");
         // Nothing changed: the stream goes on as if the repeat never came.
-        assert_eq!(clock.next(120), Some(-40));
-        assert_eq!(clock.next(40), Some(0));
+        assert_eq!(clock.next(120), Some(Decode::Pending));
+        assert_eq!(clock.next(40), Some(Decode::At(0)));
+        assert_eq!(clock.lead_in().collect::<Vec<_>>(), [-80, -40]);
         assert_eq!(clock.next(40), None, "a repeat, once it is full");
     }
 
+    /// Every frame's decode time, as a muxer has them: the lead-in's when
+    /// frame `depth` comes, or at the end if it never does.
     fn derive(depth: u32, frame: i64, pts: &[i64]) -> Option<Vec<i64>> {
         let mut clock = ReorderClock::new(depth, frame).unwrap();
-        pts.iter().map(|&pts| clock.next(pts)).collect()
+        let mut decode = Vec::new();
+        for &pts in pts {
+            if let Decode::At(dts) = clock.next(pts)? {
+                if decode.is_empty() {
+                    decode.extend(clock.lead_in());
+                }
+                decode.push(dts);
+            }
+        }
+        if decode.is_empty() {
+            decode.extend(clock.lead_in());
+        }
+        Some(decode)
     }
 
     /// At depth 0 a frame is decoded when it is presented: what a muxer
@@ -187,9 +238,8 @@ mod tests {
         assert_eq!(&dts[3..], &pts[..7]);
     }
 
-    /// Reordering deeper than the depth says, a repeated time, and frames
-    /// shown before the one the stream starts with (an open GOP's leading
-    /// B-frames, which the lead-in has no room for) are refused, not timed.
+    /// Reordering deeper than the depth says, and a repeated time, are
+    /// refused, not timed.
     #[test]
     fn what_does_not_fit_the_depth_is_refused() {
         // A three-level pyramid, I P B B B: the last B is shown before
@@ -199,8 +249,8 @@ mod tests {
         assert_eq!(derive(1, 40, &[0, 160, 80, 40, 120]), None);
         // The same time twice.
         assert_eq!(derive(1, 40, &[0, 80, 40, 40]), None);
-        // Two B-frames shown before the keyframe the stream starts with.
-        assert_eq!(derive(1, 40, &[80, 0, 40]), None);
+        // So is the frame that fills the window.
+        assert_eq!(derive(1, 40, &[80, 80]), None);
         // What does fit is timed: three B-frames with no pyramid hold back
         // one frame, as x264 says of them.
         assert_eq!(
@@ -209,16 +259,73 @@ mod tests {
         );
     }
 
+    /// An open GOP (#717): the stream starts at a keyframe shown after the
+    /// frames decoded behind it. The lead-in goes before the earliest of
+    /// the first `depth + 1` frames shown, where ffmpeg puts it, so the
+    /// leading frames decode no later than they are shown; it hung off the
+    /// first frame's time, and they were refused.
+    #[test]
+    fn an_open_gop_is_timed_from_its_earliest_frame() {
+        // I B B, held back one frame: both B-frames are shown before the
+        // keyframe decoded ahead of them.
+        assert_eq!(
+            derive(1, 40, &[80, 0, 40, 200, 120, 160]),
+            Some(vec![-40, 0, 40, 80, 120, 160])
+        );
+        // A pyramid, two deep: I B b b P B b b.
+        assert_eq!(
+            derive(2, 40, &[160, 80, 40, 120, 320, 240, 200, 280]),
+            Some(vec![-40, 0, 40, 80, 120, 160, 200, 240])
+        );
+        // Three B-frames with no pyramid hold back one frame, and all three
+        // are shown before the keyframe: how many frames lead it is not
+        // bounded by the depth.
+        assert_eq!(
+            derive(1, 40, &[120, 0, 40, 80, 280]),
+            Some(vec![-40, 0, 40, 80, 120])
+        );
+    }
+
+    /// A stream that ends before frame `depth` has its lead-in before the
+    /// earliest frame it has: what a muxer writes at the end, and nothing
+    /// is final until then — a frame shown earlier moves it.
+    #[test]
+    fn a_stream_shorter_than_its_depth_leads_in_before_its_earliest_frame() {
+        let mut clock = ReorderClock::new(2, 40).unwrap();
+        assert_eq!(clock.lead_in().count(), 0, "nothing yet");
+        assert_eq!(clock.next(160), Some(Decode::Pending));
+        assert_eq!(clock.lead_in().collect::<Vec<_>>(), [80]);
+        assert_eq!(clock.next(80), Some(Decode::Pending));
+        assert_eq!(clock.lead_in().collect::<Vec<_>>(), [0, 40]);
+        // A closed GOP's start, as it was timed before #717.
+        assert_eq!(derive(2, 40, &[0, 120]), Some(vec![-80, -40]));
+        assert_eq!(derive(0, 40, &[]), Some(vec![]));
+    }
+
+    /// A lead-in that would run off the clock is refused, not wrapped.
+    #[test]
+    fn a_lead_in_past_the_clock_is_refused() {
+        assert_eq!(
+            derive(1, 40, &[i64::MIN + 40, i64::MIN + 80]),
+            Some(vec![i64::MIN, i64::MIN + 40])
+        );
+        let mut clock = ReorderClock::new(1, 40).unwrap();
+        assert_eq!(clock.next(i64::MIN + 39), None);
+        assert_eq!(clock.next(0), Some(Decode::Pending), "nothing changed");
+        assert_eq!(ReorderClock::new(2, i64::MAX).unwrap().next(0), None);
+    }
+
     /// A refused time changes nothing: the next good one is timed as if it
     /// had never come.
     #[test]
     fn a_refused_time_changes_nothing() {
         let mut clock = ReorderClock::new(1, 40).unwrap();
-        assert_eq!(clock.next(0), Some(-40));
-        assert_eq!(clock.next(80), Some(0));
+        assert_eq!(clock.next(0), Some(Decode::Pending));
+        assert_eq!(clock.next(80), Some(Decode::At(0)));
         assert_eq!(clock.next(0), None);
-        assert_eq!(clock.next(40), Some(40));
-        assert_eq!(clock.next(120), Some(80));
+        assert_eq!(clock.next(40), Some(Decode::At(40)));
+        assert_eq!(clock.next(120), Some(Decode::At(80)));
+        assert_eq!(clock.lead_in().collect::<Vec<_>>(), [-40]);
     }
 
     /// Over a long stream of mixed GOPs that fit the depth, every decode
