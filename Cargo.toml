@@ -27,7 +27,7 @@ default-members = ["."]
 # Package is `parallax-pipeline` on crates.io (the bare name is squatted);
 # the lib target below keeps the import name `parallax`.
 name = "parallax-pipeline"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.97"
 description = "Parallax: a Rust-native streaming pipeline engine with zero-copy multi-process support"
@@ -82,9 +82,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 name = "parallax"
 
 [dependencies]
-parallax-core = { package = "parallax-pipeline-core", version = "0.16.0", path = "parallax-core" }
+parallax-core = { package = "parallax-pipeline-core", version = "0.17.0", path = "parallax-core" }
 # The bytes-to-bytes half (the converters), also wasm-clean. Same pin rule.
-parallax-media = { package = "parallax-pipeline-media", version = "0.16.0", path = "parallax-media" }
+parallax-media = { package = "parallax-pipeline-media", version = "0.17.0", path = "parallax-media" }
 # Async runtime
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "fs", "io-util", "macros", "sync", "time", "signal"] }
 
@@ -301,7 +301,7 @@ clap = { version = "4", features = ["derive"], optional = true }
 
 [dev-dependencies]
 # The converters' test helpers (`strided_twin`), for the element tests.
-parallax-media = { package = "parallax-pipeline-media", version = "0.16.0", path = "parallax-media", features = ["test-util"] }
+parallax-media = { package = "parallax-pipeline-media", version = "0.17.0", path = "parallax-media", features = ["test-util"] }
 tokio-test = "0.4"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 criterion = "0.8"

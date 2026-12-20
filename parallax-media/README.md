@@ -5,12 +5,17 @@ into bytes without an operating system under it.
 
 ```toml
 [dependencies]
-parallax-pipeline-media = "0.16"   # the library is `parallax_media`
+parallax-pipeline-media = "0.17"   # the library is `parallax_media`
 ```
 
 | Module | Holds |
 |---|---|
 | `converters` | `VideoConvert` (pixel formats, with the stream's colorimetry), `ScaleEngine`, `AudioConvert`, `AudioChannelMix`, `AudioResample` |
+| `ts`, `packed_audio` | MPEG-TS parsing, and HLS audio segments that are the bare stream (feature `mpeg-ts`) |
+| `mp4`, `fmp4`, `fmp4_mux` | MP4/MOV reading, fragmented MP4 reading and writing (feature `mp4`) |
+| `ts_mux` | The MPEG-TS multiplexer |
+| `reorder` | Decode times for a stream that states none, or whose first ones a demuxer clamped |
+| `klv`, `output` | KLV metadata (STANAG 4609 / MISB), written and read; where a parser's output bytes go |
 
 It sits between [`parallax-pipeline-core`](https://crates.io/crates/parallax-pipeline-core)
 (the vocabulary: formats, metadata, header parsers) and the engine (memory,

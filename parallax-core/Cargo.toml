@@ -2,7 +2,7 @@
 # Published as `parallax-pipeline-core` (the bare `parallax` names are
 # squatted); the lib target keeps the import name `parallax_core`.
 name = "parallax-pipeline-core"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.97"
 description = "The OS-free half of Parallax: formats, metadata, bitstream parsers, wire schemas and presentation maths. Builds for wasm32."

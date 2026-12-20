@@ -10,6 +10,90 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-20
+
+The fix release. Three rounds of fixes on the 0.17.0 milestone closed 173
+issues, among them the 45 audit findings that 0.16.0 left open. The main
+themes: pause and seek on the RT thread and through full links, decode
+times for B-frame streams written to MP4, DASH and HLS output a client can
+follow, and network sources and cameras that can be stopped. The player
+gains no features; it gets the fixes to seeking, VA-API and HLS.
+
+- **Engine**: a seek reaches a task waiting on a full link (#606, #892).
+  Every sink holds for a pause, on the RT thread too, and lets go when the
+  run winds down (#615, #658, #722, #746); `pause()` and `resume()` keep the
+  gate and the clock agreeing, and the clock no longer goes back during a
+  resume (#668, #537). A failed `start()` leaves nothing running and posts
+  no `Eos` (#536, #755, #756). The RT thread no longer spins a core (#532);
+  the arena release ring no longer jams (#543).
+- **Containers**: `Mp4Mux` times samples by their timestamps (#554). Both
+  MP4 muxers derive from the SPS the decode times of an H.264 stream that
+  states none, such as Matroska's (#650, #717, #780), and rebuild those a
+  demuxer clamped at zero (#716, #886). Matroska seeks land on video cues
+  (#555); the TS demuxer reads a stream that stops sending delimiters after
+  a break (#556).
+- **Streaming**: `HlsSink` and `DashSink` keep a segment that left the live
+  window while a client may still ask for it (#748, #553), and `DashSink`
+  marks a live stream's start and end and starts a Period at a break
+  (#749–#751). `HlsSrc` and the HTTP sources check where a 206 starts
+  (#753, #579, #670).
+- **Audio**: mono into a stereo device, or stereo into mono, is mixed, not
+  played at the wrong speed (#653, #741, #742); `PipeWireSink`'s clock is
+  exact at a coarse quantum (#611).
+- **Network**: the RTP jitter buffer reorders for the whole stream (#562,
+  #659); RTSP timestamps no longer jump to Unix time (#564); network sources
+  can be stopped while idle or connecting (#572, #639, #640, #763).
+- **Codecs and devices**: VA-API decoders no longer crash each other (#733),
+  end the run on a dry frame pool (#575, #664) or lose a stream's tail
+  (#728, #731). VP9's depth is read past a hidden frame, or from an
+  intra-only one (#614, #665). A stalled `V4l2Src` no longer blocks `stop()`
+  (#783).
+
+**Breaking:** the plugin ABI is **24**: #540 changed what a `Buffer` holds,
+and the bump was missed then, so plugins must be rebuilt (#917).
+`handle_upstream_event` may now come while an element's last output is
+still leaving (#606).
+`IPC_RING_VERSION` is 3, so 0.16.0 IPC peers fail at attach (#540). The
+public `*Stats` structs, `RtReport`, `ArenaMetrics` and `EncodeLatency` are
+`#[non_exhaustive]` (#648); `FMp4DemuxStats`, `RtspStats`,
+`JitterBufferStats`, `RtpSrcStats`, `RtReport` and `RtConfig` gained fields
+(#548, #564, #562, #655, #658, #784). Removed: the `Caps::*_raw_any*`
+constructors (#737); `Mp4Mux`'s HEVC track (#715); the sync `TcpSink`
+(#764); the read timeouts of `UdpSrc`, `RtpSrc` and `UdpMulticastSrc`, and
+`timeout-ms` on `udpsrc` and `multicastsrc` (#762); `Timeout`, `Debounce`
+and `AsyncDelay`, and the `timeout` and `debounce` elements (#578);
+`V4l2Src::frames_dropped()` and `LibCameraSrc::frames_dropped()` (#712); the
+jitter buffer's `drop_late` (`drop-late`) and `max_dropout_time_ms` (#562).
+Changed: `Mp4Mux`'s writers take `ClockTime`s (the video ones a DTS too),
+its element configs take no size or frame rate, its default timescale is
+90 kHz, and it refuses a stream it cannot time (#554, #590) or an AAC rate
+or channel count it cannot state (#719); `Mp4FileSink` and
+`Mp4MuxTransform` refuse video that is not H.264 (#715); `AudioConvert::new`
+takes no channel count and returns no `Result` (#740); the audio converter
+elements' `with_channels` takes a `u16` (#693); `AsyncTcpSink::listen` is
+not `async` (#764); the jitter buffer's `push` returns an `Output`,
+`latency-ms=0` no longer reorders and `clock-rate=0` is refused (#562,
+#757); `Delay` and `RateLimiter` are async transforms (#573);
+`VaDisplay::open` returns the process's one display (#733). `MkvDemux`
+states no decode time, nor does `ZenohSrc` where the publisher's was
+unstated or equal to the PTS (#650, #720); `FMp4Mux` writes an edit list
+for a derived stream (#780); `V4l2Src` declares only the format it opened
+(#725) and takes at least two buffers (#783); `LibCameraSrc`'s backpressure
+count includes its capture thread's drops (#713); `AlsaSink` refuses a
+buffer in a format its device does not play (#653); a 206 that does not say
+where it starts is refused past byte zero (#670, #753); `pause()` during a
+wind-down does nothing (#668).
+
+Not in this release: VA-API H.264 frames still wait for the next IDR rather
+than the stream's reorder depth (#732, which looks to be cros-codecs'
+bumping rule), and a VP9 superframe that needs two frames of a pool with one
+free still ends the run (#834). A seek still waits for room behind a full RT
+bridge (#883). `Mp4Mux` writes no HEVC until it can write an `hvcC` (#877);
+`TsMuxElement` writes H.265. `FMp4Mux`'s edit-listed B-frame output has
+been read by ffprobe and Firefox's MSE, not yet by Chrome's MSE or dash.js
+(#885). #732 and the follow-ups the rounds filed (#792 onward) stay open
+on the milestone.
+
 ### Changed: the plugin ABI is 24, because #540 changed what a `Buffer` holds (#917)
 
 #540 replaced `SharedArena`'s `fd` and `doorbell` fields with one
@@ -21,63 +105,203 @@ at the wrong offsets, and could unmap an arena the engine still maps. The
 constant had stayed 23. **Breaking:** `PARALLAX_ABI_VERSION` is 24; plugins
 must be rebuilt, and an old one is refused at load.
 
-### Fixed: stopping a paused pipeline says it is running again (#745, #747)
+### Changed: a stats or report struct gains a field without a break (#648)
 
-`PipelineHandle::stop()` on a paused run un-paused it, so that the held
-loops could reach their stop checks and the tail could play out, but it
-posted no `StateChanged`. The last one on the bus and on the event channel
-said `Running → Idle` while `is_paused()` said false, so a player that
-follows the bus showed "paused" for a run that was winding down. An abort,
-a fatal error and a sink's `Error::Shutdown` un-pause the same way, and
-were as silent. The wind-down's un-pause now posts `Idle → Running` on
-both, as `resume()` does, in the same step that opens the gate and starts
-the clock. `stop()` has posted it by the time it returns. A failure posts
-it on the bus before its `Error`; on the event channel the failing
-element's own `Error` comes first, because the element's task sends it
-before the failure ends the run. A run that was not paused posts nothing
-new: a consumer sees one more `StateChanged` only when a paused run ends.
-The pause state also has one owner now: `PipelineHandle` kept a second
-copy of the pause clock and `SyncBase` beside the step that keeps them in
-agreement with the gate (#668), and no longer does.
+A new counter on a public statistics struct was a breaking change: a
+struct literal or a pattern naming every field outside the crate had to
+name it too, and this release alone added fields to five of them. Every
+public `*Stats` struct, and `RtReport`, `ArenaMetrics` and
+`EncodeLatency`, is now `#[non_exhaustive]`, so the next field is an
+addition.
 
-### Fixed: a Matroska seek lands only on the video track's cues (#555)
+**Breaking:** outside the crate that defines them, these structs can no
+longer be built with a struct literal, `..Default::default()` and
+`..RtReport::detached()` included, nor matched by a pattern without `..`.
+Reading and assigning their public fields works as before. To build one,
+start from `default()` where the struct derives `Default` and assign the
+fields; start an `RtReport` from `RtReport::detached()`. A struct
+without `Default` is built only inside its crate, by the element, handle
+or arena that returns it. The types:
 
-`MkvDemux` read every cue point as a video keyframe, whatever track it
-indexed. mkvmerge writes cues for subtitle blocks, among others. On those, a
-forward seek could land on a subtitle cue and report it as the landing.
-Every track's skip floor went there while video waited for its next real
-keyframe, and reverse playback scanned that cluster for a keyframe that was
-not in it. The cue table now holds only the cues on the video track being
-played (`CueTrack`), or every cue when there is no video. A cue that names no
-track is still used. A kept time still lands at the smallest cluster any
-track's position at that time names, so one landing covers every track. A
-file whose cues name only other tracks now seeks without an index, as a
-cue-less file does.
+- `control`: `EncoderStats`, `EncodeLatency`.
+- `element::muxer`: `MuxerSyncStats`.
+- `memory`: `ArenaMetrics`, `PoolStats`.
+- `pipeline`: `DriverStats`, `ElementStats`, `PipelineStats`, `RtReport`.
+- `server`: `HttpServerStats`.
+- `video`: `FrameStats`.
+- `elements::app`: `AppSinkStats`, `AppSrcStats`.
+- `elements::demux`: `StreamIdDemuxStats`.
+- `elements::flow`: `ConcatStats`, `FunnelStats`, `InputSelectorStats`,
+  `OutputSelectorStats`, `Queue2Stats`, `ValveStats`.
+- `elements::mux`: `Mp4MuxStats`.
+- `elements::network`: `HttpSinkStats`, `UdpMulticastStats`,
+  `WebSocketStats`, `ZenohStats`.
+- `elements::rtp`: `DepayStats`, `JitterBufferStats`, `PayStats`,
+  `ReceptionStats`, `RtcpStats`, `RtpSinkStats`, `RtpSrcStats`,
+  `RtspStats`, `SenderStats`.
+- `elements::streaming`: `DashStats`, `HlsStats`.
+- `elements::timing`: `DelayStats`, `ThrottleStats`.
+- `elements::transform`: `BatchStats`, `BufferConcatStats`,
+  `BufferJoinStats`, `BufferPadStats`, `BufferSplitStats`,
+  `BufferTrimStats`, `DuplicateFilterStats`, `FilterStats`,
+  `RangeFilterStats`, `RegexFilterStats`, `TimestampDebugStats`,
+  `UnbatchStats`.
+- `elements::util`: `IdentityStats`.
+- `parallax-pipeline-media` (re-exported by `elements::demux` and
+  `elements::mux`): `fmp4::FMp4DemuxStats`, `fmp4_mux::FMp4MuxStats`,
+  `mp4::Mp4DemuxStats`, `ts::TsDemuxStats`, `ts_mux::TsMuxStats`.
 
-### Fixed: a paused sink ends its hold when the run winds down, and `pause()` says what it drops (#746, #721)
+### Removed: the `Caps` constructors named "any" that declared zeros (#737)
 
-A sink holding a buffer for a pause left its hold only when the pause gate
-opened, and while it held a buffer it read nothing behind it: not the end
-of the stream, and not the run's stop flag. `stop()` opens the gate, so it
-worked, but one path raises the flag and opens no gate: an element on the
-RT thread that answers `Error::Shutdown` while the pipeline is paused. A
-sink in a task that was holding a buffer then never ended, and `wait()`
-never returned. Both of the sink's paths, the link and the RT bridge, now
-end the hold on the stop flag, as the sources' loops always did; a sink
-held behind a bridge looks at the flag every 5 ms while paused. That RT
-path still does not resume the pipeline (nor post `Idle → Running`), so a
-sink pacing against the clock waits there until `resume()`. The rustdoc of `PipelineHandle::pause`
-also said that a paused sink drops nothing. It drops what a flushing seek
-on its way back to it would discard (#531), and a seek refused upstream
-loses that backlog; it now says so.
+`Caps::video_raw_any_resolution`, `Caps::video_raw_any`,
+`Caps::audio_raw_any_rate` and `Caps::audio_raw_any` (in
+`parallax-pipeline-core`, re-exported as `parallax::format::Caps`) did not
+say "any". A `Caps` lists concrete formats, so they built 0x0 video at
+30 fps and 0 Hz audio (of 0 channels too, for `audio_raw_any`), and
+nothing reads a zero as a wildcard: an element that declared one
+negotiated fixed zeros, which conflict with every real stream. #654 was this bug in `AudioConvertElement`, and since
+its fix nothing in the tree called them. **Breaking:** say "any" field by
+field in the format caps, inside `ElementMediaCaps`:
+`AudioFormatCaps::any()` for any raw audio,
+`AudioFormatCaps::any().with_channels(n).with_format(f)` for any rate,
+`VideoFormatCaps::any()` for any raw video, and `VideoFormatCaps::rgba()`,
+`yuv420()` or `..VideoFormatCaps::any()` with a fixed `pixel_format` for
+any size in one pixel format.
 
-### Fixed: `AutoVideoSink` refuses to upload a tiled dma-buf (#577)
+### Removed: `Mp4Mux`'s HEVC track, whose files no reader could open; an AAC rate or channel count it cannot state is refused (#715, #719)
 
-When importing a dma-buf failed, the GPU backend fell back to uploading,
-and the CPU backend always uploads. Both read the frame's bytes as rows
-without checking its modifier, so a VA-API frame (Y-tiled) was shown as
-garbage. A dma-buf whose modifier is not linear is now an error on the
-upload paths, naming the modifier, as `memorycopy` already refuses one.
+**Breaking:** `VideoCodecConfig::H265`, `Mp4VideoTrackConfig::hevc` and
+`Mp4MuxConfig::hevc` are gone. The `mp4` crate writes an HEVC sample
+entry's `hvcC` record as one byte, without the parameter sets, so no
+reader could open the file `Mp4Mux` wrote: our own `Mp4Demux` refused it
+at `new`. It also derived no decode times for an HEVC stream that
+states none (Matroska input), so its first B-frame was refused. `Mp4FileSink`
+and `Mp4MuxTransform`, which write H.264, now refuse a buffer whose
+`Metadata::format` states H.265, or any other video codec, with an error
+that says why. An H.265 stream from an MPEG-TS demuxer, whose caps let
+it through, used to be dropped buffer by buffer with nothing said.
+`TsMuxElement` writes H.265.
+
+`Mp4Mux::add_audio_track` wrote an AAC sample rate outside the 13 that
+AAC has an index for as 44.1 kHz, and a channel count of 0, 7, or 9 and
+more as stereo, while the track's timescale counted at the rate given. A
+player that sets its decoder up from the `esds` played such a file at the
+wrong rate or with the wrong channels. Such a track is now refused with
+an error naming the value, and nothing of it is added.
+
+### Removed: the sync `TcpSink`; `AsyncTcpSink` is the one TCP sink (#764)
+
+`TcpSink` waited for its peer inside `consume`, on a tokio worker: in
+`accept()` until somebody connected, and in `connect()` until the kernel
+gave up on its SYN retries, about two minutes, against a host that drops
+them. `abort()` cannot cancel a task inside a synchronous call, so a run
+whose sink had no peer could not be cut, and the worker stayed parked. It
+is deleted, and the one TCP sink is async, as the one Unix sink has been
+since #172. `AsyncTcpSink` awaits the connect, the accept and every write,
+so `abort()` ends it at once. It gains what `TcpSink` had: `local_addr`,
+`peer_addr`, and `with_write_timeout`, which ends the run when the peer
+takes nothing for that long (the time without progress, as `TcpSink`'s
+socket timeout measured, not the time a buffer takes). Its `listen` binds
+at once and needs no runtime. **Breaking:** `TcpSink` is gone; use
+`AsyncTcpSink`, added with `add_async_sink`. `AsyncTcpSink::listen` is no
+longer `async`: drop the `.await`. The factory's `tcpsink` already built
+`AsyncTcpSink` and is unchanged.
+
+### Removed: the read timeout of `UdpSrc`, `RtpSrc` and `UdpMulticastSrc` (#762)
+
+Since #640 one `produce` of these sources waits at most 100 ms, and a wait
+that hears nothing answers `WouldBlock`, however long it was. Their read
+timeout went through a cap at those 100 ms, so a caller who asked for 30 s
+got 100 ms, and all the setter could still do was shorten the poll: more
+wakeups for nothing. The setters are gone. An idle source still answers
+`WouldBlock` within 100 ms, so `stop()` and `abort()` reach it. `TcpSrc`
+and `UnixSrc` keep theirs, because there the timeout is a silence measured
+across calls, which ends the run or sends the heartbeat. **Breaking:**
+`UdpSrc::with_read_timeout`, `RtpSrc::with_read_timeout` and
+`UdpMulticastSrc::with_timeout` are removed, and `timeout-ms` on `udpsrc`
+and `multicastsrc` is an unknown property, which fails the parse.
+`udpsink`'s `timeout-ms`, its write timeout, stays.
+
+### Removed: `Timeout`, `Debounce` and `AsyncDelay` (#578)
+
+`Timeout` emitted its fallback only from `check_timeout`, and `Debounce`
+released its buffer only from `check_quiet`. Nothing can call either method
+once `start()` has moved the element into its task. In a pipeline, `Timeout`
+passed everything through and never timed out, and `Debounce` held every
+buffer until the end of the stream. An element that acts on silence needs
+the executor to wake it without input, which no element can ask for today.
+The factory names `timeout` and `debounce` are gone with them. `AsyncDelay`
+was not an element (a `process` method no adapter calls) and slept on the
+thread too. `Delay` replaces it.
+
+### Fixed: a seek reaches an element waiting for room on a full link, and a refused seek while paused loses nothing (#606, #892)
+
+A task waiting to send on a full link read nothing else until it had room,
+so a seek sent up to it waited for everything downstream to drain. Since
+#531 a paused sink made that room by discarding what it held as soon as a
+flushing seek was asked for; if an element on the way refused the seek, or
+passed it on as one that does not flush, what had been discarded was lost
+and playback resumed further on. Without a pause, the seek waited behind a
+sink that had stopped taking buffers. Every task now waits for room with
+`Sender::reserve()` raced against its upstream inbox, and handles a seek
+that comes meanwhile before it sends on; a fan-out send that is
+interrupted goes on only to the branches that have not taken the message.
+An element that answers the seek with a flush drops what it was sending
+and the rest of what that input made. A seek that does not flush still
+rides behind the data: read while a send waits, it is held, with whatever
+comes up behind it, and handled once every output of the input in hand has
+gone, so a `Segment` that answers it does not overtake data made before it.
+Unless a flushing seek comes up behind it (#892): then everything held is
+handled at once, in order, the queued seek first, and its `Segment` may
+overtake data that the flush behind it supersedes. Held to the end of the
+input, the flushing seek waited for room that, while paused, only its own
+flush makes, and a pause made both seeks wait for the resume. The segment
+that answers a queued seek waits for room reading the inbox too, so an
+element parked on a full link that answers both seeks gets to the second.
+A paused sink discards only once an element has answered the seek with a
+flush that is on its way to it, so a refused seek discards nothing.
+
+Element and plugin authors can see one change: `handle_upstream_event` may
+now be called while what the element last made is still leaving — the
+buffer a source produced, the outputs of one input after the first buffer
+of an `Output::Multiple` has gone and before the rest have (they wait in
+`take_pending`), part of a demuxer's routed batch. An element must not
+assume that what it made has fully left. If it answers with a flush, the
+executor drops the rest of what it made before (it drains `take_pending`
+and stops the batch); otherwise it goes on sending it after the call, so
+an element leaves its outputs as they are unless it flushes. Only a
+flushing seek, or an event that is not a seek, comes in between: a seek
+that does not flush, and anything that comes up behind it, is offered once
+everything the input made has gone, unless a flushing seek follows it,
+when they are all offered, in order, just ahead of that one.
+
+### Fixed: a sink parked on an idle channel holds for a pause (#615)
+
+A sink task saw the pause gate only at the top of its loop, so one parked
+in `recv()` on an empty link saw it with the next message, and consumed
+that message first. In the player, the first picture after a seek that
+landed while paused could reach the screen before the seek did, which
+`seek_held` promises it will not (#615's CI flake). A parked sink now also
+wakes when the gate changes, and holds what arrives while paused like any
+other sink.
+
+### Fixed: a sink fed by an RT thread holds for a pause, and RT sources stop (#658)
+
+In a hybrid graph, a sink fed by the RT thread read its bridge with no
+pause gate. It never told its element `Pause`, and what was queued in the
+bridge played out after `pause()`, busy or parked on an empty bridge: the
+seconds of audio #156 stopped on the channel path. It now holds like any
+other sink: `Pause` and `Resume` once per transition, nothing consumed in
+between. What it holds waits in the bridge, in order, and a full bridge
+holds the RT thread's transforms back, so nothing is dropped, at the end
+of the stream either: the RT thread does not count paused time against its
+wait for room in that bridge, so a held sink is not taken for a dead one
+and its last buffers wait for the resume. A source on the RT thread now
+makes nothing while paused, as a source in a task does not; left running,
+it filled the held bridge and then dropped a buffer a cycle. For the
+sources, `RtReport` has a new public field, `paused` (the pause gate):
+code that builds one starts from `RtReport::detached()` and assigns the
+fields it needs (#648).
 
 ### Fixed: a sink on the RT thread holds for a pause, and the RT thread's end-of-stream wait is a setting (#722, #784)
 
@@ -104,228 +328,75 @@ stream sets it to 100 ms instead of waiting three seconds. **Breaking:**
 `RtConfig` has a new public field, so code that builds one field by field
 must set it, or end with `..Default::default()`.
 
-### Fixed: a VP9 intra-only frame states the depth, and a zero-size superframe entry is no frame (#665, #699)
+### Fixed: a paused sink ends its hold when the run winds down, and `pause()` says what it drops (#746, #721)
 
-`Vp9KeyframeHeader` read keyframes only. An intra-only frame (hidden, not
-a keyframe) carries the sync code and, in profiles 1 to 3, the colour
-configuration too, so a 10-bit stream that opened at one left
-`VaapiDecoder` allocating 8-bit NV12 frames for it, and the failure was
-the driver's bare "invalid parameter"; `VpxDecoder`'s high-bit-depth error and
-the MKV track probe missed it the same way. `parse` and `find` now read an
-intra-only frame's header as well: its colour configuration where it has
-one, and 8-bit where it has none (profile 0, which is 4:2:0 8-bit by
-definition). An inter frame and a show-existing frame still give `None`.
-`codec::vpx::vp9_frames` yielded an empty frame for a superframe index
-entry of size zero, which a caller reading the frame's first byte would
-panic on. Such an entry is now skipped, so every frame it yields has at
-least one byte.
+A sink holding a buffer for a pause left its hold only when the pause gate
+opened, and while it held a buffer it read nothing behind it: not the end
+of the stream, and not the run's stop flag. `stop()` opens the gate, so it
+worked, but one path raises the flag and opens no gate: an element on the
+RT thread that answers `Error::Shutdown` while the pipeline is paused. A
+sink in a task that was holding a buffer then never ended, and `wait()`
+never returned. Both of the sink's paths, the link and the RT bridge, now
+end the hold on the stop flag, as the sources' loops always did; a sink
+held behind a bridge looks at the flag every 5 ms while paused. That RT
+path still does not resume the pipeline (nor post `Idle → Running`), so a
+sink pacing against the clock waits there until `resume()`. The rustdoc of `PipelineHandle::pause`
+also said that a paused sink drops nothing. It drops what a flushing seek
+on its way back to it would discard (#531), and a seek refused upstream
+loses that backlog; it now says so.
 
-### Fixed: a `start()` that fails posts no end of stream, and one in the error state starts nothing (#755, #756)
+### Fixed: `pause()` and `resume()` on two threads leave the gate and the clock agreeing (#668)
 
-`Executor::start` held a share of the run's live count from before
-`prepare()` to its end, and every error it returned dropped that share with
-nothing recorded. The last share dropped declares the end of the stream, so
-a failed `prepare()` or negotiation, a muxer's pad check or a refused
-real-time thread put an `Eos` on the pipeline's bus for a stream that never
-ran, and a `start()` tried again on the same pipeline took it along to its
-handle, where `wait_for_eos_or_error` returned at once. A `start()` that
-fails now posts neither `Eos` nor an `Error` of its own: what went wrong is
-the error it returns. (A task it had already spawned may have run and
-failed before `start()` gave up; that task's own `Error` stands.)
+`PipelineHandle::pause()` and `resume()` take `&self`, but they wrote the
+pause gate, the clock and `SyncBase`'s paused bit one at a time. A pause
+on another thread that landed inside a resume found the gate already
+open, paused a clock that was still frozen (which does nothing), and
+closed the gate; the resume then started the clock. The sinks were held
+while the clock ran, the last `StateChanged` said `Running`, and the next
+resume released the held buffers late by the whole span. The wind-down's
+un-pause wrote them the same way. Each of the three is now one step under
+the gate's own lock, so the gate and the clock always agree, and so do the
+`StateChanged` messages `pause()` and `resume()` post.
 
-`start()` on a pipeline in the `Error` state (`Pipeline::set_error`)
-spawned every task, and in hybrid mode the real-time thread and the task
-that drives it, before `activate()` refused the state. The tasks were left
-detached behind the error with the elements moved out of the pipeline, and
-the driver task looped for good. Such a pipeline is now refused before
-anything is spawned, with an error that names the way back, `suspend()`.
+A change of behaviour: `pause()` on a run that is winding down (after
+`stop()`, an abort, a fatal error or a sink's `Error::Shutdown`) now does
+nothing and posts nothing. The wind-down un-pauses so that the held loops
+can reach their stop checks (#191), and a pause after it held them again,
+which is the hang that un-pause is there to prevent.
 
-### Fixed: a VP9 superframe is walked to its keyframe (#614)
+### Fixed: stopping a paused pipeline says it is running again (#745, #747)
 
-The stream's depth (and the WebCodecs codec string) was read from an
-access unit's first frame only. A VP9 superframe
-carries several frames, so a keyframe that changed the depth behind a
-hidden frame went unseen, and `VaapiDecoder` allocated frames at the old
-depth. `codec::vpx::vp9_frames` walks a superframe's index, and
-`Vp9KeyframeHeader::find` reads the first of its frames that is a keyframe.
-The VA-API and libvpx decoders and the codec string use it. The MKV probe
-does not: it reads a block's first 64 bytes, and a superframe's index is at
-the end of the block.
+`PipelineHandle::stop()` on a paused run un-paused it, so that the held
+loops could reach their stop checks and the tail could play out, but it
+posted no `StateChanged`. The last one on the bus and on the event channel
+said `Running → Idle` while `is_paused()` said false, so a player that
+follows the bus showed "paused" for a run that was winding down. An abort,
+a fatal error and a sink's `Error::Shutdown` un-pause the same way, and
+were as silent. The wind-down's un-pause now posts `Idle → Running` on
+both, as `resume()` does, in the same step that opens the gate and starts
+the clock. `stop()` has posted it by the time it returns. A failure posts
+it on the bus before its `Error`; on the event channel the failing
+element's own `Error` comes first, because the element's task sends it
+before the failure ends the run. A run that was not paused posts nothing
+new: a consumer sees one more `StateChanged` only when a paused run ends.
+The pause state also has one owner now: `PipelineHandle` kept a second
+copy of the pause clock and `SyncBase` beside the step that keeps them in
+agreement with the gate (#668), and no longer does.
 
-### Fixed: PipeWire capture keeps its timeline across a new rate and a clock that restarts (#609)
+### Fixed: `PausableClock` neither goes back during a resume nor counts a pause twice (#537)
 
-Two timing cases left from #607's review. An audio grant that changed the
-sample rate mid-stream converted every frame counted so far at the new
-rate, so an unstamped stream's PTS jumped. The count is now re-based to
-where the old rate ended. A video stamp behind the last one (PipeWire's
-clock restarting after a device change or a suspend) clamped to zero, and
-every frame after it was stamped zero. The timeline now goes on a frame
-after the last one, with a warning, as audio has done since #607. A stream
-with no fixed rate goes on by the time between the two frames' arrivals.
-A stamp less than a frame behind (and less than 50 ms) is jitter, not a
-restart, and is left as it is.
+`PausableClock` kept its freeze point and its offset in two atomics. A
+reading that fell inside `resume()` could take the frozen time with the
+already-grown offset, a time from before the pause. Two resumes at once (a
+user's resume against shutdown's un-pause) both added the paused span, and
+the clock stayed behind by it for good. The state is one mutex now, the one
+`now()` already took for its detached reading, and the inner clock is read
+under it.
 
-### Fixed: `HlsSink` keeps a segment that left the live playlist until no client can still ask for it, and logs a file it cannot delete (#748)
-
-When a live window slid, `HlsSink` deleted the oldest segment's file at
-once, before it wrote the playlist that no longer listed it. A client that
-had just read the previous playlist and started at its oldest segment
-asked for a file that was gone. The file now stays for
-`playlist_length + 1` more segments — RFC 8216 §6.2.2 keeps a removed
-segment available for its own duration and that of the playlist that
-listed it, which this count meets when the segments are equally long (a
-segment longer than those after it, such as a force-cut one, goes sooner)
-— and it is deleted only after a playlist has been written, so a cut
-whose playlist cannot be written deletes nothing. A file that could not be
-deleted was passed over in silence; it is logged now (`warn!`), unless it
-was already gone. A live output directory holds `playlist_length + 1` more
-segment files than before, and those still kept when the stream ends stay
-there.
-
-### Fixed: `PipeWireSink`'s clock is exact at a coarse quantum: no late frames at start-up or across a pause (#611)
-
-At a 170 ms graph cycle (`node.force-quantum=8192`), the clock the sink
-provides read behind and then stepped forward. Paced video dropped frames:
-two at start-up and five across a pause.
-
-- **Silence counted as content.** A report computed `handed − ahead`, so
-  silence in flight (the padding of a short first quantum, the silence of a
-  pause) counted as content. The sink now records each buffer it hands the
-  device (where it starts, its silence, its content). A report maps the
-  device's position to content exactly. A report taken in silence is dated
-  when the content resumes, so the clock holds through the silence and runs
-  from there; with nothing after it (an underrun) the clock stalls.
-- **Padding goes first.** A short quantum is padded at the front, so its
-  audio runs on into the next quantum without a gap.
-- **The pause takes the tail back.** What the graph already held when the
-  pause came plays out after the clock froze, and a stream flush cannot
-  recall it. The first paused cycle now rewinds the FIFO's ring to the
-  frozen position (the ring keeps what the graph holds behind its head). The
-  tail plays again after the resume and the clock does not step. The cost is
-  hearing up to a quantum plus the graph's delay twice.
-- **The resume holds the clock** until the first report after it, rather
-  than interpolating from a report taken before the pause. The paused flag
-  comes down only after the clock is unfrozen and stalled, so no report can
-  land in between.
-- **Records are kept until heard.** A report reads the device's position
-  through every buffer it may still be playing, up to 256 of them, where
-  sixteen did not cover a Bluetooth sink's delay at a small quantum. A
-  position before the stream's first frame is silence, so a first quantum
-  the queue filled no longer starts the clock a cycle early.
-
-### Fixed: `DashSink` says when a live stream ended and when it began, and starts a Period at a break in the timeline (#749, #750, #751)
-
-A live sink's last manifest, the one `finish()` writes, was still
-`type="dynamic"` with a `minimumUpdatePeriod` and no duration, exactly
-like a running one: ffmpeg, reading a finished live output, went on asking
-for the segment after the last listed one, and the one after that. The
-last manifest is now `type="static"` with its `mediaPresentationDuration`,
-as ffmpeg's own DASH muxer writes it, the counterpart of `HlsSink`'s
-`#EXT-X-ENDLIST`.
-
-`availabilityStartTime` was the wall clock when the sink was built, so
-every segment was announced as long before it was written as the pipeline
-took to start; a client that finds the live edge by that clock asked for
-segments that were not there. It is now the wall clock when the first
-media buffer arrives, to the millisecond (it was written to the second).
-
-A timeline that went back (#355) was written into the one Period there
-was, before its `presentationTimeOffset`, where a client cannot place it,
-and a buffer flagged `DISCONT` was not read at all: a jump forward
-stretched the segment before it over the gap. Both now end the segment
-and start a `Period` with its own `presentationTimeOffset`, starting
-where the one before it ends (live, no sooner than its first buffer
-arrived), as `HlsSink` writes `#EXT-X-DISCONTINUITY`. A static
-`mediaPresentationDuration` is where the last Period ends. A live window
-drops a Period once it lists none of its segments. ffmpeg's DASH reader
-plays only one Period, the last, so it plays such a manifest from its last
-break.
-
-### Fixed: `PipeWireSink` queues audio in a ring, not a `Vec` per buffer (#605)
-
-`consume` copied every buffer into a new `Vec<u8>` of its size, and a
-filled gap or a rate other than 1 into a `Vec` of silence: one heap
-allocation per buffer, the size of the payload, against the allocation
-rule. The FIFO is now a byte ring allocated when the stream is configured
-(twice the queue limit at the longest cycle a default graph runs, 8192
-frames at 48 kHz) and grown only by a graph configured past that.
-Silence is written into it directly. `enqueue` pushes in pieces of at most
-the queue limit, so a second of gap does not grow the ring to a second.
-
-### Fixed: `HlsSrc` refuses a 206 that does not start where its byte range was asked to (#753)
-
-`HlsSrc` makes its own segment and init-segment requests, and it read only
-the total of a 206's `Content-Range`, never where its bytes start. A
-segment that is a byte range of a larger file (#371), a byte-range
-`EXT-X-MAP`, or an LL-HLS answer asked for again from where it stopped,
-answered by a 206 that starts somewhere else or has no `Content-Range` at
-all, was forwarded as the bytes asked for: the stream was shifted, or a
-resumed answer played the head of its segment twice, and nothing was said.
-A 206 is now held to the rule `HttpSrc` follows since #670, one function
-for both: one that starts elsewhere is refused, and so is one that does not
-say where it starts, unless the range starts at byte zero. A refused answer
-is retried as a failed request is. Once the retries are spent the segment
-fails (skipped with a warning when live, fatal on demand), or an answer
-that resumed one ends it where it was cut and the next segment starts
-discontinuous; an init segment fails as before, by name. Against a server
-that leaves `Content-Range` out of its 206s, a byte range that starts past
-byte zero no longer plays.
-
-### Fixed: `PipeWireSink` says so when PipeWire gives no time report, and its clock still runs (#612)
-
-The process callback read `stream.time().ok()` and dropped the error. If
-the time report never came, the position was never updated, the master
-clock read zero until shutdown, and paced video waited on it with nothing
-in the log. Until a stream's first report, its clock now counts the audio
-handed to the graph instead, which runs at the rate the graph takes it,
-ahead of what is heard by the graph's latency. A pause, a seek and a new
-stream treat that count as they treat a report. After 32 cycles of audio
-with no report the sink warns, once per stream, from its own task.
-
-### Fixed: a sink fed by an RT thread holds for a pause, and RT sources stop (#658)
-
-In a hybrid graph, a sink fed by the RT thread read its bridge with no
-pause gate. It never told its element `Pause`, and what was queued in the
-bridge played out after `pause()`, busy or parked on an empty bridge: the
-seconds of audio #156 stopped on the channel path. It now holds like any
-other sink: `Pause` and `Resume` once per transition, nothing consumed in
-between. What it holds waits in the bridge, in order, and a full bridge
-holds the RT thread's transforms back, so nothing is dropped, at the end
-of the stream either: the RT thread does not count paused time against its
-wait for room in that bridge, so a held sink is not taken for a dead one
-and its last buffers wait for the resume. A source on the RT thread now
-makes nothing while paused, as a source in a task does not; left running,
-it filled the held bridge and then dropped a buffer a cycle. For the
-sources, `RtReport` has a new public field, `paused` (the pause gate):
-code that builds one starts from `RtReport::detached()` and assigns the
-fields it needs (#648).
-
-### Removed: the `Caps` constructors named "any" that declared zeros (#737)
-
-`Caps::video_raw_any_resolution`, `Caps::video_raw_any`,
-`Caps::audio_raw_any_rate` and `Caps::audio_raw_any` (in
-`parallax-pipeline-core`, re-exported as `parallax::format::Caps`) did not
-say "any". A `Caps` lists concrete formats, so they built 0x0 video at
-30 fps and 0 Hz audio (of 0 channels too, for `audio_raw_any`), and
-nothing reads a zero as a wildcard: an element that declared one
-negotiated fixed zeros, which conflict with every real stream. #654 was this bug in `AudioConvertElement`, and since
-its fix nothing in the tree called them. **Breaking:** say "any" field by
-field in the format caps, inside `ElementMediaCaps`:
-`AudioFormatCaps::any()` for any raw audio,
-`AudioFormatCaps::any().with_channels(n).with_format(f)` for any rate,
-`VideoFormatCaps::any()` for any raw video, and `VideoFormatCaps::rgba()`,
-`yuv420()` or `..VideoFormatCaps::any()` with a fixed `pixel_format` for
-any size in one pixel format.
-
-### Fixed: a sink parked on an idle channel holds for a pause (#615)
-
-A sink task saw the pause gate only at the top of its loop, so one parked
-in `recv()` on an empty link saw it with the next message, and consumed
-that message first. In the player, the first picture after a seek that
-landed while paused could reach the screen before the seek did, which
-`seek_held` promises it will not (#615's CI flake). A parked sink now also
-wakes when the gate changes, and holds what arrives while paused like any
-other sink.
+A pause while the inner clock has no reading (`NONE`) now does nothing, as
+it did before #537. Frozen at `NONE`, the resume folded `NONE` into the
+offset, and the clock read `NONE` from then on. A resume that finds no
+reading folds nothing in.
 
 ### Fixed: `prepare()` inserts the converters a later negotiation pass finds (#739)
 
@@ -352,6 +423,67 @@ It declared nothing, so behind an External-only producer the next pass
 asked for another repack in front of the inserted one: `prepare()`
 ignored that before, and would now have given up at the bound.
 
+### Fixed: a `start()` that fails leaves nothing running (#536)
+
+`start()` spawned the tasks one by one, and a muxer's pad links were checked
+when the muxer's turn came. Two links into one named pad passed `link_pads`
+and failed there. By then the sources' tasks were already running behind
+the error, and their elements were gone from the pipeline. The muxers' links
+are now checked before anything is spawned (`MuxInputs::check`), so the
+pipeline is left as it was. Should something later still fail (the real-time
+thread or its eventfd), the tasks already spawned are aborted.
+
+### Fixed: a `start()` that fails posts no end of stream, and one in the error state starts nothing (#755, #756)
+
+`Executor::start` held a share of the run's live count from before
+`prepare()` to its end, and every error it returned dropped that share with
+nothing recorded. The last share dropped declares the end of the stream, so
+a failed `prepare()` or negotiation, a muxer's pad check or a refused
+real-time thread put an `Eos` on the pipeline's bus for a stream that never
+ran, and a `start()` tried again on the same pipeline took it along to its
+handle, where `wait_for_eos_or_error` returned at once. A `start()` that
+fails now posts neither `Eos` nor an `Error` of its own: what went wrong is
+the error it returns. (A task it had already spawned may have run and
+failed before `start()` gave up; that task's own `Error` stands.)
+
+`start()` on a pipeline in the `Error` state (`Pipeline::set_error`)
+spawned every task, and in hybrid mode the real-time thread and the task
+that drives it, before `activate()` refused the state. The tasks were left
+detached behind the error with the elements moved out of the pipeline, and
+the driver task looped for good. Such a pipeline is now refused before
+anything is spawned, with an error that names the way back, `suspend()`.
+
+### Fixed: the shed limit ends a run like any other error (#535)
+
+With `ExecutorConfig::shed_fatal_after` set, a task that reached the limit
+returned at once. A sink skipped its goodbye (`finish`), so an
+`Mp4FileSink` wrote no `moov`. A transform posted no error and sent none
+downstream, so the sink below saw its links close and was told `Aborted`.
+The limit now takes the same road as every other error: the sink's goodbye
+says why, and the transform's error reaches the bus and everything below.
+
+### Fixed: the real-time data thread sleeps between driver ticks (#532)
+
+The data thread waited for the driver's tick by spinning on a non-blocking
+read of its eventfd, so a hybrid or real-time run kept one core at 100% for
+its whole length, at real-time priority where one was granted. It now sleeps
+in `poll(2)` on that eventfd and wakes when the tick comes. It also wakes
+every 10 ms to read its stop flag, so a stop that comes with no tick ends it
+within that.
+
+### Fixed: a monitored link no longer stays Busy for good (#534)
+
+A link watched with `Pipeline::monitor_link` is sampled from both sides: the
+sender after each send, the receiver after each receive. The reading that
+decided a transition could be stale by the time the signal was written. A
+sender read a full link and lost the CPU. The receiver then drained the link
+and sampled it, found Ready and had nothing to do. The sender's Busy then
+landed on an empty link. A source gated on the signal (`V4l2Src`,
+`should_produce()`) then stopped sending, nothing was received, nothing
+sampled again, and the camera stayed frozen. Each side now reads the link
+again after it changes the signal, and takes the change back if the link has
+moved.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented
@@ -359,422 +491,94 @@ ignored that before, and would now have given up at the bound.
 counted. That made `backpressure_tests::monitored_link_reports_busy_then_ready`
 flaky in CI. The event is now counted before the signal is published.
 
-### Fixed: an `audioconvert` planned for a channel conflict alone keeps the sample format (#741, #777, #740, #744)
+### Fixed: a pull beside `ended()` in a `select!` no longer misses a buffer (#574)
 
-When negotiation covered a channel conflict with an `audioconvert` and
-neither end pinned a sample format, the converter kept its default output,
-F32. A mono S16 stream into a stereo sink that takes any format was mixed
-and also turned into F32, which nothing asked for. `AudioConvertElement`
-can now keep the input's sample format (`keep_input_format()`): it then
-only mixes, and its output caps leave the sample format open. The planner
-builds it that way when neither end pins one, and an `audioresample`
-chained behind it for a rate conflict reads a buffer that states no format
-as the converter did. `AudioConvertElement::new()` and the parse element
-`audioconvert` without `to=` still convert to F32. The
-`AudioConvertElement` row of docs/elements.md named `AudioDownmix` where
-the error it describes names `audiodownmix`; it names both now.
+`AppSinkHandle::ended()` waited on the same signal as `pull_buffer()`, and a
+push wakes only one waiter. When the woken one was `ended()`, it found the
+queue not empty and went back to waiting. The pull beside it in the
+`select!` the docs recommend never heard of the buffer until the next push,
+which on a sparse stream (subtitles, metadata, a stalled feed) is a long
+wait. `ended()` and `ended_blocking()` now wait on a signal of their own,
+raised when the end is recorded or the queue empties after it.
 
-**Breaking:** `parallax_media::converters::AudioConvert::new` (re-exported as
-`parallax::converters::AudioConvert`) no longer takes a channel count,
-which it never used, and returns the converter instead of a `Result`, since
-nothing in it can fail any more. `AudioConvertElement` still refuses a
-stream of 0 channels.
+### Fixed: `Delay` and `RateLimiter` wait on the timer, not on a worker (#573)
 
-### Fixed: a hostile fragment can no longer make the fMP4 demuxer stage unbounded memory (#548)
+Both were sync transforms that called `std::thread::sleep`, which parked a
+tokio worker for every wait. They are `AsyncTransform`s now, waiting with
+`tokio::time::sleep`. **Breaking:** add them with `add_async_transform`. The
+factory's `delay` and `ratelimiter` are unchanged.
 
-`FMp4Demux` copied every sample a fragment listed out of the fragment's
-`mdat`, with nothing to bound the bytes. A run may list half a million
-samples, and each run states its own data offset, so every sample could name
-the whole `mdat` again. One fragment from a server staged the `mdat` once per
-sample. A fragment's samples together may now take at most what its `mdat`
-holds, counted as they lie in it. Samples past that, and empty samples, are
-counted as bad and dropped.
-The parameter sets put in front of entry points get a budget of the same
-size, except that each track's first entry point in a fragment always
-carries them: a tiny keyframe with large sets is legal, and nothing before
-it may have delivered them. A real fragment never meets either limit.
-Staged samples wait while there is no room downstream, and fragments that
-arrived meanwhile staged on top of them without limit. Past 64 MiB staged, a
-new fragment is now dropped (`FMp4DemuxStats::dropped_fragments`), and each
-pad's next unit is flagged discontinuous, so the decoder takes up the
-stream at the next keyframe.
+### Fixed: a bare property value that begins like a bool or a number parses (#533)
 
-**Breaking:** `FMp4DemuxStats` (`parallax-pipeline-media`, re-exported by the
-engine) has a new public field, `dropped_fragments`. The struct is
-`#[non_exhaustive]` now (#648): build one from `default()`.
+In a pipeline string, `filesrc location=notes.mp4` was read as
+`location=no` followed by `tes.mp4`, and `1080p.mp4` as `1080` followed by
+`p.mp4`. The element then failed on the leftover with a parse error, as did
+`yesterday.ts` and `true-story.mkv`, and `parallax-launch` inherited it. A
+bool, an integer or a float is now one only when the value ends with it (at
+whitespace, `!` or the end of the string). Anything else is a bare string.
 
-### Fixed: a planned `audioconvert` never mixes on a guessed channel count (#742, #778)
+### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
 
-Two holes the channel mixing of #653 left in the planner. On a link that
-needs an `audioconvert` anyway (for its sample format, say), a buffer that
-states no format was read as the source's first listed channel count (as
-stereo, for a source that takes any), and mixed from that guess to the
-sink's count. A stereo stream from a source declaring 1 or 2 channels was
-read as mono, and every sample doubled on its way into a stereo device; a
-6-channel stream from a source declaring any count failed at the first
-buffer ("cannot mix 2 channels into 6") on its way into a 6-channel one.
-Such a buffer is now assumed to have the one count both ends agree on,
-when there is one, so a stream the sink already takes is converted and
-never mixed; that includes a source declaring any count into a mono
-device, whose unstamped stream was averaged in pairs as if it were stereo.
-A source that pins one count is still mixed from it where the ends
-disagree, and a buffer that states its format is read as it says.
+A buffer released in any process goes back to its arena through a ring of
+1024 entries in the shared memory, which the owner drains. The owner moved
+the ring's head, and only then cleared the entry it had taken. With the ring
+full, a producer sees room the moment the head moves, so it could reserve
+that very entry and write into it in between. The late clear then erased the
+producer's write. The release was lost, and once the head came round to the
+empty entry the ring stopped draining for good. Every later release took the
+slow full-ring path. The entry is now cleared before the head moves. A test
+that keeps the ring full while it drains jammed within 10,000 releases
+before and now gets all 1.2 million out.
 
-A channel conflict counted as mixable when the source *could* be mono or
-stereo, so a source declaring 1 or 6 channels into a stereo device got an
-`audioconvert` that failed on the first 6-channel buffer. It is planned now
-only when every count the source declares is mono or stereo and the sink
-takes mono or stereo; `prepare()` refuses the rest, as it does 5.1 into
-stereo. A sink that lists several counts, such as 6 or 2, is mixed into
-the one the converter can produce instead of the first it lists, which
-failed with "cannot mix 1 channels into 6".
+### Fixed: a slice whose end wraps is out of bounds (#547)
 
-### Fixed: opening an MP4 leaves its reader where it was; an oversized `mvex` is said (#616)
+`Buffer::slice`, `MemoryHandle::slice`, `SharedSlotRef::slice` and the
+dma-buf and External constructors compared `offset + len` with the length
+unchecked. In a release build a large `offset` wrapped and passed the bound,
+then addressed memory outside the buffer. The sum is now checked.
 
-Two loose ends of the fragment scan (#551). Opening a fragmented MP4 took
-the file's length by seeking to the end, after the scan that rewinds the
-reader, and left the reader there. Nothing read from the wrong place, since
-every sample read seeks first, but the next caller should not have to know
-that. The length is now taken once, and the reader is put back where it
-was. The `mvex` was read up to the `moof` cap (16 MiB) and silently cut
-there. Now only its `trex` boxes are read, with their own cap (64 KiB, two
-thousand tracks), and anything else in it is stepped over by its header, so
-a large box cannot hide them. A warning says when track defaults past the
-cap are not read.
+### Fixed: a process unmaps an arena when it is done with it (#540)
 
-### Removed: `Mp4Mux`'s HEVC track, whose files no reader could open; an AAC rate or channel count it cannot state is refused (#715, #719)
+Whether to unmap an arena was decided by a count in the arena's shared
+memory, which counted every process's handles. A process whose own handles
+were all gone still saw its peer's and kept its mapping. So every process
+but the last to let go kept its view of every arena it had ever seen. Each
+process now counts its own handles (one `Arc` over its mapping, shared by
+every clone), and the last one unmaps. The header field is left unused, so
+the shared-memory layout and the format version do not change. The
+`SharedArena` a `Buffer` holds does change, which moves the plugin ABI to
+24 (#917).
 
-**Breaking:** `VideoCodecConfig::H265`, `Mp4VideoTrackConfig::hevc` and
-`Mp4MuxConfig::hevc` are gone. The `mp4` crate writes an HEVC sample
-entry's `hvcC` record as one byte, without the parameter sets, so no
-reader could open the file `Mp4Mux` wrote: our own `Mp4Demux` refused it
-at `new`. It also derived no decode times for an HEVC stream that
-states none (Matroska input), so its first B-frame was refused. `Mp4FileSink`
-and `Mp4MuxTransform`, which write H.264, now refuse a buffer whose
-`Metadata::format` states H.265, or any other video codec, with an error
-that says why. An H.265 stream from an MPEG-TS demuxer, whose caps let
-it through, used to be dropped buffer by buffer with nothing said.
-`TsMuxElement` writes H.265.
+`IpcSrc` also kept every arena it was ever sent. A receiver of an element
+that rebuilds its arena on every resize gained a mapping per resize. When
+no clone of an arena it registered is left in its process, `IpcSink` now
+sends a new `ControlMessage::ForgetArena` with its next buffer (so a sender
+that leaves an arena and then goes idle sends it only then, #642), and
+`IpcSrc` drops the arena.
+Nothing can name the arena again by then: each of its descriptors was
+acked, and the receiver acks only after mapping. An arena this process maps
+twice (a relay handed it by two paths) is forgotten only when both mappings
+are gone. A test that moves through
+five arenas used to end with both sides still mapping each of the four it
+left. Now none are mapped.
 
-`Mp4Mux::add_audio_track` wrote an AAC sample rate outside the 13 that
-AAC has an index for as 44.1 kHz, and a channel count of 0, 7, or 9 and
-more as stereo, while the track's timescale counted at the rate given. A
-player that sets its decoder up from the `esds` played such a file at the
-wrong rate or with the wrong channels. Such a track is now refused with
-an error naming the value, and nothing of it is added.
+`IPC_RING_VERSION` is 3: an older `IpcSrc` cannot decode `ForgetArena`, so
+peers of different versions now fail at attach rather than at the first
+arena the sender leaves.
 
-### Fixed: a corrupt Opus packet, or a datagram that is not RTP, no longer ends an RTP run (#561)
+### Fixed: a plugin's library stays mapped while its elements can run (#542)
 
-`RtpOpusDepay` returned an error on a payload it could not read, and so did
-`AsyncRtpSrc::recv` on a datagram that did not parse as RTP. In a pipeline,
-an element's error ends the run, so anyone who could send one datagram to
-the port could stop it. Both now drop the packet, count it (`errors`,
-`packets_dropped`) and warn at a falling rate, as the H.264, H.265, VP8 and
-VP9 depayloaders already did. `RtpSrc` does the same since #572.
+`PluginRegistry::unload_plugin`, and dropping the registry, closed the
+plugin's shared library. The elements it had already made are plain boxes
+with their code and vtables in that library, and nothing tied them to it,
+so safe code could leave a running element pointing at unmapped code. A
+library that loads and validates now stays mapped for the rest of the
+process, as GStreamer does with its plugins. `unload_plugin` removes the
+plugin from the registry, so no new elements can be created from it.
 
-### Fixed: an H.264 stream that opens with frames shown before its first keyframe muxes to MP4 (#717, #786)
-
-**Breaking:** `parallax_media::reorder::ReorderClock::next` returns
-`Option<Decode>` instead of `Option<i64>`. It answers `Decode::Pending` for
-the first `depth` frames and `Decode::At(dts)` from then on, and the new
-`ReorderClock::lead_in` gives the pending frames' decode times.
-
-A stream that states no decode times (Matroska input) was refused when it
-started at a keyframe shown after the frames decoded behind it: an open GOP,
-as in a file cut at an I-frame that is not an IDR. `Mp4Mux` (and so
-`Mp4FileSink` and `Mp4MuxTransform`) and `FMp4Writer` (and so `FMp4Mux`, and
-a `DashSink` fed by it) stopped at its second or third frame with "starts
-with frames shown before its first". The derived decode times of the first
-`depth` frames hung off the first frame's presentation time, which left no
-room for frames shown before it. They now go where ffmpeg puts them, a frame
-apart before the earliest of the first `depth + 1` frames shown, so every
-frame is kept. `Mp4Mux` decodes each no later than it is shown, and its edit
-list starts the track at that frame; `FMp4Writer` moves them all on by the
-lead-in, as it did (#780). Those first `depth` samples are written once the
-frame after them arrives, or at the end of the stream. A stream whose first
-frame is also its earliest, such as x264's default closed GOP, is timed
-exactly as before.
-
-A reorder depth above 16, more than a decoder holds, would have panicked
-both muxers. Only the SPS reader's bound, in another function, kept one from
-reaching them. It is now an error that names the depth.
-
-### Fixed: the RTP jitter buffer reorders for the whole stream, and a late packet no longer stops it (#562)
-
-`RtpJitterBuffer` had three faults:
-- A packet from before a sequence wrap that arrived after it was keyed
-  65536 ahead, and left minutes later in the middle of other data. It is
-  now placed in the cycle before, as RFC 3550 A.1 does.
-- The wait for a missing packet was counted from the stream's first
-  packet. Once `latency + max_dropout` had passed, every gap was given up
-  the moment it appeared, so nothing was reordered after start-up. A gap is
-  now waited for `latency_ms` from when it was first seen.
-- A late packet was, by default, inserted below the output, where it
-  stopped the output at the next gap. It is now dropped and counted.
-
-More than `max_packets` waiting now gives up the oldest gap instead of
-throwing away the packet that would have gone out next.
-
-Placing packets across the whole stream needs to know when the stream is
-another one. A packet 3000 or more ahead of the highest received, or
-further back than the reorder window, is a jump (RFC 3550 A.1): it is held,
-and if four more jumped packets close to it come with none of the stream's
-own between them, the sender restarted its numbering (#659). The old
-stream's packets then go out in order, and the new one starts from scratch.
-Otherwise the jumped packets were strays and are dropped. A packet from
-another SSRC starts a new stream at once. The start of the stream moves
-back to an earlier packet only while nothing has gone out, including through
-`AsyncJitterBuffer::recv`. `get_loss_info` counts late packets as received,
-and its range follows the start when it moves back.
-
-**Breaking:**
-- `JitterBufferConfig::drop_late`, `with_drop_late` and the factory's
-  `drop-late` property are gone: a late packet is always dropped, since it
-  can no longer leave in order.
-- `max_dropout_time_ms` and `with_max_dropout_time_ms` are gone: the wait
-  for a gap is the latency. So `latency-ms=0` no longer reorders at all: a
-  gap is given up at once, and the packet that fills it is late. It used to
-  wait a second regardless.
-- `JitterBufferStats` has a new public field, `source_changes`. A jitter
-  buffer orders one source: interleaved SSRCs restart it at every packet,
-  so demultiplex them first. A repeating change is warned about.
-- `RtpJitterBuffer::push` and `AsyncJitterBuffer::push` return an `Output`
-  with every packet that may leave, not one `Option<Buffer>` that left a
-  backlog behind.
-
-### Fixed: an fMP4 sample over its `mdat`'s header is refused, and the staging budgets count the payload (#723)
-
-`FMp4Demux` resolved a fragment's sample offsets against the whole `mdat`
-box, header included. A sample whose data offset pointed into the 8-byte
-header (16 with a 64-bit size) was staged with header bytes (the box's
-size and type) at its front, and an AV1 or AAC track passed them to the
-decoder as they were. The per-fragment budgets (#548) were also 8 or 16
-bytes larger than the data the `mdat` holds. Only the payload is read
-now: such a sample is refused as lying outside its fragment's data and
-counted in `FMp4DemuxStats::bad_samples`, and both budgets are the
-payload's size. Real fragments, whose samples lie in the payload, are
-unaffected.
-
-### Fixed: an RTSP session's timestamps no longer jump to Unix time at the first Sender Report (#564)
-
-`RtspSrc` mapped RTP time relative to the session's origin until a Sender
-Report arrived, then to nanoseconds since 1970. Senders send their first
-report a few seconds after PLAY, so every session's first seconds were on one
-timeline and the rest some 56 years later, with no `DISCONT` and no new
-segment. A paced sink waited decades for the next frame, and a recording got
-a 56-year gap.
-
-The session's first buffer out, whichever of `next_buffer` or `next_frame`
-pulls it, now decides the timeline for the whole session. Frames dropped
-before it (joining mid-GOP, `next_buffer`'s keyframe gate drops them)
-decide nothing. If that buffer's stream already had a report, every
-timestamp is a wallclock, and a stream still without its own report is
-dropped until it has one. Otherwise every timestamp stays relative. Later
-reports are still kept in `StreamInfo::sender_report`, and
-`RtspSenderReport::to_unix_nanos` maps with them. A reconnect keeps the
-session's timeline: on a wallclock session each stream's frames wait for
-the new connection's first report, one RTCP interval, instead of the
-session going relative for good.
-
-Frames dropped for want of a report are counted in the new
-`RtspStats::frames_unanchored`. `frames_dropped` still counts only frames
-shed for a full output arena. A count that keeps rising means a stream's
-RTCP never arrives, which `RtspUnknownRtcpSsrc::Drop` can cause.
-
-**Breaking:** `RtspStats` has a new public field, `frames_unanchored`. The
-struct is `#[non_exhaustive]` now (#648): build one from `default()`.
-
-### Fixed: a stalled V4L2 camera no longer blocks `stop()`, and camera sources count their drops where a running pipeline can read them (#711, #712, #713, #783)
-
-`V4l2Src` waited for the driver with no timeout: for a frame on the copy
-path, for a buffer on the dma-buf path, and for the frame a backpressure
-drop discards. A camera that stopped delivering without an error held
-`produce`, and a source sees `stop()` and `abort()` only between calls, so
-the pipeline could not be stopped and `abort_and_wait()` never returned.
-Each wait now lasts at most 100 ms, and `produce` answers `WouldBlock` when
-it runs out. On the copy path the `v4l` crate's `next()` is called only
-once the driver has a buffer filled: when its own wait runs out it has
-already queued its buffer again, and the next call would queue it twice,
-which the driver refuses. A camera slower than 100 ms to its first frame
-loses that frame, with a debug-level log line. A `V4l2Config::buffer_count`
-below 2 is raised to 2: the source holds one buffer while it waits for the
-driver to fill another.
-
-Some drops were not counted. `V4l2Src` dropped a frame silently when its
-own arena was full, and `LibCameraSrc`'s capture thread dropped the frames
-the queue to the element had no room for with only a trace-level log,
-which is what a slow consumer causes. Both are counted and logged now: the
-first as a full arena, at the 1st, 2nd, 4th… drop, the second as
-backpressure. A backpressure drop is counted when a frame is discarded:
-`V4l2Src` in dma-buf mode counted one each time it was asked while
-downstream was busy, as often as every millisecond, though the frame
-stayed with the driver.
-
-The counters were `&self` getters on the elements, and `Executor::start()`
-moves an element out of reach, so nothing could read them while they
-changed. Both sources now implement `Controllable`: clone the
-`CaptureStatsHandle` from `control()` before `start()`, and read
-`frames_dropped_backpressure()`, `frames_dropped_arena_full()`,
-`frames_dropped_incomplete()` (frames the V4L2 driver did not finish,
-#580, which had no accessor) or their sum, `frames_dropped()`.
-
-**Breaking:** `V4l2Src::frames_dropped()` and `LibCameraSrc::frames_dropped()`
-are removed; read the handle from `control()` instead. `LibCameraSrc`'s
-backpressure count now includes the frames its capture thread drops, which
-start when the camera does, at construction: frames nobody reads before
-`start()` or while paused are counted there too. A
-`V4l2Config::buffer_count` below 2 is raised to 2.
-
-### Fixed: an HTTP 206 that does not say where its bytes start is refused past byte zero (#670)
-
-`HttpSrc`, `HttpCacheSrc` and `HttpReader` refused a 206 whose
-`Content-Range` starts somewhere other than the byte asked for (#579), but
-a 206 with no `Content-Range`, or one whose start could not be read, was
-still taken for the bytes asked for. After a seek, a server that answered
-with the whole resource that way shifted the stream, and the cache stored
-those bytes at the wrong offset. Every request asks for one range, and HTTP
-requires the 206 for one range to say which bytes it carries, so past byte
-zero that answer is now an error, like one that starts elsewhere. The
-continuation of a short answer was refused already, but by an error saying
-the resource had changed size; the error now says what is wrong.
-
-From the first byte the body of such an answer is still read, as a 200's
-is, but it no longer counts as support for ranges, even when the server
-also sends `Accept-Ranges: bytes`: `HttpSrc` and `HttpCacheSrc` are not
-seekable against it. `PipelineHandle::seek` refuses a seek up front, where the
-source would otherwise accept it only to refuse the server's answer, and
-end the run. That includes a seek into `HttpCacheSrc`'s cache, which
-worked before: as with a server that refuses ranges outright, the cache is
-now reached only by a seek sent with `send_event_upstream`. `HttpReader`
-reads such a file front to back when the answer still states a total
-(`Content-Range: bytes */N`), and refuses it at open, as before, when it
-does not.
-
-### Changed: a decode time nobody stated crosses the `@media` plane unstated (#720)
-
-`FrameMeta`, the `@media` plane's attachment, leaves `dts_ns` out when the
-DTS equals the PTS, and since #357 also when no DTS was stated.
-`FrameMeta::to_metadata`, and so `ZenohSrc`, brought every absent one back
-as the PTS, stated. A stream that states no decode times (Matroska, #650)
-therefore arrived as one decoded in the order it is shown: written to MP4
-on the subscriber, `Mp4Mux` and `FMp4Mux` took those times as stated and
-ended the run at the first B-frame with "decode time went back". An absent
-`dts_ns` now arrives as `ClockTime::NONE`, as the DTS a TS PES leaves out
-does, and the muxers derive the decode times from the SPS as they do for
-the same stream read from the file.
-
-**Breaking:** a buffer that `ZenohSrc` delivers on the `@media` plane, or
-that `FrameMeta::to_metadata` builds, carries `dts` = `ClockTime::NONE`
-where it carried the PTS, whenever the publisher's DTS was unstated or
-equal to the PTS. `Metadata::effective_dts()` gives the PTS. The wire is
-unchanged. A DTS stated equal to the PTS cannot be told from one never
-stated (the specification sends `dts_ns` only "if distinct"), so an H.264
-stream whose SPS states a reorder depth and whose first frame is decoded
-when it is shown now has its decode times derived on the far side rather
-than taken as stated.
-
-### Fixed: an HTTP range answer is checked against the request, and a short answer is continued (#579)
-
-`HttpSrc` and `HttpCacheSrc` took a 206 as the bytes from the position they
-asked for, without reading where its `Content-Range` starts. They also took
-a body that ended short of the stated total for the end of the resource.
-HTTP lets a server answer a different or a shorter range, and then the
-stream was shifted or cut short without a word, and the cache recorded the
-wrong bytes at the requested offset. A 206 that starts somewhere else is
-now refused with an error (the `bytes` unit read in any case). A body that
-ends short of the total, or whose connection drops after bringing
-something, is continued with a request from where it stopped. The answer
-must state the same total: a resource that changed size while it was read
-is an error, not two versions joined. An answer that brings nothing at all
-is an error, not a loop.
-
-### Fixed: a muxer reads a buffer that states only a DTS as stating a time, and judges a break only against pads that have stated one (#760, #761)
-
-Two cases in `MuxerSyncState`, the sync state under `TsMuxElement`, where a
-pad's time was read wrongly. No in-tree producer emits either; `AppSrc` or
-a plugin can.
-
-- A buffer that states a DTS and no PTS was placed by its DTS (#678) but
-  queued at its predecessor's PTS, so it was due in an interval ahead of
-  another pad's buffer that decodes before it. A `DISCONT` on it waited for
-  the pad's next stated time, so the buffer stayed on the old timeline
-  while its DTS, a time on the new one, placed it ahead of the other pads'
-  old tail. A DTS now counts as a stated time, since no frame is shown
-  before it is decoded: the buffer is judged at it, and due at it, or at
-  its pad's last time where that is later. It raises the pad's last time.
-  `TsMuxElement` moves its sync target to the DTS when such a buffer opens
-  a break, and stamps an output buffer with the time its first access unit
-  states, its DTS where it states no PTS, so the buffer flagged `DISCONT`
-  carries the new timeline's time to `HlsSink`.
-- A started pad that had pushed only unstamped buffers counted as being
-  at zero when another pad's `DISCONT` was judged. A video pad restarting
-  at 1 s from 10 s was then read as a gap on one pad, and the jump was
-  written with no discontinuity. Such a pad is now left out of the
-  judgement, and with no pad that has stated a time the flag is taken at
-  its word. Behind a written break, the "left behind" warning now counts
-  from the first time such a pad states, not from zero.
-
-### Fixed: zenohsrc's stream timeout ends a silent stream even with a shorter heartbeat (#576)
-
-`ZenohSrc` armed the shorter of `with_timeout` (the heartbeat) and
-`with_stream_timeout` afresh in every `produce`, and kept no record of the
-last sample. With a heartbeat shorter than the stream timeout, the heartbeat
-fired every time and the stream timeout never did, against its own doc. The
-stream timeout now runs from the last sample, across heartbeats. It is wall
-time from the last sample the source took off its receive queue, so a pause
-of the receiving pipeline counts toward it (#672): a sample published during
-the pause is waiting when the pipeline resumes and is taken first, and only a
-publisher silent for longer than the timeout ends the stream.
-
-### Fixed: LL-HLS edge cases from #602's reviews (#608)
-
-- A playlist with both a Twitch prefetch and an LL-HLS `PART` preload hint,
-  and no part listed after its last segment, got both: the prefetch took
-  the next sequence number, and the hint opened a segment in progress one
-  sequence further on. `MediaPlaylist::promote_hints` now counts a `PART`
-  preload hint as the segment in progress it becomes, so the two are
-  exclusive whichever is promoted first. Both look at the first `PART`
-  hint that has a URI: `promote_preload_hint` took the first `PART` hint,
-  and gave up on one without a URI.
-- A blocking reload stripped every `_HLS_` query parameter from the
-  playlist's address, including one the address came with. Only the
-  directives a reload adds (`_HLS_msn`, `_HLS_part`, `_HLS_skip`) are
-  stripped now.
-
-### Fixed: the RTP jitter buffer takes no stale pair for a restart, and measures its jitter (#659, #660, #757, #758)
-
-`RtpJitterBuffer` took a jump in the numbering followed by the next number
-as a sender that had restarted its numbering, the rule #562 brought in (not
-yet released). A delayed burst of two stale packets, further back than the
-reorder window, looks exactly like that: the real stream was flushed, the
-stale pair went out after newer packets as a new stream, and the stream's
-own next packet then joined it across a gap counted as lost, or restarted
-it a second time. A restart now takes five jumped packets with none of the
-stream's own between them, as GStreamer's jitter buffer also waits for
-several; a shorter run is dropped and counted in `packets_dropped`. The
-five need only be different numbers in a stretch of ten, so a genuine
-restart's first packets may arrive out of order, copied or with gaps (up to
-five numbers missing among them): they wait for the fifth, and then start
-the new stream as they arrived, its start-up counted from the first of them
-(#659).
-
-A sender that restarts to a number within the reorder window below the
-highest received, or up to four beyond it, is still not seen as a restart,
-as in RFC 3550 A.1: its packets are dropped as late until they pass the old
-highest. The `RtpJitterBuffer` docs now say so (#660).
-
-`stats().jitter_ms` was never computed, so it read 0.0, and the clock rate
-(`with_clock_rate`, the factory's `clock-rate`) was stored and never read.
-`jitter_ms` is now the RFC 3550 A.8 interarrival jitter of the current
-stream, its timestamps read at the clock rate; a new source or a restart
-starts it again from zero. **Breaking:** `rtpjitterbuffer clock-rate=0` is
-refused at parse time, since a zero rate reads no timestamp (#757).
-
-`AsyncJitterBuffer`'s docs said it released packets on tokio timers. It has
-none: `recv` returns what may leave now, or `None` at once, without the
-start-up wait `push` keeps. The docs say so now, and that a stream which
-stops behind a gap keeps its packets until the next `push`, a later `recv`
-or `flush` (#758).
+A plugin's author and descriptions are optional. `validate()` accepted null
+ones, and `PluginInfo::from_descriptor` then dereferenced them. A null one
+now reads as empty.
 
 ### Fixed: four value faults in the core (#581, #583, #585, #586)
 
@@ -796,220 +600,64 @@ or `flush` (#758).
   `From<Duration>` cut the nanoseconds to 64 bits, so `Duration::MAX`
   became an arbitrary time. All of them stop at `ClockTime::MAX` (#586).
 
-### Removed: the read timeout of `UdpSrc`, `RtpSrc` and `UdpMulticastSrc` (#762)
+### Fixed: typed sources lost items and one never ended (#544, #545, #546)
 
-Since #640 one `produce` of these sources waits at most 100 ms, and a wait
-that hears nothing answers `WouldBlock`, however long it was. Their read
-timeout went through a cap at those 100 ms, so a caller who asked for 30 s
-got 100 ms, and all the setter could still do was shorten the poll: more
-wakeups for nothing. The setters are gone. An idle source still answers
-`WouldBlock` within 100 ms, so `stop()` and `abort()` reach it. `TcpSrc`
-and `UnixSrc` keep theirs, because there the timeout is a silence measured
-across calls, which ends the run or sends the heartbeat. **Breaking:**
-`UdpSrc::with_read_timeout`, `RtpSrc::with_read_timeout` and
-`UdpMulticastSrc::with_timeout` are removed, and `timeout-ms` on `udpsrc`
-and `multicastsrc` is an unknown property, which fails the parse.
-`udpsink`'s `timeout-ms`, its write timeout, stays.
+- `temporal_join` sources spun forever at the end of their inputs when an
+  item was still unmatched, and never answered the end of the stream. Plain
+  `try_emit` waits for input that could still match, and under `Interpolate`
+  it emits nothing at all. The new `TemporalJoin::finish` emits what still
+  matches and gives up the rest one item at a time. The source calls it once
+  both inputs have ended (#544). `TemporalJoin::finish_interpolated` is the
+  same for an `Interpolate` join, which `TemporalJoinSource` does not pair:
+  it matches with `try_emit`.
+- `TypedSourceBridge` pulled an item, found no free slot, and dropped the
+  item. It now keeps the item and offers it again on the next call (#545).
+- `typed::join` kept one waiting item per key, so a second item with the same
+  key replaced the first, which was never emitted. Each key now has a queue,
+  and items with one key pair in the order they arrived (#546).
 
-### Fixed: a bare property value that begins like a bool or a number parses (#533)
+### Fixed: `Mp4Mux` times samples by their timestamps, and the MP4 elements take the picture size from the stream (#554, #590)
 
-In a pipeline string, `filesrc location=notes.mp4` was read as
-`location=no` followed by `tes.mp4`, and `1080p.mp4` as `1080` followed by
-`p.mp4`. The element then failed on the leftover with a parse error, as did
-`yesterday.ts` and `true-story.mkv`, and `parallax-launch` inherited it. A
-bool, an integer or a float is now one only when the value ends with it (at
-whitespace, `!` or the end of the string). Anything else is a bare string.
+**Breaking:**
 
-### Fixed: a client-mode `UnixSrc` stops while the server's accept queue is full (#763)
+- `Mp4Mux`'s writers take `ClockTime`s:
+  `write_sample(track, data, pts, dts, duration, sync)`,
+  `write_video_sample(track, data, pts, dts, duration, key)`,
+  `write_video_sample_annex_b(...)` likewise, and
+  `write_audio_sample(track, data, pts, duration)`. They used to take
+  milliseconds.
+- `Mp4FileSinkConfig::new()` and `Mp4MuxTransformConfig::new()` take no
+  size, and `with_framerate` is gone from both. The stream states both.
+- `Mp4MuxConfig::timescale`, the movie's timescale, defaults to 90 000
+  instead of 1000. The `mp4` crate adds each sample's duration to
+  `mvhd`/`tkhd` in it, rounding down every time, so in milliseconds a 30 fps
+  frame counted 33 ms and a 300 s file's header said 297 s.
+- A stream with B-frames whose decode times are not stated (its DTS is its
+  PTS, as Matroska input gave) is refused at its first B-frame. It used to
+  be written, presented in decode order. Since #650 they are derived for an
+  H.264 stream whose SPS states its reorder depth (above).
+- So is a stream whose decode time does not advance from one sample to the
+  next. A producer that stamps nothing (every `pts` ZERO) used to be timed
+  by its frame count; now each sample would last no time at all.
+- `Mp4MuxStats::video_samples`/`audio_samples` count every sample written,
+  by its track's kind. `write_sample` used to count none, and only the
+  typed writers counted.
 
-A client-mode `UnixSrc` (`unixsrc path=…`) connected with a blocking
-`connect()`. Against a server that had stopped calling `accept()` and
-whose accept queue was full, that call waited for room for as long as the
-server kept it full, and `stop()` and `abort_and_wait()` waited with it:
-the source task checks for a stop only between `produce` calls. The
-connect now waits at most 100 ms in one `produce` and is tried again on
-the next, so it still goes through the moment the server makes room. A
-socket nobody listens on, or a path with nothing there, still fails the
-run at once.
+The `mp4` crate writes a sample's duration and ignores its start time.
+`Mp4FileSink` and `Mp4MuxTransform` gave every frame
+`(1000 / framerate) as u64` milliseconds and wrote PTS as DTS. So a 30 fps
+recording ran 1 % short, a dropped frame closed up, and a B-frame stream
+was presented in decode order. A track now counts in its own timescale
+(90 kHz for video, the sample rate for audio). Each sample lasts until the
+next one's decode time; a track's last sample takes its stated duration,
+or else the one before it. PTS − DTS is written as the composition offset.
 
-### Fixed: numbers a playlist or a Matroska file chooses no longer overflow (#559)
-
-- An `#EXT-X-MEDIA-SEQUENCE` near `u64::MAX` overflowed the segments'
-  sequence numbers, `end_sequence()` and `HlsSrc`'s count past them: a
-  panic in a debug build, a wrap in a release one. A media sequence above
-  2^62 is refused as a parse error (real ones are a counter or a Unix
-  time).
-- `parse_date_time` takes a four-digit year. An absurd year overflowed its
-  `i64` day count.
-- A Matroska backward seek answered `cue time * TimestampScale` unchecked.
-  It saturates now, as block times already did.
-
-### Removed: the sync `TcpSink`; `AsyncTcpSink` is the one TCP sink (#764)
-
-`TcpSink` waited for its peer inside `consume`, on a tokio worker: in
-`accept()` until somebody connected, and in `connect()` until the kernel
-gave up on its SYN retries, about two minutes, against a host that drops
-them. `abort()` cannot cancel a task inside a synchronous call, so a run
-whose sink had no peer could not be cut, and the worker stayed parked. It
-is deleted, and the one TCP sink is async, as the one Unix sink has been
-since #172. `AsyncTcpSink` awaits the connect, the accept and every write,
-so `abort()` ends it at once. It gains what `TcpSink` had: `local_addr`,
-`peer_addr`, and `with_write_timeout`, which ends the run when the peer
-takes nothing for that long (the time without progress, as `TcpSink`'s
-socket timeout measured, not the time a buffer takes). Its `listen` binds
-at once and needs no runtime. **Breaking:** `TcpSink` is gone; use
-`AsyncTcpSink`, added with `add_async_sink`. `AsyncTcpSink::listen` is no
-longer `async`: drop the `.await`. The factory's `tcpsink` already built
-`AsyncTcpSink` and is unchanged.
-
-### Fixed: a muxer judges an unstamped `DISCONT` at the next stated time, and places an unstamped buffer by its DTS (#678)
-
-Two cases the #557 fix left in `MuxerSyncState`, where an unstamped buffer
-is queued at its predecessor's PTS:
-
-- A `DISCONT` buffer that states no PTS was judged at that inherited time,
-  which is on the old timeline. A pad that jumped back was read as not
-  having moved, so its new timeline was merged ahead of the other pads'
-  old tail. A pad joining a break the others had written carried its old
-  high-water mark onto the new timeline, where it held the pad for the
-  whole span of the jump. The flag is now judged at the pad's next stated
-  time, as if that buffer carried it. The unstamped buffers before it stay
-  on the timeline the pad is on. `TsDemux` flags the first access unit
-  after a timeline change, stamped or not.
-- An unstamped buffer that states a DTS had that DTS checked against the
-  inherited PTS, so a later one was ignored and the buffer went out at its
-  predecessor's time, ahead of other pads' buffers that decode before it.
-  It is placed by its DTS again. It is still due with its predecessor.
-
-### Fixed: a VA-API decoder's flush hands over the whole end of the stream (#728, #731, #788)
-
-`VaapiDecoder::flush` lost the tail of a stream in two ways, and said so
-in a log line at most:
-
-- On a dma-buf link, access units still queued behind a dry frame pool
-  were offered to the decoder once. Nothing lets a frame go during a
-  flush, since the drain keeps every frame it hands over until it returns,
-  so the queue never moved and the flush ended without them, without a
-  word. The flush now grows a dry pool of travelling frames as a full
-  queue does mid-stream, to the same cap of twice what the budget sized.
-  What still cannot reach the decoder is given up with a warning that
-  counts it, and the frames the decoder holds still come out.
-- On a readback link, every frame of the flush needs an arena slot at the
-  same time, while the frames still downstream keep theirs. The H.264
-  decoder gives up its last group of pictures only at the end of the
-  stream, so the flush ran out of slots, and the error dropped every frame
-  it had drained. A frame that finds the arena full during a flush now
-  takes a slot from a spill arena kept for the length of the flush, sized
-  for every frame the flush can still hand over.
-
-`Output::drain`, which every one-buffer-at-a-time flush goes through, now
-hands over what it drained when the element runs out of output slots
-part-way, with a warning, instead of failing. The dav1d and openh264
-decoders, the encoder element and the muxers lost a whole tail to one
-missing slot the same way. With nothing drained yet, `PoolExhausted` is
-still the error. Any other error still fails the drain, and the buffers it
-collected go with it; its documentation now says so, as `VaapiDecoder`'s
-does for the frames one call has collected (#788).
-
-### Fixed: a buffer without a PTS no longer stalls a muxer's interleave (#557)
-
-`MuxerSyncState` took a buffer's PTS as given, and `ClockTime::NONE` is
-`u64::MAX`. An unstamped buffer became its pad's furthest point, which no
-later buffer passed, so the pad always read as past the target. An
-unstamped first buffer became the first target, which no interval
-reached. `TsDemux` leaves the second access unit of a PES unstamped, so
-`tsdemux ! tsmux` hit it. An unstamped buffer is now due with its
-predecessor (it is queued at the pad's furthest point, zero before
-anything was stated), and the first target is the first buffer's queued
-time, so a mux whose inputs never state a time still starts.
-
-### Fixed: VA-API decoders share one display and no longer crash each other (#733)
-
-Every `VaapiDecoder`, and every `vaapi_available()`, opened a VA display of
-its own, and the last user of each terminated it. With decoders built and
-dropped on several threads at once, one display's `vaTerminate` could run
-while another thread was inside `vaCreateConfig` on its own display, and the
-iHD driver took the process down with a SIGSEGV. The VA-API tests hit it
-now and then under `cargo test`; with a test that builds and drops decoders
-on eight threads, the test binary crashed in 47 runs of 100. Two pipelines
-decoding on the GPU, or a probe while a decoder was dropped, had the same
-window. The process now has one display: `VaDisplay::open` initialises it
-on first use and from then on returns a handle to it, on any thread, and
-nothing terminates it. A failed open is not remembered, so the next call
-tries again.
-
-**Breaking:** `VaDisplay::open` no longer opens a display of the caller's own.
-It returns a handle to the process's display, which stays initialised (its
-driver loaded, its render node open) until the process exits, after every
-decoder is gone. `VaDisplay` is now `Clone`.
-
-### Fixed: `DashSink` says where its timeline starts, writes equal segments as one line, and logs a file it cannot delete (#669, #680)
-
-`DashSink` wrote each segment's `S@t` from the fragment's own timestamp,
-but no `presentationTimeOffset`, so presentation time zero was timestamp
-zero. A stream whose first timestamp was 3600 s (a TS remux that does not
-rebase, a recording begun after a seek) listed every segment after a
-static presentation had ended, and a live one an hour after its
-`availabilityStartTime`. The `SegmentTemplate` now states
-`presentationTimeOffset`, the first segment's start (`0` for a stream that
-starts at zero), and a live window that slides past that segment keeps it.
-
-A static manifest lists every segment and is written again at every cut,
-and it wrote one `S` per segment: 21,600 lines a Representation for a day
-of four-second segments. Segments of one length, back to back, are now one
-`S` with a repeat count (`r`). A segment of another length, or one that
-does not start where the run ends, starts a new `S` with its own `t`.
-
-A live stream that ended before its first segment wrote
-`timeShiftBufferDepth="PT-0.000S"`; the attribute is left out now. A
-segment file that could not be deleted when it left the live window was
-passed over in silence; it is logged now (`warn!`), unless it was already
-gone.
-
-### Fixed: `V4l2Src` declares the format it opened, and maps its buffers at the length the driver gave them (#725, #727)
-
-`V4l2Src` declared every raw format the device lists, at every size it
-lists, and never the one `VIDIOC_S_FMT` opened. A webcam opened with the
-default config, which is MJPG, and listing YUYV too declared YUYV, the
-link negotiated it, and the frames were JPEG: a consumer that trusted the
-caps read JPEG bytes as YUYV. The caps are now the opened format alone: a
-raw fourcc at the opened width and height, MJPG as `VideoCodec::Mjpeg`
-(H264, HEVC, VP80 and VP90 as theirs), and any other fourcc as any
-format, with DMA-BUF first when the buffers are exported. `BA24`,
-declared as BGRA though its bytes are ARGB, is declared as any format.
-
-**Breaking:** a default-config camera linked straight to a raw-video
-consumer fails at `prepare()` now instead of handing it JPEG, and a raw
-open no longer offers the device's other formats and sizes;
-`supported_formats()` still lists them, for choosing one before opening.
-
-With a driver that reports `sizeimage` as 0, the dma-buf path mapped each
-exported buffer at a guess from the fourcc: width × height for MJPG, so a
-larger frame was cut to it and sent on as whole, and four bytes a pixel
-for a fourcc it did not know, which could be longer than the buffer and
-fail the mapping at open. The CPU path sized its slots from the same kind
-of guess, and a larger frame ended the run. Both take the length the
-driver gave its buffers now (`VIDIOC_QUERYBUF`), which is what the CPU
-path already mapped them at, and `preferred_buffer_size()` answers it. A
-frame the driver says is longer than its buffer is dropped and counted
-like an unfinished one, in the `CaptureStatsHandle`'s
-`frames_dropped_incomplete()`; it was cut to the buffer and sent on as
-whole.
-
-### Fixed: `DashSink` numbers a slid window from its first segment, and a static manifest keeps every segment (#553)
-
-`DashSink` wrote `startNumber="1"` whatever it listed. Once a live window
-slid past its first segment, clients asked for `chunk_000001.m4s`, which
-was deleted by then, and got 404s. The window also slid for a static
-manifest (`is_live: false`). With the defaults, a recording listed and
-kept only its last five segments. `startNumber` is now the first listed
-segment's number; only a live stream slides; and the final segment counts
-against the window like the others (`finalize` used to list it beyond it).
-
-A segment that leaves a live window now keeps its file for one window
-more, and the live manifest states `timeShiftBufferDepth` (the window's
-span). The file was deleted before the manifest that drops it was written,
-so a client told to start at the oldest segment could find it gone.
+The size written into `tkhd`/`avc1` came from the constructor whatever the
+stream was, so a 2560×1440 screen recorded as 1920×1080 (example 46). It
+now comes from the first keyframe's `Metadata::coded_video_dims`, or else
+from its SPS (the new `parallax_core::codec::h264::sps_picture_size`), which
+is where an MPEG-TS stream states it. A stream with neither is an error.
+Both elements now begin the file at a keyframe even when given codec data.
 
 ### Fixed: a Matroska stream with B-frames muxes to MP4, its decode times derived from its SPS (#650, #682)
 
@@ -1068,131 +716,48 @@ log show how many buffers before the first keyframe were left out, and
 `with_codec_data` says the parameter sets are passed with their header
 bytes.
 
-### Fixed: `Mp4Mux` times samples by their timestamps, and the MP4 elements take the picture size from the stream (#554, #590)
+### Fixed: an H.264 stream that opens with frames shown before its first keyframe muxes to MP4 (#717, #786)
 
-**Breaking.**
+`parallax_media::reorder::ReorderClock::next` (new in this release, #650)
+returns `Option<Decode>` instead of `Option<i64>`. It answers `Decode::Pending` for
+the first `depth` frames and `Decode::At(dts)` from then on, and the new
+`ReorderClock::lead_in` gives the pending frames' decode times.
 
-- `Mp4Mux`'s writers take `ClockTime`s:
-  `write_sample(track, data, pts, dts, duration, sync)`,
-  `write_video_sample(track, data, pts, dts, duration, key)`,
-  `write_video_sample_annex_b(...)` likewise, and
-  `write_audio_sample(track, data, pts, duration)`. They used to take
-  milliseconds.
-- `Mp4FileSinkConfig::new()` and `Mp4MuxTransformConfig::new()` take no
-  size, and `with_framerate` is gone from both. The stream states both.
-- `Mp4MuxConfig::timescale`, the movie's timescale, defaults to 90 000
-  instead of 1000. The `mp4` crate adds each sample's duration to
-  `mvhd`/`tkhd` in it, rounding down every time, so in milliseconds a 30 fps
-  frame counted 33 ms and a 300 s file's header said 297 s.
-- A stream with B-frames whose decode times are not stated (its DTS is its
-  PTS, as Matroska input gave) is refused at its first B-frame. It used to
-  be written, presented in decode order. Since #650 they are derived for an
-  H.264 stream whose SPS states its reorder depth (above).
-- So is a stream whose decode time does not advance from one sample to the
-  next. A producer that stamps nothing (every `pts` ZERO) used to be timed
-  by its frame count; now each sample would last no time at all.
-- `Mp4MuxStats::video_samples`/`audio_samples` count every sample written,
-  by its track's kind. `write_sample` used to count none, and only the
-  typed writers counted.
+A stream that states no decode times (Matroska input) was refused when it
+started at a keyframe shown after the frames decoded behind it: an open GOP,
+as in a file cut at an I-frame that is not an IDR. `Mp4Mux` (and so
+`Mp4FileSink` and `Mp4MuxTransform`) and `FMp4Writer` (and so `FMp4Mux`, and
+a `DashSink` fed by it) stopped at its second or third frame with "starts
+with frames shown before its first". The derived decode times of the first
+`depth` frames hung off the first frame's presentation time, which left no
+room for frames shown before it. They now go where ffmpeg puts them, a frame
+apart before the earliest of the first `depth + 1` frames shown, so every
+frame is kept. `Mp4Mux` decodes each no later than it is shown, and its edit
+list starts the track at that frame; `FMp4Writer` moves them all on by the
+lead-in, as it did (#780). Those first `depth` samples are written once the
+frame after them arrives, or at the end of the stream. A stream whose first
+frame is also its earliest, such as x264's default closed GOP, is timed
+exactly as before.
 
-The `mp4` crate writes a sample's duration and ignores its start time.
-`Mp4FileSink` and `Mp4MuxTransform` gave every frame
-`(1000 / framerate) as u64` milliseconds and wrote PTS as DTS. So a 30 fps
-recording ran 1 % short, a dropped frame closed up, and a B-frame stream
-was presented in decode order. A track now counts in its own timescale
-(90 kHz for video, the sample rate for audio). Each sample lasts until the
-next one's decode time; a track's last sample takes its stated duration,
-or else the one before it. PTS − DTS is written as the composition offset.
+A reorder depth above 16, more than a decoder holds, would have panicked
+both muxers. Only the SPS reader's bound, in another function, kept one from
+reaching them. It is now an error that names the depth.
 
-The size written into `tkhd`/`avc1` came from the constructor whatever the
-stream was, so a 2560×1440 screen recorded as 1920×1080 (example 46). It
-now comes from the first keyframe's `Metadata::coded_video_dims`, or else
-from its SPS (the new `parallax_core::codec::h264::sps_picture_size`), which
-is where an MPEG-TS stream states it. A stream with neither is an error.
-Both elements now begin the file at a keyframe even when given codec data.
+### Fixed: an x264 MP4 with B-frames remuxes through `Mp4Mux` (#716)
 
-### Fixed: `pause()` and `resume()` on two threads leave the gate and the clock agreeing (#668)
-
-`PipelineHandle::pause()` and `resume()` take `&self`, but they wrote the
-pause gate, the clock and `SyncBase`'s paused bit one at a time. A pause
-on another thread that landed inside a resume found the gate already
-open, paused a clock that was still frozen (which does nothing), and
-closed the gate; the resume then started the clock. The sinks were held
-while the clock ran, the last `StateChanged` said `Running`, and the next
-resume released the held buffers late by the whole span. The wind-down's
-un-pause wrote them the same way. Each of the three is now one step under
-the gate's own lock, so the gate and the clock always agree, and so do the
-`StateChanged` messages `pause()` and `resume()` post.
-
-A change of behaviour: `pause()` on a run that is winding down (after
-`stop()`, an abort, a fatal error or a sink's `Error::Shutdown`) now does
-nothing and posts nothing. The wind-down un-pauses so that the held loops
-can reach their stop checks (#191), and a pause after it held them again,
-which is the hang that un-pause is there to prevent.
-
-### Fixed: `PausableClock` neither goes back during a resume nor counts a pause twice (#537)
-
-`PausableClock` kept its freeze point and its offset in two atomics. A
-reading that fell inside `resume()` could take the frozen time with the
-already-grown offset, a time from before the pause. Two resumes at once (a
-user's resume against shutdown's un-pause) both added the paused span, and
-the clock stayed behind by it for good. The state is one mutex now, the one
-`now()` already took for its detached reading, and the inner clock is read
-under it.
-
-A pause while the inner clock has no reading (`NONE`) now does nothing, as
-it did before #537. Frozen at `NONE`, the resume folded `NONE` into the
-offset, and the clock read `NONE` from then on. A resume that finds no
-reading folds nothing in.
-
-### Fixed: a seek reaches an element waiting for room on a full link, and a refused seek while paused loses nothing (#606, #892)
-
-A task waiting to send on a full link read nothing else until it had room,
-so a seek sent up to it waited for everything downstream to drain. Since
-#531 a paused sink made that room by discarding what it held as soon as a
-flushing seek was asked for; if an element on the way refused the seek, or
-passed it on as one that does not flush, what had been discarded was lost
-and playback resumed further on. Without a pause, the seek waited behind a
-sink that had stopped taking buffers. Every task now waits for room with
-`Sender::reserve()` raced against its upstream inbox, and handles a seek
-that comes meanwhile before it sends on; a fan-out send that is
-interrupted goes on only to the branches that have not taken the message.
-An element that answers the seek with a flush drops what it was sending
-and the rest of what that input made. A seek that does not flush still
-rides behind the data: read while a send waits, it is held, with whatever
-comes up behind it, and handled once every output of the input in hand has
-gone, so a `Segment` that answers it does not overtake data made before it.
-Unless a flushing seek comes up behind it (#892): then everything held is
-handled at once, in order, the queued seek first, and its `Segment` may
-overtake data that the flush behind it supersedes. Held to the end of the
-input, the flushing seek waited for room that, while paused, only its own
-flush makes, and a pause made both seeks wait for the resume. The segment
-that answers a queued seek waits for room reading the inbox too, so an
-element parked on a full link that answers both seeks gets to the second.
-A paused sink discards only once an element has answered the seek with a
-flush that is on its way to it, so a refused seek discards nothing.
-
-Element and plugin authors can see one change: `handle_upstream_event` may
-now be called while what the element last made is still leaving — the
-buffer a source produced, the outputs of one input after the first buffer
-of an `Output::Multiple` has gone and before the rest have (they wait in
-`take_pending`), part of a demuxer's routed batch. An element must not
-assume that what it made has fully left. If it answers with a flush, the
-executor drops the rest of what it made before (it drains `take_pending`
-and stops the batch); otherwise it goes on sending it after the call, so
-an element leaves its outputs as they are unless it flushes. Only a
-flushing seek, or an event that is not a seek, comes in between: a seek
-that does not flush, and anything that comes up behind it, is offered once
-everything the input made has gone, unless a flushing seek follows it,
-when they are all offered, in order, just ahead of that one.
-
-### Fixed: `VpxDecoder` no longer hands libvpx a frame that is still on screen (#570)
-
-A pooled frame buffer marked "in the pipeline" with a flag. VP9's
-`show_existing_frame` outputs a buffer it has output before, so the flag
-was set twice and cleared by the first of the two frames to drop. libvpx
-could then decode into a picture the second frame was still showing. The
-pool now counts the frames that hold a buffer.
+A reordered stream decodes its first frames before it shows the first, so
+an x264 MP4 with B-frames decodes its first one or two samples before
+zero. `Mp4Demux` clamps those decode times at zero, and its first samples
+share a DTS. `Mp4Mux` refused the second ("two samples on track 1 decode
+at 0.000s"), so `Mp4DemuxSource` into `Mp4FileSink` or `Mp4MuxTransform`
+ended the run there. The muxer now holds a run of a track's first samples that
+state the first one's decode time, each after the first shown later than
+it, at most 17 of them. At the first decode time that advances it decodes
+them back from it, each its stated duration before the next, which gives
+back the decode times of the source file; the edit list starts the track
+at its first frame, as the source's did. A tie once the decode times have
+advanced is still refused, and so is every frame of a producer that
+stamps nothing.
 
 ### Changed: `FMp4Mux` presents a derived B-frame stream with an edit list (#780)
 
@@ -1230,120 +795,6 @@ the derived ones, the lead-in's before zero and so clamped to it, as
 (#716), so the read-back still remuxes into `Mp4FileSink` or
 `Mp4MuxTransform` with every frame at its own time.
 
-### Fixed: `H264Encoder` writes a packet larger than its arena's slots (#569)
-
-The encoder's arena built its slots at the first packet's size, with a
-1 MiB floor, and never grew them. A larger packet later in the stream, such
-as a keyframe at 4K or a high bitrate, was an error, and the run ended on
-it. The arena now grows to the packet (`grow_to_fit`).
-
-### Fixed: an x264 MP4 with B-frames remuxes through `Mp4Mux` (#716)
-
-A reordered stream decodes its first frames before it shows the first, so
-an x264 MP4 with B-frames decodes its first one or two samples before
-zero. `Mp4Demux` clamps those decode times at zero, and its first samples
-share a DTS. `Mp4Mux` refused the second ("two samples on track 1 decode
-at 0.000s"), so `Mp4DemuxSource` into `Mp4FileSink` or `Mp4MuxTransform`
-ended the run there. The muxer now holds a run of a track's first samples that
-state the first one's decode time, each after the first shown later than
-it, at most 17 of them. At the first decode time that advances it decodes
-them back from it, each its stated duration before the next, which gives
-back the decode times of the source file; the edit list starts the track
-at its first frame, as the source's did. A tie once the decode times have
-advanced is still refused, and so is every frame of a producer that
-stamps nothing.
-
-### Fixed: a seek no longer uses up a video encoder's end-of-stream drain (#565)
-
-The executor calls `flush()` on every `FlushStart` and discards the answer.
-`EncoderElement` latched `flushed` on that call, so after the first seek of
-a run the real end of stream drained nothing and the encoder's tail was
-lost. rav1e also refuses frames once its context is flushed, so the first
-frame after a seek failed with `EnoughData`. `EncoderElement` now handles
-`FlushStart` the way `AudioEncoderElement` does: it calls the encoder's new
-`VideoEncoder::reset()`, forgets the frames waiting for their packets, and
-re-arms the latch. `reset` is defaulted, a no-op for encoders that take
-frames after a drain. `Rav1eEncoder` overrides it, and its own
-`Transform`, to start a new context.
-
-After a seek the element also asks for a keyframe at its first frame: the
-flush dropped the packets in flight, and an encoder that keeps its GOP
-across a reset (openh264, V4L2 M2M) sent deltas a decoder could not use
-until its next scheduled keyframe, which by default never comes. Packets a
-failed drain left behind are forgotten too, rather than handed out after
-the seek with times from before it.
-
-### Changed: a stats or report struct gains a field without a break (#648)
-
-A new counter on a public statistics struct was a breaking change: a
-struct literal or a pattern naming every field outside the crate had to
-name it too, and this release alone added fields to five of them. Every
-public `*Stats` struct, and `RtReport`, `ArenaMetrics` and
-`EncodeLatency`, is now `#[non_exhaustive]`, so the next field is an
-addition.
-
-**Breaking:** outside the crate that defines them, these structs can no
-longer be built with a struct literal, `..Default::default()` and
-`..RtReport::detached()` included, nor matched by a pattern without `..`.
-Reading and assigning their public fields works as before. To build one,
-start from `default()` where the struct derives `Default` and assign the
-fields; start an `RtReport` from `RtReport::detached()`. A struct
-without `Default` is built only inside its crate, by the element, handle
-or arena that returns it. The types:
-
-- `control`: `EncoderStats`, `EncodeLatency`.
-- `element::muxer`: `MuxerSyncStats`.
-- `memory`: `ArenaMetrics`, `PoolStats`.
-- `pipeline`: `DriverStats`, `ElementStats`, `PipelineStats`, `RtReport`.
-- `server`: `HttpServerStats`.
-- `video`: `FrameStats`.
-- `elements::app`: `AppSinkStats`, `AppSrcStats`.
-- `elements::demux`: `StreamIdDemuxStats`.
-- `elements::flow`: `ConcatStats`, `FunnelStats`, `InputSelectorStats`,
-  `OutputSelectorStats`, `Queue2Stats`, `ValveStats`.
-- `elements::mux`: `Mp4MuxStats`.
-- `elements::network`: `HttpSinkStats`, `UdpMulticastStats`,
-  `WebSocketStats`, `ZenohStats`.
-- `elements::rtp`: `DepayStats`, `JitterBufferStats`, `PayStats`,
-  `ReceptionStats`, `RtcpStats`, `RtpSinkStats`, `RtpSrcStats`,
-  `RtspStats`, `SenderStats`.
-- `elements::streaming`: `DashStats`, `HlsStats`.
-- `elements::timing`: `DelayStats`, `ThrottleStats`.
-- `elements::transform`: `BatchStats`, `BufferConcatStats`,
-  `BufferJoinStats`, `BufferPadStats`, `BufferSplitStats`,
-  `BufferTrimStats`, `DuplicateFilterStats`, `FilterStats`,
-  `RangeFilterStats`, `RegexFilterStats`, `TimestampDebugStats`,
-  `UnbatchStats`.
-- `elements::util`: `IdentityStats`.
-- `parallax-pipeline-media` (re-exported by `elements::demux` and
-  `elements::mux`): `fmp4::FMp4DemuxStats`, `fmp4_mux::FMp4MuxStats`,
-  `mp4::Mp4DemuxStats`, `ts::TsDemuxStats`, `ts_mux::TsMuxStats`.
-
-### Fixed: `JpegDecoder` labels a grayscale or CMYK picture by what it wrote (#566)
-
-zune-jpeg writes RGB unless told otherwise, but the label came from the
-file's component count. A grayscale JPEG decoded to three bytes a pixel
-labelled `Gray8`, and a CMYK one to three bytes labelled `Rgba`. A grayscale
-picture is now decoded as `Gray8`, one byte a pixel. Every frame is labelled
-from the decoder's output colorspace, and its size is checked against that
-label.
-
-Since a grey picture now decodes to a third of a colour one's bytes, the
-decoder's output arena grows to fit: sized by a grey first frame, it ended
-the run at a colour one. A JPEG of two components (or more than four),
-which zune-jpeg writes as RGB with bands left empty, is refused with an
-error naming the count.
-
-### Fixed: `VideoConvertElement` no longer guesses a stated format from the buffer size (#567)
-
-A declared pixel format the converter cannot read was set aside, and the
-buffer's size picked a format instead. I422 at 640×480 is YUYV's size and
-I444 is RGB24's, so either was converted as the wrong picture. A stated
-format with no dimensions was also guessed from the size. Now a format the
-converter cannot read is `UnsupportedPixelFormat`, and a stated format
-without dimensions is an error. Size detection is kept only for a buffer
-that states no format to an element told none.
-
 ### Fixed: `FMp4Mux` gives back first decode times a demuxer clamped at zero (#886)
 
 `FMp4Writer` (so `FMp4Mux`, and a `DashSink` fed by it) took a decode
@@ -1376,6 +827,341 @@ decode times, such as an encoder's, cannot tie and does not hold the init
 segment back. A tie that gives back no lead-in is written as before: every
 frame shown at the time it is decoded, as from a producer that stamps
 nothing, or a run longer than 17.
+
+### Changed: a decode time nobody stated crosses the `@media` plane unstated (#720)
+
+`FrameMeta`, the `@media` plane's attachment, leaves `dts_ns` out when the
+DTS equals the PTS, and since #357 also when no DTS was stated.
+`FrameMeta::to_metadata`, and so `ZenohSrc`, brought every absent one back
+as the PTS, stated. A stream that states no decode times (Matroska, #650)
+therefore arrived as one decoded in the order it is shown: written to MP4
+on the subscriber, `Mp4Mux` and `FMp4Mux` took those times as stated and
+ended the run at the first B-frame with "decode time went back". An absent
+`dts_ns` now arrives as `ClockTime::NONE`, as the DTS a TS PES leaves out
+does, and the muxers derive the decode times from the SPS as they do for
+the same stream read from the file.
+
+**Breaking:** a buffer that `ZenohSrc` delivers on the `@media` plane, or
+that `FrameMeta::to_metadata` builds, carries `dts` = `ClockTime::NONE`
+where it carried the PTS, whenever the publisher's DTS was unstated or
+equal to the PTS. `Metadata::effective_dts()` gives the PTS. The wire is
+unchanged. A DTS stated equal to the PTS cannot be told from one never
+stated (the specification sends `dts_ns` only "if distinct"), so an H.264
+stream whose SPS states a reorder depth and whose first frame is decoded
+when it is shown now has its decode times derived on the far side rather
+than taken as stated.
+
+### Fixed: a buffer without a PTS no longer stalls a muxer's interleave (#557)
+
+`MuxerSyncState` took a buffer's PTS as given, and `ClockTime::NONE` is
+`u64::MAX`. An unstamped buffer became its pad's furthest point, which no
+later buffer passed, so the pad always read as past the target. An
+unstamped first buffer became the first target, which no interval
+reached. `TsDemux` leaves the second access unit of a PES unstamped, so
+`tsdemux ! tsmux` hit it. An unstamped buffer is now due with its
+predecessor (it is queued at the pad's furthest point, zero before
+anything was stated), and the first target is the first buffer's queued
+time, so a mux whose inputs never state a time still starts.
+
+### Fixed: a muxer judges an unstamped `DISCONT` at the next stated time, and places an unstamped buffer by its DTS (#678)
+
+Two cases the #557 fix left in `MuxerSyncState`, where an unstamped buffer
+is queued at its predecessor's PTS:
+
+- A `DISCONT` buffer that states no PTS was judged at that inherited time,
+  which is on the old timeline. A pad that jumped back was read as not
+  having moved, so its new timeline was merged ahead of the other pads'
+  old tail. A pad joining a break the others had written carried its old
+  high-water mark onto the new timeline, where it held the pad for the
+  whole span of the jump. The flag is now judged at the pad's next stated
+  time, as if that buffer carried it. The unstamped buffers before it stay
+  on the timeline the pad is on. `TsDemux` flags the first access unit
+  after a timeline change, stamped or not.
+- An unstamped buffer that states a DTS had that DTS checked against the
+  inherited PTS, so a later one was ignored and the buffer went out at its
+  predecessor's time, ahead of other pads' buffers that decode before it.
+  It is placed by its DTS again. It is still due with its predecessor.
+
+### Fixed: a muxer reads a buffer that states only a DTS as stating a time, and judges a break only against pads that have stated one (#760, #761)
+
+Two cases in `MuxerSyncState`, the sync state under `TsMuxElement`, where a
+pad's time was read wrongly. No in-tree producer emits either; `AppSrc` or
+a plugin can.
+
+- A buffer that states a DTS and no PTS was placed by its DTS (#678) but
+  queued at its predecessor's PTS, so it was due in an interval ahead of
+  another pad's buffer that decodes before it. A `DISCONT` on it waited for
+  the pad's next stated time, so the buffer stayed on the old timeline
+  while its DTS, a time on the new one, placed it ahead of the other pads'
+  old tail. A DTS now counts as a stated time, since no frame is shown
+  before it is decoded: the buffer is judged at it, and due at it, or at
+  its pad's last time where that is later. It raises the pad's last time.
+  `TsMuxElement` moves its sync target to the DTS when such a buffer opens
+  a break, and stamps an output buffer with the time its first access unit
+  states, its DTS where it states no PTS, so the buffer flagged `DISCONT`
+  carries the new timeline's time to `HlsSink`.
+- A started pad that had pushed only unstamped buffers counted as being
+  at zero when another pad's `DISCONT` was judged. A video pad restarting
+  at 1 s from 10 s was then read as a gap on one pad, and the jump was
+  written with no discontinuity. Such a pad is now left out of the
+  judgement, and with no pad that has stated a time the flag is taken at
+  its word. Behind a written break, the "left behind" warning now counts
+  from the first time such a pad states, not from zero.
+
+### Fixed: a Matroska seek lands only on the video track's cues (#555)
+
+`MkvDemux` read every cue point as a video keyframe, whatever track it
+indexed. mkvmerge writes cues for subtitle blocks, among others. On those, a
+forward seek could land on a subtitle cue and report it as the landing.
+Every track's skip floor went there while video waited for its next real
+keyframe, and reverse playback scanned that cluster for a keyframe that was
+not in it. The cue table now holds only the cues on the video track being
+played (`CueTrack`), or every cue when there is no video. A cue that names no
+track is still used. A kept time still lands at the smallest cluster any
+track's position at that time names, so one landing covers every track. A
+file whose cues name only other tracks now seeks without an index, as a
+cue-less file does.
+
+### Fixed: a hostile fragment can no longer make the fMP4 demuxer stage unbounded memory (#548)
+
+`FMp4Demux` copied every sample a fragment listed out of the fragment's
+`mdat`, with nothing to bound the bytes. A run may list half a million
+samples, and each run states its own data offset, so every sample could name
+the whole `mdat` again. One fragment from a server staged the `mdat` once per
+sample. A fragment's samples together may now take at most what its `mdat`
+holds, counted as they lie in it. Samples past that, and empty samples, are
+counted as bad and dropped.
+The parameter sets put in front of entry points get a budget of the same
+size, except that each track's first entry point in a fragment always
+carries them: a tiny keyframe with large sets is legal, and nothing before
+it may have delivered them. A real fragment never meets either limit.
+Staged samples wait while there is no room downstream, and fragments that
+arrived meanwhile staged on top of them without limit. Past 64 MiB staged, a
+new fragment is now dropped (`FMp4DemuxStats::dropped_fragments`), and each
+pad's next unit is flagged discontinuous, so the decoder takes up the
+stream at the next keyframe.
+
+**Breaking:** `FMp4DemuxStats` (`parallax-pipeline-media`, re-exported by the
+engine) has a new public field, `dropped_fragments`. The struct is
+`#[non_exhaustive]` now (#648): build one from `default()`.
+
+### Fixed: an fMP4 sample over its `mdat`'s header is refused, and the staging budgets count the payload (#723)
+
+`FMp4Demux` resolved a fragment's sample offsets against the whole `mdat`
+box, header included. A sample whose data offset pointed into the 8-byte
+header (16 with a 64-bit size) was staged with header bytes (the box's
+size and type) at its front, and an AV1 or AAC track passed them to the
+decoder as they were. The per-fragment budgets (#548) were also 8 or 16
+bytes larger than the data the `mdat` holds. Only the payload is read
+now: such a sample is refused as lying outside its fragment's data and
+counted in `FMp4DemuxStats::bad_samples`, and both budgets are the
+payload's size. Real fragments, whose samples lie in the payload, are
+unaffected.
+
+### Fixed: opening an MP4 leaves its reader where it was; an oversized `mvex` is said (#616)
+
+Two loose ends of the fragment scan (#551). Opening a fragmented MP4 took
+the file's length by seeking to the end, after the scan that rewinds the
+reader, and left the reader there. Nothing read from the wrong place, since
+every sample read seeks first, but the next caller should not have to know
+that. The length is now taken once, and the reader is put back where it
+was. The `mvex` was read up to the `moof` cap (16 MiB) and silently cut
+there. Now only its `trex` boxes are read, with their own cap (64 KiB, two
+thousand tracks), and anything else in it is stepped over by its header, so
+a large box cannot hide them. A warning says when track defaults past the
+cap are not read.
+
+### Fixed: the TS demuxer reads a stream that stops sending delimiters after a break (#556)
+
+Once a video PID had shown an access unit delimiter, the demuxer cut units
+only at delimiters, and after a loss no unit opened until the next one.
+Some streams stop sending delimiters at a splice, such as an advertisement
+from another muxer or a playlist segment from another encoder. On those,
+every PES after the loss or the join was dropped for good. A break (a
+continuity error, a counter restart at a join, a new stream on the PID) now
+forgets that the stream delimits, and a stream that does delimit says so
+again at its next delimiter. Until it does, a PES with no delimiter is taken
+whole only if it opens an access unit: on a parameter set, an SEI, or the
+first slice of a picture. The tail of a picture split over PES packets,
+whose head the break took, is dropped as before. After 64 such PES in a row
+the stream is taken to have stopped delimiting, and its PES are taken whole.
+
+### Fixed: a video PES that never ends no longer grows the TS demuxer without limit (#549)
+
+A video PES states no length and ends only when the next one on its PID
+starts. A stream that never started another one, or a damaged stream, grew
+the demuxer's buffer for as long as it ran. Past 32 MiB the PES is now
+dropped with a warning and its remaining packets are ignored up to the
+next PES.
+
+### Fixed: `HlsSink` keeps a segment that left the live playlist until no client can still ask for it, and logs a file it cannot delete (#748)
+
+When a live window slid, `HlsSink` deleted the oldest segment's file at
+once, before it wrote the playlist that no longer listed it. A client that
+had just read the previous playlist and started at its oldest segment
+asked for a file that was gone. The file now stays for
+`playlist_length + 1` more segments — RFC 8216 §6.2.2 keeps a removed
+segment available for its own duration and that of the playlist that
+listed it, which this count meets when the segments are equally long (a
+segment longer than those after it, such as a force-cut one, goes sooner)
+— and it is deleted only after a playlist has been written, so a cut
+whose playlist cannot be written deletes nothing. A file that could not be
+deleted was passed over in silence; it is logged now (`warn!`), unless it
+was already gone. A live output directory holds `playlist_length + 1` more
+segment files than before, and those still kept when the stream ends stay
+there.
+
+### Fixed: `DashSink` numbers a slid window from its first segment, and a static manifest keeps every segment (#553)
+
+`DashSink` wrote `startNumber="1"` whatever it listed. Once a live window
+slid past its first segment, clients asked for `chunk_000001.m4s`, which
+was deleted by then, and got 404s. The window also slid for a static
+manifest (`is_live: false`). With the defaults, a recording listed and
+kept only its last five segments. `startNumber` is now the first listed
+segment's number; only a live stream slides; and the final segment counts
+against the window like the others (`finalize` used to list it beyond it).
+
+A segment that leaves a live window now keeps its file for one window
+more, and the live manifest states `timeShiftBufferDepth` (the window's
+span). The file was deleted before the manifest that drops it was written,
+so a client told to start at the oldest segment could find it gone.
+
+### Fixed: `DashSink` says where its timeline starts, writes equal segments as one line, and logs a file it cannot delete (#669, #680)
+
+`DashSink` wrote each segment's `S@t` from the fragment's own timestamp,
+but no `presentationTimeOffset`, so presentation time zero was timestamp
+zero. A stream whose first timestamp was 3600 s (a TS remux that does not
+rebase, a recording begun after a seek) listed every segment after a
+static presentation had ended, and a live one an hour after its
+`availabilityStartTime`. The `SegmentTemplate` now states
+`presentationTimeOffset`, the first segment's start (`0` for a stream that
+starts at zero), and a live window that slides past that segment keeps it.
+
+A static manifest lists every segment and is written again at every cut,
+and it wrote one `S` per segment: 21,600 lines a Representation for a day
+of four-second segments. Segments of one length, back to back, are now one
+`S` with a repeat count (`r`). A segment of another length, or one that
+does not start where the run ends, starts a new `S` with its own `t`.
+
+A live stream that ended before its first segment wrote
+`timeShiftBufferDepth="PT-0.000S"`; the attribute is left out now. A
+segment file that could not be deleted when it left the live window was
+passed over in silence; it is logged now (`warn!`), unless it was already
+gone.
+
+### Fixed: `DashSink` says when a live stream ended and when it began, and starts a Period at a break in the timeline (#749, #750, #751)
+
+A live sink's last manifest, the one `finish()` writes, was still
+`type="dynamic"` with a `minimumUpdatePeriod` and no duration, exactly
+like a running one: ffmpeg, reading a finished live output, went on asking
+for the segment after the last listed one, and the one after that. The
+last manifest is now `type="static"` with its `mediaPresentationDuration`,
+as ffmpeg's own DASH muxer writes it, the counterpart of `HlsSink`'s
+`#EXT-X-ENDLIST`.
+
+`availabilityStartTime` was the wall clock when the sink was built, so
+every segment was announced as long before it was written as the pipeline
+took to start; a client that finds the live edge by that clock asked for
+segments that were not there. It is now the wall clock when the first
+media buffer arrives, to the millisecond (it was written to the second).
+
+A timeline that went back (#355) was written into the one Period there
+was, before its `presentationTimeOffset`, where a client cannot place it,
+and a buffer flagged `DISCONT` was not read at all: a jump forward
+stretched the segment before it over the gap. Both now end the segment
+and start a `Period` with its own `presentationTimeOffset`, starting
+where the one before it ends (live, no sooner than its first buffer
+arrived), as `HlsSink` writes `#EXT-X-DISCONTINUITY`. A static
+`mediaPresentationDuration` is where the last Period ends. A live window
+drops a Period once it lists none of its segments. ffmpeg's DASH reader
+plays only one Period, the last, so it plays such a manifest from its last
+break.
+
+### Fixed: `HlsSrc` refuses a 206 that does not start where its byte range was asked to (#753)
+
+`HlsSrc` makes its own segment and init-segment requests, and it read only
+the total of a 206's `Content-Range`, never where its bytes start. A
+segment that is a byte range of a larger file (#371), a byte-range
+`EXT-X-MAP`, or an LL-HLS answer asked for again from where it stopped,
+answered by a 206 that starts somewhere else or has no `Content-Range` at
+all, was forwarded as the bytes asked for: the stream was shifted, or a
+resumed answer played the head of its segment twice, and nothing was said.
+A 206 is now held to the rule `HttpSrc` follows since #670, one function
+for both: one that starts elsewhere is refused, and so is one that does not
+say where it starts, unless the range starts at byte zero. A refused answer
+is retried as a failed request is. Once the retries are spent the segment
+fails (skipped with a warning when live, fatal on demand), or an answer
+that resumed one ends it where it was cut and the next segment starts
+discontinuous; an init segment fails as before, by name. Against a server
+that leaves `Content-Range` out of its 206s, a byte range that starts past
+byte zero no longer plays.
+
+### Fixed: LL-HLS edge cases from #602's reviews (#608)
+
+- A playlist with both a Twitch prefetch and an LL-HLS `PART` preload hint,
+  and no part listed after its last segment, got both: the prefetch took
+  the next sequence number, and the hint opened a segment in progress one
+  sequence further on. `MediaPlaylist::promote_hints` now counts a `PART`
+  preload hint as the segment in progress it becomes, so the two are
+  exclusive whichever is promoted first. Both look at the first `PART`
+  hint that has a URI: `promote_preload_hint` took the first `PART` hint,
+  and gave up on one without a URI.
+- A blocking reload stripped every `_HLS_` query parameter from the
+  playlist's address, including one the address came with. Only the
+  directives a reload adds (`_HLS_msn`, `_HLS_part`, `_HLS_skip`) are
+  stripped now.
+
+### Fixed: numbers a playlist or a Matroska file chooses no longer overflow (#559)
+
+- An `#EXT-X-MEDIA-SEQUENCE` near `u64::MAX` overflowed the segments'
+  sequence numbers, `end_sequence()` and `HlsSrc`'s count past them: a
+  panic in a debug build, a wrap in a release one. A media sequence above
+  2^62 is refused as a parse error (real ones are a counter or a Unix
+  time).
+- `parse_date_time` takes a four-digit year. An absurd year overflowed its
+  `i64` day count.
+- A Matroska backward seek answered `cue time * TimestampScale` unchecked.
+  It saturates now, as block times already did.
+
+### Fixed: an HTTP range answer is checked against the request, and a short answer is continued (#579)
+
+`HttpSrc` and `HttpCacheSrc` took a 206 as the bytes from the position they
+asked for, without reading where its `Content-Range` starts. They also took
+a body that ended short of the stated total for the end of the resource.
+HTTP lets a server answer a different or a shorter range, and then the
+stream was shifted or cut short without a word, and the cache recorded the
+wrong bytes at the requested offset. A 206 that starts somewhere else is
+now refused with an error (the `bytes` unit read in any case). A body that
+ends short of the total, or whose connection drops after bringing
+something, is continued with a request from where it stopped. The answer
+must state the same total: a resource that changed size while it was read
+is an error, not two versions joined. An answer that brings nothing at all
+is an error, not a loop.
+
+### Fixed: an HTTP 206 that does not say where its bytes start is refused past byte zero (#670)
+
+`HttpSrc`, `HttpCacheSrc` and `HttpReader` refused a 206 whose
+`Content-Range` starts somewhere other than the byte asked for (#579), but
+a 206 with no `Content-Range`, or one whose start could not be read, was
+still taken for the bytes asked for. After a seek, a server that answered
+with the whole resource that way shifted the stream, and the cache stored
+those bytes at the wrong offset. Every request asks for one range, and HTTP
+requires the 206 for one range to say which bytes it carries, so past byte
+zero that answer is now an error, like one that starts elsewhere. The
+continuation of a short answer was refused already, but by an error saying
+the resource had changed size; the error now says what is wrong.
+
+From the first byte the body of such an answer is still read, as a 200's
+is, but it no longer counts as support for ranges, even when the server
+also sends `Accept-Ranges: bytes`: `HttpSrc` and `HttpCacheSrc` are not
+seekable against it. `PipelineHandle::seek` refuses a seek up front, where the
+source would otherwise accept it only to refuse the server's answer, and
+end the run. That includes a seek into `HttpCacheSrc`'s cache, which
+worked before: as with a server that refuses ranges outright, the cache is
+now reached only by a seek sent with `send_event_upstream`. `HttpReader`
+reads such a file front to back when the answer still states a total
+(`Content-Range: bytes */N`), and refuses it at open, as before, when it
+does not.
 
 ### Fixed: `audioconvert` mixes a channel conflict, and the audio converters declare what they emit (#653, #654, #693)
 
@@ -1412,11 +1198,58 @@ format its device does not play, naming both, instead of playing mono at
 double speed or F32 as noise. `PipeWireSink` opens its stream in the
 format the first buffer states.
 
-Break: `AudioResampleElement::with_channels` and
+**Breaking:** `AudioResampleElement::with_channels` and
 `AudioConvertElement::with_channels` take a `u16`, the type of
 `AudioFormat::channels`, and are the count for a buffer that states none.
 A `channels=` parse property above 65535 is a parse error; `audioresample`
 used to wrap it, declaring 4464 channels for 70000 (#693).
+
+### Fixed: an `audioconvert` planned for a channel conflict alone keeps the sample format (#741, #777, #740, #744)
+
+When negotiation covered a channel conflict with an `audioconvert` and
+neither end pinned a sample format, the converter kept its default output,
+F32. A mono S16 stream into a stereo sink that takes any format was mixed
+and also turned into F32, which nothing asked for. `AudioConvertElement`
+can now keep the input's sample format (`keep_input_format()`): it then
+only mixes, and its output caps leave the sample format open. The planner
+builds it that way when neither end pins one, and an `audioresample`
+chained behind it for a rate conflict reads a buffer that states no format
+as the converter did. `AudioConvertElement::new()` and the parse element
+`audioconvert` without `to=` still convert to F32. The
+`AudioConvertElement` row of docs/elements.md named `AudioDownmix` where
+the error it describes names `audiodownmix`; it names both now.
+
+**Breaking:** `parallax_media::converters::AudioConvert::new` (re-exported as
+`parallax::converters::AudioConvert`) no longer takes a channel count,
+which it never used, and returns the converter instead of a `Result`, since
+nothing in it can fail any more. `AudioConvertElement` still refuses a
+stream of 0 channels.
+
+### Fixed: a planned `audioconvert` never mixes on a guessed channel count (#742, #778)
+
+Two holes the channel mixing of #653 left in the planner. On a link that
+needs an `audioconvert` anyway (for its sample format, say), a buffer that
+states no format was read as the source's first listed channel count (as
+stereo, for a source that takes any), and mixed from that guess to the
+sink's count. A stereo stream from a source declaring 1 or 2 channels was
+read as mono, and every sample doubled on its way into a stereo device; a
+6-channel stream from a source declaring any count failed at the first
+buffer ("cannot mix 2 channels into 6") on its way into a 6-channel one.
+Such a buffer is now assumed to have the one count both ends agree on,
+when there is one, so a stream the sink already takes is converted and
+never mixed; that includes a source declaring any count into a mono
+device, whose unstamped stream was averaged in pairs as if it were stereo.
+A source that pins one count is still mixed from it where the ends
+disagree, and a buffer that states its format is read as it says.
+
+A channel conflict counted as mixable when the source *could* be mono or
+stereo, so a source declaring 1 or 6 channels into a stereo device got an
+`audioconvert` that failed on the first 6-channel buffer. It is planned now
+only when every count the source declares is mono or stereo and the sink
+takes mono or stereo; `prepare()` refuses the rest, as it does 5.1 into
+stereo. A sink that lists several counts, such as 6 or 2, is mixed into
+the one the converter can produce instead of the first it lists, which
+failed with "cannot mix 1 channels into 6".
 
 ### Fixed: `audioconvert` and `audioresample` read their input from the buffer and state their output (#568)
 
@@ -1443,220 +1276,187 @@ float stream past full scale keeps its peaks; that includes the resampler's
 cubic kernel (`ResampleQuality::Medium`, the default), which clamped while
 the linear one did not.
 
-### Fixed: `V4l2Src`'s dma-buf path sends the bytes the driver filled, and drops unfinished frames (#663)
+### Fixed: `PipeWireSink`'s clock is exact at a coarse quantum: no late frames at start-up or across a pause (#611)
 
-The dma-buf path dequeued through the `v4l` crate, which keeps what the
-driver says of a buffer to itself outside `next()`. So an exported buffer
-went out at the driver's whole `sizeimage`: an MJPG frame of 50 kB came
-with the rest of the buffer, stale bytes, as on the CPU path before #580.
-A frame the driver flagged as an error, or filled short, went on too, at
-the whole buffer's length, its unfilled rows what an earlier frame left
-there: a torn picture. `V4l2Src` now makes the `VIDIOC_DQBUF` call itself
-and keeps or drops a frame by the CPU path's rule: a compressed frame is
-sliced to `bytesused`, a raw one keeps the whole buffer its plane layout
-addresses, and an unfinished one is dropped with a warning, its buffer
-queued to the driver again. Its PTS and `sequence` now come from the
-driver too, as on the CPU path; they were the clock read at dequeue and a
-count of the source's own.
+At a 170 ms graph cycle (`node.force-quantum=8192`), the clock the sink
+provides read behind and then stepped forward. Paced video dropped frames:
+two at start-up and five across a pause.
 
-### Fixed: `V4l2Src` sends the bytes the driver filled, and drops row padding (#580)
+- **Silence counted as content.** A report computed `handed − ahead`, so
+  silence in flight (the padding of a short first quantum, the silence of a
+  pause) counted as content. The sink now records each buffer it hands the
+  device (where it starts, its silence, its content). A report maps the
+  device's position to content exactly. A report taken in silence is dated
+  when the content resumes, so the clock holds through the silence and runs
+  from there; with nothing after it (an underrun) the clock stalls.
+- **Padding goes first.** A short quantum is padded at the front, so its
+  audio runs on into the next quantum without a gap.
+- **The pause takes the tail back.** What the graph already held when the
+  pause came plays out after the clock froze, and a stream flush cannot
+  recall it. The first paused cycle now rewinds the FIFO's ring to the
+  frozen position (the ring keeps what the graph holds behind its head). The
+  tail plays again after the resume and the clock does not step. The cost is
+  hearing up to a quantum plus the graph's delay twice.
+- **The resume holds the clock** until the first report after it, rather
+  than interpolating from a report taken before the pause. The paused flag
+  comes down only after the clock is unfrozen and stalled, so no report can
+  land in between.
+- **Records are kept until heard.** A report reads the device's position
+  through every buffer it may still be playing, up to 256 of them, where
+  sixteen did not cover a Bluetooth sink's delay at a small quantum. A
+  position before the stream's first frame is silence, so a first quantum
+  the queue filled no longer starts the clock a cycle early.
 
-The `v4l` crate hands back the whole mapped buffer, and `V4l2Src` copied all
-of it. An MJPG frame of 50 kB left as the driver's whole `sizeimage`, the
-rest stale bytes, over the network too. Only the first `bytesused` bytes
-are copied now. A driver that pads rows (`bytesperline` past the packed
-row) produced sheared pictures under packed geometry. The copy now drops
-the padding, so the frame leaves packed, as its metadata says. On the
-dma-buf path, where the frame stays where the driver wrote it, the layout
-is declared with `set_video_planes`.
+### Fixed: `PipeWireSink` says so when PipeWire gives no time report, and its clock still runs (#612)
 
-Taking `bytesused` at its word exposed frames the driver gave up on part-way
-(uvcvideo returns them with `nodrop=1`, its default, flagged as an error):
-a raw one is shorter than its picture, and the first converter that checks
-its input ended the run. A frame flagged as an error, or too short for its
-layout, is now dropped with a warning.
+The process callback read `stream.time().ok()` and dropped the error. If
+the time report never came, the position was never updated, the master
+clock read zero until shutdown, and paced video waited on it with nothing
+in the log. Until a stream's first report, its clock now counts the audio
+handed to the graph instead, which runs at the rate the graph takes it,
+ahead of what is heard by the graph's latency. A pause, a seek and a new
+stream treat that count as they treat a report. After 32 cycles of audio
+with no report the sink warns, once per stream, from its own task.
 
-### Fixed: a dry VA-API frame pool grows instead of ending the run (#664)
+### Fixed: `PipeWireSink` queues audio in a ring, not a `Vec` per buffer (#605)
 
-On a dma-buf link the decoded surfaces travel, and since #575 the pool
-reserves what the executor's budget says the graph holds. That budget is a
-floor, not a guarantee: a consumer that keeps more decoded frames than its
-`retained_buffers()` declares (an application holding the frames it pulled
-from an `AppSink`, say) still ran the pool dry. The decoder cannot decline
-an access unit, so its input queue filled and the run ended with "the frame
-pool … is too small". When the queue fills now, the decoder first retries
-what is queued, since downstream may have let frames go since the last call
-(the old check came before that retry). If the pool is still dry, it grows
-by the queue's depth, with a warning, up to twice what the budget sized.
-Past that the run ends with an error that says something downstream keeps
-more frames than it declares. A readback link keeps the error, since a
-copied frame is back in the pool at once.
+`consume` copied every buffer into a new `Vec<u8>` of its size, and a
+filled gap or a rate other than 1 into a `Vec` of silence: one heap
+allocation per buffer, the size of the payload, against the allocation
+rule. The FIFO is now a byte ring allocated when the stream is configured
+(twice the queue limit at the longest cycle a default graph runs, 8192
+frames at 48 kHz) and grown only by a graph configured past that.
+Silence is written into it directly. `enqueue` pushes in pieces of at most
+the queue limit, so a second of gap does not grow the ring to a second.
 
-`VaapiDecoder` also hands over every frame it has finished with the call
-that finished it, where it gave one per call. After a stall the frames it
-decoded at once stayed in its queue until the end of the stream, each one
-holding a surface and arriving that many frames late. On a readback link a
-frame that finds no free slot in the output arena, once others have left,
-waits in the decoder for the next call.
+### Fixed: PipeWire capture keeps its timeline across a new rate and a clock that restarts (#609)
 
-### Fixed: the VA-API frame pool follows the output budget when its frames travel (#575)
+Two timing cases left from #607's review. An audio grant that changed the
+sample rate mid-stream converted every frame counted so far at the new
+rate, so an unstamped stream's PTS jumped. The count is now re-based to
+where the old rate ended. A video stamp behind the last one (PipeWire's
+clock restarting after a device change or a suspend) clamped to zero, and
+every frame after it was stamped zero. The timeline now goes on a frame
+after the last one, with a warning, as audio has done since #607. A stream
+with no fixed rate goes on by the time between the two frames' arrivals.
+A stamp less than a frame behind (and less than 50 ms) is jitter, not a
+restart, and is left as it is.
 
-On a dma-buf link the decoded surfaces ride the pipeline, but the pool held
-the codec's references plus a fixed six. At the default link capacity a VP9
-pool (8 references) ran out before the link filled, so the decoder never
-felt back-pressure. Its input queue then reached its bound, and the run
-ended with "the frame pool … is too small". When the frames travel, the
-pool now reserves the references plus what the executor's budget says the
-graph holds, never fewer than six. It is not clamped by memory as an arena
-is: an arena that runs out sheds a buffer, but a decoder cannot decline
-its input, so a pool smaller than the graph ends the run (an 8K frame is
-50 MB, and the arenas' 512 MiB ceiling affords ten). A pool past that
-ceiling is reported in a warning; a smaller `channel_capacity` lowers it.
-With a readback copy it stays at six.
+### Fixed: the RTP jitter buffer reorders for the whole stream, and a late packet no longer stops it (#562)
 
-### Fixed: an arena's release queue no longer loses a release and jams when full (#543)
+`RtpJitterBuffer` had three faults:
+- A packet from before a sequence wrap that arrived after it was keyed
+  65536 ahead, and left minutes later in the middle of other data. It is
+  now placed in the cycle before, as RFC 3550 A.1 does.
+- The wait for a missing packet was counted from the stream's first
+  packet. Once `latency + max_dropout` had passed, every gap was given up
+  the moment it appeared, so nothing was reordered after start-up. A gap is
+  now waited for `latency_ms` from when it was first seen.
+- A late packet was, by default, inserted below the output, where it
+  stopped the output at the next gap. It is now dropped and counted.
 
-A buffer released in any process goes back to its arena through a ring of
-1024 entries in the shared memory, which the owner drains. The owner moved
-the ring's head, and only then cleared the entry it had taken. With the ring
-full, a producer sees room the moment the head moves, so it could reserve
-that very entry and write into it in between. The late clear then erased the
-producer's write. The release was lost, and once the head came round to the
-empty entry the ring stopped draining for good. Every later release took the
-slow full-ring path. The entry is now cleared before the head moves. A test
-that keeps the ring full while it drains jammed within 10,000 releases
-before and now gets all 1.2 million out.
+More than `max_packets` waiting now gives up the oldest gap instead of
+throwing away the packet that would have gone out next.
 
-### Fixed: a slice whose end wraps is out of bounds (#547)
+Placing packets across the whole stream needs to know when the stream is
+another one. A packet 3000 or more ahead of the highest received, or
+further back than the reorder window, is a jump (RFC 3550 A.1): it is held,
+and if four more jumped packets close to it come with none of the stream's
+own between them, the sender restarted its numbering (#659). The old
+stream's packets then go out in order, and the new one starts from scratch.
+Otherwise the jumped packets were strays and are dropped. A packet from
+another SSRC starts a new stream at once. The start of the stream moves
+back to an earlier packet only while nothing has gone out, including through
+`AsyncJitterBuffer::recv`. `get_loss_info` counts late packets as received,
+and its range follows the start when it moves back.
 
-`Buffer::slice`, `MemoryHandle::slice`, `SharedSlotRef::slice` and the
-dma-buf and External constructors compared `offset + len` with the length
-unchecked. In a release build a large `offset` wrapped and passed the bound,
-then addressed memory outside the buffer. The sum is now checked.
+**Breaking:**
+- `JitterBufferConfig::drop_late`, `with_drop_late` and the factory's
+  `drop-late` property are gone: a late packet is always dropped, since it
+  can no longer leave in order.
+- `max_dropout_time_ms` and `with_max_dropout_time_ms` are gone: the wait
+  for a gap is the latency. So `latency-ms=0` no longer reorders at all: a
+  gap is given up at once, and the packet that fills it is late. It used to
+  wait a second regardless.
+- `JitterBufferStats` has a new public field, `source_changes`. A jitter
+  buffer orders one source: interleaved SSRCs restart it at every packet,
+  so demultiplex them first. A repeating change is warned about.
+- `RtpJitterBuffer::push` and `AsyncJitterBuffer::push` return an `Output`
+  with every packet that may leave, not one `Option<Buffer>` that left a
+  backlog behind.
 
-### Fixed: a process unmaps an arena when it is done with it (#540)
+### Fixed: the RTP jitter buffer takes no stale pair for a restart, and measures its jitter (#659, #660, #757, #758)
 
-Whether to unmap an arena was decided by a count in the arena's shared
-memory, which counted every process's handles. A process whose own handles
-were all gone still saw its peer's and kept its mapping. So every process
-but the last to let go kept its view of every arena it had ever seen. Each
-process now counts its own handles (one `Arc` over its mapping, shared by
-every clone), and the last one unmaps. The header field is left unused, so
-the shared-memory layout and the format version do not change. The
-`SharedArena` a `Buffer` holds does change, which moves the plugin ABI to
-24 (#917).
+`RtpJitterBuffer` took a jump in the numbering followed by the next number
+as a sender that had restarted its numbering, the rule #562 brought in (earlier
+in this release). A delayed burst of two stale packets, further back than the
+reorder window, looks exactly like that: the real stream was flushed, the
+stale pair went out after newer packets as a new stream, and the stream's
+own next packet then joined it across a gap counted as lost, or restarted
+it a second time. A restart now takes five jumped packets with none of the
+stream's own between them, as GStreamer's jitter buffer also waits for
+several; a shorter run is dropped and counted in `packets_dropped`. The
+five need only be different numbers in a stretch of ten, so a genuine
+restart's first packets may arrive out of order, copied or with gaps (up to
+five numbers missing among them): they wait for the fifth, and then start
+the new stream as they arrived, its start-up counted from the first of them
+(#659).
 
-`IpcSrc` also kept every arena it was ever sent. A receiver of an element
-that rebuilds its arena on every resize gained a mapping per resize. When
-no clone of an arena it registered is left in its process, `IpcSink` now
-sends a new `ControlMessage::ForgetArena` with its next buffer (so a sender
-that leaves an arena and then goes idle sends it only then, #642), and
-`IpcSrc` drops the arena.
-Nothing can name the arena again by then: each of its descriptors was
-acked, and the receiver acks only after mapping. An arena this process maps
-twice (a relay handed it by two paths) is forgotten only when both mappings
-are gone. A test that moves through
-five arenas used to end with both sides still mapping each of the four it
-left. Now none are mapped.
+A sender that restarts to a number within the reorder window below the
+highest received, or up to four beyond it, is still not seen as a restart,
+as in RFC 3550 A.1: its packets are dropped as late until they pass the old
+highest. The `RtpJitterBuffer` docs now say so (#660).
 
-`IPC_RING_VERSION` is 3: an older `IpcSrc` cannot decode `ForgetArena`, so
-peers of different versions now fail at attach rather than at the first
-arena the sender leaves.
+`stats().jitter_ms` was never computed, so it read 0.0, and the clock rate
+(`with_clock_rate`, the factory's `clock-rate`) was stored and never read.
+`jitter_ms` is now the RFC 3550 A.8 interarrival jitter of the current
+stream, its timestamps read at the clock rate; a new source or a restart
+starts it again from zero. **Breaking:** `rtpjitterbuffer clock-rate=0` is
+refused at parse time, since a zero rate reads no timestamp (#757).
 
-### Fixed: the TS demuxer reads a stream that stops sending delimiters after a break (#556)
+`AsyncJitterBuffer`'s docs said it released packets on tokio timers. It has
+none: `recv` returns what may leave now, or `None` at once, without the
+start-up wait `push` keeps. The docs say so now, and that a stream which
+stops behind a gap keeps its packets until the next `push`, a later `recv`
+or `flush` (#758).
 
-Once a video PID had shown an access unit delimiter, the demuxer cut units
-only at delimiters, and after a loss no unit opened until the next one.
-Some streams stop sending delimiters at a splice, such as an advertisement
-from another muxer or a playlist segment from another encoder. On those,
-every PES after the loss or the join was dropped for good. A break (a
-continuity error, a counter restart at a join, a new stream on the PID) now
-forgets that the stream delimits, and a stream that does delimit says so
-again at its next delimiter. Until it does, a PES with no delimiter is taken
-whole only if it opens an access unit: on a parameter set, an SEI, or the
-first slice of a picture. The tail of a picture split over PES packets,
-whose head the break took, is dropped as before. After 64 such PES in a row
-the stream is taken to have stopped delimiting, and its PES are taken whole.
+### Fixed: an RTSP session's timestamps no longer jump to Unix time at the first Sender Report (#564)
 
-### Fixed: a video PES that never ends no longer grows the TS demuxer without limit (#549)
+`RtspSrc` mapped RTP time relative to the session's origin until a Sender
+Report arrived, then to nanoseconds since 1970. Senders send their first
+report a few seconds after PLAY, so every session's first seconds were on one
+timeline and the rest some 56 years later, with no `DISCONT` and no new
+segment. A paced sink waited decades for the next frame, and a recording got
+a 56-year gap.
 
-A video PES states no length and ends only when the next one on its PID
-starts. A stream that never started another one, or a damaged stream, grew
-the demuxer's buffer for as long as it ran. Past 32 MiB the PES is now
-dropped with a warning and its remaining packets are ignored up to the
-next PES.
+The session's first buffer out, whichever of `next_buffer` or `next_frame`
+pulls it, now decides the timeline for the whole session. Frames dropped
+before it (joining mid-GOP, `next_buffer`'s keyframe gate drops them)
+decide nothing. If that buffer's stream already had a report, every
+timestamp is a wallclock, and a stream still without its own report is
+dropped until it has one. Otherwise every timestamp stays relative. Later
+reports are still kept in `StreamInfo::sender_report`, and
+`RtspSenderReport::to_unix_nanos` maps with them. A reconnect keeps the
+session's timeline: on a wallclock session each stream's frames wait for
+the new connection's first report, one RTCP interval, instead of the
+session going relative for good.
 
-### Fixed: the shed limit ends a run like any other error (#535)
+Frames dropped for want of a report are counted in the new
+`RtspStats::frames_unanchored`. `frames_dropped` still counts only frames
+shed for a full output arena. A count that keeps rising means a stream's
+RTCP never arrives, which `RtspUnknownRtcpSsrc::Drop` can cause.
 
-With `ExecutorConfig::shed_fatal_after` set, a task that reached the limit
-returned at once. A sink skipped its goodbye (`finish`), so an
-`Mp4FileSink` wrote no `moov`. A transform posted no error and sent none
-downstream, so the sink below saw its links close and was told `Aborted`.
-The limit now takes the same road as every other error: the sink's goodbye
-says why, and the transform's error reaches the bus and everything below.
+**Breaking:** `RtspStats` has a new public field, `frames_unanchored`. The
+struct is `#[non_exhaustive]` now (#648): build one from `default()`.
 
-### Fixed: a `start()` that fails leaves nothing running (#536)
+### Fixed: a corrupt Opus packet, or a datagram that is not RTP, no longer ends an RTP run (#561)
 
-`start()` spawned the tasks one by one, and a muxer's pad links were checked
-when the muxer's turn came. Two links into one named pad passed `link_pads`
-and failed there. By then the sources' tasks were already running behind
-the error, and their elements were gone from the pipeline. The muxers' links
-are now checked before anything is spawned (`MuxInputs::check`), so the
-pipeline is left as it was. Should something later still fail (the real-time
-thread or its eventfd), the tasks already spawned are aborted.
-
-### Fixed: `Delay` and `RateLimiter` wait on the timer, not on a worker (#573)
-
-Both were sync transforms that called `std::thread::sleep`, which parked a
-tokio worker for every wait. They are `AsyncTransform`s now, waiting with
-`tokio::time::sleep`. **Break**: add them with `add_async_transform`. The
-factory's `delay` and `ratelimiter` are unchanged.
-
-### Removed: `Timeout`, `Debounce` and `AsyncDelay` (#578)
-
-`Timeout` emitted its fallback only from `check_timeout`, and `Debounce`
-released its buffer only from `check_quiet`. Nothing can call either method
-once `start()` has moved the element into its task. In a pipeline, `Timeout`
-passed everything through and never timed out, and `Debounce` held every
-buffer until the end of the stream. An element that acts on silence needs
-the executor to wake it without input, which no element can ask for today.
-The factory names `timeout` and `debounce` are gone with them. `AsyncDelay`
-was not an element (a `process` method no adapter calls) and slept on the
-thread too. `Delay` replaces it.
-
-### Fixed: a pull beside `ended()` in a `select!` no longer misses a buffer (#574)
-
-`AppSinkHandle::ended()` waited on the same signal as `pull_buffer()`, and a
-push wakes only one waiter. When the woken one was `ended()`, it found the
-queue not empty and went back to waiting. The pull beside it in the
-`select!` the docs recommend never heard of the buffer until the next push,
-which on a sparse stream (subtitles, metadata, a stalled feed) is a long
-wait. `ended()` and `ended_blocking()` now wait on a signal of their own,
-raised when the end is recorded or the queue empties after it.
-
-### Fixed: a network source stops within 100 ms while it connects or under a long read timeout (#639, #640, #655)
-
-#572 bounded each sync network source's wait, but two waits stayed long.
-A client-mode `TcpSrc` connected with a blocking `connect()`, which against
-a host that does not answer waited out the kernel's SYN retries, about two
-minutes. And a caller's read timeout was the wait itself, so a `UnixSrc`
-heartbeat or a `TcpSrc` read timeout of 30 s meant `stop()` and
-`abort_and_wait()` could take 30 s. Now neither holds a `produce` call
-longer than 100 ms. The connect is one non-blocking handshake followed
-across calls, so a slow one still completes and a refused one still fails.
-`UnixSrc`'s heartbeat and `TcpSrc`'s end of the run come once the peer has
-been silent for the timeout, measured across calls. The read timeout of
-`UdpSrc`, `RtpSrc` and `UdpMulticastSrc` meant nothing more than the wait,
-and is gone (#762). A timeout too long for a `timespec`, such as
-`Duration::MAX`, no longer fails the wait with `EINVAL`.
-
-`AsyncRtpSrc` counted a packet lost to a full output arena in
-`packets_dropped`, the count of datagrams that are not RTP, so the
-not-RTP warning's rate and the number in it were off. Those losses have a
-counter of their own, `RtpSrcStats::packets_no_slot`, and `RtpSrc` now warns
-of a datagram that is not RTP as `AsyncRtpSrc` does. **Break**:
-`RtpSrcStats` has a new public field. The struct is `#[non_exhaustive]`
-now (#648): build one from `default()`.
+`RtpOpusDepay` returned an error on a payload it could not read, and so did
+`AsyncRtpSrc::recv` on a datagram that did not parse as RTP. In a pipeline,
+an element's error ends the run, so anyone who could send one datagram to
+the port could stop it. Both now drop the packet, count it (`errors`,
+`packets_dropped`) and warn at a falling rate, as the H.264, H.265, VP8 and
+VP9 depayloaders already did. `RtpSrc` does the same since #572.
 
 ### Fixed: an idle network source can be stopped (#572)
 
@@ -1687,48 +1487,341 @@ Related problems fixed on the way:
   default) per buffer, into memory the pipeline supplies as into its own
   arena. Into supplied memory it used to read as much as the buffer held.
 
-### Fixed: a monitored link no longer stays Busy for good (#534)
+### Fixed: a network source stops within 100 ms while it connects or under a long read timeout (#639, #640, #655)
 
-A link watched with `Pipeline::monitor_link` is sampled from both sides: the
-sender after each send, the receiver after each receive. The reading that
-decided a transition could be stale by the time the signal was written. A
-sender read a full link and lost the CPU. The receiver then drained the link
-and sampled it, found Ready and had nothing to do. The sender's Busy then
-landed on an empty link. A source gated on the signal (`V4l2Src`,
-`should_produce()`) then stopped sending, nothing was received, nothing
-sampled again, and the camera stayed frozen. Each side now reads the link
-again after it changes the signal, and takes the change back if the link has
-moved.
+#572 bounded each sync network source's wait, but two waits stayed long.
+A client-mode `TcpSrc` connected with a blocking `connect()`, which against
+a host that does not answer waited out the kernel's SYN retries, about two
+minutes. And a caller's read timeout was the wait itself, so a `UnixSrc`
+heartbeat or a `TcpSrc` read timeout of 30 s meant `stop()` and
+`abort_and_wait()` could take 30 s. Now neither holds a `produce` call
+longer than 100 ms. The connect is one non-blocking handshake followed
+across calls, so a slow one still completes and a refused one still fails.
+`UnixSrc`'s heartbeat and `TcpSrc`'s end of the run come once the peer has
+been silent for the timeout, measured across calls. The read timeout of
+`UdpSrc`, `RtpSrc` and `UdpMulticastSrc` meant nothing more than the wait,
+and is gone (#762). A timeout too long for a `timespec`, such as
+`Duration::MAX`, no longer fails the wait with `EINVAL`.
 
-### Fixed: a plugin's library stays mapped while its elements can run (#542)
+`AsyncRtpSrc` counted a packet lost to a full output arena in
+`packets_dropped`, the count of datagrams that are not RTP, so the
+not-RTP warning's rate and the number in it were off. Those losses have a
+counter of their own, `RtpSrcStats::packets_no_slot`, and `RtpSrc` now warns
+of a datagram that is not RTP as `AsyncRtpSrc` does. **Breaking:**
+`RtpSrcStats` has a new public field. The struct is `#[non_exhaustive]`
+now (#648): build one from `default()`.
 
-`PluginRegistry::unload_plugin`, and dropping the registry, closed the
-plugin's shared library. The elements it had already made are plain boxes
-with their code and vtables in that library, and nothing tied them to it,
-so safe code could leave a running element pointing at unmapped code. A
-library that loads and validates now stays mapped for the rest of the
-process, as GStreamer does with its plugins. `unload_plugin` removes the
-plugin from the registry, so no new elements can be created from it.
+### Fixed: a client-mode `UnixSrc` stops while the server's accept queue is full (#763)
 
-A plugin's author and descriptions are optional. `validate()` accepted null
-ones, and `PluginInfo::from_descriptor` then dereferenced them. A null one
-now reads as empty.
+A client-mode `UnixSrc` (`unixsrc path=…`) connected with a blocking
+`connect()`. Against a server that had stopped calling `accept()` and
+whose accept queue was full, that call waited for room for as long as the
+server kept it full, and `stop()` and `abort_and_wait()` waited with it:
+the source task checks for a stop only between `produce` calls. The
+connect now waits at most 100 ms in one `produce` and is tried again on
+the next, so it still goes through the moment the server makes room. A
+socket nobody listens on, or a path with nothing there, still fails the
+run at once.
 
-### Fixed: typed sources lost items and one never ended (#544, #545, #546)
+### Fixed: zenohsrc's stream timeout ends a silent stream even with a shorter heartbeat (#576)
 
-- `temporal_join` sources spun forever at the end of their inputs when an
-  item was still unmatched, and never answered the end of the stream. Plain
-  `try_emit` waits for input that could still match, and under `Interpolate`
-  it emits nothing at all. The new `TemporalJoin::finish` emits what still
-  matches and gives up the rest one item at a time. The source calls it once
-  both inputs have ended (#544). `TemporalJoin::finish_interpolated` is the
-  same for an `Interpolate` join, which `TemporalJoinSource` does not pair:
-  it matches with `try_emit`.
-- `TypedSourceBridge` pulled an item, found no free slot, and dropped the
-  item. It now keeps the item and offers it again on the next call (#545).
-- `typed::join` kept one waiting item per key, so a second item with the same
-  key replaced the first, which was never emitted. Each key now has a queue,
-  and items with one key pair in the order they arrived (#546).
+`ZenohSrc` armed the shorter of `with_timeout` (the heartbeat) and
+`with_stream_timeout` afresh in every `produce`, and kept no record of the
+last sample. With a heartbeat shorter than the stream timeout, the heartbeat
+fired every time and the stream timeout never did, against its own doc. The
+stream timeout now runs from the last sample, across heartbeats. It is wall
+time from the last sample the source took off its receive queue, so a pause
+of the receiving pipeline counts toward it (#672): a sample published during
+the pause is waiting when the pipeline resumes and is taken first, and only a
+publisher silent for longer than the timeout ends the stream.
+
+### Fixed: VA-API decoders share one display and no longer crash each other (#733)
+
+Every `VaapiDecoder`, and every `vaapi_available()`, opened a VA display of
+its own, and the last user of each terminated it. With decoders built and
+dropped on several threads at once, one display's `vaTerminate` could run
+while another thread was inside `vaCreateConfig` on its own display, and the
+iHD driver took the process down with a SIGSEGV. The VA-API tests hit it
+now and then under `cargo test`; with a test that builds and drops decoders
+on eight threads, the test binary crashed in 47 runs of 100. Two pipelines
+decoding on the GPU, or a probe while a decoder was dropped, had the same
+window. The process now has one display: `VaDisplay::open` initialises it
+on first use and from then on returns a handle to it, on any thread, and
+nothing terminates it. A failed open is not remembered, so the next call
+tries again.
+
+**Breaking:** `VaDisplay::open` no longer opens a display of the caller's own.
+It returns a handle to the process's display, which stays initialised (its
+driver loaded, its render node open) until the process exits, after every
+decoder is gone. `VaDisplay` is now `Clone`.
+
+### Fixed: the VA-API frame pool follows the output budget when its frames travel (#575)
+
+On a dma-buf link the decoded surfaces ride the pipeline, but the pool held
+the codec's references plus a fixed six. At the default link capacity a VP9
+pool (8 references) ran out before the link filled, so the decoder never
+felt back-pressure. Its input queue then reached its bound, and the run
+ended with "the frame pool … is too small". When the frames travel, the
+pool now reserves the references plus what the executor's budget says the
+graph holds, never fewer than six. It is not clamped by memory as an arena
+is: an arena that runs out sheds a buffer, but a decoder cannot decline
+its input, so a pool smaller than the graph ends the run (an 8K frame is
+50 MB, and the arenas' 512 MiB ceiling affords ten). A pool past that
+ceiling is reported in a warning; a smaller `channel_capacity` lowers it.
+With a readback copy it stays at six.
+
+### Fixed: a dry VA-API frame pool grows instead of ending the run (#664)
+
+On a dma-buf link the decoded surfaces travel, and since #575 the pool
+reserves what the executor's budget says the graph holds. That budget is a
+floor, not a guarantee: a consumer that keeps more decoded frames than its
+`retained_buffers()` declares (an application holding the frames it pulled
+from an `AppSink`, say) still ran the pool dry. The decoder cannot decline
+an access unit, so its input queue filled and the run ended with "the frame
+pool … is too small". When the queue fills now, the decoder first retries
+what is queued, since downstream may have let frames go since the last call
+(the old check came before that retry). If the pool is still dry, it grows
+by the queue's depth, with a warning, up to twice what the budget sized.
+Past that the run ends with an error that says something downstream keeps
+more frames than it declares. A readback link keeps the error, since a
+copied frame is back in the pool at once.
+
+`VaapiDecoder` also hands over every frame it has finished with the call
+that finished it, where it gave one per call. After a stall the frames it
+decoded at once stayed in its queue until the end of the stream, each one
+holding a surface and arriving that many frames late. On a readback link a
+frame that finds no free slot in the output arena, once others have left,
+waits in the decoder for the next call.
+
+### Fixed: a VA-API decoder's flush hands over the whole end of the stream (#728, #731, #788)
+
+`VaapiDecoder::flush` lost the tail of a stream in two ways, and said so
+in a log line at most:
+
+- On a dma-buf link, access units still queued behind a dry frame pool
+  were offered to the decoder once. Nothing lets a frame go during a
+  flush, since the drain keeps every frame it hands over until it returns,
+  so the queue never moved and the flush ended without them, without a
+  word. The flush now grows a dry pool of travelling frames as a full
+  queue does mid-stream, to the same cap of twice what the budget sized.
+  What still cannot reach the decoder is given up with a warning that
+  counts it, and the frames the decoder holds still come out.
+- On a readback link, every frame of the flush needs an arena slot at the
+  same time, while the frames still downstream keep theirs. The H.264
+  decoder gives up its last group of pictures only at the end of the
+  stream, so the flush ran out of slots, and the error dropped every frame
+  it had drained. A frame that finds the arena full during a flush now
+  takes a slot from a spill arena kept for the length of the flush, sized
+  for every frame the flush can still hand over.
+
+`Output::drain`, which every one-buffer-at-a-time flush goes through, now
+hands over what it drained when the element runs out of output slots
+part-way, with a warning, instead of failing. The dav1d and openh264
+decoders, the encoder element and the muxers lost a whole tail to one
+missing slot the same way. With nothing drained yet, `PoolExhausted` is
+still the error. Any other error still fails the drain, and the buffers it
+collected go with it; its documentation now says so, as `VaapiDecoder`'s
+does for the frames one call has collected (#788).
+
+### Fixed: a VP9 superframe is walked to its keyframe (#614)
+
+The stream's depth (and the WebCodecs codec string) was read from an
+access unit's first frame only. A VP9 superframe
+carries several frames, so a keyframe that changed the depth behind a
+hidden frame went unseen, and `VaapiDecoder` allocated frames at the old
+depth. `codec::vpx::vp9_frames` walks a superframe's index, and
+`Vp9KeyframeHeader::find` reads the first of its frames that is a keyframe.
+The VA-API and libvpx decoders and the codec string use it. The MKV probe
+does not: it reads a block's first 64 bytes, and a superframe's index is at
+the end of the block.
+
+### Fixed: a VP9 intra-only frame states the depth, and a zero-size superframe entry is no frame (#665, #699)
+
+`Vp9KeyframeHeader` read keyframes only. An intra-only frame (hidden, not
+a keyframe) carries the sync code and, in profiles 1 to 3, the colour
+configuration too, so a 10-bit stream that opened at one left
+`VaapiDecoder` allocating 8-bit NV12 frames for it, and the failure was
+the driver's bare "invalid parameter"; `VpxDecoder`'s high-bit-depth error and
+the MKV track probe missed it the same way. `parse` and `find` now read an
+intra-only frame's header as well: its colour configuration where it has
+one, and 8-bit where it has none (profile 0, which is 4:2:0 8-bit by
+definition). An inter frame and a show-existing frame still give `None`.
+`codec::vpx::vp9_frames` yielded an empty frame for a superframe index
+entry of size zero, which a caller reading the frame's first byte would
+panic on. Such an entry is now skipped, so every frame it yields has at
+least one byte.
+
+### Fixed: `VpxDecoder` no longer hands libvpx a frame that is still on screen (#570)
+
+A pooled frame buffer marked "in the pipeline" with a flag. VP9's
+`show_existing_frame` outputs a buffer it has output before, so the flag
+was set twice and cleared by the first of the two frames to drop. libvpx
+could then decode into a picture the second frame was still showing. The
+pool now counts the frames that hold a buffer.
+
+### Fixed: `H264Encoder` writes a packet larger than its arena's slots (#569)
+
+The encoder's arena built its slots at the first packet's size, with a
+1 MiB floor, and never grew them. A larger packet later in the stream, such
+as a keyframe at 4K or a high bitrate, was an error, and the run ended on
+it. The arena now grows to the packet (`grow_to_fit`).
+
+### Fixed: a seek no longer uses up a video encoder's end-of-stream drain (#565)
+
+The executor calls `flush()` on every `FlushStart` and discards the answer.
+`EncoderElement` latched `flushed` on that call, so after the first seek of
+a run the real end of stream drained nothing and the encoder's tail was
+lost. rav1e also refuses frames once its context is flushed, so the first
+frame after a seek failed with `EnoughData`. `EncoderElement` now handles
+`FlushStart` the way `AudioEncoderElement` does: it calls the encoder's new
+`VideoEncoder::reset()`, forgets the frames waiting for their packets, and
+re-arms the latch. `reset` is defaulted, a no-op for encoders that take
+frames after a drain. `Rav1eEncoder` overrides it, and its own
+`Transform`, to start a new context.
+
+After a seek the element also asks for a keyframe at its first frame: the
+flush dropped the packets in flight, and an encoder that keeps its GOP
+across a reset (openh264, V4L2 M2M) sent deltas a decoder could not use
+until its next scheduled keyframe, which by default never comes. Packets a
+failed drain left behind are forgotten too, rather than handed out after
+the seek with times from before it.
+
+### Fixed: `JpegDecoder` labels a grayscale or CMYK picture by what it wrote (#566)
+
+zune-jpeg writes RGB unless told otherwise, but the label came from the
+file's component count. A grayscale JPEG decoded to three bytes a pixel
+labelled `Gray8`, and a CMYK one to three bytes labelled `Rgba`. A grayscale
+picture is now decoded as `Gray8`, one byte a pixel. Every frame is labelled
+from the decoder's output colorspace, and its size is checked against that
+label.
+
+Since a grey picture now decodes to a third of a colour one's bytes, the
+decoder's output arena grows to fit: sized by a grey first frame, it ended
+the run at a colour one. A JPEG of two components (or more than four),
+which zune-jpeg writes as RGB with bands left empty, is refused with an
+error naming the count.
+
+### Fixed: `VideoConvertElement` no longer guesses a stated format from the buffer size (#567)
+
+A declared pixel format the converter cannot read was set aside, and the
+buffer's size picked a format instead. I422 at 640×480 is YUYV's size and
+I444 is RGB24's, so either was converted as the wrong picture. A stated
+format with no dimensions was also guessed from the size. Now a format the
+converter cannot read is `UnsupportedPixelFormat`, and a stated format
+without dimensions is an error. Size detection is kept only for a buffer
+that states no format to an element told none.
+
+### Fixed: `AutoVideoSink` refuses to upload a tiled dma-buf (#577)
+
+When importing a dma-buf failed, the GPU backend fell back to uploading,
+and the CPU backend always uploads. Both read the frame's bytes as rows
+without checking its modifier, so a VA-API frame (Y-tiled) was shown as
+garbage. A dma-buf whose modifier is not linear is now an error on the
+upload paths, naming the modifier, as `memorycopy` already refuses one.
+
+### Fixed: a stalled V4L2 camera no longer blocks `stop()`, and camera sources count their drops where a running pipeline can read them (#711, #712, #713, #783)
+
+`V4l2Src` waited for the driver with no timeout: for a frame on the copy
+path, for a buffer on the dma-buf path, and for the frame a backpressure
+drop discards. A camera that stopped delivering without an error held
+`produce`, and a source sees `stop()` and `abort()` only between calls, so
+the pipeline could not be stopped and `abort_and_wait()` never returned.
+Each wait now lasts at most 100 ms, and `produce` answers `WouldBlock` when
+it runs out. On the copy path the `v4l` crate's `next()` is called only
+once the driver has a buffer filled: when its own wait runs out it has
+already queued its buffer again, and the next call would queue it twice,
+which the driver refuses. A camera slower than 100 ms to its first frame
+loses that frame, with a debug-level log line. A `V4l2Config::buffer_count`
+below 2 is raised to 2: the source holds one buffer while it waits for the
+driver to fill another.
+
+Some drops were not counted. `V4l2Src` dropped a frame silently when its
+own arena was full, and `LibCameraSrc`'s capture thread dropped the frames
+the queue to the element had no room for with only a trace-level log,
+which is what a slow consumer causes. Both are counted and logged now: the
+first as a full arena, at the 1st, 2nd, 4th… drop, the second as
+backpressure. A backpressure drop is counted when a frame is discarded:
+`V4l2Src` in dma-buf mode counted one each time it was asked while
+downstream was busy, as often as every millisecond, though the frame
+stayed with the driver.
+
+The counters were `&self` getters on the elements, and `Executor::start()`
+moves an element out of reach, so nothing could read them while they
+changed. Both sources now implement `Controllable`: clone the
+`CaptureStatsHandle` from `control()` before `start()`, and read
+`frames_dropped_backpressure()`, `frames_dropped_arena_full()`,
+`frames_dropped_incomplete()` (frames the V4L2 driver did not finish,
+#580, which had no accessor) or their sum, `frames_dropped()`.
+
+**Breaking:** `V4l2Src::frames_dropped()` and `LibCameraSrc::frames_dropped()`
+are removed; read the handle from `control()` instead. `LibCameraSrc`'s
+backpressure count now includes the frames its capture thread drops, which
+start when the camera does, at construction: frames nobody reads before
+`start()` or while paused are counted there too. A
+`V4l2Config::buffer_count` below 2 is raised to 2.
+
+### Fixed: `V4l2Src` declares the format it opened, and maps its buffers at the length the driver gave them (#725, #727)
+
+`V4l2Src` declared every raw format the device lists, at every size it
+lists, and never the one `VIDIOC_S_FMT` opened. A webcam opened with the
+default config, which is MJPG, and listing YUYV too declared YUYV, the
+link negotiated it, and the frames were JPEG: a consumer that trusted the
+caps read JPEG bytes as YUYV. The caps are now the opened format alone: a
+raw fourcc at the opened width and height, MJPG as `VideoCodec::Mjpeg`
+(H264, HEVC, VP80 and VP90 as theirs), and any other fourcc as any
+format, with DMA-BUF first when the buffers are exported. `BA24`,
+declared as BGRA though its bytes are ARGB, is declared as any format.
+
+**Breaking:** a default-config camera linked straight to a raw-video
+consumer fails at `prepare()` now instead of handing it JPEG, and a raw
+open no longer offers the device's other formats and sizes;
+`supported_formats()` still lists them, for choosing one before opening.
+
+With a driver that reports `sizeimage` as 0, the dma-buf path mapped each
+exported buffer at a guess from the fourcc: width × height for MJPG, so a
+larger frame was cut to it and sent on as whole, and four bytes a pixel
+for a fourcc it did not know, which could be longer than the buffer and
+fail the mapping at open. The CPU path sized its slots from the same kind
+of guess, and a larger frame ended the run. Both take the length the
+driver gave its buffers now (`VIDIOC_QUERYBUF`), which is what the CPU
+path already mapped them at, and `preferred_buffer_size()` answers it. A
+frame the driver says is longer than its buffer is dropped and counted
+like an unfinished one, in the `CaptureStatsHandle`'s
+`frames_dropped_incomplete()`; it was cut to the buffer and sent on as
+whole.
+
+### Fixed: `V4l2Src` sends the bytes the driver filled, and drops row padding (#580)
+
+The `v4l` crate hands back the whole mapped buffer, and `V4l2Src` copied all
+of it. An MJPG frame of 50 kB left as the driver's whole `sizeimage`, the
+rest stale bytes, over the network too. Only the first `bytesused` bytes
+are copied now. A driver that pads rows (`bytesperline` past the packed
+row) produced sheared pictures under packed geometry. The copy now drops
+the padding, so the frame leaves packed, as its metadata says. On the
+dma-buf path, where the frame stays where the driver wrote it, the layout
+is declared with `set_video_planes`.
+
+Taking `bytesused` at its word exposed frames the driver gave up on part-way
+(uvcvideo returns them with `nodrop=1`, its default, flagged as an error):
+a raw one is shorter than its picture, and the first converter that checks
+its input ended the run. A frame flagged as an error, or too short for its
+layout, is now dropped with a warning.
+
+### Fixed: `V4l2Src`'s dma-buf path sends the bytes the driver filled, and drops unfinished frames (#663)
+
+The dma-buf path dequeued through the `v4l` crate, which keeps what the
+driver says of a buffer to itself outside `next()`. So an exported buffer
+went out at the driver's whole `sizeimage`: an MJPG frame of 50 kB came
+with the rest of the buffer, stale bytes, as on the CPU path before #580.
+A frame the driver flagged as an error, or filled short, went on too, at
+the whole buffer's length, its unfilled rows what an earlier frame left
+there: a torn picture. `V4l2Src` now makes the `VIDIOC_DQBUF` call itself
+and keeps or drops a frame by the CPU path's rule: a compressed frame is
+sliced to `bytesused`, a raw one keeps the whole buffer its plane layout
+addresses, and an unfinished one is dropped with a warning, its buffer
+queued to the driver again. Its PTS and `sequence` now come from the
+driver too, as on the CPU path; they were the clock read at dequeue and a
+count of the source's own.
 
 ### Fixed: `libcamerasrc` counts a frame dropped for a full arena apart from backpressure (#631)
 
@@ -1750,15 +1843,6 @@ arena. The factory adds them without one, and so does `add_source` /
 `OutputArena` of its own, sized by the executor's budget. `FdSrc` reads up
 to 64 KiB at a time (`with_chunk_size`). Memory handed in is still used
 when there is some.
-
-### Fixed: the real-time data thread sleeps between driver ticks (#532)
-
-The data thread waited for the driver's tick by spinning on a non-blocking
-read of its eventfd, so a hybrid or real-time run kept one core at 100% for
-its whole length, at real-time priority where one was granted. It now sleeps
-in `poll(2)` on that eventfd and wakes when the tick comes. It also wakes
-every 10 ms to read its stop flag, so a stop that comes with no tick ends it
-within that.
 
 ## [0.16.0] — 2026-12-15
 
@@ -5548,7 +5632,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.16.0...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.17.0...HEAD
+[0.17.0]: https://github.com/p13marc/parallax/releases/tag/0.17.0
 [0.16.0]: https://github.com/p13marc/parallax/releases/tag/0.16.0
 [0.15.0]: https://github.com/p13marc/parallax/releases/tag/0.15.0
 [0.14.0]: https://github.com/p13marc/parallax/releases/tag/0.14.0

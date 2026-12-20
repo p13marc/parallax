@@ -10,7 +10,7 @@ A Rust-native streaming pipeline engine with zero-copy, multi-process shared mem
 
 Parallax lets you build media and data pipelines the way GStreamer does — sources, transforms, sinks, connected into a graph — but with a design that is Rust-first throughout: memfd-backed buffers that are always ready for cross-process sharing, reference counts stored *in* shared memory so they work across processes, a hybrid Tokio + real-time-thread executor inspired by PipeWire, and a typed pipeline API with compile-time type checking.
 
-> **Status:** Parallax is a young project (v0.16, pre-1.0). The core engine — memory, pipelines, executor, elements, caps negotiation, plugins — is implemented and covered by 1700+ tests on a default build and 2200+ with the media and network features enabled. Some subsystems are still scaffolding (see [Project status](#project-status)). Expect API churn before 1.0.
+> **Status:** Parallax is a young project (v0.17, pre-1.0). The core engine — memory, pipelines, executor, elements, caps negotiation, plugins — is implemented and covered by 1700+ tests on a default build and 2200+ with the media and network features enabled. Some subsystems are still scaffolding (see [Project status](#project-status)). Expect API churn before 1.0.
 
 **Requirements:** Linux only (memfd_create, SCM_RIGHTS, eventfd) · Rust **1.97+** (edition 2024)
 
@@ -30,7 +30,7 @@ Parallax lets you build media and data pipelines the way GStreamer does — sour
 
 ```toml
 [dependencies]
-parallax-pipeline = "0.16"  # lib name is `parallax`: code writes `use parallax::...`
+parallax-pipeline = "0.17"  # lib name is `parallax`: code writes `use parallax::...`
 ```
 
 ### Parse a pipeline from a string
@@ -50,7 +50,7 @@ async fn main() -> parallax::Result<()> {
 
 The string grammar is a **linear chain**: `element prop=value ... ! element ...`. Values may be quoted strings, integers, floats, or booleans; `name=foo` gives the node a custom name for later retrieval. Branching (tee), caps filters, and bins are *not* expressible in the string syntax — use the programmatic API for those.
 
-Most of the element library is registered as factory names — ~46 always-on (`filesrc`, `videotestsrc`, `videoconvert`, `videoscale`, `queue2`, `tcpsrc`, `hlssink`, …) plus ~45 feature-gated ones (`h264enc`, `alsasink`, `rtpsrc`, …). See `docs/elements.md` § "Pipeline-string factory names" for the full table with properties. Unknown properties are hard errors; more names can be registered through a `PluginRegistry` (`Pipeline::parse_with_factory`).
+Most of the element library is registered as factory names — ~43 always-on (`filesrc`, `videotestsrc`, `videoconvert`, `videoscale`, `queue2`, `tcpsrc`, `hlssink`, …) plus ~47 feature-gated ones (`h264enc`, `alsasink`, `rtpsrc`, …). See `docs/elements.md` § "Pipeline-string factory names" for the full table with properties. Unknown properties are hard errors; more names can be registered through a `PluginRegistry` (`Pipeline::parse_with_factory`).
 
 There is also a gst-launch-style binary (feature `cli`):
 
@@ -176,7 +176,7 @@ pipeline.suspend()?;   // Idle → Suspended (resources released)
 
 ### Automatic strategy selection
 
-Each element declares `ExecutionHints` (`rt_safe`, `processing`, `latency`, `memory`, `trust_level`, …). With the default `auto_strategy`, the executor assigns each element one of **two** strategies:
+Each element declares `ExecutionHints` (`rt_safe`, `processing`, `latency`, `memory`). With the default `auto_strategy`, the executor assigns each element one of **two** strategies:
 
 | Element characteristics | Strategy |
 |--------------------------|----------|
@@ -185,7 +185,7 @@ Each element declares `ExecutionHints` (`rt_safe`, `processing`, `latency`, `mem
 
 If any element lands on an RT thread the pipeline runs in hybrid mode: the graph is partitioned, and async↔RT boundaries are bridged by lock-free SPSC ring buffers with eventfd signaling. A timer or hardware driver paces RT cycles (PipeWire-style activation records).
 
-> Note: process isolation for untrusted elements was prototyped and removed; the `trust_level` and `uses_native_code` hints are currently informational only. All execution is in-process.
+> Note: process isolation for untrusted elements was prototyped and removed, and so were the hints that asked for it. All execution is in-process.
 
 ### Manual control
 
@@ -275,8 +275,8 @@ Full catalog with feature flags in **[docs/elements.md](docs/elements.md)**. Sum
 | **I/O** | `FileSrc`/`FileSink`, `FdSrc`/`FdSink`, `ConsoleSink` |
 | **Testing** | `TestSrc`, `VideoTestSrc`, `DataSrc`, `NullSource`, `NullSink` |
 | **App integration** | `AppSrc`/`AppSink` (+ handles), `AutoVideoSink` (display window), `AppVideoSink` (frames to a host's own renderer through a `FrameMailbox`), `AppSubtitleSink` (timed text to a `CueTrack`) |
-| **Network** | TCP/UDP/Unix src+sink (sync & async), UDP multicast, `HttpSrc` (byte-seekable via HTTP `Range`)/`HttpSink`, `WebSocketSrc`/`WebSocketSink`, Zenoh pub/sub/query |
-| **RTP/RTSP** | `RtpSrc`/`RtpSink`, jitter buffer, `RtcpHandler`, payloaders/depayloaders for H.264/H.265/VP8/VP9 (+ Opus depay), `RtspSrc` client (Annex-B or length-prefixed framing, URL credentials, per-op timeouts). See `examples/57_rtsp_capture.rs` and `examples/58_rtsp_display.rs`; `just rtsp-server` serves a local test stream |
+| **Network** | TCP/UDP/Unix sources and sinks (TCP and UDP sources sync or async; the TCP and Unix sinks async, the UDP sink either), UDP multicast, `HttpSrc` (byte-seekable via HTTP `Range`)/`HttpSink`, `WebSocketSrc`/`WebSocketSink`, Zenoh pub/sub/query |
+| **RTP/RTSP** | `RtpSrc`/`RtpSink`, jitter buffer, `RtcpHandler`, payloaders for H.264/H.265/VP8/VP9/Opus/AV1 and depayloaders for H.264/H.265/VP8/VP9/Opus, `RtspSrc` client (Annex-B or length-prefixed framing, URL credentials, per-op timeouts). See `examples/57_rtsp_capture.rs` and `examples/58_rtsp_display.rs`; `just rtsp-server` serves a local test stream |
 | **Flow** | `Queue2` (stream/download/timeshift buffering), `Inspect` (passthrough counter), `Funnel`, `InputSelector`/`OutputSelector`, `Concat`, `Valve` — plain queueing is a *link* property: capacity + `LinkPolicy` + `Pipeline::monitor_link` |
 | **Transforms** | `Map`, `Filter`, `FilterMap`, `FlatMap`, `Chunk`, `Batch`/`Unbatch`, buffer trim/slice/pad/split/join/concat, dedup/range/regex filters, `Gain`, `VideoScale`, `VideoConvertElement`, `AudioConvertElement`, `AudioResampleElement` |
 | **Timing** | `Delay`, `Throttle`, `RateLimiter` |
@@ -356,7 +356,7 @@ Default features are **empty** — everything below is opt-in.
 
 ## Examples
 
-47 numbered examples, one concept each (`cargo run --example <name> [--features ...]`):
+49 numbered examples, one concept each (`cargo run --example <name> [--features ...]`):
 
 | Range | Topic |
 |-------|-------|
@@ -371,6 +371,7 @@ Default features are **empty** — everything below is opt-in.
 | `62`–`63` | Zenoh pub/sub across processes (`zenoh`), consuming the `@media` plane (`zenoh,h264`) |
 | `64` | `AppVideoSink`: drawing the video yourself — the smallest host draining a frame mailbox |
 | `65` | Playing an HLS stream, live or on demand (`hls`) |
+| `66`–`67` | A camera gateway: RTSP cameras in, scaled-down `@media` streams out (`rtsp,h264,zenoh`), and its load test (`h264`) |
 
 (Numbers 12, 19, 21, 27–40 and 61 are retired/unassigned.)
 

@@ -2,7 +2,7 @@
 # Published as `parallax-pipeline-media` (the bare `parallax` names are
 # squatted); the lib target keeps the import name `parallax_media`.
 name = "parallax-pipeline-media"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.97"
 description = "The bytes-to-bytes half of Parallax: pixel and sample conversion, scaling, resampling, MPEG-TS and MP4 parsing and writing, and KLV, with no operating system and no runtime. Builds for wasm32."
@@ -28,7 +28,7 @@ name = "parallax_media"
 # and do real work on payloads. `just check-wasm` and CI's `web` job build it
 # for `wasm32-unknown-unknown` to hold the line.
 [dependencies]
-parallax-core = { package = "parallax-pipeline-core", version = "0.16.0", path = "../parallax-core" }
+parallax-core = { package = "parallax-pipeline-core", version = "0.17.0", path = "../parallax-core" }
 tracing = "0.1"
 yuv = { version = "0.8", optional = true }
 mpeg2ts-reader = { version = "0.18", optional = true }

@@ -5,13 +5,13 @@ operating system: what a stream *is*, without anything that moves one.
 
 ```toml
 [dependencies]
-parallax-pipeline-core = "0.16"   # the library is `parallax_core`
+parallax-pipeline-core = "0.17"   # the library is `parallax_core`
 ```
 
 | Module | Holds |
 |---|---|
 | `format`, `metadata` | `MediaFormat`, codecs, pixel and sample formats, colour and display geometry; `Metadata`, the timestamps and flags every buffer carries |
-| `codec` | Bitstream readers: Annex-B (H.264/H.265), ADTS, MPEG audio, VP8/VP9, AV1, ID3 — and `webcodecs::codec_string`, the RFC 6381 string a browser's decoder is configured with |
+| `codec` | Bitstream readers: Annex-B (H.264/H.265), the H.264 SPS (picture size, reorder depth), ADTS, MPEG audio, VP8/VP9, AV1, ID3 — and `webcodecs::codec_string`, the RFC 6381 string a browser's decoder is configured with |
 | `wire` | The stable code table, `WireMetadata` (rkyv) and `FrameMeta` (CBOR, behind the `cbor` feature) — what crosses a process or a machine |
 | `video` | Plane layout, letterboxing, colour matrices and the presentation shader (`PRESENT_WGSL`) |
 | `subtitle` | Timed-text cues, SRT, ASS dialogue text |

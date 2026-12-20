@@ -64,6 +64,22 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.17.0" date="2026-12-20">
+      <description>
+        <p>Fixes to seeking, to streams, and to decoding on the GPU.</p>
+        <ul>
+          <li>A seek no longer waits for the frames already queued to play out</li>
+          <li>Seeking in a Matroska file that also indexes its subtitles lands on a picture</li>
+          <li>A stream that splices in an advert from another encoder no longer loses its picture for good</li>
+          <li>When a server sends the wrong part of a segment, the segment is asked for again, not played shifted or twice</li>
+          <li>More 10-bit VP9 videos decode on the GPU</li>
+          <li>Video decoded on the GPU no longer stops when the frames waiting for the screen use up its frame pool</li>
+          <li>The last frames of a video decoded on the GPU are shown</li>
+          <li>Decoding on the GPU no longer risks a crash when one video closes as the next opens</li>
+          <li>VP9 decoded in software no longer damages a picture that is shown twice</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.16.0" date="2026-12-15">
       <description>
         <p>Accounts, the services' own lists, and steadier streams.</p>
