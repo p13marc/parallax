@@ -36,16 +36,18 @@
 //! // Pipeline will automatically select DMA-BUF path when downstream supports it
 //! ```
 
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use v4l::buffer::Type;
 use v4l::io::mmap::Stream as MmapStream;
 use v4l::io::traits::CaptureStream;
 use v4l::prelude::*;
+use v4l::v4l_sys::v4l2_buffer;
 use v4l::video::Capture;
 
 use crate::buffer::{Buffer, MemoryHandle};
@@ -53,9 +55,10 @@ use crate::clock::ClockTime;
 use crate::control::{CaptureStatsHandle, Controllable};
 use crate::element::{ExecutionHints, ProduceContext, ProduceResult, Source};
 use crate::elements::network::recv::{nothing_yet, readable_within};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::format::{
-    CapsValue, ElementMediaCaps, FormatMemoryCap, MemoryCaps, PixelFormat, VideoFormatCaps,
+    CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, PixelFormat, VideoCodec,
+    VideoFormatCaps,
 };
 use crate::memory::{
     DmaBufSegment, DmaBufSlot, MemoryType, OutputArena, OutputBudget, SharedSlotRef, defaults,
@@ -249,17 +252,19 @@ pub struct V4l2Src {
     width: u32,
     height: u32,
     fourcc: [u8; 4],
-    /// All supported formats from the device (cached for caps negotiation).
+    /// Every format the device lists, with its sizes, for a caller choosing
+    /// one before opening. The caps are the one it was opened at (#725).
     supported_formats: Vec<V4l2SupportedFormat>,
     /// Actual frame rate as fps numerator/denominator (None if the driver
     /// doesn't report streaming parameters).
     framerate: Option<(u32, u32)>,
     /// Frame duration derived from the actual rate (buffer duration hint).
     frame_duration: ClockTime,
-    /// Driver-reported maximum buffer size (`sizeimage` from VIDIOC_S_FMT).
-    /// The authoritative frame-size bound — per-fourcc estimates are only a
-    /// fallback (compressed MJPG frames routinely exceed width*height).
-    driver_buffer_size: Option<usize>,
+    /// The length the driver gave its buffers (`VIDIOC_QUERYBUF`, #727):
+    /// what each is mapped at, on the CPU path by the `v4l` crate and on the
+    /// dma-buf path by [`map_buffer`], so the most a dequeued frame can be.
+    /// The slots a frame is copied into are this long.
+    buffer_len: usize,
     /// The driver's `bytesperline` for the first plane (0 when it says
     /// nothing): rows may be padded past the picture's width (#580).
     stride: u32,
@@ -287,7 +292,8 @@ pub struct V4l2Src {
     /// Flow state handle for downstream backpressure monitoring.
     flow_state: Option<FlowStateHandle>,
     /// Frames dropped, by cause: under backpressure, for a full arena
-    /// (#711), and unfinished by the driver (#580). Handed out by
+    /// (#711), and unfinished by the driver (#580) or overrunning their
+    /// buffer (#727), both in the incomplete count. Handed out by
     /// [`control`](Controllable::control), to be read while the source runs
     /// (#712).
     stats: CaptureStatsHandle,
@@ -356,7 +362,8 @@ impl V4l2Src {
             }
         })?;
 
-        // Query supported formats for caps negotiation
+        // What the device lists, for `supported_formats()`: the caps are
+        // the format it is opened at below (#725).
         let supported_formats = Self::query_supported_formats(&dev);
 
         // Set format
@@ -379,9 +386,6 @@ impl V4l2Src {
         let width = format.width;
         let height = format.height;
         let actual_fourcc = format.fourcc.repr;
-        // `size` is the driver's sizeimage — the guaranteed upper bound for a
-        // dequeued frame. Some drivers report 0; treat that as unknown.
-        let driver_buffer_size = (format.size > 0).then_some(format.size as usize);
         let stride = format.stride;
 
         // Frame rate: VIDIOC_S_PARM takes a time-per-frame interval, the
@@ -421,26 +425,19 @@ impl V4l2Src {
         // Drop implementation, then the device.
         let stream: MmapStream<'static> = unsafe { std::mem::transmute(stream) };
 
-        // Export buffers as DMA-BUF fds if requested
-        let (exported_fds, exported_sizes) = if config.dmabuf_export {
-            Self::export_buffers(
-                &dev,
-                buffers,
-                width,
-                height,
-                &actual_fourcc,
-                driver_buffer_size,
-            )?
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        // A frame is at most the buffer it is dequeued from (#727): the
+        // length the driver gave its buffers, which the stream above mapped
+        // them at. Not `sizeimage`, which some drivers report as 0, and not
+        // a guess from the fourcc in its place, which was too small for a
+        // large MJPG frame. Every buffer of a queue is as long as the first.
+        let buffer_len =
+            driver_buffer_len(&query_buffer(dev.handle().fd(), 0).map_err(DeviceError::V4l2)?)?;
 
-        // Map each exported buffer once (#145). In-flight DmaBufSlots share
-        // these Arcs; dropping a slot returns its index, never unmaps.
-        let mut dmabuf_segments = Vec::with_capacity(exported_fds.len());
-        for (fd, size) in exported_fds.into_iter().zip(exported_sizes) {
-            dmabuf_segments.push(std::sync::Arc::new(DmaBufSegment::from_fd(fd, size)?));
-        }
+        let dmabuf_segments = if config.dmabuf_export {
+            Self::export_buffers(&dev, buffers)?
+        } else {
+            Vec::new()
+        };
         let (dmabuf_release_tx, dmabuf_release_rx) = std::sync::mpsc::channel();
 
         Ok(Self {
@@ -453,7 +450,7 @@ impl V4l2Src {
             supported_formats,
             framerate,
             frame_duration,
-            driver_buffer_size,
+            buffer_len,
             stride,
             output: OutputArena::new(defaults::VIDEO_CAPTURE_SLOT_COUNT),
             dmabuf_export: config.dmabuf_export,
@@ -470,38 +467,17 @@ impl V4l2Src {
         })
     }
 
-    /// Export V4L2 buffers as DMA-BUF file descriptors using VIDIOC_EXPBUF.
-    fn export_buffers(
-        dev: &Device,
-        buffer_count: u32,
-        width: u32,
-        height: u32,
-        fourcc: &[u8; 4],
-        driver_buffer_size: Option<usize>,
-    ) -> Result<(Vec<OwnedFd>, Vec<usize>)> {
+    /// Export the driver's buffers as DMA-BUFs (VIDIOC_EXPBUF), each mapped
+    /// once (#145) at the length the driver gave it (#727). In-flight
+    /// [`DmaBufSlot`]s share these mappings; dropping a slot returns its
+    /// index, never unmaps.
+    fn export_buffers(dev: &Device, buffer_count: u32) -> Result<Vec<Arc<DmaBufSegment>>> {
         let device_fd = dev.handle().fd();
-
-        // Frame size: the driver's sizeimage is authoritative (#145 — the
-        // old per-fourcc estimate under-sized MJPG and over-sized nothing
-        // reliably); the estimate is only the fallback for drivers that
-        // report 0.
-        let fourcc_str = std::str::from_utf8(fourcc).unwrap_or("????");
-        let estimate = match fourcc_str {
-            "MJPG" | "JPEG" => (width * height) as usize, // Estimate for compressed
-            "YUYV" | "UYVY" => (width * height * 2) as usize,
-            "NV12" | "NV21" => (width * height * 3 / 2) as usize,
-            "I420" | "YU12" => (width * height * 3 / 2) as usize,
-            "RGB3" | "BGR3" => (width * height * 3) as usize,
-            "RGBP" | "RGB4" | "BA24" => (width * height * 4) as usize,
-            "GREY" | "Y800" => (width * height) as usize,
-            _ => (width * height * 4) as usize, // Worst case
-        };
-        let frame_size = driver_buffer_size.unwrap_or(estimate);
-
-        let mut fds = Vec::with_capacity(buffer_count as usize);
-        let mut sizes = Vec::with_capacity(buffer_count as usize);
+        let mut segments = Vec::with_capacity(buffer_count as usize);
 
         for i in 0..buffer_count {
+            // Asked first: an fd exported before a failed query would leak.
+            let queried = query_buffer(device_fd, i).map_err(DeviceError::V4l2)?;
             let mut expbuf = V4l2ExportBuffer {
                 type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
                 index: i,
@@ -523,11 +499,10 @@ impl V4l2Src {
 
             // SAFETY: On success, VIDIOC_EXPBUF returns a valid DMA-BUF fd in expbuf.fd
             let owned_fd = unsafe { OwnedFd::from_raw_fd(expbuf.fd) };
-            fds.push(owned_fd);
-            sizes.push(frame_size);
+            segments.push(map_buffer(owned_fd, &queried)?);
         }
 
-        Ok((fds, sizes))
+        Ok(segments)
     }
 
     /// Query supported formats from the device.
@@ -584,7 +559,9 @@ impl V4l2Src {
         formats
     }
 
-    /// Get all supported formats from this device.
+    /// Every format the device lists, with its sizes: what a source could
+    /// be opened at instead ([`V4l2Config::fourcc`], `width`, `height`).
+    /// Its caps are only the one it was opened at (#725).
     pub fn supported_formats(&self) -> &[V4l2SupportedFormat] {
         &self.supported_formats
     }
@@ -765,9 +742,11 @@ impl V4l2Src {
     /// by [`FrameShape::filled`], as on the CPU path. A compressed frame is
     /// the `bytesused` bytes the driver filled. A raw one is the whole
     /// buffer: the plane layout it is stamped with says where its rows are,
-    /// and those must be addressable for every row's stride. A dropped
-    /// frame's slot goes when this returns, and its last drop sends `index`
-    /// back to be queued to the driver again on the next `produce`.
+    /// and those must be addressable for every row's stride. The buffer is
+    /// mapped at the length the driver gave it ([`map_buffer`], #727), so a
+    /// frame it holds fits. A dropped frame's slot goes when this returns,
+    /// and its last drop sends `index` back to be queued to the driver
+    /// again on the next `produce`.
     fn dmabuf_frame(&mut self, index: u32, meta: &v4l::buffer::Metadata) -> Option<Buffer> {
         let shape = self.frame_shape();
         let slot = std::sync::Arc::new(DmaBufSlot::with_release(
@@ -787,8 +766,8 @@ impl V4l2Src {
         let memory = match shape.filled(slot.segment().size(), meta) {
             Filled::Frame(_) if shape.raw.is_some() => MemoryHandle::from_dmabuf(slot),
             Filled::Frame(len) => MemoryHandle::from_dmabuf_with_len(slot, 0, len),
-            Filled::Unfinished { len, flagged } => {
-                self.count_unfinished(len, flagged);
+            dropped => {
+                self.count_dropped(dropped);
                 return None;
             }
         };
@@ -802,19 +781,82 @@ impl V4l2Src {
         Some(Buffer::new(memory, metadata))
     }
 
-    /// Count a frame the driver did not finish (#580), and say so on the
-    /// first, the second, the fourth and so on.
-    fn count_unfinished(&self, len: usize, flagged: bool) {
-        let dropped = self.stats.record_incomplete();
-        if dropped.is_power_of_two() {
-            tracing::warn!(
+    /// Count a frame [`FrameShape::filled`] dropped, one the driver did not
+    /// finish (#580) or says overran its buffer (#727), as incomplete, and
+    /// say so on the first, the second, the fourth and so on.
+    fn count_dropped(&self, why: Filled) {
+        let so_far = self.stats.record_incomplete();
+        if !so_far.is_power_of_two() {
+            return;
+        }
+        match why {
+            Filled::Unfinished { len, flagged } => tracing::warn!(
                 "v4l2src: dropping a frame the driver did not finish ({} bytes{}; {} so far)",
                 len,
                 if flagged { ", flagged as an error" } else { "" },
-                dropped
-            );
+                so_far
+            ),
+            Filled::Overrun { used, buffer } => tracing::warn!(
+                "v4l2src: dropping a frame the driver says is {used} bytes, \
+                 past the end of its {buffer}-byte buffer ({so_far} so far)"
+            ),
+            // Not dropped: nothing to say.
+            Filled::Frame(_) => {}
         }
     }
+}
+
+/// What the driver says of its buffer `index` (`VIDIOC_QUERYBUF`), whose
+/// `length` is how long the buffer is.
+fn query_buffer(fd: RawFd, index: u32) -> std::io::Result<v4l2_buffer> {
+    let mut buf = v4l2_buffer {
+        index,
+        type_: Type::VideoCapture as u32,
+        memory: v4l::Memory::Mmap as u32,
+        // SAFETY: a plain C struct, for which all zeroes is a valid value
+        // (the crate's own query starts from the same).
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: VIDIOC_QUERYBUF takes a `v4l2_buffer`, which `buf` is, and it
+    // outlives the call; the fd is the device's, which the caller holds.
+    unsafe {
+        v4l::v4l2::ioctl(
+            fd,
+            v4l::v4l2::vidioc::VIDIOC_QUERYBUF,
+            (&mut buf as *mut v4l2_buffer).cast(),
+        )?;
+    }
+    Ok(buf)
+}
+
+/// How long the driver's buffer is, from what `VIDIOC_QUERYBUF` said of it
+/// (#727): its `length`, the size of the buffer (not of a frame in it).
+///
+/// It is what the `v4l` crate maps the buffer at on the CPU path, and what
+/// the dma-buf path maps the exported buffer at, so a frame the driver puts
+/// in it fits either way. It is not `sizeimage`, which some drivers report
+/// as 0, nor a guess from the fourcc in its place: the guess for MJPG,
+/// width × height, cut a larger frame short, and the one for a format it
+/// did not know, four bytes a pixel, could be longer than the buffer, which
+/// fails the mapping.
+fn driver_buffer_len(buf: &v4l2_buffer) -> Result<usize> {
+    match buf.length {
+        0 => Err(Error::Element(format!(
+            "v4l2src: the driver gave buffer {} no length",
+            buf.index
+        ))),
+        len => Ok(len as usize),
+    }
+}
+
+/// Map an exported buffer once, at the length the driver gave it
+/// ([`driver_buffer_len`]); `queried` is what `VIDIOC_QUERYBUF` said of the
+/// buffer `fd` is the export of.
+fn map_buffer(fd: OwnedFd, queried: &v4l2_buffer) -> Result<Arc<DmaBufSegment>> {
+    Ok(Arc::new(DmaBufSegment::from_fd(
+        fd,
+        driver_buffer_len(queried)?,
+    )?))
 }
 
 /// Take a filled buffer back from the driver (`VIDIOC_DQBUF`) on the
@@ -832,8 +874,6 @@ fn dequeue(
     fd: BorrowedFd<'_>,
     within: Duration,
 ) -> std::io::Result<Option<(u32, v4l::buffer::Metadata)>> {
-    use v4l::v4l_sys::v4l2_buffer;
-
     // The fd is non-blocking: wait until the driver has a buffer to give.
     if !readable_within(fd, within)? {
         return Ok(None);
@@ -1072,12 +1112,9 @@ impl Source for V4l2Src {
             return self.produce_dmabuf();
         }
 
-        // The slot size follows the driver's negotiated sizeimage, and the
+        // A slot holds whatever the driver's buffer can (#727), and the
         // arena is built lazily on the first frame.
-        let slot_size = self
-            .preferred_buffer_size()
-            .unwrap_or(self.width as usize * self.height as usize * 4);
-        self.output.set_min_slot_size(slot_size);
+        self.output.set_min_slot_size(self.buffer_len);
         // Read before the stream is borrowed: the frame borrows it.
         let shape = self.frame_shape();
 
@@ -1100,11 +1137,12 @@ impl Source for V4l2Src {
         let pts = Self::calculate_pts(&self.first_timestamp_usec, &meta.timestamp);
 
         // A frame the driver flags as bad, or one too short for its picture,
-        // is dropped (#580, before review): the next is a whole one.
+        // is dropped (#580, before review), and so is one it says overran
+        // its buffer (#727): the next is a whole one.
         let buffer = match shape.filled(mapping.len(), meta) {
             Filled::Frame(len) => &mapping[..len],
-            Filled::Unfinished { len, flagged } => {
-                self.count_unfinished(len, flagged);
+            dropped => {
+                self.count_dropped(dropped);
                 return Ok(ProduceResult::WouldBlock);
             }
         };
@@ -1122,8 +1160,9 @@ impl Source for V4l2Src {
         if !ctx.has_buffer() || len > ctx.capacity() {
             // No buffer provided or buffer too small, return our own buffer
             // from the arena. `acquire` vets the length, so a frame larger than
-            // the driver's own sizeimage errors instead of panicking on the
-            // copy — the manual check this replaces did the same job by hand.
+            // the driver's buffer length (#727) errors instead of panicking on
+            // the copy — the manual check this replaces did the same job by
+            // hand.
             let Some(mut slot) = own_slot(&mut self.output, &self.stats, len)? else {
                 return Ok(ProduceResult::WouldBlock);
             };
@@ -1149,154 +1188,72 @@ impl Source for V4l2Src {
         Ok(ProduceResult::Produced(len))
     }
 
+    /// The length the driver gave its buffers (#727): no frame is longer.
     fn preferred_buffer_size(&self) -> Option<usize> {
-        // The driver's sizeimage (VIDIOC_S_FMT) is the authoritative bound —
-        // estimates below undershoot for compressed formats (a 640x480 MJPG
-        // frame can exceed width*height) and even for YUYV once the driver
-        // adds stride padding.
-        if let Some(size) = self.driver_buffer_size {
-            return Some(size);
-        }
-        // Fallback estimate based on format (driver reported sizeimage = 0)
-        let fourcc_str = std::str::from_utf8(&self.fourcc).unwrap_or("????");
-        let size = match fourcc_str {
-            "MJPG" | "JPEG" => {
-                // MJPEG is compressed, estimate max size
-                (self.width * self.height) as usize
-            }
-            "YUYV" | "UYVY" => {
-                // YUV 4:2:2 = 2 bytes per pixel
-                (self.width * self.height * 2) as usize
-            }
-            "NV12" | "NV21" => {
-                // YUV 4:2:0 = 1.5 bytes per pixel
-                (self.width * self.height * 3 / 2) as usize
-            }
-            "RGB3" | "BGR3" => {
-                // RGB24 = 3 bytes per pixel
-                (self.width * self.height * 3) as usize
-            }
-            _ => {
-                // Unknown, assume worst case
-                (self.width * self.height * 4) as usize
-            }
-        };
-        Some(size)
+        Some(self.buffer_len)
     }
 
     fn execution_hints(&self) -> ExecutionHints {
         ExecutionHints::io_bound()
     }
 
+    /// The format the device was opened at, and only that (#725).
+    ///
+    /// `VIDIOC_S_FMT` set one fourcc at one size, and every frame is in
+    /// them: a raw format is declared at that size, a compressed one as its
+    /// codec (MJPG as [`VideoCodec::Mjpeg`]), and a fourcc neither names as
+    /// any format. It used to declare every raw format the device lists, at
+    /// every size: a camera opened at MJPG, which lists YUYV too, negotiated
+    /// YUYV and sent JPEG bytes. DMA-BUF comes first when the buffers are
+    /// exported; the CPU copy is always there.
+    /// [`supported_formats`](V4l2Src::supported_formats) is what the device
+    /// lists, for choosing a format before opening.
     fn output_media_caps(&self) -> ElementMediaCaps {
-        // Build caps from all supported formats on the device
-        // This demonstrates the enhanced caps negotiation where an element
-        // can declare multiple format+memory combinations.
-
-        let mut caps = Vec::new();
-
-        for supported in &self.supported_formats {
-            let fourcc_str = std::str::from_utf8(&supported.fourcc).unwrap_or("????");
-
-            // Convert V4L2 fourcc to our PixelFormat
-            let pixel_format = match fourcc_str {
-                "YUYV" => Some(PixelFormat::Yuyv),
-                "UYVY" => Some(PixelFormat::Uyvy),
-                "NV12" => Some(PixelFormat::Nv12),
-                "I420" | "YU12" => Some(PixelFormat::I420),
-                "RGB3" => Some(PixelFormat::Rgb24),
-                "BGR3" => Some(PixelFormat::Bgr24),
-                "RGBP" | "RGB4" => Some(PixelFormat::Rgba),
-                "BA24" => Some(PixelFormat::Bgra),
-                "GREY" | "Y800" => Some(PixelFormat::Gray8),
-                // Skip compressed formats like MJPEG
-                _ => None,
-            };
-
-            if let Some(pixel_format) = pixel_format {
-                // Build resolution constraint from supported resolutions
-                let (widths, heights): (Vec<u32>, Vec<u32>) =
-                    supported.resolutions.iter().cloned().unzip();
-
-                let width_caps = if widths.len() == 1 {
-                    CapsValue::Fixed(widths[0])
-                } else {
-                    CapsValue::List(widths)
-                };
-
-                let height_caps = if heights.len() == 1 {
-                    CapsValue::Fixed(heights[0])
-                } else {
-                    CapsValue::List(heights)
-                };
-
-                let format_caps = VideoFormatCaps {
-                    width: width_caps,
-                    height: height_caps,
-                    pixel_format: CapsValue::Fixed(pixel_format),
-                    ..VideoFormatCaps::any()
-                };
-
-                if self.dmabuf_export {
-                    // DMA-BUF preferred when export is enabled
-                    caps.push(FormatMemoryCap::new(
-                        format_caps.clone().into(),
-                        MemoryCaps::dmabuf_only(),
-                    ));
-                }
-
-                // CPU memory always available (fallback or primary)
-                caps.push(FormatMemoryCap::new(
-                    format_caps.into(),
-                    MemoryCaps::cpu_only(),
-                ));
-            }
+        let format = opened_format(&self.fourcc, self.width, self.height);
+        let mut caps = Vec::with_capacity(2);
+        if self.dmabuf_export {
+            caps.push(FormatMemoryCap::new(
+                format.clone(),
+                MemoryCaps::dmabuf_only(),
+            ));
         }
+        caps.push(FormatMemoryCap::new(format, MemoryCaps::cpu_only()));
+        ElementMediaCaps::new(caps)
+    }
+}
 
-        if caps.is_empty() {
-            // Fallback: use current format only
-            let fourcc_str = std::str::from_utf8(&self.fourcc).unwrap_or("????");
-            let pixel_format = match fourcc_str {
-                "YUYV" => Some(PixelFormat::Yuyv),
-                "UYVY" => Some(PixelFormat::Uyvy),
-                "NV12" => Some(PixelFormat::Nv12),
-                "I420" | "YU12" => Some(PixelFormat::I420),
-                "RGB3" => Some(PixelFormat::Rgb24),
-                "BGR3" => Some(PixelFormat::Bgr24),
-                "RGBP" | "RGB4" => Some(PixelFormat::Rgba),
-                "BA24" => Some(PixelFormat::Bgra),
-                "GREY" | "Y800" => Some(PixelFormat::Gray8),
-                _ => None,
-            };
-
-            if let Some(pixel_format) = pixel_format {
-                let format_caps = VideoFormatCaps {
-                    width: CapsValue::Fixed(self.width),
-                    height: CapsValue::Fixed(self.height),
-                    pixel_format: CapsValue::Fixed(pixel_format),
-                    ..VideoFormatCaps::any()
-                };
-
-                if self.dmabuf_export {
-                    caps.push(FormatMemoryCap::new(
-                        format_caps.clone().into(),
-                        MemoryCaps::dmabuf_only(),
-                    ));
-                }
-
-                caps.push(FormatMemoryCap::new(
-                    format_caps.into(),
-                    MemoryCaps::cpu_only(),
-                ));
-            }
+/// The format of the frames a device opened at `fourcc`, `width` × `height`
+/// gives (#725).
+///
+/// A raw format is that pixel format at that size, by
+/// [`PixelFormat::from_fourcc`], the map the frames are stamped by, so the
+/// caps and the frames cannot disagree. A compressed format is its codec
+/// ([`coded_fourcc`]). A fourcc neither names is any format: it claims
+/// nothing, where a raw format would be a lie a consumer reads the bytes by.
+fn opened_format(fourcc: &[u8; 4], width: u32, height: u32) -> FormatCaps {
+    if let Some(pixel_format) = PixelFormat::from_fourcc(fourcc) {
+        return VideoFormatCaps {
+            width: CapsValue::Fixed(width),
+            height: CapsValue::Fixed(height),
+            pixel_format: CapsValue::Fixed(pixel_format),
+            ..VideoFormatCaps::any()
         }
+        .into();
+    }
+    coded_fourcc(fourcc).map_or(FormatCaps::Any, FormatCaps::Video)
+}
 
-        if caps.is_empty() {
-            // Still empty (e.g., MJPEG only) - return any CPU
-            ElementMediaCaps::any_cpu()
-        } else {
-            ElementMediaCaps::new(caps)
-        }
+/// The codec of a compressed V4L2 format, for those a [`VideoCodec`] names.
+/// `H264` and `HEVC` are elementary streams with start codes; `AVC1`, the
+/// H.264 one without, is not among them.
+fn coded_fourcc(fourcc: &[u8; 4]) -> Option<VideoCodec> {
+    match fourcc {
+        b"MJPG" | b"JPEG" => Some(VideoCodec::Mjpeg),
+        b"H264" => Some(VideoCodec::H264),
+        b"HEVC" => Some(VideoCodec::H265),
+        b"VP80" => Some(VideoCodec::Vp8),
+        b"VP90" => Some(VideoCodec::Vp9),
+        _ => None,
     }
 }
 
@@ -1390,6 +1347,10 @@ enum Filled {
     /// A frame the driver did not finish: flagged as an error, or filled
     /// short of its picture. `len` is what it did fill.
     Unfinished { len: usize, flagged: bool },
+    /// A frame the driver says is `used` bytes, longer than its buffer of
+    /// `buffer` (#727): a driver fault, and not a whole frame, since the
+    /// rest of it is nowhere.
+    Overrun { used: usize, buffer: usize },
 }
 
 impl FrameShape {
@@ -1399,13 +1360,20 @@ impl FrameShape {
     /// The frame is the buffer's first `bytesused` bytes (#580: an MJPG
     /// frame of 50 kB left as the whole `sizeimage`, the rest stale bytes).
     /// Zero, which some drivers report, means the driver did not say, and
-    /// the whole buffer is the frame. One the driver flagged as an error,
-    /// or too short for its picture ([`complete`](Self::complete)), is
-    /// unfinished.
+    /// the whole buffer is the frame. More than the buffer is an overrun
+    /// (#727), not a frame; it used to be cut to the buffer and sent on as
+    /// whole. One the driver flagged as an error, or too short for its
+    /// picture ([`complete`](Self::complete)), is unfinished.
     fn filled(&self, mapping: usize, meta: &v4l::buffer::Metadata) -> Filled {
         let len = match meta.bytesused as usize {
             0 => mapping,
-            used => used.min(mapping),
+            used if used > mapping => {
+                return Filled::Overrun {
+                    used,
+                    buffer: mapping,
+                };
+            }
+            used => used,
         };
         let flagged = meta.flags.contains(v4l::buffer::Flags::ERROR);
         if flagged || !self.complete(len) {
@@ -1465,8 +1433,10 @@ mod tests {
     use super::*;
 
     /// The frame is the part of the mapping the driver filled (#580). The
-    /// mapping is the whole `sizeimage`; an MJPG frame is a fraction of it,
-    /// and the rest is what an earlier frame left there.
+    /// mapping is the whole buffer; an MJPG frame is a fraction of it, and
+    /// the rest is what an earlier frame left there. One the driver says is
+    /// longer than the buffer is not whole (#727): it was cut to the buffer
+    /// and sent on as a frame.
     #[test]
     fn the_frame_is_what_the_driver_filled() {
         let mjpg = FrameShape {
@@ -1483,7 +1453,14 @@ mod tests {
         };
         assert_eq!(filled(50_000), Filled::Frame(50_000));
         assert_eq!(filled(0), Filled::Frame(600_000), "0: not said");
-        assert_eq!(filled(700_000), Filled::Frame(600_000), "clamped");
+        assert_eq!(
+            filled(700_000),
+            Filled::Overrun {
+                used: 700_000,
+                buffer: 600_000
+            },
+            "past its buffer"
+        );
     }
 
     /// A frame the driver flagged, or filled short of its layout, is
@@ -1604,9 +1581,31 @@ mod tests {
         assert!(driver_layout(PixelFormat::Yuyv, 6, 2, 0).is_none());
     }
 
+    /// What `VIDIOC_QUERYBUF` says of a driver's buffer `index` that is
+    /// `length` bytes long.
+    fn queried(index: u32, length: usize) -> v4l2_buffer {
+        v4l2_buffer {
+            index,
+            length: length as u32,
+            type_: Type::VideoCapture as u32,
+            memory: v4l::Memory::Mmap as u32,
+            // SAFETY: a plain C struct, for which all zeroes is valid.
+            ..unsafe { std::mem::zeroed() }
+        }
+    }
+
+    /// A memfd of `len` bytes: a stand-in for a buffer a driver exports.
+    fn exported(len: usize) -> OwnedFd {
+        let fd = rustix::fs::memfd_create("v4l2src-test", rustix::fs::MemfdFlags::CLOEXEC)
+            .expect("memfd");
+        rustix::fs::ftruncate(&fd, len as u64).expect("size the memfd");
+        fd
+    }
+
     /// A source with no device behind it, over two memfd stand-ins for the
-    /// buffers a driver exports: the dma-buf path from the dequeue on,
-    /// without a camera (#663).
+    /// buffers a driver exports, `mapping` bytes long and mapped as the
+    /// open maps them ([`map_buffer`]): the dma-buf path from the dequeue
+    /// on, without a camera (#663).
     fn dmabuf_src(
         fourcc: &[u8; 4],
         width: u32,
@@ -1615,12 +1614,7 @@ mod tests {
         mapping: usize,
     ) -> V4l2Src {
         let dmabuf_segments = (0..2)
-            .map(|_| {
-                let fd = rustix::fs::memfd_create("v4l2src-test", rustix::fs::MemfdFlags::CLOEXEC)
-                    .expect("memfd");
-                rustix::fs::ftruncate(&fd, mapping as u64).expect("size the memfd");
-                std::sync::Arc::new(DmaBufSegment::from_fd(fd, mapping).expect("map it"))
-            })
+            .map(|index| map_buffer(exported(mapping), &queried(index, mapping)).expect("map it"))
             .collect();
         let (dmabuf_release_tx, dmabuf_release_rx) = std::sync::mpsc::channel();
         V4l2Src {
@@ -1633,7 +1627,7 @@ mod tests {
             supported_formats: Vec::new(),
             framerate: Some((30, 1)),
             frame_duration: ClockTime::from_nanos(33_333_333),
-            driver_buffer_size: Some(mapping),
+            buffer_len: mapping,
             stride,
             output: OutputArena::new(defaults::VIDEO_CAPTURE_SLOT_COUNT),
             dmabuf_export: true,
@@ -1711,8 +1705,12 @@ mod tests {
         let flagged = src.dmabuf_frame(0, &dequeued(full as u32, Flags::ERROR, 33_333, 1));
         assert!(flagged.is_none(), "a flagged frame is dropped");
         assert_eq!(src.dmabuf_release_rx.try_recv(), Ok(0), "and queued again");
-        assert_eq!(stats.frames_dropped_incomplete(), 2);
-        assert_eq!(stats.frames_dropped(), 2, "nothing else dropped");
+        // Said to be longer than its buffer (#727).
+        let overrun = src.dmabuf_frame(1, &dequeued(full as u32 + 1, Flags::empty(), 0, 0));
+        assert!(overrun.is_none(), "an overrun frame is dropped");
+        assert_eq!(src.dmabuf_release_rx.try_recv(), Ok(1), "and queued again");
+        assert_eq!(stats.frames_dropped_incomplete(), 3);
+        assert_eq!(stats.frames_dropped(), 3, "nothing else dropped");
 
         // A whole raw frame leaves as the whole buffer: its planes say where
         // its rows are, and they are addressable for every row's stride.
@@ -2118,23 +2116,156 @@ mod tests {
         assert_eq!(asked(4), 4);
     }
 
-    /// The arena must be sized from the driver's sizeimage, not the
-    /// per-fourcc estimate — a 640x480 MJPG frame can exceed width*height
-    /// (observed: 614989 bytes vs a 307200 estimate), which used to panic
-    /// the source on the first captured frame.
+    /// The caps are the format the device was opened at (#725). A camera
+    /// opened at MJPG that also lists YUYV declared YUYV, at every size it
+    /// lists, and the link negotiated YUYV for JPEG bytes.
+    #[test]
+    fn the_caps_are_the_mjpg_it_opened_not_a_listed_raw_format() {
+        let mut src = dmabuf_src(b"MJPG", 640, 480, 0, 600_000);
+        src.supported_formats = vec![
+            V4l2SupportedFormat {
+                fourcc: *b"YUYV",
+                resolutions: vec![(640, 480), (1280, 720)],
+            },
+            V4l2SupportedFormat {
+                fourcc: *b"MJPG",
+                resolutions: vec![(640, 480), (1280, 720)],
+            },
+        ];
+        let mjpg = FormatCaps::Video(VideoCodec::Mjpeg);
+        assert_eq!(
+            src.output_media_caps(),
+            ElementMediaCaps::new([
+                FormatMemoryCap::new(mjpg.clone(), MemoryCaps::dmabuf_only()),
+                FormatMemoryCap::new(mjpg.clone(), MemoryCaps::cpu_only()),
+            ])
+        );
+        // Not exported: the CPU copy alone.
+        src.dmabuf_export = false;
+        assert_eq!(
+            src.output_media_caps(),
+            ElementMediaCaps::new([FormatMemoryCap::new(mjpg, MemoryCaps::cpu_only())])
+        );
+    }
+
+    /// A raw format is declared at the size it was opened at, and no other
+    /// format or size the device lists is (#725).
+    #[test]
+    fn the_caps_are_the_raw_format_and_size_it_opened() {
+        let listed = vec![
+            V4l2SupportedFormat {
+                fourcc: *b"YUYV",
+                resolutions: vec![(640, 480), (1280, 720)],
+            },
+            V4l2SupportedFormat {
+                fourcc: *b"NV12",
+                resolutions: vec![(1920, 1080)],
+            },
+        ];
+        let mut src = dmabuf_src(b"YUYV", 640, 480, 1280, 640 * 480 * 2);
+        src.supported_formats = listed.clone();
+        let yuyv: FormatCaps = VideoFormatCaps {
+            width: CapsValue::Fixed(640),
+            height: CapsValue::Fixed(480),
+            pixel_format: CapsValue::Fixed(PixelFormat::Yuyv),
+            ..VideoFormatCaps::any()
+        }
+        .into();
+        assert_eq!(
+            src.output_media_caps(),
+            ElementMediaCaps::new([
+                FormatMemoryCap::new(yuyv.clone(), MemoryCaps::dmabuf_only()),
+                FormatMemoryCap::new(yuyv, MemoryCaps::cpu_only()),
+            ])
+        );
+
+        // A fourcc the source cannot name claims no format, rather than one
+        // the device lists.
+        let mut src = dmabuf_src(b"Y16 ", 640, 480, 0, 640 * 480 * 2);
+        src.supported_formats = listed;
+        src.dmabuf_export = false;
+        assert_eq!(src.output_media_caps(), ElementMediaCaps::any_cpu());
+    }
+
+    /// The compressed V4L2 formats a [`VideoCodec`] names are declared as
+    /// that codec, and a raw one never is (#725).
+    #[test]
+    fn a_compressed_format_is_its_codec() {
+        for (fourcc, codec) in [
+            (b"MJPG", VideoCodec::Mjpeg),
+            (b"JPEG", VideoCodec::Mjpeg),
+            (b"H264", VideoCodec::H264),
+            (b"HEVC", VideoCodec::H265),
+            (b"VP80", VideoCodec::Vp8),
+            (b"VP90", VideoCodec::Vp9),
+        ] {
+            assert_eq!(
+                opened_format(fourcc, 640, 480),
+                FormatCaps::Video(codec),
+                "{}",
+                String::from_utf8_lossy(fourcc)
+            );
+        }
+        assert!(matches!(
+            opened_format(b"NV12", 640, 480),
+            FormatCaps::VideoRaw(_)
+        ));
+        assert_eq!(opened_format(b"AVC1", 640, 480), FormatCaps::Any);
+    }
+
+    /// An exported buffer is mapped at the length the driver gave it
+    /// ([`map_buffer`]), a buffer given no length is an error, and the
+    /// source's preferred buffer size is that length, whatever the format
+    /// (#727). With no `sizeimage` from the driver an MJPG source took
+    /// width × height for all of it: a larger frame left the dma-buf path
+    /// cut short, as if whole, and ended the run on the CPU path. The open's
+    /// query and export, and the slot size the CPU path sets from
+    /// `buffer_len`, need a device and are not reached here.
+    #[test]
+    fn a_buffer_is_mapped_at_the_length_the_driver_gave_it() {
+        use v4l::buffer::Flags;
+        // 640x480 MJPG in 921600-byte buffers: three times width × height.
+        let mut src = dmabuf_src(b"MJPG", 640, 480, 0, 921_600);
+        assert_eq!(src.dmabuf_segments[0].size(), 921_600);
+        assert_eq!(src.preferred_buffer_size(), Some(921_600));
+        let frame = src
+            .dmabuf_frame(0, &dequeued(400_000, Flags::empty(), 0, 0))
+            .expect("a whole frame");
+        assert_eq!(frame.len(), 400_000);
+
+        // A buffer the driver gave no length is an error, not a mapping of
+        // a guess.
+        let Err(err) = map_buffer(exported(4096), &queried(3, 0)) else {
+            panic!("a buffer with no length was mapped");
+        };
+        assert!(err.to_string().contains("buffer 3 no length"), "{err}");
+    }
+
+    /// The arena is sized from the driver's buffer length (#727), which
+    /// holds its `sizeimage`, not from a per-fourcc estimate: a 640x480
+    /// MJPG frame can exceed width*height (observed: 614989 bytes vs a
+    /// 307200 estimate), which used to panic the source on the first
+    /// captured frame.
     #[test]
     #[ignore = "needs a V4L2 capture device"]
-    fn preferred_buffer_size_uses_driver_sizeimage() {
+    fn preferred_buffer_size_is_the_driver_buffer_length() {
         let devices = enumerate_devices().expect("enumerate");
         let dev = devices.first().expect("no V4L2 capture device present");
         let src = V4l2Src::new(dev.path.to_str().unwrap()).expect("open");
-        let driver = src
-            .driver_buffer_size
-            .expect("driver reported no sizeimage");
-        assert_eq!(src.preferred_buffer_size(), Some(driver));
-        // sizeimage is a byte bound for the negotiated frame; it can never be
-        // smaller than the old MJPG estimate that caused the overflow.
-        assert!(driver >= (src.width * src.height) as usize);
+        assert_eq!(src.preferred_buffer_size(), Some(src.buffer_len));
+        let sizeimage = src
+            .device
+            .as_ref()
+            .expect("open")
+            .format()
+            .expect("format")
+            .size;
+        assert!(
+            src.buffer_len >= sizeimage as usize,
+            "{} bytes, sizeimage {sizeimage}",
+            src.buffer_len
+        );
+        assert!(src.buffer_len >= (src.width * src.height) as usize);
     }
 
     /// On a camera, a dma-buf MJPG frame is the JPEG the driver filled, not
@@ -2155,9 +2286,7 @@ mod tests {
         let mut src = V4l2Src::with_config(dev.path.to_str().unwrap(), config).expect("open");
         assert_eq!(&src.fourcc, b"MJPG", "the camera has no MJPG");
         src.set_negotiated_memory(MemoryType::DmaBuf);
-        let size = src
-            .driver_buffer_size
-            .expect("driver reported no sizeimage");
+        let size = src.buffer_len;
 
         let mut frames = 0;
         for _ in 0..200 {
@@ -2172,33 +2301,6 @@ mod tests {
             }
         }
         assert_eq!(frames, 3 * buffers, "the buffers went round");
-    }
-
-    #[test]
-    fn test_is_available() {
-        let available = is_available();
-        println!("V4L2 available: {}", available);
-    }
-
-    #[test]
-    fn test_enumerate_devices() {
-        match enumerate_devices() {
-            Ok(devices) => {
-                println!("Found {} V4L2 devices:", devices.len());
-                for dev in &devices {
-                    println!(
-                        "  {} - {} (driver: {}, bus: {})",
-                        dev.path.display(),
-                        dev.name,
-                        dev.driver,
-                        dev.bus_info
-                    );
-                }
-            }
-            Err(e) => {
-                println!("Failed to enumerate: {}", e);
-            }
-        }
     }
 
     /// Hardware-gated: set PARALLAX_V4L2_TEST_DEVICE=/dev/videoN to run

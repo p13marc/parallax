@@ -30,7 +30,7 @@
 //! | `JpegQualityControl` | `JpegEncoder` | JPEG quality 1..=100 |
 //! | [`ValveControl`] | `Valve` | open / close |
 //! | [`Queue2RangesHandle`] | `Queue2` (download mode) | *read-only*: downloaded byte ranges, total, write position |
-//! | [`CaptureStatsHandle`] | `V4l2Src`, `LibCameraSrc` | *read-only*: frames dropped, by cause (backpressure, full arena, unfinished by the driver) |
+//! | [`CaptureStatsHandle`] | `V4l2Src`, `LibCameraSrc` | *read-only*: frames dropped, by cause (backpressure, full arena, unfinished or overrun by the driver) |
 //! | [`GainControl`] | `Gain` | audio volume (`set_factor`, `set_db`) |
 //! | [`FlowStateHandle`] | `Pipeline::monitor_link` | backpressure signalling to live sources |
 //! | `ZenohSinkHandle` `[zenoh]` | `ZenohSink::control()` | viewer presence and edges, keyframe requests, publish counters and rates |
@@ -665,7 +665,8 @@ impl CaptureStatsHandle {
     }
 
     /// Frames dropped because the driver did not finish them: flagged as an
-    /// error, or filled short of their picture (`V4l2Src`, #580).
+    /// error, or filled short of their picture (`V4l2Src`, #580), or said
+    /// to be longer than the buffer they are in (`V4l2Src`, #727).
     pub fn frames_dropped_incomplete(&self) -> u64 {
         self.0.incomplete.load(Ordering::Relaxed)
     }
@@ -682,8 +683,8 @@ impl CaptureStatsHandle {
         self.0.arena_full.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Count a frame the driver did not finish, and return the new count.
-    /// Called by capture sources.
+    /// Count a frame the driver did not finish, or overran its buffer with,
+    /// and return the new count. Called by capture sources.
     pub fn record_incomplete(&self) -> u64 {
         self.0.incomplete.fetch_add(1, Ordering::Relaxed) + 1
     }

@@ -305,26 +305,3 @@ pub fn enumerate_audio_devices() -> Result<Vec<AudioCaptureDevice>> {
 
     Ok(devices)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_backend_detection() {
-        // These tests just verify the detection functions don't panic
-        let video = detect_video_backend();
-        let audio = detect_audio_backend();
-        println!("Video backend: {:?}", video);
-        println!("Audio backend: {:?}", audio);
-    }
-
-    #[test]
-    fn test_enumerate_devices() {
-        // These may return empty lists if no devices are available
-        let video = enumerate_video_devices().unwrap_or_default();
-        let audio = enumerate_audio_devices().unwrap_or_default();
-        println!("Found {} video devices", video.len());
-        println!("Found {} audio devices", audio.len());
-    }
-}

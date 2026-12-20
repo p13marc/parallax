@@ -955,6 +955,36 @@ segment file that could not be deleted when it left the live window was
 passed over in silence; it is logged now (`warn!`), unless it was already
 gone.
 
+### Fixed: `V4l2Src` declares the format it opened, and maps its buffers at the length the driver gave them (#725, #727)
+
+`V4l2Src` declared every raw format the device lists, at every size it
+lists, and never the one `VIDIOC_S_FMT` opened. A webcam opened with the
+default config, which is MJPG, and listing YUYV too declared YUYV, the
+link negotiated it, and the frames were JPEG: a consumer that trusted the
+caps read JPEG bytes as YUYV. The caps are now the opened format alone: a
+raw fourcc at the opened width and height, MJPG as `VideoCodec::Mjpeg`
+(H264, HEVC, VP80 and VP90 as theirs), and any other fourcc as any
+format, with DMA-BUF first when the buffers are exported. `BA24`,
+declared as BGRA though its bytes are ARGB, is declared as any format.
+
+**Breaking:** a default-config camera linked straight to a raw-video
+consumer fails at `prepare()` now instead of handing it JPEG, and a raw
+open no longer offers the device's other formats and sizes;
+`supported_formats()` still lists them, for choosing one before opening.
+
+With a driver that reports `sizeimage` as 0, the dma-buf path mapped each
+exported buffer at a guess from the fourcc: width × height for MJPG, so a
+larger frame was cut to it and sent on as whole, and four bytes a pixel
+for a fourcc it did not know, which could be longer than the buffer and
+fail the mapping at open. The CPU path sized its slots from the same kind
+of guess, and a larger frame ended the run. Both take the length the
+driver gave its buffers now (`VIDIOC_QUERYBUF`), which is what the CPU
+path already mapped them at, and `preferred_buffer_size()` answers it. A
+frame the driver says is longer than its buffer is dropped and counted
+like an unfinished one, in the `CaptureStatsHandle`'s
+`frames_dropped_incomplete()`; it was cut to the buffer and sent on as
+whole.
+
 ### Fixed: `DashSink` numbers a slid window from its first segment, and a static manifest keeps every segment (#553)
 
 `DashSink` wrote `startNumber="1"` whatever it listed. Once a live window
