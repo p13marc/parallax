@@ -607,7 +607,8 @@ impl Sink for HlsSink {
 }
 
 /// Last-resort finalization; the real one is [`Sink::finish`] (#221).
-/// `abort()` runs no hook, and `finalize` is idempotent.
+/// `abort()` runs no hook, nor does a `start()` that fails after spawning
+/// (#623), and `finalize` is idempotent.
 impl Drop for HlsSink {
     fn drop(&mut self) {
         // Try to finalize on drop

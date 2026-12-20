@@ -161,6 +161,14 @@ const QOS_WINDOW_NS: u64 = 1_000_000_000;
 /// [`ConsumeContext`](crate::element::ConsumeContext) — the anchor handshake,
 /// segment mapping, flush generations, back-pressure — and the host owns
 /// per-frame timing, because only it knows when the next vertical blank is.
+///
+/// At the end of a run the mailbox records the first terminal the sink
+/// hears: the in-band EOS or error event, or else the [`EndReason`] given
+/// to [`finish`](AsyncSink::finish). Dropped without `finish` — after
+/// [`abort`](crate::pipeline::PipelineHandle::abort), a `start()` that fails
+/// after spawning (#623), or a pipeline that never started — the sink's
+/// `Drop` ends the mailbox [`Aborted`](EndReason::Aborted) unless it has
+/// already ended, so a host parked on the doorbell is released either way.
 pub struct AppVideoSink {
     mailbox: Arc<FrameMailbox>,
     name: String,

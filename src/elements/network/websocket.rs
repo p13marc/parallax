@@ -443,9 +443,9 @@ impl AsyncSink for WebSocketSink {
     }
 }
 
-/// Last-resort close for the paths no hook runs on (`abort()`); the real one
-/// is [`AsyncSink::finish`] (#221), which took the socket, so this is a no-op
-/// after a normal end.
+/// Last-resort close for the paths no hook runs on (`abort()`, a `start()`
+/// that fails after spawning, #623); the real one is [`AsyncSink::finish`]
+/// (#221), which took the socket, so this is a no-op after a normal end.
 impl Drop for WebSocketSink {
     fn drop(&mut self) {
         let _ = self.close();

@@ -1337,6 +1337,14 @@ fn playback_thread(
 /// stream's timeline: a gap in the incoming audio is filled with silence, an
 /// overlap trimmed, so the picture paced against the clock stays with the
 /// sound (see the module docs).
+///
+/// At the end of a run [`finish`](AsyncSink::finish) waits, for end of
+/// stream, until the device has played the last sample, and otherwise drops
+/// what is queued. Dropped without it — after
+/// [`abort`](crate::pipeline::PipelineHandle::abort), or a `start()` that
+/// fails after spawning (#623) — the sink's `Drop` tells its PipeWire thread
+/// to quit, without waiting for it, and the thread disconnects the stream
+/// with the queue unplayed.
 pub struct PipeWireSink {
     commands: pw::channel::Sender<Command>,
     thread: Option<thread::JoinHandle<()>>,

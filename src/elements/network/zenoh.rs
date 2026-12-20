@@ -1641,6 +1641,16 @@ impl ZenohSinkHandle {
 /// from the buffer's media format (or overridden with
 /// [`with_encoding`](Self::with_encoding)).
 ///
+/// At the end of a run [`finish`](AsyncSink::finish) publishes the terminal
+/// sample (none on `@media`, with [`without_metadata`](Self::without_metadata),
+/// or when nothing was ever published), then undeclares the liveliness
+/// token. Dropped without it — after
+/// [`abort`](crate::pipeline::PipelineHandle::abort), or a `start()` that
+/// fails after spawning (#623) — the sink has no `Drop` of its own: no
+/// terminal is published, and zenoh undeclares the token as it drops, so a
+/// [`ZenohSrc`] sees only the publisher lost, which its [`PublisherLoss`]
+/// policy answers (the default keeps waiting), and never the run's reason.
+///
 /// # Example
 ///
 /// ```rust,ignore

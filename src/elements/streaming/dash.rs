@@ -1040,6 +1040,8 @@ impl Sink for DashSink {
 }
 
 /// Last-resort finalization; the real one is [`Sink::finish`] (#221).
+/// `abort()` runs no hook, nor does a `start()` that fails after spawning
+/// (#623).
 impl Drop for DashSink {
     fn drop(&mut self) {
         // Try to finalize on drop

@@ -825,6 +825,16 @@ mod tests {
             "{out:?}"
         );
         assert!(matches!(out[1], JoinResult::LeftOnly("after")), "{out:?}");
+        // The two right samples are given up as themselves, in the order they
+        // came: a bracket is not consumed by the match it serves.
+        assert!(
+            matches!(out[2], JoinResult::RightOnly(b) if (b - 10.0).abs() < 1e-9),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out[3], JoinResult::RightOnly(b) if (b - 20.0).abs() < 1e-9),
+            "{out:?}"
+        );
 
         let mut join = make();
         assert!(matches!(

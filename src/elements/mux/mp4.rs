@@ -1648,8 +1648,9 @@ impl Sink for Mp4FileSink {
 ///
 /// #221 moved the real one into [`Sink::finish`], where a failure reaches the
 /// bus instead of a log line. This stays because `abort()` kills the task
-/// outright — no hook runs — and an MP4 whose `moov` was never written is not
-/// a file at all.
+/// outright and a `start()` that fails after spawning drops the element
+/// (#623) — no hook runs on either — and an MP4 whose `moov` was never
+/// written is not a file at all.
 impl Drop for Mp4FileSink {
     fn drop(&mut self) {
         if let Err(e) = self.track.finish() {

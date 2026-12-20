@@ -649,6 +649,13 @@ fn revents_of(ready: tokio::io::Ready) -> libc::c_short {
 }
 
 /// ALSA audio playback sink.
+///
+/// At the end of a run [`finish`](AsyncSink::finish) plays out what the
+/// device holds, or drops it for an abort. Dropped without it — after
+/// [`abort`](crate::pipeline::PipelineHandle::abort), or a `start()` that
+/// fails after spawning (#623) — the sink has no `Drop` of its own: the PCM
+/// closes, and closing it drops what the device holds, the same cut an
+/// abort makes.
 pub struct AlsaSink {
     /// The PCM's poll descriptors, registered with the tokio reactor once
     /// and kept — a fresh `AsyncFd` per buffer cost an allocation plus two
