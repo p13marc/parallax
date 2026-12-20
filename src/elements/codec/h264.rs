@@ -560,7 +560,8 @@ impl H264Encoder {
         rc == 0
     }
 
-    /// Apply any parameter changes made through the [`EncoderControl`] handle.
+    /// Apply any parameter changes made through the
+    /// [`EncoderControl`](super::EncoderControl) handle.
     ///
     /// Two things matter here:
     ///

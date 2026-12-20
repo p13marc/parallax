@@ -1588,8 +1588,8 @@ impl Mp4FileSink {
     /// Finalize and close the MP4 file.
     ///
     /// In a pipeline this happens by itself: the executor calls
-    /// [`Sink::finish`](crate::element::Sink::finish) at EOS. This
-    /// `self`-consuming form is for the standalone muxer.
+    /// [`Sink::finish`] at EOS. This `self`-consuming form is for the
+    /// standalone muxer.
     pub fn finish(mut self) -> Result<()> {
         self.finalize()
     }

@@ -421,7 +421,7 @@ impl SegmentJob {
     }
 }
 
-/// The forwarding half of [`fetch`].
+/// The forwarding half of [`fetch()`].
 pub(super) struct Forwarder {
     pub(super) downloads: mpsc::Receiver<Step>,
     pub(super) tx: mpsc::Sender<Item>,
@@ -553,7 +553,7 @@ impl Forwarder {
     }
 }
 
-/// The playlist half of [`fetch`].
+/// The playlist half of [`fetch()`].
 pub(super) struct Follower {
     pub(super) loader: Loader,
     pub(super) config: HlsSrcConfig,

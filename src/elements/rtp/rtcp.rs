@@ -2,8 +2,8 @@
 //!
 //! Provides RTCP sender and receiver report handling for RTP streams.
 //!
-//! - [`RtcpSender`]: Sends RTCP Sender Reports (SR) for RTP senders
-//! - [`RtcpReceiver`]: Sends RTCP Receiver Reports (RR) for RTP receivers
+//! - [`SenderStats`]: What an RTP sender counts for its Sender Reports (SR)
+//! - [`ReceptionStats`]: What an RTP receiver counts for its Receiver Reports (RR)
 //! - [`RtcpHandler`]: Combined RTCP handler that tracks statistics and generates reports
 //!
 //! # RTCP Overview

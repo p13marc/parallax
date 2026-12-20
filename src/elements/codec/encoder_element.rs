@@ -26,6 +26,7 @@
 //! pipeline.add_transform("encoder", element);
 //! ```
 
+use super::Controllable;
 use super::common::{FrameId, InFlight, PacketOf, PacketSink, VideoFrameRef};
 use super::traits::VideoEncoder;
 use crate::buffer::{Buffer, MemoryHandle};
@@ -76,7 +77,7 @@ pub struct EncoderElement<E: VideoEncoder> {
     /// Statistics: packets produced.
     packets_out: u64,
     /// Runtime control: keyframe requests plus bitrate/GOP/QP changes
-    /// (shared with [`Self::control_handle`] and [`Self::keyframe_handle`]).
+    /// (shared with [`Self::control()`] and [`Self::keyframe_handle`]).
     control: super::EncoderControl,
     /// Frames, bytes, rate-control drops and encode time, readable while the
     /// element is inside its executor task (see [`Self::stats`]).
@@ -389,7 +390,7 @@ impl<E: VideoEncoder> EncoderElement<E> {
     }
 }
 
-impl<E: VideoEncoder> super::Controllable for EncoderElement<E> {
+impl<E: VideoEncoder> Controllable for EncoderElement<E> {
     type Control = super::EncoderControl;
 
     /// A handle for changing bitrate / keyframe interval / QP at runtime.
@@ -425,7 +426,7 @@ fn map_pixel_format(format: crate::format::PixelFormat) -> Result<crate::format:
 }
 
 impl<E: VideoEncoder + 'static> EncoderElement<E> {
-    /// Apply any parameter changes made through [`Self::control_handle`].
+    /// Apply any parameter changes made through [`Self::control()`].
     ///
     /// A rejected parameter is logged, not propagated: an encoder that cannot
     /// change its bitrate should keep encoding at the old one, not tear the

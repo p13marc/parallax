@@ -26,6 +26,7 @@
 //! It does not seek by itself: behind a source that seeks in time it passes
 //! the seek on.
 //!
+//! [`Mp4Demux`]: super::Mp4Demux
 //! [`TsDemuxElement`]: super::TsDemuxElement
 
 use super::mp4::Mp4Track;

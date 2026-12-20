@@ -3,8 +3,7 @@
 //! Scales raw video frames, preserving their pixel format. Every format the
 //! conversion engines handle works here — I420, NV12, YUYV, UYVY, RGB24, BGR24,
 //! RGBA, BGRA and Gray8 — because this element is a thin pipeline wrapper around
-//! [`converters::ScaleEngine`](crate::converters::ScaleEngine), which does the
-//! actual resampling.
+//! [`converters::ScaleEngine`], which does the actual resampling.
 //!
 //! # Geometry travels in-band
 //!

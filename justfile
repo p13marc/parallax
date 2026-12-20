@@ -121,6 +121,7 @@ check-wasm:
     cargo test -p parallax-pipeline-core --features cbor
     cargo check -p parallax-pipeline-core --features cbor --target wasm32-unknown-unknown
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p parallax-pipeline-core --features cbor
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items -p parallax-pipeline-core --features cbor
     cargo clippy -p parallax-pipeline-media --all-targets -- -D warnings
     cargo clippy -p parallax-pipeline-media --all-targets --features simd-colorspace,mpeg-ts,mp4 -- -D warnings
     cargo test -p parallax-pipeline-media
@@ -369,9 +370,17 @@ check-msrv:
 # combo cannot tell you the doc set is sound. CI runs the sensor one; the other
 # two are what a reader actually types (`cargo doc` with no features) and what
 # the media path uses.
+#
+# Plus one `--document-private-items` build of the sensor combo (#789), which
+# CI's `docs` job runs too: a link in a private item's or a private module's
+# docs is invisible to the public builds, so a renamed method or a moved type
+# left it broken with every check green. It is not a replacement for the public
+# sensor build — that one alone reports a public doc linking to a private item.
+# It runs before the last public build, so `target/doc` ends up public.
 check-docs:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features {{sensor_features}},image-codecs,http-server
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --features {{sensor_features}},image-codecs,http-server
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features {{media_features}}
 
 check: fmt-check lint test check-docs

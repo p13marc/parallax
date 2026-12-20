@@ -40,8 +40,10 @@ use winit::event_loop::EventLoopProxy;
 /// The winit user event: "state changed, wake up and look".
 ///
 /// The frame channel stays the data path; this is only the doorbell that lets
-/// the event loop idle in [`ControlFlow::Wait`] instead of the historical
-/// `ControlFlow::Poll` spin, which burned a full core on `try_recv` (#155).
+/// the event loop idle in
+/// [`ControlFlow::Wait`](winit::event_loop::ControlFlow::Wait) instead of the
+/// historical `ControlFlow::Poll` spin, which burned a full core on `try_recv`
+/// (#155).
 #[derive(Debug)]
 struct WakeUp;
 
@@ -195,9 +197,9 @@ pub struct AutoVideoSink {
     /// pre-seek picture back over the new one.
     display_generation: Arc<AtomicU64>,
     /// Current segment (#165): PTS map through
-    /// [`SegmentEvent::to_running_time`] before pacing, so a segment's
-    /// start/rate/base take effect. `None` until the initial segment
-    /// arrives (raw-PTS behavior).
+    /// [`SegmentEvent::to_running_time`](crate::event::SegmentEvent::to_running_time)
+    /// before pacing, so a segment's start/rate/base take effect. `None`
+    /// until the initial segment arrives (raw-PTS behavior).
     segment: Option<crate::event::SegmentEvent>,
     /// Frames dropped for being late or for a full display channel.
     dropped: u64,
@@ -262,9 +264,9 @@ pub enum VideoWindowEvent {
     },
     /// The user asked to close the window. The window *will* close and the
     /// sink requests a cooperative pipeline shutdown on its next frame
-    /// ([`Error::Shutdown`](crate::error::Error::Shutdown), #191 — the run
-    /// ends as `EndReason::Eos`); this event is the zero-latency signal for
-    /// apps that want to react before that.
+    /// ([`Error::Shutdown`], #191 — the run ends as `EndReason::Eos`); this
+    /// event is the zero-latency signal for apps that want to react before
+    /// that.
     CloseRequested,
     /// The window was resized.
     Resized {

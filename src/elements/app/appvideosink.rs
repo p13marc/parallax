@@ -1,20 +1,18 @@
 //! AppVideoSink — hand paced video frames to a GUI toolkit.
 //!
-//! [`AutoVideoSink`](super::AutoVideoSink) opens its own window, which means
+//! `AutoVideoSink` (feature `display`) opens its own window, which means
 //! it owns the process's one winit event loop. An application built on Iced,
 //! egui or anything else owns that loop itself, so the two cannot coexist and
 //! a GUI player needs a different sink.
 //!
-//! This is it. Everything that needs a
-//! [`ConsumeContext`](crate::element::ConsumeContext) stays here — the anchor
-//! handshake, segment mapping, flush generations, out-of-segment clipping,
-//! QoS, back-pressure — and the frame, with the running time it is due at,
-//! goes into a [`FrameMailbox`] the host drains from its redraw loop.
+//! This is it. Everything that needs a [`ConsumeContext`] stays here — the
+//! anchor handshake, segment mapping, flush generations, out-of-segment
+//! clipping, QoS, back-pressure — and the frame, with the running time it is
+//! due at, goes into a [`FrameMailbox`] the host drains from its redraw loop.
 //!
 //! Per-frame *timing* is deliberately the host's: it is the only side that
-//! knows when the next vertical blank is, and
-//! [`schedule`](crate::pipeline::schedule) is a pure function it can call
-//! where that knowledge lives.
+//! knows when the next vertical blank is, and [`schedule`] is a pure function
+//! it can call where that knowledge lives.
 //!
 //! ```no_run
 //! use parallax::elements::AppVideoSink;
@@ -47,11 +45,11 @@
 //! twice. Every rate in a paced graph is defined by every other one: this
 //! sink's consumption sets the demuxer's routing rate, which sets the audio
 //! branch's feed rate, which sets playback, which drives the master clock,
-//! which — through [`schedule`](crate::pipeline::schedule) — decides when this
-//! sink consumes again. That loop is self-consistent at *any* rate. Shedding
-//! one frame per wall-clock deadline just chooses a slow one and stays there;
-//! the pipeline settles at a fraction of playback speed and never climbs out,
-//! because nothing in the loop is pulling it back up.
+//! which — through [`schedule`] — decides when this sink consumes again. That
+//! loop is self-consistent at *any* rate. Shedding one frame per wall-clock
+//! deadline just chooses a slow one and stays there; the pipeline settles at a
+//! fraction of playback speed and never climbs out, because nothing in the
+//! loop is pulling it back up.
 //!
 //! So once the host has missed a deadline this sink stops waiting on it and
 //! paces itself instead: it holds each frame until its presentation time and
@@ -139,7 +137,7 @@ enum ShedMode {
 ///
 /// Pure, so the decision is testable without a pipeline, a clock or a host —
 /// the same reason [`StallWatch`](crate::pipeline::StallWatch) and
-/// [`AnchorGate`](crate::pipeline::AnchorGate) are.
+/// [`AnchorGate`] are.
 fn shed_mode(stalled: bool, target: ClockTime) -> ShedMode {
     // With nothing to pace against — `sync` off, or no clock yet — the bounded
     // wait is the only brake in the graph, so it stays. Deliberately
@@ -157,10 +155,10 @@ const QOS_WINDOW_NS: u64 = 1_000_000_000;
 
 /// A sink that hands paced frames to application code for rendering.
 ///
-/// The sink owns everything that needs a
-/// [`ConsumeContext`](crate::element::ConsumeContext) — the anchor handshake,
-/// segment mapping, flush generations, back-pressure — and the host owns
-/// per-frame timing, because only it knows when the next vertical blank is.
+/// The sink owns everything that needs a [`ConsumeContext`] — the anchor
+/// handshake, segment mapping, flush generations, back-pressure — and the host
+/// owns per-frame timing, because only it knows when the next vertical blank
+/// is.
 ///
 /// At the end of a run the mailbox records the first terminal the sink
 /// hears: the in-band EOS or error event, or else the [`EndReason`] given

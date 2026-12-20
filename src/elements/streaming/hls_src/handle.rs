@@ -64,7 +64,7 @@ pub struct HlsVariantInfo {
 /// could play beside its variant, and whether it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HlsRenditionInfo {
-    /// `NAME` — what to ask for with [`AudioSelect::Named`](super::AudioSelect::Named).
+    /// `NAME` — what to ask for with [`AudioSelect::Named`].
     pub name: String,
     /// `LANGUAGE`.
     pub language: Option<String>,

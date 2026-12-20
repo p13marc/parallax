@@ -33,7 +33,7 @@
 //! visible path instead (always truncated at construction: a cache that
 //! outlives a run would need URL/validator checks nothing implements).
 //!
-//! [`with_cache_file`]: HttpCacheSrc::with_cache_file
+//! [`with_cache_file`]: HttpCacheSrcBuilder::with_cache_file
 //! [`PipelineHandle::seek`]: crate::pipeline::PipelineHandle::seek
 //! [`PipelineHandle::send_event_upstream`]: crate::pipeline::PipelineHandle::send_event_upstream
 //! [`MessageKind::DownloadProgress`]: crate::pipeline::bus::MessageKind::DownloadProgress

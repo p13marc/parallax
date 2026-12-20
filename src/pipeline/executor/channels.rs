@@ -112,9 +112,10 @@ pub(super) enum Message {
 pub(super) type ChannelKey = (NodeId, String, NodeId, String);
 
 /// The sending half of a link channel: tokio mpsc for `Block`/`DropNewest`
-/// links, the drop-oldest [`leaky`] channel for `DropOldest` ones (tokio's
-/// `Sender` cannot evict a queued message, so that policy needs its own
-/// primitive). Paired with [`BranchRx`] by construction in `build_channels`.
+/// links, the drop-oldest [`leaky`](crate::pipeline::leaky) channel for
+/// `DropOldest` ones (tokio's `Sender` cannot evict a queued message, so that
+/// policy needs its own primitive). Paired with [`BranchRx`] by construction in
+/// `build_channels`.
 #[derive(Clone)]
 pub(super) enum BranchTx {
     Mpsc(MsgSender<Message>),
@@ -276,11 +277,11 @@ pub(super) struct InputBranch {
     /// sibling chain's in-flight buffers.
     pub(super) producer_epoch: Arc<AtomicU64>,
     /// Where this link falls in the order the pipeline's links were made
-    /// ([`Link::order`]). The channel network is built by walking the graph
-    /// from the sources, so the order of a node's branches is the order its
-    /// *parents were visited* — which says nothing about which link the
-    /// application made first. A muxer's positional inputs are assigned by
-    /// this instead (#351).
+    /// ([`Link::order`](crate::pipeline::Link::order)). The channel network is
+    /// built by walking the graph from the sources, so the order of a node's
+    /// branches is the order its *parents were visited* — which says nothing
+    /// about which link the application made first. A muxer's positional
+    /// inputs are assigned by this instead (#351).
     pub(super) link_order: u64,
 }
 

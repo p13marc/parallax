@@ -514,9 +514,8 @@ impl ZenohSrcHandle {
     /// catalogue doc, for one: consuming it needs the zenkey key grammar, the
     /// origin, the producer chunk and the `StreamStatus` schema, none of which
     /// parallax has or should acquire. The application watches the doc; this
-    /// is how it acts on it. `produce` returns
-    /// [`ProduceResult::Eos`](crate::element::ProduceResult::Eos) at the next
-    /// opportunity, even if it is parked waiting for a sample.
+    /// is how it acts on it. `produce` returns [`ProduceResult::Eos`] at the
+    /// next opportunity, even if it is parked waiting for a sample.
     ///
     /// Idempotent, and takes effect exactly once.
     pub fn end_stream(&self) {
@@ -562,9 +561,8 @@ fn is_power_of_ten(mut n: u64) -> bool {
 /// restored sequence numbers set [`BufferFlags::DISCONT`]. Samples from
 /// foreign publishers (no/unknown attachment) get fabricated metadata with a
 /// local sequence counter (a warning is logged once). The concrete key
-/// expression a sample arrived on is stored under the
-/// [`KEY_EXPR_META`](super::zenoh_wire::KEY_EXPR_META) metadata key when it
-/// differs from the subscription key expression.
+/// expression a sample arrived on is stored under the [`KEY_EXPR_META`]
+/// metadata key when it differs from the subscription key expression.
 ///
 /// # Example
 ///
@@ -817,11 +815,10 @@ impl ZenohSrc {
     /// Off by default, and deliberately distinct from
     /// [`with_timeout`](Self::with_timeout): that one is a heartbeat that
     /// keeps the stream open, this one is a verdict. `produce` returns
-    /// [`ProduceResult::Eos`](crate::element::ProduceResult::Eos), so the
-    /// receiving pipeline ends cleanly rather than hanging on a publisher
-    /// that stopped without saying so — the case neither a terminal sample
-    /// nor a liveliness token covers, because a wedged publisher is still
-    /// alive and never sent a goodbye.
+    /// [`ProduceResult::Eos`], so the receiving pipeline ends cleanly rather
+    /// than hanging on a publisher that stopped without saying so — the case
+    /// neither a terminal sample nor a liveliness token covers, because a
+    /// wedged publisher is still alive and never sent a goodbye.
     ///
     /// The two compose: a heartbeat can fire many times inside one stream
     /// timeout, and only the stream timeout ends anything.

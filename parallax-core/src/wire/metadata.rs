@@ -9,7 +9,7 @@
 //! - the **zenoh attachment** serializes this struct with rkyv, because a
 //!   network attachment is variable-length and a schema with `Option`s and a
 //!   `Vec` costs nothing when the fields are absent;
-//! - the **IPC descriptor** ([`descriptor`](super::descriptor)) is a
+//! - the **IPC descriptor** (the engine's `wire::descriptor`) is a
 //!   fixed-size `#[repr(C)]` *projection* of it, written scalar-by-scalar
 //!   straight from `Metadata` — no intermediate, no rkyv, nothing allocated on
 //!   the per-buffer path.

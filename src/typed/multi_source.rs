@@ -334,7 +334,7 @@ impl<T> Timestamped<T> {
 ///
 /// It matches with [`TemporalJoin::try_emit`], and at the end of its inputs
 /// with [`TemporalJoin::finish`], so it pairs nothing under
-/// [`AlignmentStrategy::Interpolate`](crate::temporal::AlignmentStrategy::Interpolate):
+/// [`AlignmentStrategy::Interpolate`]:
 /// that strategy needs a right side that can be interpolated, and
 /// [`TemporalJoin::try_emit_interpolated`].
 pub struct TemporalJoinSource<A, B>

@@ -684,6 +684,12 @@ jobs:
           cache-targets: false
           save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo doc --no-deps --features "$SENSOR_FEATURES,image-codecs,http-server"
+      # The same combo with private items (#789): a link in a private item's
+      # or a private module's docs is invisible to the public build, so a
+      # renamed method left it broken with this job green. The second run
+      # reuses the first one's dependencies: only the root crate is
+      # documented again.
+      - run: cargo doc --no-deps --document-private-items --features "$SENSOR_FEATURES,image-codecs,http-server"
 
   # Compile-check the Vulkan Video GPU path (no runner has a capable GPU, so
   # tests would only green-skip — this at least keeps the code from rotting
@@ -755,7 +761,11 @@ jobs:
       - run: cargo clippy -p parallax-pipeline-core --all-targets --features cbor -- -D warnings
       - run: cargo test -p parallax-pipeline-core --features cbor
       - run: cargo check -p parallax-pipeline-core --features cbor --target wasm32-unknown-unknown
-      - run: cargo doc --no-deps -p parallax-pipeline-core --features cbor
+      # With private items too (#789): a link in a private item's docs is
+      # invisible to the public build. One more pass over one small crate.
+      - run: |
+          cargo doc --no-deps -p parallax-pipeline-core --features cbor
+          cargo doc --no-deps --document-private-items -p parallax-pipeline-core --features cbor
         env:
           RUSTDOCFLAGS: "-D warnings"
       # The media crate makes the same promise (no operating system, no

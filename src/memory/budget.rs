@@ -21,9 +21,9 @@
 //!
 //! So exhaustion remains possible, and is handled where it happens rather than
 //! prevented here: an element that cannot acquire returns
-//! [`Error::PoolExhausted`](crate::error::Error::PoolExhausted), which the
-//! executor treats as a shed buffer rather than a fatal error. The budget makes
-//! the common case impossible; shedding keeps the pathological case alive.
+//! [`Error::PoolExhausted`], which the executor treats as a shed buffer rather
+//! than a fatal error. The budget makes the common case impossible; shedding
+//! keeps the pathological case alive.
 //!
 //! [`channel_capacity`]: crate::pipeline::ExecutorConfig::channel_capacity
 

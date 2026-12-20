@@ -103,9 +103,9 @@ impl ImageFrame {
 /// Resolve what an image encoder is being handed, from the buffer itself.
 ///
 /// Geometry travels in-band, so both the size and the pixel layout come from the
-/// same [`Metadata`] as the bytes and cannot disagree with them. A `hint` (from
-/// `with_color_type`) covers hand-built buffers that declare no pixel format; a
-/// buffer that *does* declare one always wins.
+/// same [`Metadata`](crate::metadata::Metadata) as the bytes and cannot disagree
+/// with them. A `hint` (from `with_color_type`) covers hand-built buffers that
+/// declare no pixel format; a buffer that *does* declare one always wins.
 ///
 /// Errors rather than falling back to a stale constructor value. That fallback
 /// is precisely what made a scaler upstream of an image encoder either throw

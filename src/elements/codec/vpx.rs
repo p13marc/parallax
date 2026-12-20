@@ -225,7 +225,8 @@ impl VpxDecoder {
 
     /// Hand libvpx our own frame buffers, once, before the first decode.
     ///
-    /// Only when the link negotiated [`MemoryType::External`] — supplying
+    /// Only when the link negotiated
+    /// [`MemoryType::External`](crate::memory::MemoryType::External) — supplying
     /// buffers costs a pool of at least sixteen full frames, which is pure
     /// overhead if the output is going to be copied into an arena slot anyway.
     ///

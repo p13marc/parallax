@@ -945,9 +945,9 @@ impl Shared {
     /// [`TIME_REPORT_PATIENCE`] cycles of audio; said once.
     ///
     /// Until a report comes, the clock this sink provides counts what it
-    /// has handed the graph instead ([`heard`]), so it runs; without one it
-    /// read zero for the whole run, and paced video waited on it with
-    /// nothing said (#612).
+    /// has handed the graph instead ([`frames_ahead_of`]), so it runs;
+    /// without one it read zero for the whole run, and paced video waited on
+    /// it with nothing said (#612).
     fn without_time_reports(&self) -> bool {
         if self.time_reported.load(Ordering::Acquire)
             || self.unreported_cycles.load(Ordering::Relaxed) < TIME_REPORT_PATIENCE
