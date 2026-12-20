@@ -359,7 +359,7 @@ mod tests {
 
     /// The caps say what the element takes and gives (#654): any input, and
     /// the output's sample format, with the channel count only when one is
-    /// set. They were `Caps::audio_raw_any()` on both pads, which is
+    /// set. They were `AudioFormat::default()` on both pads, which is
     /// Fixed(0 Hz, 0 channels, S16) whatever the output format.
     #[test]
     fn the_caps_state_the_output_format() {

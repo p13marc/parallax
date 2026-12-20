@@ -677,7 +677,7 @@ fn a_channel_conflict_no_converter_mixes_is_refused_at_prepare() {
 // ---------------------------------------------------------------------------
 
 /// An `audioconvert` placed by hand between an F32 source and an S16 device
-/// is all the link needs. It declared `Caps::audio_raw_any()`, which is
+/// is all the link needs. It declared `AudioFormat::default()`, which is
 /// Fixed(0 Hz, 0 channels, S16) whatever its output format, so both of its
 /// links conflicted and `prepare()` asked for the converter already there.
 #[test]

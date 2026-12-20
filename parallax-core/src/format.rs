@@ -2948,37 +2948,6 @@ impl Caps {
         }))
     }
 
-    /// Create caps for raw video with any dimensions but specific pixel format.
-    ///
-    /// This is useful for sinks that can display any resolution but require
-    /// a specific pixel format (e.g., RGBA for display).
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use parallax_core::format::{Caps, PixelFormat};
-    ///
-    /// let caps = Caps::video_raw_any_resolution(PixelFormat::Rgba);
-    /// assert!(!caps.is_any());
-    /// ```
-    pub fn video_raw_any_resolution(format: PixelFormat) -> Self {
-        // We use 0x0 dimensions to indicate "any resolution"
-        // The negotiation system will recognize this as a wildcard
-        Self::new(MediaFormat::VideoRaw(VideoFormat {
-            width: 0,
-            height: 0,
-            pixel_format: format,
-            ..Default::default()
-        }))
-    }
-
-    /// Create caps for any raw video format.
-    ///
-    /// This matches any raw video, regardless of dimensions or pixel format.
-    pub fn video_raw_any() -> Self {
-        Self::new(MediaFormat::VideoRaw(VideoFormat::default()))
-    }
-
     // ========================================================================
     // Convenience constructors for audio formats
     // ========================================================================
@@ -2999,20 +2968,6 @@ impl Caps {
             channels,
             sample_format: format,
         }))
-    }
-
-    /// Create caps for raw audio with any sample rate but specific format and channels.
-    pub fn audio_raw_any_rate(channels: u16, format: SampleFormat) -> Self {
-        Self::new(MediaFormat::AudioRaw(AudioFormat {
-            sample_rate: 0,
-            channels,
-            sample_format: format,
-        }))
-    }
-
-    /// Create caps for any raw audio format.
-    pub fn audio_raw_any() -> Self {
-        Self::new(MediaFormat::AudioRaw(AudioFormat::default()))
     }
 
     // ========================================================================
@@ -3908,6 +3863,54 @@ mod tests {
         for cap in elem_caps.capabilities() {
             assert_eq!(cap.memory.types, CapsValue::Fixed(MemoryType::Cpu));
         }
+    }
+
+    /// Zero is a value, not a wildcard (#737). A `Caps` of raw formats is
+    /// what a found stream is, so a zero-filled one (the four `Caps`
+    /// constructors named "any" built exactly these) conflicts with every
+    /// real stream. "Any" is said field by field in the `*FormatCaps`, and
+    /// these are the replacements the CHANGELOG names.
+    #[test]
+    fn zero_filled_caps_are_not_any_and_the_format_caps_are() {
+        let wrap = |format: FormatCaps| {
+            ElementMediaCaps::new([FormatMemoryCap::new(format, MemoryCaps::cpu_only())])
+        };
+
+        let stereo =
+            |rate| ElementMediaCaps::from_caps(&Caps::audio_raw(rate, 2, SampleFormat::F32Le));
+        let zero_audio = ElementMediaCaps::from_caps(&Caps::audio_raw(0, 0, SampleFormat::S16Le));
+        let zero_rate = ElementMediaCaps::from_caps(&Caps::audio_raw(0, 2, SampleFormat::F32Le));
+        assert!(!zero_audio.intersects(&stereo(48_000)));
+        assert!(!zero_rate.intersects(&stereo(48_000)));
+
+        let any_audio = wrap(AudioFormatCaps::any().into());
+        let any_rate = wrap(
+            AudioFormatCaps::any()
+                .with_channels(2)
+                .with_format(SampleFormat::F32Le)
+                .into(),
+        );
+        for rate in [44_100, 48_000] {
+            assert!(any_audio.intersects(&stereo(rate)), "{rate} Hz");
+            assert!(any_rate.intersects(&stereo(rate)), "{rate} Hz");
+        }
+        let mono = ElementMediaCaps::from_caps(&Caps::audio_raw(48_000, 1, SampleFormat::F32Le));
+        assert!(!any_rate.intersects(&mono), "the channel count still binds");
+
+        let hd = ElementMediaCaps::from_caps(&Caps::video_raw(1920, 1080, PixelFormat::Rgba));
+        let zero_size = ElementMediaCaps::from_caps(&Caps::video_raw(0, 0, PixelFormat::Rgba));
+        let zero_video =
+            ElementMediaCaps::from_caps(&Caps::new(MediaFormat::VideoRaw(VideoFormat::default())));
+        assert!(!zero_size.intersects(&hd));
+        assert!(!zero_video.intersects(&hd));
+
+        assert!(wrap(VideoFormatCaps::any().into()).intersects(&hd));
+        assert!(wrap(VideoFormatCaps::rgba().into()).intersects(&hd));
+        let i420 = ElementMediaCaps::from_caps(&Caps::video_raw(1920, 1080, PixelFormat::I420));
+        assert!(
+            !wrap(VideoFormatCaps::rgba().into()).intersects(&i420),
+            "the pixel format still binds"
+        );
     }
 
     #[test]

@@ -289,6 +289,23 @@ sources, `RtReport` has a new public field, `paused` (the pause gate):
 code that builds one field by field must set it, or end with
 `..RtReport::detached()`.
 
+### Removed: the `Caps` constructors named "any" that declared zeros (#737)
+
+`Caps::video_raw_any_resolution`, `Caps::video_raw_any`,
+`Caps::audio_raw_any_rate` and `Caps::audio_raw_any` (in
+`parallax-pipeline-core`, re-exported as `parallax::format::Caps`) did not
+say "any". A `Caps` lists concrete formats, so they built 0x0 video at
+30 fps and 0 Hz audio (of 0 channels too, for `audio_raw_any`), and
+nothing reads a zero as a wildcard: an element that declared one
+negotiated fixed zeros, which conflict with every real stream. #654 was this bug in `AudioConvertElement`, and since
+its fix nothing in the tree called them. **Breaking:** say "any" field by
+field in the format caps, inside `ElementMediaCaps`:
+`AudioFormatCaps::any()` for any raw audio,
+`AudioFormatCaps::any().with_channels(n).with_format(f)` for any rate,
+`VideoFormatCaps::any()` for any raw video, and `VideoFormatCaps::rgba()`,
+`yuv420()` or `..VideoFormatCaps::any()` with a fixed `pixel_format` for
+any size in one pixel format.
+
 ### Fixed: a sink parked on an idle channel holds for a pause (#615)
 
 A sink task saw the pause gate only at the top of its loop, so one parked
