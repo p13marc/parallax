@@ -1072,6 +1072,7 @@ fn xs_duration(nanos: i64) -> String {
 
 /// DASH sink statistics.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DashStats {
     /// Total segments written.
     pub total_segments: u64,

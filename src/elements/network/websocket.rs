@@ -454,6 +454,7 @@ impl Drop for WebSocketSink {
 
 /// Statistics for WebSocket elements.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct WebSocketStats {
     /// Total bytes transferred.
     pub bytes_transferred: u64,

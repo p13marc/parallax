@@ -125,6 +125,7 @@ pub struct RtpSrc {
 
 /// Statistics for RtpSrc.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RtpSrcStats {
     /// Total packets received.
     pub packets_received: u64,
@@ -365,6 +366,7 @@ pub struct RtpSink {
 
 /// Statistics for RtpSink.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RtpSinkStats {
     /// Total packets sent.
     pub packets_sent: u64,

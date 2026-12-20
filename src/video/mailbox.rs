@@ -164,6 +164,7 @@ impl Default for FrameAcceptance {
 
 /// Counters a host can show and the sink turns into QoS.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameStats {
     /// Frames waiting to be shown.
     pub queued: usize,

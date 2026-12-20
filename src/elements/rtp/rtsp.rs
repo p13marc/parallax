@@ -729,6 +729,7 @@ impl RtspFrame {
 
 /// Statistics for an RTSP source.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RtspStats {
     /// Total video frames received.
     pub video_frames: u64,

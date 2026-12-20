@@ -894,6 +894,7 @@ struct RtNodes {
 /// What the data thread tells the run, and asks of it (#480). The thread is
 /// not a task: it has no guard on the run's outcome, so the executor hands
 /// it these.
+#[non_exhaustive]
 pub struct RtReport {
     /// An element failed: the run ends with this error, attributed to the
     /// element by name.
@@ -927,6 +928,9 @@ pub struct RtReport {
 impl RtReport {
     /// A report that goes nowhere: for a data thread run outside an
     /// executor, where a failure is only the thread's own result.
+    ///
+    /// The struct is `#[non_exhaustive]`, so code outside this crate builds
+    /// one here and then assigns the fields it needs (#648).
     pub fn detached() -> Self {
         Self {
             fail: Box::new(|_, _| {}),

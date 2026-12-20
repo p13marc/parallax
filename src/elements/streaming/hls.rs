@@ -634,6 +634,7 @@ struct Listed {
 
 /// HLS sink statistics.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HlsStats {
     /// Total segments written.
     pub total_segments: u64,

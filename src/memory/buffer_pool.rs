@@ -107,6 +107,7 @@ pub trait BufferPool: Send + Sync {
 
 /// Statistics about pool usage.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct PoolStats {
     /// Total buffers in the pool.
     pub capacity: usize,

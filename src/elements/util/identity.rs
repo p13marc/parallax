@@ -123,6 +123,7 @@ impl Transform for Identity {
 
 /// Statistics for Identity element.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct IdentityStats {
     /// Number of buffers processed.
     pub buffer_count: u64,

@@ -483,6 +483,7 @@ struct Counters {
 
 /// What a server has seen, so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct HttpServerStats {
     /// Connections accepted.
     pub connections: u64,

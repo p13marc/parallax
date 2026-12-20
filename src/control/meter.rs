@@ -336,6 +336,7 @@ fn percentile(counts: &[u64; BUCKETS], total: u64, fraction: f64) -> u64 {
 /// answers "how fast right now", a distribution answers "what does the tail
 /// look like", and a tail needs history.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EncodeLatency {
     /// Observations recorded.
     pub count: u64,

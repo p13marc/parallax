@@ -270,6 +270,7 @@ impl StreamOutput {
 
 /// Statistics for StreamIdDemux.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct StreamIdDemuxStats {
     /// Number of unique streams.
     pub stream_count: usize,

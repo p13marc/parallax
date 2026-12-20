@@ -275,6 +275,7 @@ impl ConcatStream {
 
 /// Statistics about concat operation.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ConcatStats {
     /// Total number of streams.
     pub stream_count: usize,

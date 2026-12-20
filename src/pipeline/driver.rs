@@ -130,6 +130,7 @@ impl DriverConfig {
 
 /// Statistics about driver timing.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct DriverStats {
     /// Total number of cycles completed.
     pub cycles: u64,

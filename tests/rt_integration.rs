@@ -1829,15 +1829,14 @@ fn test_an_abort_seen_between_its_flags_and_the_thread_stop_is_an_abort() {
     let stop = Arc::new(AtomicBool::new(false));
     let cut = Arc::new(AtomicBool::new(false));
     let outcome = Arc::new(Mutex::new(None::<EndReason>));
-    let report = RtReport {
-        outcome: {
-            let outcome = outcome.clone();
-            Box::new(move || outcome.lock().unwrap().clone())
-        },
-        stop: stop.clone(),
-        cut: cut.clone(),
-        ..RtReport::detached()
+    // `RtReport` is `#[non_exhaustive]` (#648): built from `detached()`.
+    let mut report = RtReport::detached();
+    report.outcome = {
+        let outcome = outcome.clone();
+        Box::new(move || outcome.lock().unwrap().clone())
     };
+    report.stop = stop.clone();
+    report.cut = cut.clone();
     let driver = ManualDriver::new(DriverConfig::default()).unwrap();
     let handle = spawn_data_thread(
         "test-abort-window".to_string(),

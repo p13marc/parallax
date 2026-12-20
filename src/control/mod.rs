@@ -582,6 +582,7 @@ impl EncoderStatsHandle {
 /// Not `Eq`: the rates are `f64`, and asking whether two snapshots taken at
 /// different instants are *equal* was never a meaningful question anyway.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct EncoderStats {
     /// Frames the encoder emitted a bitstream for.
     pub frames_encoded: u64,

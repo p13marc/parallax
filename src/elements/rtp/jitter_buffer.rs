@@ -246,6 +246,7 @@ enum RunFit {
 
 /// Statistics for the jitter buffer.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct JitterBufferStats {
     /// Total packets received.
     pub packets_received: u64,

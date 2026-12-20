@@ -235,6 +235,7 @@ impl Transform for Throttle {
 
 /// Statistics for Throttle element.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ThrottleStats {
     /// Buffers that passed through.
     pub passed: u64,

@@ -322,6 +322,7 @@ impl Sink for UdpMulticastSink {
 
 /// Statistics for multicast elements.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct UdpMulticastStats {
     /// Total bytes transferred.
     pub bytes_transferred: u64,

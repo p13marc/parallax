@@ -107,6 +107,7 @@ where
 
 /// Statistics for Filter elements.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct FilterStats {
     /// Buffers that passed the filter.
     pub passed: u64,

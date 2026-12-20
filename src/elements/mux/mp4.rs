@@ -268,6 +268,7 @@ impl Mp4AudioTrackConfig {
 
 /// Statistics for the MP4 muxer.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Mp4MuxStats {
     /// Total samples written.
     pub samples_written: u64,

@@ -240,6 +240,7 @@ impl SelectorInput {
 
 /// Statistics for InputSelector.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct InputSelectorStats {
     /// Number of inputs.
     pub input_count: usize,
@@ -472,6 +473,7 @@ impl SelectorOutput {
 
 /// Statistics for OutputSelector.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct OutputSelectorStats {
     /// Number of outputs.
     pub output_count: usize,

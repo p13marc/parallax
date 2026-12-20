@@ -398,6 +398,7 @@ pub enum TimestampDebugLevel {
 
 /// Statistics collected by TimestampDebug.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TimestampDebugStats {
     /// Number of buffers processed
     pub buffer_count: u64,

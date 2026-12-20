@@ -910,6 +910,7 @@ impl MuxerSyncState {
 
 /// Statistics about the muxer sync state.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MuxerSyncStats {
     /// Total number of pads.
     pub total_pads: usize,

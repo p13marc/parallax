@@ -832,6 +832,7 @@ pub struct Mp4Sample<U> {
 
 /// Statistics for the MP4 demuxer.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Mp4DemuxStats {
     /// Total samples read.
     pub samples_read: u64,

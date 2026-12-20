@@ -1679,6 +1679,7 @@ impl Transform for RtpAv1Pay {
 
 /// Statistics for depacketizers.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct DepayStats {
     /// RTP packets received.
     pub packets_in: u64,
@@ -1696,6 +1697,7 @@ pub struct DepayStats {
 
 /// Statistics for packetizers.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct PayStats {
     /// Frames received.
     pub frames_in: u64,

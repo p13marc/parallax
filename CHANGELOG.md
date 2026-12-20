@@ -286,8 +286,8 @@ and its last buffers wait for the resume. A source on the RT thread now
 makes nothing while paused, as a source in a task does not; left running,
 it filled the held bridge and then dropped a buffer a cycle. For the
 sources, `RtReport` has a new public field, `paused` (the pause gate):
-code that builds one field by field must set it, or end with
-`..RtReport::detached()`.
+code that builds one starts from `RtReport::detached()` and assigns the
+fields it needs (#648).
 
 ### Removed: the `Caps` constructors named "any" that declared zeros (#737)
 
@@ -389,8 +389,8 @@ pad's next unit is flagged discontinuous, so the decoder takes up the
 stream at the next keyframe.
 
 **Breaking:** `FMp4DemuxStats` (`parallax-pipeline-media`, re-exported by the
-engine) has a new public field, `dropped_fragments`. A struct literal must
-name it, or end in `..Default::default()`.
+engine) has a new public field, `dropped_fragments`. The struct is
+`#[non_exhaustive]` now (#648): build one from `default()`.
 
 ### Fixed: a planned `audioconvert` never mixes on a guessed channel count (#742, #778)
 
@@ -570,8 +570,8 @@ Frames dropped for want of a report are counted in the new
 shed for a full output arena. A count that keeps rising means a stream's
 RTCP never arrives, which `RtspUnknownRtcpSsrc::Drop` can cause.
 
-**Breaking:** `RtspStats` has a new public field, `frames_unanchored`. A
-struct literal must name it, or end in `..Default::default()`.
+**Breaking:** `RtspStats` has a new public field, `frames_unanchored`. The
+struct is `#[non_exhaustive]` now (#648): build one from `default()`.
 
 ### Fixed: a stalled V4L2 camera no longer blocks `stop()`, and camera sources count their drops where a running pipeline can read them (#711, #712, #713, #783)
 
@@ -1210,6 +1210,52 @@ until its next scheduled keyframe, which by default never comes. Packets a
 failed drain left behind are forgotten too, rather than handed out after
 the seek with times from before it.
 
+### Changed: a stats or report struct gains a field without a break (#648)
+
+A new counter on a public statistics struct was a breaking change: a
+struct literal or a pattern naming every field outside the crate had to
+name it too, and this release alone added fields to five of them. Every
+public `*Stats` struct, and `RtReport`, `ArenaMetrics` and
+`EncodeLatency`, is now `#[non_exhaustive]`, so the next field is an
+addition.
+
+**Breaking:** outside the crate that defines them, these structs can no
+longer be built with a struct literal, `..Default::default()` and
+`..RtReport::detached()` included, nor matched by a pattern without `..`.
+Reading and assigning their public fields works as before. To build one,
+start from `default()` where the struct derives `Default` and assign the
+fields; start an `RtReport` from `RtReport::detached()`. A struct
+without `Default` is built only inside its crate, by the element, handle
+or arena that returns it. The types:
+
+- `control`: `EncoderStats`, `EncodeLatency`.
+- `element::muxer`: `MuxerSyncStats`.
+- `memory`: `ArenaMetrics`, `PoolStats`.
+- `pipeline`: `DriverStats`, `ElementStats`, `PipelineStats`, `RtReport`.
+- `server`: `HttpServerStats`.
+- `video`: `FrameStats`.
+- `elements::app`: `AppSinkStats`, `AppSrcStats`.
+- `elements::demux`: `StreamIdDemuxStats`.
+- `elements::flow`: `ConcatStats`, `FunnelStats`, `InputSelectorStats`,
+  `OutputSelectorStats`, `Queue2Stats`, `ValveStats`.
+- `elements::mux`: `Mp4MuxStats`.
+- `elements::network`: `HttpSinkStats`, `UdpMulticastStats`,
+  `WebSocketStats`, `ZenohStats`.
+- `elements::rtp`: `DepayStats`, `JitterBufferStats`, `PayStats`,
+  `ReceptionStats`, `RtcpStats`, `RtpSinkStats`, `RtpSrcStats`,
+  `RtspStats`, `SenderStats`.
+- `elements::streaming`: `DashStats`, `HlsStats`.
+- `elements::timing`: `DelayStats`, `ThrottleStats`.
+- `elements::transform`: `BatchStats`, `BufferConcatStats`,
+  `BufferJoinStats`, `BufferPadStats`, `BufferSplitStats`,
+  `BufferTrimStats`, `DuplicateFilterStats`, `FilterStats`,
+  `RangeFilterStats`, `RegexFilterStats`, `TimestampDebugStats`,
+  `UnbatchStats`.
+- `elements::util`: `IdentityStats`.
+- `parallax-pipeline-media` (re-exported by `elements::demux` and
+  `elements::mux`): `fmp4::FMp4DemuxStats`, `fmp4_mux::FMp4MuxStats`,
+  `mp4::Mp4DemuxStats`, `ts::TsDemuxStats`, `ts_mux::TsMuxStats`.
+
 ### Fixed: `JpegDecoder` labels a grayscale or CMYK picture by what it wrote (#566)
 
 zune-jpeg writes RGB unless told otherwise, but the label came from the
@@ -1511,7 +1557,8 @@ and is gone (#762). A timeout too long for a `timespec`, such as
 not-RTP warning's rate and the number in it were off. Those losses have a
 counter of their own, `RtpSrcStats::packets_no_slot`, and `RtpSrc` now warns
 of a datagram that is not RTP as `AsyncRtpSrc` does. **Break**:
-`RtpSrcStats` has a new public field, which a struct literal must name.
+`RtpSrcStats` has a new public field. The struct is `#[non_exhaustive]`
+now (#648): build one from `default()`.
 
 ### Fixed: an idle network source can be stopped (#572)
 

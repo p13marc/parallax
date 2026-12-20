@@ -389,6 +389,7 @@ impl AppSrcHandle {
 
 /// Statistics about AppSrc operation.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct AppSrcStats {
     /// Number of buffers currently queued.
     pub queued_buffers: usize,

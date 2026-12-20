@@ -339,6 +339,7 @@ impl TsMuxConfig {
 
 /// Statistics for the TS muxer.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TsMuxStats {
     /// Total TS packets written.
     pub packets_written: u64,

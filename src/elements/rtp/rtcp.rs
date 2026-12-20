@@ -59,6 +59,7 @@ const MIN_RTCP_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Statistics for a single RTP source being received.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ReceptionStats {
     /// SSRC of the source being tracked.
     pub ssrc: u32,
@@ -201,6 +202,7 @@ impl ReceptionStats {
 
 /// Statistics for an RTP sender.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct SenderStats {
     /// SSRC of this sender.
     pub ssrc: u32,
@@ -301,6 +303,7 @@ pub struct RtcpHandler {
 
 /// RTCP handler statistics.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RtcpStats {
     /// Sender reports sent.
     pub sr_sent: u64,

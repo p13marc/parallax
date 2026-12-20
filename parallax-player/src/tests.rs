@@ -1955,15 +1955,15 @@ fn an_error_waits_to_be_read_and_a_warning_does_not() {
 /// format string.
 #[test]
 fn the_summary_line_is_the_shape_the_matrix_runner_parses() {
-    let stats = parallax::video::FrameStats {
-        queued: 2,
-        presented: 20,
-        dropped_late: 3,
-        dropped_full: 4,
-        dropped_stale: 5,
-        clipped: 6,
-        worst_late_ns: 7,
-    };
+    // `FrameStats` is `#[non_exhaustive]` (#648): built from its default.
+    let mut stats = parallax::video::FrameStats::default();
+    stats.queued = 2;
+    stats.presented = 20;
+    stats.dropped_late = 3;
+    stats.dropped_full = 4;
+    stats.dropped_stale = 5;
+    stats.clipped = 6;
+    stats.worst_late_ns = 7;
     let line = stats_line(ClockTime::from_nanos(1_900_000_000), 1, &stats);
     assert_eq!(
         line,

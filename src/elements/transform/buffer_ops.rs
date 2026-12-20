@@ -111,6 +111,7 @@ impl Transform for BufferTrim {
 
 /// Statistics for BufferTrim.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct BufferTrimStats {
     /// Total buffers processed.
     pub buffer_count: u64,
@@ -378,6 +379,7 @@ impl Transform for BufferPad {
 
 /// Statistics for BufferPad.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct BufferPadStats {
     /// Total buffers processed.
     pub buffer_count: u64,

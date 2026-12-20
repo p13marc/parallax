@@ -477,6 +477,7 @@ struct Staged {
 
 /// Counters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FMp4DemuxStats {
     /// Init segments read.
     pub init_segments: u64,

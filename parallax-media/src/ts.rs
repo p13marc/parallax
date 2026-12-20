@@ -612,6 +612,7 @@ pub struct TsElementaryStream {
 
 /// Statistics for the TS demuxer.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TsDemuxStats {
     /// Total TS packets processed.
     pub packets_processed: u64,

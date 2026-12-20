@@ -252,6 +252,7 @@ impl Drop for FunnelInput {
 
 /// Statistics about funnel operation.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct FunnelStats {
     /// Total number of inputs created.
     pub input_count: usize,

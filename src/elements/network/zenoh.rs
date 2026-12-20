@@ -2677,6 +2677,7 @@ impl ZenohQuerier {
 
 /// Statistics for Zenoh elements.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct ZenohStats {
     /// Total bytes transferred.
     pub bytes_transferred: u64,

@@ -185,6 +185,7 @@ impl ValveControl {
 
 /// Statistics about valve operation.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ValveStats {
     /// Whether the valve is currently open.
     pub is_open: bool,

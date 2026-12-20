@@ -884,6 +884,7 @@ impl AsyncSink for HttpSink {
 
 /// Statistics for HTTP sink.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct HttpSinkStats {
     /// Total bytes written.
     pub bytes_written: u64,

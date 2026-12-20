@@ -583,6 +583,7 @@ pub fn init_tracers_from_env() -> TracerRegistry {
 
 /// Snapshot of pipeline statistics at a point in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PipelineStats {
     /// Current pipeline state.
     pub state: crate::pipeline::PipelineState,
@@ -606,6 +607,7 @@ impl std::fmt::Display for PipelineStats {
 
 /// Statistics for a single element.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ElementStats {
     /// Element name.
     pub name: String,

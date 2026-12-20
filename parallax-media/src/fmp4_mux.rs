@@ -312,6 +312,7 @@ fn nanos(ticks: u64, timescale: u32) -> u64 {
 
 /// Counters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FMp4MuxStats {
     /// Fragments written.
     pub fragments: u64,
