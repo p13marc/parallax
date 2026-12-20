@@ -881,6 +881,17 @@ const RT_TAIL: Duration = Duration::from_secs(5);
 
 impl PipelineHandle {
     /// Wait for the pipeline to complete.
+    ///
+    /// A paused run whose RT thread still has work left, for a sink on it
+    /// that holds for the pause, does not complete on its own. The thread
+    /// is given a bounded time to finish what the tasks left it, but paused
+    /// time does not count against it, so the thread is not stopped while
+    /// the run stays paused. `wait` then returns only once the run is
+    /// stopped through a [`Stopper`] taken beforehand
+    /// ([`stopper`](Self::stopper)), which resumes it, or fails.
+    /// [`resume`](Self::resume) is out of reach once `wait` has the handle:
+    /// to let such a run end with its stream, resume it before calling
+    /// `wait`.
     pub async fn wait(mut self) -> Result<()> {
         let mut first_error = None;
 
@@ -1280,13 +1291,13 @@ impl PipelineHandle {
     /// Watch the bus for [`MessageKind::SeekDone`](crate::pipeline::bus::MessageKind::SeekDone) to learn when the flush
     /// sequence has run.
     ///
-    /// **While paused**, a seek lands without a resume: the sinks discard
-    /// what they hold until its flush arrives, so that an element parked on
-    /// a full link can read the seek (#531). If no flush comes back,
-    /// because an element on the way refuses the seek or passes it on as
-    /// one that does not flush, what the sinks discarded before that element
-    /// answered is gone. That is at most the backlog in the links in front
-    /// of it, and playback resumes that much further on.
+    /// **While paused**, a seek lands without a resume: an element waiting
+    /// for room on a full link reads the seek while it waits (#606), and
+    /// once an element has answered it with a flush, the sinks discard what
+    /// reaches them until that flush arrives (#531) — it was sent ahead of
+    /// the flush, which would discard it anyway. A seek that is refused, or
+    /// passed on as one that does not flush, discards nothing: playback
+    /// resumes where it paused.
     pub async fn seek(&self, seek: SeekEvent) -> bool {
         self.dispatch_seek(seek)
     }
@@ -1428,15 +1439,16 @@ impl PipelineHandle {
     /// within a period instead of draining seconds of queued stream) and
     /// holds its first fresh buffer for resume — pause is not flush. It
     /// drops only what a flushing seek has made stale, or is about to:
-    /// while a flushing seek is on its way back to it (#531), what reaches
-    /// it is from before the seek, so it is discarded rather than held, and
-    /// if a node upstream refuses that seek, the discarded backlog (no more
-    /// than the links in front of that node hold) is lost (#606). A sink
-    /// fed by an RT thread holds too, and what it holds waits in the bridge
-    /// in front of it, where nothing is dropped (a bridge carries no seek);
-    /// a source on an RT thread makes nothing until resumed. Transforms are
-    /// deliberately not gated: they park on backpressure, and staying live
-    /// is what lets a flushing seek propagate while paused. Posts
+    /// once a node upstream has answered a seek with a flush that is on its
+    /// way to the sink (#531), what reaches the sink before it was sent
+    /// ahead of it, so it is discarded rather than held. A seek still on its
+    /// way up discards nothing, and nothing is lost if it is refused (#606).
+    /// A sink fed by an RT thread holds too, and what it holds waits in the
+    /// bridge in front of it, where nothing is dropped (a bridge carries no
+    /// seek); a source on an RT thread makes nothing until resumed.
+    /// Transforms are deliberately not gated: they park on backpressure,
+    /// reading the seeks that come up to them while they wait, and staying
+    /// live is what lets a flushing seek propagate while paused. Posts
     /// `StateChanged{Running → Idle}` on the bus.
     ///
     /// A sink scheduled on an RT thread holds as well (#722): it is told
@@ -2249,8 +2261,8 @@ impl Executor {
     /// Materialize one link into a channel pair + optional flow monitor.
     ///
     /// `DropOldest` links get the leaky (evicting) channel; everything else
-    /// uses tokio mpsc. This pairing is what `send_buffer`'s dispatch relies
-    /// on.
+    /// uses tokio mpsc. This pairing is what `OutputBranch::offer`'s
+    /// dispatch relies on.
     fn make_link_channel(
         &self,
         link: &crate::pipeline::Link,

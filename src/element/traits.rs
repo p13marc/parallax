@@ -1822,6 +1822,11 @@ pub trait AsyncElementDyn {
     /// have no way to ask, and each further input was spent on fetching one
     /// waiting buffer — the input itself was never transformed.
     ///
+    /// An upstream event may be offered between them (#606), the caller
+    /// waiting for room downstream: if the element answers it with a flush,
+    /// the caller takes the rest and drops them; otherwise it goes on taking
+    /// them as before, so they are left as they are.
+    ///
     /// An element that makes one buffer per call keeps the default.
     fn take_pending(&mut self) -> Option<Buffer> {
         None

@@ -3,17 +3,24 @@
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
-/// Deliver one routed demuxer buffer to its pad's links — and only those.
+/// Route one demuxer buffer to its pad's links — and only those: the send
+/// that takes it there, for the task to run (it reads its inbox while that
+/// waits, #606), and the segment the pad anchored on, when this buffer is
+/// the pad's first since the node (re)anchored.
 ///
 /// This is the #76 fix: buffers used to be broadcast to *every* pad, so a
 /// two-branch A/V demuxer sent audio down the video branch and vice versa.
-/// A buffer routed to a pad with no links is dropped (rate-limited warn).
-pub(super) async fn route_demux_buffer(
+/// A buffer routed to a pad with no links is dropped (rate-limited warn),
+/// and there is no send. A send that finds every receiver gone is the
+/// #191 signal: the source task has always stopped on all-receivers-gone,
+/// and demuxer nodes used to discard it and read the whole file into
+/// closed channels.
+pub(super) fn route_demux_buffer<'a>(
     name: &str,
     pad: &str,
     buffer: Buffer,
     epoch: u64,
-    outputs_by_pad: &HashMap<String, Vec<OutputBranch>>,
+    outputs_by_pad: &'a HashMap<String, Vec<OutputBranch>>,
     tracers: &TracerRegistry,
     unrouted: &mut u64,
     segment_pads: &mut HashSet<String>,
@@ -22,26 +29,28 @@ pub(super) async fn route_demux_buffer(
     stream_origin: Option<i64>,
     src_pad: &crate::pipeline::probe::PadRef,
     probes: &ProbeRegistry,
-) -> (Option<SegmentEvent>, bool) {
+) -> (Option<Sending<'a>>, Option<SegmentEvent>) {
     let mut anchored = None;
-    // #191: whether the routed pad still has a live receiver. The source
-    // task has always stopped on all-receivers-gone; demuxer nodes used to
-    // discard this and read the whole file into closed channels.
-    let mut connected = true;
+    let mut sending = None;
     match outputs_by_pad.get(pad) {
         Some(branches) => {
             // Lazy initial segment, anchored once for the whole node and
             // emitted to each pad as it first produces (#165, #265). Pads
             // used to anchor independently, which erased the offset between
             // the streams — see `anchor_segment_for`.
+            let mut segment = None;
             if segment_pads.insert(pad.to_string()) {
                 let seg = node_origin
                     .get_or_insert_with(|| anchor_segment_for(&buffer, reanchor, stream_origin))
                     .clone();
-                emit_event(branches, src_pad, probes, Event::Segment(seg.clone())).await;
+                segment = src_probed(src_pad, probes, Event::Segment(seg.clone()));
                 anchored = Some(seg);
             }
-            connected = broadcast(branches, buffer, epoch, tracers).await;
+            let send = Sending::new(branches, Outbound::Buffer(buffer, epoch));
+            sending = Some(match segment {
+                Some(segment) => send.preceded_by(segment),
+                None => send,
+            });
         }
         None => {
             tracers.notify_drop(name);
@@ -54,11 +63,15 @@ pub(super) async fn route_demux_buffer(
             }
         }
     }
-    (anchored, connected)
+    (sending, anchored)
 }
 
-/// Emit a downstream event a demuxer staged for itself (`with_loop`'s silent
-/// rewind, #265) on every pad, before the buffers of the call that staged it.
+/// A downstream event a demuxer staged for itself (`with_loop`'s silent
+/// rewind, #265), made ready to go on every pad, before the buffers of the
+/// call that staged it: `None` when a src-pad probe drops it. The task sends
+/// it to every pad at once, for the reason `broadcast_control` fans out that
+/// way: a pad whose link is full must not hold up the pad next to it — the
+/// one that would drain it.
 ///
 /// A Time `Segment` is completed here rather than by the element: the running
 /// time already consumed under the outgoing segment lives in the node's
@@ -66,14 +79,14 @@ pub(super) async fn route_demux_buffer(
 /// monotonic across the rewind. A demuxer stages `base = 0` and gets the
 /// accumulated base filled in — the same rule a non-flushing seek's successor
 /// segment follows.
-pub(super) async fn emit_staged_downstream(
+pub(super) fn staged_downstream(
     event: Event,
     outputs_by_pad: &HashMap<String, Vec<OutputBranch>>,
     src_pad: &crate::pipeline::probe::PadRef,
     probes: &ProbeRegistry,
     tracker: &mut SegmentTracker,
     segment_pads: &mut HashSet<String>,
-) {
+) -> Option<Event> {
     let event = match event {
         Event::Segment(mut seg) if seg.format == crate::event::SegmentFormat::Time => {
             if seg.base == 0 {
@@ -86,28 +99,17 @@ pub(super) async fn emit_staged_downstream(
     // The src-pad probe sees it once, not once per pad — it is one event —
     // and before the bookkeeping, so a probe that drops it does not leave
     // the tracker believing a segment went out that never did.
-    match probes.invoke_event(src_pad, &event, true) {
-        ProbeReturn::Drop | ProbeReturn::Handled => return,
-        _ => {}
-    }
+    let event = src_probed(src_pad, probes, event)?;
     if let Event::Segment(seg) = &event {
         tracker.installed(seg);
         // The segment covers every pad, so no pad may re-anchor on its own
         // afterwards.
         segment_pads.extend(outputs_by_pad.keys().cloned());
     }
-    // Every pad at once, for the reason `broadcast_control` fans out that
-    // way: a pad whose link is full must not hold up the pad next to it —
-    // the one that would drain it.
-    futures::future::join_all(
-        outputs_by_pad
-            .values()
-            .map(|branches| broadcast_event(branches, &event)),
-    )
-    .await;
+    Some(event)
 }
 
-/// [`emit_staged_downstream`] for a **fed** demuxer (#343).
+/// [`staged_downstream`] for a **fed** demuxer (#343).
 ///
 /// A fed demuxer stages a segment when its input's timeline breaks under it —
 /// an HLS discontinuity, a spliced file, a clock that jumps. It is the same
@@ -119,10 +121,11 @@ pub(super) async fn emit_staged_downstream(
 /// - `tracker_needs_install`, which says the next pad to anchor should install
 ///   the node's tracker segment. The staged segment just did, for every pad.
 ///
-/// Called after `process_demux` and **before that call's buffers are routed**,
-/// which is the contract the element orders its output around.
+/// Called after `process_demux`, and what it returns is sent **before that
+/// call's buffers are routed**, which is the contract the element orders its
+/// output around.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn emit_staged_downstream_fed(
+pub(super) fn staged_downstream_fed(
     mut element: &mut DynAsyncElement<'static>,
     outputs_by_pad: &HashMap<String, Vec<OutputBranch>>,
     src_pad: &crate::pipeline::probe::PadRef,
@@ -132,10 +135,8 @@ pub(super) async fn emit_staged_downstream_fed(
     pad_reanchor: Option<&PadReanchor>,
     tracker_needs_install: &mut bool,
     stream_mapped: bool,
-) {
-    let Some(event) = element.take_downstream_event() else {
-        return;
-    };
+) -> Option<Event> {
+    let event = element.take_downstream_event()?;
     let event = match event {
         Event::Segment(seg) if seg.format == crate::event::SegmentFormat::Time => {
             *tracker_needs_install = false;
@@ -153,7 +154,7 @@ pub(super) async fn emit_staged_downstream_fed(
         }
         other => other,
     };
-    emit_staged_downstream(
+    staged_downstream(
         event,
         outputs_by_pad,
         src_pad,
@@ -161,7 +162,6 @@ pub(super) async fn emit_staged_downstream_fed(
         tracker,
         segment_pads,
     )
-    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,7 +175,7 @@ pub(super) fn spawn_demuxer_task(
     probe_registry: ProbeRegistry,
     tracers: TracerRegistry,
     stop: Arc<AtomicBool>,
-    mut upstream: Option<UpstreamHop>,
+    upstream: Option<UpstreamHop>,
     own_epoch: Arc<AtomicU64>,
     pause_rx: watch::Receiver<bool>,
     bus: BusHandle,
@@ -246,27 +246,66 @@ pub(super) fn spawn_demuxer_task(
             // epoch of the input they came from.
             let mut in_epoch: u64 = 0;
             let (mut up_rx, up_parents, up_marker) = match upstream {
-                Some(hop) => (Some(hop.rx), hop.parents, hop.marker),
-                None => (None, Vec::new(), None),
+                Some(hop) => (Inbox::new(Some(hop.rx)), hop.parents, hop.marker),
+                None => (Inbox::default(), Vec::new(), None),
             };
             // #391: what reopened a stream that had ended, to go round again.
             let mut replay: Option<Message> = None;
+            // Send through `Sending`, reading the inbox while it waits for
+            // room, and handle what comes up it as the loop below does
+            // (#606): a seek reaches this task, and goes on, however full
+            // its pads' links are. What this demuxer made before a flushing
+            // seek it handles meanwhile (`$made`: the epoch it was made in)
+            // is dropped. A queued seek stays in the inbox until the loop
+            // head, behind everything the input in hand made. Evaluates to
+            // whether anything still listens.
+            macro_rules! send_through {
+                ($sending:expr, $made:expr) => {{
+                    let mut sending = $sending;
+                    loop {
+                        match sending.step(&mut up_rx, &tracers).await {
+                            Step::Done(connected) => break connected,
+                            Step::Upstream(event) => {
+                                let _ = handle_upstream_hop(
+                                    &name,
+                                    &mut element,
+                                    &event,
+                                    &all_branches,
+                                    &src_pad,
+                                    &probe_registry,
+                                    &own_epoch,
+                                    &bus,
+                                    &up_parents,
+                                    up_marker.as_ref(),
+                                    &mut last_seek_epoch,
+                                    warn_unhandled_seek,
+                                    &mut pending_translation,
+                                    Some(&mut segment_tracker),
+                                    Some(&mut up_rx),
+                                    &tracers,
+                                )
+                                .await;
+                                if own_epoch.load(Ordering::Acquire) > $made {
+                                    sending.superseded();
+                                }
+                            }
+                        }
+                    }
+                }};
+            }
             loop {
                 // Upstream events from downstream take priority (#163):
                 // handle or forward them between data messages.
                 let data = if let Some(msg) = replay.take() {
                     Some(msg)
-                } else if up_rx.is_some() {
+                } else if up_rx.is_open() {
                     // `biased` polls the inbox first so control outruns queued
                     // data; both receives are cancel-safe, so the losing
                     // branch simply resumes next iteration.
-                    let incoming = {
-                        let rx_up = up_rx.as_mut().expect("checked above");
-                        tokio::select! {
-                            biased;
-                            ev = rx_up.recv() => Incoming::Upstream(ev),
-                            msg = rx.recv() => Incoming::Data(msg),
-                        }
+                    let incoming = tokio::select! {
+                        biased;
+                        ev = up_rx.recv() => Incoming::Upstream(ev),
+                        msg = rx.recv() => Incoming::Data(msg),
                     };
                     match incoming {
                         Incoming::Upstream(Some(event)) => {
@@ -285,15 +324,14 @@ pub(super) fn spawn_demuxer_task(
                                 warn_unhandled_seek,
                                 &mut pending_translation,
                                 Some(&mut segment_tracker),
+                                Some(&mut up_rx),
+                                &tracers,
                             )
                             .await;
                             continue;
                         }
-                        Incoming::Upstream(None) => {
-                            // Inbox closed (handle dropped): stop selecting.
-                            up_rx = None;
-                            continue;
-                        }
+                        // Inbox closed (handle dropped): no longer selected.
+                        Incoming::Upstream(None) => continue,
                         Incoming::Data(msg) => msg,
                     }
                 } else {
@@ -387,7 +425,7 @@ pub(super) fn spawn_demuxer_task(
                         // staged the segment that re-anchors its pads on the
                         // new timeline. Ahead of this call's buffers — they
                         // are the new timeline's first.
-                        emit_staged_downstream_fed(
+                        if let Some(event) = staged_downstream_fed(
                             &mut element,
                             &outputs_by_pad,
                             &src_pad,
@@ -397,8 +435,12 @@ pub(super) fn spawn_demuxer_task(
                             pad_reanchor.as_ref(),
                             &mut tracker_needs_install,
                             stream_origin.is_some(),
-                        )
-                        .await;
+                        ) {
+                            send_through!(
+                                Sending::new(&all_branches, Outbound::Event(event)),
+                                in_epoch
+                            );
+                        }
 
                         match result {
                             Ok(DemuxResult::Routed(routed)) => {
@@ -408,7 +450,7 @@ pub(super) fn spawn_demuxer_task(
                                         _ => {}
                                     }
                                     let pts = out.metadata().pts;
-                                    let (anchored, connected) = route_demux_buffer(
+                                    let (sending, anchored) = route_demux_buffer(
                                         &name,
                                         &pad,
                                         out,
@@ -422,10 +464,17 @@ pub(super) fn spawn_demuxer_task(
                                         stream_origin,
                                         &src_pad,
                                         &probe_registry,
-                                    )
-                                    .await;
-                                    if !connected {
+                                    );
+                                    if let Some(sending) = sending
+                                        && !send_through!(sending, in_epoch)
+                                    {
                                         dead_pads.insert(pad.clone());
+                                    }
+                                    // #606: this demuxer handled a flushing
+                                    // seek while it waited. The rest of what
+                                    // this input made is from before it.
+                                    if own_epoch.load(Ordering::Acquire) > in_epoch {
+                                        break;
                                     }
                                     // Same "one node, one base" rule as the
                                     // source-style branch: the first pad
@@ -601,9 +650,8 @@ pub(super) fn spawn_demuxer_task(
                                 ProbeReturn::Drop | ProbeReturn::Handled => continue,
                                 _ => {}
                             }
-                            for branches in outputs_by_pad.values() {
-                                broadcast_event(branches, &fwd).await;
-                            }
+                            let made = own_epoch.load(Ordering::Acquire);
+                            send_through!(Sending::new(&all_branches, Outbound::Event(fwd)), made);
                         }
                     }
                     Some(Message::Error(err)) => {
@@ -626,7 +674,7 @@ pub(super) fn spawn_demuxer_task(
                             .await;
                             // A stream that ends right after a discontinuity
                             // still owes its last buffers their segment.
-                            emit_staged_downstream_fed(
+                            if let Some(event) = staged_downstream_fed(
                                 &mut element,
                                 &outputs_by_pad,
                                 &src_pad,
@@ -636,12 +684,21 @@ pub(super) fn spawn_demuxer_task(
                                 pad_reanchor.as_ref(),
                                 &mut tracker_needs_install,
                                 stream_origin.is_some(),
-                            )
-                            .await;
+                            ) {
+                                send_through!(
+                                    Sending::new(&all_branches, Outbound::Event(event)),
+                                    in_epoch
+                                );
+                            }
                             match drained {
                                 Ok(DemuxResult::Routed(routed)) if !routed.is_empty() => {
                                     for (pad, out) in routed {
-                                        let _ = route_demux_buffer(
+                                        // From before a flush this demuxer
+                                        // handled meanwhile (#606).
+                                        if own_epoch.load(Ordering::Acquire) > in_epoch {
+                                            continue;
+                                        }
+                                        let (sending, _) = route_demux_buffer(
                                             &name,
                                             &pad,
                                             out,
@@ -655,8 +712,10 @@ pub(super) fn spawn_demuxer_task(
                                             stream_origin,
                                             &src_pad,
                                             &probe_registry,
-                                        )
-                                        .await;
+                                        );
+                                        if let Some(sending) = sending {
+                                            send_through!(sending, in_epoch);
+                                        }
                                     }
                                 }
                                 Ok(_) => break,
@@ -672,7 +731,10 @@ pub(super) fn spawn_demuxer_task(
                         match guard(&name, element.flush_demux()).await {
                             Ok(routed) => {
                                 for (pad, out) in routed {
-                                    let _ = route_demux_buffer(
+                                    if own_epoch.load(Ordering::Acquire) > in_epoch {
+                                        continue;
+                                    }
+                                    let (sending, _) = route_demux_buffer(
                                         &name,
                                         &pad,
                                         out,
@@ -686,15 +748,18 @@ pub(super) fn spawn_demuxer_task(
                                         stream_origin,
                                         &src_pad,
                                         &probe_registry,
-                                    )
-                                    .await;
+                                    );
+                                    if let Some(sending) = sending {
+                                        send_through!(sending, in_epoch);
+                                    }
                                 }
                             }
                             Err(e) => tracing::warn!("EOS flush error in '{}': {}", name, e),
                         }
-                        for branches in outputs_by_pad.values() {
-                            broadcast_eos(branches).await;
-                        }
+                        // The end of this demuxer's input: a flush it
+                        // handles meanwhile does not restart that, so it
+                        // still goes (`superseded` keeps it).
+                        send_through!(Sending::new(&all_branches, Outbound::Eos), in_epoch);
                         // #391: see spawn_source_task's end. (A closed input
                         // is not an end anyone can seek back from.)
                         if ended.is_none() || up_marker.is_none() {
@@ -703,28 +768,29 @@ pub(super) fn spawn_demuxer_task(
                         let resumed = loop {
                             tokio::select! {
                                 biased;
-                                event = next_upstream(&mut up_rx) => match event {
-                                    Some(event) => {
-                                        let _ = handle_upstream_hop(
-                                            &name,
-                                            &mut element,
-                                            &event,
-                                            &all_branches,
-                                            &src_pad,
-                                            &probe_registry,
-                                            &own_epoch,
-                                            &bus,
-                                            &up_parents,
-                                            up_marker.as_ref(),
-                                            &mut last_seek_epoch,
-                                            warn_unhandled_seek,
-                                            &mut pending_translation,
-                                            Some(&mut segment_tracker),
-                                        )
-                                        .await;
-                                    }
-                                    None => up_rx = None,
-                                },
+                                // A closed inbox gives `None` once, which sits this
+                                // round out, and waits forever after.
+                                Some(event) = up_rx.recv() => {
+                                    let _ = handle_upstream_hop(
+                                        &name,
+                                        &mut element,
+                                        &event,
+                                        &all_branches,
+                                        &src_pad,
+                                        &probe_registry,
+                                        &own_epoch,
+                                        &bus,
+                                        &up_parents,
+                                        up_marker.as_ref(),
+                                        &mut last_seek_epoch,
+                                        warn_unhandled_seek,
+                                        &mut pending_translation,
+                                        Some(&mut segment_tracker),
+                                        Some(&mut up_rx),
+                                        &tracers,
+                                    )
+                                    .await;
+                                }
                                 msg = rx.recv() => match msg {
                                     Some(Message::Eos) => {}
                                     other => break other,
@@ -746,6 +812,54 @@ pub(super) fn spawn_demuxer_task(
             // Source-style demuxer: no input links, the element owns its
             // reader (Demuxer::produce). Drive it like a source, routing
             // each produced buffer to its pad's links.
+            //
+            // Sends go through `Sending` as in the fed branch above, and
+            // what comes up the inbox meanwhile is handled as the control
+            // drain below handles it (#606). A queued seek stays in the
+            // inbox for that drain, behind everything one `produce` made.
+            let (mut up_rx, up_parents, up_marker) = match upstream {
+                Some(hop) => (Inbox::new(Some(hop.rx)), hop.parents, hop.marker),
+                None => (Inbox::default(), Vec::new(), None),
+            };
+            macro_rules! send_through {
+                ($sending:expr, $made:expr) => {{
+                    let mut sending = $sending;
+                    loop {
+                        match sending.step(&mut up_rx, &tracers).await {
+                            Step::Done(connected) => break connected,
+                            Step::Upstream(event) => {
+                                let outcome = handle_upstream_hop(
+                                    &name,
+                                    &mut element,
+                                    &event,
+                                    &all_branches,
+                                    &src_pad,
+                                    &probe_registry,
+                                    &own_epoch,
+                                    &bus,
+                                    &up_parents,
+                                    up_marker.as_ref(),
+                                    &mut last_seek_epoch,
+                                    warn_unhandled_seek,
+                                    &mut pending_translation,
+                                    Some(&mut segment_tracker),
+                                    Some(&mut up_rx),
+                                    &tracers,
+                                )
+                                .await;
+                                if outcome.segment_emitted {
+                                    segment_pads.extend(outputs_by_pad.keys().cloned());
+                                    node_origin = None;
+                                }
+                                track_segment_seek(&outcome, &mut segment_seek);
+                                if own_epoch.load(Ordering::Acquire) > $made {
+                                    sending.superseded();
+                                }
+                            }
+                        }
+                    }
+                }};
+            }
             loop {
                 // Cooperative stop, exactly like spawn_source_task.
                 if stop.load(Ordering::Acquire) {
@@ -758,32 +872,32 @@ pub(super) fn spawn_demuxer_task(
 
                 // Runtime control (seek), drained between produce calls —
                 // same polling contract as spawn_source_task.
-                if let Some(hop) = upstream.as_mut() {
-                    while let Ok(event) = hop.rx.try_recv() {
-                        let outcome = handle_upstream_hop(
-                            &name,
-                            &mut element,
-                            &event,
-                            &all_branches,
-                            &src_pad,
-                            &probe_registry,
-                            &own_epoch,
-                            &bus,
-                            &hop.parents,
-                            hop.marker.as_ref(),
-                            &mut last_seek_epoch,
-                            warn_unhandled_seek,
-                            &mut pending_translation,
-                            Some(&mut segment_tracker),
-                        )
-                        .await;
-                        if outcome.segment_emitted {
-                            // The seek's segment went to every pad.
-                            segment_pads.extend(outputs_by_pad.keys().cloned());
-                            node_origin = None;
-                        }
-                        track_segment_seek(&outcome, &mut segment_seek);
+                while let Some(event) = up_rx.try_recv() {
+                    let outcome = handle_upstream_hop(
+                        &name,
+                        &mut element,
+                        &event,
+                        &all_branches,
+                        &src_pad,
+                        &probe_registry,
+                        &own_epoch,
+                        &bus,
+                        &up_parents,
+                        up_marker.as_ref(),
+                        &mut last_seek_epoch,
+                        warn_unhandled_seek,
+                        &mut pending_translation,
+                        Some(&mut segment_tracker),
+                        Some(&mut up_rx),
+                        &tracers,
+                    )
+                    .await;
+                    if outcome.segment_emitted {
+                        // The seek's segment went to every pad.
+                        segment_pads.extend(outputs_by_pad.keys().cloned());
+                        node_origin = None;
                     }
+                    track_segment_seek(&outcome, &mut segment_seek);
                 }
 
                 // Runtime pause: a source-style demuxer is the pipeline's
@@ -795,31 +909,31 @@ pub(super) fn spawn_demuxer_task(
                 // must keep moving for a flush to propagate, and backpressure
                 // parks it once the producer stops.)
                 while *pause_rx.borrow() && !stop.load(Ordering::Acquire) {
-                    if let Some(hop) = upstream.as_mut() {
-                        while let Ok(event) = hop.rx.try_recv() {
-                            let outcome = handle_upstream_hop(
-                                &name,
-                                &mut element,
-                                &event,
-                                &all_branches,
-                                &src_pad,
-                                &probe_registry,
-                                &own_epoch,
-                                &bus,
-                                &hop.parents,
-                                hop.marker.as_ref(),
-                                &mut last_seek_epoch,
-                                warn_unhandled_seek,
-                                &mut pending_translation,
-                                Some(&mut segment_tracker),
-                            )
-                            .await;
-                            if outcome.segment_emitted {
-                                segment_pads.extend(outputs_by_pad.keys().cloned());
-                                node_origin = None;
-                            }
-                            track_segment_seek(&outcome, &mut segment_seek);
+                    while let Some(event) = up_rx.try_recv() {
+                        let outcome = handle_upstream_hop(
+                            &name,
+                            &mut element,
+                            &event,
+                            &all_branches,
+                            &src_pad,
+                            &probe_registry,
+                            &own_epoch,
+                            &bus,
+                            &up_parents,
+                            up_marker.as_ref(),
+                            &mut last_seek_epoch,
+                            warn_unhandled_seek,
+                            &mut pending_translation,
+                            Some(&mut segment_tracker),
+                            Some(&mut up_rx),
+                            &tracers,
+                        )
+                        .await;
+                        if outcome.segment_emitted {
+                            segment_pads.extend(outputs_by_pad.keys().cloned());
+                            node_origin = None;
                         }
+                        track_segment_seek(&outcome, &mut segment_seek);
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
@@ -831,11 +945,15 @@ pub(super) fn spawn_demuxer_task(
                 .await
                 {
                     Ok(DemuxResult::Routed(routed)) => {
+                        // Same stamp-at-send rule as spawn_source_task: a seek
+                        // handled in this iteration's control drain already
+                        // bumped the epoch.
+                        let epoch = own_epoch.load(Ordering::Acquire);
                         // A silent reposition (`with_loop`) stages its own
                         // Segment; it must reach the pads ahead of the
                         // buffers from the call that staged it.
-                        if let Some(event) = element.take_downstream_event() {
-                            emit_staged_downstream(
+                        if let Some(event) = element.take_downstream_event()
+                            && let Some(event) = staged_downstream(
                                 event,
                                 &outputs_by_pad,
                                 &src_pad,
@@ -843,13 +961,18 @@ pub(super) fn spawn_demuxer_task(
                                 &mut segment_tracker,
                                 &mut segment_pads,
                             )
-                            .await;
+                        {
+                            send_through!(
+                                Sending::new(&all_branches, Outbound::Event(event)),
+                                epoch
+                            );
                         }
-                        // Same stamp-at-send rule as spawn_source_task: a seek
-                        // handled in this iteration's control drain already
-                        // bumped the epoch.
-                        let epoch = own_epoch.load(Ordering::Acquire);
                         for (pad, out) in routed {
+                            // From before a flushing seek this demuxer
+                            // handled while it waited (#606).
+                            if own_epoch.load(Ordering::Acquire) > epoch {
+                                break;
+                            }
                             count += 1;
                             match probe_registry.invoke_buffer(&src_pad, &out) {
                                 ProbeReturn::Drop | ProbeReturn::Handled => continue,
@@ -857,7 +980,7 @@ pub(super) fn spawn_demuxer_task(
                             }
                             tracers.notify_buffer(&name, &out);
                             let pts = out.metadata().pts;
-                            let (anchored, connected) = route_demux_buffer(
+                            let (sending, anchored) = route_demux_buffer(
                                 &name,
                                 &pad,
                                 out,
@@ -871,10 +994,14 @@ pub(super) fn spawn_demuxer_task(
                                 None,
                                 &src_pad,
                                 &probe_registry,
-                            )
-                            .await;
-                            if !connected {
+                            );
+                            if let Some(sending) = sending
+                                && !send_through!(sending, epoch)
+                            {
                                 dead_pads.insert(pad.clone());
+                            }
+                            if own_epoch.load(Ordering::Acquire) > epoch {
+                                break;
                             }
                             // The first pad's lazy segment is the node's
                             // running-time anchor (#165); later pads anchor
@@ -931,17 +1058,57 @@ pub(super) fn spawn_demuxer_task(
                             continue;
                         }
                         tracing::info!("demuxer '{}': EOS after {} buffers", name, count);
-                        for branches in outputs_by_pad.values() {
-                            broadcast_eos(branches).await;
+                        // The end waits for room reading the inbox, and a
+                        // flushing seek handled before it has gone restarts
+                        // the stream instead: see spawn_source_task's end
+                        // (#606).
+                        let ended_at = own_epoch.load(Ordering::Acquire);
+                        let mut sending = Sending::new(&all_branches, Outbound::Eos);
+                        let mut restarted = false;
+                        while let Step::Upstream(event) = sending.step(&mut up_rx, &tracers).await {
+                            let outcome = handle_upstream_hop(
+                                &name,
+                                &mut element,
+                                &event,
+                                &all_branches,
+                                &src_pad,
+                                &probe_registry,
+                                &own_epoch,
+                                &bus,
+                                &up_parents,
+                                up_marker.as_ref(),
+                                &mut last_seek_epoch,
+                                warn_unhandled_seek,
+                                &mut pending_translation,
+                                Some(&mut segment_tracker),
+                                Some(&mut up_rx),
+                                &tracers,
+                            )
+                            .await;
+                            if outcome.segment_emitted {
+                                segment_pads.extend(outputs_by_pad.keys().cloned());
+                                node_origin = None;
+                            }
+                            track_segment_seek(&outcome, &mut segment_seek);
+                            if own_epoch.load(Ordering::Acquire) > ended_at {
+                                sending.abandon();
+                                restarted = true;
+                            }
+                        }
+                        if restarted {
+                            tracing::info!(
+                                "demuxer '{name}': a seek before the end went restarts it"
+                            );
+                            continue;
                         }
                         // #391: see spawn_source_task's end.
-                        let Some(hop) = upstream.as_mut().filter(|hop| hop.marker.is_some()) else {
+                        if up_marker.is_none() {
                             break;
-                        };
+                        }
                         let reopened = loop {
                             let event = tokio::select! {
                                 biased;
-                                event = hop.rx.recv() => event,
+                                event = up_rx.recv() => event,
                                 () = downstream_gone(&all_branches) => break false,
                             };
                             let Some(event) = event else {
@@ -953,7 +1120,7 @@ pub(super) fn spawn_demuxer_task(
                                 refuse_after_end(
                                     &name,
                                     &event,
-                                    hop.marker.as_ref(),
+                                    up_marker.as_ref(),
                                     &mut last_seek_epoch,
                                     &bus,
                                     stopping,
@@ -969,12 +1136,14 @@ pub(super) fn spawn_demuxer_task(
                                 &probe_registry,
                                 &own_epoch,
                                 &bus,
-                                &hop.parents,
-                                hop.marker.as_ref(),
+                                &up_parents,
+                                up_marker.as_ref(),
                                 &mut last_seek_epoch,
                                 warn_unhandled_seek,
                                 &mut pending_translation,
                                 Some(&mut segment_tracker),
+                                Some(&mut up_rx),
+                                &tracers,
                             )
                             .await;
                             if outcome.segment_emitted {

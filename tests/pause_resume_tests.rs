@@ -2066,22 +2066,20 @@ impl parallax::element::Transform for RefusesSeeks {
     }
 }
 
-/// The cost of the paused discard (#531), pinned down. A seek sent while
-/// paused, with the transform in front of the sink parked on a full link, is
-/// refused by that transform. The sink discards what is in front of it from
-/// the moment it forwards the seek: the transform reads the seek only once
-/// it has room, so the refusal comes after the discard. No flush follows.
-/// What plays after the resume is the stream from where the transform had
-/// got, every buffer once and in order, with the backlog in front of the
-/// transform missing. Holding that backlog instead keeps the links full,
-/// and the seek then waits for the resume — the wedge this change removes.
+/// A seek refused while paused loses nothing (#606). The transform in front
+/// of the sink is parked on a full link when the seek reaches it, and refuses
+/// it. Since #531 the sink discarded what reached it from the moment it sent
+/// the seek on, so the backlog in front of the refusal was lost: the
+/// transform read the seek only once it had room. Now a task parked on a
+/// full link reads its inbox, and the sink discards only once a flush is on
+/// its way back to it, which a refusal never starts: after the resume, every
+/// buffer pushed plays, once and in order.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_seek_refused_while_paused_loses_only_the_backlog_in_front_of_the_refusal() {
+async fn a_seek_refused_while_paused_loses_nothing() {
     use parallax::pipeline::ExecutorConfig;
     use parallax::pipeline::flow::WaterMarks;
 
     const PUSHED: u64 = 30;
-    const CAPACITY: usize = 2;
     let mut pipeline = Pipeline::new();
     let appsrc = AppSrc::with_max_buffers(64);
     let src_handle = appsrc.handle();
@@ -2096,7 +2094,7 @@ async fn a_seek_refused_while_paused_loses_only_the_backlog_in_front_of_the_refu
         .monitor_link_with(to_sink, WaterMarks::new(2, 0))
         .unwrap();
 
-    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(CAPACITY));
+    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(2));
     let mut handle = executor.start(&mut pipeline).unwrap();
     let mut bus = handle.take_bus().unwrap();
     for i in 1..=PUSHED {
@@ -2114,7 +2112,6 @@ async fn a_seek_refused_while_paused_loses_only_the_backlog_in_front_of_the_refu
     handle.pause();
     // Wedged, as in the test above: the link full, the sink idle.
     wait_for_wedge(&consumed, &in_front).await;
-    let before = consumed.lock().unwrap().clone();
     assert!(handle.seek_time(ClockTime::from_nanos(500)).await);
     // The transform refuses it while paused, and nothing lands.
     let mut refused = false;
@@ -2140,22 +2137,11 @@ async fn a_seek_refused_while_paused_loses_only_the_backlog_in_front_of_the_refu
         .expect("the run ends")
         .unwrap();
 
-    let all = consumed.lock().unwrap().clone();
-    let after = &all[before.len()..];
-    // Everything after the resume is the stream going on: in order, each
-    // buffer once, through to the last one pushed.
-    assert!(after.windows(2).all(|w| w[0] < w[1]), "in order: {after:?}");
-    assert_eq!(after.last(), Some(&(PUSHED * 10_000)), "played to the end");
-    // What is missing is the backlog the sink discarded before the refusal:
-    // the link in front of it and the buffer it held, plus the buffer the
-    // transform was parked with. Bounded by the links, not by the stream:
-    // twice that, for whatever the scheduler lets through meanwhile.
-    let lost = PUSHED as usize - all.len();
-    let bound = 2 * (CAPACITY + 2);
-    assert!(lost >= 1, "the discard happened: {after:?}");
-    assert!(
-        lost <= bound,
-        "lost {lost}, more than the {bound} the links in front of the refusal account for"
+    let expected: Vec<u64> = (1..=PUSHED).map(|i| i * 10_000).collect();
+    assert_eq!(
+        *consumed.lock().unwrap(),
+        expected,
+        "every buffer plays once and in order: a refused seek discards nothing"
     );
 }
 
@@ -2190,13 +2176,14 @@ impl parallax::element::Transform for TranslatesWithoutFlush {
     }
 }
 
-/// #600 review: the paused discard ends when the ledger settles without a
-/// flush, whatever settles it. Here the transform in front of the sink
-/// passes the seek on translated into one that does not flush, so no flush
-/// comes back. The sink discards only until the transform has answered:
-/// after the resume, every buffer pushed plays, in order, and the run ends.
+/// #600 review, then #606: a seek passed on as one that does not flush
+/// starts no paused discard. Here the transform in front of the sink passes
+/// the seek on translated into one that does not flush, so no flush comes
+/// back, and the sink, which discards only while a flush is on its way,
+/// holds what it has: after the resume, every buffer pushed plays, in
+/// order, and the run ends.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_seek_translated_to_one_that_does_not_flush_ends_the_paused_discard() {
+async fn a_seek_translated_to_one_that_does_not_flush_starts_no_paused_discard() {
     use parallax::pipeline::ExecutorConfig;
     use parallax::pipeline::flow::WaterMarks;
 
@@ -2244,10 +2231,11 @@ async fn a_seek_translated_to_one_that_does_not_flush_ends_the_paused_discard() 
     assert!(handle.is_paused());
 
     handle.resume();
-    // The source takes the translated seek when its task next reads its
-    // inbox, which may be after the resume (#606), and an `AppSrc` drops
-    // what is queued when it does: the buffers pushed from here are pushed
-    // after it has, so the discard is all this test measures.
+    // The source takes the translated seek once it has sent what it was
+    // sending when the seek came, which may be after the resume: a seek that
+    // does not flush rides behind the data (#606). An `AppSrc` drops what is
+    // queued when it takes it, so the buffers pushed from here are pushed
+    // after it has, and only they are sure to play.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     'answered: loop {
         while let Some(msg) = bus.poll() {
@@ -2281,4 +2269,626 @@ async fn a_seek_translated_to_one_that_does_not_flush_ends_the_paused_discard() 
         after.ends_with(&later),
         "every buffer pushed after the resume plays: {after:?}"
     );
+}
+
+/// Wait for the first `SeekDone` on the bus, for at most `within`.
+async fn seek_done_within(bus: &mut parallax::pipeline::bus::Bus, within: Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    while std::time::Instant::now() < deadline {
+        while let Some(msg) = bus.poll() {
+            if matches!(msg.kind, MessageKind::SeekDone { .. }) {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
+/// #606, with nothing paused: a seek reaches the source past a transform
+/// parked on a full link. The transform fans out to two sinks; one of them
+/// stops in its first consume until the test lets go, so the transform
+/// waits for room on that branch, and the other sink, idle, takes the seek
+/// in and sends it on. The transform read no inbox while it waited, so the
+/// seek reached the source only once the stopped sink went on. It now
+/// lands while that sink is still stopped. The idle sink, which took the
+/// buffer before the seek interrupted the send, is not sent it again; the
+/// stopped one is sent it once it has room, and may shed it, the seek having
+/// flushed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seek_reaches_the_source_past_a_transform_parked_on_a_full_link() {
+    use parallax::elements::PassThrough;
+    use parallax::pipeline::{ExecutorConfig, LinkPolicy};
+
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(64);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let pass = pipeline.add_transform("pass", PassThrough::new());
+    let stopped_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let stopped = pipeline.add_async_sink(
+        "stopped",
+        ParkedSink {
+            log: stopped_log.clone(),
+            release: Some(release.clone()),
+        },
+    );
+    let idle_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let idle = pipeline.add_sink(
+        "idle",
+        RecordingSink {
+            log: idle_log.clone(),
+            first_block: None,
+        },
+    );
+    // Room in front of the transform for what the source sends and for the
+    // flush it answers the seek with: the source is never the one parked.
+    pipeline
+        .link_pads_full(src, "src", pass, "sink", LinkPolicy::Block, Some(16))
+        .unwrap();
+    pipeline.link(pass, stopped).unwrap();
+    pipeline.link(pass, idle).unwrap();
+
+    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(1));
+    let mut handle = executor.start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    for i in 1..=6u64 {
+        src_handle
+            .push_buffer(buffer_with_pts(i * 10_000))
+            .await
+            .unwrap();
+    }
+    // The stopped sink holds the first buffer, its link the second, and the
+    // transform the third, which the idle sink has taken.
+    wait_until(
+        || snapshot(&idle_log).contains(&"buf:30000".to_string()),
+        "the idle sink took the buffer the transform waits to send",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        snapshot(&stopped_log)
+            .iter()
+            .filter(|e| e.starts_with("buf:"))
+            .count(),
+        1,
+        "the stopped sink is still in its first consume"
+    );
+
+    assert!(handle.seek_time(ClockTime::from_nanos(500)).await);
+    let landed = seek_done_within(&mut bus, Duration::from_secs(3)).await;
+    release.notify_one();
+    assert!(
+        landed,
+        "the seek lands while the transform waits for room in front of the stopped sink"
+    );
+
+    src_handle.end_stream();
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the run ends")
+        .unwrap();
+    for (sink, log) in [
+        ("idle", snapshot(&idle_log)),
+        ("stopped", snapshot(&stopped_log)),
+    ] {
+        let buffers: Vec<&String> = log.iter().filter(|e| e.starts_with("buf:")).collect();
+        let mut once = buffers.clone();
+        once.dedup();
+        assert_eq!(buffers, once, "{sink} got a buffer twice: {log:?}");
+    }
+    let idle_log = snapshot(&idle_log);
+    assert_eq!(
+        idle_log.iter().filter(|e| *e == "buf:30000").count(),
+        1,
+        "the idle sink got the buffer the seek interrupted, once: {idle_log:?}"
+    );
+}
+
+/// Makes eight buffers of every input (PTS `p`, `p + 1`, …, `p + 7`), and
+/// handles every seek itself, as a buffering element does: the flush starts
+/// here, and the seek goes no further.
+struct FansOutAndHandlesSeeks;
+
+impl parallax::element::Transform for FansOutAndHandlesSeeks {
+    fn transform(&mut self, buffer: Buffer) -> parallax::Result<parallax::element::Output> {
+        let pts = buffer.metadata().pts.nanos();
+        Ok(parallax::element::Output::Multiple(
+            (0..8).map(|j| buffer_with_pts(pts + j)).collect(),
+        ))
+    }
+
+    fn handle_upstream_event(
+        &mut self,
+        event: &parallax::event::Event,
+    ) -> parallax::event::EventResult {
+        match event {
+            parallax::event::Event::Seek(_) => parallax::event::EventResult::handled(),
+            _ => parallax::event::EventResult::NotHandled,
+        }
+    }
+}
+
+/// #606: a transform that handles a seek while it waits for room sends
+/// nothing it made before it after its flush. It is parked part way through
+/// the eight buffers one input made; the seek reaches it there (the sink is
+/// paused, holding one), and it flushes. What it was sending, and the rest
+/// of that input's buffers, are from before the flush. They must not follow
+/// it out of the transform — its src pad sees, after the `FlushStart`, only
+/// whole inputs from their first buffer — nor reach the sink after the
+/// `FlushStop`. (What waits in front of the transform is the next input,
+/// which a buffering element keeps across its own flush, so it plays.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transform_that_flushes_while_parked_sends_nothing_from_before_it() {
+    use parallax::pipeline::ExecutorConfig;
+    use parallax::pipeline::flow::{FlowSignal, WaterMarks};
+
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(64);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let fans = pipeline.add_transform("fans", FansOutAndHandlesSeeks);
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let sink = pipeline.add_async_sink(
+        "sink",
+        ParkedSink {
+            log: log.clone(),
+            release: Some(release.clone()),
+        },
+    );
+    pipeline.link(src, fans).unwrap();
+    let to_sink = pipeline.link(fans, sink).unwrap();
+    let in_front = pipeline
+        .monitor_link_with(to_sink, WaterMarks::new(2, 0))
+        .unwrap();
+    // What leaves the transform, as its src pad sees it.
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent_probe = sent.clone();
+    let _ = pipeline.add_probe(
+        PadRef::src(fans),
+        ProbeType::BUFFER
+            .union(ProbeType::EVENT_DOWN)
+            .union(ProbeType::EVENT_FLUSH),
+        move |data| {
+            use parallax::pipeline::probe::ProbeData;
+            let entry = match data {
+                ProbeData::Buffer(buffer) => format!("buf:{}", buffer.metadata().pts.nanos()),
+                ProbeData::BufferMut(buffer) => format!("buf:{}", buffer.metadata().pts.nanos()),
+                ProbeData::Event(event) => format!("ev:{}", event.name()),
+                ProbeData::Idle => return ProbeReturn::Ok,
+            };
+            sent_probe.lock().unwrap().push(entry);
+            ProbeReturn::Ok
+        },
+    );
+
+    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(2));
+    let mut handle = executor.start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    for i in 1..=3u64 {
+        src_handle
+            .push_buffer(buffer_with_pts(i * 1_000))
+            .await
+            .unwrap();
+    }
+    wait_until(
+        || snapshot(&log).contains(&"buf:1000".to_string()),
+        "the sink is in its first consume",
+    )
+    .await;
+    // Paused before the sink goes on: it keeps the next buffer, two more
+    // fill its link, and the transform waits with the rest of the first
+    // input's eight.
+    handle.pause();
+    release.notify_one();
+    wait_until(
+        || {
+            snapshot(&log).contains(&"ev:pause".to_string())
+                && in_front.signal() == FlowSignal::Busy
+        },
+        "the paused sink holds a buffer and its link is full",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(handle.seek_time(ClockTime::from_nanos(500)).await);
+    assert!(
+        seek_done_within(&mut bus, Duration::from_secs(3)).await,
+        "the transform handles the seek while paused"
+    );
+    handle.resume();
+    src_handle.end_stream();
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the run ends")
+        .unwrap();
+
+    let whole_inputs = (2..=3u64)
+        .flat_map(|i| (0..8).map(move |j| i * 1_000 + j))
+        .collect::<Vec<_>>();
+    let sent = snapshot(&sent);
+    let start = sent
+        .iter()
+        .position(|e| e == "ev:flush-start")
+        .expect("the transform flushed");
+    let sent_after: Vec<u64> = sent[start..]
+        .iter()
+        .filter_map(|e| e.strip_prefix("buf:"))
+        .map(|pts| pts.parse().unwrap())
+        .collect();
+    assert_eq!(
+        sent_after, whole_inputs,
+        "after its flush the transform sends only whole inputs: {sent:?}"
+    );
+
+    let log = snapshot(&log);
+    let stop = log
+        .iter()
+        .position(|e| e == "ev:flush-stop")
+        .expect("the flush reached the sink");
+    let after: Vec<u64> = log[stop..]
+        .iter()
+        .filter_map(|e| e.strip_prefix("buf:"))
+        .map(|pts| pts.parse().unwrap())
+        .collect();
+    assert!(
+        after.iter().all(|pts| pts / 1_000 >= 2),
+        "a buffer of the input the transform was sending followed its flush: {log:?}"
+    );
+    assert_eq!(
+        after, whole_inputs,
+        "the inputs behind the flush play whole and in order: {log:?}"
+    );
+}
+
+/// #606 review: a seek that does not flush, read by a transform parked part
+/// way through one input's outputs, is handled once all of them have gone.
+/// The transform answers it with a `Segment`, so where it handles the seek
+/// is where that segment goes. The seek used to be handed back as soon as
+/// the buffer it interrupted had gone, and the segment went out ahead of the
+/// rest of that input's eight buffers — data from before the seek, under the
+/// seek's segment. Before #606 it waited in the inbox until the whole input
+/// had left, and it does again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seek_that_does_not_flush_waits_for_the_whole_input() {
+    use parallax::event::{Event, SeekEvent, SeekFlags};
+    use parallax::pipeline::ExecutorConfig;
+    use parallax::pipeline::flow::{FlowSignal, WaterMarks};
+    use parallax::pipeline::probe::ProbeData;
+
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(64);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let fans = pipeline.add_transform("fans", FansOutAndHandlesSeeks);
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let sink = pipeline.add_async_sink(
+        "sink",
+        ParkedSink {
+            log: log.clone(),
+            release: Some(release.clone()),
+        },
+    );
+    pipeline.link(src, fans).unwrap();
+    let to_sink = pipeline.link(fans, sink).unwrap();
+    let in_front = pipeline
+        .monitor_link_with(to_sink, WaterMarks::new(2, 0))
+        .unwrap();
+    // The paused sink passing the seek on, up to the transform.
+    let passed_on = Arc::new(AtomicU64::new(0));
+    let passed_on_probe = passed_on.clone();
+    let _ = pipeline.add_probe(PadRef::sink(sink), ProbeType::EVENT_UP, move |data| {
+        if let ProbeData::Event(Event::Seek(_)) = data {
+            passed_on_probe.fetch_add(1, Ordering::SeqCst);
+        }
+        ProbeReturn::Ok
+    });
+
+    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(2));
+    let mut handle = executor.start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    for i in 1..=2u64 {
+        src_handle
+            .push_buffer(buffer_with_pts(i * 1_000))
+            .await
+            .unwrap();
+    }
+    wait_until(
+        || snapshot(&log).contains(&"buf:1000".to_string()),
+        "the sink is in its first consume",
+    )
+    .await;
+    // Paused before the sink goes on: it keeps the next buffer, two more
+    // fill its link, and the transform waits with the rest of the first
+    // input's eight.
+    handle.pause();
+    release.notify_one();
+    wait_until(
+        || {
+            snapshot(&log).contains(&"ev:pause".to_string())
+                && in_front.signal() == FlowSignal::Busy
+        },
+        "the paused sink holds a buffer and its link is full",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let queued = SeekEvent::new_time(ClockTime::from_nanos(500)).with_flags(SeekFlags::KEY_UNIT);
+    assert!(handle.seek(queued).await);
+    wait_until(
+        || passed_on.load(Ordering::SeqCst) == 1,
+        "the paused sink passes the seek on",
+    )
+    .await;
+    // Time for the transform, parked, to read it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.resume();
+    assert!(
+        seek_done_within(&mut bus, Duration::from_secs(5)).await,
+        "the transform answers the seek"
+    );
+    src_handle.end_stream();
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the run ends")
+        .unwrap();
+
+    let log = snapshot(&log);
+    let segments: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| *e == "ev:segment")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        segments.len(),
+        2,
+        "the stream's segment and the seek's: {log:?}"
+    );
+    let at = |entry: &str| {
+        log.iter()
+            .position(|e| e == entry)
+            .unwrap_or_else(|| panic!("{entry} reached the sink: {log:?}"))
+    };
+    assert!(
+        at("buf:1007") < segments[1],
+        "the seek's segment follows every buffer of the input the transform was \
+         sending: {log:?}"
+    );
+    assert!(
+        segments[1] < at("buf:2000"),
+        "and comes ahead of the next input's: {log:?}"
+    );
+    let buffers: Vec<u64> = log
+        .iter()
+        .filter_map(|e| e.strip_prefix("buf:"))
+        .map(|pts| pts.parse().unwrap())
+        .collect();
+    let expected: Vec<u64> = (1..=2u64)
+        .flat_map(|i| (0..8).map(move |j| i * 1_000 + j))
+        .collect();
+    assert_eq!(buffers, expected, "nothing is lost or reordered: {log:?}");
+}
+
+/// #606, the end of the stream: a seek while paused reaches the source past
+/// a transform parked on a full link with the end of the stream in hand.
+/// Since #531 the sink's discard made room for it; the sink now discards only
+/// once a flush is coming, so the transform has to read the seek while it
+/// waits to send the end, as it does while it waits to send a buffer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seek_while_paused_passes_a_transform_parked_on_the_end_of_the_stream() {
+    use parallax::elements::PassThrough;
+    use parallax::pipeline::ExecutorConfig;
+    use parallax::pipeline::flow::{FlowSignal, WaterMarks};
+
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(64);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let pass = pipeline.add_transform("pass", PassThrough::new());
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let sink = pipeline.add_async_sink(
+        "sink",
+        ParkedSink {
+            log: log.clone(),
+            release: Some(release.clone()),
+        },
+    );
+    pipeline.link(src, pass).unwrap();
+    let to_sink = pipeline.link(pass, sink).unwrap();
+    let in_front = pipeline
+        .monitor_link_with(to_sink, WaterMarks::new(1, 0))
+        .unwrap();
+
+    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(1));
+    let mut handle = executor.start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    // Three buffers and the end: the sink in its first consume, then (once
+    // paused) holding the second, the third in its link, and the transform
+    // waiting to send the end behind it.
+    for i in 1..=3u64 {
+        src_handle
+            .push_buffer(buffer_with_pts(i * 10_000))
+            .await
+            .unwrap();
+    }
+    src_handle.end_stream();
+    wait_until(
+        || snapshot(&log).contains(&"buf:10000".to_string()),
+        "the sink is in its first consume",
+    )
+    .await;
+    handle.pause();
+    release.notify_one();
+    wait_until(
+        || {
+            snapshot(&log).contains(&"ev:pause".to_string())
+                && in_front.signal() == FlowSignal::Busy
+        },
+        "the paused sink holds a buffer and its link is full",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(handle.seek_time(ClockTime::from_nanos(500)).await);
+    assert!(
+        seek_done_within(&mut bus, Duration::from_secs(3)).await,
+        "the seek lands while paused, past the transform holding the end"
+    );
+    // The stream it reopened has nothing more to play, so the run may end
+    // before the resume does.
+    handle.resume();
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the run ends")
+        .unwrap();
+}
+
+/// #892: a flushing seek sent behind a queued (non-flushing) one lands while
+/// paused, past a transform parked on a full link in front of the paused
+/// sink. The transform read the queued seek while it waited for room and
+/// held it, as a seek that does not flush waits behind the data (#606), and
+/// read nothing behind it: the flushing seek waited there for room that,
+/// while paused, only its own flush makes — the sink discards once a node
+/// has answered a seek with a flush, and no node had seen it. Both waited
+/// for the resume. Until #606 the sink discarded as soon as the flushing
+/// seek was asked for, and both went through while paused; they do again,
+/// the queued one first, and what plays after the resume starts from the
+/// flushing seek.
+///
+/// `source_parked`: whether the source, which answers both seeks, waits for
+/// room too. Then the segment it answers the queued seek with waits for room
+/// behind the transform, and the flushing seek has to be handled while that
+/// segment waits. Otherwise the link in front of the transform has room for
+/// everything pushed, and the source answers both from its paused loop.
+async fn queued_then_flushing_seek_lands_while_paused(source_parked: bool) {
+    use parallax::elements::PassThrough;
+    use parallax::event::{Event, SeekEvent, SeekFlags};
+    use parallax::pipeline::flow::WaterMarks;
+    use parallax::pipeline::probe::ProbeData;
+    use parallax::pipeline::{ExecutorConfig, LinkPolicy};
+
+    const PUSHED: u64 = 30;
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(64);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let pass = pipeline.add_transform("pass", PassThrough::new());
+    let consumed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = pipeline.add_async_sink("sink", SlowSink(consumed.clone()));
+    if source_parked {
+        pipeline.link(src, pass).unwrap();
+    } else {
+        pipeline
+            .link_pads_full(src, "src", pass, "sink", LinkPolicy::Block, Some(64))
+            .unwrap();
+    }
+    let to_sink = pipeline.link(pass, sink).unwrap();
+    let in_front = pipeline
+        .monitor_link_with(to_sink, WaterMarks::new(2, 0))
+        .unwrap();
+    // Where each segment that reaches the sink starts.
+    let segments = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let segments_probe = segments.clone();
+    let _ = pipeline.add_probe(PadRef::sink(sink), ProbeType::EVENT_DOWN, move |data| {
+        if let ProbeData::Event(Event::Segment(segment)) = data {
+            segments_probe.lock().unwrap().push(segment.start);
+        }
+        ProbeReturn::Ok
+    });
+
+    let executor = Executor::with_config(ExecutorConfig::default().with_channel_capacity(2));
+    let mut handle = executor.start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    for i in 1..=PUSHED {
+        src_handle
+            .push_buffer(buffer_with_pts(i * 10_000))
+            .await
+            .unwrap();
+    }
+    wait_until(
+        || consumed.lock().unwrap().len() >= 3,
+        "the links in front of the slow sink filled",
+    )
+    .await;
+
+    handle.pause();
+    // Wedged: the link in front of the sink full, the sink idle, and the
+    // transform parked on it.
+    wait_for_wedge(&consumed, &in_front).await;
+    let queued = SeekEvent::new_time(ClockTime::from_nanos(500)).with_flags(SeekFlags::KEY_UNIT);
+    let flushing = SeekEvent::new_time(ClockTime::from_nanos(900));
+    let (queued_seqnum, flushing_seqnum) = (queued.seqnum(), flushing.seqnum());
+    assert!(handle.seek(queued).await);
+    assert!(handle.seek(flushing).await);
+
+    // Both land without a resume, the queued one first.
+    let mut landed = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !landed.contains(&flushing_seqnum) {
+        while let Some(msg) = bus.poll() {
+            if let MessageKind::SeekDone { seqnum, .. } = msg.kind {
+                landed.push(seqnum);
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the flushing seek lands within 5 s, without a resume (landed: {landed:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        landed,
+        [queued_seqnum, flushing_seqnum],
+        "both seeks land, in the order they were sent"
+    );
+    // Its flush reaches the paused sink, and the segment behind it.
+    wait_until(
+        || segments.lock().unwrap().contains(&900),
+        "the flushing seek's segment reaches the paused sink",
+    )
+    .await;
+    assert!(handle.is_paused());
+
+    // After the resume, what the source sends from the flushing seek on
+    // plays, all of it, under that seek's segment; nothing from before the
+    // seeks does — the buffer the sink held and the links' backlog went with
+    // the flush. (`AppSrc` drops what it still had queued when it takes a
+    // seek, so only what is pushed from here is sent.)
+    let before = consumed.lock().unwrap().len();
+    let after: Vec<u64> = (1..=5).map(|i| 2_000_000 + i * 10_000).collect();
+    for &pts in &after {
+        src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
+    }
+    handle.resume();
+    src_handle.end_stream();
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the run ends")
+        .unwrap();
+    assert_eq!(consumed.lock().unwrap()[before..], after);
+    assert_eq!(
+        segments.lock().unwrap().last(),
+        Some(&900),
+        "the stream plays on under the flushing seek's segment"
+    );
+}
+
+/// #892, as review found it: only the transform is parked, and the source
+/// answers both seeks from its paused loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flushing_seek_behind_a_queued_one_passes_a_parked_transform_while_paused() {
+    queued_then_flushing_seek_lands_while_paused(false).await;
+}
+
+/// #892 with every link full, the player's shape: the source answering the
+/// seeks is parked too, and the segment that answers the queued one waits for
+/// room behind the transform.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flushing_seek_behind_a_queued_one_lands_while_paused_with_every_link_full() {
+    queued_then_flushing_seek_lands_while_paused(true).await;
 }

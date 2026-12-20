@@ -66,9 +66,22 @@ pub(super) async fn emit_event(
     probes: &ProbeRegistry,
     event: Event,
 ) {
+    if let Some(event) = src_probed(src_pad, probes, event) {
+        broadcast_event(outputs, &event).await;
+    }
+}
+
+/// An event about to be emitted on a src pad, past that pad's probes: `None`
+/// when one drops or handles it. For an emission that goes through a
+/// [`Sending`] rather than [`emit_event`].
+pub(super) fn src_probed(
+    src_pad: &crate::pipeline::probe::PadRef,
+    probes: &ProbeRegistry,
+    event: Event,
+) -> Option<Event> {
     match probes.invoke_event(src_pad, &event, true) {
-        ProbeReturn::Drop | ProbeReturn::Handled => {}
-        _ => broadcast_event(outputs, &event).await,
+        ProbeReturn::Drop | ProbeReturn::Handled => None,
+        _ => Some(event),
     }
 }
 
@@ -79,9 +92,12 @@ pub(super) async fn emit_event(
 ///
 /// The inboxes are **unbounded** as a correctness choice, not convenience:
 /// an upstream send from task A to its parent B can coincide with B being
-/// parked in `send().await` into A's full data channel. A bounded upstream
+/// parked waiting for room in A's full data channel. A bounded upstream
 /// inbox would close that cycle into a deadlock; unbounded sends never
-/// await, so the cycle cannot form. Control events are rare and small.
+/// await, so the cycle cannot form. Control events are rare and small. A
+/// task parked that way reads its inbox meanwhile ([`Sending`], #606), and
+/// so does the segment that answers a queued seek (#892), but the flush trio
+/// it sends from inside [`handle_upstream_hop`] waits plainly.
 pub(super) struct UpstreamHop {
     pub(super) rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
     /// `(parent name, parent inbox)` — the async-spawned upstream peers.
@@ -223,6 +239,17 @@ pub(super) fn forward_to_parents(
 /// from it, and every emitted Time segment is installed back into it.
 /// Mid-graph tasks that emit no producer segments pass `None` — behavior is
 /// then exactly the pre-tracker one (base 0).
+///
+/// `inbox` is the task's own (`None` for a sink, which sends nothing). The
+/// `Segment` that answers a seek that does not flush is sent through a
+/// [`Sending`] that reads it while it waits for room, and what comes up
+/// meanwhile is handled here, by this function, before the segment goes on
+/// (#892): a flushing seek behind the queued one used to wait for room that,
+/// while paused, only its own flush makes — the paused sink discards once a
+/// node has answered a seek with a flush. A flush handled meanwhile drops
+/// the segment, which it supersedes. The flush trio a flushing seek sends
+/// still waits plainly: the flush is in the ledger by then, so a paused sink
+/// discards to make room for it.
 pub(super) async fn handle_upstream_hop(
     name: &str,
     element: &mut Box<DynAsyncElement<'static>>,
@@ -237,7 +264,9 @@ pub(super) async fn handle_upstream_hop(
     last_seek_epoch: &mut u64,
     warn_unhandled_seek: bool,
     pending_translation: &mut Option<PendingTranslation>,
-    tracker: Option<&mut SegmentTracker>,
+    mut tracker: Option<&mut SegmentTracker>,
+    inbox: Option<&mut Inbox>,
+    tracers: &TracerRegistry,
 ) -> HopOutcome {
     // What this node did with a seek, for the ledger (#391) — said before
     // the seek goes on, so no parent has seen what this node has not said
@@ -441,42 +470,91 @@ pub(super) async fn handle_upstream_hop(
             }
             .with_rate(seek.rate)
             .with_base(base);
-            if let Some(t) = tracker {
+            if let Some(t) = tracker.as_deref_mut() {
                 t.installed(&segment);
             }
-            let segment_emitted = match emit(Event::Segment(segment)) {
-                Some(ev) => {
+            let seek_done = || {
+                bus.post(crate::pipeline::bus::MessageKind::SeekDone {
+                    seqnum: seek.seqnum(),
+                    source: name.to_string(),
+                    format: seek.format,
+                    // Reverse playback starts at the range's top; forward
+                    // reports the element's landing (== segment start except
+                    // under ACCURATE, whose segment starts at the request).
+                    position: if reverse {
+                        stop
+                    } else {
+                        landing.map(|p| p.max(0) as u64).or(start.map(|p| p as u64))
+                    },
+                });
+            };
+            // A seek this one's segment waited behind, handled meanwhile:
+            // the newest, which the caller's bookkeeping follows.
+            let mut later: Option<HandledSeek> = None;
+            let mut done_posted = false;
+            let segment_emitted = match (emit(Event::Segment(segment)), inbox) {
+                // A queued seek's answer waits for room reading the inbox
+                // (#892): see the function's doc.
+                (Some(ev), Some(inbox)) if !flushing => {
+                    let made = own_epoch.load(Ordering::Acquire);
+                    let mut sending = Sending::new(outputs, Outbound::Event(ev));
+                    while let Step::Upstream(next) = sending.step(inbox, tracers).await {
+                        // This seek has landed; the bus hears so before it
+                        // hears of anything handled after it.
+                        if !done_posted {
+                            done_posted = true;
+                            seek_done();
+                        }
+                        let outcome = handle_upstream_hop_boxed(
+                            name,
+                            &mut *element,
+                            &next,
+                            outputs,
+                            src_pad,
+                            probe_registry,
+                            own_epoch,
+                            bus,
+                            parents,
+                            marker,
+                            &mut *last_seek_epoch,
+                            warn_unhandled_seek,
+                            &mut *pending_translation,
+                            tracker.as_deref_mut(),
+                            Some(&mut *inbox),
+                            tracers,
+                        )
+                        .await;
+                        if outcome.handled_seek.is_some() {
+                            later = outcome.handled_seek;
+                        }
+                        if own_epoch.load(Ordering::Acquire) > made {
+                            sending.superseded();
+                        }
+                    }
+                    true
+                }
+                (Some(ev), _) => {
                     broadcast_event(outputs, &ev).await;
                     true
                 }
-                None => false,
+                (None, _) => false,
             };
 
-            bus.post(crate::pipeline::bus::MessageKind::SeekDone {
-                seqnum: seek.seqnum(),
-                source: name.to_string(),
-                format: seek.format,
-                // Reverse playback starts at the range's top; forward
-                // reports the element's landing (== segment start except
-                // under ACCURATE, whose segment starts at the request).
-                position: if reverse {
-                    stop
-                } else {
-                    landing.map(|p| p.max(0) as u64).or(start.map(|p| p as u64))
-                },
-            });
+            if !done_posted {
+                seek_done();
+            }
             tracing::info!(
                 "source '{name}': seek {} handled, segment starts at {segment_start}",
                 seek.seqnum()
             );
             HopOutcome {
                 segment_emitted,
-                handled_seek: Some(HandledSeek {
+                handled_seek: later.or(Some(HandledSeek {
                     seqnum: seek.seqnum(),
                     format: seek.format,
                     flags: seek.flags,
                     stop,
-                }),
+                })),
             }
         }
         EventResult::Forward(translated) => {
@@ -597,4 +675,46 @@ pub(super) async fn handle_upstream_hop(
             HopOutcome::NONE
         }
     }
+}
+
+/// [`handle_upstream_hop`], boxed, for the call it makes of itself while a
+/// queued seek's `Segment` waits for room. The boxed future's type is named
+/// here, so the recursion needs no look inside it to be `Send`.
+#[allow(clippy::too_many_arguments)]
+fn handle_upstream_hop_boxed<'a>(
+    name: &'a str,
+    element: &'a mut Box<DynAsyncElement<'static>>,
+    event: &'a Event,
+    outputs: &'a [OutputBranch],
+    src_pad: &'a crate::pipeline::probe::PadRef,
+    probe_registry: &'a ProbeRegistry,
+    own_epoch: &'a AtomicU64,
+    bus: &'a BusHandle,
+    parents: &'a [(String, tokio::sync::mpsc::UnboundedSender<Event>)],
+    marker: Option<&'a SeekMarker>,
+    last_seek_epoch: &'a mut u64,
+    warn_unhandled_seek: bool,
+    pending_translation: &'a mut Option<PendingTranslation>,
+    tracker: Option<&'a mut SegmentTracker>,
+    inbox: Option<&'a mut Inbox>,
+    tracers: &'a TracerRegistry,
+) -> Pin<Box<dyn Future<Output = HopOutcome> + Send + 'a>> {
+    Box::pin(handle_upstream_hop(
+        name,
+        element,
+        event,
+        outputs,
+        src_pad,
+        probe_registry,
+        own_epoch,
+        bus,
+        parents,
+        marker,
+        last_seek_epoch,
+        warn_unhandled_seek,
+        pending_translation,
+        tracker,
+        inbox,
+        tracers,
+    ))
 }

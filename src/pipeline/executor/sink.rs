@@ -241,6 +241,8 @@ pub(super) fn spawn_sink_task(
                                     false,
                                     &mut pending_translation,
                                     None,
+                                    None,
+                                    &tracers,
                                 )
                                 .await;
                             }
@@ -249,24 +251,26 @@ pub(super) fn spawn_sink_task(
                         if matches!(stashed, Some(Message::Eos | Message::Error(_))) {
                             break;
                         }
-                        // A flush on its way back here (#531): the seek
-                        // ledger says whether one is, for a seek this sink
-                        // sent on or one that began above it. Until it
-                        // arrives, every buffer here is from before it, and
-                        // the flush would discard it, so it is discarded
-                        // now. Holding it leaves the links full, and a task
-                        // parked on one of them reads no inbox until it has
-                        // room: the seek would wait for resume. A seek that
-                        // is refused, or a second one sent before the first
-                        // flush came, is the ledger's to answer, not this
-                        // loop's. The cost of a refusal: what was discarded
-                        // before it is lost, since the refusing node reads
-                        // the seek only once it has room — the backlog in
-                        // front of it, bounded by the links (see
-                        // `a_seek_refused_while_paused_loses_only_the_backlog_in_front_of_the_refusal`).
+                        // A flush on its way here (#531): a node above has
+                        // handled a seek with one, for a seek this sink sent
+                        // on or one that began above it, and the seek ledger
+                        // says so. Until it arrives, every buffer here was
+                        // sent ahead of it, and the flush would discard it,
+                        // so it is discarded now: held, it would keep the
+                        // links full, and the flush would queue behind it
+                        // until the resume. A seek that has not been
+                        // answered yet discards nothing (#606): a task
+                        // parked on a full link reads its inbox while it
+                        // waits (`Sending`), so the seek gets where it is
+                        // answered without room being made for it, and if
+                        // it is refused, or passed on as one that does not
+                        // flush, nothing was lost (see
+                        // `a_seek_refused_while_paused_loses_nothing`). A
+                        // second seek sent before the first flush came is
+                        // the ledger's to answer, not this loop's.
                         let flush_coming = up_marker
                             .as_ref()
-                            .is_some_and(|marker| marker.awaits_flush(answered));
+                            .is_some_and(|marker| marker.flush_under_way(answered));
                         if flush_coming && matches!(stashed, Some(Message::Buffer(..))) {
                             stashed = None;
                             count += 1;
@@ -372,6 +376,8 @@ pub(super) fn spawn_sink_task(
                                 false,
                                 &mut pending_translation,
                                 None,
+                                None,
+                                &tracers,
                             )
                             .await;
                             continue;
@@ -542,6 +548,8 @@ pub(super) fn spawn_sink_task(
                                                 false,
                                                 &mut pending_translation,
                                                 None,
+                                                None,
+                                                &tracers,
                                             )
                                             .await;
                                         }

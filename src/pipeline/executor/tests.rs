@@ -518,7 +518,7 @@ fn a_deep_link_outgrows_the_codec_floor() {
     );
 }
 
-/// `deliver` gives the last place the buffer itself, so the consumer behind
+/// `Sending` gives the last place the buffer itself, so the consumer behind
 /// a lone bridge holds its slot alone and may write it (#541), however soon
 /// it runs. A source kept its own copy until after the push, and an RT
 /// element behind it sometimes found the slot shared. With two bridges the
@@ -546,7 +546,8 @@ async fn a_buffer_delivered_across_one_bridge_is_its_consumers_alone() {
     let tracers = TracerRegistry::new();
 
     let one = [bridge()];
-    assert!(deliver(buffer(0), 0, &[], &one, &tracers).await);
+    let sending = Sending::new(&[], Outbound::Buffer(buffer(0), 0)).bridges(&one);
+    assert!(sending.complete(&tracers).await);
     let mut crossed = one[0].try_pop().expect("the buffer crossed");
     assert!(
         crossed.as_bytes_mut().is_some(),
@@ -554,7 +555,8 @@ async fn a_buffer_delivered_across_one_bridge_is_its_consumers_alone() {
     );
 
     let two = [bridge(), bridge()];
-    assert!(deliver(buffer(1), 0, &[], &two, &tracers).await);
+    let sending = Sending::new(&[], Outbound::Buffer(buffer(1), 0)).bridges(&two);
+    assert!(sending.complete(&tracers).await);
     let (mut first, second) = (two[0].try_pop().unwrap(), two[1].try_pop().unwrap());
     assert!(first.as_bytes_mut().is_none(), "two consumers share it");
     drop(second);
@@ -562,6 +564,408 @@ async fn a_buffer_delivered_across_one_bridge_is_its_consumers_alone() {
         first.as_bytes_mut().is_some(),
         "and nothing else holds it once the other lets go"
     );
+}
+
+// ---- Sending: a send that reads the inbox (#606) -----------------------
+
+/// A `Block` branch on a channel of `capacity`, and its receiver.
+fn block_branch(capacity: usize) -> (OutputBranch, MsgReceiver<Message>) {
+    let (tx, rx) = message_channel(capacity);
+    let branch = OutputBranch {
+        tx: BranchTx::Mpsc(tx),
+        policy: LinkPolicy::Block,
+        sink_name: "sink".into(),
+        flow: None,
+    };
+    (branch, rx)
+}
+
+/// The PTS of every buffer waiting in `rx`, and whether anything else is.
+fn drain_pts(rx: &mut MsgReceiver<Message>) -> (Vec<u64>, usize) {
+    let (mut pts, mut other) = (Vec::new(), 0);
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            Message::Buffer(buffer, _) => pts.push(buffer.metadata().pts.nanos()),
+            _ => other += 1,
+        }
+    }
+    (pts, other)
+}
+
+fn buffer_at(arena: &SharedArena, pts: u64) -> Buffer {
+    let mut metadata = Metadata::new();
+    metadata.pts = ClockTime::from_nanos(pts);
+    Buffer::new(MemoryHandle::new(arena.acquire().unwrap()), metadata)
+}
+
+/// A message with room is sent before an upstream event that is already
+/// waiting: the inbox is read only while a send waits. A flushing seek that
+/// came up while a source's produced buffer was in hand used to be handled
+/// ahead of it, and `hls_src`'s `the_opening_segment_is_not_taken_for_a_seeks_answer`,
+/// whose source answers the seek only once that buffer is down, waited out
+/// its ten seconds (batch PR #906's CI).
+#[tokio::test]
+async fn a_send_with_room_goes_before_a_waiting_upstream_event() {
+    let arena = SharedArena::new(64, 4).unwrap();
+    let (free, mut free_rx) = block_branch(1);
+    let branches = [free];
+    let (up_tx, up_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut inbox = Inbox::new(Some(up_rx));
+    let tracers = TracerRegistry::new();
+    up_tx.send(Event::FlushStart).unwrap();
+
+    let mut sending = Sending::new(&branches, Outbound::Buffer(buffer_at(&arena, 7), 0));
+    match sending.step(&mut inbox, &tracers).await {
+        Step::Done(connected) => assert!(connected),
+        Step::Upstream(_) => panic!("the buffer had room: it goes first"),
+    }
+    assert_eq!(drain_pts(&mut free_rx), (vec![7], 0));
+    assert!(
+        matches!(inbox.try_recv(), Some(Event::FlushStart)),
+        "the event waits in the inbox, for the task's loop"
+    );
+}
+
+/// A fan-out send that an upstream event interrupts goes on to the branches
+/// still owed the buffer, and only to those: the free branch took it before
+/// the event came, the full one takes it once it has room, and neither gets
+/// it twice.
+#[tokio::test]
+async fn an_interrupted_fan_out_delivers_once_to_each_branch() {
+    let arena = SharedArena::new(64, 4).unwrap();
+    let (full, mut full_rx) = block_branch(1);
+    let (free, mut free_rx) = block_branch(1);
+    let BranchTx::Mpsc(tx) = &full.tx else {
+        unreachable!()
+    };
+    tx.try_send(Message::Eos).unwrap();
+    let branches = [full, free];
+    let (up_tx, up_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut inbox = Inbox::new(Some(up_rx));
+    let tracers = TracerRegistry::new();
+
+    let mut sending = Sending::new(&branches, Outbound::Buffer(buffer_at(&arena, 7), 0));
+    {
+        let step = sending.step(&mut inbox, &tracers);
+        let mut step = std::pin::pin!(step);
+        assert!(
+            futures::poll!(step.as_mut()).is_pending(),
+            "one branch has no room"
+        );
+        up_tx.send(Event::FlushStart).unwrap();
+        match step.await {
+            Step::Upstream(Event::FlushStart) => {}
+            _ => panic!("the event comes up while the full branch waits"),
+        }
+    }
+    assert!(sending.holds(), "the full branch is still owed the buffer");
+    assert_eq!(drain_pts(&mut free_rx), (vec![7], 0));
+    assert_eq!(drain_pts(&mut full_rx), (vec![], 1), "only what filled it");
+
+    match sending.step(&mut inbox, &tracers).await {
+        Step::Done(connected) => assert!(connected),
+        Step::Upstream(_) => panic!("nothing else came up"),
+    }
+    assert_eq!(
+        drain_pts(&mut full_rx),
+        (vec![7], 0),
+        "the full branch got it"
+    );
+    assert_eq!(
+        drain_pts(&mut free_rx),
+        (vec![], 0),
+        "and the free one not again"
+    );
+}
+
+/// A queued (non-flushing) seek that comes while a send waits does not
+/// interrupt it, and neither does what comes up behind it: the send reads on
+/// — here up to the inbox's close — but holds what it reads behind the seek,
+/// and hands nothing over, in that send or the next (the rest of the same
+/// input). The task takes it all, in the order it came, once it is back at
+/// its loop: the queued seek rides behind every output of the input, as it
+/// did in the inbox before #606, and what came up behind it keeps its place.
+/// The send used to stop reading at the seek, so a flushing seek behind it
+/// was never seen (#892, the test below).
+#[tokio::test]
+async fn a_queued_seek_waits_for_the_whole_input() {
+    use crate::event::{QosEvent, QosType, SeekEvent, SeekFlags};
+
+    let arena = SharedArena::new(64, 4).unwrap();
+    let (full, mut full_rx) = block_branch(1);
+    let BranchTx::Mpsc(tx) = &full.tx else {
+        unreachable!()
+    };
+    tx.try_send(Message::Eos).unwrap();
+    let branches = [full];
+    let (up_tx, up_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut inbox = Inbox::new(Some(up_rx));
+    let tracers = TracerRegistry::new();
+    let queued = SeekEvent::new_time(ClockTime::from_nanos(5)).with_flags(SeekFlags::KEY_UNIT);
+    let second = SeekEvent::new_time(ClockTime::from_nanos(6)).with_flags(SeekFlags::KEY_UNIT);
+    let qos = Event::Qos(QosEvent {
+        qos_type: QosType::Underflow,
+        proportion: 2.0,
+        jitter_ns: 0,
+        timestamp: ClockTime::NONE,
+        processed: 1,
+        dropped: 1,
+    });
+    up_tx.send(Event::Seek(queued.clone())).unwrap();
+
+    // The input's first output.
+    let mut sending = Sending::new(&branches, Outbound::Buffer(buffer_at(&arena, 9), 0));
+    {
+        let step = sending.step(&mut inbox, &tracers);
+        let mut step = std::pin::pin!(step);
+        assert!(
+            futures::poll!(step.as_mut()).is_pending(),
+            "the queued seek does not interrupt the send"
+        );
+        up_tx.send(qos).unwrap();
+        up_tx.send(Event::Seek(second.clone())).unwrap();
+        drop(up_tx);
+        assert!(
+            futures::poll!(step.as_mut()).is_pending(),
+            "nor does what comes up behind it"
+        );
+        assert_eq!(drain_pts(&mut full_rx), (vec![], 1), "room is made");
+        assert!(matches!(step.await, Step::Done(true)));
+    }
+    assert!(!sending.holds());
+
+    // Its second, sent with the link full again: still nothing goes over.
+    let mut sending = Sending::new(&branches, Outbound::Buffer(buffer_at(&arena, 10), 0));
+    {
+        let step = sending.step(&mut inbox, &tracers);
+        let mut step = std::pin::pin!(step);
+        assert!(
+            futures::poll!(step.as_mut()).is_pending(),
+            "the next send of the input hands nothing over either"
+        );
+        assert_eq!(drain_pts(&mut full_rx), (vec![9], 0));
+        assert!(matches!(step.await, Step::Done(true)));
+    }
+    assert_eq!(drain_pts(&mut full_rx), (vec![10], 0));
+
+    // Back at its loop, the task reads the inbox in its order.
+    match inbox.try_recv() {
+        Some(Event::Seek(seek)) => assert_eq!(seek.seqnum(), queued.seqnum()),
+        _ => panic!("the queued seek is first"),
+    }
+    assert!(
+        matches!(inbox.try_recv(), Some(Event::Qos(_))),
+        "then what came up behind it"
+    );
+    match inbox.try_recv() {
+        Some(Event::Seek(seek)) => assert_eq!(seek.seqnum(), second.seqnum()),
+        _ => panic!("in the order it came"),
+    }
+    assert!(inbox.try_recv().is_none());
+    assert!(
+        !inbox.is_open(),
+        "the sends read on behind the queued seek, up to the inbox's close"
+    );
+}
+
+/// #892: a flushing seek that comes up behind a queued one goes over at
+/// once, with what is held ahead of it, in the order they came — the queued
+/// seek, what came between, the flushing seek — one per `step`, while the
+/// branch is still full: nothing is sent meanwhile, and the message still
+/// waits. Held for the task's loop with the rest, the flushing seek waited
+/// for room that only its own flush makes while paused, and a pause made
+/// both seeks wait for the resume. Then nothing is held, and the send goes
+/// on.
+#[tokio::test]
+async fn a_flushing_seek_behind_a_queued_one_goes_over_at_once() {
+    use crate::event::{QosEvent, QosType, SeekEvent, SeekFlags};
+
+    let arena = SharedArena::new(64, 4).unwrap();
+    let (full, mut full_rx) = block_branch(1);
+    let BranchTx::Mpsc(tx) = &full.tx else {
+        unreachable!()
+    };
+    tx.try_send(Message::Eos).unwrap();
+    let branches = [full];
+    let (up_tx, up_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut inbox = Inbox::new(Some(up_rx));
+    let tracers = TracerRegistry::new();
+    let queued = SeekEvent::new_time(ClockTime::from_nanos(5)).with_flags(SeekFlags::KEY_UNIT);
+    let flushing = SeekEvent::new_time(ClockTime::from_nanos(6));
+    up_tx.send(Event::Seek(queued.clone())).unwrap();
+
+    let mut sending = Sending::new(&branches, Outbound::Buffer(buffer_at(&arena, 9), 0));
+    {
+        let step = sending.step(&mut inbox, &tracers);
+        let mut step = std::pin::pin!(step);
+        assert!(
+            futures::poll!(step.as_mut()).is_pending(),
+            "the queued seek alone does not interrupt the send"
+        );
+        up_tx
+            .send(Event::Qos(QosEvent {
+                qos_type: QosType::Underflow,
+                proportion: 2.0,
+                jitter_ns: 0,
+                timestamp: ClockTime::NONE,
+                processed: 1,
+                dropped: 1,
+            }))
+            .unwrap();
+        up_tx.send(Event::Seek(flushing.clone())).unwrap();
+        match futures::poll!(step.as_mut()) {
+            std::task::Poll::Ready(Step::Upstream(Event::Seek(seek))) => {
+                assert_eq!(seek.seqnum(), queued.seqnum(), "the queued seek goes first")
+            }
+            _ => panic!("a flushing seek behind the queued one lets it go, with the branch full"),
+        }
+    }
+    {
+        let step = sending.step(&mut inbox, &tracers);
+        let mut step = std::pin::pin!(step);
+        assert!(
+            matches!(
+                futures::poll!(step.as_mut()),
+                std::task::Poll::Ready(Step::Upstream(Event::Qos(_)))
+            ),
+            "then what came between"
+        );
+    }
+    {
+        let step = sending.step(&mut inbox, &tracers);
+        let mut step = std::pin::pin!(step);
+        match futures::poll!(step.as_mut()) {
+            std::task::Poll::Ready(Step::Upstream(Event::Seek(seek))) => {
+                assert_eq!(seek.seqnum(), flushing.seqnum(), "then the flushing seek")
+            }
+            _ => panic!("the flushing seek goes over last, with the branch still full"),
+        }
+    }
+    assert!(sending.holds(), "the buffer still waits");
+    assert!(inbox.try_recv().is_none(), "nothing is left held");
+    assert_eq!(
+        drain_pts(&mut full_rx),
+        (vec![], 1),
+        "nothing was sent meanwhile"
+    );
+
+    // Room: the send goes on.
+    assert!(matches!(
+        sending.step(&mut inbox, &tracers).await,
+        Step::Done(true)
+    ));
+    assert_eq!(drain_pts(&mut full_rx), (vec![9], 0));
+}
+
+/// A node that handles a flushing seek while it passes on a `FlushStart` to
+/// two branches, one of them full: the free branch has the forwarded start
+/// ahead of the node's own flush, the full one behind it — the `Sending` doc
+/// says why that is harmless. What matters here: each branch gets every
+/// flush event once, and nothing else comes between them.
+#[tokio::test]
+async fn a_flush_handled_while_forwarding_one_reaches_every_branch_once() {
+    let tracers = TracerRegistry::new();
+    let (full, mut full_rx) = block_branch(1);
+    let (free, mut free_rx) = block_branch(4);
+    let BranchTx::Mpsc(tx) = &full.tx else {
+        unreachable!()
+    };
+    tx.try_send(Message::Eos).unwrap();
+    let branches = [full, free];
+    let (up_tx, up_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut inbox = Inbox::new(Some(up_rx));
+
+    let mut sending = Sending::new(&branches, Outbound::Event(Event::FlushStart));
+    {
+        let step = sending.step(&mut inbox, &tracers);
+        let mut step = std::pin::pin!(step);
+        assert!(futures::poll!(step.as_mut()).is_pending());
+        up_tx
+            .send(Event::Seek(crate::event::SeekEvent::new_time(
+                ClockTime::from_nanos(6),
+            )))
+            .unwrap();
+        assert!(matches!(step.await, Step::Upstream(Event::Seek(_))));
+    }
+    // The node answers it with its own flush, which waits plainly; the full
+    // branch's room is made by its sink (a paused one discards, a flush
+    // being on its way).
+    let names = |rx: &mut MsgReceiver<Message>| {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|msg| match msg {
+                Message::Event(event) => event.name().to_string(),
+                Message::Eos => "eos".to_string(),
+                _ => "other".to_string(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut full_rx), ["eos"]);
+    broadcast_event(&branches, &Event::FlushStart).await;
+    let own_stop = Event::FlushStop(crate::event::FlushStopEvent::new(true));
+    let full_tail = {
+        let stop = broadcast_event(&branches, &own_stop);
+        let mut stop = std::pin::pin!(stop);
+        assert!(futures::poll!(stop.as_mut()).is_pending());
+        let first = names(&mut full_rx);
+        stop.await;
+        first
+    };
+    // Its own flush supersedes what it was sending, but not a flush event.
+    sending.superseded();
+    let rest = {
+        let step = sending.step(&mut inbox, &tracers);
+        let mut step = std::pin::pin!(step);
+        assert!(futures::poll!(step.as_mut()).is_pending());
+        let first = names(&mut full_rx);
+        assert!(matches!(step.await, Step::Done(true)));
+        first
+    };
+    let full_seen: Vec<String> = full_tail
+        .into_iter()
+        .chain(rest)
+        .chain(names(&mut full_rx))
+        .collect();
+    assert_eq!(
+        names(&mut free_rx),
+        ["flush-start", "flush-start", "flush-stop"],
+        "the free branch: the forwarded start, then the node's flush"
+    );
+    assert_eq!(
+        full_seen,
+        ["flush-start", "flush-stop", "flush-start"],
+        "the full branch: the node's flush, then the forwarded start"
+    );
+}
+
+/// What a node that handled a flushing seek mid-send drops, and what it
+/// still sends: the buffer and the lazy segment ahead of it go; a flush
+/// event it was passing on, which pairs with another, and an end of
+/// stream, stay.
+#[tokio::test]
+async fn a_flush_handled_mid_send_drops_only_what_it_supersedes() {
+    let arena = SharedArena::new(64, 4).unwrap();
+    let tracers = TracerRegistry::new();
+    let (branch, mut rx) = block_branch(4);
+    let branches = [branch];
+    let segment = Event::Segment(crate::event::SegmentEvent::new_time(ClockTime::ZERO, None));
+
+    let mut sending =
+        Sending::new(&branches, Outbound::Buffer(buffer_at(&arena, 1), 0)).preceded_by(segment);
+    sending.superseded();
+    assert!(!sending.holds(), "the buffer and its segment are dropped");
+    assert!(
+        sending.complete(&tracers).await,
+        "and the branch still counts"
+    );
+    assert_eq!(drain_pts(&mut rx), (vec![], 0));
+
+    for kept in [Outbound::Event(Event::FlushStart), Outbound::Eos] {
+        let mut sending = Sending::new(&branches, kept);
+        sending.superseded();
+        assert!(sending.holds());
+        assert!(sending.complete(&tracers).await);
+        assert_eq!(drain_pts(&mut rx), (vec![], 1));
+    }
 }
 
 // ---- Pause transitions (#668) -----------------------------------------

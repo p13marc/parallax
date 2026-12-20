@@ -115,6 +115,24 @@ impl SeekLedger {
             .iter()
             .any(|&parent| self.open(parent, onward, answered))
     }
+
+    /// Whether `node` or a live ancestor of it has handled a seek with a
+    /// flush newer than `answered`: the half of [`open`](Self::open) that
+    /// says a flush *is* on its way, without the half that says a seek may
+    /// still bring one. A finished node ends the walk, as there; its own
+    /// flush, sent before it finished, still counts.
+    fn flushing(&self, node: usize, answered: u64) -> bool {
+        let mark = &self.marks[node];
+        if mark.flushed.load(Ordering::Acquire) > answered {
+            return true;
+        }
+        if mark.seen.load(Ordering::Acquire) == FINISHED {
+            return false;
+        }
+        self.parents[node]
+            .iter()
+            .any(|&parent| self.flushing(parent, answered))
+    }
 }
 
 /// One node's handle on the ledger.
@@ -152,6 +170,20 @@ impl SeekMarker {
         self.ledger.parents[self.me]
             .iter()
             .any(|&parent| self.ledger.open(parent, sent, answered))
+    }
+
+    /// Whether a flush newer than the one this node last saw (`answered`)
+    /// is on its way to it: a node above it has handled a seek with one
+    /// (#606). Unlike [`awaits_flush`](Self::awaits_flush), a seek that has
+    /// not been answered yet does not count: it may still be refused, or
+    /// passed on as one that does not flush, and then no flush comes. A
+    /// node records the flush before it sends it, so once this answers
+    /// `true`, whatever reaches this node until that flush arrives was sent
+    /// ahead of it.
+    pub(crate) fn flush_under_way(&self, answered: u64) -> bool {
+        self.ledger.parents[self.me]
+            .iter()
+            .any(|&parent| self.ledger.flushing(parent, answered))
     }
 
     /// A future that completes at the next change anywhere in the ledger.
@@ -315,6 +347,53 @@ mod tests {
         marks[1].record(32, Did::Flushed);
         assert!(marks[3].awaits_flush(0), "b's flush is coming");
         assert!(!marks[3].awaits_flush(32));
+    }
+
+    /// #606: a seek on its way is not a flush on its way. Only a node that
+    /// handled it with one puts a flush under way, until it arrives.
+    #[test]
+    fn a_flush_is_under_way_only_once_a_node_has_flushed() {
+        let (_ledger, marks) = chain();
+        marks[3].record(16, Did::Forwarded(16));
+        marks[2].record(16, Did::Forwarded(16));
+        marks[1].record(16, Did::Forwarded(16));
+        assert!(marks[3].awaits_flush(0), "the source has not answered");
+        assert!(!marks[3].flush_under_way(0), "and has flushed nothing");
+        marks[0].record(16, Did::Flushed);
+        assert!(marks[3].flush_under_way(0), "its flush is on the way");
+        assert!(!marks[3].flush_under_way(16), "and once seen, it has come");
+    }
+
+    /// #606: a refusal never starts a flush, wherever it happens.
+    #[test]
+    fn a_refused_seek_puts_no_flush_under_way() {
+        let (_ledger, marks) = chain();
+        marks[3].record(16, Did::Forwarded(16));
+        marks[2].record(16, Did::Ended);
+        assert!(!marks[3].flush_under_way(0));
+        assert!(!marks[3].awaits_flush(0));
+    }
+
+    /// A flush made by a node that then finished still comes down; one made
+    /// above a finished node cannot come through it.
+    #[test]
+    fn a_finished_node_carries_its_own_flush_and_no_other() {
+        let (_ledger, marks) = chain();
+        let [source, demux, decoder, sink] = <[SeekMarker; 4]>::try_from(marks).ok().unwrap();
+        source.record(16, Did::Flushed);
+        assert!(sink.flush_under_way(0), "the source's flush is on its way");
+        decoder.record(32, Did::Flushed);
+        drop(decoder);
+        assert!(
+            sink.flush_under_way(16),
+            "the decoder's flush was sent before it finished"
+        );
+        source.record(48, Did::Flushed);
+        assert!(
+            !sink.flush_under_way(32),
+            "a flush above the finished decoder cannot get past it"
+        );
+        drop((source, demux));
     }
 
     #[tokio::test]

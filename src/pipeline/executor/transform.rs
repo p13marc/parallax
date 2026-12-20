@@ -83,8 +83,8 @@ pub(super) fn spawn_transform_task(
             // Split the hop: tokio recv needs `&mut rx` while the parents
             // list stays shared with the handler calls.
             let (mut up_rx, up_parents, up_marker) = match upstream {
-                Some(hop) => (Some(hop.rx), hop.parents, hop.marker),
-                None => (None, Vec::new(), None),
+                Some(hop) => (Inbox::new(Some(hop.rx)), hop.parents, hop.marker),
+                None => (Inbox::default(), Vec::new(), None),
             };
             let mut last_seek_epoch: u64 = 0;
             // #163 phase B: set when this element converts a seek into another
@@ -93,6 +93,48 @@ pub(super) fn spawn_transform_task(
             let mut pending_translation: Option<PendingTranslation> = None;
             // #391: what reopened a stream that had ended, to go round again.
             let mut replay: Option<Message> = None;
+            // Send through `Sending`, reading the inbox while it waits for
+            // room, and handle what comes up it as the loop below does
+            // (#606): a seek reaches this task, and goes on, however full
+            // its link is. What this element made before a flushing seek it
+            // handles meanwhile (`$made`: the epoch it was made in) is
+            // dropped; the caller drops the rest. A queued seek stays in the
+            // inbox until the loop head, behind every output of the input in
+            // hand. Evaluates to whether anything downstream still listens.
+            macro_rules! send_through {
+                ($sending:expr, $made:expr) => {{
+                    let mut sending = $sending;
+                    loop {
+                        match sending.step(&mut up_rx, &tracers).await {
+                            Step::Done(connected) => break connected,
+                            Step::Upstream(event) => {
+                                let _ = handle_upstream_hop(
+                                    &name,
+                                    &mut element,
+                                    &event,
+                                    &outputs,
+                                    &src_pad,
+                                    &probe_registry,
+                                    &own_epoch,
+                                    &bus,
+                                    &up_parents,
+                                    up_marker.as_ref(),
+                                    &mut last_seek_epoch,
+                                    false,
+                                    &mut pending_translation,
+                                    None,
+                                    Some(&mut up_rx),
+                                    &tracers,
+                                )
+                                .await;
+                                if own_epoch.load(Ordering::Acquire) > $made {
+                                    sending.superseded();
+                                }
+                            }
+                        }
+                    }
+                }};
+            }
             // Standard path: read from the link channel
             loop {
                 tracing::trace!("transform '{}': waiting for input", name);
@@ -102,17 +144,14 @@ pub(super) fn spawn_transform_task(
                 // them toward the sources.
                 let data = if let Some(msg) = replay.take() {
                     Some(msg)
-                } else if up_rx.is_some() {
+                } else if up_rx.is_open() {
                     // `biased` polls the inbox first so control outruns queued
                     // data; both receives are cancel-safe, so the losing
                     // branch simply resumes next iteration.
-                    let incoming = {
-                        let rx_up = up_rx.as_mut().expect("checked above");
-                        tokio::select! {
-                            biased;
-                            ev = rx_up.recv() => Incoming::Upstream(ev),
-                            msg = rx.recv() => Incoming::Data(msg),
-                        }
+                    let incoming = tokio::select! {
+                        biased;
+                        ev = up_rx.recv() => Incoming::Upstream(ev),
+                        msg = rx.recv() => Incoming::Data(msg),
                     };
                     match incoming {
                         Incoming::Upstream(Some(event)) => {
@@ -131,15 +170,14 @@ pub(super) fn spawn_transform_task(
                                 false,
                                 &mut pending_translation,
                                 None,
+                                Some(&mut up_rx),
+                                &tracers,
                             )
                             .await;
                             continue;
                         }
-                        Incoming::Upstream(None) => {
-                            // Inbox closed (handle dropped): stop selecting.
-                            up_rx = None;
-                            continue;
-                        }
+                        // Inbox closed (handle dropped): no longer selected.
+                        Incoming::Upstream(None) => continue,
                         Incoming::Data(msg) => msg,
                     }
                 } else {
@@ -202,9 +240,10 @@ pub(super) fn spawn_transform_task(
                                         _ => {}
                                     }
                                     shed.reset();
-                                    if !deliver(out, in_epoch, &outputs, &output_bridges, &tracers)
-                                        .await
-                                    {
+                                    let sending =
+                                        Sending::new(&outputs, Outbound::Buffer(out, in_epoch))
+                                            .bridges(&output_bridges);
+                                    if !send_through!(sending, in_epoch) {
                                         // #191: nobody downstream is listening;
                                         // exiting drops our input rx so the
                                         // producer above stops too.
@@ -213,6 +252,15 @@ pub(super) fn spawn_transform_task(
                                              gone, stopping"
                                         );
                                         return Ok(());
+                                    }
+                                    // #606: this element handled a flushing
+                                    // seek while it waited. The rest of what
+                                    // this input made is from before it.
+                                    if own_epoch.load(Ordering::Acquire) > in_epoch {
+                                        if next.take().is_some() {
+                                            while element.take_pending().is_some() {}
+                                        }
+                                        break;
                                     }
                                 }
                             }
@@ -274,7 +322,8 @@ pub(super) fn spawn_transform_task(
                                 ProbeReturn::Drop | ProbeReturn::Handled => continue,
                                 _ => {}
                             }
-                            broadcast_event(&outputs, &fwd).await;
+                            let made = own_epoch.load(Ordering::Acquire);
+                            send_through!(Sending::new(&outputs, Outbound::Event(fwd)), made);
                         }
                     }
                     Some(Message::Error(err)) => {
@@ -304,21 +353,28 @@ pub(super) fn spawn_transform_task(
                                     buffers.len()
                                 );
                                 for buffer in buffers {
-                                    let _ = deliver(
-                                        buffer,
-                                        in_epoch,
-                                        &outputs,
-                                        &output_bridges,
-                                        &tracers,
-                                    )
-                                    .await;
+                                    // From before a flush this element
+                                    // handled meanwhile (#606).
+                                    if own_epoch.load(Ordering::Acquire) > in_epoch {
+                                        break;
+                                    }
+                                    let sending =
+                                        Sending::new(&outputs, Outbound::Buffer(buffer, in_epoch))
+                                            .bridges(&output_bridges);
+                                    send_through!(sending, in_epoch);
                                 }
                             }
                             Err(e) => {
                                 tracing::warn!("flush error in '{}': {}", name, e);
                             }
                         }
-                        send_eos(&outputs, &output_bridges).await;
+                        // The end of this element's input: a flush it
+                        // handles meanwhile does not restart that, so it
+                        // still goes (`superseded` keeps it).
+                        send_through!(Sending::new(&outputs, Outbound::Eos), in_epoch);
+                        for bridge in &output_bridges {
+                            bridge.signal_eos();
+                        }
                         // #391: see spawn_source_task's end. A seek can
                         // still come up through here and a flush back down.
                         if up_marker.is_none() || !output_bridges.is_empty() {
@@ -327,28 +383,29 @@ pub(super) fn spawn_transform_task(
                         let resumed = loop {
                             tokio::select! {
                                 biased;
-                                event = next_upstream(&mut up_rx) => match event {
-                                    Some(event) => {
-                                        let _ = handle_upstream_hop(
-                                            &name,
-                                            &mut element,
-                                            &event,
-                                            &outputs,
-                                            &src_pad,
-                                            &probe_registry,
-                                            &own_epoch,
-                                            &bus,
-                                            &up_parents,
-                                            up_marker.as_ref(),
-                                            &mut last_seek_epoch,
-                                            false,
-                                            &mut pending_translation,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    None => up_rx = None,
-                                },
+                                // A closed inbox gives `None` once, which sits this
+                                // round out, and waits forever after.
+                                Some(event) = up_rx.recv() => {
+                                    let _ = handle_upstream_hop(
+                                        &name,
+                                        &mut element,
+                                        &event,
+                                        &outputs,
+                                        &src_pad,
+                                        &probe_registry,
+                                        &own_epoch,
+                                        &bus,
+                                        &up_parents,
+                                        up_marker.as_ref(),
+                                        &mut last_seek_epoch,
+                                        false,
+                                        &mut pending_translation,
+                                        None,
+                                        Some(&mut up_rx),
+                                        &tracers,
+                                    )
+                                    .await;
+                                }
                                 msg = rx.recv() => match msg {
                                     Some(Message::Eos) => {}
                                     other => break other,
@@ -412,7 +469,9 @@ pub(super) fn spawn_transform_task(
                                 }
                                 shed.reset();
                                 let epoch = own_epoch.load(Ordering::Acquire);
-                                if !deliver(out, epoch, &outputs, &output_bridges, &tracers).await {
+                                let sending = Sending::new(&outputs, Outbound::Buffer(out, epoch))
+                                    .bridges(&output_bridges);
+                                if !sending.complete(&tracers).await {
                                     // #191: see the channel path.
                                     tracing::info!(
                                         "transform '{name}': all downstream receivers gone, \
@@ -456,7 +515,9 @@ pub(super) fn spawn_transform_task(
                             };
                             for buffer in buffers {
                                 let epoch = own_epoch.load(Ordering::Acquire);
-                                let _ = deliver(buffer, epoch, &outputs, &output_bridges, &tracers)
+                                Sending::new(&outputs, Outbound::Buffer(buffer, epoch))
+                                    .bridges(&output_bridges)
+                                    .complete(&tracers)
                                     .await;
                             }
                         }

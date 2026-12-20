@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// One output buffer on its way, behind the lazy segment when it is the
+/// first since the start or since a flush: the output re-anchors at it.
+fn muxed<'a>(
+    outputs: &'a [OutputBranch],
+    out: Buffer,
+    epoch: u64,
+    segment_sent: &mut bool,
+    src_pad: &crate::pipeline::probe::PadRef,
+    probes: &ProbeRegistry,
+) -> Sending<'a> {
+    let segment = if *segment_sent {
+        None
+    } else {
+        *segment_sent = true;
+        src_probed(src_pad, probes, Event::Segment(initial_segment_for(&out)))
+    };
+    let sending = Sending::new(outputs, Outbound::Buffer(out, epoch));
+    match segment {
+        Some(segment) => sending.preceded_by(segment),
+        None => sending,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_muxer_task(
     name: String,
@@ -56,14 +79,53 @@ pub(super) fn spawn_muxer_task(
         let mut in_epoch: u64 = 0;
 
         let (mut up_rx, up_parents, up_marker) = match upstream {
-            Some(hop) => (Some(hop.rx), hop.parents, hop.marker),
-            None => (None, Vec::new(), None),
+            Some(hop) => (Inbox::new(Some(hop.rx)), hop.parents, hop.marker),
+            None => (Inbox::default(), Vec::new(), None),
         };
         let mut last_seek_epoch: u64 = 0;
         // #163 phase B: set when this element converts a seek into another
         // format and forwards it upstream; cleared when the completion is
         // reported in the format the application asked in.
         let mut pending_translation: Option<PendingTranslation> = None;
+        // Send through `Sending`, reading the inbox while it waits for room,
+        // and handle what comes up it as the loop below does (#606). What
+        // this muxer made before a flushing seek it handles meanwhile
+        // (`$made`: the epoch it was made in) is dropped. A queued seek
+        // stays in the inbox until the loop head.
+        macro_rules! send_through {
+            ($sending:expr, $made:expr) => {{
+                let mut sending = $sending;
+                loop {
+                    match sending.step(&mut up_rx, &tracers).await {
+                        Step::Done(connected) => break connected,
+                        Step::Upstream(event) => {
+                            let _ = handle_upstream_hop(
+                                &name,
+                                &mut element,
+                                &event,
+                                &outputs,
+                                &src_pad,
+                                &probe_registry,
+                                &own_epoch,
+                                &bus,
+                                &up_parents,
+                                up_marker.as_ref(),
+                                &mut last_seek_epoch,
+                                false,
+                                &mut pending_translation,
+                                None,
+                                Some(&mut up_rx),
+                                &tracers,
+                            )
+                            .await;
+                            if own_epoch.load(Ordering::Acquire) > $made {
+                                sending.superseded();
+                            }
+                        }
+                    }
+                }
+            }};
+        }
         loop {
             // Upstream events (#163) take priority over data; a muxer that
             // does not handle one forwards it to every input branch's
@@ -71,15 +133,14 @@ pub(super) fn spawn_muxer_task(
             // `MuxInputs::next_msg` consumes a message only in the poll
             // that returns it, with the receivers owned outside the future
             // — both branches are safe to lose.
-            let item = match up_rx.as_mut() {
-                Some(rx_up) => {
-                    tokio::select! {
-                        biased;
-                        ev = rx_up.recv() => Err(ev),
-                        item = inputs.next_msg() => Ok(item),
-                    }
+            let item = if up_rx.is_open() {
+                tokio::select! {
+                    biased;
+                    ev = up_rx.recv() => Err(ev),
+                    item = inputs.next_msg() => Ok(item),
                 }
-                None => Ok(inputs.next_msg().await),
+            } else {
+                Ok(inputs.next_msg().await)
             };
             let item = match item {
                 Err(Some(event)) => {
@@ -98,15 +159,14 @@ pub(super) fn spawn_muxer_task(
                         false,
                         &mut pending_translation,
                         None,
+                        Some(&mut up_rx),
+                        &tracers,
                     )
                     .await;
                     continue;
                 }
-                Err(None) => {
-                    // Inbox closed (handle dropped): stop selecting on it.
-                    up_rx = None;
-                    continue;
-                }
+                // Inbox closed (handle dropped): no longer selected.
+                Err(None) => continue,
                 Ok(i) => i,
             };
             let Some((idx, msg)) = item else {
@@ -155,17 +215,15 @@ pub(super) fn spawn_muxer_task(
                                 ProbeReturn::Drop | ProbeReturn::Handled => continue,
                                 _ => {}
                             }
-                            if !segment_sent {
-                                segment_sent = true;
-                                emit_event(
-                                    &outputs,
-                                    &src_pad,
-                                    &probe_registry,
-                                    Event::Segment(initial_segment_for(&out)),
-                                )
-                                .await;
-                            }
-                            broadcast(&outputs, out, in_epoch, &tracers).await;
+                            let sending = muxed(
+                                &outputs,
+                                out,
+                                in_epoch,
+                                &mut segment_sent,
+                                &src_pad,
+                                &probe_registry,
+                            );
+                            send_through!(sending, in_epoch);
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -211,7 +269,8 @@ pub(super) fn spawn_muxer_task(
                                 ProbeReturn::Drop | ProbeReturn::Handled => continue,
                                 _ => {}
                             }
-                            broadcast_event(&outputs, &fwd).await;
+                            let made = own_epoch.load(Ordering::Acquire);
+                            send_through!(Sending::new(&outputs, Outbound::Event(fwd)), made);
                         }
                         _ => {}
                     }
@@ -238,17 +297,15 @@ pub(super) fn spawn_muxer_task(
                         if let Ok(Some(out)) =
                             guard(&name, hybrid_process(&mut element, inline_dispatch, None)).await
                         {
-                            if !segment_sent {
-                                segment_sent = true;
-                                emit_event(
-                                    &outputs,
-                                    &src_pad,
-                                    &probe_registry,
-                                    Event::Segment(initial_segment_for(&out)),
-                                )
-                                .await;
-                            }
-                            broadcast(&outputs, out, in_epoch, &tracers).await;
+                            let sending = muxed(
+                                &outputs,
+                                out,
+                                in_epoch,
+                                &mut segment_sent,
+                                &src_pad,
+                                &probe_registry,
+                            );
+                            send_through!(sending, in_epoch);
                         }
                         // Flush any buffered data before propagating EOS
                         match guard(&name, element.flush()).await {
@@ -259,24 +316,29 @@ pub(super) fn spawn_muxer_task(
                                     Output::Multiple(v) => v,
                                 };
                                 for buffer in buffers {
-                                    if !segment_sent {
-                                        segment_sent = true;
-                                        emit_event(
-                                            &outputs,
-                                            &src_pad,
-                                            &probe_registry,
-                                            Event::Segment(initial_segment_for(&buffer)),
-                                        )
-                                        .await;
+                                    // From before a flush this muxer
+                                    // handled meanwhile (#606).
+                                    if own_epoch.load(Ordering::Acquire) > in_epoch {
+                                        break;
                                     }
-                                    broadcast(&outputs, buffer, in_epoch, &tracers).await;
+                                    let sending = muxed(
+                                        &outputs,
+                                        buffer,
+                                        in_epoch,
+                                        &mut segment_sent,
+                                        &src_pad,
+                                        &probe_registry,
+                                    );
+                                    send_through!(sending, in_epoch);
                                 }
                             }
                             Err(e) => {
                                 tracing::warn!("flush error in '{}': {}", name, e);
                             }
                         }
-                        broadcast_eos(&outputs).await;
+                        // A muxer does not restart on a flush it handles, so
+                        // its end still goes (`superseded` keeps it).
+                        send_through!(Sending::new(&outputs, Outbound::Eos), in_epoch);
                         break;
                     }
                 }

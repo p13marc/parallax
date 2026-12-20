@@ -1134,6 +1134,47 @@ it did before #537. Frozen at `NONE`, the resume folded `NONE` into the
 offset, and the clock read `NONE` from then on. A resume that finds no
 reading folds nothing in.
 
+### Fixed: a seek reaches an element waiting for room on a full link, and a refused seek while paused loses nothing (#606, #892)
+
+A task waiting to send on a full link read nothing else until it had room,
+so a seek sent up to it waited for everything downstream to drain. Since
+#531 a paused sink made that room by discarding what it held as soon as a
+flushing seek was asked for; if an element on the way refused the seek, or
+passed it on as one that does not flush, what had been discarded was lost
+and playback resumed further on. Without a pause, the seek waited behind a
+sink that had stopped taking buffers. Every task now waits for room with
+`Sender::reserve()` raced against its upstream inbox, and handles a seek
+that comes meanwhile before it sends on; a fan-out send that is
+interrupted goes on only to the branches that have not taken the message.
+An element that answers the seek with a flush drops what it was sending
+and the rest of what that input made. A seek that does not flush still
+rides behind the data: read while a send waits, it is held, with whatever
+comes up behind it, and handled once every output of the input in hand has
+gone, so a `Segment` that answers it does not overtake data made before it.
+Unless a flushing seek comes up behind it (#892): then everything held is
+handled at once, in order, the queued seek first, and its `Segment` may
+overtake data that the flush behind it supersedes. Held to the end of the
+input, the flushing seek waited for room that, while paused, only its own
+flush makes, and a pause made both seeks wait for the resume. The segment
+that answers a queued seek waits for room reading the inbox too, so an
+element parked on a full link that answers both seeks gets to the second.
+A paused sink discards only once an element has answered the seek with a
+flush that is on its way to it, so a refused seek discards nothing.
+
+Element and plugin authors can see one change: `handle_upstream_event` may
+now be called while what the element last made is still leaving — the
+buffer a source produced, the outputs of one input after the first buffer
+of an `Output::Multiple` has gone and before the rest have (they wait in
+`take_pending`), part of a demuxer's routed batch. An element must not
+assume that what it made has fully left. If it answers with a flush, the
+executor drops the rest of what it made before (it drains `take_pending`
+and stops the batch); otherwise it goes on sending it after the call, so
+an element leaves its outputs as they are unless it flushes. Only a
+flushing seek, or an event that is not a seek, comes in between: a seek
+that does not flush, and anything that comes up behind it, is offered once
+everything the input made has gone, unless a flushing seek follows it,
+when they are all offered, in order, just ahead of that one.
+
 ### Fixed: `VpxDecoder` no longer hands libvpx a frame that is still on screen (#570)
 
 A pooled frame buffer marked "in the pipeline" with a flag. VP9's

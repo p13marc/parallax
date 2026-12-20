@@ -23,7 +23,7 @@ pub(super) fn spawn_source_task(
     probe_registry: ProbeRegistry,
     tracers: TracerRegistry,
     stop: Arc<AtomicBool>,
-    mut upstream: UpstreamHop,
+    upstream: UpstreamHop,
     pause_rx: watch::Receiver<bool>,
     own_epoch: Arc<AtomicU64>,
     bus: BusHandle,
@@ -82,6 +82,56 @@ pub(super) fn spawn_source_task(
         let mut pending_translation: Option<PendingTranslation> = None;
         let mut count: u64 = 0;
         let mut would_block_count: u64 = 0;
+        let UpstreamHop {
+            rx,
+            parents: up_parents,
+            marker: up_marker,
+        } = upstream;
+        let mut up_rx = Inbox::new(Some(rx));
+
+        // Send through `Sending`, reading the inbox while it waits for room,
+        // and handle what comes up it as the control drain below does
+        // (#606): a seek reaches this source however full its link is. What
+        // it made before a flushing seek it handles meanwhile (`$made`: the
+        // epoch it was made in) is dropped. A queued seek stays in the inbox
+        // for the control drain, behind the buffer in hand. Evaluates to
+        // whether anything downstream still listens.
+        macro_rules! send_through {
+            ($sending:expr, $made:expr) => {{
+                let mut sending = $sending;
+                loop {
+                    match sending.step(&mut up_rx, &tracers).await {
+                        Step::Done(connected) => break connected,
+                        Step::Upstream(event) => {
+                            let outcome = handle_upstream_hop(
+                                &name,
+                                &mut element,
+                                &event,
+                                &outputs,
+                                &src_pad,
+                                &probe_registry,
+                                &own_epoch,
+                                &bus,
+                                &up_parents,
+                                up_marker.as_ref(),
+                                &mut last_seek_epoch,
+                                warn_unhandled_seek,
+                                &mut pending_translation,
+                                Some(&mut segment_tracker),
+                                Some(&mut up_rx),
+                                &tracers,
+                            )
+                            .await;
+                            segment_sent |= outcome.segment_emitted;
+                            track_segment_seek(&outcome, &mut segment_seek);
+                            if own_epoch.load(Ordering::Acquire) > $made {
+                                sending.superseded();
+                            }
+                        }
+                    }
+                }
+            }};
+        }
 
         loop {
             // Cooperative stop (PipelineHandle::stop/abort): end the loop
@@ -101,7 +151,7 @@ pub(super) fn spawn_source_task(
             // future mid-await could lose the buffer it was about to return.
             // The cost is that a source blocked inside `process_source` sees
             // the event only when that call returns — same caveat as `stop`.
-            while let Ok(event) = upstream.rx.try_recv() {
+            while let Some(event) = up_rx.try_recv() {
                 let outcome = handle_upstream_hop(
                     &name,
                     &mut element,
@@ -111,12 +161,14 @@ pub(super) fn spawn_source_task(
                     &probe_registry,
                     &own_epoch,
                     &bus,
-                    &upstream.parents,
-                    upstream.marker.as_ref(),
+                    &up_parents,
+                    up_marker.as_ref(),
                     &mut last_seek_epoch,
                     warn_unhandled_seek,
                     &mut pending_translation,
                     Some(&mut segment_tracker),
+                    Some(&mut up_rx),
+                    &tracers,
                 )
                 .await;
                 segment_sent |= outcome.segment_emitted;
@@ -127,7 +179,7 @@ pub(super) fn spawn_source_task(
             // resumed. Control events still drain so a seek can land while
             // paused, and stop still wins.
             while *pause_rx.borrow() && !stop.load(Ordering::Acquire) {
-                while let Ok(event) = upstream.rx.try_recv() {
+                while let Some(event) = up_rx.try_recv() {
                     let outcome = handle_upstream_hop(
                         &name,
                         &mut element,
@@ -137,12 +189,14 @@ pub(super) fn spawn_source_task(
                         &probe_registry,
                         &own_epoch,
                         &bus,
-                        &upstream.parents,
-                        upstream.marker.as_ref(),
+                        &up_parents,
+                        up_marker.as_ref(),
                         &mut last_seek_epoch,
                         warn_unhandled_seek,
                         &mut pending_translation,
                         Some(&mut segment_tracker),
+                        Some(&mut up_rx),
+                        &tracers,
                     )
                     .await;
                     segment_sent |= outcome.segment_emitted;
@@ -158,6 +212,10 @@ pub(super) fn spawn_source_task(
                 Ok(SourceResult::Buffer(buffer)) => {
                     count += 1;
                     would_block_count = 0; // Reset
+                    // Stamped now: a seek handled in this iteration's control
+                    // drain already bumped the epoch, so this buffer —
+                    // produced after the reposition — carries the new one.
+                    let epoch = own_epoch.load(Ordering::Acquire);
 
                     // Lazy initial segment, anchored at this first buffer's
                     // PTS (#165) — emitted before the buffer's own probes so
@@ -177,8 +235,16 @@ pub(super) fn spawn_source_task(
                             initial_segment_for(&buffer)
                         };
                         segment_tracker.installed(&segment);
-                        emit_event(&outputs, &src_pad, &probe_registry, Event::Segment(segment))
-                            .await;
+                        if let Some(event) =
+                            src_probed(&src_pad, &probe_registry, Event::Segment(segment))
+                        {
+                            send_through!(Sending::new(&outputs, Outbound::Event(event)), epoch);
+                        }
+                        // A flushing seek handled while the segment waited:
+                        // this buffer is from before it (#606).
+                        if own_epoch.load(Ordering::Acquire) > epoch {
+                            continue;
+                        }
                     }
                     segment_tracker.observe(buffer.metadata().pts);
 
@@ -197,11 +263,9 @@ pub(super) fn spawn_source_task(
                         count,
                         buffer.len()
                     );
-                    // Stamped at send time: a seek handled in this iteration's
-                    // control drain already bumped the epoch, so this buffer —
-                    // produced after the reposition — carries the new one.
-                    let epoch = own_epoch.load(Ordering::Acquire);
-                    if !deliver(buffer, epoch, &outputs, &output_bridges, &tracers).await {
+                    let sending = Sending::new(&outputs, Outbound::Buffer(buffer, epoch))
+                        .bridges(&output_bridges);
+                    if !send_through!(sending, epoch) {
                         // Every downstream receiver is gone (a sink failed, or
                         // the pipeline is being torn down). Producing further
                         // buffers would be a busy loop into a closed channel.
@@ -256,7 +320,48 @@ pub(super) fn spawn_source_task(
                         continue;
                     }
                     tracing::info!("source '{}': EOS after {} buffers", name, count);
-                    broadcast_eos(&outputs).await;
+                    // The end waits for room as a buffer does, reading the
+                    // inbox meanwhile (#606). A flushing seek this source
+                    // handles before the end has gone restarts the stream:
+                    // the end is not sent, and producing goes on from where
+                    // the seek landed. A queued seek that comes while it
+                    // waits stays in the inbox, and the wait below refuses
+                    // it once the end has gone, as it does any seek after
+                    // the end that cannot restart it.
+                    let ended_at = own_epoch.load(Ordering::Acquire);
+                    let mut sending = Sending::new(&outputs, Outbound::Eos);
+                    let mut restarted = false;
+                    while let Step::Upstream(event) = sending.step(&mut up_rx, &tracers).await {
+                        let outcome = handle_upstream_hop(
+                            &name,
+                            &mut element,
+                            &event,
+                            &outputs,
+                            &src_pad,
+                            &probe_registry,
+                            &own_epoch,
+                            &bus,
+                            &up_parents,
+                            up_marker.as_ref(),
+                            &mut last_seek_epoch,
+                            warn_unhandled_seek,
+                            &mut pending_translation,
+                            Some(&mut segment_tracker),
+                            Some(&mut up_rx),
+                            &tracers,
+                        )
+                        .await;
+                        segment_sent |= outcome.segment_emitted;
+                        track_segment_seek(&outcome, &mut segment_seek);
+                        if own_epoch.load(Ordering::Acquire) > ended_at {
+                            sending.abandon();
+                            restarted = true;
+                        }
+                    }
+                    if restarted {
+                        tracing::info!("source '{name}': a seek before the end went restarts it");
+                        continue;
+                    }
                     for bridge in &output_bridges {
                         bridge.signal_eos();
                     }
@@ -266,13 +371,13 @@ pub(super) fn spawn_source_task(
                     // pass each other on the way — and it has to land: so
                     // wait for one until everything downstream has finished.
                     // (Not across an RT bridge, which carries no events.)
-                    if upstream.marker.is_none() || !output_bridges.is_empty() {
+                    if up_marker.is_none() || !output_bridges.is_empty() {
                         break;
                     }
                     let reopened = loop {
                         let event = tokio::select! {
                             biased;
-                            event = upstream.rx.recv() => event,
+                            event = up_rx.recv() => event,
                             () = downstream_gone(&outputs) => break false,
                         };
                         let Some(event) = event else {
@@ -284,7 +389,7 @@ pub(super) fn spawn_source_task(
                             refuse_after_end(
                                 &name,
                                 &event,
-                                upstream.marker.as_ref(),
+                                up_marker.as_ref(),
                                 &mut last_seek_epoch,
                                 &bus,
                                 stopping,
@@ -300,12 +405,14 @@ pub(super) fn spawn_source_task(
                             &probe_registry,
                             &own_epoch,
                             &bus,
-                            &upstream.parents,
-                            upstream.marker.as_ref(),
+                            &up_parents,
+                            up_marker.as_ref(),
                             &mut last_seek_epoch,
                             warn_unhandled_seek,
                             &mut pending_translation,
                             Some(&mut segment_tracker),
+                            Some(&mut up_rx),
+                            &tracers,
                         )
                         .await;
                         segment_sent |= outcome.segment_emitted;

@@ -158,8 +158,10 @@ pub(super) struct OutputBranch {
 impl OutputBranch {
     /// Queued messages on this link.
     ///
-    /// tokio's `Sender` has no `len()`; `max_capacity - capacity` is exact
-    /// here because nothing in the executor calls `reserve()`, and it can never
+    /// tokio's `Sender` has no `len()`; `max_capacity - capacity` counts the
+    /// queued messages plus any permit taken and not yet used. The executor
+    /// takes a permit only in [`Sending`], which uses it in the poll that
+    /// took it (#606), so outside that poll the count is exact; it can never
     /// exceed the capacity. The leaky sender tracks its length directly.
     #[inline]
     pub(super) fn occupancy(&self) -> usize {
@@ -169,29 +171,42 @@ impl OutputBranch {
         }
     }
 
-    /// Send a buffer, honouring the link policy.
+    /// Hand this branch one message, honouring the link policy, and say
+    /// whether the branch is still connected.
     ///
-    /// Returns `false` once the branch's receiver is gone, which is what lets
-    /// a producer stop instead of spinning: a source feeding a sink that had
+    /// `make` builds the message, and is called only once the branch has
+    /// room for it. That is what makes this cancel-safe on a `Block` link,
+    /// and on an mpsc link for control: the wait is `Sender::reserve()`, and
+    /// a wait abandoned before the permit came sends nothing and leaves the
+    /// message unbuilt, with the caller. (A bare `send().await` cancelled in
+    /// a `select!` drops its message: it must never be a `select!` branch.)
+    /// The lossy policies never wait: under them a full channel sheds the
+    /// buffer (incoming or oldest-queued) and the branch stays live.
+    /// Control — the end of the stream and in-band events (`control`) — is
+    /// never shed: mpsc links wait for room for it, and the leaky channel
+    /// enqueues it past its capacity (control is rare and bounded).
+    ///
+    /// `false` once the branch's receiver is gone, which is what lets a
+    /// producer stop instead of spinning: a source feeding a sink that had
     /// died used to run at 100% CPU into a closed channel (#85,
-    /// `tests/no_hang_on_error.rs`). A **full** channel is not that — under
-    /// the lossy policies the buffer (incoming or oldest-queued) is shed and
-    /// the branch stays live.
-    ///
-    /// NOTE: `send().await` must never appear as a `select!` branch. tokio
-    /// guarantees the message was not *sent* if the future is cancelled, but
-    /// the message is *dropped*. Nothing here sends inside a select; keep it
-    /// that way.
-    pub(super) async fn send_buffer(
+    /// `tests/no_hang_on_error.rs`).
+    async fn offer(
         &self,
-        buffer: Buffer,
-        epoch: u64,
+        control: bool,
+        make: impl FnOnce() -> Message,
         tracers: &TracerRegistry,
     ) -> bool {
-        let msg = Message::Buffer(buffer, epoch);
-        let sent = match (&self.tx, self.policy) {
-            (BranchTx::Mpsc(tx), LinkPolicy::Block) => tx.send(msg).await.is_ok(),
-            (BranchTx::Mpsc(tx), LinkPolicy::DropNewest) => match tx.try_send(msg) {
+        let connected = match (&self.tx, self.policy, control) {
+            (BranchTx::Mpsc(tx), LinkPolicy::Block, _) | (BranchTx::Mpsc(tx), _, true) => {
+                match tx.reserve().await {
+                    Ok(permit) => {
+                        permit.send(make());
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+            (BranchTx::Mpsc(tx), LinkPolicy::DropNewest, false) => match tx.try_send(make()) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     self.record_drop(tracers);
@@ -199,9 +214,10 @@ impl OutputBranch {
                 }
                 Err(TrySendError::Closed(_)) => false,
             },
-            (BranchTx::Leaky(tx), _) => {
+            (BranchTx::Leaky(tx), _, true) => tx.send_control(make()),
+            (BranchTx::Leaky(tx), _, false) => {
                 use crate::pipeline::leaky::LossyPush;
-                match tx.send_lossy(msg) {
+                match tx.send_lossy(make()) {
                     LossyPush::Sent => true,
                     LossyPush::SentEvictedOldest(_old) => {
                         self.record_drop(tracers);
@@ -210,26 +226,14 @@ impl OutputBranch {
                     LossyPush::Closed(_) => false,
                 }
             }
-            (BranchTx::Mpsc(_), LinkPolicy::DropOldest) => {
+            (BranchTx::Mpsc(_), LinkPolicy::DropOldest, false) => {
                 unreachable!("build_channels pairs DropOldest links with a leaky channel")
             }
         };
         if let Some(flow) = &self.flow {
             flow.update(|| self.occupancy());
         }
-        // The lossy paths never suspend: try_send and send_lossy are
-        // synchronous, so a producer whose buffers are always accepted (or
-        // shed) would never yield — and a consumer task woken by these sends
-        // lands in this worker's non-stealable LIFO slot, where a
-        // never-yielding producer starves it forever (the AppSink lesson,
-        // gotcha 15). Block links get this for free: tokio's mpsc send
-        // participates in the coop budget even when it returns Ready.
-        // `consume_budget` charges the same budget here, forcing a yield
-        // every ~128 sends instead of every send.
-        if self.policy != LinkPolicy::Block {
-            tokio::task::coop::consume_budget().await;
-        }
-        sent
+        connected
     }
 
     /// Report one shed buffer on this link.
@@ -243,7 +247,10 @@ impl OutputBranch {
     }
 
     /// Send a control message (EOS / in-band event / terminal error),
-    /// **always delivered** whatever the link policy.
+    /// **always delivered** whatever the link policy, reading nothing else
+    /// meanwhile: for the sends that must not be interrupted — the flush a
+    /// seek handler sends, a terminal error, the end a stopping run sends.
+    /// What a task's loop sends goes through [`Sending`] instead.
     ///
     /// Mpsc links block for room; the leaky channel enqueues past capacity
     /// without blocking (control is rare and bounded). Either way a lossy
@@ -529,59 +536,473 @@ impl MuxInputs {
     }
 }
 
-/// Broadcast one buffer to every branch of a pad.
-///
-/// Blocking branches are awaited **concurrently**, not one after another: a
-/// sequential loop makes each branch wait for the ones before it, which shows up
-/// as latency skew between equal-speed branches. The single-output case — the
-/// overwhelmingly common one — takes a direct await and allocates nothing.
-/// Returns `false` when every branch's receiver has gone away, so the producer
-/// can stop rather than spin. A pad with no branches at all counts as live.
-pub(super) async fn broadcast(
-    branches: &[OutputBranch],
-    buffer: Buffer,
-    epoch: u64,
-    tracers: &TracerRegistry,
-) -> bool {
-    match branches {
-        [] => true,
-        [only] => only.send_buffer(buffer, epoch, tracers).await,
-        many => futures::future::join_all(
-            many.iter()
-                .map(|branch| branch.send_buffer(buffer.clone(), epoch, tracers)),
+/// What a [`Sending`] carries to the branches of a pad.
+#[allow(clippy::large_enum_variant)] // As `Message`: no heap allocation per buffer
+pub(super) enum Outbound {
+    /// A buffer, stamped with its producer's flush epoch.
+    Buffer(Buffer, u64),
+    /// A non-terminal in-band event.
+    Event(Event),
+    /// The end of the stream.
+    Eos,
+}
+
+impl Outbound {
+    /// Whether the lossy link policies must deliver it anyway.
+    fn is_control(&self) -> bool {
+        !matches!(self, Outbound::Buffer(..))
+    }
+
+    /// Whether a flushing seek handled by the node sending it makes it
+    /// obsolete: a buffer, and a `Segment` (the flush brings its own).
+    fn is_superseded_by_flush(&self) -> bool {
+        matches!(
+            self,
+            Outbound::Buffer(..) | Outbound::Event(Event::Segment(_))
         )
-        .await
-        .into_iter()
-        .any(|connected| connected),
+    }
+
+    fn to_message(&self) -> Message {
+        match self {
+            Outbound::Buffer(buffer, epoch) => Message::Buffer(buffer.clone(), *epoch),
+            Outbound::Event(event) => Message::Event(event.clone()),
+            Outbound::Eos => Message::Eos,
+        }
+    }
+
+    fn into_message(self) -> Message {
+        match self {
+            Outbound::Buffer(buffer, epoch) => Message::Buffer(buffer, epoch),
+            Outbound::Event(event) => Message::Event(event),
+            Outbound::Eos => Message::Eos,
+        }
     }
 }
 
-/// Hand `buffer` to every place an async node's output goes: each channel
-/// branch and each bridge to the RT thread. The last of them is given the
-/// buffer itself and the others a clone, so a lone consumer costs no clone
-/// (#142) and holds its slot alone, which it may write (#541). A source
-/// used to keep its own copy until after the push: an RT element behind it
-/// found its slot shared whenever it ran first, and could not write it.
+/// What [`Sending::step`] came back with.
+pub(super) enum Step {
+    /// Everything has gone, or was dropped: `false` when no branch is
+    /// listening any more (#191), so the producer can stop rather than spin.
+    Done(bool),
+    /// An upstream event, to handle before the next `step`. Nothing is
+    /// waiting for room meanwhile, so handling it may send.
+    Upstream(Event),
+}
+
+/// A seek that does not flush: queued behind the data. Its node takes it
+/// only once everything the input in hand made has gone, as it did when
+/// the seek waited in the inbox before #606 ([`Inbox`]). Handled sooner, a
+/// seek its node answers would put its `Segment` ahead of data made before
+/// it — the rest of a transform's `take_pending` chain, a demuxer's routed
+/// batch, the buffer behind a source's lazy `Segment`. Nothing discards for
+/// it while paused either, so reading it early would gain nothing — unless
+/// a flushing seek comes up behind it (#892, [`Inbox`]).
+fn is_queued_seek(event: &Event) -> bool {
+    matches!(event, Event::Seek(seek) if !seek.flags.contains(crate::event::SeekFlags::FLUSH))
+}
+
+/// A seek that flushes: what lets the events held behind a queued seek go.
+fn is_flushing_seek(event: &Event) -> bool {
+    matches!(event, Event::Seek(seek) if seek.flags.contains(crate::event::SeekFlags::FLUSH))
+}
+
+/// A task's upstream inbox, as a task that sends through [`Sending`] reads
+/// it (#606).
 ///
-/// Returns whether anything downstream still listens (#191): `false` only
-/// when every channel receiver is gone and there is no bridge — RT segments
-/// do not die this way.
-pub(super) async fn deliver(
-    buffer: Buffer,
-    epoch: u64,
-    outputs: &[OutputBranch],
-    bridges: &[Arc<AsyncRtBridge>],
+/// A queued seek ([`is_queued_seek`]) that a send reads while it waits for
+/// room is not handed over. It is held, ahead of what is still in the
+/// channel, and what the send reads behind it is held behind it, in the
+/// order it came (`held`), with nothing handed over: the task reads them
+/// first, in that order, back at its loop, once it has sent everything the
+/// input in hand made — every output of one `process`, `produce` or EOS
+/// drain. That is the inbox as it was before #606, from the queued seek on.
+///
+/// Until a flushing seek comes up behind it (#892). The send then hands
+/// over everything held, one event per [`Sending::step`], in order — the
+/// queued seek, what came between, the flushing seek — while its message
+/// still waits. Held to the end of the input, the flushing seek waited for
+/// room that only its own flush makes while paused: the paused sink
+/// discards once a node has answered a seek with a flush, and no node got
+/// to answer it. Handed over early, a queued seek that its node answers
+/// puts its `Segment` ahead of what the node made before it (the message
+/// still waiting, the rest of the input). That is harmless when the node
+/// answers the flushing seek too: it drops that data before it leaves
+/// ([`Sending::superseded`]). A node that answers only some seeks (`Queue2`
+/// absorbs a near forward byte seek and passes the rest on, `HlsSrc` answers
+/// by target) may answer the queued one and pass the flushing one on; then
+/// that data follows the new segment until the flush from upstream reaches
+/// the node and goes on down, and a paused sink discards it meanwhile. The
+/// segment itself waits for room reading the inbox, so it does not keep the
+/// node from the flushing seek ([`handle_upstream_hop`]).
+#[derive(Default)]
+pub(super) struct Inbox {
+    rx: Option<tokio::sync::mpsc::UnboundedReceiver<Event>>,
+    /// What a send read and did not hand over, in the order it came: a
+    /// queued seek and what came up behind it.
+    held: std::collections::VecDeque<Event>,
+}
+
+impl Inbox {
+    pub(super) fn new(rx: Option<tokio::sync::mpsc::UnboundedReceiver<Event>>) -> Self {
+        Self {
+            rx,
+            held: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Whether it may still give an event: `false` once the handle has
+    /// dropped its end and nothing is held.
+    pub(super) fn is_open(&self) -> bool {
+        !self.held.is_empty() || self.rx.is_some()
+    }
+
+    /// The next event, what is held first. `None` once, when the inbox
+    /// closes (the handle was dropped); it waits forever after that.
+    ///
+    /// Cancel-safe, as `Receiver::recv` is: a held event is taken in the
+    /// poll that returns it.
+    pub(super) async fn recv(&mut self) -> Option<Event> {
+        if let Some(event) = self.held.pop_front() {
+            return Some(event);
+        }
+        let Some(rx) = self.rx.as_mut() else {
+            return std::future::pending().await;
+        };
+        let event = rx.recv().await;
+        if event.is_none() {
+            self.rx = None;
+        }
+        event
+    }
+
+    /// The next event if one is waiting, what is held first.
+    pub(super) fn try_recv(&mut self) -> Option<Event> {
+        if let Some(event) = self.held.pop_front() {
+            return Some(event);
+        }
+        self.rx.as_mut()?.try_recv().ok()
+    }
+
+    /// The held event a send hands over now: the first, unless a queued seek
+    /// leads what is held with no flushing seek behind it — then everything
+    /// held waits for the task's loop.
+    fn release(&mut self) -> Option<Event> {
+        let waits = self.held.front().is_some_and(is_queued_seek)
+            && !self.held.iter().any(is_flushing_seek);
+        if waits { None } else { self.held.pop_front() }
+    }
+
+    /// Whether `event`, just read by a send, is held rather than handed
+    /// over: a queued seek, or anything behind one.
+    fn holds(&self, event: &Event) -> bool {
+        !self.held.is_empty() || is_queued_seek(event)
+    }
+}
+
+/// One message on its way to every branch of a pad, and to the RT bridges an
+/// async node feeds, sent so that the task reads its upstream inbox while it
+/// waits for room (#606).
+///
+/// A task parked on a full link used to wait in a bare `send().await`, and
+/// read nothing else until it had room: an upstream event — a seek above all
+/// — waited for everything downstream of it to drain. Here each branch waits
+/// in `Sender::reserve()`, raced in a biased `select!` against the inbox,
+/// the send polled first, so the inbox is read only while a branch waits —
+/// a message with room is sent before anything that came up meanwhile; a
+/// branch that gets a permit is sent the message in the same poll, and an
+/// upstream event that comes while a branch waits is handed to the caller
+/// ([`Step::Upstream`]) with nothing sent to the branches still waiting. The
+/// caller handles it as its loop would between messages, holding no permit,
+/// then calls [`step`](Self::step) again, which sends only to the branches
+/// that have not taken the message yet. A send that is never interrupted
+/// does what the bare `send().await` did, one permit at a time. `reserve()`
+/// in a `select!` is the allowed form; a bare `send().await` stays forbidden
+/// there, because cancelling it drops its message.
+///
+/// Branches are sent to **concurrently**, not one after another: a
+/// sequential loop makes each branch wait for the ones before it, which shows
+/// up as latency skew between equal-speed branches. A lone branch — the
+/// common case — is given the message itself and allocates nothing; with
+/// several, each is given a clone. The bridges come last, once every branch
+/// has the buffer, and the last of them is given the buffer itself, so a
+/// lone consumer costs no clone (#142) and holds its slot alone, which it
+/// may write (#541).
+///
+/// The bridges are not raced against the inbox: no event crosses one, and
+/// they are waited on plainly (`push_async`). That has a cost: a task
+/// waiting for room in a full bridge reads no upstream inbox until it has
+/// it. In a hybrid graph a seek goes straight to the async sources, so a
+/// source parked in front of an RT thread whose sink holds for a pause
+/// takes the seek only after the resume. A known limit (#883).
+///
+/// A queued (non-flushing) seek is not handed over while the message waits:
+/// it is held in the [`Inbox`], with whatever the send reads behind it, for
+/// the task to take once the whole input has gone ([`is_queued_seek`]) —
+/// until a flushing seek comes up behind it, when the send hands over what
+/// is held, in order, one event per `step` (#892).
+///
+/// A node that handles a flushing seek while it passes on a `FlushStart`
+/// to several branches, one of them full, sends its own flush to every
+/// branch while the full one still waits for the forwarded `FlushStart`:
+/// that branch sees the two flushes the other way round from its siblings.
+/// Harmless: each branch gets every flush event once and a flush event is
+/// never dropped; on the full branch the node's own `Segment` (after its
+/// `FlushStop`) lands before the forwarded `FlushStart`, but the upstream
+/// flush's `FlushStop` and `Segment` follow on every branch, so all end in
+/// the same state, and the starts and stops a muxer counts still balance.
+pub(super) struct Sending<'a> {
+    branches: &'a [OutputBranch],
+    bridges: &'a [Arc<AsyncRtBridge>],
+    /// Sent ahead of `item`, on the same branches: a lazy `Segment`.
+    head: Option<Outbound>,
+    /// What is still to go: `None` once it has gone, or was dropped.
+    item: Option<Outbound>,
+    /// Per branch, for the message going out (`head`, then `item`): `None`
+    /// while it is owed, then whether that branch is still connected. Empty
+    /// for a lone branch, which takes its message whole or not at all.
+    sent: Vec<Option<bool>>,
+    connected: bool,
+}
+
+impl<'a> Sending<'a> {
+    pub(super) fn new(branches: &'a [OutputBranch], item: Outbound) -> Self {
+        Self {
+            branches,
+            bridges: &[],
+            head: None,
+            item: Some(item),
+            sent: if branches.len() > 1 {
+                vec![None; branches.len()]
+            } else {
+                Vec::new()
+            },
+            // A pad with no branches at all counts as live.
+            connected: branches.is_empty(),
+        }
+    }
+
+    /// Hand a buffer on to these RT bridges too, once every branch has it.
+    pub(super) fn bridges(mut self, bridges: &'a [Arc<AsyncRtBridge>]) -> Self {
+        self.bridges = bridges;
+        self
+    }
+
+    /// Send `event` ahead of the item, on the same branches.
+    pub(super) fn preceded_by(mut self, event: Event) -> Self {
+        self.head = Some(Outbound::Event(event));
+        self
+    }
+
+    /// Whether something has still to go.
+    #[cfg(test)]
+    pub(super) fn holds(&self) -> bool {
+        self.head.is_some() || self.item.is_some()
+    }
+
+    /// The node sending this has just handled a flushing seek: drop what
+    /// the flush makes obsolete — a buffer, and a `Segment` (the flush
+    /// brings its own) — and keep sending anything else. A buffer it made
+    /// before the flush is stamped with an older epoch than its node's, so a
+    /// consumer would shed it anyway; it is not sent after the flush to be.
+    /// A `FlushStart` or `FlushStop` it was passing on pairs with one it has
+    /// sent or will pass on; dropping either would unbalance a muxer's count.
+    pub(super) fn superseded(&mut self) {
+        if self
+            .head
+            .as_ref()
+            .is_some_and(Outbound::is_superseded_by_flush)
+        {
+            self.head = None;
+            // `sent` was the head's; the item starts afresh.
+            self.sent.fill(None);
+        }
+        if self
+            .item
+            .as_ref()
+            .is_some_and(Outbound::is_superseded_by_flush)
+        {
+            self.item = None;
+            self.connected = true;
+        }
+    }
+
+    /// Drop whatever is still to go, whatever it is: a producer's end of
+    /// the stream, once a flushing seek has restarted the stream it ended.
+    pub(super) fn abandon(&mut self) {
+        self.head = None;
+        self.item = None;
+        self.connected = true;
+    }
+
+    /// Send on until everything has gone ([`Step::Done`]), or until an
+    /// upstream event comes through `inbox` first ([`Step::Upstream`]).
+    /// A queued seek is held in `inbox` instead, and so is what this send
+    /// or the next reads behind it, until the task has taken them — or
+    /// until a flushing seek is among them: then each call hands over the
+    /// next one held, in order, before it sends anything ([`Inbox`]).
+    ///
+    /// Call it again after an `Upstream` to go on. Not to be raced in a
+    /// `select!` itself: a branch's permit is used in the poll that took
+    /// it, but the bridges are waited on plainly.
+    pub(super) async fn step(&mut self, inbox: &mut Inbox, tracers: &TracerRegistry) -> Step {
+        enum Woke {
+            Upstream(Option<Event>),
+            Delivered(bool),
+        }
+        loop {
+            // A flushing seek came up behind a queued one: what is held
+            // goes over first, in order, one event per call (#892).
+            if let Some(event) = inbox.release() {
+                return Step::Upstream(event);
+            }
+            let on_item = self.head.is_none();
+            let message = if on_item {
+                &mut self.item
+            } else {
+                &mut self.head
+            };
+            let Some(current) = message.as_ref() else {
+                return Step::Done(self.connected);
+            };
+            let buffer = matches!(current, Outbound::Buffer(..));
+            // A buffer the bridges get next stays here until they have.
+            let keep = on_item && buffer && !self.bridges.is_empty();
+            let woke = {
+                let upstream = async {
+                    match inbox.rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let delivered = deliver_to(self.branches, message, &mut self.sent, keep, tracers);
+                // The send first: the inbox is read only while it waits. A
+                // message with room goes before whatever came up meanwhile,
+                // as the bare `send().await` sent it, and the task takes that
+                // event at its loop, after it — a flushing seek that came up
+                // while a produced buffer was in hand finds it sent, as
+                // before #606, instead of handled ahead of it.
+                tokio::select! {
+                    biased;
+                    connected = delivered => Woke::Delivered(connected),
+                    event = upstream => Woke::Upstream(event),
+                }
+            };
+            match woke {
+                Woke::Delivered(connected) => {
+                    self.sent.fill(None);
+                    if !on_item {
+                        continue;
+                    }
+                    self.connected |= connected;
+                    if let Some(Outbound::Buffer(buffer, _)) = self.item.take()
+                        && let Some((last, rest)) = self.bridges.split_last()
+                    {
+                        for bridge in rest {
+                            let _ = bridge.push_async(buffer.clone()).await;
+                        }
+                        let _ = last.push_async(buffer).await;
+                        // RT segments do not die this way.
+                        self.connected = true;
+                    }
+                    // The lossy policies never suspend: `try_send` and
+                    // `send_lossy` are synchronous, so a producer whose
+                    // buffers are always accepted (or shed) would never
+                    // yield — and a consumer task woken by these sends lands
+                    // in this worker's non-stealable LIFO slot, where a
+                    // never-yielding producer starves it forever (the AppSink
+                    // lesson, gotcha 15). `reserve()` takes part in the coop
+                    // budget even when it is ready at once; `consume_budget`
+                    // charges the same budget here, forcing a yield every
+                    // ~128 sends instead of every send.
+                    if buffer && self.branches.iter().any(|b| b.policy != LinkPolicy::Block) {
+                        tokio::task::coop::consume_budget().await;
+                    }
+                }
+                // The inbox closed (the handle was dropped): stop reading it.
+                Woke::Upstream(None) => inbox.rx = None,
+                // Held, in order: a queued seek, and what comes behind one.
+                // A flushing seek held goes over at the top of the loop,
+                // after what is held ahead of it.
+                Woke::Upstream(Some(event)) if inbox.holds(&event) => {
+                    inbox.held.push_back(event);
+                }
+                Woke::Upstream(Some(event)) => return Step::Upstream(event),
+            }
+        }
+    }
+
+    /// Send it all, with no inbox to read: for a node no seek reaches (one
+    /// fed by an RT bridge).
+    pub(super) async fn complete(mut self, tracers: &TracerRegistry) -> bool {
+        // With no inbox, nothing comes up.
+        let mut none = Inbox::default();
+        loop {
+            if let Step::Done(connected) = self.step(&mut none, tracers).await {
+                return connected;
+            }
+        }
+    }
+}
+
+/// Send `message` to every branch still owed it (`sent`), and say whether any
+/// branch is connected. Leaves `message` with the caller when `keep`, else
+/// takes it.
+///
+/// Cancel-safe, which is what lets [`Sending::step`] race it against the
+/// inbox: a branch is sent the message in the poll its permit arrives in,
+/// and marked in `sent` in that same poll, so an abandoned call has sent
+/// exactly what `sent` says, and a lone branch either took the message or
+/// left it in `message`.
+async fn deliver_to(
+    branches: &[OutputBranch],
+    message: &mut Option<Outbound>,
+    sent: &mut [Option<bool>],
+    keep: bool,
     tracers: &TracerRegistry,
 ) -> bool {
-    let Some((last, rest)) = bridges.split_last() else {
-        return broadcast(outputs, buffer, epoch, tracers).await;
+    let Some(control) = message.as_ref().map(Outbound::is_control) else {
+        return true;
     };
-    broadcast(outputs, buffer.clone(), epoch, tracers).await;
-    for bridge in rest {
-        let _ = bridge.push_async(buffer.clone()).await;
+    let connected = match branches {
+        [] => true,
+        [only] if keep => {
+            let current = message.as_ref();
+            only.offer(
+                control,
+                || current.expect("checked above").to_message(),
+                tracers,
+            )
+            .await
+        }
+        [only] => {
+            only.offer(
+                control,
+                || message.take().expect("checked above").into_message(),
+                tracers,
+            )
+            .await
+        }
+        many => {
+            let current = message.as_ref().expect("checked above");
+            futures::future::join_all(many.iter().zip(sent.iter_mut()).filter_map(
+                |(branch, sent)| {
+                    sent.is_none().then_some(async move {
+                        *sent = Some(
+                            branch
+                                .offer(control, || current.to_message(), tracers)
+                                .await,
+                        );
+                    })
+                },
+            ))
+            .await;
+            sent.contains(&Some(true))
+        }
+    };
+    if !keep {
+        *message = None;
     }
-    let _ = last.push_async(buffer).await;
-    true
+    connected
 }
 
 /// Send EOS to every branch, **always delivered** and **concurrently**.
@@ -589,7 +1010,7 @@ pub(super) async fn deliver(
 /// A dropped EOS would leave the branch's sink waiting forever, so the lossy
 /// policies do not apply to it. Only buffers are ever dropped.
 ///
-/// Concurrently for the same reason [`broadcast`] fans buffers out that way,
+/// Concurrently for the same reason [`Sending`] fans buffers out that way,
 /// and one sharper one: a sequential loop lets a branch that cannot accept
 /// the message hold up a sibling that could. In an A/V graph that deadlocks
 /// on teardown — the video sink waits on a clock the audio device provides,
