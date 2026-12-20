@@ -68,6 +68,31 @@ without checking its modifier, so a VA-API frame (Y-tiled) was shown as
 garbage. A dma-buf whose modifier is not linear is now an error on the
 upload paths, naming the modifier, as `memorycopy` already refuses one.
 
+### Fixed: a sink on the RT thread holds for a pause, and the RT thread's end-of-stream wait is a setting (#722, #784)
+
+A sink scheduled on the RT thread (an `rt_safe()` sink in a hybrid graph,
+or an RT-safe sink under `SchedulingMode::RealTime`) was handed its input
+with no look at the pause gate, and #658 left it so. It was never told
+`Pause`: what was queued in the bridge in front of it played out after
+`pause()`, and behind a source on the RT thread, which #658 stops for a
+pause, it was starved rather than paused, so a device sink underran. It
+now holds like the other sinks: `Pause` and `Resume` once per transition,
+nothing consumed in between. Its input waits where it is, in its bridge or
+on the thread, holding the RT transforms in front of it back, so nothing
+is dropped. At the end of the stream, what is left for it waits for the
+resume, and an end with nothing left for it ends the hold; an abort that
+lands meanwhile, paused or not, feeds it nothing more, and it is told
+`Aborted`, not `Eos`. `wait()` no longer counts paused time against the
+five seconds it gives such a thread to work through its inputs once the
+tasks have ended.
+
+The RT thread's wait for room in a full bridge at the end of the stream
+was a two-second constant; it is now `RtConfig::end_of_stream_drain`, two
+seconds by default, so the test of a pause across the end of a hybrid
+stream sets it to 100 ms instead of waiting three seconds. **Breaking:**
+`RtConfig` has a new public field, so code that builds one field by field
+must set it, or end with `..Default::default()`.
+
 ### Fixed: a VP9 intra-only frame states the depth, and a zero-size superframe entry is no frame (#665, #699)
 
 `Vp9KeyframeHeader` read keyframes only. An intra-only frame (hidden, not
@@ -172,15 +197,13 @@ other sink: `Pause` and `Resume` once per transition, nothing consumed in
 between. What it holds waits in the bridge, in order, and a full bridge
 holds the RT thread's transforms back, so nothing is dropped, at the end
 of the stream either: the RT thread does not count paused time against its
-two-second wait for room in that bridge, so a held sink is not taken for a
-dead one and its last buffers wait for the resume. A source on the RT
-thread now makes nothing while paused, as a source in a task does not;
-left running, it filled the held bridge and then dropped a buffer a cycle.
-A sink scheduled on the RT thread is still not gated, and behind a source
-on the RT thread it is starved rather than paused: nothing reaches it, and
-it is never told `Pause`. For the sources, `RtReport` has a new public
-field, `paused` (the pause gate): code that builds one field by field must
-set it, or end with `..RtReport::detached()`.
+wait for room in that bridge, so a held sink is not taken for a dead one
+and its last buffers wait for the resume. A source on the RT thread now
+makes nothing while paused, as a source in a task does not; left running,
+it filled the held bridge and then dropped a buffer a cycle. For the
+sources, `RtReport` has a new public field, `paused` (the pause gate):
+code that builds one field by field must set it, or end with
+`..RtReport::detached()`.
 
 ### Fixed: a sink parked on an idle channel holds for a pause (#615)
 

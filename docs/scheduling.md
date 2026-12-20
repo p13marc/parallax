@@ -50,6 +50,7 @@ let config = ExecutorConfig {
         rt_priority: Some(50),            // SCHED_FIFO priority (needs CAP_SYS_NICE)
         data_threads: 1,                  // 0 = off, 1 = single, -1 = per-core
         bridge_capacity: 16,              // async↔RT ring size
+        end_of_stream_drain: std::time::Duration::from_secs(2), // end of stream: wait this long for room in a full bridge
         ..Default::default()
     },
     driver: None,                         // Some(DriverConfig) for explicit pacing

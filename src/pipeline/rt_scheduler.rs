@@ -53,9 +53,10 @@
 //!     quantum: 256,  // samples per cycle
 //!     rt_priority: Some(50),
 //!     data_threads: 1,
+//!     ..Default::default()
 //! };
 //!
-//! let scheduler = RtScheduler::new(config)?;
+//! let scheduler = RtScheduler::new(config);
 //! ```
 
 use crate::element::{AsyncElementDyn, DynAsyncElement};
@@ -145,6 +146,21 @@ pub struct RtConfig {
 
     /// Bridge buffer capacity for async↔RT boundaries.
     pub bridge_capacity: usize,
+
+    /// How long a data thread waits, once its inputs are over, for a full
+    /// output bridge to take one more buffer (#784). A bridge that stays
+    /// full that long has no consumer left, and what was still meant for it
+    /// is dropped, with a warning.
+    ///
+    /// The bound is per buffer, not for the end of the stream as a whole: a
+    /// consumer that is slow but alive is waited on for every buffer in
+    /// flight, so the thread can be at its end for that many times this.
+    /// Time spent paused does not count (#658): a sink holding for a pause
+    /// takes nothing until the resume, and is not gone. Zero gives up at the
+    /// first try that finds the bridge full.
+    ///
+    /// Default is 2 seconds.
+    pub end_of_stream_drain: std::time::Duration,
 }
 
 impl Default for RtConfig {
@@ -155,6 +171,7 @@ impl Default for RtConfig {
             rt_priority: None,
             data_threads: 1,
             bridge_capacity: 16,
+            end_of_stream_drain: std::time::Duration::from_secs(2),
         }
     }
 }
@@ -197,6 +214,7 @@ impl RtConfig {
             rt_priority: Some(50),
             data_threads: 1,
             bridge_capacity: 4,
+            ..Default::default()
         }
     }
 
@@ -768,17 +786,6 @@ impl Drop for DataThreadHandle {
     }
 }
 
-/// How long the data thread waits, once its inputs are over, for a full output
-/// bridge to take one more buffer. A bridge that stays full that long has no
-/// consumer left, and what was still meant for it is dropped.
-///
-/// The bound is per buffer, not for the end of the stream as a whole: a
-/// consumer that is slow but alive is waited on for every buffer in flight,
-/// so the thread can be here for that many times this. Time spent paused
-/// does not count (#658): a sink holding for a pause takes nothing until the
-/// resume, and is not gone.
-const END_OF_STREAM_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// How long the data thread sleeps waiting for the driver's tick before it
 /// looks at its stop flag again. Between two ticks it sleeps in `poll(2)` on
 /// the driver's eventfd and wakes the moment the tick comes; this bound only
@@ -835,8 +842,15 @@ struct RtNodes {
     /// no room is dropped, which is what a live capture needs — the newest
     /// data is lost here, not an ever older backlog kept.
     sources: std::collections::HashSet<NodeId>,
+    /// The sinks (#722). While the pipeline is paused they are given no
+    /// input — it waits where it is, as a blocked node's does — and they
+    /// are told `Pause` and `Resume`, once per transition.
+    sinks: std::collections::HashSet<NodeId>,
     /// Output bridges nobody is reading any more (end of stream only).
     dead: std::collections::HashSet<(NodeId, usize)>,
+    /// How long the end of the stream waits for room in a full bridge
+    /// before it takes the bridge for dead (`RtConfig::end_of_stream_drain`).
+    end_of_stream_drain: std::time::Duration,
     /// Buffers dropped at the end of the stream for a dead bridge.
     lost: usize,
     /// Buffers a source made that had nowhere to go.
@@ -852,7 +866,9 @@ struct RtNodes {
     /// called again once it has.
     ended: std::collections::HashSet<NodeId>,
     /// The pipeline is paused (#658), as the thread last read the gate: a
-    /// source here makes nothing until it is resumed.
+    /// source here makes nothing and a sink here takes nothing (#722) until
+    /// it is resumed. Only `set_paused` changes it, so it is `true` exactly
+    /// while the sinks here have been told `Pause` and not yet `Resume`.
     paused: bool,
     /// The pause gate itself (`RtReport::paused`): read once a cycle into
     /// `paused`, and looked at directly by the end of the stream, which
@@ -864,6 +880,15 @@ struct RtNodes {
     /// The thread was told to stop (`DataThreadHandle::signal_stop`): from
     /// then on a pause no longer holds the end of the stream's wait open.
     told_to_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The run was aborted (`RtReport::cut`). Looked at by the end of the
+    /// stream before it feeds a sink here: an abort un-pauses, and what was
+    /// held for the resume must not be delivered after it.
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    /// The end of the stream was given up before a sink here was fed — the
+    /// run was aborted, or the thread told to stop while still paused:
+    /// nothing more is delivered or flushed, and the sinks hear the run's
+    /// own outcome.
+    abandoned: bool,
 }
 
 /// What the data thread tells the run, and asks of it (#480). The thread is
@@ -888,12 +913,14 @@ pub struct RtReport {
     pub cut: Arc<std::sync::atomic::AtomicBool>,
     /// The pause gate (`PipelineHandle::pause`, #658): while it reads
     /// `true`, a source on this thread makes nothing, as a source in a task
-    /// does not. Its transforms and sinks are not gated. The thread looks
-    /// once a cycle and reads the value only when it changed:
-    /// `has_changed` is one atomic load, so the value's lock is taken only
-    /// just after a pause or a resume. At the end of the stream, paused
-    /// time does not count against the wait for room in an output bridge:
-    /// a sink holding for the pause is not a sink that has gone.
+    /// does not, and a sink on it takes nothing (#722): it is told `Pause`
+    /// and `Resume` once per transition, and its input waits where it is.
+    /// Its transforms are not gated. The thread looks once a cycle and
+    /// reads the value only when it changed: `has_changed` is one atomic
+    /// load, so the value's lock is taken only just after a pause or a
+    /// resume. At the end of the stream, paused time does not count against
+    /// the wait for room in an output bridge: a sink holding for the pause
+    /// is not a sink that has gone.
     pub paused: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -922,13 +949,73 @@ impl RtNodes {
         if !self.gate_open {
             return;
         }
-        match self.gate.has_changed() {
-            Ok(false) => {}
-            Ok(true) => self.paused = *self.gate.borrow_and_update(),
+        let paused = match self.gate.has_changed() {
+            Ok(false) => return,
+            Ok(true) => *self.gate.borrow_and_update(),
             Err(_) => {
                 self.gate_open = false;
-                self.paused = *self.gate.borrow();
+                *self.gate.borrow()
             }
+        };
+        self.set_paused(paused);
+    }
+
+    /// Take the gate's value, and on a transition tell the sinks here
+    /// (#722): `Pause` or `Resume`, once each, as a sink's task tells its
+    /// element. `handle_downstream_event` is sync and the two events carry
+    /// nothing, so this neither waits nor allocates.
+    fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        for node in &self.sinks {
+            if let Some(element) = self.elements.get_mut(node) {
+                let event = if paused {
+                    crate::event::Event::Pause
+                } else {
+                    crate::event::Event::Resume
+                };
+                let _ = element.handle_downstream_event(event);
+            }
+        }
+    }
+
+    /// Whether a sink here may be fed at the end of the stream (#722). Not
+    /// while the pipeline is paused: what is left for it waits for the
+    /// resume, as what is left in a held sink's bridge does, and an end with
+    /// nothing left for it does not wait at all. The end of the stream is
+    /// not the real-time path, so this sleeps between looks at the gate, as
+    /// the wait for room in a bridge does.
+    ///
+    /// `stop()` resumes the pipeline, so what is held is delivered. An
+    /// abort resumes it too, after raising the cut, and a thread told to
+    /// stop while paused is being taken down: in both cases the end of the
+    /// stream is abandoned — nothing more is delivered or flushed (#514).
+    /// The cut is read on every look, not only while holding: an abort that
+    /// lands while the thread is elsewhere in the end of the stream (inside
+    /// a flush, or waiting on a bridge) is first seen here as a resume.
+    fn may_feed_sink(&mut self) -> bool {
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.abandoned {
+                return false;
+            }
+            self.read_gate();
+            // Read after the gate: an abort raises the cut before it
+            // resumes, so a resume seen with the cut up is an abort's.
+            if self.cut.load(Ordering::Acquire) {
+                self.abandoned = true;
+                return false;
+            }
+            if !self.paused {
+                return true;
+            }
+            if self.told_to_stop.load(Ordering::Acquire) {
+                self.abandoned = true;
+                return false;
+            }
+            std::thread::sleep(TICK_WAIT);
         }
     }
 
@@ -1042,14 +1129,22 @@ impl RtNodes {
     }
 
     /// Whether a node must not be given input this cycle: it still has
-    /// output waiting, or what it would make has nowhere to go. Its input
-    /// stays where it is — in its slot, which holds its RT neighbour back in
-    /// turn, or in its bridge, where the async task feeding it waits for
-    /// room. A slow consumer holds the producer back all the way up, as a
-    /// `Block` link does.
+    /// output waiting, or what it would make has nowhere to go, or it is a
+    /// sink and the pipeline is paused (#722). Its input stays where it is —
+    /// in its slot, which holds its RT neighbour back in turn, or in its
+    /// bridge, where the async task feeding it waits for room. A slow
+    /// consumer holds the producer back all the way up, as a `Block` link
+    /// does, and so does a sink holding for a pause: nothing is dropped,
+    /// and nothing needs keeping for the resume. (The sources stop for the
+    /// pause too, in the same cycles, so no source replaces a buffer that
+    /// waits in a held sink's slot: the slots are empty when a cycle that
+    /// holds begins.)
     fn blocked(&self, node: NodeId) -> bool {
         if self.sources.contains(&node) {
             return false;
+        }
+        if self.paused && self.sinks.contains(&node) {
+            return true;
         }
         self.held.contains_key(&node) || !self.has_room(node)
     }
@@ -1225,6 +1320,9 @@ impl RtNodes {
     /// goes: across each of its bridges, waiting for room, and straight
     /// through each of its RT readers.
     fn emit(&mut self, node: NodeId, buffer: crate::buffer::Buffer) {
+        if self.abandoned {
+            return;
+        }
         // Cloned out: feeding a reader needs `self`. The end of the stream
         // is not the real-time path.
         let bridges = self.output_bridges.get(&node).cloned().unwrap_or_default();
@@ -1258,7 +1356,7 @@ impl RtNodes {
         // real-time path — but not for ever. Each buffer gets the whole
         // wait, so a slow consumer loses nothing; one that is gone
         // costs it once.
-        let mut deadline = std::time::Instant::now() + END_OF_STREAM_DRAIN;
+        let mut deadline = std::time::Instant::now() + self.end_of_stream_drain;
         loop {
             match bridge.try_push(buffer) {
                 Ok(()) => return,
@@ -1271,7 +1369,7 @@ impl RtNodes {
                         // starts again from there. Without this, a pause
                         // longer than the bound took the held sink for a
                         // dead one and dropped the thread's tail.
-                        deadline = now + END_OF_STREAM_DRAIN;
+                        deadline = now + self.end_of_stream_drain;
                         std::thread::sleep(TICK_WAIT);
                     } else if now < deadline {
                         std::thread::sleep(std::time::Duration::from_micros(200));
@@ -1286,8 +1384,12 @@ impl RtNodes {
     }
 
     /// Run a node on one input at the end of the stream and deliver
-    /// everything it makes of it.
+    /// everything it makes of it. A sink is fed only once the pipeline is
+    /// not paused (#722, `may_feed_sink`).
     fn feed(&mut self, node: NodeId, input: crate::buffer::Buffer) {
+        if self.abandoned || (self.sinks.contains(&node) && !self.may_feed_sink()) {
+            return;
+        }
         match self.run(node, Some(input)) {
             Ok(Some(buffer)) => self.emit(node, buffer),
             Ok(None) => {}
@@ -1305,11 +1407,15 @@ impl RtNodes {
 
     /// The end of the stream: everything in flight is delivered, then every
     /// element is flushed, upstream first, and what it gives up is delivered
-    /// too.
+    /// too — unless an abort, or a stop while a sink holds for a pause, has
+    /// it abandoned before a sink here is fed (`may_feed_sink`).
     fn finish(&mut self, order: &[NodeId]) {
         // What is in flight, the node nearest the end first: what it holds
         // is older than anything upstream of it will send through it.
         for &node in order.iter().rev() {
+            if self.abandoned {
+                break;
+            }
             if let Some(buffer) = self.held.remove(&node) {
                 self.emit(node, buffer);
             }
@@ -1321,6 +1427,9 @@ impl RtNodes {
         // Then what the elements were keeping for the end. Upstream first:
         // a node is flushed after it has seen everything upstream gave up.
         for &node in order {
+            if self.abandoned {
+                break;
+            }
             let Some(element) = self.elements.get_mut(&node) else {
                 continue;
             };
@@ -1341,7 +1450,7 @@ impl RtNodes {
                 "{} buffer(s) still in flight at the end of the stream were dropped: \
                  an output bridge stayed full for {:?}",
                 self.lost,
-                END_OF_STREAM_DRAIN
+                self.end_of_stream_drain
             );
         }
     }
@@ -1423,6 +1532,12 @@ pub fn spawn_data_thread(
         .filter(|(_, e)| e.element_type() == crate::element::ElementType::Source)
         .map(|(&id, _)| id)
         .collect();
+    // And the sinks, which hold for a pause (#722).
+    let sinks: std::collections::HashSet<NodeId> = elements
+        .iter()
+        .filter(|(_, e)| e.element_type() == crate::element::ElementType::Sink)
+        .map(|(&id, _)| id)
+        .collect();
     let has_sources = !sources.is_empty();
     let feeds_tasks = !output_bridges.is_empty();
     let ends_on_its_own = !input_bridges.is_empty() || has_sources;
@@ -1458,7 +1573,9 @@ pub fn spawn_data_thread(
                 slots: HashMap::with_capacity(elements.len()),
                 held: HashMap::with_capacity(elements.len()),
                 sources,
+                sinks,
                 dead: std::collections::HashSet::new(),
+                end_of_stream_drain: config.end_of_stream_drain,
                 lost: 0,
                 source_drops: 0,
                 fallback: None,
@@ -1466,14 +1583,18 @@ pub fn spawn_data_thread(
                 quit: false,
                 // Sized now: the insert at a source's end is on the RT path.
                 ended: std::collections::HashSet::with_capacity(elements.len()),
-                paused,
+                // Set just below, so that a run paused already is told.
+                paused: false,
                 gate: report.paused,
                 gate_open: true,
                 told_to_stop: stop_signal_clone.clone(),
+                cut: report.cut.clone(),
+                abandoned: false,
                 elements,
                 output_bridges,
                 downstream_map,
             };
+            nodes.set_paused(paused);
 
             // Which elements have the inline path (logged once at startup)
             for &node_id in &processing_order {
@@ -1527,7 +1648,8 @@ pub fn spawn_data_thread(
                     }
                     nodes.stop_sources();
                 }
-                // The pause gate (#658), read only when it changed.
+                // The pause gate (#658), read only when it changed; the sinks
+                // here are told of a transition before anything runs (#722).
                 nodes.read_gate();
                 let fed = !input_bridges.is_empty() || !nodes.sources.is_empty();
                 let all_inputs_done = fed
@@ -1539,7 +1661,9 @@ pub fn spawn_data_thread(
                         name
                     );
                     nodes.finish(&processing_order);
-                    ended = true;
+                    // Unless it was abandoned (`may_feed_sink`): then the
+                    // sinks hear the run's outcome, not `Eos`.
+                    ended = !nodes.abandoned;
                     break;
                 }
 
@@ -1651,6 +1775,11 @@ pub fn spawn_data_thread(
                     }
                 }
             };
+            // A sink told `Pause` hears `Resume` before its goodbye, however
+            // the thread came to end — the end of the stream ends a hold, and
+            // a stop or an abort resumes the run — as a sink's task tells its
+            // element (#722).
+            nodes.set_paused(false);
             nodes.goodbye(&processing_order, &reason, report.finish_timeout);
 
             // A thread that stopped before its inputs were over leaves

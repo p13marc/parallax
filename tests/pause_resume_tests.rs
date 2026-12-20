@@ -682,38 +682,6 @@ impl parallax::element::Sink for RecordingSink {
     }
 }
 
-/// Records as `RecordingSink` does, and waits in its first consume until
-/// the test lets go, without holding a worker.
-struct ParkedSink {
-    log: Arc<std::sync::Mutex<Vec<String>>>,
-    release: Option<Arc<tokio::sync::Notify>>,
-}
-
-impl parallax::element::AsyncSink for ParkedSink {
-    async fn consume(
-        &mut self,
-        ctx: &parallax::element::ConsumeContext<'_>,
-    ) -> parallax::error::Result<()> {
-        let pts = ctx.metadata().pts.nanos();
-        self.log.lock().unwrap().push(format!("buf:{pts}"));
-        if let Some(release) = self.release.take() {
-            release.notified().await;
-        }
-        Ok(())
-    }
-
-    fn handle_downstream_event(
-        &mut self,
-        event: parallax::event::Event,
-    ) -> Option<parallax::event::Event> {
-        self.log
-            .lock()
-            .unwrap()
-            .push(format!("ev:{}", event.name()));
-        Some(event)
-    }
-}
-
 /// One look at a shared log. Locked once, outside any `assert!`: a guard
 /// taken in an assert's operand lives through its failure arm, which locks
 /// again to format the message (see above).
@@ -749,6 +717,27 @@ fn assert_held_once(log: &[String], buffers: &[String]) {
             .any(|e| e.starts_with("buf:")),
         "a buffer was consumed between Pause and Resume: {log:?}"
     );
+}
+
+/// A `RecordingSink` scheduled on the RT thread in a hybrid graph: RT-safe,
+/// with the low latency `rt_safe()` declares.
+struct RtSink(RecordingSink);
+
+impl parallax::element::Sink for RtSink {
+    fn consume(&mut self, ctx: &parallax::element::ConsumeContext) -> parallax::error::Result<()> {
+        self.0.consume(ctx)
+    }
+
+    fn handle_downstream_event(
+        &mut self,
+        event: parallax::event::Event,
+    ) -> Option<parallax::event::Event> {
+        self.0.handle_downstream_event(event)
+    }
+
+    fn execution_hints(&self) -> parallax::element::ExecutionHints {
+        parallax::element::ExecutionHints::rt_safe()
+    }
 }
 
 /// #658: a sink fed by an RT bridge holds for a pause. Its loop had no gate:
@@ -1014,26 +1003,98 @@ async fn a_paused_pipeline_holds_its_rt_sources() {
     assert_held_once(&snapshot(&log), &expected);
 }
 
+/// Records as `RecordingSink` does, and waits in its first consume until
+/// the test lets go, without holding a worker.
+struct ParkedSink {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    release: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl parallax::element::AsyncSink for ParkedSink {
+    async fn consume(
+        &mut self,
+        ctx: &parallax::element::ConsumeContext<'_>,
+    ) -> parallax::error::Result<()> {
+        let pts = ctx.metadata().pts.nanos();
+        self.log.lock().unwrap().push(format!("buf:{pts}"));
+        if let Some(release) = self.release.take() {
+            release.notified().await;
+        }
+        Ok(())
+    }
+
+    fn handle_downstream_event(
+        &mut self,
+        event: parallax::event::Event,
+    ) -> Option<parallax::event::Event> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("ev:{}", event.name()));
+        Some(event)
+    }
+}
+
+/// `RtCounter`, stopping in its `at`th buffer until `open` is raised: the
+/// RT thread waits there, before it hands that buffer on.
+struct RtLatch {
+    through: Arc<AtomicU64>,
+    at: u64,
+    open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl parallax::element::Transform for RtLatch {
+    fn transform(&mut self, buffer: Buffer) -> parallax::error::Result<parallax::element::Output> {
+        if self.through.fetch_add(1, Ordering::AcqRel) + 1 == self.at {
+            while !self.open.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(parallax::element::Output::single(buffer))
+    }
+
+    fn execution_hints(&self) -> parallax::element::ExecutionHints {
+        parallax::element::ExecutionHints::rt_safe()
+    }
+}
+
 /// #658: a pause across the end of a hybrid stream loses nothing. Once its
 /// inputs are over, the RT thread pushes what it still has into the bridge
 /// in front of the sink, waiting for room, and took a bridge that stayed
-/// full for two seconds (`END_OF_STREAM_DRAIN`) for one nobody reads. With
-/// the sink holding for a pause, that dropped the thread's last buffer.
+/// full for `RtConfig::end_of_stream_drain` for one nobody reads. With the
+/// sink holding for a pause, that dropped the thread's last buffer.
+///
+/// The bound is set to 100 ms here and the pause outlasts it (#784: at its
+/// two-second default, the test waited three seconds). The wait for room
+/// starts only once the pause has landed — the last transform holds the
+/// buffer until then — so the test does not race the bound.
+/// `a_bridge_full_past_the_end_of_stream_drain_is_given_up` shows the bound
+/// is the one set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pause_across_the_end_of_a_hybrid_stream_loses_nothing() {
     use parallax::pipeline::ExecutorConfig;
+    use std::sync::atomic::AtomicBool;
 
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let through_last = Arc::new(AtomicU64::new(0));
+    let open = Arc::new(AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
     let mut pipeline = Pipeline::new();
     let appsrc = AppSrc::with_max_buffers(32);
     let src_handle = appsrc.handle();
     let src = pipeline.add_source("src", appsrc);
     // Two RT transforms: the second's input slot keeps a buffer on the
-    // thread while the bridge after it is full.
+    // thread while the bridge after it is full. The second stops in its
+    // sixth buffer, the one the end of the stream pushes.
     let first = pipeline.add_transform("first", RtCounter(Arc::new(AtomicU64::new(0))));
-    let last = pipeline.add_transform("last", RtCounter(through_last.clone()));
+    let last = pipeline.add_transform(
+        "last",
+        RtLatch {
+            through: through_last.clone(),
+            at: 6,
+            open: open.clone(),
+        },
+    );
     let sink = pipeline.add_async_sink(
         "sink",
         ParkedSink {
@@ -1046,6 +1107,7 @@ async fn a_pause_across_the_end_of_a_hybrid_stream_loses_nothing() {
     pipeline.link(last, sink).unwrap();
     let mut config = ExecutorConfig::hybrid();
     config.rt.bridge_capacity = 4;
+    config.rt.end_of_stream_drain = Duration::from_millis(100);
     let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
 
     // The sink takes the first buffer and stays in it.
@@ -1061,13 +1123,14 @@ async fn a_pause_across_the_end_of_a_hybrid_stream_loses_nothing() {
     // Five more and the end: four fill the bridge in front of the parked
     // sink, the fifth stays on the RT thread, and its input runs out, so
     // the thread reaches the end of its stream with a buffer still to push.
+    // `last` runs on that one only then, and holds it.
     for pts in [2_000u64, 3_000, 4_000, 5_000, 6_000] {
         src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
     }
     src_handle.end_stream();
     wait_until(
-        || through_last.load(Ordering::Relaxed) >= 5,
-        "the bridge in front of the sink to fill",
+        || through_last.load(Ordering::Acquire) == 6,
+        "the end of the stream to reach the last transform",
     )
     .await;
 
@@ -1078,8 +1141,9 @@ async fn a_pause_across_the_end_of_a_hybrid_stream_loses_nothing() {
         "the sink to see the pause",
     )
     .await;
-    // Longer than the RT thread's wait for room at the end of the stream.
-    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    // The RT thread now waits for room, paused, for longer than its bound.
+    open.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         snapshot(&log),
         ["buf:1000", "ev:pause"],
@@ -1093,6 +1157,546 @@ async fn a_pause_across_the_end_of_a_hybrid_stream_loses_nothing() {
 
     let expected: Vec<String> = (1..=6).map(|i| format!("buf:{}", i * 1_000)).collect();
     assert_held_once(&snapshot(&log), &expected);
+}
+
+/// #784: the RT thread's wait for room at the end of the stream is
+/// `RtConfig::end_of_stream_drain`. A bridge that stays full that long, with
+/// nothing paused, is taken for one nobody reads, and what was still meant
+/// for it is dropped. The wait was a fixed two seconds; a test could reach
+/// it only by waiting it out, and the test above, which shortens it, would
+/// pass whether or not the bound it sets were the one in use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_full_past_the_end_of_stream_drain_is_given_up() {
+    use parallax::pipeline::ExecutorConfig;
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let through_last = Arc::new(AtomicU64::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let first = pipeline.add_transform("first", RtCounter(Arc::new(AtomicU64::new(0))));
+    let last = pipeline.add_transform("last", RtCounter(through_last.clone()));
+    let sink = pipeline.add_async_sink(
+        "sink",
+        ParkedSink {
+            log: log.clone(),
+            release: Some(release.clone()),
+        },
+    );
+    pipeline.link(src, first).unwrap();
+    pipeline.link(first, last).unwrap();
+    pipeline.link(last, sink).unwrap();
+    let mut config = ExecutorConfig::hybrid();
+    config.rt.bridge_capacity = 4;
+    config.rt.end_of_stream_drain = Duration::from_millis(50);
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+
+    // As above: the sink parked in the first buffer, four in the bridge in
+    // front of it, and the sixth pushed by the end of the stream.
+    src_handle
+        .push_buffer(buffer_with_pts(1_000))
+        .await
+        .unwrap();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:1000"),
+        "the first consume",
+    )
+    .await;
+    for pts in [2_000u64, 3_000, 4_000, 5_000, 6_000] {
+        src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
+    }
+    src_handle.end_stream();
+    wait_until(
+        || through_last.load(Ordering::Relaxed) == 6,
+        "the end of the stream to push the last buffer",
+    )
+    .await;
+    // Ten times the bound, not paused: the bridge is given up on. At the
+    // two-second default, the sink's release would make room in time.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+
+    let consumed: Vec<String> = snapshot(&log)
+        .into_iter()
+        .filter(|e| e.starts_with("buf:"))
+        .collect();
+    let expected: Vec<String> = (1..=5).map(|i| format!("buf:{}", i * 1_000)).collect();
+    assert_eq!(consumed, expected, "the buffer past the bound was dropped");
+}
+
+/// #722: a sink scheduled on the RT thread holds for a pause, as a sink fed
+/// by an RT bridge does (#658). The thread handed it its input with no look
+/// at the gate: it was never told `Pause`, and what was queued in the bridge
+/// in front of it played out after `pause()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sink_on_the_rt_thread_holds_while_paused() {
+    use parallax::pipeline::ExecutorConfig;
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let sink = pipeline.add_sink(
+        "sink",
+        RtSink(RecordingSink {
+            log: log.clone(),
+            first_block: Some(Duration::from_millis(150)),
+        }),
+    );
+    pipeline.link(src, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    // A burst of five; the sink is chewing on the first, on the RT thread,
+    // when pause() lands, and the other four wait in the bridge.
+    for pts in [1_000u64, 2_000, 3_000, 4_000, 5_000] {
+        src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
+    }
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:1000"),
+        "the first consume",
+    )
+    .await;
+    handle.pause();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink on the RT thread to see the pause",
+    )
+    .await;
+    let frozen = snapshot(&log);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let now = snapshot(&log);
+    assert_eq!(
+        now, frozen,
+        "the sink on the RT thread kept working while paused"
+    );
+
+    handle.resume();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:5000"),
+        "the full burst after resume",
+    )
+    .await;
+    src_handle.end_stream();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+
+    let expected: Vec<String> = (1..=5).map(|i| format!("buf:{}", i * 1_000)).collect();
+    assert_held_once(&snapshot(&log), &expected);
+}
+
+/// #722: a sink behind a source on the RT thread is paused, not starved.
+/// The source stopped for the pause (#658) and the sink went on without
+/// input: never told `Pause`, a device sink there underran instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sink_behind_an_rt_source_pauses_rather_than_starves() {
+    use parallax::pipeline::ExecutorConfig;
+
+    // A buffer per 5 ms cycle: long enough for the pause to land first.
+    const TOTAL: u64 = 100;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        RtCountingSource {
+            arena: SharedArena::new(64, 32).unwrap(),
+            made: Arc::new(AtomicU64::new(0)),
+            total: TOTAL,
+        },
+    );
+    let sink = pipeline.add_sink(
+        "sink",
+        RtSink(RecordingSink {
+            log: log.clone(),
+            first_block: None,
+        }),
+    );
+    pipeline.link(src, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    wait_until(
+        || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.starts_with("buf:"))
+                .count()
+                >= 3
+        },
+        "the first buffers",
+    )
+    .await;
+    handle.pause();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink on the RT thread to see the pause",
+    )
+    .await;
+    // The sink is told at the top of the cycle that holds it.
+    let frozen = snapshot(&log);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(snapshot(&log), frozen, "consumed while paused");
+
+    handle.resume();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+
+    let expected: Vec<String> = (1..=TOTAL).map(|i| format!("buf:{}", i * 1_000)).collect();
+    assert_held_once(&snapshot(&log), &expected);
+}
+
+/// Keeps every buffer until the end of the stream, and gives them up once
+/// `open` is raised. RT-safe, so a hybrid graph runs it on the RT thread,
+/// where its flush is part of that thread's end of the stream.
+struct Hoarder {
+    kept: Vec<Buffer>,
+    held: Arc<AtomicU64>,
+    flushing: Arc<std::sync::atomic::AtomicBool>,
+    open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl parallax::element::Transform for Hoarder {
+    fn transform(&mut self, buffer: Buffer) -> parallax::error::Result<parallax::element::Output> {
+        self.kept.push(buffer);
+        self.held.fetch_add(1, Ordering::Release);
+        Ok(parallax::element::Output::none())
+    }
+
+    fn flush(&mut self) -> parallax::error::Result<parallax::element::Output> {
+        self.flushing.store(true, Ordering::Release);
+        while !self.open.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(parallax::element::Output::from(std::mem::take(
+            &mut self.kept,
+        )))
+    }
+
+    fn execution_hints(&self) -> parallax::element::ExecutionHints {
+        parallax::element::ExecutionHints::rt_safe()
+    }
+}
+
+/// #722, at the end of the stream: what the RT thread still has for a sink
+/// there waits for the resume, as what is left in a held sink's bridge does.
+/// The end of the stream fed its sinks straight through, paused or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_the_stream_waits_for_a_held_rt_sink_to_resume() {
+    use parallax::pipeline::ExecutorConfig;
+    use std::sync::atomic::AtomicBool;
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let held = Arc::new(AtomicU64::new(0));
+    let flushing = Arc::new(AtomicBool::new(false));
+    let open = Arc::new(AtomicBool::new(false));
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let hoarder = pipeline.add_transform(
+        "hoarder",
+        Hoarder {
+            kept: Vec::new(),
+            held: held.clone(),
+            flushing: flushing.clone(),
+            open: open.clone(),
+        },
+    );
+    let sink = pipeline.add_sink(
+        "sink",
+        RtSink(RecordingSink {
+            log: log.clone(),
+            first_block: None,
+        }),
+    );
+    pipeline.link(src, hoarder).unwrap();
+    pipeline.link(hoarder, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    for pts in [1_000u64, 2_000, 3_000] {
+        src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
+    }
+    src_handle.end_stream();
+    wait_until(
+        || flushing.load(Ordering::Acquire),
+        "the end of the stream to reach the hoarder",
+    )
+    .await;
+    assert_eq!(held.load(Ordering::Acquire), 3);
+
+    // Paused while the RT thread is inside the end of the stream: what the
+    // flush gives up is for the sink, which is told `Pause` and holds.
+    handle.pause();
+    open.store(true, Ordering::Release);
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink on the RT thread to see the pause",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(snapshot(&log), ["ev:pause"], "consumed while paused");
+
+    handle.resume();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+    assert_eq!(
+        snapshot(&log),
+        ["ev:pause", "ev:resume", "buf:1000", "buf:2000", "buf:3000"]
+    );
+}
+
+/// Passes buffers on, and holds the end of the stream until the test lets
+/// go. An async transform, so it runs in a task; transforms are not gated,
+/// so the end crosses into the RT thread during a pause.
+struct HoldsTheEnd {
+    flushing: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl parallax::element::AsyncTransform for HoldsTheEnd {
+    async fn transform(
+        &mut self,
+        buffer: Buffer,
+    ) -> parallax::error::Result<parallax::element::Output> {
+        Ok(parallax::element::Output::single(buffer))
+    }
+
+    async fn flush(&mut self) -> parallax::error::Result<parallax::element::Output> {
+        self.flushing.store(true, Ordering::Release);
+        self.release.notified().await;
+        Ok(parallax::element::Output::none())
+    }
+}
+
+/// #722: the end of the stream ends a hold when nothing is left for the
+/// sink, as on the other sink paths: a paused run whose stream is over
+/// ends, and the sink on the RT thread hears the resume before its goodbye.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_rt_sink_with_nothing_left_ends_with_the_stream() {
+    use parallax::pipeline::ExecutorConfig;
+    use std::sync::atomic::AtomicBool;
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let flushing = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let gate = pipeline.add_async_transform(
+        "holds-the-end",
+        HoldsTheEnd {
+            flushing: flushing.clone(),
+            release: release.clone(),
+        },
+    );
+    let sink = pipeline.add_sink(
+        "sink",
+        RtSink(RecordingSink {
+            log: log.clone(),
+            first_block: None,
+        }),
+    );
+    pipeline.link(src, gate).unwrap();
+    pipeline.link(gate, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    src_handle
+        .push_buffer(buffer_with_pts(1_000))
+        .await
+        .unwrap();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "buf:1000"),
+        "the first consume",
+    )
+    .await;
+    src_handle.end_stream();
+    wait_until(
+        || flushing.load(Ordering::Acquire),
+        "the end of the stream to leave the source",
+    )
+    .await;
+    handle.pause();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink on the RT thread to see the pause",
+    )
+    .await;
+
+    // The end crosses into the RT thread, which has nothing more for the
+    // sink: the run ends, still paused.
+    release.notify_one();
+    assert!(handle.is_paused());
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("a paused run whose stream is over did not end")
+        .unwrap();
+    assert_eq!(snapshot(&log), ["buf:1000", "ev:pause", "ev:resume"]);
+}
+
+/// #722: an abort that lands while the RT thread is inside the end of the
+/// stream, with its sink holding for a pause, is not taken for a resume. An
+/// abort raises the cut and then un-pauses; a thread inside a flush saw only
+/// the un-pause once the flush returned, so it fed the held sink what the
+/// flush gave up after the abort, flushed on, and told the sink `Eos`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abort_inside_the_end_of_the_stream_is_no_resume_for_a_held_rt_sink() {
+    use parallax::pipeline::{EndReason, ExecutorConfig};
+    use std::sync::atomic::AtomicBool;
+
+    /// An `RtSink` that also records its goodbye.
+    struct GoodbyeRtSink {
+        inner: RtSink,
+        goodbye: Arc<std::sync::Mutex<Option<EndReason>>>,
+    }
+
+    impl parallax::element::Sink for GoodbyeRtSink {
+        fn consume(
+            &mut self,
+            ctx: &parallax::element::ConsumeContext,
+        ) -> parallax::error::Result<()> {
+            self.inner.consume(ctx)
+        }
+
+        fn handle_downstream_event(
+            &mut self,
+            event: parallax::event::Event,
+        ) -> Option<parallax::event::Event> {
+            self.inner.handle_downstream_event(event)
+        }
+
+        fn finish(&mut self, reason: EndReason) -> parallax::error::Result<()> {
+            *self.goodbye.lock().unwrap() = Some(reason);
+            Ok(())
+        }
+
+        fn execution_hints(&self) -> parallax::element::ExecutionHints {
+            self.inner.execution_hints()
+        }
+    }
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let goodbye = Arc::new(std::sync::Mutex::new(None));
+    let held = Arc::new(AtomicU64::new(0));
+    let leaving = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let flushing = Arc::new(AtomicBool::new(false));
+    let open = Arc::new(AtomicBool::new(false));
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let gate = pipeline.add_async_transform(
+        "holds-the-end",
+        HoldsTheEnd {
+            flushing: leaving.clone(),
+            release: release.clone(),
+        },
+    );
+    let hoarder = pipeline.add_transform(
+        "hoarder",
+        Hoarder {
+            kept: Vec::new(),
+            held: held.clone(),
+            flushing: flushing.clone(),
+            open: open.clone(),
+        },
+    );
+    let sink = pipeline.add_sink(
+        "sink",
+        GoodbyeRtSink {
+            inner: RtSink(RecordingSink {
+                log: log.clone(),
+                first_block: None,
+            }),
+            goodbye: goodbye.clone(),
+        },
+    );
+    pipeline.link(src, gate).unwrap();
+    pipeline.link(gate, hoarder).unwrap();
+    pipeline.link(hoarder, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    for pts in [1_000u64, 2_000, 3_000] {
+        src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
+    }
+    wait_until(
+        || held.load(Ordering::Acquire) == 3,
+        "the hoarder to keep every buffer",
+    )
+    .await;
+    src_handle.end_stream();
+    wait_until(
+        || leaving.load(Ordering::Acquire),
+        "the end of the stream to leave the source",
+    )
+    .await;
+
+    // Paused while the RT thread still runs its cycles: its sink is told
+    // `Pause` there, before the end of the stream starts.
+    handle.pause();
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink on the RT thread to see the pause",
+    )
+    .await;
+
+    // The end crosses during the pause, and the RT thread's end of the
+    // stream waits inside the hoarder's flush.
+    release.notify_one();
+    wait_until(
+        || flushing.load(Ordering::Acquire),
+        "the end of the stream to reach the hoarder",
+    )
+    .await;
+
+    // The abort lands while the thread is inside the flush, which gives its
+    // buffers up only after the abort has resumed the run: `abort` records
+    // its outcome first, then raises the cut and un-pauses, all before it
+    // joins the thread. A thread of its own lets go, because the join
+    // blocks the task that aborts.
+    let ended = handle.ended();
+    let opener = std::thread::spawn({
+        let open = open.clone();
+        move || {
+            let reason = futures::executor::block_on(ended);
+            std::thread::sleep(Duration::from_millis(50));
+            open.store(true, Ordering::Release);
+            reason
+        }
+    });
+    handle.abort_and_wait().await;
+    assert_eq!(opener.join().unwrap(), EndReason::Aborted);
+
+    assert_eq!(
+        snapshot(&log),
+        ["ev:pause", "ev:resume"],
+        "the held sink was fed after the abort"
+    );
+    let told = goodbye.lock().unwrap().clone();
+    assert_eq!(told, Some(EndReason::Aborted), "the sink's goodbye");
 }
 
 /// #746, by a way in that exists: an element on the RT thread that asks to

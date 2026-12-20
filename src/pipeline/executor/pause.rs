@@ -142,6 +142,13 @@ impl PauseControl {
         *self.gate.borrow()
     }
 
+    /// A watcher of the gate, for a wait that must not count paused time
+    /// (`PipelineHandle::wait`'s `RT_TAIL`, #722). It reads the pause state
+    /// and cannot change it.
+    pub(super) fn watch_gate(&self) -> watch::Receiver<bool> {
+        self.gate.subscribe()
+    }
+
     /// Let the clock run at wall rate from here, whatever its inner clock
     /// does (`PausableClock::detach`). The wind-down calls it after its
     /// un-pause; it changes no pause state.
@@ -172,11 +179,6 @@ impl PauseControl {
 /// What the executor's tests read to check that the three agree.
 #[cfg(test)]
 impl PauseControl {
-    /// A watcher of the gate.
-    pub(super) fn watch_gate(&self) -> watch::Receiver<bool> {
-        self.gate.subscribe()
-    }
-
     /// Whether the clock is frozen; `None` without a clock.
     pub(super) fn clock_is_paused(&self) -> Option<bool> {
         self.clock.as_ref().map(|clock| clock.is_paused())

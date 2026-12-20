@@ -839,7 +839,8 @@ pub struct PipelineHandle {
 }
 
 /// How long [`PipelineHandle::wait`] lets an RT thread work through what the
-/// tasks left in its input bridges before stopping it.
+/// tasks left in its input bridges before stopping it. Time spent paused does
+/// not count (#722): a sink on the thread holds for the pause.
 const RT_TAIL: Duration = Duration::from_secs(5);
 
 impl PipelineHandle {
@@ -917,22 +918,38 @@ impl PipelineHandle {
                 () = cut_short() => break,
             }
         }
-        let deadline = tokio::time::Instant::now() + RT_TAIL;
-        for handle in self
+        // A sink on such a thread holds for a pause (#722), and what waits
+        // for it then is not work the thread is failing to do: the
+        // allowance does not run while the run is paused, and starts again
+        // whole from the resume. (Only `stop()`, through a `Stopper`, or a
+        // failure can resume it now: this call has the handle.)
+        let mut gate = self.pause.watch_gate();
+        let mut gate_open = true;
+        let mut deadline = tokio::time::Instant::now() + RT_TAIL;
+        'tail: for handle in self
             .rt_handles
             .iter()
             .filter(|h| !h.has_sources() && h.ends_on_its_own())
         {
-            tokio::select! {
-                () = handle.exited() => {}
-                () = cut_short() => break,
-                () = tokio::time::sleep_until(deadline) => {
-                    tracing::warn!(
-                        "an RT thread had not reached the end of its inputs {:?} after \
-                         the tasks ended; stopping it",
-                        RT_TAIL
-                    );
-                    break;
+            loop {
+                let paused = gate_open && *gate.borrow_and_update();
+                tokio::select! {
+                    () = handle.exited() => break,
+                    () = cut_short() => break 'tail,
+                    changed = gate.changed(), if gate_open => {
+                        gate_open = changed.is_ok();
+                        if paused {
+                            deadline = tokio::time::Instant::now() + RT_TAIL;
+                        }
+                    }
+                    () = tokio::time::sleep_until(deadline), if !paused => {
+                        tracing::warn!(
+                            "an RT thread had not reached the end of its inputs {:?} after \
+                             the tasks ended; stopping it",
+                            RT_TAIL
+                        );
+                        break 'tail;
+                    }
                 }
             }
         }
@@ -1386,6 +1403,14 @@ impl PipelineHandle {
     /// is what lets a flushing seek propagate while paused. Posts
     /// `StateChanged{Running → Idle}` on the bus.
     ///
+    /// A sink scheduled on an RT thread holds as well (#722): it is told
+    /// `Pause` and `Resume` once per transition, and takes nothing in
+    /// between. Its input waits where it is — in the bridge in front of it,
+    /// or in its input slot on the thread, which holds the RT transforms
+    /// before it back — so nothing is dropped. The end of the stream ends
+    /// the hold when nothing is left for the sink; what is left waits for
+    /// the resume.
+    ///
     /// A run that is winding down — after [`stop`](Self::stop), an abort,
     /// a fatal error or an element's [`Error::Shutdown`] — cannot be
     /// paused: the call does nothing and posts nothing. A held sink or
@@ -1406,10 +1431,7 @@ impl PipelineHandle {
     ///
     /// Limits: an element blocked *inside* `process`/`process_source`
     /// observes the gate only when that call returns — the same caveat as
-    /// [`stop`](Self::stop) — and a sink scheduled on an RT thread sees no
-    /// gate: it consumes what reaches it, and is never told `Pause`. When
-    /// its source is on the RT thread too, that sink is starved rather
-    /// than paused: nothing reaches it until the resume.
+    /// [`stop`](Self::stop).
     pub fn pause(&self) {
         self.pause.set(true);
     }

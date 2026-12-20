@@ -615,8 +615,9 @@ pub(super) fn spawn_sink_task(
             // the RT thread's transforms back (`RtNodes::blocked`), so there
             // is no stash and nothing is dropped — at the end of the stream
             // too, where the thread's wait for room does not count paused
-            // time (`END_OF_STREAM_DRAIN`). A bridge carries no events
-            // and no epochs, so there is no seek here to discard for either.
+            // time (`RtConfig::end_of_stream_drain`). A bridge carries no
+            // events and no epochs, so there is no seek here to discard for
+            // either.
             // The end of the stream ends the hold, as on the channel path:
             // an RT thread that has finished and an empty bridge end the run,
             // paused or not; buffers still in the bridge wait for the resume.
