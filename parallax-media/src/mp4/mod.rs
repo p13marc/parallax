@@ -1,7 +1,9 @@
 //! MP4/MOV container demuxer.
 //!
 //! This module provides an MP4 demuxer that extracts elementary streams
-//! (video, audio) from MP4/MOV container files.
+//! (video, audio) from MP4/MOV container files — and the one box the MP4
+//! writers add to the `mp4` crate's `moov`, an edit list
+//! ([`with_edit_lists`]).
 //!
 //! # Supported Codecs
 //!
@@ -41,10 +43,12 @@
 //! }
 //! ```
 
+mod edit_list;
 mod extra;
 mod samples;
 mod tx3g;
 
+pub use self::edit_list::{TrackEdit, with_edit_lists};
 pub use self::tx3g::{Tx3gText, tx3g_payload};
 
 use crate::clock::ClockTime;

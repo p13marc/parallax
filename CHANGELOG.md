@@ -1183,6 +1183,43 @@ was set twice and cleared by the first of the two frames to drop. libvpx
 could then decode into a picture the second frame was still showing. The
 pool now counts the frames that hold a buffer.
 
+### Changed: `FMp4Mux` presents a derived B-frame stream with an edit list (#780)
+
+`FMp4Writer` (so `FMp4Mux`, and a `DashSink` fed by it) gives an H.264
+stream that states no decode times, such as Matroska input, derived ones,
+moved on by the lead-in so that none is before zero. It moved the decode
+times alone, so each B-frame decoded after it was shown: a negative
+composition offset, in a version 1 `trun`, and no edit list. That is how
+CMAF packagers write B-frames, but ffmpeg's mov demuxer delays such a track
+by its most negative offset, so a player built on it (mpv, VLC, ffplay)
+showed the picture behind its sound: ffprobe gave
+`tests/fixtures/tiny_h264_bframes.mkv` remuxed this way a video start of
+0.042333 where the source starts at 0. The composition times now move with
+the decode times, so no offset is negative and the track's `trun`s are
+version 0, and the init segment carries an edit list that takes the
+lead-in back off: one edit, which starts the presentation the lead-in into
+the track's media. It is the form `Mp4Mux` writes, and the two share its
+box writer, now in the media crate (`parallax_media::mp4::with_edit_lists`).
+ffprobe reads the remux's start as 0.000000, Firefox's MSE buffers it from
+0, and `FMp4Demux` reads every frame back at its own presentation time.
+
+A `trun` is now version 1 only when one of its offsets is negative, which
+only a stream that states a decode time past its presentation time has; it
+was version 1 whenever an offset was not zero. A stream that states its
+decode times with positive offsets, such as a transport stream's B-frames,
+so gets version 0 `trun`s, with the same offsets as before and no edit
+list. One whose offsets are all zero, or whose SPS states no reorder depth,
+is written as before.
+
+**Break**: for a stream whose decode times it derives, `FMp4Mux` writes
+other bytes: the init segment gains an `edts`, and the composition offsets
+grow by the lead-in. The decode times `FMp4Demux` reads back from it are
+the derived ones, the lead-in's before zero and so clamped to it, as
+`Mp4Demux` reads an x264 MP4. Remuxing that read-back into `Mp4Mux`
+(`Mp4FileSink`, `Mp4MuxTransform`) needs it to rebuild the clamped lead-in,
+which is #716; until it does, the second sample is refused as decoding at
+the time of the first, where this chain used to remux.
+
 ### Fixed: `H264Encoder` writes a packet larger than its arena's slots (#569)
 
 The encoder's arena built its slots at the first packet's size, with a

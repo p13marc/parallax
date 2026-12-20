@@ -107,6 +107,16 @@ impl UnitStore for MuxStore {
 /// why the stream's very last sample is the only one whose duration is
 /// taken on trust (its `Metadata::duration`, else its predecessor's).
 ///
+/// # A stream that states no decode times
+///
+/// Matroska stores presentation times only. An H.264 stream read from it
+/// whose SPS says how deep it reorders is given decode times as `Mp4Mux`
+/// gives them, by ffmpeg's rule (#650). Its first frames decode before the
+/// first one is shown, so the track's timeline is moved on by that lead-in,
+/// and the init segment carries an edit list that takes it back off: each
+/// frame is presented at its own time (#780; measured with ffmpeg and with
+/// Firefox's MSE).
+///
 /// # The init segment waits for every track
 ///
 /// The `moov` describes every track — the H.264 parameter sets and picture

@@ -73,6 +73,85 @@ fn on(samples: &[(PadId, Buffer)], pad: PadId) -> Vec<&Buffer> {
         .collect()
 }
 
+/// The bodies of the boxes at `path`, from the top of `data`.
+fn boxes<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Vec<&'a [u8]> {
+    let Some((first, rest)) = path.split_first() else {
+        return vec![data];
+    };
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + 8 <= data.len() {
+        let len = be32(&data[at..]) as usize;
+        assert!(len >= 8 && at + len <= data.len(), "a box at {at}");
+        if &data[at + 4..at + 8] == *first {
+            found.extend(boxes(&data[at + 8..at + len], rest));
+        }
+        at += len;
+    }
+    found
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes(b[..4].try_into().unwrap())
+}
+
+/// Each track's edit list, as `(segment_duration, media_time)`.
+fn edit_lists(stream: &[u8]) -> Vec<Vec<(u64, i64)>> {
+    boxes(stream, &[b"moov", b"trak", b"edts", b"elst"])
+        .into_iter()
+        .map(|elst| {
+            let long = elst[0] == 1;
+            let entry = if long { 20 } else { 12 };
+            (0..be32(&elst[4..]) as usize)
+                .map(|i| {
+                    let e = &elst[8 + i * entry..];
+                    if long {
+                        let field = |at: usize| e[at..at + 8].try_into().unwrap();
+                        (u64::from_be_bytes(field(0)), i64::from_be_bytes(field(8)))
+                    } else {
+                        (u64::from(be32(e)), i64::from(be32(&e[4..]) as i32))
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Every `trun`'s version, and each sample's decode time and composition
+/// offset as the fragments write them: its `tfdt` plus the durations before
+/// it, and its offset (0 when the `trun` carries none).
+fn written_times(stream: &[u8]) -> (Vec<u8>, Vec<(u64, i64)>) {
+    let (mut versions, mut times) = (Vec::new(), Vec::new());
+    for traf in boxes(stream, &[b"moof", b"traf"]) {
+        let tfdt = boxes(traf, &[b"tfdt"])[0];
+        let mut dts = u64::from_be_bytes(tfdt[4..12].try_into().unwrap());
+        for trun in boxes(traf, &[b"trun"]) {
+            versions.push(trun[0]);
+            let flags = be32(trun) & 0x00FF_FFFF;
+            let mut at = 8 + if flags & 0x001 != 0 { 4 } else { 0 };
+            at += if flags & 0x004 != 0 { 4 } else { 0 };
+            for _ in 0..be32(&trun[4..]) {
+                let mut field = |bit: u32| {
+                    (flags & bit != 0).then(|| {
+                        at += 4;
+                        be32(&trun[at - 4..])
+                    })
+                };
+                let duration = field(0x100).expect("a duration per sample");
+                field(0x200);
+                field(0x400);
+                let cts = field(0x800).map_or(0, |cts| match trun[0] {
+                    0 => i64::from(cts),
+                    _ => i64::from(cts as i32),
+                });
+                times.push((dts, cts));
+                dts += u64::from(duration);
+            }
+        }
+    }
+    (versions, times)
+}
+
 /// The whole stream comes back as it went in: every sample's bytes, its
 /// presentation and decode times, and which are keyframes — B-frames and
 /// all, so the composition offsets are exercised.
@@ -94,7 +173,14 @@ fn a_stream_comes_back_sample_for_sample() {
         "with video, every fragment opens with a keyframe"
     );
 
-    let (_, back) = read_back(&concat(&out));
+    // A stream that states its decode times has nothing to shift (#780):
+    // no edit list, and no offset is negative.
+    let bytes = concat(&out);
+    assert!(edit_lists(&bytes).is_empty());
+    let (versions, _) = written_times(&bytes);
+    assert!(versions.iter().all(|&v| v == 0), "{versions:?}");
+
+    let (_, back) = read_back(&bytes);
     // What ffprobe counts in the fixture (`packets.csv`).
     assert_eq!(on(&samples, VIDEO).len(), 50);
     assert_eq!(on(&samples, AUDIO).len(), 95);
@@ -117,10 +203,16 @@ fn a_stream_comes_back_sample_for_sample() {
 
 /// An x264 stream with B-frames read from Matroska, which states no decode
 /// times, muxes to fragmented MP4 (#650): the writer derives them from the
-/// reorder depth its SPS states (2), the first frame decoded when it is
-/// shown and each B-frame after (a negative composition offset), and every
-/// frame comes back at its own presentation time. It took the missing DTS
-/// as the PTS and refused the first B-frame: "decode time went back".
+/// reorder depth its SPS states (2), and every frame comes back at its own
+/// presentation time. It took the missing DTS as the PTS and refused the
+/// first B-frame: "decode time went back".
+///
+/// The decode times are moved on by the lead-in, so none is before zero,
+/// and the composition times with them, so no offset is negative; the init
+/// segment's edit list takes the lead-in back off (#780) — the form
+/// `Mp4Mux` writes. Each B-frame had a negative offset and there was no
+/// edit list, which ffmpeg presents a frame late: ffprobe gave the video a
+/// start of 0.042333 where the source starts at 0.
 #[cfg(feature = "mkv-demux")]
 #[test]
 fn a_matroska_stream_with_b_frames_muxes_to_fragmented_mp4() {
@@ -152,33 +244,48 @@ fn a_matroska_stream_with_b_frames_muxes_to_fragmented_mp4() {
 
     let out = mux_all(FMp4Mux::new().with_video(), &video);
     let bytes = concat(&out);
-    // A B-frame decodes after it is shown: its offset is negative, which
-    // only a version 1 `trun` carries (a version 0 one is unsigned).
-    let truns: Vec<usize> = bytes
-        .windows(4)
-        .enumerate()
-        .filter(|(_, w)| *w == b"trun")
-        .map(|(at, _)| at)
-        .collect();
-    assert!(!truns.is_empty());
-    assert!(
-        truns.iter().all(|&at| bytes[at + 4] == 1),
-        "every trun is version 1"
-    );
+    // FMP4_BFRAMES_KEEP=<file> keeps the stream, for ffprobe or a browser.
+    if let Some(keep) = std::env::var_os("FMP4_BFRAMES_KEEP") {
+        std::fs::write(keep, &bytes).unwrap();
+    }
+    // One edit, to the end of whatever the fragments bring (a duration of
+    // zero), its media time the lead-in: two frames, at 90 kHz.
+    let edits = edit_lists(&bytes);
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(edits[0].len(), 1, "{edits:?}");
+    let (span, lead) = edits[0][0];
+    assert_eq!(span, 0);
+    let ticks = |t: ClockTime| ((t.nanos() * 9 + 50_000) / 100_000) as i64;
+    // A frame: what the first buffer says it lasts, else a 30th of a second.
+    let frame = video[0].1.metadata().duration;
+    let frame = if frame.is_some() && frame > ClockTime::ZERO {
+        ticks(frame)
+    } else {
+        3000
+    };
+    assert_eq!(lead, 2 * frame);
+    // No offset is negative, so every trun is version 0.
+    let (versions, times) = written_times(&bytes);
+    assert!(!versions.is_empty());
+    assert!(versions.iter().all(|&v| v == 0), "{versions:?}");
+    assert!(times.iter().all(|&(_, cts)| cts >= 0), "{times:?}");
+    // ffmpeg's start: the earliest composition time less the edit, which
+    // is the first frame's presentation time.
+    let earliest = times.iter().map(|&(dts, cts)| dts as i64 + cts).min();
+    let first = video.iter().map(|(_, b)| b.metadata().pts).min().unwrap();
+    assert_eq!(earliest.map(|t| t - lead), Some(ticks(first)));
+
     let (_, back) = read_back(&bytes);
     assert_eq!(back.len(), video.len());
     for (i, ((_, sent), (_, got))) in video.iter().zip(&back).enumerate() {
         let (sent, got) = (sent.metadata(), got.metadata());
         assert_eq!(sent.pts, got.pts, "frame {i}: presented at its own time");
         assert_eq!(sent.is_keyframe(), got.is_keyframe(), "frame {i}: sync");
+        // The lead-in decodes before zero, which the reader clamps (#716).
+        assert!(got.dts <= got.pts, "frame {i}: decoded no later than shown");
     }
     let decode: Vec<_> = back.iter().map(|(_, b)| b.metadata().dts).collect();
-    assert!(decode.windows(2).all(|w| w[0] < w[1]), "{decode:?}");
-    assert_eq!(
-        decode[0],
-        back[0].1.metadata().pts,
-        "the first decodes when shown"
-    );
+    assert!(decode.windows(2).all(|w| w[0] <= w[1]), "{decode:?}");
 }
 
 /// A buffer the muxer refuses leaves nothing behind (#411's review): a
