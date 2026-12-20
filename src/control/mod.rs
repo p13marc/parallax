@@ -30,6 +30,7 @@
 //! | `JpegQualityControl` | `JpegEncoder` | JPEG quality 1..=100 |
 //! | [`ValveControl`] | `Valve` | open / close |
 //! | [`Queue2RangesHandle`] | `Queue2` (download mode) | *read-only*: downloaded byte ranges, total, write position |
+//! | [`CaptureStatsHandle`] | `V4l2Src`, `LibCameraSrc` | *read-only*: frames dropped, by cause (backpressure, full arena, unfinished by the driver) |
 //! | [`GainControl`] | `Gain` | audio volume (`set_factor`, `set_db`) |
 //! | [`FlowStateHandle`] | `Pipeline::monitor_link` | backpressure signalling to live sources |
 //! | `ZenohSinkHandle` `[zenoh]` | `ZenohSink::control()` | viewer presence and edges, keyframe requests, publish counters and rates |
@@ -602,6 +603,93 @@ pub struct EncoderStats {
 }
 
 // ============================================================================
+// Capture statistics
+// ============================================================================
+
+/// Read-only handle to a live capture source's drop counters (#712).
+///
+/// A camera does not wait for its consumer: a frame the source cannot pass
+/// on is dropped, and each drop is counted by its cause, because each cause
+/// has a different remedy. `V4l2Src` and `LibCameraSrc` hand it out through
+/// [`Controllable::control`]. Their counts change while the pipeline runs,
+/// after `executor.start()` has moved the element out of reach, so clone the
+/// handle *before* start, like every handle here. `LibCameraSrc` starts its
+/// camera when it is constructed, and counts from then: the frames captured
+/// before start, or while the pipeline is paused, that nobody reads are
+/// dropped as backpressure. Clones share the counters, and a handle
+/// outlives the element.
+///
+/// Counters only, no rates: a drop is the exception, and a count you can
+/// difference over any interval says more than a smoothed rate of it.
+#[derive(Clone, Debug, Default)]
+pub struct CaptureStatsHandle(Arc<CaptureStatsInner>);
+
+#[derive(Debug, Default)]
+struct CaptureStatsInner {
+    backpressure: AtomicU64,
+    arena_full: AtomicU64,
+    incomplete: AtomicU64,
+}
+
+impl CaptureStatsHandle {
+    /// Create a new handle with all counters at zero.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every frame the source dropped, whatever the cause: the sum of the
+    /// three counters below.
+    pub fn frames_dropped(&self) -> u64 {
+        self.frames_dropped_backpressure()
+            + self.frames_dropped_arena_full()
+            + self.frames_dropped_incomplete()
+    }
+
+    /// Frames dropped because the consumer is behind: under a
+    /// [`FlowStateHandle`] that says Busy, and, for `LibCameraSrc`, on its
+    /// capture thread when the frames already captured fill the queue to
+    /// the element (#713) — which they also do when nothing reads the
+    /// source at all, before start or while paused.
+    pub fn frames_dropped_backpressure(&self) -> u64 {
+        self.0.backpressure.load(Ordering::Relaxed)
+    }
+
+    /// Frames dropped because the source's own arena had no free slot.
+    ///
+    /// That arena holds a frame when the source was added without memory to
+    /// write into, and it is sized by the executor's output budget. A count
+    /// here says the budget is too small for what downstream holds, not that
+    /// the consumer is slow.
+    pub fn frames_dropped_arena_full(&self) -> u64 {
+        self.0.arena_full.load(Ordering::Relaxed)
+    }
+
+    /// Frames dropped because the driver did not finish them: flagged as an
+    /// error, or filled short of their picture (`V4l2Src`, #580).
+    pub fn frames_dropped_incomplete(&self) -> u64 {
+        self.0.incomplete.load(Ordering::Relaxed)
+    }
+
+    /// Count a frame dropped under backpressure, and return the new count.
+    /// Called by capture sources.
+    pub fn record_backpressure(&self) -> u64 {
+        self.0.backpressure.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Count a frame dropped for a full arena, and return the new count.
+    /// Called by capture sources.
+    pub fn record_arena_full(&self) -> u64 {
+        self.0.arena_full.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Count a frame the driver did not finish, and return the new count.
+    /// Called by capture sources.
+    pub fn record_incomplete(&self) -> u64 {
+        self.0.incomplete.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+// ============================================================================
 // Re-exports: one place to find every runtime handle
 // ============================================================================
 
@@ -788,5 +876,23 @@ mod tests {
 
         b.set_bitrate(500_000);
         assert_eq!(a.poll(&mut applied).unwrap().bitrate_bps, Some(500_000));
+    }
+
+    /// A capture source's drop counters: each cause apart, their sum, and
+    /// one set of counts behind every clone (#712).
+    #[test]
+    fn capture_stats_count_each_cause_and_share_them() {
+        let stats = CaptureStatsHandle::new();
+        let reader = stats.clone();
+
+        assert_eq!(stats.record_backpressure(), 1);
+        assert_eq!(stats.record_backpressure(), 2);
+        assert_eq!(stats.record_arena_full(), 1);
+        assert_eq!(stats.record_incomplete(), 1);
+
+        assert_eq!(reader.frames_dropped_backpressure(), 2);
+        assert_eq!(reader.frames_dropped_arena_full(), 1);
+        assert_eq!(reader.frames_dropped_incomplete(), 1);
+        assert_eq!(reader.frames_dropped(), 4);
     }
 }

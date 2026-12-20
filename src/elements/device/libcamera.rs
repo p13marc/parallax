@@ -50,6 +50,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
+use crate::control::{CaptureStatsHandle, Controllable};
 use crate::element::{AsyncSource, ExecutionHints, ProduceContext, ProduceResult};
 use crate::error::Result;
 use crate::memory::{OutputArena, OutputBudget, defaults};
@@ -330,11 +331,11 @@ pub struct LibCameraSrc {
     first_timestamp_ns: AtomicI64,
     /// Flow state handle for downstream backpressure monitoring.
     flow_state: Option<FlowStateHandle>,
-    /// Frames dropped due to backpressure.
-    frames_dropped: u64,
-    /// Frames dropped because the source's own arena had no free slot
-    /// (#631): its output budget is too small for what downstream holds.
-    frames_dropped_arena_full: u64,
+    /// Frames dropped, by cause: under backpressure, here or on the capture
+    /// thread (#713), and for a full arena (#631). Shared with the capture
+    /// thread, and handed out by [`control`](Controllable::control), to be
+    /// read while the source runs (#712).
+    stats: CaptureStatsHandle,
     /// Where a frame goes when the source was added without memory to write
     /// into (#558).
     output: OutputArena,
@@ -375,6 +376,8 @@ impl LibCameraSrc {
 
         let camera_id_owned = camera_id.to_string();
         let config_clone = config.clone();
+        let stats = CaptureStatsHandle::new();
+        let thread_stats = stats.clone();
 
         let thread = thread::Builder::new()
             .name("parallax-libcamera".to_string())
@@ -383,6 +386,7 @@ impl LibCameraSrc {
                     camera_id_owned,
                     config_clone,
                     frame_tx,
+                    &thread_stats,
                     shutdown_rx,
                     &startup_tx,
                 ) {
@@ -437,8 +441,7 @@ impl LibCameraSrc {
             camera_id: camera_id.to_string(),
             first_timestamp_ns: AtomicI64::new(i64::MIN),
             flow_state: None,
-            frames_dropped: 0,
-            frames_dropped_arena_full: 0,
+            stats,
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT).grow_to_fit(),
         })
     }
@@ -447,11 +450,13 @@ impl LibCameraSrc {
     ///
     /// Reports startup success (with the negotiated stream parameters) or
     /// failure through `startup_tx`, then loops shipping completed frames to
-    /// `frame_tx` until shut down or the consumer goes away.
+    /// `frame_tx` until shut down or the consumer goes away, counting in
+    /// `stats` those it has no room for.
     fn capture_thread(
         camera_id: String,
         config: LibCameraConfig,
         frame_tx: tokio_mpsc::Sender<CapturedFrame>,
+        stats: &CaptureStatsHandle,
         shutdown_rx: std_mpsc::Receiver<()>,
         startup_tx: &std_mpsc::Sender<Result<NegotiatedInfo>>,
     ) -> Result<()> {
@@ -648,14 +653,9 @@ impl LibCameraSrc {
                         timestamp_ns,
                         sequence: u64::from(request.sequence()),
                     };
-                    match frame_tx.try_send(frame) {
-                        Ok(()) => {}
-                        Err(tokio_mpsc::error::TrySendError::Full(_)) => {
-                            // Consumer is behind; drop the frame (live source).
-                            tracing::trace!("libcamera: frame channel full, dropping frame");
-                        }
+                    if !ship(&frame_tx, frame, stats) {
                         // LibCameraSrc was dropped
-                        Err(tokio_mpsc::error::TrySendError::Closed(_)) => break,
+                        break;
                     }
                 }
             }
@@ -731,22 +731,55 @@ impl LibCameraSrc {
     pub fn set_flow_state(&mut self, handle: FlowStateHandle) {
         self.flow_state = Some(handle);
     }
+}
 
-    /// Get the number of frames dropped due to backpressure.
-    pub fn frames_dropped(&self) -> u64 {
-        self.frames_dropped
-    }
+impl Controllable for LibCameraSrc {
+    type Control = CaptureStatsHandle;
 
-    /// Get the number of frames dropped because the source's own arena had
-    /// no free slot.
+    /// The source's drop counters, by cause, readable while it runs (#712).
     ///
-    /// That arena holds a frame when the source was added without memory to
-    /// write into, and it is sized by the executor's output budget. A count
-    /// here, rather than in [`frames_dropped`](Self::frames_dropped), says
-    /// the budget is too small for what downstream holds, not that the
-    /// consumer is slow.
-    pub fn frames_dropped_arena_full(&self) -> u64 {
-        self.frames_dropped_arena_full
+    /// Clone it *before* `executor.start()`: the element is moved into its
+    /// task there. The counts can change earlier: the camera started at
+    /// construction, and the frames its capture thread finds no room for
+    /// before start, with nobody reading them, are counted as backpressure.
+    fn control(&self) -> CaptureStatsHandle {
+        self.stats.clone()
+    }
+}
+
+/// Hand a captured frame to the element, or drop it when the frames already
+/// captured fill the queue to the element: the consumer is behind, and a
+/// live source does not wait for it. The drop is counted as backpressure
+/// (#713); it was logged only at trace level, so in the common slow
+/// consumer case frames went missing while every counter stayed at 0.
+/// `false` when the element is gone.
+fn ship(
+    frame_tx: &tokio_mpsc::Sender<CapturedFrame>,
+    frame: CapturedFrame,
+    stats: &CaptureStatsHandle,
+) -> bool {
+    match frame_tx.try_send(frame) {
+        Ok(()) => true,
+        Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+            dropped_for_backpressure(
+                stats,
+                "the queue from the capture thread is full (nothing reads the source fast \
+                 enough, or at all: before start, or while paused)",
+            );
+            true
+        }
+        Err(tokio_mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// Count a frame dropped because the consumer is behind, and say so on the
+/// first and every 30th.
+fn dropped_for_backpressure(stats: &CaptureStatsHandle, why: &str) {
+    let dropped = stats.record_backpressure();
+    if dropped == 1 || dropped.is_multiple_of(30) {
+        tracing::warn!(
+            "libcamera: dropping frame due to backpressure, {why} (total dropped: {dropped})"
+        );
     }
 }
 
@@ -773,19 +806,12 @@ impl AsyncSource for LibCameraSrc {
         if let Some(ref flow_state) = self.flow_state
             && !flow_state.should_produce()
         {
-            // Drop this frame due to backpressure
-            self.frames_dropped += 1;
-            flow_state.record_drop();
-
-            if self.frames_dropped == 1 || self.frames_dropped.is_multiple_of(30) {
-                tracing::warn!(
-                    "libcamera: dropping frame due to backpressure (total dropped: {})",
-                    self.frames_dropped
-                );
+            // Drain one frame from the receiver to keep the capture thread
+            // running, and count it once there is one.
+            if self.receiver.recv().await.is_some() {
+                dropped_for_backpressure(&self.stats, "downstream is busy");
+                flow_state.record_drop();
             }
-
-            // Drain one frame from the receiver to keep the capture thread running
-            let _ = self.receiver.recv().await;
 
             return Ok(ProduceResult::WouldBlock);
         }
@@ -804,12 +830,11 @@ impl AsyncSource for LibCameraSrc {
                     // A live source: a frame with nowhere to go is dropped,
                     // as one is under backpressure above, but counted apart
                     // (#631): this one says the budget is too small.
-                    self.frames_dropped_arena_full += 1;
-                    if self.frames_dropped_arena_full.is_power_of_two() {
+                    let dropped = self.stats.record_arena_full();
+                    if dropped.is_power_of_two() {
                         tracing::warn!(
                             "libcamerasrc: dropping a frame, the source's own arena is full \
-                             ({len} bytes; {} so far)",
-                            self.frames_dropped_arena_full
+                             ({len} bytes; {dropped} so far)"
                         );
                     }
                     return Ok(ProduceResult::WouldBlock);
@@ -928,8 +953,7 @@ mod tests {
             camera_id: "test".to_string(),
             first_timestamp_ns: AtomicI64::new(i64::MIN),
             flow_state: None,
-            frames_dropped: 0,
-            frames_dropped_arena_full: 0,
+            stats: CaptureStatsHandle::new(),
             output: OutputArena::new(defaults::SOURCE_SLOT_COUNT).grow_to_fit(),
         };
         (src, frame_tx)
@@ -949,6 +973,7 @@ mod tests {
     #[tokio::test]
     async fn libcamera_counts_an_arena_full_drop_apart_from_backpressure() {
         let (mut src, frames) = without_camera();
+        let stats = src.control();
         // One slot, as an executor budget of one buffer sizes it.
         src.set_output_budget(OutputBudget::new(1, 0));
         let flow = crate::pipeline::flow::new_flow_state();
@@ -964,7 +989,7 @@ mod tests {
             src.produce(&mut ctx).await.unwrap(),
             ProduceResult::WouldBlock
         ));
-        assert_eq!(src.frames_dropped(), 1);
+        assert_eq!(stats.frames_dropped_backpressure(), 1);
 
         // Downstream is ready again; the next frame takes the one slot, and
         // is held, as a consumer holds it.
@@ -982,12 +1007,12 @@ mod tests {
             ProduceResult::WouldBlock
         ));
         assert_eq!(
-            src.frames_dropped(),
+            stats.frames_dropped_backpressure(),
             1,
             "an arena-full drop is not backpressure"
         );
         assert_eq!(flow.frames_dropped(), 1, "nor a drop on the link");
-        assert_eq!(src.frames_dropped_arena_full(), 1);
+        assert_eq!(stats.frames_dropped_arena_full(), 1);
 
         // Once the consumer lets go, frames flow again.
         drop(held);
@@ -997,8 +1022,86 @@ mod tests {
             src.produce(&mut ctx).await.unwrap(),
             ProduceResult::OwnBuffer(_)
         ));
-        assert_eq!(src.frames_dropped(), 1);
-        assert_eq!(src.frames_dropped_arena_full(), 1);
+        assert_eq!(stats.frames_dropped_backpressure(), 1);
+        assert_eq!(stats.frames_dropped_arena_full(), 1);
+        assert_eq!(stats.frames_dropped(), 2);
+    }
+
+    /// A frame the capture thread has no room for in the queue to the
+    /// element is counted as backpressure (#713). The consumer is behind:
+    /// the source task waits on a full link, `produce` is not called, and
+    /// the queue fills. That drop was logged at trace level only, so in the
+    /// common slow-consumer case frames went missing with every counter at
+    /// 0.
+    #[tokio::test]
+    async fn libcamera_counts_a_frame_the_capture_thread_drops_on_a_full_queue() {
+        let (mut src, frames) = without_camera();
+        let stats = src.control();
+
+        // The queue holds four frames; the fifth has no room.
+        for sequence in 0..5 {
+            assert!(
+                ship(&frames, frame(sequence), &stats),
+                "the element is there"
+            );
+        }
+        assert_eq!(stats.frames_dropped_backpressure(), 1);
+
+        // The element takes one, and the next frame has room.
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx).await.unwrap(),
+            ProduceResult::OwnBuffer(_)
+        ));
+        assert!(ship(&frames, frame(5), &stats));
+        assert_eq!(stats.frames_dropped_backpressure(), 1);
+        assert_eq!(stats.frames_dropped_arena_full(), 0, "not a full arena");
+        assert_eq!(stats.frames_dropped(), 1);
+
+        // The element is gone: the capture loop ends.
+        drop(src);
+        assert!(!ship(&frames, frame(6), &stats));
+    }
+
+    /// The drop counters are read while the pipeline runs, through the
+    /// handle taken before `start()` moved the source into its task (#712).
+    /// They were getters on the element, which nothing can call once the
+    /// pipeline runs: the only time the counts change.
+    #[tokio::test]
+    async fn libcamera_drops_are_read_while_the_pipeline_runs() {
+        use crate::pipeline::flow::{FlowSignal, new_flow_state};
+        use crate::pipeline::{Executor, Pipeline};
+
+        let (mut src, frames) = without_camera();
+        let flow = new_flow_state();
+        flow.set_signal(FlowSignal::Busy);
+        src.set_flow_state(flow);
+        let stats = src.control();
+
+        let mut pipeline = Pipeline::new();
+        let cam = pipeline.add_async_source("cam", src);
+        let sink = pipeline.add_sink("sink", crate::elements::NullSink::new());
+        pipeline.link(cam, sink).unwrap();
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        assert!(
+            pipeline.get_element_mut::<LibCameraSrc>("cam").is_none(),
+            "the source is in its task"
+        );
+
+        // Downstream is busy: each frame is dropped as it comes.
+        for sequence in 0..3 {
+            frames.send(frame(sequence)).await.unwrap();
+        }
+        let counted = async {
+            while stats.frames_dropped_backpressure() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), counted)
+            .await
+            .expect("the drops were not seen while the pipeline ran");
+        assert_eq!(stats.frames_dropped(), 3);
+        handle.abort_and_wait().await;
     }
 
     /// Resolve the hardware-test camera id from `PARALLAX_LIBCAMERA_TEST_DEVICE`

@@ -36,8 +36,9 @@
 //! // Pipeline will automatically select DMA-BUF path when downstream supports it
 //! ```
 
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -49,12 +50,16 @@ use v4l::video::Capture;
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
+use crate::control::{CaptureStatsHandle, Controllable};
 use crate::element::{ExecutionHints, ProduceContext, ProduceResult, Source};
+use crate::elements::network::recv::{nothing_yet, readable_within};
 use crate::error::Result;
 use crate::format::{
     CapsValue, ElementMediaCaps, FormatMemoryCap, MemoryCaps, PixelFormat, VideoFormatCaps,
 };
-use crate::memory::{DmaBufSegment, DmaBufSlot, MemoryType, OutputArena, OutputBudget, defaults};
+use crate::memory::{
+    DmaBufSegment, DmaBufSlot, MemoryType, OutputArena, OutputBudget, SharedSlotRef, defaults,
+};
 use crate::metadata::Metadata;
 use crate::pipeline::flow::FlowStateHandle;
 
@@ -125,7 +130,10 @@ pub struct V4l2Config {
     pub height: u32,
     /// Desired fourcc format (e.g., "YUYV", "MJPG").
     pub fourcc: Option<String>,
-    /// Number of buffers.
+    /// Number of buffers, at least 2: a smaller count is raised to 2 (#783).
+    /// The source keeps the frame it is copying while the driver fills the
+    /// next, and it waits for the driver only while the driver has a buffer
+    /// to fill.
     pub buffer_count: u32,
     /// Desired frame rate as frames-per-second numerator/denominator
     /// (e.g. `(30, 1)` for 30 fps, `(30000, 1001)` for 29.97 fps).
@@ -157,6 +165,25 @@ impl Default for V4l2Config {
             dmabuf_export: false,
         }
     }
+}
+
+/// The fewest buffers the source asks the driver for: see
+/// [`V4l2Config::buffer_count`].
+const MIN_BUFFERS: u32 = 2;
+
+/// The longest one wait for the driver lasts (#783), whether for a frame on
+/// the copy path, a buffer on the dma-buf path, or the frame a backpressure
+/// drop discards. `produce` runs on a tokio worker, and the source task
+/// checks `stop()` only between calls, so a camera that stops delivering
+/// can hold `stop()` and `abort()` no longer than this. It is the bound a
+/// sync network source keeps (`recv::RECV_POLL`, #572), and it costs a
+/// camera nothing: the wait ends as soon as a frame is ready, however slow
+/// the frame rate.
+const FRAME_POLL: Duration = Duration::from_millis(100);
+
+/// The buffers the source asks the driver for, from what the caller asked.
+fn buffer_count(config: &V4l2Config) -> u32 {
+    config.buffer_count.max(MIN_BUFFERS)
 }
 
 /// A supported format from the V4L2 device.
@@ -259,13 +286,16 @@ pub struct V4l2Src {
     negotiated_memory: Option<MemoryType>,
     /// Flow state handle for downstream backpressure monitoring.
     flow_state: Option<FlowStateHandle>,
-    /// Frames dropped due to backpressure.
-    frames_dropped: u64,
+    /// Frames dropped, by cause: under backpressure, for a full arena
+    /// (#711), and unfinished by the driver (#580). Handed out by
+    /// [`control`](Controllable::control), to be read while the source runs
+    /// (#712).
+    stats: CaptureStatsHandle,
     /// First V4L2 timestamp in microseconds (for relative PTS calculation).
     /// i64::MIN indicates "not yet set".
     first_timestamp_usec: AtomicI64,
-    /// Frames dropped because the driver did not finish them (#580).
-    frames_dropped_incomplete: u64,
+    /// Where the mmap stream stands between two `produce` calls (#783).
+    mmap_state: MmapState,
 }
 
 /// Convert a V4L2 timestamp to microseconds since epoch.
@@ -382,7 +412,8 @@ impl V4l2Src {
             .unwrap_or(ClockTime::ZERO);
 
         // Create mmap stream
-        let stream = MmapStream::with_buffers(&dev, Type::VideoCapture, config.buffer_count)
+        let buffers = buffer_count(&config);
+        let stream = MmapStream::with_buffers(&dev, Type::VideoCapture, buffers)
             .map_err(DeviceError::V4l2)?;
 
         // SAFETY: We store both `dev` and `stream` in the struct, ensuring
@@ -394,7 +425,7 @@ impl V4l2Src {
         let (exported_fds, exported_sizes) = if config.dmabuf_export {
             Self::export_buffers(
                 &dev,
-                config.buffer_count,
+                buffers,
                 width,
                 height,
                 &actual_fourcc,
@@ -433,9 +464,9 @@ impl V4l2Src {
             dmabuf_streaming: false,
             negotiated_memory: None,
             flow_state: None,
-            frames_dropped: 0,
+            stats: CaptureStatsHandle::new(),
             first_timestamp_usec: AtomicI64::new(i64::MIN),
-            frames_dropped_incomplete: 0,
+            mmap_state: MmapState::Idle,
         })
     }
 
@@ -652,10 +683,17 @@ impl V4l2Src {
     pub fn set_flow_state(&mut self, handle: FlowStateHandle) {
         self.flow_state = Some(handle);
     }
+}
 
-    /// Get the number of frames dropped due to backpressure.
-    pub fn frames_dropped(&self) -> u64 {
-        self.frames_dropped
+impl Controllable for V4l2Src {
+    type Control = CaptureStatsHandle;
+
+    /// The source's drop counters, by cause, readable while it runs (#712).
+    ///
+    /// Clone it *before* `executor.start()`: the element is moved into its
+    /// task there, and that is when the counts start to change.
+    fn control(&self) -> CaptureStatsHandle {
+        self.stats.clone()
     }
 }
 
@@ -676,7 +714,8 @@ impl V4l2Src {
     ///
     /// The buffer comes back through [`dequeue`], with what the driver said
     /// of it, and [`dmabuf_frame`](Self::dmabuf_frame) makes the frame of
-    /// it.
+    /// it. A driver with no buffer filled within [`FRAME_POLL`] is
+    /// `WouldBlock` too (#783).
     fn produce_dmabuf(&mut self) -> Result<ProduceResult> {
         use v4l::io::traits::{CaptureStream, Stream as _};
 
@@ -705,7 +744,13 @@ impl V4l2Src {
             return Ok(ProduceResult::WouldBlock);
         }
 
-        let (index, meta) = dequeue(stream).map_err(DeviceError::V4l2)?;
+        let handle = stream.handle();
+        // SAFETY: `handle` holds the device's fd open until it drops, after
+        // the dequeue.
+        let fd = unsafe { BorrowedFd::borrow_raw(handle.fd()) };
+        let Some((index, meta)) = dequeue(fd, FRAME_POLL).map_err(DeviceError::V4l2)? else {
+            return Ok(ProduceResult::WouldBlock);
+        };
         self.driver_queued -= 1;
         Ok(match self.dmabuf_frame(index, &meta) {
             Some(frame) => ProduceResult::OwnBuffer(frame),
@@ -759,33 +804,40 @@ impl V4l2Src {
 
     /// Count a frame the driver did not finish (#580), and say so on the
     /// first, the second, the fourth and so on.
-    fn count_unfinished(&mut self, len: usize, flagged: bool) {
-        self.frames_dropped_incomplete += 1;
-        if self.frames_dropped_incomplete.is_power_of_two() {
+    fn count_unfinished(&self, len: usize, flagged: bool) {
+        let dropped = self.stats.record_incomplete();
+        if dropped.is_power_of_two() {
             tracing::warn!(
                 "v4l2src: dropping a frame the driver did not finish ({} bytes{}; {} so far)",
                 len,
                 if flagged { ", flagged as an error" } else { "" },
-                self.frames_dropped_incomplete
+                dropped
             );
         }
     }
 }
 
-/// Take a filled buffer back from the driver (`VIDIOC_DQBUF`), with what
-/// the driver said of it: the bytes it filled, its flags, when the frame
-/// was captured and its number.
+/// Take a filled buffer back from the driver (`VIDIOC_DQBUF`) on the
+/// device's `fd`, with what the driver said of it: the bytes it filled, its
+/// flags, when the frame was captured and its number. `None` when the
+/// driver has filled none within `within`.
 ///
 /// `CaptureStream::dequeue` makes the same call but keeps all that to
 /// itself: only `next()` hands it out, and `next()` first queues the
 /// previous buffer again, which on the dma-buf path may still be
-/// downstream. Waits for a buffer as the crate does, with no timeout.
-fn dequeue(stream: &MmapStream<'_>) -> std::io::Result<(u32, v4l::buffer::Metadata)> {
+/// downstream. It waited for a buffer as the crate does, with no timeout,
+/// so a camera that stopped delivering held `stop()` for good (#783). A
+/// driver in error is ready at once, and the dequeue reports its error.
+fn dequeue(
+    fd: BorrowedFd<'_>,
+    within: Duration,
+) -> std::io::Result<Option<(u32, v4l::buffer::Metadata)>> {
     use v4l::v4l_sys::v4l2_buffer;
 
-    let handle = stream.handle();
     // The fd is non-blocking: wait until the driver has a buffer to give.
-    handle.poll(libc::POLLIN, -1)?;
+    if !readable_within(fd, within)? {
+        return Ok(None);
+    }
     let mut buf = v4l2_buffer {
         type_: Type::VideoCapture as u32,
         memory: v4l::Memory::Mmap as u32,
@@ -794,15 +846,22 @@ fn dequeue(stream: &MmapStream<'_>) -> std::io::Result<(u32, v4l::buffer::Metada
         ..unsafe { std::mem::zeroed() }
     };
     // SAFETY: VIDIOC_DQBUF takes a `v4l2_buffer`, which `buf` is, and it
-    // outlives the call; the fd is the device's, open while the stream is.
-    unsafe {
+    // outlives the call; the fd is borrowed, so open for the call.
+    let dequeued = unsafe {
         v4l::v4l2::ioctl(
-            handle.fd(),
+            fd.as_raw_fd(),
             v4l::v4l2::vidioc::VIDIOC_DQBUF,
             (&mut buf as *mut v4l2_buffer).cast(),
-        )?;
+        )
+    };
+    match dequeued {
+        Ok(()) => {}
+        // Nothing dequeued after all (a wakeup with no buffer, a signal):
+        // the driver still has every buffer it had.
+        Err(e) if nothing_yet(&e) => return Ok(None),
+        Err(e) => return Err(e),
     }
-    Ok((
+    Ok(Some((
         buf.index,
         v4l::buffer::Metadata {
             bytesused: buf.bytesused,
@@ -811,7 +870,148 @@ fn dequeue(stream: &MmapStream<'_>) -> std::io::Result<(u32, v4l::buffer::Metada
             timestamp: buf.timestamp.into(),
             sequence: buf.sequence,
         },
-    ))
+    )))
+}
+
+/// A slot of the source's own arena for a frame of `len` bytes, or `None`
+/// when downstream holds every slot (#711).
+///
+/// The frame is out of the driver by then, so `None` drops it. The drop is
+/// counted apart from backpressure, since it says the output budget is too
+/// small for what downstream holds, and logged on the first, the second,
+/// the fourth and so on: it used to go without a count or a word. A frame
+/// larger than the slot, or a failed mapping, is still an error.
+fn own_slot(
+    output: &mut OutputArena,
+    stats: &CaptureStatsHandle,
+    len: usize,
+) -> Result<Option<SharedSlotRef>> {
+    let slot = output.try_acquire(len, "v4l2src")?;
+    if slot.is_none() {
+        let dropped = stats.record_arena_full();
+        if dropped.is_power_of_two() {
+            tracing::warn!(
+                "v4l2src: dropping a frame, the source's own arena is full \
+                 ({len} bytes; {dropped} so far)"
+            );
+        }
+    }
+    Ok(slot)
+}
+
+/// Where the `v4l` crate's mmap stream stands between two `produce` calls:
+/// what [`next_frame`] must do before it may call `next()` (#783).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MmapState {
+    /// Not started: the first `next()` queues every buffer and starts the
+    /// stream.
+    Idle,
+    /// Streaming, and the buffer `next()` queues again is ours: the frame
+    /// handed out last, or one taken back from the driver.
+    Holding,
+    /// Streaming, but a `next()` ran out of time after it had queued the
+    /// buffer it held. That buffer is the driver's again, and `next()`
+    /// would queue it a second time, which the driver refuses (`EINVAL`),
+    /// so a filled one is taken back first.
+    Requeued,
+}
+
+/// What [`next_frame`] asks of the `v4l` crate's mmap stream: a seam, so the
+/// order of its calls is tested against a model of the driver's queue
+/// rather than a camera.
+trait MmapQueue {
+    /// Bound the wait of the stream's own dequeue to `within`.
+    fn set_timeout(&mut self, within: Duration);
+    /// Whether the driver has a filled buffer to give back within `within`,
+    /// or is in error (the dequeue then says which).
+    fn ready(&mut self, within: Duration) -> std::io::Result<bool>;
+    /// Take a filled buffer back from the driver, making it the one the
+    /// next `next()` queues again. Its frame is not read.
+    fn dequeue(&mut self) -> std::io::Result<()>;
+    /// Queue the buffer held (the first time: every buffer, and start the
+    /// stream), then take the next filled one back, with what the driver
+    /// said of it.
+    fn next(&mut self) -> std::io::Result<(&[u8], &v4l::buffer::Metadata)>;
+}
+
+impl MmapQueue for MmapStream<'_> {
+    fn set_timeout(&mut self, within: Duration) {
+        MmapStream::set_timeout(self, within);
+    }
+
+    fn ready(&mut self, within: Duration) -> std::io::Result<bool> {
+        let handle = self.handle();
+        // SAFETY: `handle` holds the device's fd open until it drops, after
+        // the poll.
+        readable_within(unsafe { BorrowedFd::borrow_raw(handle.fd()) }, within)
+    }
+
+    fn dequeue(&mut self) -> std::io::Result<()> {
+        CaptureStream::dequeue(self).map(|_| ())
+    }
+
+    fn next(&mut self) -> std::io::Result<(&[u8], &v4l::buffer::Metadata)> {
+        CaptureStream::next(self)
+    }
+}
+
+/// The next frame from the mmap stream, or `None` when the driver has none
+/// within [`FRAME_POLL`] (#783).
+///
+/// The crate's `next()` queues the buffer it handed out last, then waits
+/// for a filled one, with no timeout unless one is set: a camera that
+/// stopped delivering held `produce`, and with it `stop()` and `abort()`,
+/// for good. A timeout alone is not enough: when the wait runs out, `next()`
+/// has queued its buffer already, and the next call would queue it again.
+/// So `next()` is called only once the driver has a filled buffer ready,
+/// and then it does not wait. The first call starts the stream, which
+/// nothing can be ready before, and waits at most [`FRAME_POLL`]. When a
+/// wait inside `next()` runs out all the same, the buffer is taken back
+/// before `next()` may queue it again, and the frame in it is lost: in
+/// practice the first frame of a camera slower than [`FRAME_POLL`] to
+/// start. A driver in error is ready at once, and its dequeue fails: an
+/// error, not a wait.
+fn next_frame<'s, Q: MmapQueue + ?Sized>(
+    stream: &'s mut Q,
+    state: &mut MmapState,
+) -> std::io::Result<Option<(&'s [u8], &'s v4l::buffer::Metadata)>> {
+    match *state {
+        MmapState::Idle => stream.set_timeout(FRAME_POLL),
+        MmapState::Holding => {
+            if !stream.ready(FRAME_POLL)? {
+                return Ok(None);
+            }
+        }
+        MmapState::Requeued => {
+            if !stream.ready(FRAME_POLL)? {
+                return Ok(None);
+            }
+            return match stream.dequeue() {
+                // One wait a call: the next frame is the next call's.
+                Ok(()) => {
+                    *state = MmapState::Holding;
+                    tracing::debug!(
+                        "v4l2src: a frame came after the {FRAME_POLL:?} wait had run out; it is \
+                         dropped unread, so that no buffer is queued twice"
+                    );
+                    Ok(None)
+                }
+                Err(e) if nothing_yet(&e) => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+    }
+    match stream.next() {
+        Ok(frame) => {
+            *state = MmapState::Holding;
+            Ok(Some(frame))
+        }
+        Err(e) if nothing_yet(&e) => {
+            *state = MmapState::Requeued;
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl Drop for V4l2Src {
@@ -837,25 +1037,26 @@ impl Source for V4l2Src {
         if let Some(ref flow_state) = self.flow_state
             && !flow_state.should_produce()
         {
-            // Drop this frame due to backpressure
-            self.frames_dropped += 1;
-            flow_state.record_drop();
-
-            if self.frames_dropped == 1 || self.frames_dropped.is_multiple_of(30) {
-                tracing::warn!(
-                    "V4L2: dropping frame due to backpressure (total dropped: {})",
-                    self.frames_dropped
-                );
-            }
-
-            // We need to dequeue and discard a frame to keep the driver
-            // happy. In dmabuf mode the explicit-QBUF bookkeeping owns the
-            // queue — leave the frame with the driver instead (capture
-            // simply stalls until a buffer frees up).
+            // Dequeue and discard a frame to keep the driver going, waiting
+            // for it no longer than for any frame (#783), and count it when
+            // there was one: a call that found none dropped nothing. In
+            // dmabuf mode the explicit-QBUF bookkeeping owns the queue, so
+            // the frame stays with the driver (capture simply stalls until
+            // a buffer frees up) and nothing is dropped here: each call
+            // used to count a drop all the same, one a millisecond.
             if !self.dmabuf_flow_active()
                 && let Some(stream) = self.stream.as_mut()
+                && next_frame(stream, &mut self.mmap_state)
+                    .map_err(DeviceError::V4l2)?
+                    .is_some()
             {
-                let _ = stream.next(); // Discard frame
+                let dropped = self.stats.record_backpressure();
+                flow_state.record_drop();
+                if dropped == 1 || dropped.is_multiple_of(30) {
+                    tracing::warn!(
+                        "V4L2: dropping frame due to backpressure (total dropped: {dropped})"
+                    );
+                }
             }
 
             return Ok(ProduceResult::WouldBlock);
@@ -885,9 +1086,14 @@ impl Source for V4l2Src {
             .as_mut()
             .ok_or_else(|| DeviceError::NotFound("device closed".to_string()))?;
 
-        // Capture a frame. The mapping is the driver's whole buffer, and
+        // Capture a frame, or none when the driver has none ready within
+        // `FRAME_POLL` (#783). The mapping is the driver's whole buffer, and
         // what the driver said of it decides how much of it is the frame.
-        let (mapping, meta) = stream.next().map_err(DeviceError::V4l2)?;
+        let Some((mapping, meta)) =
+            next_frame(stream, &mut self.mmap_state).map_err(DeviceError::V4l2)?
+        else {
+            return Ok(ProduceResult::WouldBlock);
+        };
         let sequence = meta.sequence;
         // Every frame dequeued is timed, whether or not it finds a slot:
         // the first one sets the origin the rest are measured from.
@@ -918,7 +1124,7 @@ impl Source for V4l2Src {
             // from the arena. `acquire` vets the length, so a frame larger than
             // the driver's own sizeimage errors instead of panicking on the
             // copy — the manual check this replaces did the same job by hand.
-            let Some(mut slot) = self.output.try_acquire(len, "v4l2src")? else {
+            let Some(mut slot) = own_slot(&mut self.output, &self.stats, len)? else {
                 return Ok(ProduceResult::WouldBlock);
             };
             shape.copy(buffer, &mut slot.data_mut()[..len])?;
@@ -1438,9 +1644,9 @@ mod tests {
             dmabuf_streaming: true,
             negotiated_memory: Some(MemoryType::DmaBuf),
             flow_state: None,
-            frames_dropped: 0,
+            stats: CaptureStatsHandle::new(),
             first_timestamp_usec: AtomicI64::new(i64::MIN),
-            frames_dropped_incomplete: 0,
+            mmap_state: MmapState::Idle,
         }
     }
 
@@ -1495,6 +1701,7 @@ mod tests {
         use v4l::buffer::Flags;
         let full = 640 * 480 * 2;
         let mut src = dmabuf_src(b"YUYV", 640, 480, 1280, full);
+        let stats = src.control();
 
         // Filled short of its picture.
         let short = src.dmabuf_frame(1, &dequeued(400_000, Flags::empty(), 0, 0));
@@ -1504,7 +1711,8 @@ mod tests {
         let flagged = src.dmabuf_frame(0, &dequeued(full as u32, Flags::ERROR, 33_333, 1));
         assert!(flagged.is_none(), "a flagged frame is dropped");
         assert_eq!(src.dmabuf_release_rx.try_recv(), Ok(0), "and queued again");
-        assert_eq!(src.frames_dropped_incomplete, 2);
+        assert_eq!(stats.frames_dropped_incomplete(), 2);
+        assert_eq!(stats.frames_dropped(), 2, "nothing else dropped");
 
         // A whole raw frame leaves as the whole buffer: its planes say where
         // its rows are, and they are addressable for every row's stride.
@@ -1554,6 +1762,360 @@ mod tests {
         );
         assert_eq!(first.metadata().pts, ClockTime::ZERO);
         assert_eq!(second.metadata().pts, ClockTime::from_nanos(33_333_000));
+    }
+
+    /// A frame dropped because the source's own arena is full is counted,
+    /// apart from backpressure, and said (#711). The frame is out of the
+    /// driver by then, and it went without a count or a word: frames
+    /// vanished while every counter stayed at 0.
+    #[test]
+    fn v4l2src_counts_an_arena_full_drop_apart_from_backpressure() {
+        let mut src = dmabuf_src(b"YUYV", 4, 2, 0, 16);
+        let stats = src.control();
+        // One slot, as an executor budget of one buffer sizes it.
+        src.set_output_budget(OutputBudget::new(1, 0));
+
+        let held = own_slot(&mut src.output, &src.stats, 16)
+            .unwrap()
+            .expect("the one slot");
+        // Held downstream, as a consumer holds a frame.
+        let held = MemoryHandle::with_len(held, 16);
+        assert!(
+            own_slot(&mut src.output, &src.stats, 16).unwrap().is_none(),
+            "every slot is downstream"
+        );
+        assert_eq!(stats.frames_dropped_arena_full(), 1);
+        assert_eq!(stats.frames_dropped_backpressure(), 0, "not backpressure");
+        assert_eq!(stats.frames_dropped_incomplete(), 0);
+
+        // Once the consumer lets go, frames flow again.
+        drop(held);
+        assert!(own_slot(&mut src.output, &src.stats, 16).unwrap().is_some());
+        assert_eq!(stats.frames_dropped_arena_full(), 1);
+    }
+
+    /// The drop counters are read through a handle taken before the source
+    /// was moved away, as `executor.start()` moves it into its task, and
+    /// they count while it is out of reach (#712). They were getters on the
+    /// element, which nothing can call once the pipeline runs: the only
+    /// time the counts change.
+    #[test]
+    fn v4l2src_drops_are_read_after_the_source_moved() {
+        use v4l::buffer::Flags;
+        let full = 640 * 480 * 2;
+        let mut src = dmabuf_src(b"YUYV", 640, 480, 1280, full);
+        let stats = src.control();
+
+        let (counted_tx, counted) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let task = std::thread::spawn(move || {
+            // A frame the driver did not finish, and one with no slot.
+            assert!(
+                src.dmabuf_frame(0, &dequeued(400_000, Flags::empty(), 0, 0))
+                    .is_none()
+            );
+            src.set_output_budget(OutputBudget::new(1, 0));
+            let held = own_slot(&mut src.output, &src.stats, 16).unwrap();
+            assert!(own_slot(&mut src.output, &src.stats, 16).unwrap().is_none());
+            counted_tx.send(()).unwrap();
+            // The source lives on, out of reach, until the counts are read.
+            release_rx.recv().unwrap();
+            drop((held, src));
+        });
+
+        counted.recv().unwrap();
+        assert_eq!(stats.frames_dropped_incomplete(), 1);
+        assert_eq!(stats.frames_dropped_arena_full(), 1);
+        assert_eq!(stats.frames_dropped(), 2);
+        release.send(()).unwrap();
+        task.join().unwrap();
+    }
+
+    /// A model of a driver's capture queue as videobuf2 keeps it, behind
+    /// the `v4l` crate's mmap stream: what [`next_frame`] is tested against
+    /// without a camera (#783). Time passes in waits: each one that starts
+    /// with nothing filled is a step of `camera` (a frame finished in it, or
+    /// none), and a camera at the end of its script has stopped delivering.
+    struct DriverModel {
+        /// Whether the driver has each buffer, and filled it.
+        owner: Vec<Owner>,
+        /// Buffers queued to the driver, in the order it fills them.
+        queued: std::collections::VecDeque<usize>,
+        /// Buffers filled, in the order they are dequeued.
+        filled: std::collections::VecDeque<usize>,
+        /// What each buffer was filled with: its frame's number.
+        frames: Vec<[u8; 1]>,
+        meta: Vec<v4l::buffer::Metadata>,
+        streaming: bool,
+        /// The buffer the crate's `next()` queues again.
+        index: usize,
+        /// The crate's own poll timeout; `None` waits for good.
+        timeout: Option<Duration>,
+        /// Each wait's step: whether the camera finishes a frame in it.
+        camera: std::collections::VecDeque<bool>,
+        /// Frames the camera finished so far.
+        sequence: u32,
+        /// A driver in error: every poll is ready, every dequeue fails.
+        error: bool,
+        /// How long each wait was allowed to last (`None`: for good).
+        waits: Vec<Option<Duration>>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Owner {
+        App,
+        Driver,
+        Filled,
+    }
+
+    impl DriverModel {
+        fn new(buffers: usize, camera: &[bool]) -> Self {
+            Self {
+                owner: vec![Owner::App; buffers],
+                queued: Default::default(),
+                filled: Default::default(),
+                frames: vec![[0]; buffers],
+                meta: vec![v4l::buffer::Metadata::default(); buffers],
+                streaming: false,
+                index: 0,
+                timeout: None,
+                camera: camera.iter().copied().collect(),
+                sequence: 0,
+                error: false,
+                waits: Vec::new(),
+            }
+        }
+
+        /// One wait of at most `within` (`None`: for good), and whether a
+        /// filled buffer is there at its end.
+        fn wait(&mut self, within: Option<Duration>) -> bool {
+            if self.error || !self.filled.is_empty() {
+                return true;
+            }
+            loop {
+                match self.camera.pop_front() {
+                    Some(true) => {
+                        self.finish_frame();
+                        break;
+                    }
+                    Some(false) if within.is_some() => break,
+                    Some(false) => {}
+                    None if within.is_some() => break,
+                    None => panic!(
+                        "the driver's poll waits for good: produce never returns, and \
+                         stop() and abort() wait with it"
+                    ),
+                }
+            }
+            self.waits.push(within);
+            !self.filled.is_empty()
+        }
+
+        /// The camera finishes a frame, into the first buffer queued; one
+        /// with no buffer queued is dropped by the driver.
+        fn finish_frame(&mut self) {
+            let sequence = self.sequence;
+            self.sequence += 1;
+            if let Some(index) = self.queued.pop_front() {
+                self.frames[index] = [sequence as u8];
+                self.meta[index].sequence = sequence;
+                self.owner[index] = Owner::Filled;
+                self.filled.push_back(index);
+            }
+        }
+
+        /// `VIDIOC_QBUF`: refused for a buffer the driver has already.
+        fn queue(&mut self, index: usize) -> std::io::Result<()> {
+            if self.owner[index] != Owner::App {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            self.owner[index] = Owner::Driver;
+            self.queued.push_back(index);
+            Ok(())
+        }
+    }
+
+    impl MmapQueue for DriverModel {
+        fn set_timeout(&mut self, within: Duration) {
+            self.timeout = Some(within);
+        }
+
+        fn ready(&mut self, within: Duration) -> std::io::Result<bool> {
+            // videobuf2 answers a poll before the stream starts at once,
+            // with an error.
+            Ok(!self.streaming || self.wait(Some(within)))
+        }
+
+        fn dequeue(&mut self) -> std::io::Result<()> {
+            // The crate's: a poll with its own timeout, then the dequeue.
+            if !self.wait(self.timeout) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "VIDIOC_DQBUF",
+                ));
+            }
+            if self.error {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            let index = self.filled.pop_front().expect("a filled buffer");
+            self.owner[index] = Owner::App;
+            self.index = index;
+            Ok(())
+        }
+
+        fn next(&mut self) -> std::io::Result<(&[u8], &v4l::buffer::Metadata)> {
+            if self.streaming {
+                self.queue(self.index)?;
+            } else {
+                for index in 0..self.owner.len() {
+                    self.queue(index)?;
+                }
+                self.streaming = true;
+            }
+            MmapQueue::dequeue(self)?;
+            Ok((&self.frames[self.index][..], &self.meta[self.index]))
+        }
+    }
+
+    /// The frames `calls` calls of [`next_frame`] hand out, by number.
+    fn frames_out(driver: &mut DriverModel, state: &mut MmapState, calls: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for call in 0..calls {
+            match next_frame(driver, state) {
+                Ok(Some((frame, meta))) => {
+                    assert_eq!(u32::from(frame[0]), meta.sequence);
+                    out.push(frame[0]);
+                }
+                Ok(None) => {}
+                Err(e) => panic!("call {call}: {e}"),
+            }
+        }
+        out
+    }
+
+    /// A camera that stops delivering leaves each `produce` within
+    /// `FRAME_POLL` (#783): the driver was waited for with no timeout, so
+    /// `stop()` and `abort()`, seen only between calls, waited for good.
+    #[test]
+    fn a_camera_that_stops_delivering_is_waited_for_within_the_bound() {
+        // A camera that delivers two frames and stops.
+        let mut driver = DriverModel::new(4, &[true, true]);
+        let mut state = MmapState::Idle;
+        assert_eq!(frames_out(&mut driver, &mut state, 6), [0, 1]);
+        assert!(
+            driver
+                .waits
+                .iter()
+                .all(|within| within.is_some_and(|within| within <= FRAME_POLL)),
+            "{:?}",
+            driver.waits
+        );
+        assert!(
+            driver.waits.len() <= 6,
+            "one wait a call: {:?}",
+            driver.waits
+        );
+
+        // One that never starts.
+        let mut driver = DriverModel::new(4, &[]);
+        let mut state = MmapState::Idle;
+        assert!(frames_out(&mut driver, &mut state, 4).is_empty());
+        assert_eq!(driver.waits, [Some(FRAME_POLL); 4]);
+    }
+
+    /// A camera slower than the bound to its first frame (UVC often is):
+    /// the first `next()` runs out of time with every buffer queued, and
+    /// the buffer it would queue again is taken back first, so none is
+    /// queued twice (#783). A bare timeout on the crate's poll fails here,
+    /// on the second call, with the driver's `EINVAL`. That first frame is
+    /// the one lost.
+    #[test]
+    fn a_slow_first_frame_queues_no_buffer_twice() {
+        let mut driver = DriverModel::new(4, &[false, true, true, true, true]);
+        let mut state = MmapState::Idle;
+        assert_eq!(frames_out(&mut driver, &mut state, 7), [1, 2, 3]);
+    }
+
+    /// A camera slower than the bound in every frame (a dark room, a slow
+    /// frame rate) loses none of them (#783): `next()` is called only once a
+    /// frame is ready, so the waits that run out leave no buffer queued
+    /// twice. A bare timeout on the crate's poll fails here at the second
+    /// wait that runs out.
+    #[test]
+    fn a_camera_slower_than_the_bound_loses_no_frame() {
+        let mut camera = Vec::new();
+        for _ in 0..4 {
+            camera.extend([true, false, false]);
+        }
+        let mut driver = DriverModel::new(4, &camera);
+        let mut state = MmapState::Idle;
+        assert_eq!(frames_out(&mut driver, &mut state, 14), [0, 1, 2, 3]);
+    }
+
+    /// A driver in error is an error, not a wait (#783): its poll is ready
+    /// at once, and the dequeue reports what is wrong, as a device that is
+    /// unplugged does.
+    #[test]
+    fn a_driver_in_error_is_an_error_not_a_wait() {
+        let mut driver = DriverModel::new(4, &[true]);
+        let mut state = MmapState::Idle;
+        assert_eq!(frames_out(&mut driver, &mut state, 1), [0]);
+        driver.error = true;
+        let Err(error) = next_frame(&mut driver, &mut state) else {
+            panic!("a driver in error handed out a frame, or none");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+
+    /// The dma-buf path's dequeue waits for the driver no longer than it is
+    /// told (#783). It polled with no timeout, so a camera that stopped
+    /// delivering held `produce`, and `stop()` with it, for good. An
+    /// eventfd stands in for the device: one nothing writes to never has a
+    /// buffer ready.
+    #[test]
+    fn the_dmabuf_dequeue_waits_no_longer_than_the_bound() {
+        use std::os::fd::AsFd;
+        let fd = rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).expect("eventfd");
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let begin = std::time::Instant::now();
+            let got = dequeue(fd.as_fd(), FRAME_POLL).map(|frame| frame.is_some());
+            let _ = done.send((got.map_err(|e| e.to_string()), begin.elapsed()));
+        });
+        let (got, took) = waited
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the dequeue was still waiting for the driver after 5 s");
+        assert_eq!(got, Ok(false), "no buffer: nothing dequeued");
+        assert!(took >= FRAME_POLL / 2, "it did wait: {took:?}");
+    }
+
+    /// A device the dma-buf path's poll finds ready but cannot dequeue
+    /// from is an error, not a wait (#783): the eventfd is readable, and
+    /// `VIDIOC_DQBUF` on it fails, as on a device in error.
+    #[test]
+    fn a_dmabuf_dequeue_reports_a_device_in_error() {
+        use std::os::fd::AsFd;
+        let fd = rustix::event::eventfd(1, rustix::event::EventfdFlags::CLOEXEC).expect("eventfd");
+        let Err(error) = dequeue(fd.as_fd(), FRAME_POLL) else {
+            panic!("DQBUF on an eventfd succeeded, or waited");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTTY));
+    }
+
+    /// A single buffer is raised to two (#783): the source keeps one while
+    /// it waits for the driver to fill another, and with one it would wait
+    /// for a frame the driver has no buffer for.
+    #[test]
+    fn one_buffer_is_raised_to_two() {
+        let asked = |count| {
+            buffer_count(&V4l2Config {
+                buffer_count: count,
+                ..V4l2Config::default()
+            })
+        };
+        assert_eq!(asked(1), 2);
+        assert_eq!(asked(0), 2);
+        assert_eq!(asked(4), 4);
     }
 
     /// The arena must be sized from the driver's sizeimage, not the

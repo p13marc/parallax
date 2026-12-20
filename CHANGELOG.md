@@ -573,6 +573,47 @@ RTCP never arrives, which `RtspUnknownRtcpSsrc::Drop` can cause.
 **Breaking:** `RtspStats` has a new public field, `frames_unanchored`. A
 struct literal must name it, or end in `..Default::default()`.
 
+### Fixed: a stalled V4L2 camera no longer blocks `stop()`, and camera sources count their drops where a running pipeline can read them (#711, #712, #713, #783)
+
+`V4l2Src` waited for the driver with no timeout: for a frame on the copy
+path, for a buffer on the dma-buf path, and for the frame a backpressure
+drop discards. A camera that stopped delivering without an error held
+`produce`, and a source sees `stop()` and `abort()` only between calls, so
+the pipeline could not be stopped and `abort_and_wait()` never returned.
+Each wait now lasts at most 100 ms, and `produce` answers `WouldBlock` when
+it runs out. On the copy path the `v4l` crate's `next()` is called only
+once the driver has a buffer filled: when its own wait runs out it has
+already queued its buffer again, and the next call would queue it twice,
+which the driver refuses. A camera slower than 100 ms to its first frame
+loses that frame, with a debug-level log line. A `V4l2Config::buffer_count`
+below 2 is raised to 2: the source holds one buffer while it waits for the
+driver to fill another.
+
+Some drops were not counted. `V4l2Src` dropped a frame silently when its
+own arena was full, and `LibCameraSrc`'s capture thread dropped the frames
+the queue to the element had no room for with only a trace-level log,
+which is what a slow consumer causes. Both are counted and logged now: the
+first as a full arena, at the 1st, 2nd, 4th… drop, the second as
+backpressure. A backpressure drop is counted when a frame is discarded:
+`V4l2Src` in dma-buf mode counted one each time it was asked while
+downstream was busy, as often as every millisecond, though the frame
+stayed with the driver.
+
+The counters were `&self` getters on the elements, and `Executor::start()`
+moves an element out of reach, so nothing could read them while they
+changed. Both sources now implement `Controllable`: clone the
+`CaptureStatsHandle` from `control()` before `start()`, and read
+`frames_dropped_backpressure()`, `frames_dropped_arena_full()`,
+`frames_dropped_incomplete()` (frames the V4L2 driver did not finish,
+#580, which had no accessor) or their sum, `frames_dropped()`.
+
+**Breaking:** `V4l2Src::frames_dropped()` and `LibCameraSrc::frames_dropped()`
+are removed; read the handle from `control()` instead. `LibCameraSrc`'s
+backpressure count now includes the frames its capture thread drops, which
+start when the camera does, at construction: frames nobody reads before
+`start()` or while paused are counted there too. A
+`V4l2Config::buffer_count` below 2 is raised to 2.
+
 ### Fixed: an HTTP 206 that does not say where its bytes start is refused past byte zero (#670)
 
 `HttpSrc`, `HttpCacheSrc` and `HttpReader` refused a 206 whose
@@ -1479,10 +1520,10 @@ Since #558, `LibCameraSrc` added without memory to write into copies each
 frame into an arena of its own, and drops the frame when no slot is free.
 It counted that drop in `frames_dropped()`, beside frames dropped because
 downstream was busy, and logged nothing, so a budget too small for what
-downstream holds looked like a slow consumer. The new
-`frames_dropped_arena_full()` counts those drops, a warning is logged at the
-1st, 2nd, 4th, 8th… of them, and `frames_dropped()` counts backpressure drops
-only, as its documentation says.
+downstream holds looked like a slow consumer. Those drops are counted apart
+now, in `frames_dropped_arena_full()` of the `CaptureStatsHandle` read from
+`control()` (#712), a warning is logged at the 1st, 2nd, 4th, 8th… of them,
+and the backpressure count holds backpressure drops only.
 
 ### Fixed: `fdsrc` and `libcamerasrc` no longer panic as the factory adds them (#558)
 
