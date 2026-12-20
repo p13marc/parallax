@@ -3504,6 +3504,25 @@ async fn an_init_segments_byte_range_is_kept_to_when_the_server_ignores_it() {
     assert_eq!(ranges.lock().unwrap().as_slice(), [Some(16)]);
 }
 
+/// A presentation kept in one file, `whole.ts` (#371): 48 bytes that are
+/// no segment's in front, as an init segment or an index would be, then
+/// `segments`, each listed as a byte range of the file. Returns the file
+/// and its on-demand playlist.
+fn one_file_presentation(segments: &[Vec<u8>]) -> (Vec<u8>, String) {
+    let whole: Vec<u8> = [&[0xEEu8; 48][..], &segments.concat()].concat();
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n");
+    let mut offset = 48;
+    for segment in segments {
+        playlist.push_str(&format!(
+            "#EXTINF:0.400,\n#EXT-X-BYTERANGE:{}@{offset}\nwhole.ts\n",
+            segment.len()
+        ));
+        offset += segment.len();
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+    (whole, playlist)
+}
+
 /// A presentation kept in one file, each segment a byte range of it
 /// (#371). What is played is the ranges, whatever the server makes of
 /// being asked for them: honoured; ignored, with the whole file sent
@@ -3512,19 +3531,7 @@ async fn an_init_segments_byte_range_is_kept_to_when_the_server_ignores_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_segments_byte_range_is_kept_to_whatever_the_server_sends() {
     let segments = segments(3);
-    // Something that is no segment's in front, as an init segment or
-    // an index would be.
-    let whole: Vec<u8> = [&[0xEEu8; 48][..], &segments.concat()].concat();
-    let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n");
-    let mut offset = 48;
-    for segment in &segments {
-        playlist.push_str(&format!(
-            "#EXTINF:0.400,\n#EXT-X-BYTERANGE:{}@{offset}\nwhole.ts\n",
-            segment.len()
-        ));
-        offset += segment.len();
-    }
-    playlist.push_str("#EXT-X-ENDLIST\n");
+    let (whole, playlist) = one_file_presentation(&segments);
 
     #[derive(Clone, Copy, Debug)]
     enum Server {
@@ -3552,12 +3559,21 @@ async fn a_segments_byte_range_is_kept_to_whatever_the_server_sends() {
             "/v/whole.ts" => {
                 let start = request.range_start.unwrap_or(0) as usize;
                 log.lock().unwrap().push(request.range_start);
+                // A 206 says which bytes it carries (#753).
+                let total = file.len();
                 match kind {
                     Server::Honours => {
-                        Response::status(206, file[start..start + sizes[&start]].to_vec())
+                        let end = start + sizes[&start];
+                        Response::status(206, file[start..end].to_vec()).header(
+                            "Content-Range",
+                            format!("bytes {start}-{}/{total}", end - 1),
+                        )
                     }
                     Server::Ignores => Response::ok(file.clone()),
-                    Server::OpenEnded => Response::status(206, file[start..].to_vec()),
+                    Server::OpenEnded => Response::status(206, file[start..].to_vec()).header(
+                        "Content-Range",
+                        format!("bytes {start}-{}/{total}", total - 1),
+                    ),
                 }
             }
             _ => Response::not_found(),
@@ -3617,6 +3633,197 @@ async fn a_byte_range_past_the_end_of_the_file_fails_the_segment() {
     assert_eq!(played.bytes, segment, "the first one is whole");
     let error = played.error.expect("on demand, a hole is an error");
     assert!(error.contains("byte range starts past the end"), "{error}");
+}
+
+/// `one_file_presentation(segments)` served with every request for
+/// `whole.ts` answered by `answer(file)`, and played on demand, with one
+/// retry a segment, until it ends or fails.
+async fn played_from_one_file(
+    segments: &[Vec<u8>],
+    answer: impl Fn(&[u8]) -> Response + Send + Sync + 'static,
+) -> (Played, HlsSrc) {
+    let (file, playlist) = one_file_presentation(segments);
+    let server = serve_with(move |request: &Request| match request.path.as_str() {
+        "/v/playlist.m3u8" => Response::ok(playlist.clone()),
+        "/v/whole.ts" => answer(&file),
+        _ => Response::not_found(),
+    });
+    let mut src = HlsSrc::open(
+        format!("http://{}/v/playlist.m3u8", server.addr),
+        config().with_segment_retries(1),
+    )
+    .await
+    .unwrap();
+    let mut played = Played::default();
+    play(&mut src, &mut played, |p| p.ended || p.error.is_some()).await;
+    (played, src)
+}
+
+/// A 206 whose bytes start somewhere other than the range asked for is
+/// refused (#753), as `HttpSrc` refuses one (#579). Taken as the range,
+/// the head of the file was played as the first segment, the next as the
+/// second, with nothing said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_segments_range_answered_from_elsewhere_is_refused() {
+    // Always the whole file, as a 206 that says so.
+    let (played, src) = played_from_one_file(&segments(2), |file| {
+        let total = file.len();
+        Response::status(206, file.to_vec())
+            .header("Content-Range", format!("bytes 0-{}/{total}", total - 1))
+    })
+    .await;
+    let error = played.error.expect("on demand, a refused segment fails");
+    assert!(
+        error.contains("byte 48") && error.contains("bytes from 0"),
+        "{error}"
+    );
+    assert!(played.bytes.is_empty(), "nothing of the wrong bytes plays");
+    // Refused before anything was forwarded, so it was asked again.
+    assert!(src.control().segments_retried() >= 1);
+    assert_eq!(src.control().segments_fetched(), 0);
+}
+
+/// A 206 that does not say where its bytes start is refused for a range
+/// that does not start at byte zero (#753), as `HttpSrc` refuses one past
+/// the first byte (#670). Every request asks for one range, and HTTP has
+/// the 206 for one range say which bytes it carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_segments_range_answered_without_a_readable_start_is_refused() {
+    #[derive(Clone, Copy, Debug)]
+    enum Unreadable {
+        Missing,
+        Garbage,
+        /// `bytes */N`: a total, and no range.
+        NoRange,
+    }
+    for unreadable in [
+        Unreadable::Missing,
+        Unreadable::Garbage,
+        Unreadable::NoRange,
+    ] {
+        // The whole file, as a 206 whose start cannot be read.
+        let (played, _src) = played_from_one_file(&segments(2), move |file| {
+            let answer = Response::status(206, file.to_vec());
+            match unreadable {
+                Unreadable::Missing => answer,
+                Unreadable::Garbage => answer.header("Content-Range", "garbage"),
+                Unreadable::NoRange => {
+                    answer.header("Content-Range", format!("bytes */{}", file.len()))
+                }
+            }
+        })
+        .await;
+        let error = played
+            .error
+            .unwrap_or_else(|| panic!("{unreadable:?}: on demand, a refused segment fails"));
+        assert!(
+            error.contains("byte 48") && error.contains("does not say where"),
+            "{unreadable:?}: {error}"
+        );
+        assert!(played.bytes.is_empty(), "{unreadable:?}");
+    }
+}
+
+/// From byte zero, the body of a 206 that does not say where it starts
+/// is the range asked for (#753), as it is `HttpSrc`'s first bytes
+/// (#670): those are the bytes the request named, and a server that
+/// leaves out the header still plays. It is still held to the length
+/// asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_from_byte_zero_answered_without_a_start_is_played() {
+    let segments = segments(2);
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n");
+    for (index, segment) in segments.iter().enumerate() {
+        playlist.push_str(&format!(
+            "#EXTINF:0.400,\n#EXT-X-BYTERANGE:{}@0\nseg{index}.ts\n",
+            segment.len()
+        ));
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+    let files = segments.clone();
+    let server = serve_with(move |request: &Request| {
+        let index = match request.path.as_str() {
+            "/v/playlist.m3u8" => return Response::ok(playlist.clone()),
+            "/v/seg0.ts" => 0,
+            "/v/seg1.ts" => 1,
+            _ => return Response::not_found(),
+        };
+        // The segment and something after it, with no `Content-Range`.
+        Response::status(206, [&files[index][..], &[0xEE; 64]].concat())
+    });
+    let mut src = HlsSrc::open(format!("http://{}/v/playlist.m3u8", server.addr), config())
+        .await
+        .unwrap();
+    let mut played = Played::default();
+    play(&mut src, &mut played, |p| p.ended || p.error.is_some()).await;
+    assert!(played.error.is_none(), "{:?}", played.error);
+    assert!(
+        played.bytes == segments.concat(),
+        "the ranges, and only them"
+    );
+    assert_eq!(src.control().segments_retried(), 0);
+}
+
+/// An init segment's range is held to the same rule (#753): a 206 that
+/// starts elsewhere, or does not say where it starts, is not the init
+/// segment: sent ahead of the fragments as one, it was the head of the
+/// file. It fails, naming the init segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_init_segments_range_answered_from_elsewhere_is_refused() {
+    let whole: Vec<u8> = [
+        &[0xEEu8; 16][..],
+        FMP4_INIT,
+        FMP4_SEGMENTS[0],
+        FMP4_SEGMENTS[1],
+    ]
+    .concat();
+    let playlist = FMP4_PLAYLIST.replace(
+        "#EXT-X-MAP:URI=\"init.mp4\"",
+        &format!(
+            "#EXT-X-MAP:URI=\"whole.mp4\",BYTERANGE=\"{}@16\"",
+            FMP4_INIT.len()
+        ),
+    );
+    let total = whole.len();
+    for content_range in [Some(format!("bytes 0-{}/{total}", total - 1)), None] {
+        let (file, list, said) = (whole.clone(), playlist.clone(), content_range.clone());
+        let server = serve_with(move |request: &Request| match request.path.as_str() {
+            "/v/playlist.m3u8" => Response::ok(list.clone()),
+            // The whole file, as a 206.
+            "/v/whole.mp4" => {
+                let answer = Response::status(206, file.clone());
+                match &said {
+                    Some(value) => answer.header("Content-Range", value.clone()),
+                    None => answer,
+                }
+            }
+            "/v/seg0.m4s" => Response::ok(FMP4_SEGMENTS[0].to_vec()),
+            "/v/seg1.m4s" => Response::ok(FMP4_SEGMENTS[1].to_vec()),
+            _ => Response::not_found(),
+        });
+        let mut src = HlsSrc::open(
+            format!("http://{}/v/playlist.m3u8", server.addr),
+            config().with_segment_retries(0),
+        )
+        .await
+        .unwrap();
+        let mut played = Played::default();
+        play(&mut src, &mut played, |p| p.ended || p.error.is_some()).await;
+        let error = played
+            .error
+            .unwrap_or_else(|| panic!("{content_range:?}: the init segment is refused"));
+        let why = match content_range {
+            Some(_) => "bytes from 0",
+            None => "does not say where",
+        };
+        assert!(
+            error.contains("initialization segment")
+                && error.contains("byte 16")
+                && error.contains(why),
+            "{content_range:?}: {error}"
+        );
+        assert!(played.bytes.is_empty(), "{content_range:?}");
+    }
 }
 
 /// Without its initialization segment a fragment cannot be read, so a
@@ -4312,13 +4519,19 @@ struct LlOrigin {
     stalls: usize,
     /// Open-ended answers still to end early: each sends what is published
     /// of its segment past its start, at least a part, and closes cleanly,
-    /// its `Content-Range` stating the whole segment's length.
+    /// its `Content-Range` stating the whole segment's length (none with
+    /// `no_total`).
     closes: usize,
-    /// Open-ended answers state no total (`bytes a-b/*`).
+    /// Open-ended answers state no total (`bytes a-b/*`), those that end
+    /// early (`closes`) included.
     no_total: bool,
     /// A request from a segment's end is answered with the whole segment
     /// (200), as a cache that ignores ranges does, not with a 416.
     whole_past_end: bool,
+    /// The segment whose open-ended requests past its first byte are
+    /// answered with what is published of it from its top, in a 206 whose
+    /// `Content-Range` says so: a cache that ignores where a range starts.
+    misplaced: Option<usize>,
     /// Open-ended requests still to refuse with a 416, as a server that
     /// does not hold a hinted request answers one for a part it has not
     /// made yet.
@@ -4346,6 +4559,7 @@ impl LlOrigin {
             closes: 0,
             no_total: false,
             whole_past_end: false,
+            misplaced: None,
             refusals: 0,
             unreadable: None,
             log: Vec::new(),
@@ -4540,10 +4754,27 @@ fn serve_ll(origin: Arc<Mutex<LlOrigin>>) -> TestServer {
                 let available = o.available(segment);
                 let body = o.segments[segment][start..available].to_vec();
                 o.served += body.len();
+                let total = if o.no_total {
+                    "*".to_string()
+                } else {
+                    len.to_string()
+                };
                 Response::status(206, body).header(
                     "Content-Range",
-                    format!("bytes {start}-{}/{len}", available - 1),
+                    format!("bytes {start}-{}/{total}", available - 1),
                 )
+            }
+            (Some(start), None)
+                if start > 0 && origin.lock().unwrap().misplaced == Some(segment) =>
+            {
+                let start = start as usize;
+                hold(&origin, |o| o.available(segment) > start);
+                let mut o = origin.lock().unwrap();
+                let available = o.available(segment);
+                let body = o.segments[segment][..available].to_vec();
+                o.served += body.len();
+                Response::status(206, body)
+                    .header("Content-Range", format!("bytes 0-{}/{len}", available - 1))
             }
             (Some(start), None) if origin.lock().unwrap().stalls > 0 => {
                 let start = start as usize;
@@ -5027,6 +5258,125 @@ async fn a_hint_refused_before_its_part_exists_is_asked_again() {
     assert!(played.bytes == all, "every byte, in order: {:#?}", o.log);
     assert_eq!(played.disconts, Vec::<usize>::new());
     assert_eq!(src.control().segments_retried(), 1);
+}
+
+/// #753: the rest of an open-ended answer, asked for from where it ended,
+/// must start there. A cache that answered with the segment from its top,
+/// and said so, had its bytes joined on as the rest, and the head of the
+/// segment played twice. It is refused as any 206 that starts elsewhere
+/// is, and asked again while the retries last; then the segment ends
+/// where it was cut and the next one starts discontinuous, as after any
+/// segment broken part way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rest_of_an_open_ended_answer_from_elsewhere_ends_the_segment() {
+    let origin = LlOrigin::new(4, PARTS + 2);
+    {
+        let mut o = origin.lock().unwrap();
+        o.closes = 1;
+        o.misplaced = Some(1);
+    }
+    let (played, src) = played_by_ranges(&origin).await;
+    // Live: a segment cut short is skipped from there, not fatal.
+    assert_eq!(played.error, None);
+
+    let o = origin.lock().unwrap();
+    // The hint (part 2 of segment 1) ended early, after part 2; the rest
+    // was asked for from part 3, and refused.
+    let resumed = o.bounds(1, 3).0;
+    let expected = [
+        &o.segments[0][..],
+        &o.segments[1][..resumed],
+        &o.segments[2][..],
+        &o.segments[3][..],
+    ]
+    .concat();
+    assert!(
+        played.bytes == expected,
+        "played {} bytes, expected {}: {:#?}",
+        played.bytes.len(),
+        expected.len(),
+        o.log
+    );
+    assert_eq!(played.disconts, vec![o.segments[0].len() + resumed]);
+    assert_eq!(
+        o.log
+            .iter()
+            .filter(|line| **line == format!("/live/seg/1.ts bytes={resumed}-"))
+            .count(),
+        2,
+        "the rest was asked for, and asked again: {:#?}",
+        o.log
+    );
+    let warnings = warnings(&played);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(&format!("byte {resumed}")) && w.contains("bytes from 0")),
+        "{warnings:?}"
+    );
+    // The early end, then the refusal.
+    assert_eq!(src.control().segments_retried(), 2);
+    assert_eq!(src.control().segments_skipped(), 1);
+}
+
+/// #753 review: the question whether an answer with no total was the end
+/// (`bytes=<reached>-`) is held to where a 206 starts too. Answered with
+/// the segment from its top, it is refused and asked again, as any 206
+/// from elsewhere is; then the segment ends where the answer before it
+/// did, and the next one starts discontinuous, as after a segment broken
+/// part way. (Answered with a 200 instead, the question is the end:
+/// `a_confirmation_answered_with_the_whole_resource_is_the_end`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_answered_from_elsewhere_ends_the_segment() {
+    let origin = LlOrigin::new(4, PARTS + 2);
+    {
+        let mut o = origin.lock().unwrap();
+        o.no_total = true;
+        o.closes = 1;
+        o.misplaced = Some(1);
+    }
+    let (played, src) = played_by_ranges(&origin).await;
+    // Live: a segment cut short is skipped from there, not fatal.
+    assert_eq!(played.error, None);
+
+    let o = origin.lock().unwrap();
+    // The hint (part 2 of segment 1) ended cleanly after part 2, with no
+    // total; whether there was more was asked from part 3, and refused.
+    let resumed = o.bounds(1, 3).0;
+    let expected = [
+        &o.segments[0][..],
+        &o.segments[1][..resumed],
+        &o.segments[2][..],
+        &o.segments[3][..],
+    ]
+    .concat();
+    assert!(
+        played.bytes == expected,
+        "played {} bytes, expected {}: {:#?}",
+        played.bytes.len(),
+        expected.len(),
+        o.log
+    );
+    assert_eq!(played.disconts, vec![o.segments[0].len() + resumed]);
+    assert_eq!(
+        o.log
+            .iter()
+            .filter(|line| **line == format!("/live/seg/1.ts bytes={resumed}-"))
+            .count(),
+        2,
+        "the question was asked, and asked again: {:#?}",
+        o.log
+    );
+    let warnings = warnings(&played);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(&format!("byte {resumed}")) && w.contains("bytes from 0")),
+        "{warnings:?}"
+    );
+    // The question is no retry; the refusal is one.
+    assert_eq!(src.control().segments_retried(), 1);
+    assert_eq!(src.control().segments_skipped(), 1);
 }
 
 /// #347: a client that joined by whole segments — from the beginning, here

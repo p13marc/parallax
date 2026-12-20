@@ -221,45 +221,21 @@ impl HttpStream {
             )));
         }
 
-        // A 206 says which bytes it carries, and HTTP lets a server choose
-        // other ones than were asked for (#579). Taken for the bytes from
-        // `position`, a different start shifts the stream, and the cache
-        // records them at the wrong offset. So does a start that cannot be
-        // read (#670): every request asks for one range, and RFC 9110
-        // § 15.3.7 has the 206 for one range carry a `Content-Range`. From
-        // the first byte such an answer's body is read as a 200's is there.
-        // Its length is not: a 206's total comes from `Content-Range` alone,
-        // so with none it stays unknown. Nor is it an offer of ranges
+        // A 206 must carry the bytes from `position` and say so
+        // (`partial_start`, #579, #670): taken for them, an answer that
+        // starts elsewhere shifts the stream, and the cache records it at
+        // the wrong offset. From the first byte, the body of a 206 that
+        // does not say where it starts is read as a 200's is there. Its
+        // length is not: a 206's total comes from `Content-Range` alone, so
+        // with none it stays unknown. Nor is it an offer of ranges
         // (`seekable`, below).
-        let start = if status == 206 {
-            response
-                .header("content-range")
-                .and_then(parse_content_range_start)
-        } else {
-            None
+        let start = match partial_start(status, response.header("content-range"), self.position) {
+            Ok(start) => start,
+            Err(refused) => {
+                self.state = StreamState::Idle;
+                return Err(refused);
+            }
         };
-        match start {
-            Some(start) if start != self.position => {
-                self.state = StreamState::Idle;
-                return Err(Error::Element(format!(
-                    "HTTP server answered a request for byte {} with the bytes from {start}",
-                    self.position
-                )));
-            }
-            None if status == 206 && self.position > 0 => {
-                self.state = StreamState::Idle;
-                let said = response.header("content-range").map_or_else(
-                    || "no Content-Range".to_string(),
-                    |v| format!("Content-Range: {v}"),
-                );
-                return Err(Error::Element(format!(
-                    "HTTP server answered a request for byte {} with a 206 that does not say \
-                     where its bytes start ({said})",
-                    self.position
-                )));
-            }
-            _ => {}
-        }
 
         let accept_ranges = response
             .header("accept-ranges")
@@ -449,12 +425,53 @@ pub(crate) fn parse_content_range_total(value: &str) -> Option<u64> {
 
 /// `"bytes 100-199/1000"` → `Some(100)`; `"bytes */1000"` → `None`. The
 /// unit is case-insensitive (RFC 9110 § 14.1).
-pub(crate) fn parse_content_range_start(value: &str) -> Option<u64> {
+fn parse_content_range_start(value: &str) -> Option<u64> {
     let (unit, range) = value.trim().split_at_checked(5)?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
     range.trim_start().split_once('-')?.0.trim().parse().ok()
+}
+
+/// Where the answer to a request for the bytes from `requested` says they
+/// start: the one rule every range request in the tree holds a `206` to
+/// (`HttpStream`, and `HlsSrc`'s segment and init fetches, #753).
+///
+/// Anything but a 206 is `Ok(None)`: what a 200 means is the caller's. A
+/// 206 says which bytes it carries, and HTTP lets a server choose other
+/// ones than were asked for (#579): taken for the bytes asked for, an
+/// answer that starts elsewhere shifts the stream, so it is refused. So is
+/// one whose start cannot be read — no `Content-Range`, or one with no
+/// range in it — past byte zero (#670): every request asks for one range,
+/// and RFC 9110 § 15.3.7 has the 206 for one range say which bytes it
+/// carries. From byte zero its body is the bytes asked for, as a 200's
+/// would be, and the answer is `Ok(None)`: nothing says a range was
+/// honoured.
+pub(crate) fn partial_start(
+    status: u16,
+    content_range: Option<&str>,
+    requested: u64,
+) -> Result<Option<u64>> {
+    if status != 206 {
+        return Ok(None);
+    }
+    match content_range.and_then(parse_content_range_start) {
+        Some(start) if start == requested => Ok(Some(start)),
+        Some(start) => Err(Error::Element(format!(
+            "HTTP server answered a request for byte {requested} with the bytes from {start}"
+        ))),
+        None if requested == 0 => Ok(None),
+        None => {
+            let said = content_range.map_or_else(
+                || "no Content-Range".to_string(),
+                |value| format!("Content-Range: {value}"),
+            );
+            Err(Error::Element(format!(
+                "HTTP server answered a request for byte {requested} with a 206 that does not \
+                 say where its bytes start ({said})"
+            )))
+        }
+    }
 }
 
 /// Resolve a byte seek against a stream: the target offset, or the answer to
@@ -1877,6 +1894,51 @@ mod tests {
         assert_eq!(parse_content_range_start("bytes 0-0/1"), Some(0));
         assert_eq!(parse_content_range_start("bytes */1000"), None);
         assert_eq!(parse_content_range_start("garbage"), None);
+    }
+
+    /// The one rule a 206 is held to (#753), `HttpStream`'s and `HlsSrc`'s
+    /// alike: it starts where it was asked to and says so, or, from byte
+    /// zero only, says nothing.
+    #[test]
+    fn partial_start_cases() {
+        let refused = |status, content_range, requested| {
+            partial_start(status, content_range, requested)
+                .expect_err("refused")
+                .to_string()
+        };
+        // Not a 206: nothing to hold to.
+        assert_eq!(partial_start(200, None, 100).unwrap(), None);
+        assert_eq!(partial_start(200, Some("bytes 0-9/10"), 100).unwrap(), None);
+        // Where it was asked to.
+        let at = partial_start(206, Some("bytes 100-199/1000"), 100);
+        assert_eq!(at.unwrap(), Some(100));
+        assert_eq!(partial_start(206, Some("bytes 0-9/*"), 0).unwrap(), Some(0));
+        // Elsewhere, from byte zero as from anywhere.
+        let elsewhere = refused(206, Some("bytes 0-999/1000"), 100);
+        assert!(
+            elsewhere.contains("byte 100 with the bytes from 0"),
+            "{elsewhere}"
+        );
+        let elsewhere = refused(206, Some("bytes 100-199/1000"), 0);
+        assert!(
+            elsewhere.contains("byte 0 with the bytes from 100"),
+            "{elsewhere}"
+        );
+        // Saying nothing: read as asked from byte zero, refused past it.
+        assert_eq!(partial_start(206, None, 0).unwrap(), None);
+        assert_eq!(partial_start(206, Some("bytes */1000"), 0).unwrap(), None);
+        for (content_range, said) in [
+            (None, "(no Content-Range)"),
+            (Some("garbage"), "(Content-Range: garbage)"),
+            (Some("bytes */1000"), "(Content-Range: bytes */1000)"),
+        ] {
+            let unsaid = refused(206, content_range, 48);
+            assert!(
+                unsaid.contains("byte 48") && unsaid.contains("does not say where"),
+                "{unsaid}"
+            );
+            assert!(unsaid.contains(said), "{unsaid}");
+        }
     }
 
     /// A name is built from characters, and without the query: the old

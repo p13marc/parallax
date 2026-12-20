@@ -192,11 +192,25 @@ impl SegmentJob {
                 if open_ended {
                     request = request.accept_any_status();
                 }
+                // A 206 must carry the bytes from where they were asked for,
+                // and say so (`partial_start`, #753): one that starts
+                // elsewhere, or past byte zero does not say where it starts,
+                // would be forwarded as the range, the stream shifted with
+                // nothing said. It is refused before a byte of it is read,
+                // and retried as a failed request is: nothing is sent twice,
+                // since an answer that resumes is asked for from where the
+                // last one ended. A confirmation is held to it too: refused,
+                // it is retried, then ends the segment where the answer
+                // before it was cut, as a failed resume does.
+                let requested = byte_range.map_or(0, |range| range.offset);
                 let sent = request
                     .send()
                     .await
                     .and_then(|response| match response.status() {
-                        200..=299 => Ok(response),
+                        status @ 200..=299 => {
+                            partial_start(status, response.header("Content-Range"), requested)
+                                .map(|_| response)
+                        }
                         416 if handed > 0 => Ok(response),
                         status => Err(Error::Element(format!("answered {status}"))),
                     });
@@ -242,7 +256,7 @@ impl SegmentJob {
             // segment that names a piece of it. So the range is cut out of
             // whatever the answer is: `skip` bytes are let go by, and at most
             // `left` are forwarded, which also holds a 206 to the length that
-            // was asked for.
+            // was asked for. Where a 206 starts was checked as it arrived.
             // What the whole resource comes to, when a 206 says: an
             // open-ended answer that ends before it was cut, not finished.
             let partial = response.status() == 206;
@@ -250,7 +264,7 @@ impl SegmentJob {
                 .then(|| {
                     response
                         .header("Content-Range")
-                        .and_then(crate::elements::network::http::parse_content_range_total)
+                        .and_then(parse_content_range_total)
                 })
                 .flatten();
             let answer_began = handed;
@@ -996,6 +1010,14 @@ impl Follower {
         // Anything but success is an error from `send` itself: an error
         // page never gets as far as being read for an init segment.
         let mut response = request.send().await?;
+        // A 206 must be the range from where it was asked for, and say so
+        // (`partial_start`, #753); sent ahead of the fragments, one that
+        // starts elsewhere is not the init segment. The caller retries it.
+        partial_start(
+            response.status(),
+            response.header("Content-Range"),
+            range.map_or(0, |(_, offset)| offset),
+        )?;
 
         // A range is a request, and a server — or a cache in front of one —
         // is free to answer with the whole resource instead (200, not 206).

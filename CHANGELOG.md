@@ -241,6 +241,25 @@ frames at 48 kHz) and grown only by a graph configured past that.
 Silence is written into it directly. `enqueue` pushes in pieces of at most
 the queue limit, so a second of gap does not grow the ring to a second.
 
+### Fixed: `HlsSrc` refuses a 206 that does not start where its byte range was asked to (#753)
+
+`HlsSrc` makes its own segment and init-segment requests, and it read only
+the total of a 206's `Content-Range`, never where its bytes start. A
+segment that is a byte range of a larger file (#371), a byte-range
+`EXT-X-MAP`, or an LL-HLS answer asked for again from where it stopped,
+answered by a 206 that starts somewhere else or has no `Content-Range` at
+all, was forwarded as the bytes asked for: the stream was shifted, or a
+resumed answer played the head of its segment twice, and nothing was said.
+A 206 is now held to the rule `HttpSrc` follows since #670, one function
+for both: one that starts elsewhere is refused, and so is one that does not
+say where it starts, unless the range starts at byte zero. A refused answer
+is retried as a failed request is. Once the retries are spent the segment
+fails (skipped with a warning when live, fatal on demand), or an answer
+that resumed one ends it where it was cut and the next segment starts
+discontinuous; an init segment fails as before, by name. Against a server
+that leaves `Content-Range` out of its 206s, a byte range that starts past
+byte zero no longer plays.
+
 ### Fixed: `PipeWireSink` says so when PipeWire gives no time report, and its clock still runs (#612)
 
 The process callback read `stream.time().ok()` and dropped the error. If

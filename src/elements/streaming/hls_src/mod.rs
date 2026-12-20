@@ -150,7 +150,9 @@ use crate::clock::ClockTime;
 use crate::control::{Controllable, RateMeter};
 use crate::element::{AsyncSource, ProduceContext, ProduceResult};
 use crate::elements::network::backoff::full_jitter;
-use crate::elements::network::http::{POLL_SLICE, name_from_url};
+use crate::elements::network::http::{
+    POLL_SLICE, name_from_url, parse_content_range_total, partial_start,
+};
 use crate::elements::network::http_client::{BodyChunk, HttpClient, HttpResponse, redact};
 use crate::error::{Error, Result};
 use crate::event::{Event, EventResult, SeekSnap, SeekType, SegmentFormat};
