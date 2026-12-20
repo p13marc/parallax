@@ -505,11 +505,12 @@ More than `max_packets` waiting now gives up the oldest gap instead of
 throwing away the packet that would have gone out next.
 
 Placing packets across the whole stream needs to know when the stream is
-another one. A packet more than 3000 ahead of the highest received, or
+another one. A packet 3000 or more ahead of the highest received, or
 further back than the reorder window, is a jump (RFC 3550 A.1): it is held,
-and if the next packet follows it, the sender restarted its numbering. The
-old stream's packets then go out in order, and the new one starts from
-scratch. Otherwise the jump was a stray and is dropped. A packet from
+and if four more jumped packets close to it come with none of the stream's
+own between them, the sender restarted its numbering (#659). The old
+stream's packets then go out in order, and the new one starts from scratch.
+Otherwise the jumped packets were strays and are dropped. A packet from
 another SSRC starts a new stream at once. The start of the stream moves
 back to an earlier packet only while nothing has gone out, including through
 `AsyncJitterBuffer::recv`. `get_loss_info` counts late packets as received,
@@ -687,6 +688,41 @@ publisher silent for longer than the timeout ends the stream.
   playlist's address, including one the address came with. Only the
   directives a reload adds (`_HLS_msn`, `_HLS_part`, `_HLS_skip`) are
   stripped now.
+
+### Fixed: the RTP jitter buffer takes no stale pair for a restart, and measures its jitter (#659, #660, #757, #758)
+
+`RtpJitterBuffer` took a jump in the numbering followed by the next number
+as a sender that had restarted its numbering, the rule #562 brought in (not
+yet released). A delayed burst of two stale packets, further back than the
+reorder window, looks exactly like that: the real stream was flushed, the
+stale pair went out after newer packets as a new stream, and the stream's
+own next packet then joined it across a gap counted as lost, or restarted
+it a second time. A restart now takes five jumped packets with none of the
+stream's own between them, as GStreamer's jitter buffer also waits for
+several; a shorter run is dropped and counted in `packets_dropped`. The
+five need only be different numbers in a stretch of ten, so a genuine
+restart's first packets may arrive out of order, copied or with gaps (up to
+five numbers missing among them): they wait for the fifth, and then start
+the new stream as they arrived, its start-up counted from the first of them
+(#659).
+
+A sender that restarts to a number within the reorder window below the
+highest received, or up to four beyond it, is still not seen as a restart,
+as in RFC 3550 A.1: its packets are dropped as late until they pass the old
+highest. The `RtpJitterBuffer` docs now say so (#660).
+
+`stats().jitter_ms` was never computed, so it read 0.0, and the clock rate
+(`with_clock_rate`, the factory's `clock-rate`) was stored and never read.
+`jitter_ms` is now the RFC 3550 A.8 interarrival jitter of the current
+stream, its timestamps read at the clock rate; a new source or a restart
+starts it again from zero. **Breaking:** `rtpjitterbuffer clock-rate=0` is
+refused at parse time, since a zero rate reads no timestamp (#757).
+
+`AsyncJitterBuffer`'s docs said it released packets on tokio timers. It has
+none: `recv` returns what may leave now, or `None` at once, without the
+start-up wait `push` keeps. The docs say so now, and that a stream which
+stops behind a gap keeps its packets until the next `push`, a later `recv`
+or `flush` (#758).
 
 ### Fixed: four value faults in the core (#581, #583, #585, #586)
 

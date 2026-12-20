@@ -151,8 +151,15 @@ fn create_rtpjitterbuffer(props: &Props) -> Result<Box<DynAsyncElement<'static>>
     if let Some(n) = props.get_usize("max-packets")? {
         jb = jb.with_max_packets(n);
     }
-    if let Some(rate) = props.get_u32("clock-rate")? {
-        jb = jb.with_clock_rate(rate);
+    match props.get_u32("clock-rate")? {
+        // What the jitter estimate reads the timestamps at (#757).
+        Some(0) => {
+            return Err(crate::error::Error::Parse(
+                "rtpjitterbuffer: 'clock-rate' must be positive".to_string(),
+            ));
+        }
+        Some(rate) => jb = jb.with_clock_rate(rate),
+        None => {}
     }
     Ok(DynAsyncElement::new_box(TransformAdapter::new(jb)))
 }
@@ -232,4 +239,27 @@ async fn create_rtspsrc(
     Ok(crate::element::DynAsyncElement::new_box(
         AsyncSourceAdapter::new(session),
     ))
+}
+
+#[cfg(all(test, feature = "rtp"))]
+mod tests {
+    use crate::pipeline::factory::ElementFactory;
+    use crate::pipeline::parser::{ParsedElement, PropertyValue};
+
+    /// A clock rate of zero reads no timestamp, so the jitter estimate it is
+    /// for could not be made (#757): refused, not taken.
+    #[test]
+    fn rtpjitterbuffer_refuses_a_zero_clock_rate() {
+        let factory = ElementFactory::new();
+        let with_rate = |rate| ParsedElement {
+            name: "rtpjitterbuffer".to_string(),
+            properties: vec![("clock-rate".to_string(), PropertyValue::Integer(rate))],
+        };
+        assert!(factory.create(&with_rate(48_000)).is_ok());
+        let err = match factory.create(&with_rate(0)) {
+            Ok(_) => panic!("clock-rate=0 must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("clock-rate"), "{err}");
+    }
 }

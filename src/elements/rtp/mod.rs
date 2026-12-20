@@ -18,7 +18,8 @@
 //!
 //! ## Jitter Buffer (requires `rtp` feature)
 //! - `RtpJitterBuffer`: Packet reordering and loss detection
-//! - `AsyncJitterBuffer`: Async version with timeout-based retrieval
+//! - `AsyncJitterBuffer`: `RtpJitterBuffer` behind async `push`/`recv`, for a
+//!   receive loop; `recv` takes what may leave now, and sets no timer
 //!
 //! ## RTSP (requires `rtsp` feature)
 //! - `RtspSrc`: RTSP client source

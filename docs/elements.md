@@ -76,7 +76,7 @@ Feature-gated:
 | `pngenc` / `pngdec` | `image-png` | — |
 | `rtpsrc` | `rtp` | `address` (req, bind), `payload-type`, `clock-rate`, `buffer-size` |
 | `rtpsink` | `rtp` | `address` (req, dest), `payload-type`, `ssrc`, `clock-rate` |
-| `rtpjitterbuffer` | `rtp` | `latency-ms`, `max-packets`, `clock-rate` |
+| `rtpjitterbuffer` | `rtp` | `latency-ms`, `max-packets`, `clock-rate` (90000; what the jitter estimate reads the timestamps at, not 0) |
 | `rtp{h264,h265,vp8,vp9,opus,av1}pay` | `rtp` | `mtu` |
 | `rtp{h264,h265,vp8,vp9,opus}depay` | `rtp` | `donl` (bool, `rtph265depay` only — the sender's `sprop-max-don-diff > 0`) |
 
@@ -195,7 +195,7 @@ anything, so `Aborted` comes from the handle alone.
 | Element | Description |
 |---------|-------------|
 | `RtpSrc` / `RtpSink` / `AsyncRtpSrc` / `AsyncRtpSink` | RTP over UDP receive/send |
-| `RtpJitterBuffer` / `AsyncJitterBuffer` | Reordering + loss detection (`JitterBufferConfig`): a gap is waited for `latency_ms` from when it was first seen, then counted lost; a packet whose place has gone out is dropped |
+| `RtpJitterBuffer` / `AsyncJitterBuffer` | Reordering + loss detection (`JitterBufferConfig`): a gap is waited for `latency_ms` from when it was first seen, then counted lost; a packet whose place has gone out is dropped; five jumped packets close together are a sender restart, fewer are dropped; `stats().jitter_ms` is the RFC 3550 interarrival jitter at `clock_rate`. `AsyncJitterBuffer` sets no timer: its `recv` takes what may leave now |
 | `RtcpHandler` | RTCP sender/receiver reports |
 | `RtpH264Pay` / `RtpH264Depay` | H.264 payloading (RFC 6184) |
 | `RtpH265Pay` / `RtpH265Depay` | H.265/HEVC payloading |
