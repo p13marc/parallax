@@ -185,6 +185,12 @@ What parallax guarantees on it:
 - **CBOR `FrameMeta` on the attachment** (`src/wire/frame_meta.rs`): keyframe,
   pts/dts/duration, sequence, width, height. Absent timing fields are
   *omitted from the map*, not null — that is wire shape, pinned by a test.
+  `dts_ns` is sent only when it is distinct from `pts_ns`, and `ZenohSrc`
+  delivers an absent one as `ClockTime::NONE` — no decode time stated —
+  where it used to deliver the PTS (#720): a muxer that derives decode
+  times for a stream that states none (Matroska) could not tell it from one
+  decoded in display order. `Metadata::effective_dts()` gives the PTS to
+  whoever wants a value.
 - **The `frame` QoS profile**: best-effort, drop, interactive-high. A plain
   declared publisher, never an `AdvancedPublisher` — recovering a superseded
   frame is anti-useful. **Not express** (#262): zenkey RFC v1.26 M1 removed it

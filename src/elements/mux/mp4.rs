@@ -2205,6 +2205,46 @@ mod tests {
         );
     }
 
+    /// The same stream is given the same decode times on the far side of a
+    /// zenoh `@media` hop (#720). `FrameMeta` leaves out a DTS that is not
+    /// distinct from the PTS, and the subscriber filled every one back in
+    /// with the PTS, stated: the element took the stream's decode times as
+    /// stated and refused its first B-frame as a decode time going back.
+    #[test]
+    fn a_stream_that_states_no_decode_times_is_given_them_across_the_wire() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        let ms = ClockTime::from_millis;
+        // I P B B P B B, 40 ms a frame: where each is shown, in the order
+        // they are decoded, read from Matroska (no DTS).
+        for (n, shown) in [0u64, 3, 1, 2, 6, 4, 5].into_iter().enumerate() {
+            let mut unit = unit_with_sps(&X264_SPS, n == 0, ms(shown * 40), ClockTime::NONE);
+            unit.metadata_mut().duration = ms(40);
+            // What `ZenohSink` publishes and `ZenohSrc` delivers: the
+            // timing through `FrameMeta`, the geometry from its fields.
+            let (width, height) = unit.metadata().coded_video_dims().expect("stamped");
+            let frame = crate::wire::FrameMeta::from_metadata(unit.metadata(), width, height);
+            let mut received = frame.to_metadata();
+            received.set_coded_video_dims(crate::format::VideoCodec::H264, width, height);
+            *unit.metadata_mut() = received;
+            assert!(mux.transform(unit).unwrap().is_empty());
+        }
+        let file = mux.flush().unwrap().into_iter().next().expect("the file");
+        // As `a_stream_that_states_no_decode_times_is_given_them_by_its_sps`
+        // writes it: decoded two frames ahead of each frame shown.
+        assert_eq!(
+            samples(file.as_bytes(), 1),
+            [
+                (0, 3_600, 7_200),
+                (3_600, 3_600, 14_400),
+                (7_200, 3_600, 3_600),
+                (10_800, 3_600, 3_600),
+                (14_400, 3_600, 14_400),
+                (18_000, 3_600, 3_600),
+                (21_600, 3_600, 3_600),
+            ]
+        );
+    }
+
     /// Each track's edit list: (segment duration in the movie's timescale,
     /// media time in the track's), or `None` for a track with none.
     fn edits(bytes: &[u8]) -> Vec<Option<(u64, u64)>> {

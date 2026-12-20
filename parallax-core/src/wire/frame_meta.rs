@@ -41,6 +41,10 @@ use serde::{Deserialize, Serialize};
 /// assert_eq!(frame.pts_ns, Some(1_000_000));
 /// // dts equals pts, so it is omitted — the spec says "if distinct".
 /// assert_eq!(frame.dts_ns, None);
+/// // …and comes back unstated; `effective_dts` is the PTS.
+/// let back = frame.to_metadata();
+/// assert!(back.dts.is_none());
+/// assert_eq!(back.effective_dts(), ClockTime::from_nanos(1_000_000));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FrameMeta {
@@ -104,16 +108,27 @@ impl FrameMeta {
 
     /// Rebuild in-memory metadata from the wire representation.
     ///
-    /// An absent `dts_ns` becomes `pts_ns` rather than `ClockTime::NONE` —
-    /// the field is omitted precisely when the two are equal, and decoders
-    /// want a value.
+    /// An absent `dts_ns` becomes `ClockTime::NONE`: no decode time distinct
+    /// from the presentation time was stated, and
+    /// [`Metadata::effective_dts`] gives the PTS to whoever wants a value.
+    /// A buffer demuxed from an MPEG-TS PES that leaves its DTS out reads
+    /// the same way, and it is what lets a muxer derive decode times for a
+    /// stream that stated none (Matroska, #650) on the far side of the
+    /// wire. It used to become the PTS, stated, and the muxer took the
+    /// stream as decoded in display order and refused its first B-frame
+    /// (#720).
+    ///
+    /// The cost is the specification's "if distinct" rule: a DTS stated
+    /// equal to the PTS cannot be told from one never stated. Once a track
+    /// has stated a DTS, the muxers decode a sample that states none at its
+    /// PTS, so the one stream read differently is H.264 whose SPS states a
+    /// reorder depth and whose first frame is decoded when it is shown: its
+    /// decode times are derived, as the same stream's are when read from
+    /// Matroska.
     pub fn to_metadata(&self) -> Metadata {
         let mut metadata = Metadata::new();
         metadata.pts = self.pts_ns.map_or(ClockTime::NONE, ClockTime::from_nanos);
-        metadata.dts = self
-            .dts_ns
-            .or(self.pts_ns)
-            .map_or(ClockTime::NONE, ClockTime::from_nanos);
+        metadata.dts = self.dts_ns.map_or(ClockTime::NONE, ClockTime::from_nanos);
         metadata.duration = self
             .duration_ns
             .map_or(ClockTime::NONE, ClockTime::from_nanos);
@@ -177,8 +192,38 @@ mod tests {
 
         let frame = FrameMeta::from_metadata(&meta, 1, 1);
         assert_eq!(frame.dts_ns, None, "the spec says 'if distinct from pts'");
-        // …and comes back equal, because a decoder wants a value.
-        assert_eq!(frame.to_metadata().dts, ClockTime::from_nanos(42));
+        // …and comes back unstated (#720), where it came back as the PTS:
+        // the wire cannot tell this frame from one that stated nothing.
+        // Whoever wants a value has the PTS.
+        let back = frame.to_metadata();
+        assert!(back.dts.is_none(), "dts came back as {}", back.dts);
+        assert_eq!(back.effective_dts(), ClockTime::from_nanos(42));
+    }
+
+    /// A decode time nobody stated arrives unstated (#720). It used to
+    /// arrive as the PTS, stated, so after a zenoh `@media` hop a muxer
+    /// that derives decode times for a stream that states none (Matroska,
+    /// #650) took the stream's decode times as stated, and refused its
+    /// first B-frame as a decode time going back.
+    #[test]
+    fn a_decode_time_nobody_stated_stays_unstated_across_the_wire() {
+        let stamped = Metadata::from_pts(ClockTime::from_millis(40));
+        assert!(stamped.dts.is_none());
+        let frame = FrameMeta::from_metadata(&stamped, 0, 0);
+
+        let back = frame.to_metadata();
+        assert!(back.dts.is_none(), "dts came back as {}", back.dts);
+        assert_eq!(back.effective_dts(), ClockTime::from_millis(40));
+
+        // Through the attachment's bytes, as `ZenohSrc` reads it.
+        #[cfg(feature = "cbor")]
+        {
+            let back = FrameMeta::from_cbor(&frame.to_cbor())
+                .expect("a FrameMeta")
+                .to_metadata();
+            assert!(back.dts.is_none(), "dts came back as {}", back.dts);
+            assert_eq!(back.pts, ClockTime::from_millis(40));
+        }
     }
 
     #[test]

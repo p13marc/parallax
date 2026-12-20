@@ -444,6 +444,29 @@ reads such a file front to back when the answer still states a total
 (`Content-Range: bytes */N`), and refuses it at open, as before, when it
 does not.
 
+### Changed: a decode time nobody stated crosses the `@media` plane unstated (#720)
+
+`FrameMeta`, the `@media` plane's attachment, leaves `dts_ns` out when the
+DTS equals the PTS, and since #357 also when no DTS was stated.
+`FrameMeta::to_metadata`, and so `ZenohSrc`, brought every absent one back
+as the PTS, stated. A stream that states no decode times (Matroska, #650)
+therefore arrived as one decoded in the order it is shown: written to MP4
+on the subscriber, `Mp4Mux` and `FMp4Mux` took those times as stated and
+ended the run at the first B-frame with "decode time went back". An absent
+`dts_ns` now arrives as `ClockTime::NONE`, as the DTS a TS PES leaves out
+does, and the muxers derive the decode times from the SPS as they do for
+the same stream read from the file.
+
+**Breaking:** a buffer that `ZenohSrc` delivers on the `@media` plane, or
+that `FrameMeta::to_metadata` builds, carries `dts` = `ClockTime::NONE`
+where it carried the PTS, whenever the publisher's DTS was unstated or
+equal to the PTS. `Metadata::effective_dts()` gives the PTS. The wire is
+unchanged. A DTS stated equal to the PTS cannot be told from one never
+stated (the specification sends `dts_ns` only "if distinct"), so an H.264
+stream whose SPS states a reorder depth and whose first frame is decoded
+when it is shown now has its decode times derived on the far side rather
+than taken as stated.
+
 ### Fixed: an HTTP range answer is checked against the request, and a short answer is continued (#579)
 
 `HttpSrc` and `HttpCacheSrc` took a 206 as the bytes from the position they

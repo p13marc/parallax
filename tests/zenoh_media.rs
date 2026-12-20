@@ -427,6 +427,73 @@ async fn a_bare_keyframe_is_repaired_on_the_way_out() {
     assert!(annexb::is_entry_point(received.as_bytes(), NalCodec::H264));
 }
 
+/// A decode time the publisher did not state arrives unstated (#720), and
+/// one it stated, distinct from the PTS, arrives as stated. `FrameMeta`
+/// leaves `dts_ns` out when it is not distinct, and `ZenohSrc` filled it
+/// back in with the PTS, stated — so a muxer behind it could not tell a
+/// stream that states no decode times (Matroska, #650) from one decoded in
+/// display order, and refused its first B-frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decode_time_nobody_stated_arrives_unstated() {
+    use parallax::clock::ClockTime;
+
+    let (pub_session, sub_session) = session_pair().await;
+    let key = unique_key("video/h264/high");
+
+    let mut src = ZenohSrc::media_with_session(sub_session.clone(), &key)
+        .await
+        .expect("media source");
+    let mut sink = ZenohSink::media_with_session(pub_session.clone(), &key)
+        .await
+        .expect("media sink");
+    settle(&pub_session, &sub_session).await;
+
+    // (pts, dts) in milliseconds, each on a keyframe so the gate never
+    // holds one back. Republished until both have landed: the plane is
+    // best-effort and drop-by-contract (see the gate test).
+    let ms = ClockTime::from_millis;
+    let frames = [(40, None), (160, Some(80))];
+    let mut received: [Option<ClockTime>; 2] = [None, None];
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while received.iter().any(Option::is_none) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not every frame was ever delivered: {received:?}"
+        );
+        for (pts, dts) in frames {
+            let mut meta = Metadata::from_pts(ms(pts));
+            meta.dts = dts.map_or(ClockTime::NONE, ms);
+            meta.flags |= BufferFlags::SYNC_POINT;
+            sink.consume(&ConsumeContext::new(&buffer(&keyframe_au(), meta)))
+                .await
+                .expect("publish");
+        }
+        // Safe to abandon: `LeakyReceiver::recv` is cancel-safe.
+        loop {
+            let mut ctx = ProduceContext::without_buffer();
+            match tokio::time::timeout(Duration::from_millis(500), src.produce(&mut ctx)).await {
+                Ok(Ok(ProduceResult::OwnBuffer(b))) => {
+                    let m = b.metadata();
+                    if let Some(i) = frames.iter().position(|&(pts, _)| m.pts == ms(pts)) {
+                        received[i] = Some(m.dts);
+                    }
+                }
+                Ok(Ok(ProduceResult::WouldBlock)) => {}
+                Ok(Ok(other)) => panic!("unexpected produce result: {other:?}"),
+                Ok(Err(e)) => panic!("produce failed: {e}"),
+                Err(_) => break,
+            }
+        }
+    }
+
+    assert_eq!(
+        received[0],
+        Some(ClockTime::NONE),
+        "a decode time nobody stated must not arrive as the PTS"
+    );
+    assert_eq!(received[1], Some(ms(80)), "a stated one arrives as stated");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn caps_are_known_before_a_single_sample_arrives() {
     use parallax::element::AsyncSource;
