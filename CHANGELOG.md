@@ -497,9 +497,9 @@ continuation of a short answer was refused already, but by an error saying
 the resource had changed size; the error now says what is wrong.
 
 From the first byte the body of such an answer is still read, as a 200's
-is, but it no longer counts as support for ranges. Unless the server also
-sends `Accept-Ranges: bytes`, `HttpSrc` and `HttpCacheSrc` are not seekable
-against it: `PipelineHandle::seek` refuses a seek up front, where the
+is, but it no longer counts as support for ranges, even when the server
+also sends `Accept-Ranges: bytes`: `HttpSrc` and `HttpCacheSrc` are not
+seekable against it. `PipelineHandle::seek` refuses a seek up front, where the
 source would otherwise accept it only to refuse the server's answer, and
 end the run. That includes a seek into `HttpCacheSrc`'s cache, which
 worked before: as with a server that refuses ranges outright, the cache is

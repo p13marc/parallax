@@ -19,6 +19,14 @@
 //!   map; a [`Queue2RangesHandle`] (via
 //!   [`Controllable`](crate::control::Controllable), cloned before start)
 //!   offers the same poll-anytime.
+//! - Against a server that offers no ranges (a `200` without
+//!   `Accept-Ranges: bytes`, or a `206` that does not say where its bytes
+//!   start) the source is **not seekable**, so, when no other source in
+//!   the pipeline is, [`PipelineHandle::seek`] dispatches nothing, even for
+//!   a cached target (#754). A seek into the cache is served all the same
+//!   when sent with [`PipelineHandle::send_event_upstream`] (the
+//!   [`Queue2RangesHandle`] says what is cached); one outside it is
+//!   refused, with a bus warning, and the stream plays on.
 //!
 //! The cache is an **unlinked** temp file by default (the kernel reclaims it
 //! when the element drops — Linux-only crate); [`with_cache_file`] names a
@@ -26,6 +34,8 @@
 //! outlives a run would need URL/validator checks nothing implements).
 //!
 //! [`with_cache_file`]: HttpCacheSrc::with_cache_file
+//! [`PipelineHandle::seek`]: crate::pipeline::PipelineHandle::seek
+//! [`PipelineHandle::send_event_upstream`]: crate::pipeline::PipelineHandle::send_event_upstream
 //! [`MessageKind::DownloadProgress`]: crate::pipeline::bus::MessageKind::DownloadProgress
 
 use std::fs::File;
@@ -363,6 +373,12 @@ impl AsyncSource for HttpCacheSrc {
         }
     }
 
+    /// What the server can do, not what is cached: the executor reads this
+    /// once, at start, while the cache is empty, and a seekable source
+    /// offers the pipeline the whole resource as its range. Against a
+    /// server that offers no ranges only the cache can be reached, so this
+    /// answers `false` and the cache is reached through
+    /// `PipelineHandle::send_event_upstream` (#754).
     fn is_seekable(&self) -> bool {
         self.stream.seekable
     }
@@ -561,7 +577,9 @@ mod tests {
     }
 
     /// A cached span is servable even when the server refused ranges — but
-    /// an uncached target is honestly refused.
+    /// an uncached target is honestly refused. The source is not seekable,
+    /// so in a pipeline the seek is sent with `send_event_upstream`
+    /// (`pipeline_cache_seek_on_a_rangeless_server_goes_upstream`).
     #[tokio::test]
     async fn rangeless_server_still_replays_the_cache() {
         let body = body_of(3_000);
@@ -711,5 +729,159 @@ mod tests {
             }
         }
         assert!(seek_done, "SeekDone posted");
+    }
+
+    /// Full pipeline against a server that offers no ranges (#754). The
+    /// source is not seekable, so `PipelineHandle::seek_bytes` dispatches
+    /// nothing, even to a byte that is cached. The cache is reached by a
+    /// seek sent with `send_event_upstream`, which replays from disk with
+    /// no request; one outside the cache is refused with a bus warning, and
+    /// the stream plays on to its end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipeline_cache_seek_on_a_rangeless_server_goes_upstream() {
+        use crate::elements::{AppSink, EndReason, Pulled};
+        use crate::pipeline::bus::MessageKind;
+        use crate::pipeline::{Executor, LinkPolicy, Pipeline};
+
+        let body = body_of(50_000);
+        let opts = ServerOpts {
+            support_range: false,
+            advertise_accept_ranges: false,
+            ..Default::default()
+        };
+        let (addr, requests) = range_server_counted(body.clone(), opts);
+
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_async_source(
+            "src",
+            HttpCacheSrc::builder(format!("http://{addr}/data"))
+                .with_chunk_size(256)
+                .with_timeout(Duration::from_secs(5))
+                .open()
+                .await
+                .unwrap(),
+        );
+        let sink = AppSink::with_max_buffers(4);
+        let sink_handle = sink.handle();
+        let snk = pipeline.add_async_sink("sink", sink);
+        pipeline
+            .link_pads_full(src, "src", snk, "sink", LinkPolicy::Block, Some(2))
+            .unwrap();
+
+        let executor = Executor::new();
+        let mut handle = executor.start(&mut pipeline).unwrap();
+        let mut bus = handle.take_bus().unwrap();
+        assert!(
+            !handle.seekable(),
+            "a server with no ranges offers no seeks"
+        );
+        assert!(!handle.query_seekable().seekable);
+
+        // Pull a few KB so a prefix span exists.
+        let mut pulled = 0usize;
+        while pulled < 4_096 {
+            match sink_handle.pull_buffer().await {
+                Pulled::Buffer(b) => pulled += b.len(),
+                Pulled::Flushing | Pulled::Empty => tokio::task::yield_now().await,
+                other => panic!("stream ended early: {other:?}"),
+            }
+        }
+        let before = requests.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Byte 1000 is cached, but the gate sends nothing to an unseekable
+        // source.
+        assert!(!handle.seek_bytes(1_000).await, "the seek gate drops it");
+        assert!(
+            handle
+                .send_event_upstream(Event::Seek(SeekEvent::new_bytes(1_000)))
+                .await,
+            "the seek was sent upstream"
+        );
+
+        // Every buffer queued before the seek starts past byte 4096, so a
+        // buffer at offset 1000 is the replay.
+        let mut restarted = None;
+        for _ in 0..1_000 {
+            match sink_handle.pull_buffer().await {
+                Pulled::Buffer(b) => {
+                    if b.metadata().offset == Some(1_000) {
+                        restarted = Some(b.as_bytes().to_vec());
+                        break;
+                    }
+                }
+                Pulled::Flushing | Pulled::Empty => tokio::task::yield_now().await,
+                other => panic!("stream ended before the replay: {other:?}"),
+            }
+        }
+        let restarted = restarted.expect("a buffer restarting at offset 1000");
+        assert_eq!(restarted, body[1_000..1_000 + restarted.len()]);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the seek was served from the cache"
+        );
+
+        // Not downloaded, and the server cannot be asked for it: refused,
+        // and the stream plays on.
+        assert!(
+            handle
+                .send_event_upstream(Event::Seek(SeekEvent::new_bytes(45_000)))
+                .await
+        );
+        let (mut seek_done, mut refused) = (false, false);
+        for _ in 0..1_000 {
+            while let Some(msg) = bus.poll() {
+                match msg.kind {
+                    MessageKind::Warning { warning, .. } if warning.contains("seek") => {
+                        assert!(warning.contains("failed"), "{warning}");
+                        refused = true;
+                    }
+                    MessageKind::SeekDone { position, .. } => {
+                        assert_eq!(position, Some(1_000));
+                        seek_done = true;
+                    }
+                    _ => {}
+                }
+            }
+            if refused {
+                break;
+            }
+            match sink_handle.pull_buffer().await {
+                Pulled::Buffer(_) => {}
+                Pulled::Flushing | Pulled::Empty => tokio::task::yield_now().await,
+                other => panic!("the refused seek ended the stream: {other:?}"),
+            }
+        }
+        assert!(seek_done, "the cached seek posted SeekDone");
+        assert!(refused, "the uncached seek was refused with a warning");
+
+        // The stream plays on to the end of the resource, every byte where
+        // it belongs. One buffer would not show it: what was queued before
+        // the refusal is handed over before an end, so a source the refusal
+        // had stopped would still deliver a few.
+        let mut expected = None;
+        loop {
+            match sink_handle.pull_buffer().await {
+                Pulled::Buffer(b) => {
+                    let offset = b.metadata().offset.expect("stamped with its offset") as usize;
+                    if let Some(expected) = expected {
+                        assert_eq!(offset, expected, "the stream skipped or went back");
+                    }
+                    assert_eq!(b.as_bytes(), &body[offset..offset + b.len()]);
+                    expected = Some(offset + b.len());
+                }
+                Pulled::Flushing | Pulled::Empty => tokio::task::yield_now().await,
+                Pulled::Ended(reason) => {
+                    assert_eq!(reason, EndReason::Eos);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            expected,
+            Some(body.len()),
+            "the stream plays on after the refusal, to its end"
+        );
+        handle.wait().await.unwrap();
     }
 }
