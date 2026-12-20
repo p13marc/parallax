@@ -848,11 +848,11 @@ pub trait Sink: Send {
 /// # Example
 ///
 /// ```rust,ignore
-/// struct TcpSink {
+/// struct SocketSink {
 ///     writer: TcpStream,
 /// }
 ///
-/// impl AsyncSink for TcpSink {
+/// impl AsyncSink for SocketSink {
 ///     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
 ///         self.writer.write_all(ctx.input()).await?;
 ///         Ok(())

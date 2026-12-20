@@ -129,7 +129,7 @@ Details: [scheduling.md](scheduling.md).
 |------|-----------|----------------|
 | pipeline link | `tokio::sync::mpsc` channel, one per graph edge (in-process) | move — refcount only |
 | `IpcSrc`/`IpcSink` elements | shm descriptor + ack rings with eventfd doorbells (#179); Unix socket for registration/fd-passing only | zero-copy — a 128-byte descriptor in shared memory per buffer; arena fds passed once via SCM_RIGHTS |
-| network elements (`AsyncTcpSrc`/`TcpSink`, `ZenohSrc`/`ZenohSink`, …) | TCP / Zenoh | serialized (rkyv) |
+| network elements (`AsyncTcpSrc`/`AsyncTcpSink`, `ZenohSrc`/`ZenohSink`, …) | TCP / Zenoh | serialized (rkyv) |
 
 (The old `src/link/` layer — `IpcPublisher`/`IpcSubscriber`, `NetworkSender`/`NetworkReceiver` — was a second, unused implementation of the same protocols and was removed with #179.) Why an engine built on shared memory moves in-process buffers through tokio channels — the data-plane/signaling-plane split — is design.md's principle 8, [Data plane, signaling plane](design.md#8-data-plane-signaling-plane).
 

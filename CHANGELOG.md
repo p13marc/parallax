@@ -792,6 +792,24 @@ run at once.
 - A Matroska backward seek answered `cue time * TimestampScale` unchecked.
   It saturates now, as block times already did.
 
+### Removed: the sync `TcpSink`; `AsyncTcpSink` is the one TCP sink (#764)
+
+`TcpSink` waited for its peer inside `consume`, on a tokio worker: in
+`accept()` until somebody connected, and in `connect()` until the kernel
+gave up on its SYN retries, about two minutes, against a host that drops
+them. `abort()` cannot cancel a task inside a synchronous call, so a run
+whose sink had no peer could not be cut, and the worker stayed parked. It
+is deleted, and the one TCP sink is async, as the one Unix sink has been
+since #172. `AsyncTcpSink` awaits the connect, the accept and every write,
+so `abort()` ends it at once. It gains what `TcpSink` had: `local_addr`,
+`peer_addr`, and `with_write_timeout`, which ends the run when the peer
+takes nothing for that long (the time without progress, as `TcpSink`'s
+socket timeout measured, not the time a buffer takes). Its `listen` binds
+at once and needs no runtime. **Breaking:** `TcpSink` is gone; use
+`AsyncTcpSink`, added with `add_async_sink`. `AsyncTcpSink::listen` is no
+longer `async`: drop the `.await`. The factory's `tcpsink` already built
+`AsyncTcpSink` and is unchanged.
+
 ### Fixed: a muxer judges an unstamped `DISCONT` at the next stated time, and places an unstamped buffer by its DTS (#678)
 
 Two cases the #557 fix left in `MuxerSyncState`, where an unstamped buffer

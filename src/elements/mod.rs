@@ -96,7 +96,7 @@ pub mod util;
 // Re-export every public type: `parallax::elements::X` is the path
 
 // Network
-pub use network::{AsyncTcpSink, AsyncTcpSrc, TcpMode, TcpSink, TcpSrc};
+pub use network::{AsyncTcpSink, AsyncTcpSrc, TcpMode, TcpSrc};
 pub use network::{AsyncUdpSink, AsyncUdpSrc, UdpSink, UdpSrc};
 pub use network::{UdpMulticastSink, UdpMulticastSrc, UdpMulticastStats};
 pub use network::{UnixMode, UnixSink, UnixSrc};

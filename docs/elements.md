@@ -175,7 +175,7 @@ anything, so `Aborted` comes from the handle alone.
 
 | Element | Description |
 |---------|-------------|
-| `TcpSrc` / `TcpSink` / `AsyncTcpSrc` / `AsyncTcpSink` | TCP client/server streaming (`TcpMode`) |
+| `TcpSrc` / `AsyncTcpSrc` / `AsyncTcpSink` | TCP client/server streaming (`TcpMode`). `AsyncTcpSink` is the one TCP sink, an async sink (`add_async_sink`): connect, accept and write all await, so `abort()` reaches one waiting for its peer, and `with_write_timeout` ends the run when the peer takes nothing for that long (the sync `TcpSink`, which waited inside `consume`, is deleted, #764) |
 | `UdpSrc` / `UdpSink` / `AsyncUdpSrc` / `AsyncUdpSink` | UDP datagrams |
 | `UnixSrc` / `UnixSink` | Unix domain sockets (`UnixMode`). `UnixSink` is an async sink — accept/connect/write all await (the old broken `AsyncUnixSrc`/`AsyncUnixSink` pair, which re-connected per call, is deleted) |
 | `UdpMulticastSrc` / `UdpMulticastSink` | Multicast group receive/send |

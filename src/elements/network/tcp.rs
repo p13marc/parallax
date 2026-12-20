@@ -3,7 +3,8 @@
 //! Provides network-based streaming via TCP sockets.
 //!
 //! - [`TcpSrc`]: Reads data from a TCP connection (client or listener)
-//! - [`TcpSink`]: Writes data to a TCP connection
+//! - [`AsyncTcpSink`]: Writes data to a TCP connection (client or listener),
+//!   an async sink
 
 use super::recv;
 use crate::buffer::{Buffer, MemoryHandle};
@@ -11,7 +12,7 @@ use crate::element::{AsyncSource, ConsumeContext, ProduceContext, ProduceResult}
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
@@ -453,23 +454,62 @@ impl AsyncSource for AsyncTcpSrc {
     }
 }
 
-/// A TCP sink that writes data to a network connection.
+/// A TCP sink that writes data to a network connection: the one TCP sink.
+///
+/// An [`AsyncSink`](crate::element::AsyncSink), registered with
+/// `add_async_sink`. The connect, the accept and every write await on
+/// tokio's reactor, so a peer that never connects, a host that drops the
+/// SYNs or a peer that stops reading pends this element's future instead of
+/// parking a tokio worker, and `abort()` cuts the run at once (#764: the
+/// sync `TcpSink` it replaces waited in `accept()` and `connect()` inside
+/// `consume`, out of `abort()`'s reach). `stop()` drains, so it waits for
+/// the buffers in front of the end of stream to reach a peer: end a sink
+/// nobody connects to with `abort()`.
 ///
 /// Can operate in two modes:
-/// - **Client mode**: Connects to a remote TCP server
-/// - **Server mode**: Listens for an incoming connection
-pub struct TcpSink {
+/// - **Client mode** ([`connect`](Self::connect)): connects to a remote TCP
+///   server at the first buffer
+/// - **Server mode** ([`listen`](Self::listen)): binds at once, and accepts
+///   one connection at the first buffer
+///
+/// # Example
+///
+/// ```no_run
+/// use parallax::elements::{AsyncTcpSink, TestSrc};
+/// use parallax::memory::SharedArena;
+/// use parallax::pipeline::Pipeline;
+///
+/// # fn main() -> parallax::error::Result<()> {
+/// let sink = AsyncTcpSink::listen("127.0.0.1:0")?;
+/// println!("waiting for a client on {:?}", sink.local_addr());
+///
+/// let mut pipeline = Pipeline::new();
+/// // Fewer buffers than the arena has slots: while the sink waits for a
+/// // client, every buffer the source made is still held.
+/// let source = TestSrc::new().with_num_buffers(4);
+/// let src = pipeline.add_source_with_arena("src", source, SharedArena::new(4096, 8)?);
+/// let sink = pipeline.add_async_sink("tcp", sink);
+/// pipeline.link(src, sink)?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct AsyncTcpSink {
     name: String,
-    stream: Option<TcpStream>,
+    stream: Option<tokio::net::TcpStream>,
+    /// Bound eagerly (std, no reactor needed at construction), converted to a
+    /// tokio listener at the first `consume`.
     listener: Option<TcpListener>,
+    tokio_listener: Option<tokio::net::TcpListener>,
     mode: TcpMode,
     connected: bool,
     bytes_written: u64,
     write_timeout: Option<Duration>,
 }
 
-impl TcpSink {
+impl AsyncTcpSink {
     /// Create a new TCP sink in client mode.
+    ///
+    /// Resolves the address now and connects at the first buffer.
     pub fn connect<A: ToSocketAddrs>(addr: A) -> Result<Self> {
         let addr = addr
             .to_socket_addrs()?
@@ -477,9 +517,10 @@ impl TcpSink {
             .ok_or_else(|| Error::Config("invalid address".into()))?;
 
         Ok(Self {
-            name: format!("tcpsink-{}", addr),
+            name: format!("async-tcpsink-{}", addr),
             stream: None,
             listener: None,
+            tokio_listener: None,
             mode: TcpMode::Client(addr),
             connected: false,
             bytes_written: 0,
@@ -488,6 +529,11 @@ impl TcpSink {
     }
 
     /// Create a new TCP sink in server mode.
+    ///
+    /// Binds now, so a taken port fails here and
+    /// [`local_addr`](Self::local_addr) answers the port `:0` chose, and
+    /// accepts one connection at the first buffer. It needs no runtime: the
+    /// listener joins tokio's reactor at the first buffer.
     pub fn listen<A: ToSocketAddrs>(addr: A) -> Result<Self> {
         let addr = addr
             .to_socket_addrs()?
@@ -495,11 +541,14 @@ impl TcpSink {
             .ok_or_else(|| Error::Config("invalid address".into()))?;
 
         let listener = TcpListener::bind(addr)?;
+        // What tokio's `from_std` requires.
+        listener.set_nonblocking(true)?;
 
         Ok(Self {
-            name: format!("tcpsink-listener-{}", addr),
+            name: format!("async-tcpsink-listener-{}", addr),
             stream: None,
             listener: Some(listener),
+            tokio_listener: None,
             mode: TcpMode::Server(addr),
             connected: false,
             bytes_written: 0,
@@ -513,7 +562,15 @@ impl TcpSink {
         self
     }
 
-    /// Set the write timeout.
+    /// End the run when the peer takes nothing for `timeout`: a write that
+    /// moves no byte for that long fails with an [`Error::Io`] of kind
+    /// [`TimedOut`](std::io::ErrorKind::TimedOut).
+    ///
+    /// It measures a stall, as the removed `TcpSink`'s socket send timeout
+    /// did, not how long one buffer takes: a slow peer that keeps reading is
+    /// not cut off. It does not bound the connect or the accept. Without
+    /// one, a peer that stops reading holds the sink for as long as the
+    /// connection lasts, and `abort()` is the way out.
     pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
         self
@@ -530,119 +587,16 @@ impl TcpSink {
             .as_ref()
             .and_then(|s| s.local_addr().ok())
             .or_else(|| self.listener.as_ref().and_then(|l| l.local_addr().ok()))
+            .or_else(|| {
+                self.tokio_listener
+                    .as_ref()
+                    .and_then(|l| l.local_addr().ok())
+            })
     }
 
     /// Get the peer address (if connected).
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.stream.as_ref().and_then(|s| s.peer_addr().ok())
-    }
-
-    fn ensure_connected(&mut self) -> Result<()> {
-        if self.connected {
-            return Ok(());
-        }
-
-        match &self.mode {
-            TcpMode::Client(addr) => {
-                let stream = TcpStream::connect(addr)?;
-                if let Some(timeout) = self.write_timeout {
-                    stream.set_write_timeout(Some(timeout))?;
-                }
-                self.stream = Some(stream);
-            }
-            TcpMode::Server(_) => {
-                if let Some(ref listener) = self.listener {
-                    let (stream, _peer) = listener.accept()?;
-                    if let Some(timeout) = self.write_timeout {
-                        stream.set_write_timeout(Some(timeout))?;
-                    }
-                    self.stream = Some(stream);
-                }
-            }
-        }
-
-        self.connected = true;
-        Ok(())
-    }
-}
-
-impl crate::element::Sink for TcpSink {
-    fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
-        self.ensure_connected()?;
-
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| Error::Pipeline("TCP stream not connected".into()))?;
-
-        let data = ctx.input();
-        stream.write_all(data)?;
-        self.bytes_written += data.len() as u64;
-
-        Ok(())
-    }
-
-    fn name(&self) -> &str {
-        &self.name
-    }
-}
-
-/// Async TCP sink for use with async runtimes.
-pub struct AsyncTcpSink {
-    name: String,
-    stream: Option<tokio::net::TcpStream>,
-    listener: Option<tokio::net::TcpListener>,
-    mode: TcpMode,
-    connected: bool,
-    bytes_written: u64,
-}
-
-impl AsyncTcpSink {
-    /// Create a new async TCP sink in client mode.
-    pub fn connect<A: ToSocketAddrs>(addr: A) -> Result<Self> {
-        let addr = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| Error::Config("invalid address".into()))?;
-
-        Ok(Self {
-            name: format!("async-tcpsink-{}", addr),
-            stream: None,
-            listener: None,
-            mode: TcpMode::Client(addr),
-            connected: false,
-            bytes_written: 0,
-        })
-    }
-
-    /// Create a new async TCP sink in server mode.
-    pub async fn listen<A: ToSocketAddrs>(addr: A) -> Result<Self> {
-        let addr = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| Error::Config("invalid address".into()))?;
-
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-
-        Ok(Self {
-            name: format!("async-tcpsink-listener-{}", addr),
-            stream: None,
-            listener: Some(listener),
-            mode: TcpMode::Server(addr),
-            connected: false,
-            bytes_written: 0,
-        })
-    }
-
-    /// Set a custom name for this sink.
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = name.into();
-        self
-    }
-
-    /// Get the number of bytes written so far.
-    pub fn bytes_written(&self) -> u64 {
-        self.bytes_written
     }
 
     async fn ensure_connected(&mut self) -> Result<()> {
@@ -656,7 +610,10 @@ impl AsyncTcpSink {
                 self.stream = Some(stream);
             }
             TcpMode::Server(_) => {
-                if let Some(ref listener) = self.listener {
+                if let Some(listener) = self.listener.take() {
+                    self.tokio_listener = Some(tokio::net::TcpListener::from_std(listener)?);
+                }
+                if let Some(ref listener) = self.tokio_listener {
                     let (stream, _peer) = listener.accept().await?;
                     self.stream = Some(stream);
                 }
@@ -685,9 +642,27 @@ impl crate::element::AsyncSink for AsyncTcpSink {
             .as_mut()
             .ok_or_else(|| Error::Pipeline("TCP stream not connected".into()))?;
 
-        let data = ctx.input();
-        stream.write_all(data).await?;
-        self.bytes_written += data.len() as u64;
+        let mut rest = ctx.input();
+        while !rest.is_empty() {
+            // tokio streams have no socket send timeout: the deadline wraps
+            // each write instead, so it is the time the peer took nothing.
+            let written = match self.write_timeout {
+                Some(limit) => tokio::time::timeout(limit, stream.write(rest))
+                    .await
+                    .map_err(|_| {
+                        Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("{}: the peer took nothing for {limit:?}", self.name),
+                        ))
+                    })??,
+                None => stream.write(rest).await?,
+            };
+            if written == 0 {
+                return Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.bytes_written += written as u64;
+            rest = &rest[written..];
+        }
 
         Ok(())
     }
@@ -702,6 +677,7 @@ mod tests {
     use super::*;
     use crate::element::Source;
     use crate::memory::SharedArena;
+    use std::io::Write;
     use std::thread;
 
     #[test]
@@ -718,13 +694,6 @@ mod tests {
         assert!(!src.connected);
         // Should have a listener bound
         assert!(src.local_addr().is_some());
-    }
-
-    #[test]
-    fn test_tcp_sink_creation() {
-        let sink = TcpSink::connect("127.0.0.1:0").unwrap();
-        assert!(sink.name.contains("tcpsink"));
-        assert!(!sink.connected);
     }
 
     #[test]
@@ -771,15 +740,37 @@ mod tests {
     }
 
     #[test]
-    fn test_tcp_sink_roundtrip() {
-        use crate::element::Sink;
-        use std::io::Read;
-        use std::sync::OnceLock;
+    fn test_tcp_sink_creation() {
+        let sink = AsyncTcpSink::connect("127.0.0.1:0").unwrap();
+        assert!(sink.name.contains("tcpsink"));
+        assert!(!sink.connected);
+    }
 
-        fn test_arena() -> &'static SharedArena {
-            static ARENA: OnceLock<SharedArena> = OnceLock::new();
-            ARENA.get_or_init(|| SharedArena::new(1024, 16).unwrap())
-        }
+    /// `listen` binds at once and needs no runtime, as the removed sync
+    /// `TcpSink::listen` did; `AsyncTcpSink::listen` was an `async fn` that
+    /// bound with tokio (#764).
+    #[test]
+    fn a_listening_tcp_sink_binds_outside_a_runtime() {
+        let sink = AsyncTcpSink::listen("127.0.0.1:0").unwrap();
+        let addr = sink.local_addr().expect("bound");
+        assert_ne!(addr.port(), 0);
+        assert!(sink.peer_addr().is_none());
+        // Bound for real: the port is taken.
+        assert!(AsyncTcpSink::listen(addr).is_err());
+    }
+
+    fn sink_buffer(arena: &SharedArena, data: &[u8]) -> Buffer {
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..data.len()].copy_from_slice(data);
+        Buffer::new(
+            MemoryHandle::with_len(slot, data.len()),
+            Metadata::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_tcp_sink_roundtrip() {
+        use crate::element::AsyncSink;
 
         // Create a server that will receive data
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -794,13 +785,12 @@ mod tests {
         });
 
         // Create sink and send data
-        let mut sink = TcpSink::connect(addr).unwrap();
-        let mut slot = test_arena().acquire().unwrap();
-        slot.data_mut()[..11].copy_from_slice(b"hello world");
-        let handle_mem = crate::buffer::MemoryHandle::with_len(slot, 11);
-        let buffer = Buffer::new(handle_mem, Metadata::default());
-        let ctx = ConsumeContext::new(&buffer);
-        sink.consume(&ctx).unwrap();
+        let arena = SharedArena::new(1024, 4).unwrap();
+        let mut sink = AsyncTcpSink::connect(addr).unwrap();
+        let buffer = sink_buffer(&arena, b"hello world");
+        sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
+        assert_eq!(sink.peer_addr(), Some(addr));
+        assert_eq!(sink.bytes_written(), 11);
 
         // Close connection
         drop(sink);
@@ -808,6 +798,123 @@ mod tests {
         // Verify received data
         let received = handle.join().unwrap();
         assert_eq!(received, b"hello world");
+    }
+
+    /// Server mode: bound by std at `listen`, accepted through tokio at the
+    /// first buffer.
+    #[tokio::test]
+    async fn a_listening_tcp_sink_writes_to_the_client_it_accepts() {
+        let mut sink = AsyncTcpSink::listen("127.0.0.1:0").unwrap();
+        let addr = sink.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).unwrap();
+            (buf, stream.local_addr().unwrap())
+        });
+
+        let arena = SharedArena::new(1024, 4).unwrap();
+        sink.write(&sink_buffer(&arena, b"served")).await.unwrap();
+        assert_eq!(sink.local_addr(), Some(addr));
+        let peer = sink.peer_addr().expect("connected");
+        drop(sink);
+
+        let (received, client_addr) = client.join().unwrap();
+        assert_eq!(received, b"served");
+        assert_eq!(peer, client_addr);
+    }
+
+    /// A peer that takes nothing ends the run once the write timeout has
+    /// passed with nothing written, and the error says so (#764: the
+    /// timeout of the removed sync `TcpSink`, which `AsyncTcpSink` lacked).
+    #[tokio::test]
+    async fn a_write_timeout_ends_the_run_when_the_peer_takes_nothing() {
+        use crate::element::AsyncSink;
+
+        // Connected (the listener queues it) and never read: the socket
+        // buffers fill, then a write takes nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sink = AsyncTcpSink::connect(listener.local_addr().unwrap())
+            .unwrap()
+            .with_write_timeout(Duration::from_millis(200));
+        let arena = SharedArena::new(256 * 1024, 2).unwrap();
+        let buffer = sink_buffer(&arena, &vec![0x5a; 256 * 1024]);
+
+        let started = std::time::Instant::now();
+        let err = loop {
+            match sink.consume(&ConsumeContext::new(&buffer)).await {
+                Ok(()) => assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "the peer took everything"
+                ),
+                Err(e) => break e,
+            }
+        };
+        match err {
+            Error::Io(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+                assert!(
+                    e.to_string().contains("the peer took nothing for 200ms"),
+                    "{e}"
+                );
+            }
+            other => panic!("expected the write timeout, got {other:?}"),
+        }
+        assert!(sink.bytes_written() > 0);
+    }
+
+    /// The write timeout is the time the peer took nothing, not the time one
+    /// buffer takes: a slow peer that keeps reading is not cut off, though
+    /// the buffer takes far longer than the timeout to go out.
+    #[tokio::test]
+    async fn a_write_timeout_spares_a_slow_peer_that_keeps_reading() {
+        use crate::element::AsyncSink;
+        const LEN: usize = 32 << 20;
+        const CHUNK: usize = 512 * 1024;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // A small fixed receive buffer (the accepted socket inherits it), so
+        // the kernel cannot hold the whole buffer for the reader.
+        rustix::net::sockopt::set_socket_recv_buffer_size(&listener, 64 * 1024).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Takes half a MiB, then nothing for 25 ms, until the end.
+        let reader = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut chunk = vec![0u8; CHUNK];
+            let mut total = 0;
+            loop {
+                thread::sleep(Duration::from_millis(25));
+                let mut filled = 0;
+                while filled < CHUNK {
+                    match stream.read(&mut chunk[filled..]).unwrap() {
+                        0 => return total + filled,
+                        n => filled += n,
+                    }
+                }
+                total += filled;
+            }
+        });
+
+        let arena = SharedArena::new(LEN, 1).unwrap();
+        let buffer = Buffer::new(
+            MemoryHandle::with_len(arena.acquire().unwrap(), LEN),
+            Metadata::default(),
+        );
+        let mut sink = AsyncTcpSink::connect(addr)
+            .unwrap()
+            .with_write_timeout(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
+        let took = started.elapsed();
+        drop(sink);
+
+        assert_eq!(reader.join().unwrap(), LEN);
+        // What makes the test mean something: the buffer outlasted the
+        // timeout many times over.
+        assert!(
+            took > Duration::from_millis(600),
+            "the buffer went out in {took:?}"
+        );
     }
 
     #[test]

@@ -4,14 +4,14 @@
 //! One pipeline sends, another receives.
 //!
 //! ```text
-//! Pipeline 1: [Source] → [TcpSink]
+//! Pipeline 1: [Source] → [AsyncTcpSink]
 //! Pipeline 2: [TcpSrc] → [Sink]
 //! ```
 //!
 //! Run: `cargo run --example 08_tcp`
 
 use parallax::element::{ConsumeContext, ProduceContext, ProduceResult, Sink, Source};
-use parallax::elements::{TcpSink, TcpSrc};
+use parallax::elements::{AsyncTcpSink, TcpSrc};
 use parallax::error::Result;
 use parallax::memory::SharedArena;
 use parallax::pipeline::Pipeline;
@@ -66,7 +66,7 @@ async fn main() -> Result<()> {
     let arena = SharedArena::new(256, 8)?;
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source_with_arena("src", MessageSource { count: 0, max: 3 }, arena);
-    let sink = pipeline.add_sink("tcpsink", TcpSink::connect(addr)?);
+    let sink = pipeline.add_async_sink("tcpsink", AsyncTcpSink::connect(addr)?);
     pipeline.link(src, sink)?;
 
     println!("[Sender] Starting...");

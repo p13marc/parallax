@@ -1,6 +1,6 @@
 //! Network transport elements.
 //!
-//! - [`TcpSrc`], [`TcpSink`]: TCP socket I/O
+//! - [`TcpSrc`], [`AsyncTcpSrc`], [`AsyncTcpSink`]: TCP socket I/O
 //! - [`UdpSrc`], [`UdpSink`]: UDP datagram I/O
 //! - [`UnixSrc`], [`UnixSink`]: Unix domain socket I/O
 //! - [`UdpMulticastSrc`], [`UdpMulticastSink`]: UDP multicast
@@ -39,7 +39,7 @@ mod zenoh;
 pub mod zenoh_wire;
 
 // TCP
-pub use tcp::{AsyncTcpSink, AsyncTcpSrc, TcpMode, TcpSink, TcpSrc};
+pub use tcp::{AsyncTcpSink, AsyncTcpSrc, TcpMode, TcpSrc};
 
 // UDP
 pub use udp::{AsyncUdpSink, AsyncUdpSrc, UdpSink, UdpSrc};
