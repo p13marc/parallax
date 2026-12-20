@@ -90,6 +90,8 @@ pub use parallax_core::subtitle;
 #[cfg(feature = "http-server")]
 pub mod server;
 pub mod temporal;
+#[cfg(test)]
+mod test_support;
 pub mod typed;
 pub mod video;
 pub mod wire;

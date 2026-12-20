@@ -953,8 +953,14 @@ mod tests {
         assert_eq!(got, 77);
     }
 
+    /// Both threads wait with a [`Backoff`](crate::test_support::Backoff),
+    /// not a bare spin: on one core a bare spin made every handover wait for
+    /// a timeslice to end, and the run took seven seconds where a core each
+    /// takes a hundredth of one (#734).
     #[test]
     fn two_thread_stress() {
+        use crate::test_support::Backoff;
+
         const N: u64 = 10_000;
         let sink = std::sync::Arc::new(IpcChannel::create(16).unwrap());
         let src = std::sync::Arc::new(attach(&sink));
@@ -965,7 +971,9 @@ mod tests {
                 let mut in_flight = 0u64;
                 let mut next = 0u64;
                 let mut acked = 0u64;
+                let mut backoff = Backoff::new();
                 while acked < N {
+                    let before = (next, acked);
                     while next < N && in_flight < 16 {
                         assert!(
                             sink.try_push_desc(desc(next)),
@@ -979,7 +987,11 @@ mod tests {
                         acked += 1;
                         in_flight -= 1;
                     }
-                    std::hint::spin_loop();
+                    if (next, acked) == before {
+                        backoff.snooze();
+                    } else {
+                        backoff.reset();
+                    }
                 }
             })
         };
@@ -987,6 +999,7 @@ mod tests {
             let src = src.clone();
             std::thread::spawn(move || {
                 let mut expected = 0u64;
+                let mut backoff = Backoff::new();
                 while expected < N {
                     if let Some(d) = src.try_pop_desc() {
                         assert_eq!(d.seq, expected, "descriptors are FIFO");
@@ -994,8 +1007,9 @@ mod tests {
                         assert_eq!(slot.slot_index, expected as u32);
                         src.try_push_ack(d.seq).unwrap();
                         expected += 1;
+                        backoff.reset();
                     } else {
-                        std::hint::spin_loop();
+                        backoff.snooze();
                     }
                 }
             })

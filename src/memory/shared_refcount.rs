@@ -1863,73 +1863,130 @@ mod tests {
     /// producer quick enough to write in between had its index erased: the
     /// release was lost, and the ring stopped draining once `head` came
     /// round to the erased entry. Producers here keep the ring full while one
-    /// consumer drains it. Every index must come out once, and the ring
-    /// must not jam.
+    /// consumer drains it, each on a core of its own when the machine has
+    /// them, so that a producer is writing while the consumer moves `head`.
     #[test]
     fn a_full_ring_loses_nothing_while_it_drains() {
+        drain_a_full_ring(None);
+    }
+
+    /// The same drain with all four threads on one core, which is what a
+    /// small or loaded runner gives it (#734). There no handover comes within
+    /// a spin: the thread waiting has the core, and the one it waits for is
+    /// not running. The waits used to be bare spins, so each handover waited
+    /// for a timeslice to end, and the drain reported a jam at its deadline
+    /// that was not there. They back off now: a spin, then a yield. This
+    /// guards the waits, not #543: on one core a producer seldom runs
+    /// between the consumer's two stores, so the test above needs its cores.
+    /// And it guards them narrowly: a bare spin holds the core for the
+    /// kernel's base slice, which is shorter on a machine with fewer CPUs.
+    /// On 8 CPUs the bare spins got 97% of the indices out by the deadline,
+    /// so on a small machine they may well finish in time.
+    #[test]
+    fn a_full_ring_drains_with_its_threads_on_one_core() {
+        drain_a_full_ring(Some(crate::test_support::current_cpu()));
+    }
+
+    /// Three producers keep a ring full while one consumer drains it, every
+    /// thread pinned to `cpu` when one is given. Every index must come out
+    /// once, and the ring must not jam: all of them out within the deadline.
+    /// A side that finds the ring full or empty waits with a [`Backoff`],
+    /// which spins as tightly as a bare spin while its budget lasts: with
+    /// a core each, a producer still writes while the consumer moves `head`.
+    ///
+    /// [`Backoff`]: crate::test_support::Backoff
+    fn drain_a_full_ring(cpu: Option<usize>) {
+        use crate::test_support::{Backoff, pin_this_thread_to};
         use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
 
         const PRODUCERS: u32 = 3;
         const EACH: u32 = 400_000;
+        const TOTAL: u32 = PRODUCERS * EACH;
         let queue = Arc::new(ReleaseQueue {
             head: AtomicU32::new(0),
             tail: AtomicU32::new(0),
             _pad: [0; 56],
             slots: std::array::from_fn(|_| AtomicU32::new(QUEUE_EMPTY)),
         });
-        // Raised when the consumer stops, so a failing run does not leave
-        // the producers spinning on a full ring for the rest of the suite.
-        // A guard raises it, so every panic does: the deadline, an index
-        // that comes out twice, an index out of range (#625).
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        // Raised when the consumer stops, so that a failing run does not
+        // leave the producers spinning on a full ring, and the joins below
+        // waiting for them for good. A guard raises it, so every panic does:
+        // the deadline, an index that comes out twice, an index out of range
+        // (#625), and a thread that fails to spawn. It is made here, before
+        // any thread, and the consumer takes it.
+        let stop = Arc::new(AtomicBool::new(false));
+        struct StopOnDrop(Arc<AtomicBool>);
         impl Drop for StopOnDrop {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Relaxed);
             }
         }
-        let _stop_producers = StopOnDrop(Arc::clone(&stop));
+        let stop_producers = StopOnDrop(Arc::clone(&stop));
         let producers: Vec<_> = (0..PRODUCERS)
             .map(|p| {
                 let queue = Arc::clone(&queue);
                 let stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
+                    if let Some(cpu) = cpu {
+                        pin_this_thread_to(cpu);
+                    }
                     for i in 0..EACH {
+                        let mut backoff = Backoff::new();
                         while !queue.try_push(p * EACH + i) {
                             if stop.load(Ordering::Relaxed) {
                                 return;
                             }
-                            std::hint::spin_loop();
+                            backoff.snooze();
                         }
                     }
                 })
             })
             .collect();
 
-        let mut seen = vec![false; (PRODUCERS * EACH) as usize];
-        let mut got = 0u32;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while got < PRODUCERS * EACH {
-            match queue.try_pop() {
-                Some(index) => {
-                    assert!(!seen[index as usize], "index {index} came out twice");
-                    seen[index as usize] = true;
-                    got += 1;
+        // The consumer has a thread of its own too, so that pinning never
+        // pins the thread the test harness runs this test on.
+        let consumer = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                let _stop_producers = stop_producers;
+                if let Some(cpu) = cpu {
+                    pin_this_thread_to(cpu);
                 }
-                None => {
-                    if std::time::Instant::now() >= deadline {
-                        panic!(
-                            "the ring jammed with {got} of {} out ({} queued)",
-                            PRODUCERS * EACH,
-                            queue.len()
-                        );
+                let mut seen = vec![false; TOTAL as usize];
+                let mut got = 0u32;
+                let mut backoff = Backoff::new();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while got < TOTAL {
+                    match queue.try_pop() {
+                        Some(index) => {
+                            assert!(!seen[index as usize], "index {index} came out twice");
+                            seen[index as usize] = true;
+                            got += 1;
+                            backoff.reset();
+                        }
+                        None => {
+                            if Instant::now() >= deadline {
+                                panic!(
+                                    "the ring jammed with {got} of {TOTAL} out ({} queued)",
+                                    queue.len()
+                                );
+                            }
+                            backoff.snooze();
+                        }
                     }
-                    std::hint::spin_loop();
                 }
+            })
+        };
+        let drained = consumer.join();
+        for producer in producers {
+            if let Err(panic) = producer.join() {
+                std::panic::resume_unwind(panic);
             }
         }
-        for p in producers {
-            p.join().unwrap();
+        if let Err(panic) = drained {
+            std::panic::resume_unwind(panic);
         }
         assert!(queue.is_empty());
     }

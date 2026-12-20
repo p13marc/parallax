@@ -305,6 +305,7 @@ impl Default for WaterMarks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::wait_until;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -346,25 +347,6 @@ mod tests {
         state.record_drop();
         state.record_drop();
         assert_eq!(state.frames_dropped(), 2);
-    }
-
-    /// Wait until `ready` holds: spin for a while, then yield. When two
-    /// threads that wait on each other with a bare spin share a core, each
-    /// handover waits for the spinner's timeslice to end: 20 000 rounds of
-    /// `busy_is_seen_with_its_event_counted` took over three minutes on one
-    /// core (#634). With a core each, the handover comes within the spins
-    /// and the wait stays as tight as a bare spin.
-    fn wait_until(ready: impl Fn() -> bool) {
-        const SPINS: u32 = 1 << 10;
-        let mut spins = 0;
-        while !ready() {
-            if spins < SPINS {
-                spins += 1;
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
     }
 
     /// Whoever sees `Busy` sees its event counted (#632). The signal was
