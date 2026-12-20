@@ -847,6 +847,8 @@ fn scan_trak<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn a_chpl_is_its_chapters_in_order() {
@@ -884,8 +886,6 @@ mod tests {
         }
         assert!(parse_chpl(&[]).is_empty());
     }
-    use super::*;
-    use std::io::Cursor;
 
     /// A large box ahead of the `trex` boxes does not hide them (#616): only
     /// the `trex` boxes count against the cap, the rest are stepped over.

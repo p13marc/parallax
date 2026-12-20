@@ -377,6 +377,19 @@ and its range follows the start when it moves back.
   with every packet that may leave, not one `Option<Buffer>` that left a
   backlog behind.
 
+### Fixed: an fMP4 sample over its `mdat`'s header is refused, and the staging budgets count the payload (#723)
+
+`FMp4Demux` resolved a fragment's sample offsets against the whole `mdat`
+box, header included. A sample whose data offset pointed into the 8-byte
+header (16 with a 64-bit size) was staged with header bytes (the box's
+size and type) at its front, and an AV1 or AAC track passed them to the
+decoder as they were. The per-fragment budgets (#548) were also 8 or 16
+bytes larger than the data the `mdat` holds. Only the payload is read
+now: such a sample is refused as lying outside its fragment's data and
+counted in `FMp4DemuxStats::bad_samples`, and both budgets are the
+payload's size. Real fragments, whose samples lie in the payload, are
+unaffected.
+
 ### Fixed: an RTSP session's timestamps no longer jump to Unix time at the first Sender Report (#564)
 
 `RtspSrc` mapped RTP time relative to the session's origin until a Sender

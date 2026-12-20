@@ -487,9 +487,10 @@ pub struct FMp4DemuxStats {
     /// Samples emitted on the audio pad.
     pub audio_samples: u64,
     /// Samples a fragment listed that could not be emitted: outside its
-    /// `mdat`, empty, past what the `mdat` holds once the samples before
-    /// them are counted, not what its track's configuration says it is, or
-    /// in a fragment that was dropped.
+    /// `mdat`'s payload (the box's header is no sample's data), empty, past
+    /// what the payload holds once the samples before them are counted, not
+    /// what its track's configuration says it is, or in a fragment that was
+    /// dropped.
     pub bad_samples: u64,
     /// Fragments dropped whole: they arrived while 64 MiB was already staged
     /// and waiting for room downstream.
@@ -792,7 +793,11 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
             },
             b"mdat" => {
                 let samples = self.fragment.take().unwrap_or_default();
-                self.stage(&samples, start, boxed);
+                // The payload alone: the header is no sample's data, and
+                // what a fragment may stage is what the payload holds
+                // (#723). `box_head` saw to it that the box holds its header.
+                let payload_start = start + head.header as u64;
+                self.stage(&samples, payload_start, &boxed[head.header..]);
                 self.spare = samples;
                 self.stats.fragments += 1;
             }
@@ -803,8 +808,11 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
     }
 
     /// Copy a fragment's samples out of its `mdat`, interleaved by decode
-    /// time across its tracks.
-    fn stage(&mut self, samples: &[SampleRef], mdat_start: u64, mdat: &[u8]) {
+    /// time across its tracks. `payload` is the box's payload, its header
+    /// left out, and `payload_start` is where it begins in the stream: a
+    /// sample that reaches outside it, into the header or past the end, is
+    /// refused.
+    fn stage(&mut self, samples: &[SampleRef], payload_start: u64, payload: &[u8]) {
         if self.staging.len() >= self.max_staged {
             self.stats.bad_samples += samples.len() as u64;
             self.stats.dropped_fragments += 1;
@@ -861,19 +869,20 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
         timed.sort_unstable_by_key(|&(decode, listed, ..)| (decode, listed));
 
         // What one fragment may stage (#548). Its samples together hold at
-        // most its `mdat`: a run may list half a million samples, and each
-        // may name the whole `mdat` again, so without this one fragment off
-        // the network staged its `mdat` once per sample. Samples that do
-        // not overlap can never add up to more, so a real fragment never
-        // meets the limit. The bytes are counted as they lie in the `mdat`:
-        // Annex-B start codes make a sample with one- or two-byte NAL lengths
-        // larger once staged (2.5 times at most), and charging that would
-        // refuse the end of a real fragment. Samples may overlap within the
-        // budget; overlap itself is not looked for. The parameter sets put
-        // in front of entry points may add as much again: a stream of tiny
-        // keyframes is legal, a copy of the sets per byte of `mdat` is not.
-        let mut data_left = mdat.len();
-        let mut sets_left = mdat.len();
+        // most its `mdat`'s payload, the box's header not counted (#723): a
+        // run may list half a million samples, and each may name the whole
+        // `mdat` again, so without this one fragment off the network staged
+        // its `mdat` once per sample. Samples that do not overlap can never
+        // add up to more, so a real fragment never meets the limit. The
+        // bytes are counted as they lie in the `mdat`: Annex-B start codes
+        // make a sample with one- or two-byte NAL lengths larger once staged
+        // (2.5 times at most), and charging that would refuse the end of a
+        // real fragment. Samples may overlap within the budget; overlap
+        // itself is not looked for. The parameter sets put in front of entry
+        // points may add as much again: a stream of tiny keyframes is legal,
+        // a copy of the sets per byte of `mdat` is not.
+        let mut data_left = payload.len();
+        let mut sets_left = payload.len();
         // Each track's first entry point in the fragment carries the sets
         // whatever the budget: nothing before it may have (the first
         // fragment, or the first after a seek), and a tiny keyframe with
@@ -892,9 +901,9 @@ impl<S: UnitStore + Default> FMp4Parser<S> {
         for &(_, _, pad, times, timescale, sample) in timed.iter() {
             let data = sample
                 .offset
-                .checked_sub(mdat_start)
+                .checked_sub(payload_start)
                 .and_then(|at| usize::try_from(at).ok())
-                .and_then(|at| mdat.get(at..)?.get(..sample.size as usize));
+                .and_then(|at| payload.get(at..)?.get(..sample.size as usize));
             let Some(data) = data else {
                 refuse(stats, "lies outside its fragment's data");
                 continue;
@@ -1612,9 +1621,9 @@ mod tests {
     }
 
     /// A track's first entry point is exempt from the sets budget's check,
-    /// not from its charge (#648): in a fragment whose `mdat` holds the sets
-    /// once but not twice, the track's second keyframe goes without them.
-    /// The decoder has them from the first, a moment before.
+    /// not from its charge (#648): in a fragment whose `mdat`'s payload holds
+    /// the sets once but not twice, the track's second keyframe goes without
+    /// them. The decoder has them from the first, a moment before.
     #[test]
     fn a_later_keyframe_past_the_sets_budget_goes_without() {
         let mut demux = FMp4Demux::new();
@@ -1625,15 +1634,16 @@ mod tests {
             let config = init.tracks.nal_config(track).unwrap();
             config.params.iter().map(|nal| 4 + nal.len()).sum()
         };
-        // Two keyframes in an mdat that holds the sets once and not twice,
-        // counted as the budget counts it: the whole box, header and all.
-        let size = sets - 5;
+        // Two keyframes a byte smaller than the sets, in an mdat whose
+        // payload holds the sets once and not twice: the budget counts the
+        // payload alone, the box's header left out (#723).
+        let size = sets - 1;
         let mut keyframe = ((size - 4) as u32).to_be_bytes().to_vec();
         keyframe.push(0x65);
         keyframe.resize(size, 0x88);
-        let mdat = boxed(b"mdat", &keyframe.repeat(2));
+        let payload = keyframe.repeat(2);
         assert!(
-            sets <= mdat.len() && mdat.len() < 2 * sets,
+            sets <= payload.len() && payload.len() < 2 * sets,
             "{sets} bytes of sets"
         );
         // tfhd: default duration, size and flags (0: a sync sample).
@@ -1661,7 +1671,7 @@ mod tests {
         };
         let offset = (traf(0).len() + 8) as u32;
         let mut fragment = traf(offset);
-        fragment.extend(mdat);
+        fragment.extend(boxed(b"mdat", &payload));
 
         let out = demux.push_all(&fragment).unwrap();
         assert_eq!(out.len(), 2);
@@ -1671,6 +1681,107 @@ mod tests {
         assert_eq!(second.len(), size, "the IDR alone");
         assert_eq!(&second[..5], &[0, 0, 0, 1, 0x65]);
         assert_eq!(demux.stats().bad_samples, 0);
+    }
+
+    /// A fragment of `track` with one run per `(at, size)`: each places one
+    /// sample of `size` bytes `at` bytes from where its `mdat`'s payload
+    /// begins (negative: in front of it, over the box's header). Then the
+    /// `mdat`, holding `payload` behind an 8-byte header, or a 16-byte one
+    /// if `wide` (a 64-bit size).
+    fn fragment_over(track: u32, runs: &[(i32, u32)], payload: &[u8], wide: bool) -> Vec<u8> {
+        let moof = |payload_at: i32| {
+            // tfhd: a default duration; each run gives its sample's size.
+            let tfhd = [
+                &[0, 0, 0, 0x08][..],
+                &track.to_be_bytes(),
+                &512u32.to_be_bytes(),
+            ];
+            let mut traf = boxed(b"tfhd", &tfhd.concat());
+            let mut tfdt = vec![1, 0, 0, 0];
+            tfdt.extend_from_slice(&0u64.to_be_bytes());
+            traf.extend(boxed(b"tfdt", &tfdt));
+            for &(at, size) in runs {
+                // trun: one sample, a data offset and the sample's size.
+                let trun = [
+                    &[0, 0, 0x02, 0x01][..],
+                    &1u32.to_be_bytes(),
+                    &(payload_at + at).to_be_bytes(),
+                    &size.to_be_bytes(),
+                ];
+                traf.extend(boxed(b"trun", &trun.concat()));
+            }
+            boxed(b"moof", &boxed(b"traf", &traf))
+        };
+        let mdat = if wide {
+            let mut mdat = 1u32.to_be_bytes().to_vec();
+            mdat.extend_from_slice(b"mdat");
+            mdat.extend_from_slice(&(payload.len() as u64 + 16).to_be_bytes());
+            mdat.extend_from_slice(payload);
+            mdat
+        } else {
+            boxed(b"mdat", payload)
+        };
+        // A data offset counts from the moof's first byte, and the payload
+        // begins after the moof and the mdat's header.
+        let header = mdat.len() - payload.len();
+        let mut out = moof((moof(0).len() + header) as i32);
+        out.extend(mdat);
+        out
+    }
+
+    /// A sample's data offset is resolved in its `mdat`'s payload, not in
+    /// the whole box (#723): one that points into the box's header lies
+    /// outside the fragment's data. It used to be staged, with header bytes
+    /// as its first. AV1 is copied as stored, so nothing after the offset
+    /// check refuses it either.
+    #[test]
+    fn a_sample_over_the_mdat_header_lies_outside_its_data() {
+        let mut demux = FMp4Demux::new();
+        feed(&mut demux, &AV1[..1], usize::MAX);
+        let track = demux.init.as_ref().unwrap().video.unwrap();
+        let payload = [0x12; 16];
+
+        for wide in [false, true] {
+            // At the payload: read, and the payload is what it holds.
+            let out = demux
+                .push_all(&fragment_over(track, &[(0, 16)], &payload, wide))
+                .unwrap();
+            assert_eq!(out.len(), 1, "wide {wide}: {:?}", demux.stats());
+            assert_eq!(out[0].1.as_bytes(), payload);
+
+            // Eight bytes in front of it, in the box's header: refused. That
+            // is its size and type, or the 64-bit size of a wide one.
+            let before = demux.stats().bad_samples;
+            let out = demux
+                .push_all(&fragment_over(track, &[(-8, 16)], &payload, wide))
+                .unwrap();
+            let staged: Vec<&[u8]> = out.iter().map(|(_, unit)| unit.as_bytes()).collect();
+            assert!(staged.is_empty(), "wide {wide}: staged {staged:?}");
+            assert_eq!(demux.stats().bad_samples - before, 1, "wide {wide}");
+        }
+    }
+
+    /// What a fragment may stage is what its `mdat`'s payload holds, the
+    /// box's header not counted (#723). Of two samples over a 16-byte
+    /// payload, the first all of it and the second its first half, the
+    /// second is refused. With the header counted there were eight bytes
+    /// left for it, or sixteen behind a wide header.
+    #[test]
+    fn a_fragments_budget_is_its_mdat_payload() {
+        let mut demux = FMp4Demux::new();
+        feed(&mut demux, &AV1[..1], usize::MAX);
+        let track = demux.init.as_ref().unwrap().video.unwrap();
+        let payload: Vec<u8> = (1..=16).collect();
+
+        for wide in [false, true] {
+            let before = demux.stats().bad_samples;
+            let out = demux
+                .push_all(&fragment_over(track, &[(0, 16), (0, 8)], &payload, wide))
+                .unwrap();
+            assert_eq!(out.len(), 1, "wide {wide}: {:?}", demux.stats());
+            assert_eq!(out[0].1.as_bytes(), payload);
+            assert_eq!(demux.stats().bad_samples - before, 1, "wide {wide}");
+        }
     }
 
     /// What waits for room is bounded across fragments (#548, review 1005):
