@@ -8,9 +8,14 @@
 //! | Type | Codec | Notes |
 //! |------|-------|-------|
 //! | Video | H.264/AVC | Most common |
-//! | Video | H.265/HEVC | High efficiency |
 //! | Video | VP9 | WebM compatible |
 //! | Audio | AAC | Most common |
+//!
+//! There is no HEVC (#715). The `mp4` crate writes an HEVC sample entry's
+//! `hvcC` record as one byte, without the parameter sets, so no reader (our
+//! own `Mp4Demux` included) could open the file; [`Mp4FileSink`] and
+//! [`Mp4MuxTransform`] refuse a stream that states H.265. `TsMuxElement`
+//! (feature `mpeg-ts`) writes H.265.
 //!
 //! # Example
 //!
@@ -49,8 +54,8 @@ use crate::error::{Error, Result};
 use parallax_media::reorder::{MAX_REORDER_DEPTH, ReorderClock};
 
 use mp4::{
-    AacConfig, AudioObjectType, AvcConfig, ChannelConfig, HevcConfig, MediaConfig, Mp4Config,
-    Mp4Sample, Mp4Writer, SampleFreqIndex, TrackConfig, Vp9Config,
+    AacConfig, AudioObjectType, AvcConfig, ChannelConfig, MediaConfig, Mp4Config, Mp4Sample,
+    Mp4Writer, SampleFreqIndex, TrackConfig, Vp9Config,
 };
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -113,21 +118,6 @@ impl Mp4MuxConfig {
         Self::default()
     }
 
-    /// Create a configuration optimized for H.265/HEVC video.
-    pub fn hevc() -> Self {
-        Self {
-            major_brand: "isom".to_string(),
-            minor_version: 512,
-            compatible_brands: vec![
-                "isom".to_string(),
-                "iso2".to_string(),
-                "hev1".to_string(),
-                "mp41".to_string(),
-            ],
-            timescale: VIDEO_TIMESCALE,
-        }
-    }
-
     /// Create a configuration optimized for VP9 video.
     pub fn vp9() -> Self {
         Self {
@@ -155,6 +145,10 @@ pub struct Mp4VideoTrackConfig {
 }
 
 /// Video codec configuration.
+///
+/// There is no HEVC (#715): the `mp4` crate writes its `hvcC` record as
+/// one byte, without the parameter sets, and no reader can open such a
+/// file.
 #[derive(Debug, Clone)]
 pub enum VideoCodecConfig {
     /// H.264/AVC configuration.
@@ -165,9 +159,6 @@ pub enum VideoCodecConfig {
         /// Picture Parameter Set, likewise (`0x68` first).
         pps: Vec<u8>,
     },
-    /// H.265/HEVC configuration.
-    /// Note: mp4 crate v0.14 only stores dimensions, not VPS/SPS/PPS.
-    H265,
     /// VP9 configuration.
     /// Note: mp4 crate v0.14 only stores dimensions.
     Vp9,
@@ -197,22 +188,6 @@ impl Mp4VideoTrackConfig {
                 sps: sps.to_vec(),
                 pps: pps.to_vec(),
             },
-        }
-    }
-
-    /// Create H.265/HEVC video track configuration.
-    ///
-    /// # Arguments
-    ///
-    /// * `width` - Video width in pixels.
-    /// * `height` - Video height in pixels.
-    ///
-    /// Note: The mp4 crate v0.14 does not store VPS/SPS/PPS for HEVC.
-    pub fn hevc(width: u16, height: u16) -> Self {
-        Self {
-            width,
-            height,
-            codec: VideoCodecConfig::H265,
         }
     }
 
@@ -251,7 +226,9 @@ pub struct Mp4AudioTrackConfig {
 pub enum AudioCodecConfig {
     /// AAC configuration.
     Aac {
-        /// AAC profile (1 = AAC-LC, 2 = HE-AAC, etc.).
+        /// The MPEG-4 audio object type: 1 = AAC Main, 2 = AAC-LC,
+        /// 3 = SSR, 4 = LTP, 5 = HE-AAC (SBR). Any other value is written
+        /// as AAC-LC.
         profile: u8,
     },
 }
@@ -261,8 +238,9 @@ impl Mp4AudioTrackConfig {
     ///
     /// # Arguments
     ///
-    /// * `sample_rate` - Sample rate in Hz (e.g., 44100, 48000).
-    /// * `channels` - Number of channels (1 = mono, 2 = stereo).
+    /// * `sample_rate` - Sample rate in Hz: one of the 13 rates AAC has an
+    ///   index for (see [`Mp4Mux::add_audio_track`]).
+    /// * `channels` - Number of channels: 1 to 6, or 8 (7.1).
     pub fn aac(sample_rate: u32, channels: u8) -> Self {
         Self {
             sample_rate,
@@ -273,7 +251,8 @@ impl Mp4AudioTrackConfig {
         }
     }
 
-    /// Create AAC audio track configuration with custom profile.
+    /// Create AAC audio track configuration with custom profile: the
+    /// audio object type, as [`AudioCodecConfig::Aac`] says.
     pub fn aac_with_profile(sample_rate: u32, channels: u8, profile: u8) -> Self {
         Self {
             sample_rate,
@@ -752,10 +731,6 @@ impl<W: Write + Seek> Mp4Mux<W> {
                     pic_param_set: pps,
                 })
             }
-            VideoCodecConfig::H265 => MediaConfig::HevcConfig(HevcConfig {
-                width: config.width,
-                height: config.height,
-            }),
             VideoCodecConfig::Vp9 => MediaConfig::Vp9Config(Vp9Config {
                 width: config.width,
                 height: config.height,
@@ -769,14 +744,28 @@ impl<W: Write + Seek> Mp4Mux<W> {
     /// Add an audio track to the MP4 file, counted at its sample rate.
     ///
     /// Returns the track ID (1-based).
+    ///
+    /// # Errors
+    ///
+    /// An AAC track's `esds` states its rate and channels by code, so a
+    /// rate or a channel count with no code is refused (#719), and nothing
+    /// of the track is added. The rates are 96 000, 88 200, 64 000,
+    /// 48 000, 44 100, 32 000, 24 000, 22 050, 16 000, 12 000, 11 025,
+    /// 8 000 and 7 350 Hz; the channel counts 1 to 6, and 8 (7.1). A layout
+    /// only a program config element states (configuration 0) cannot be
+    /// written. The track used to be written as 44.1 kHz or stereo, while
+    /// its timescale counted at the rate given.
     pub fn add_audio_track(&mut self, config: Mp4AudioTrackConfig) -> Result<u32> {
+        if config.sample_rate == 0 {
+            return Err(Error::Config("mp4mux: an audio track at 0 Hz".into()));
+        }
         let frame = match config.codec {
             AudioCodecConfig::Aac { .. } => AAC_FRAME,
         };
         let media_config = match config.codec {
             AudioCodecConfig::Aac { profile } => {
-                let freq_index = Self::sample_rate_to_index(config.sample_rate);
-                let chan_conf = Self::channels_to_config(config.channels);
+                let freq_index = Self::sample_rate_to_index(config.sample_rate)?;
+                let chan_conf = Self::channels_to_config(config.channels)?;
                 let audio_profile = Self::profile_to_audio_object_type(profile);
 
                 MediaConfig::AacConfig(AacConfig {
@@ -787,9 +776,6 @@ impl<W: Write + Seek> Mp4Mux<W> {
                 })
             }
         };
-        if config.sample_rate == 0 {
-            return Err(Error::Config("mp4mux: an audio track at 0 Hz".into()));
-        }
         self.add_track(media_config, config.sample_rate, false, frame)
     }
 
@@ -828,9 +814,10 @@ impl<W: Write + Seek> Mp4Mux<W> {
         Ok(self.tracks.len() as u32)
     }
 
-    /// Convert sample rate to AAC frequency index.
-    fn sample_rate_to_index(sample_rate: u32) -> SampleFreqIndex {
-        match sample_rate {
+    /// The AAC sampling-frequency index of `sample_rate`; an error for a
+    /// rate that has none.
+    fn sample_rate_to_index(sample_rate: u32) -> Result<SampleFreqIndex> {
+        Ok(match sample_rate {
             96000 => SampleFreqIndex::Freq96000,
             88200 => SampleFreqIndex::Freq88200,
             64000 => SampleFreqIndex::Freq64000,
@@ -844,22 +831,32 @@ impl<W: Write + Seek> Mp4Mux<W> {
             11025 => SampleFreqIndex::Freq11025,
             8000 => SampleFreqIndex::Freq8000,
             7350 => SampleFreqIndex::Freq7350,
-            _ => SampleFreqIndex::Freq44100, // Default to 44100 Hz
-        }
+            _ => {
+                return Err(Error::Config(format!(
+                    "mp4mux: AAC has no sampling-frequency index for {sample_rate} Hz"
+                )));
+            }
+        })
     }
 
-    /// Convert channel count to ChannelConfig.
-    fn channels_to_config(channels: u8) -> ChannelConfig {
-        match channels {
+    /// The AAC channel configuration of `channels`; an error for a count
+    /// that has none.
+    fn channels_to_config(channels: u8) -> Result<ChannelConfig> {
+        Ok(match channels {
             1 => ChannelConfig::Mono,
             2 => ChannelConfig::Stereo,
             3 => ChannelConfig::Three,
             4 => ChannelConfig::Four,
             5 => ChannelConfig::Five,
             6 => ChannelConfig::FiveOne,
+            // Configuration 7 is 7.1: eight channels.
             8 => ChannelConfig::SevenOne,
-            _ => ChannelConfig::Stereo, // Default to stereo
-        }
+            _ => {
+                return Err(Error::Config(format!(
+                    "mp4mux: AAC has no channel configuration for {channels} channels"
+                )));
+            }
+        })
     }
 
     /// Convert profile number to AudioObjectType.
@@ -1115,7 +1112,7 @@ impl<W: Write + Seek> Mp4Mux<W> {
         track.fallback_duration
     }
 
-    /// Write an H.264 or HEVC access unit given in Annex-B form: each start
+    /// Write an H.264 access unit given in Annex-B form: each start
     /// code becomes the 4-byte length MP4 stores, as
     /// [`annex_b_to_avcc`](crate::codec::annexb::annex_b_to_avcc) would make
     /// it, without the sample existing anywhere but on its way to the file.
@@ -1220,6 +1217,7 @@ impl<W: Write + Seek> std::fmt::Debug for Mp4Mux<W> {
 // ============================================================================
 
 use crate::element::{ConsumeContext, Sink};
+use crate::format::{MediaFormat, VideoCodec};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -1252,6 +1250,11 @@ impl<W: Write + Seek> H264Track<W> {
 
     /// Write `buffer`, an Annex-B access unit. `open` makes what the file
     /// is written to, once there is a keyframe to begin it with.
+    ///
+    /// A buffer whose `Metadata::format` states another video codec is
+    /// refused: caps of any (an MPEG-TS demuxer's) let such a stream
+    /// through, and it was dropped buffer by buffer while the track waited
+    /// for an H.264 SPS that never came (#715).
     fn take(
         &mut self,
         buffer: &Buffer,
@@ -1261,6 +1264,21 @@ impl<W: Write + Seek> H264Track<W> {
     ) -> Result<()> {
         let data = buffer.as_bytes();
         let meta = buffer.metadata();
+        match meta.format {
+            Some(MediaFormat::Video(VideoCodec::H265)) => {
+                return Err(Error::Element(format!(
+                    "{what}: H.265 cannot be written to MP4: the writer cannot write an \
+                     hvcC record (the `mp4` crate writes one byte, without the parameter \
+                     sets), so no reader could open the file (#715). TsMuxElement writes H.265"
+                )));
+            }
+            Some(MediaFormat::Video(codec)) if codec != VideoCodec::H264 => {
+                return Err(Error::Element(format!(
+                    "{what}: the stream is {codec:?}, and this element writes H.264 only"
+                )));
+            }
+            _ => {}
+        }
         let keyframe = meta.is_keyframe() || crate::codec::annexb::has_idr(data);
         if self.muxer.is_none() {
             if !keyframe {
@@ -1447,9 +1465,7 @@ impl Mp4FileSink {
 impl Sink for Mp4FileSink {
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
         // Accept H.264 encoded video
-        use crate::format::{
-            ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoCodec,
-        };
+        use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps};
 
         ElementMediaCaps::new(vec![FormatMemoryCap::new(
             FormatCaps::Video(VideoCodec::H264),
@@ -1613,9 +1629,7 @@ impl Transform for Mp4MuxTransform {
 
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
         // Accept H.264 encoded video
-        use crate::format::{
-            ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoCodec,
-        };
+        use crate::format::{ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps};
 
         ElementMediaCaps::new(vec![FormatMemoryCap::new(
             FormatCaps::Video(VideoCodec::H264),
@@ -1764,22 +1778,6 @@ mod tests {
         let (direct, converted) = (write(true), write(false));
         assert!(direct.len() > 40 * 3);
         assert_eq!(direct, converted);
-    }
-
-    #[test]
-    fn test_sample_rate_to_index() {
-        assert_eq!(
-            Mp4Mux::<Cursor<Vec<u8>>>::sample_rate_to_index(44100),
-            SampleFreqIndex::Freq44100
-        );
-        assert_eq!(
-            Mp4Mux::<Cursor<Vec<u8>>>::sample_rate_to_index(48000),
-            SampleFreqIndex::Freq48000
-        );
-        assert_eq!(
-            Mp4Mux::<Cursor<Vec<u8>>>::sample_rate_to_index(96000),
-            SampleFreqIndex::Freq96000
-        );
     }
 
     #[test]
@@ -2444,5 +2442,150 @@ mod tests {
         };
         assert_eq!(header(90_000), (44 * 1024, 44 * 2089, 44 * 2089));
         assert_eq!(header(4_410_000), (44 * 1024, 44 * 102_400, 44 * 102_400));
+    }
+
+    /// The HEVC keyframe of `tests/fixtures/codec/hevc_key.h265` (VPS,
+    /// SPS, PPS and an IDR picture, Annex-B), stamped H.265 as the
+    /// demuxers and the RTP depayloader stamp it.
+    fn hevc_keyframe() -> Buffer {
+        let data: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codec/hevc_key.h265"
+        ));
+        let arena = SharedArena::new(data.len(), 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..data.len()].copy_from_slice(data);
+        let mut meta = Metadata::from_pts(ClockTime::ZERO).keyframe();
+        meta.dts = ClockTime::ZERO;
+        meta.set_coded_video_dims(crate::format::VideoCodec::H265, 320, 240);
+        Buffer::new(MemoryHandle::with_len(slot, data.len()), meta)
+    }
+
+    /// An H.265 stream is refused by the elements, saying why (#715). The
+    /// `mp4` crate writes HEVC's `hvcC` as one byte, without the parameter
+    /// sets, so no reader (our own `Mp4Demux` included) could open the
+    /// file, and `Mp4Mux` takes no HEVC track. A stream whose caps let it
+    /// through (an MPEG-TS demuxer's are any) was dropped buffer by buffer
+    /// while the elements waited for an H.264 SPS, and nothing was said.
+    /// The refusal comes before the file is created: the sink's path does
+    /// not exist.
+    #[test]
+    fn an_hevc_stream_is_refused() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        let error = mux.transform(hevc_keyframe()).unwrap_err().to_string();
+        assert!(error.contains("H.265") && error.contains("hvcC"), "{error}");
+
+        let mut sink = Mp4FileSink::new("/nonexistent/never.mp4", Mp4FileSinkConfig::new())
+            .expect("the file is made at the first keyframe");
+        let error = sink
+            .consume(&ConsumeContext::new(&hevc_keyframe()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("H.265") && error.contains("hvcC"), "{error}");
+    }
+
+    /// A stream that states a video codec other than H.264 or H.265 is
+    /// refused too (#715), by the second arm: VP9 here. It used to be
+    /// dropped buffer by buffer like the H.265 one, with nothing said.
+    #[test]
+    fn another_video_codec_is_refused() {
+        let vp9 = || {
+            let mut buffer = hevc_keyframe();
+            buffer
+                .metadata_mut()
+                .set_coded_video_dims(crate::format::VideoCodec::Vp9, 320, 240);
+            buffer
+        };
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        let error = mux.transform(vp9()).unwrap_err().to_string();
+        assert!(
+            error.contains("Vp9") && error.contains("H.264 only"),
+            "{error}"
+        );
+
+        let mut sink = Mp4FileSink::new("/nonexistent/never.mp4", Mp4FileSinkConfig::new())
+            .expect("the file is made at the first keyframe");
+        let error = sink
+            .consume(&ConsumeContext::new(&vp9()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Vp9") && error.contains("H.264 only"),
+            "{error}"
+        );
+    }
+
+    /// An AAC rate the `esds` has no sampling-frequency index for is
+    /// refused (#719). It was written as 44.1 kHz in the `esds`, while the
+    /// track's own timescale counted at the rate given, and nothing said
+    /// so. A refused track leaves nothing behind: the next is track 1.
+    #[test]
+    fn an_aac_rate_with_no_frequency_index_is_refused() {
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+        for rate in [50_000, 192_000, 0] {
+            let error = mux
+                .add_audio_track(Mp4AudioTrackConfig::aac(rate, 2))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!(" {rate} Hz")), "{error}");
+        }
+        let track = mux
+            .add_audio_track(Mp4AudioTrackConfig::aac(48_000, 2))
+            .unwrap();
+        assert_eq!(track, 1);
+    }
+
+    /// A channel count the `esds` has no channel configuration for is
+    /// refused (#719): 0 (a layout only a PCE states), 7, and 9 or more.
+    /// They were written as stereo. Eight is 7.1, configuration 7.
+    #[test]
+    fn an_aac_channel_count_with_no_configuration_is_refused() {
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+        for channels in [0, 7, 9, 255] {
+            let error = mux
+                .add_audio_track(Mp4AudioTrackConfig::aac(48_000, channels))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!(" {channels} channels")), "{error}");
+        }
+        let track = mux
+            .add_audio_track(Mp4AudioTrackConfig::aac(48_000, 8))
+            .unwrap();
+        assert_eq!(track, 1);
+    }
+
+    /// Every rate and channel count AAC can state is written as itself in
+    /// the `esds` a reader configures its decoder from (#719).
+    #[test]
+    fn an_aac_track_states_its_rate_and_channels() {
+        let rates = [
+            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+            8_000, 7_350,
+        ];
+        let channels = [
+            (1, ChannelConfig::Mono),
+            (2, ChannelConfig::Stereo),
+            (3, ChannelConfig::Three),
+            (4, ChannelConfig::Four),
+            (5, ChannelConfig::Five),
+            (6, ChannelConfig::FiveOne),
+            (8, ChannelConfig::SevenOne),
+        ];
+        for (n, rate) in rates.into_iter().enumerate() {
+            let (count, layout) = channels[n % channels.len()];
+            let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+            let audio = mux
+                .add_audio_track(Mp4AudioTrackConfig::aac(rate, count))
+                .unwrap();
+            mux.write_audio_sample(audio, &[0x21, 0x10], ClockTime::ZERO, ClockTime::NONE)
+                .unwrap();
+            let bytes = mux.finish().unwrap().into_inner();
+            let reader = mp4::Mp4Reader::read_header(Cursor::new(&bytes), bytes.len() as u64)
+                .expect("a readable MP4");
+            let track = &reader.tracks()[&1];
+            assert_eq!(track.timescale(), rate);
+            assert_eq!(track.sample_freq_index().unwrap().freq(), rate);
+            assert_eq!(track.channel_config().unwrap(), layout, "{count} channels");
+        }
     }
 }

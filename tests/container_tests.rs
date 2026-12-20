@@ -74,13 +74,6 @@ mod mp4_mux_tests {
     }
 
     #[test]
-    fn test_mp4_mux_config_hevc() {
-        let config = Mp4MuxConfig::hevc();
-        assert_eq!(config.major_brand, "isom");
-        assert!(config.compatible_brands.contains(&"hev1".to_string()));
-    }
-
-    #[test]
     fn test_mp4_mux_config_vp9() {
         let config = Mp4MuxConfig::vp9();
         assert_eq!(config.major_brand, "isom");
@@ -104,14 +97,6 @@ mod mp4_mux_tests {
             }
             _ => panic!("Expected H264 codec config"),
         }
-    }
-
-    #[test]
-    fn test_video_track_config_hevc() {
-        let config = Mp4VideoTrackConfig::hevc(3840, 2160);
-        assert_eq!(config.width, 3840);
-        assert_eq!(config.height, 2160);
-        assert!(matches!(config.codec, VideoCodecConfig::H265));
     }
 
     #[test]
@@ -272,7 +257,7 @@ mod mp4_mux_tests {
             .add_video_track(Mp4VideoTrackConfig::h264(1920, 1080, &sps, &pps))
             .expect("Track 1");
         let video2 = mux
-            .add_video_track(Mp4VideoTrackConfig::hevc(1920, 1080))
+            .add_video_track(Mp4VideoTrackConfig::vp9(1920, 1080))
             .expect("Track 2");
         let audio1 = mux
             .add_audio_track(Mp4AudioTrackConfig::aac(48000, 2))

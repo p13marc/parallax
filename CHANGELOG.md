@@ -278,6 +278,27 @@ thousand tracks), and anything else in it is stepped over by its header, so
 a large box cannot hide them. A warning says when track defaults past the
 cap are not read.
 
+### Removed: `Mp4Mux`'s HEVC track, whose files no reader could open; an AAC rate or channel count it cannot state is refused (#715, #719)
+
+**Breaking:** `VideoCodecConfig::H265`, `Mp4VideoTrackConfig::hevc` and
+`Mp4MuxConfig::hevc` are gone. The `mp4` crate writes an HEVC sample
+entry's `hvcC` record as one byte, without the parameter sets, so no
+reader could open the file `Mp4Mux` wrote: our own `Mp4Demux` refused it
+at `new`. It also derived no decode times for an HEVC stream that
+states none (Matroska input), so its first B-frame was refused. `Mp4FileSink`
+and `Mp4MuxTransform`, which write H.264, now refuse a buffer whose
+`Metadata::format` states H.265, or any other video codec, with an error
+that says why. An H.265 stream from an MPEG-TS demuxer, whose caps let
+it through, used to be dropped buffer by buffer with nothing said.
+`TsMuxElement` writes H.265.
+
+`Mp4Mux::add_audio_track` wrote an AAC sample rate outside the 13 that
+AAC has an index for as 44.1 kHz, and a channel count of 0, 7, or 9 and
+more as stereo, while the track's timescale counted at the rate given. A
+player that sets its decoder up from the `esds` played such a file at the
+wrong rate or with the wrong channels. Such a track is now refused with
+an error naming the value, and nothing of it is added.
+
 ### Fixed: a corrupt Opus packet, or a datagram that is not RTP, no longer ends an RTP run (#561)
 
 `RtpOpusDepay` returned an error on a payload it could not read, and so did
