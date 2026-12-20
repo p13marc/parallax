@@ -288,6 +288,75 @@ fn a_matroska_stream_with_b_frames_muxes_to_fragmented_mp4() {
     assert!(decode.windows(2).all(|w| w[0] <= w[1]), "{decode:?}");
 }
 
+/// A Matroska stream with B-frames, muxed to fragmented MP4, read back and
+/// muxed again to a whole MP4 (#780, #716): every frame keeps its own PTS.
+/// `FMp4Mux` derives the decode times and shifts the track with an edit
+/// list, so `FMp4Demux` reads the lead-in's decode times before zero,
+/// clamped to it; `Mp4Mux` rebuilds them.
+#[cfg(feature = "mkv-demux")]
+#[test]
+fn a_matroska_stream_through_fragments_remuxes_to_mp4() {
+    use parallax::codec::annexb::extract_param_sets;
+    use parallax::element::DemuxerProduce;
+    use parallax::elements::demux::Mp4Demux;
+    use parallax::elements::mux::{Mp4Mux, Mp4MuxConfig, Mp4VideoTrackConfig};
+    let file = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tiny_h264_bframes.mkv"),
+    )
+    .expect("fixture");
+    let mut demux = parallax::elements::MkvDemux::new(std::io::Cursor::new(file)).unwrap();
+    let mut video = Vec::new();
+    loop {
+        match demux.produce().unwrap() {
+            DemuxerProduce::Routed(routed) => {
+                video.extend(routed.into_iter().map(|(_, b)| (VIDEO, b)));
+            }
+            DemuxerProduce::Eos => break,
+            DemuxerProduce::WouldBlock => unreachable!("MkvDemux never blocks"),
+        }
+    }
+    let fragments = concat(&mux_all(FMp4Mux::new().with_video(), &video));
+    let (_, back) = read_back(&fragments);
+    assert_eq!(back.len(), video.len());
+    let decode: Vec<_> = back.iter().map(|(_, b)| b.metadata().dts).collect();
+    assert_eq!(decode[0], decode[1], "the lead-in is clamped: {decode:?}");
+
+    let first = back[0].1.as_bytes();
+    let (Some(sps), Some(pps)) = extract_param_sets(first) else {
+        panic!("the first sample is a keyframe with its parameter sets");
+    };
+    let mut mux = Mp4Mux::new(std::io::Cursor::new(Vec::new()), Mp4MuxConfig::h264()).unwrap();
+    let track = mux
+        .add_video_track(Mp4VideoTrackConfig::h264(64, 64, &sps, &pps))
+        .unwrap();
+    for (_, b) in &back {
+        let m = b.metadata();
+        mux.write_video_sample_annex_b(
+            track,
+            b.as_bytes(),
+            m.pts,
+            m.dts,
+            m.duration,
+            m.is_keyframe(),
+        )
+        .expect("Mp4Mux takes what FMp4Demux reads back");
+    }
+    let file = mux.finish().unwrap().into_inner();
+
+    let mut demux = Mp4Demux::new(std::io::Cursor::new(file.clone()), file.len() as u64).unwrap();
+    let id = demux.video_track_id().unwrap();
+    let mut shown = Vec::new();
+    while let Some(s) = demux.read_sample(id).unwrap() {
+        shown.push(s.pts_ns);
+    }
+    let want: Vec<u64> = video
+        .iter()
+        .map(|(_, b)| b.metadata().pts.nanos())
+        .collect();
+    assert_eq!(shown, want, "every frame at its own PTS");
+}
+
 /// A buffer the muxer refuses leaves nothing behind (#411's review): a
 /// video access unit and a raw AAC unit, each stamped behind its track, are
 /// refused mid-stream, and the stream around them still comes back sample

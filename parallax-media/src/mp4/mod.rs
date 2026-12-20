@@ -677,8 +677,11 @@ fn header_frame_rate(samples: u32, duration: u64, timescale: u32) -> Option<f64>
 /// remove. What the clamp keeps is what a consumer can actually lean on: the
 /// DTS never runs backwards and never passes the PTS
 /// (`under_an_edit_shift_the_dts_neither_runs_backwards_nor_passes_the_pts`).
-/// A muxer that needs it *strictly* increasing has to offset the whole
-/// timeline, as every muxer facing a negative DTS does.
+/// A muxer that needs it *strictly* increasing has to rebuild what was
+/// clamped. The engine's `Mp4Mux` does (#716): it holds the samples that
+/// share the first decode time and decodes them back from the first that
+/// advances, each its duration — the `stts` delta `sample_metadata` stamps
+/// — before the next, which gives back the times clamped here.
 pub fn sample_times_ns(
     start_time: u64,
     rendering_offset: i32,

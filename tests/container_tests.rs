@@ -1042,6 +1042,160 @@ mod mp4_roundtrip_tests {
 }
 
 // ============================================================================
+// MP4 to MP4 (#716)
+// ============================================================================
+
+#[cfg(feature = "mp4-demux")]
+mod mp4_remux_tests {
+    use std::io::Cursor;
+
+    use parallax::clock::ClockTime;
+    use parallax::codec::annexb::extract_param_sets;
+    use parallax::elements::demux::{Mp4Demux, Mp4DemuxSource};
+    use parallax::elements::mux::{
+        Mp4FileSink, Mp4FileSinkConfig, Mp4Mux, Mp4MuxConfig, Mp4VideoTrackConfig,
+    };
+    use parallax::pipeline::Pipeline;
+
+    /// x264 with B-frames in MP4, made by
+    /// `fixtures/make_h264_bframes_mp4.sh`: its first three samples decode
+    /// at -1024, -512 and 0 of 12288 ticks a second, and its edit list
+    /// starts it two frames in, at the first frame shown.
+    const H264_BFRAMES_MP4: &[u8] = include_bytes!("fixtures/tiny_h264_bframes.mp4");
+
+    /// A sample as `Mp4Demux` gives it: its bytes (Annex-B), PTS, DTS and
+    /// duration in nanoseconds, and whether it is a keyframe.
+    type Sample = (Vec<u8>, u64, u64, u64, bool);
+
+    /// Every sample of the video track of `file`, in decode order, as
+    /// `Mp4Demux` gives it.
+    fn demux(file: &[u8]) -> Vec<Sample> {
+        let mut demux =
+            Mp4Demux::new(Cursor::new(file.to_vec()), file.len() as u64).expect("a readable MP4");
+        let track = demux.video_track_id().expect("a video track");
+        let mut out = Vec::new();
+        while let Some(s) = demux.read_sample(track).unwrap() {
+            let bytes = s.buffer.as_bytes().to_vec();
+            out.push((bytes, s.pts_ns, s.dts_ns, s.duration_ns, s.is_keyframe));
+        }
+        out
+    }
+
+    /// `(pts, dts)` in nanoseconds of every sample of the first track of
+    /// `file`, as the file times them: counted from the track's edit, a
+    /// decode time before the first frame shown negative. These are the
+    /// packet times ffprobe gives; `Mp4Demux` clamps a negative one at zero.
+    fn file_times(file: &[u8]) -> Vec<(i64, i64)> {
+        let mut reader = mp4::Mp4Reader::read_header(Cursor::new(file), file.len() as u64)
+            .expect("a readable MP4");
+        let trak = &reader.moov.traks[0];
+        let (track, timescale) = (trak.tkhd.track_id, i128::from(trak.mdia.mdhd.timescale));
+        let edit = trak.edts.as_ref().and_then(|edts| edts.elst.as_ref());
+        let shift = edit.map_or(0, |elst| elst.entries[0].media_time as i64);
+        let ns = |ticks: i64| (i128::from(ticks) * 1_000_000_000 / timescale) as i64;
+        (1..=reader.sample_count(track).unwrap())
+            .map(|id| {
+                let sample = reader.read_sample(track, id).unwrap().unwrap();
+                let dts = sample.start_time as i64 - shift;
+                (ns(dts + i64::from(sample.rendering_offset)), ns(dts))
+            })
+            .collect()
+    }
+
+    /// `samples`, written to an H.264 track of a new `Mp4Mux` at the times
+    /// `Mp4Demux` gave them.
+    fn remux(samples: &[Sample]) -> parallax::Result<Vec<u8>> {
+        let (Some(sps), Some(pps)) = extract_param_sets(&samples[0].0) else {
+            panic!("the first sample is a keyframe with its parameter sets");
+        };
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::h264())?;
+        let track = mux.add_video_track(Mp4VideoTrackConfig::h264(64, 64, &sps, &pps))?;
+        for (bytes, pts, dts, duration, key) in samples {
+            let ns = |n: &u64| ClockTime::from_nanos(*n);
+            mux.write_video_sample_annex_b(track, bytes, ns(pts), ns(dts), ns(duration), *key)?;
+        }
+        Ok(mux.finish()?.into_inner())
+    }
+
+    /// An x264 MP4 with B-frames remuxes through `Mp4Mux` (#716). Its first
+    /// three samples decode before its first frame is shown, and
+    /// `Mp4Demux` clamps the two before zero at zero, so the three share a
+    /// DTS; the muxer refused the second as two samples decoded at once.
+    /// It now rebuilds their decode times back from the first that
+    /// advances, each a sample's duration before the next: the file it
+    /// writes decodes and presents every frame when the source does, its
+    /// decode times increasing, and it demuxes to the same times.
+    #[test]
+    fn an_x264_mp4_with_b_frames_remuxes_through_mp4mux() {
+        let source = demux(H264_BFRAMES_MP4);
+        assert_eq!(source.len(), 24);
+        let dts: Vec<u64> = source.iter().map(|s| s.2).collect();
+        assert!(
+            dts[0] == dts[2] && dts[2] < dts[3],
+            "the demuxer clamps the first two decode times: {dts:?}"
+        );
+
+        let file = remux(&source).expect("the remux is written");
+        let (written, stored) = (file_times(&file), file_times(H264_BFRAMES_MP4));
+        assert_eq!(written, stored, "decoded and presented as the source is");
+        assert!(written.windows(2).all(|w| w[0].1 < w[1].1), "{written:?}");
+        assert!(written[0].1 < 0 && written[2].1 == 0, "{written:?}");
+        // Read back, every buffer has the times the source's had.
+        let times = |samples: &[Sample]| -> Vec<(u64, u64)> {
+            samples.iter().map(|s| (s.1, s.2)).collect()
+        };
+        assert_eq!(times(&demux(&file)), times(&source));
+    }
+
+    /// A file `Mp4Mux` wrote with B-frames, read back, is written again
+    /// (#716): its first frame is shown a frame after it is decoded, so its
+    /// first two samples demux at a DTS of zero.
+    #[test]
+    fn a_b_frame_mp4_mp4mux_wrote_remuxes_through_it() {
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::h264()).unwrap();
+        let sps = [0x67, 0x42, 0x00, 0x1f];
+        let track = mux
+            .add_video_track(Mp4VideoTrackConfig::h264(64, 64, &sps, &[0x68, 0xce]))
+            .unwrap();
+        // I P B B P B B, 40 ms a frame, each shown a frame after it is
+        // decoded.
+        for (n, shown) in [0u64, 3, 1, 2, 6, 4, 5].into_iter().enumerate() {
+            let unit = [0, 0, 0, 2, if n == 0 { 0x65 } else { 0x41 }, n as u8];
+            let (pts, dts) = ((shown + 1) * 40, n as u64 * 40);
+            let ms = ClockTime::from_millis;
+            mux.write_video_sample(track, &unit, ms(pts), ms(dts), ms(40), n == 0)
+                .unwrap();
+        }
+        let first = mux.finish().unwrap().into_inner();
+        let source = demux(&first);
+        assert_eq!((source[0].2, source[1].2), (0, 0), "clamped at zero");
+
+        let file = remux(&source).expect("the remux is written");
+        assert_eq!(file_times(&file), file_times(&first));
+        assert_eq!(file_times(&file)[0], (0, -40_000_000));
+    }
+
+    /// The issue's own graph (#716): `Mp4DemuxSource` into `Mp4FileSink`,
+    /// which ended the run at the second sample.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_x264_mp4_with_b_frames_remuxes_through_mp4filesink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remux.mp4");
+        let mut pipeline = Pipeline::new();
+        let len = H264_BFRAMES_MP4.len() as u64;
+        let demux = Mp4Demux::new(Cursor::new(H264_BFRAMES_MP4.to_vec()), len).unwrap();
+        let demux = pipeline.add_demuxer("mp4demux", Mp4DemuxSource::video_only(demux));
+        let sink = Mp4FileSink::new(&path, Mp4FileSinkConfig::new()).unwrap();
+        let sink = pipeline.add_sink("mp4filesink", sink);
+        pipeline.link_pads(demux, "video", sink, "sink").unwrap();
+        pipeline.run().await.expect("the remux runs to its end");
+
+        let file = std::fs::read(&path).unwrap();
+        assert_eq!(file_times(&file), file_times(H264_BFRAMES_MP4));
+    }
+}
+
+// ============================================================================
 // Matroska to MP4 (#650)
 // ============================================================================
 

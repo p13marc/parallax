@@ -1211,14 +1211,13 @@ so gets version 0 `trun`s, with the same offsets as before and no edit
 list. One whose offsets are all zero, or whose SPS states no reorder depth,
 is written as before.
 
-**Break**: for a stream whose decode times it derives, `FMp4Mux` writes
+**Breaking:** for a stream whose decode times it derives, `FMp4Mux` writes
 other bytes: the init segment gains an `edts`, and the composition offsets
 grow by the lead-in. The decode times `FMp4Demux` reads back from it are
 the derived ones, the lead-in's before zero and so clamped to it, as
-`Mp4Demux` reads an x264 MP4. Remuxing that read-back into `Mp4Mux`
-(`Mp4FileSink`, `Mp4MuxTransform`) needs it to rebuild the clamped lead-in,
-which is #716; until it does, the second sample is refused as decoding at
-the time of the first, where this chain used to remux.
+`Mp4Demux` reads an x264 MP4. `Mp4Mux` rebuilds that clamped lead-in
+(#716), so the read-back still remuxes into `Mp4FileSink` or
+`Mp4MuxTransform` with every frame at its own time.
 
 ### Fixed: `H264Encoder` writes a packet larger than its arena's slots (#569)
 
@@ -1226,6 +1225,22 @@ The encoder's arena built its slots at the first packet's size, with a
 1 MiB floor, and never grew them. A larger packet later in the stream, such
 as a keyframe at 4K or a high bitrate, was an error, and the run ended on
 it. The arena now grows to the packet (`grow_to_fit`).
+
+### Fixed: an x264 MP4 with B-frames remuxes through `Mp4Mux` (#716)
+
+A reordered stream decodes its first frames before it shows the first, so
+an x264 MP4 with B-frames decodes its first one or two samples before
+zero. `Mp4Demux` clamps those decode times at zero, and its first samples
+share a DTS. `Mp4Mux` refused the second ("two samples on track 1 decode
+at 0.000s"), so `Mp4DemuxSource` into `Mp4FileSink` or `Mp4MuxTransform`
+ended the run there. The muxer now holds a run of a track's first samples that
+state the first one's decode time, each after the first shown later than
+it, at most 17 of them. At the first decode time that advances it decodes
+them back from it, each its stated duration before the next, which gives
+back the decode times of the source file; the edit list starts the track
+at its first frame, as the source's did. A tie once the decode times have
+advanced is still refused, and so is every frame of a producer that
+stamps nothing.
 
 ### Fixed: a seek no longer uses up a video encoder's end-of-stream drain (#565)
 
