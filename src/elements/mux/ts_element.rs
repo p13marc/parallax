@@ -27,7 +27,9 @@
 //! ```
 
 use crate::buffer::{Buffer, MemoryHandle};
-use crate::element::muxer::{CollectedInput, MuxerSyncConfig, MuxerSyncState, PadInfo, StreamType};
+use crate::element::muxer::{
+    CollectedInput, MuxerSyncConfig, MuxerSyncState, PadInfo, StreamType, stated_time,
+};
 use crate::element::{Muxer, MuxerInput, PadAddedCallback, PadId};
 use crate::elements::mux::{PesOptions, TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack};
 use crate::error::{Error, Result};
@@ -77,7 +79,8 @@ use std::collections::HashMap;
 /// flag follows the tables instead: a buffer is a sync point when it begins
 /// with PAT/PMT, which `TsMuxConfig::psi_interval` controls.
 ///
-/// A buffer's PTS is that of the first access unit in it.
+/// A buffer's PTS is the time the first access unit in it states: its PTS,
+/// else its DTS (#760).
 ///
 /// # Example
 ///
@@ -354,9 +357,12 @@ impl TsMuxElement {
             let mut slot = self.output.acquire(bound, "tsmux")?;
 
             let mut written = 0;
-            // The PTS of the first access unit in the buffer. It used to be
-            // the sync target *after* `advance()` — the next interval's — so
-            // every buffer was stamped one interval late.
+            // The time the first access unit in the buffer states: its PTS,
+            // else its DTS (#760). It used to be the sync target *after*
+            // `advance()` — the next interval's — so every buffer was stamped
+            // one interval late. Stamped with only a PTS, a break opened by a
+            // unit that states only a DTS went out with none, and `HlsSink`
+            // took that for the old timeline's time and cut a second time.
             let mut first_pts = crate::clock::ClockTime::NONE;
             let mut sync_point = false;
             let mut discont = false;
@@ -375,9 +381,12 @@ impl TsMuxElement {
                     discont = true;
                     // The sync target follows: it was counting on the old
                     // timeline, and after a backward jump everything new
-                    // would be "due" for as long as the old one had run.
-                    if metadata.pts.is_some() {
-                        self.sync.advance_to(metadata.pts);
+                    // would be "due" for as long as the old one had run. It
+                    // follows to the time the input states, which for one
+                    // that states only a DTS is that DTS (#760).
+                    let at = stated_time(metadata);
+                    if at.is_some() {
+                        self.sync.advance_to(at);
                     }
                 }
                 let keyframe = Self::is_keyframe(&input);
@@ -396,7 +405,7 @@ impl TsMuxElement {
                 )?;
 
                 if n == 0 {
-                    first_pts = metadata.pts;
+                    first_pts = stated_time(metadata);
                     let opens_with_tables = self.inner.stats().pat_packets > tables_before;
                     // With no video track there are no keyframes; the sync point
                     // follows the tables instead (see the type docs).
@@ -1068,6 +1077,82 @@ mod tests {
             out[..at]
                 .iter()
                 .all(|b| b.pts >= ClockTime::from_millis(60_000))
+        );
+        assert!(
+            out[at..]
+                .iter()
+                .all(|b| b.pts < ClockTime::from_millis(60_000))
+        );
+    }
+
+    /// A break whose first video frame states only a DTS is a break at that
+    /// DTS (#760): the keyframe opens the buffer flagged `DISCONT`, stamped
+    /// with that DTS, and the sync target follows it back. The frame was
+    /// left on the old timeline, written ahead of the break, and the audio
+    /// opened the break instead. Stamped with its PTS, the buffer that opens
+    /// the break had none, and `HlsSink` read it as the old timeline's time.
+    #[test]
+    fn a_break_on_a_frame_that_states_only_a_dts_opens_at_it() {
+        let discont = |mut buffer: Buffer| {
+            let metadata = buffer.metadata_mut();
+            *metadata = std::mem::take(metadata).discont();
+            buffer
+        };
+        let dts_only = |mut buffer: Buffer| {
+            let metadata = buffer.metadata_mut();
+            metadata.dts = metadata.pts;
+            metadata.pts = ClockTime::NONE;
+            buffer
+        };
+        let (mut mux, video, audio) = av_element();
+        let mut inputs = vec![
+            (video, frame(60_000, &IDR, true)),
+            (audio, frame(60_000, &[0xA0; 32], true)),
+            (video, frame(60_033, &SLICE, false)),
+            (audio, frame(60_021, &[0xA1; 32], true)),
+            (video, discont(dts_only(frame(10_000, &IDR, true)))),
+            (audio, discont(frame(10_000, &[0xA2; 32], true))),
+        ];
+        for n in 1..30u64 {
+            inputs.push((video, frame(10_000 + n * 33, &SLICE, false)));
+            inputs.push((audio, frame(10_000 + n * 21, &[0xA3; 32], true)));
+        }
+        let mut out = Vec::new();
+        for (pad, buffer) in inputs {
+            out.extend(
+                mux.mux(MuxerInput::new(pad, buffer))
+                    .unwrap()
+                    .map(Out::from),
+            );
+        }
+        // Followed only to a stated PTS, the target stayed on the old clock,
+        // and the new run was due at once for as long as the old one lasted.
+        let target = mux.sync.target_pts();
+        assert!(
+            (ClockTime::from_millis(10_000)..ClockTime::from_millis(12_000)).contains(&target),
+            "the target is on the new clock: {target}"
+        );
+        while let Some(buffer) = Muxer::flush(&mut mux).unwrap() {
+            out.push(buffer.into());
+        }
+        let at = out.iter().position(|b| b.discont).expect("a break");
+        assert_eq!(out.iter().filter(|b| b.discont).count(), 1);
+        assert!(out[at].sync_point, "the keyframe opens the break");
+        assert_eq!(
+            pid_of(&out[at].ts[376..564]),
+            256,
+            "tables, then the keyframe"
+        );
+        assert!(
+            out[..at]
+                .iter()
+                .all(|b| b.pts.is_some() && b.pts >= ClockTime::from_millis(60_000)),
+            "nothing from after the break before it"
+        );
+        assert_eq!(
+            out[at].pts,
+            ClockTime::from_millis(10_000),
+            "the break is stamped with the time its keyframe states"
         );
         assert!(
             out[at..]

@@ -482,6 +482,32 @@ must state the same total: a resource that changed size while it was read
 is an error, not two versions joined. An answer that brings nothing at all
 is an error, not a loop.
 
+### Fixed: a muxer reads a buffer that states only a DTS as stating a time, and judges a break only against pads that have stated one (#760, #761)
+
+Two cases in `MuxerSyncState`, the sync state under `TsMuxElement`, where a
+pad's time was read wrongly. No in-tree producer emits either; `AppSrc` or
+a plugin can.
+
+- A buffer that states a DTS and no PTS was placed by its DTS (#678) but
+  queued at its predecessor's PTS, so it was due in an interval ahead of
+  another pad's buffer that decodes before it. A `DISCONT` on it waited for
+  the pad's next stated time, so the buffer stayed on the old timeline
+  while its DTS, a time on the new one, placed it ahead of the other pads'
+  old tail. A DTS now counts as a stated time, since no frame is shown
+  before it is decoded: the buffer is judged at it, and due at it, or at
+  its pad's last time where that is later. It raises the pad's last time.
+  `TsMuxElement` moves its sync target to the DTS when such a buffer opens
+  a break, and stamps an output buffer with the time its first access unit
+  states, its DTS where it states no PTS, so the buffer flagged `DISCONT`
+  carries the new timeline's time to `HlsSink`.
+- A started pad that had pushed only unstamped buffers counted as being
+  at zero when another pad's `DISCONT` was judged. A video pad restarting
+  at 1 s from 10 s was then read as a gap on one pad, and the jump was
+  written with no discontinuity. Such a pad is now left out of the
+  judgement, and with no pad that has stated a time the flag is taken at
+  its word. Behind a written break, the "left behind" warning now counts
+  from the first time such a pad states, not from zero.
+
 ### Fixed: zenohsrc's stream timeout ends a silent stream even with a shorter heartbeat (#576)
 
 `ZenohSrc` armed the shorter of `with_timeout` (the heartbeat) and
