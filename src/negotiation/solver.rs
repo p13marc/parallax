@@ -261,7 +261,8 @@ impl NegotiationSolver {
                     // mono and stereo; 5.1 into stereo is `audiodownmix`'s,
                     // which nothing inserts. Planned anyway, the converter
                     // failed on its first buffer (#653's review): refuse it
-                    // here, so `prepare()` says so.
+                    // here, so `prepare()` says so. That includes a source
+                    // that only *may* be mono or stereo (#778).
                     if !channels_mixable(source_cap, sink_cap) {
                         continue;
                     }
@@ -433,9 +434,12 @@ enum LinkResult {
 }
 
 /// Whether a raw-audio pair's channel counts agree, or disagree only in a
-/// way the inserted `audioconvert` mixes: both ends can be mono or stereo.
-/// Any other pair (or a pair that is not raw audio) is not this function's
-/// to refuse.
+/// way the inserted `audioconvert` mixes: every count the source declares
+/// is mono or stereo, and the sink takes mono or stereo. A source that
+/// only *may* be mono, such as one declaring 1 or 6 channels, may deliver
+/// 6, which the converter cannot mix (#778); elements are never told the
+/// count a link fixates, so the whole declaration has to fit. Any other
+/// pair (or a pair that is not raw audio) is not this function's to refuse.
 fn channels_mixable(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> bool {
     let (FormatCaps::AudioRaw(a), FormatCaps::AudioRaw(b)) = (&source.format, &sink.format) else {
         return true;
@@ -443,9 +447,16 @@ fn channels_mixable(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> bool {
     if a.channels.intersect(&b.channels).is_some() {
         return true;
     }
-    let mono_or_stereo = CapsValue::Range { min: 1, max: 2 };
-    a.channels.intersect(&mono_or_stereo).is_some()
-        && b.channels.intersect(&mono_or_stereo).is_some()
+    let mono_or_stereo = |count: &u16| (1..=2).contains(count);
+    let source_mixed = match &a.channels {
+        CapsValue::Fixed(count) => mono_or_stereo(count),
+        CapsValue::Range { min, max } => mono_or_stereo(min) && mono_or_stereo(max),
+        CapsValue::List(counts) => !counts.is_empty() && counts.iter().all(mono_or_stereo),
+        // Any meets every sink, so it never gets here.
+        CapsValue::Any => false,
+    };
+    let sink_mixed = b.channels.intersect(&CapsValue::Range { min: 1, max: 2 });
+    source_mixed && sink_mixed.is_some()
 }
 
 #[cfg(test)]
@@ -672,6 +683,78 @@ mod tests {
                 .map(|s| s.info.name)
                 .collect();
             assert_eq!(chain, ["memorycopy"], "repack bridge inserted");
+        }
+    }
+
+    // ---- Raw-audio channel conflicts (#653, #778) ----
+
+    /// A solver with the built-in converters over one link from a source
+    /// declaring `source` channels into a sink taking `sink`, both 48 kHz
+    /// S16, so that the channel count is all they disagree on.
+    fn audio_channel_solver(source: CapsValue<u16>, sink: CapsValue<u16>) -> NegotiationSolver {
+        let audio = |channels| {
+            FormatMemoryCap::new(
+                FormatCaps::AudioRaw(crate::format::AudioFormatCaps {
+                    channels,
+                    ..crate::format::AudioFormatCaps::s16().with_rate(48_000)
+                }),
+                MemoryCaps::cpu_only(),
+            )
+        };
+        let mut solver =
+            NegotiationSolver::new().with_converters(crate::negotiation::builtin_registry());
+        let mut source_caps = ElementCaps::new("source");
+        source_caps.add_source_pad("src", audio(source));
+        solver.add_element(source_caps);
+        let mut sink_caps = ElementCaps::new("sink");
+        sink_caps.add_sink_pad("sink", audio(sink));
+        solver.add_element(sink_caps);
+        solver.add_link(LinkInfo {
+            id: 0,
+            source_element: "source".into(),
+            source_pad: "src".into(),
+            sink_element: "sink".into(),
+            sink_pad: "sink".into(),
+        });
+        solver
+    }
+
+    /// A channel conflict is planned only when `audioconvert` can mix every
+    /// count the source may deliver (#778). A source declaring 1 or 6 into
+    /// a stereo sink was planned because it *could* be mono, and the
+    /// converter failed on the first 6-channel buffer, which is the failure
+    /// the check exists to move to `prepare()`. A range is the same: 2 to 6
+    /// channels into a mono sink may deliver 6.
+    #[test]
+    fn a_channel_conflict_is_planned_only_from_mono_or_stereo() {
+        for (source, sink) in [
+            (CapsValue::List(vec![1, 6]), CapsValue::Fixed(2)),
+            (CapsValue::List(vec![6, 1]), CapsValue::Fixed(2)),
+            (CapsValue::Range { min: 2, max: 6 }, CapsValue::Fixed(1)),
+        ] {
+            let label = format!("{source:?} -> {sink:?}");
+            let result = audio_channel_solver(source, sink).solve();
+            assert!(
+                result.is_err(),
+                "{label} was planned: {:?}",
+                result.map(|r| r.converters)
+            );
+        }
+
+        for (source, sink) in [
+            (CapsValue::Fixed(1), CapsValue::Fixed(2)),
+            (CapsValue::Fixed(2), CapsValue::Fixed(1)),
+            (CapsValue::Fixed(1), CapsValue::List(vec![6, 2])),
+            (CapsValue::Range { min: 1, max: 1 }, CapsValue::Fixed(2)),
+        ] {
+            let label = format!("{source:?} -> {sink:?}");
+            let result = audio_channel_solver(source, sink).solve().expect(&label);
+            let chain: Vec<_> = result.converters[0]
+                .chain
+                .iter()
+                .map(|s| s.info.name)
+                .collect();
+            assert_eq!(chain, ["audioconvert"], "{label}");
         }
     }
 

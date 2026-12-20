@@ -392,6 +392,32 @@ stream at the next keyframe.
 engine) has a new public field, `dropped_fragments`. A struct literal must
 name it, or end in `..Default::default()`.
 
+### Fixed: a planned `audioconvert` never mixes on a guessed channel count (#742, #778)
+
+Two holes the channel mixing of #653 left in the planner. On a link that
+needs an `audioconvert` anyway (for its sample format, say), a buffer that
+states no format was read as the source's first listed channel count (as
+stereo, for a source that takes any), and mixed from that guess to the
+sink's count. A stereo stream from a source declaring 1 or 2 channels was
+read as mono, and every sample doubled on its way into a stereo device; a
+6-channel stream from a source declaring any count failed at the first
+buffer ("cannot mix 2 channels into 6") on its way into a 6-channel one.
+Such a buffer is now assumed to have the one count both ends agree on,
+when there is one, so a stream the sink already takes is converted and
+never mixed; that includes a source declaring any count into a mono
+device, whose unstamped stream was averaged in pairs as if it were stereo.
+A source that pins one count is still mixed from it where the ends
+disagree, and a buffer that states its format is read as it says.
+
+A channel conflict counted as mixable when the source *could* be mono or
+stereo, so a source declaring 1 or 6 channels into a stereo device got an
+`audioconvert` that failed on the first 6-channel buffer. It is planned now
+only when every count the source declares is mono or stereo and the sink
+takes mono or stereo; `prepare()` refuses the rest, as it does 5.1 into
+stereo. A sink that lists several counts, such as 6 or 2, is mixed into
+the one the converter can produce instead of the first it lists, which
+failed with "cannot mix 1 channels into 6".
+
 ### Fixed: opening an MP4 leaves its reader where it was; an oversized `mvex` is said (#616)
 
 Two loose ends of the fragment scan (#551). Opening a fragmented MP4 took

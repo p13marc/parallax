@@ -391,20 +391,24 @@ fn a_conversion_that_never_settles_fails_prepare_naming_the_link() {
 /// Caps pinning one rate, channel count and sample format, the way an ALSA
 /// device does — it is opened in exactly one configuration.
 fn pinned_audio(rate: u32, channels: u16, sample_format: SampleFormat) -> ElementMediaCaps {
-    audio_caps(rate, channels, CapsValue::Fixed(sample_format))
+    audio_caps(
+        rate,
+        CapsValue::Fixed(channels),
+        CapsValue::Fixed(sample_format),
+    )
 }
 
-/// Caps pinning one rate and channel count, and saying this of the sample
-/// format.
+/// Caps pinning one rate, and saying this of the channel count and the
+/// sample format.
 fn audio_caps(
     rate: u32,
-    channels: u16,
+    channels: CapsValue<u16>,
     sample_format: CapsValue<SampleFormat>,
 ) -> ElementMediaCaps {
     ElementMediaCaps::single(FormatMemoryCap::new(
         AudioFormatCaps {
             sample_rate: CapsValue::Fixed(rate),
-            channels: CapsValue::Fixed(channels),
+            channels,
             sample_format,
         }
         .into(),
@@ -558,13 +562,15 @@ fn ramp_sample(frame: usize, channel: u16) -> i16 {
     (frame as i16) * 4 + (channel as i16) * 2 - 1000
 }
 
-/// An S16 source pinned at one channel count (and at 48 kHz unless told
-/// another) that writes a known ramp, and states its format on every
-/// buffer when `stamped`, the way a decoder does (unstamped, it is a source
-/// that leaves the converter to its fallbacks).
+/// An S16 source of one channel count (and at 48 kHz unless told another)
+/// that writes a known ramp, and states its format on every buffer when
+/// `stamped`, the way a decoder does (unstamped, it is a source that leaves
+/// the converter to its fallbacks). It declares that count, or the counts
+/// it is told to ([`Self::declaring`]).
 struct RampAudioSource {
     rate: u32,
     channels: u16,
+    declared: CapsValue<u16>,
     /// What its caps say of the sample format; it writes S16 whatever they
     /// say.
     sample_format: CapsValue<SampleFormat>,
@@ -579,6 +585,7 @@ impl RampAudioSource {
         Self {
             rate: 48_000,
             channels,
+            declared: CapsValue::Fixed(channels),
             sample_format: CapsValue::Fixed(SampleFormat::S16Le),
             stamped,
             remaining: buffers,
@@ -591,6 +598,12 @@ impl RampAudioSource {
     fn open_format_at(mut self, rate: u32) -> Self {
         self.rate = rate;
         self.sample_format = CapsValue::Any;
+        self
+    }
+
+    /// Declares `channels` on its pad, whatever count it writes.
+    fn declaring(mut self, channels: CapsValue<u16>) -> Self {
+        self.declared = channels;
         self
     }
 }
@@ -633,7 +646,7 @@ impl Source for RampAudioSource {
     }
 
     fn output_media_caps(&self) -> ElementMediaCaps {
-        audio_caps(self.rate, self.channels, self.sample_format.clone())
+        audio_caps(self.rate, self.declared.clone(), self.sample_format.clone())
     }
 }
 
@@ -645,11 +658,10 @@ struct Received {
     formats: Vec<Option<MediaFormat>>,
 }
 
-/// An audio sink pinned at one rate and channel count that keeps what it
-/// is handed.
+/// An audio sink at one rate that keeps what it is handed.
 struct RecordingAudioSink {
     rate: u32,
-    channels: u16,
+    channels: CapsValue<u16>,
     sample_format: CapsValue<SampleFormat>,
     received: Arc<Mutex<Received>>,
 }
@@ -671,24 +683,18 @@ impl Sink for RecordingAudioSink {
     }
 
     fn input_media_caps(&self) -> ElementMediaCaps {
-        audio_caps(self.rate, self.channels, self.sample_format.clone())
+        audio_caps(self.rate, self.channels.clone(), self.sample_format.clone())
     }
 }
 
-/// Runs a [`RampAudioSource`] of `from` channels into a sink pinned at `to`
-/// channels (48 kHz S16 both) with auto-insertion allowed, and returns the
-/// converters inserted and what the sink received.
-async fn run_channel_mismatch(from: u16, to: u16, stamped: bool) -> (Vec<String>, Received) {
-    let sink = (48_000, to, CapsValue::Fixed(SampleFormat::S16Le));
-    run_into_recorder(RampAudioSource::new(from, stamped, 4), sink).await
-}
-
-/// Runs `source` into a [`RecordingAudioSink`] with this rate, channel count
-/// and sample format, with auto-insertion allowed, and returns the
-/// converters inserted and what the sink received.
-async fn run_into_recorder(
+/// Runs `source` into a [`RecordingAudioSink`] at `rate` taking `channels`,
+/// with caps saying `sample_format` of the sample format and auto-insertion
+/// allowed, and returns the converters inserted and what the sink received.
+async fn run_audio(
     source: RampAudioSource,
-    (rate, channels, sample_format): (u32, u16, CapsValue<SampleFormat>),
+    rate: u32,
+    channels: CapsValue<u16>,
+    sample_format: CapsValue<SampleFormat>,
 ) -> (Vec<String>, Received) {
     let received = Arc::new(Mutex::new(Received::default()));
     let mut pipeline = Pipeline::new();
@@ -720,7 +726,14 @@ async fn run_into_recorder(
 #[tokio::test]
 async fn a_channel_count_mismatch_upmixes_mono_into_stereo() {
     for stamped in [true, false] {
-        let (inserted, received) = run_channel_mismatch(1, 2, stamped).await;
+        let source = RampAudioSource::new(1, stamped, 4);
+        let (inserted, received) = run_audio(
+            source,
+            48_000,
+            CapsValue::Fixed(2),
+            CapsValue::Fixed(SampleFormat::S16Le),
+        )
+        .await;
         assert_eq!(inserted.len(), 1, "{inserted:?}");
         assert!(inserted[0].starts_with("auto_audioconvert"), "{inserted:?}");
 
@@ -754,7 +767,14 @@ async fn a_channel_count_mismatch_upmixes_mono_into_stereo() {
 #[tokio::test]
 async fn a_channel_count_mismatch_downmixes_stereo_into_mono() {
     for stamped in [true, false] {
-        let (inserted, received) = run_channel_mismatch(2, 1, stamped).await;
+        let source = RampAudioSource::new(2, stamped, 4);
+        let (inserted, received) = run_audio(
+            source,
+            48_000,
+            CapsValue::Fixed(1),
+            CapsValue::Fixed(SampleFormat::S16Le),
+        )
+        .await;
         assert_eq!(inserted.len(), 1, "{inserted:?}");
 
         let frames = 4 * RAMP_FRAMES;
@@ -780,7 +800,8 @@ async fn a_channel_count_mismatch_downmixes_stereo_into_mono() {
 async fn a_channel_conflict_with_open_sample_formats_keeps_the_format() {
     for stamped in [true, false] {
         let source = RampAudioSource::new(1, stamped, 4).open_format_at(48_000);
-        let (inserted, received) = run_into_recorder(source, (48_000, 2, CapsValue::Any)).await;
+        let (inserted, received) =
+            run_audio(source, 48_000, CapsValue::Fixed(2), CapsValue::Any).await;
         assert_eq!(inserted.len(), 1, "{inserted:?}");
         assert!(inserted[0].starts_with("auto_audioconvert"), "{inserted:?}");
 
@@ -819,7 +840,8 @@ async fn a_channel_conflict_with_open_sample_formats_keeps_the_format() {
 async fn a_channel_and_rate_conflict_with_open_sample_formats_keeps_the_format() {
     for stamped in [true, false] {
         let source = RampAudioSource::new(1, stamped, 4).open_format_at(44_100);
-        let (inserted, received) = run_into_recorder(source, (48_000, 2, CapsValue::Any)).await;
+        let (inserted, received) =
+            run_audio(source, 48_000, CapsValue::Fixed(2), CapsValue::Any).await;
         assert_eq!(inserted.len(), 2, "{inserted:?}");
         assert!(inserted[0].starts_with("auto_audioconvert"), "{inserted:?}");
         assert!(
@@ -862,7 +884,7 @@ fn a_channel_conflict_no_converter_mixes_is_refused_at_prepare() {
         "alsasink",
         RecordingAudioSink {
             rate: 48_000,
-            channels: 2,
+            channels: CapsValue::Fixed(2),
             sample_format: CapsValue::Fixed(SampleFormat::S16Le),
             received: Arc::new(Mutex::new(Received::default())),
         },
@@ -878,6 +900,63 @@ fn a_channel_conflict_no_converter_mixes_is_refused_at_prepare() {
         "{message}"
     );
     assert!(auto_nodes(&pipeline).is_empty(), "nothing was inserted");
+}
+
+/// A source that may deliver a count `audioconvert` cannot mix is refused
+/// at `prepare()` too (#778): declaring 1 or 6 into a stereo device was
+/// planned because the source *could* be mono, and the converter failed on
+/// the first 6-channel buffer.
+#[test]
+fn a_source_that_may_deliver_an_unmixable_count_is_refused_at_prepare() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "app",
+        RampAudioSource::new(6, true, 2).declaring(CapsValue::List(vec![1, 6])),
+    );
+    let sink = pipeline.add_sink(
+        "alsasink",
+        RecordingAudioSink {
+            rate: 48_000,
+            channels: CapsValue::Fixed(2),
+            sample_format: CapsValue::Fixed(SampleFormat::S16Le),
+            received: Arc::new(Mutex::new(Received::default())),
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+    pipeline.set_converter_policy(ConverterPolicy::Allow);
+    let err = pipeline
+        .prepare()
+        .expect_err("a 6-channel stream into 2 has no converter");
+    assert!(err.to_string().contains("List([1, 6])"), "{err}");
+    assert!(auto_nodes(&pipeline).is_empty(), "nothing was inserted");
+}
+
+/// A sink that lists a count no converter mixes into, ahead of one it
+/// does, is given the one it can be mixed into (#778): a mono source into
+/// a sink taking 6 or 2 channels was told to mix into 6, and failed on its
+/// first buffer.
+#[tokio::test]
+async fn a_sink_listing_several_counts_is_mixed_into_the_one_it_can_be() {
+    let source = RampAudioSource::new(1, true, 4);
+    let (inserted, received) = run_audio(
+        source,
+        48_000,
+        CapsValue::List(vec![6, 2]),
+        CapsValue::Fixed(SampleFormat::S16Le),
+    )
+    .await;
+    assert_eq!(inserted.len(), 1, "{inserted:?}");
+    assert_eq!(received.samples.len(), 4 * RAMP_FRAMES * 2, "stereo frames");
+    let stereo = Some(MediaFormat::AudioRaw(AudioFormat::new(
+        48_000,
+        2,
+        SampleFormat::S16Le,
+    )));
+    assert!(
+        received.formats.iter().all(|f| *f == stereo),
+        "{:?}",
+        received.formats
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,6 +1094,58 @@ fn the_auto_inserted_audioresample_states_what_it_emits() {
             SampleFormat::S16Le
         )))
     );
+}
+
+/// A stream that states no format comes out of an auto-inserted
+/// `audioresample` as the link says (#743), alone and behind an
+/// `audioconvert` that downmixes it first. Its factory tells it the sample
+/// format and channel count that reach it; nothing else does, since the
+/// converter ahead of it leaves an unstamped buffer unstamped and its caps
+/// leave both open. Left to its defaults it would read every such buffer
+/// as F32 stereo, and no earlier test would notice.
+#[tokio::test]
+async fn an_unstamped_stream_is_resampled_as_the_link_says() {
+    let mono_44k = Some(MediaFormat::AudioRaw(AudioFormat::new(
+        44_100,
+        1,
+        SampleFormat::S16Le,
+    )));
+    for (channels, expected) in [
+        (1, &["auto_audioresample"][..]),
+        (2, &["auto_audioconvert", "auto_audioresample"][..]),
+    ] {
+        let source = RampAudioSource::new(channels, false, 4);
+        let (inserted, received) = run_audio(
+            source,
+            44_100,
+            CapsValue::Fixed(1),
+            CapsValue::Fixed(SampleFormat::S16Le),
+        )
+        .await;
+        assert_eq!(inserted.len(), expected.len(), "{inserted:?}");
+        for (node, kind) in inserted.iter().zip(expected) {
+            assert!(node.starts_with(kind), "{inserted:?}");
+        }
+
+        assert!(
+            received.formats.iter().all(|f| *f == mono_44k),
+            "{channels} channels in: {:?}",
+            received.formats
+        );
+        // 1024 frames at 48 kHz are about 941 at 44.1 (the filter holds a
+        // few back), every one on the ramp the source wrote: read as F32,
+        // the bytes would be noise.
+        let frames = received.samples.len();
+        assert!(
+            (920..=945).contains(&frames),
+            "{channels} channels in: {frames} frames"
+        );
+        assert!(
+            received.samples.iter().all(|s| (-1200..=3200).contains(s)),
+            "{channels} channels in: off the ramp: {:?}",
+            received.samples
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
