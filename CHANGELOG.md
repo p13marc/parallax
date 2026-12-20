@@ -768,6 +768,18 @@ In a pipeline string, `filesrc location=notes.mp4` was read as
 bool, an integer or a float is now one only when the value ends with it (at
 whitespace, `!` or the end of the string). Anything else is a bare string.
 
+### Fixed: a client-mode `UnixSrc` stops while the server's accept queue is full (#763)
+
+A client-mode `UnixSrc` (`unixsrc path=…`) connected with a blocking
+`connect()`. Against a server that had stopped calling `accept()` and
+whose accept queue was full, that call waited for room for as long as the
+server kept it full, and `stop()` and `abort_and_wait()` waited with it:
+the source task checks for a stop only between `produce` calls. The
+connect now waits at most 100 ms in one `produce` and is tried again on
+the next, so it still goes through the moment the server makes room. A
+socket nobody listens on, or a path with nothing there, still fails the
+run at once.
+
 ### Fixed: numbers a playlist or a Matroska file chooses no longer overflow (#559)
 
 - An `#EXT-X-MEDIA-SEQUENCE` near `u64::MAX` overflowed the segments'

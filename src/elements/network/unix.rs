@@ -69,7 +69,9 @@ pub struct UnixSrc {
 impl UnixSrc {
     /// Create a new Unix socket source in client mode.
     ///
-    /// Does not connect immediately - connection happens on first `produce()` call.
+    /// Does not connect immediately: `produce()` connects, and while the
+    /// server's accept queue is full each call waits up to 100 ms and answers
+    /// `WouldBlock`.
     pub fn connect<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let name = format!("unixsrc-{}", path.display());
@@ -157,14 +159,19 @@ impl UnixSrc {
     }
 
     /// Connect, or accept the one connection. `Ok(false)`: nobody has
-    /// connected within one [`recv::RECV_POLL`]. `accept()` used to block
-    /// until somebody did, out of reach of `stop()` (#572).
+    /// connected within one [`recv::RECV_POLL`], or the listener connected
+    /// to had no room in its accept queue for that long. `accept()` used to
+    /// block until somebody connected (#572), and the connect until the
+    /// server accepted (#763), both out of reach of `stop()`.
     fn ensure_connected(&mut self) -> Result<bool> {
         if self.connected {
             return Ok(true);
         }
         let stream = match &self.mode {
-            UnixMode::Client(path) => UnixStream::connect(path)?,
+            UnixMode::Client(path) => match recv::connect_unix_within(path, recv::RECV_POLL)? {
+                Some(stream) => stream,
+                None => return Ok(false),
+            },
             UnixMode::Server(_) => {
                 let listener = self
                     .listener
@@ -455,8 +462,10 @@ mod tests {
     use crate::memory::SharedArena;
     use crate::metadata::Metadata;
     use std::io::Write;
+    use std::os::fd::OwnedFd;
     use std::sync::OnceLock;
     use std::thread;
+    use std::time::Instant;
     use tempfile::tempdir;
 
     fn test_arena() -> &'static SharedArena {
@@ -616,6 +625,130 @@ mod tests {
             "the heartbeat after data came after {next:?}"
         );
         Ok(())
+    }
+
+    /// A Unix listener whose accept queue is full, and the connections that
+    /// fill it. A backlog of zero holds one connection; with that one never
+    /// accepted, a blocking connect waits for room and a non-blocking one
+    /// answers `EAGAIN`. That is Linux's behaviour, not a promise: a kernel
+    /// that queues more leaves the queue unfilled, and the test that asked is
+    /// skipped with a note rather than failed.
+    fn a_listener_with_a_full_backlog(path: &Path) -> Option<(UnixListener, Vec<OwnedFd>)> {
+        use rustix::io::Errno;
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
+            socket_with,
+        };
+        let addr = SocketAddrUnix::new(path).unwrap();
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        bind(&fd, &addr).unwrap();
+        listen(&fd, 0).unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            let client = socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            match connect(&client, &addr) {
+                Ok(()) => queued.push(client),
+                Err(Errno::AGAIN) => return Some((UnixListener::from(fd), queued)),
+                Err(e) => panic!("filling the accept queue: {e}"),
+            }
+        }
+        eprintln!("skipping: the listener's accept queue never filled on this kernel");
+        None
+    }
+
+    /// A connect to a listener whose accept queue is full comes back within
+    /// the poll, as `WouldBlock`, and completes once the listener makes room
+    /// (#763). `produce` used to block in `UnixStream::connect` until the
+    /// server accepted, out of reach of `stop()`.
+    #[test]
+    fn a_connect_to_a_full_backlog_comes_back_within_the_poll() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("full.sock");
+        let Some((listener, _queued)) = a_listener_with_a_full_backlog(&path) else {
+            return;
+        };
+        let mut src = UnixSrc::connect(&path).unwrap();
+
+        // The call runs on a thread of its own, so a connect that blocks
+        // fails the test instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let call = Instant::now();
+            let mut ctx = ProduceContext::without_buffer();
+            let result = src.produce(&mut ctx);
+            let _ = tx.send((
+                matches!(result, Ok(ProduceResult::WouldBlock)),
+                call.elapsed(),
+            ));
+            src
+        });
+        let answer = rx.recv_timeout(Duration::from_secs(2));
+        // Room in the queue either way: a connect still blocked completes,
+        // and the worker ends.
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {}
+        let (would_block, took) =
+            answer.expect("produce blocked in connect() on a full accept queue");
+        assert!(would_block, "a full accept queue is not yet a connection");
+        assert!(
+            took < Duration::from_millis(500),
+            "one produce waited {took:?}"
+        );
+
+        // With room, the next calls connect, and the connection carries data.
+        let mut src = worker.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !src.connected {
+            assert!(Instant::now() < deadline, "never connected");
+            let mut ctx = ProduceContext::without_buffer();
+            assert!(matches!(
+                src.produce(&mut ctx),
+                Ok(ProduceResult::WouldBlock)
+            ));
+        }
+        // The connect's send timeout is not left on the stream.
+        let stream = src.stream.as_ref().expect("connected");
+        assert_eq!(stream.write_timeout().unwrap(), None);
+        let (mut peer, _) = listener.accept().expect("the source's connection");
+        peer.write_all(b"hi").unwrap();
+        let (buffer, _) = next_buffer(&mut src);
+        assert_eq!(buffer.as_bytes(), b"hi");
+    }
+
+    /// A connect with no server behind the path fails the run, as it always
+    /// did: only a full accept queue is a reason to wait.
+    #[test]
+    fn a_client_connect_to_no_server_is_still_an_error() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        let mut src = UnixSrc::connect(&missing).unwrap();
+        let mut ctx = ProduceContext::without_buffer();
+        match src.produce(&mut ctx) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            other => panic!("expected the missing path, got {other:?}"),
+        }
+
+        // A socket file whose listener is gone: refused.
+        let gone = dir.path().join("gone.sock");
+        drop(UnixListener::bind(&gone).unwrap());
+        let mut src = UnixSrc::connect(&gone).unwrap();
+        let mut ctx = ProduceContext::without_buffer();
+        match src.produce(&mut ctx) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
+            other => panic!("expected the refusal, got {other:?}"),
+        }
     }
 
     #[test]

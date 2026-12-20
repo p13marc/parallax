@@ -8,15 +8,19 @@
 //! the source is waiting for, so the stuck worker is freed and the runtime
 //! can shut down, and then fails.
 //!
-//! Two waits stayed long after that: a client-mode `TcpSrc`'s connect, which
+//! Three waits stayed long after that: a client-mode `TcpSrc`'s connect, which
 //! waited out the kernel's SYN retries against a host that does not answer
-//! (#639), and any wait of a source whose caller set a long read timeout,
-//! which was that long (#640).
+//! (#639), any wait of a source whose caller set a long read timeout, which
+//! was that long (#640), and a client-mode `UnixSrc`'s connect to a listener
+//! whose accept queue is full, which waited for the server to accept (#763).
 
 use parallax::element::Source;
 use parallax::elements::{NullSink, TcpSrc, UdpSrc, UnixSrc};
 use parallax::pipeline::{Executor, Pipeline};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::time::Duration;
 
 /// Run `source` into a `NullSink`, stop it after it has been idle for a
@@ -151,6 +155,66 @@ async fn a_tcpsrc_whose_connect_gets_no_answer_stops() {
     assert!(
         ended,
         "stop() did not reach a tcpsrc whose connect gets no answer"
+    );
+}
+
+/// A Unix listener whose accept queue is full, and the connections that fill
+/// it. A backlog of zero holds one connection; with that one never accepted,
+/// a blocking connect waits for room for as long as nobody accepts, and a
+/// non-blocking one answers `EAGAIN`. That is Linux's behaviour, not a
+/// promise: a kernel that queues more leaves the queue unfilled, and the test
+/// that asked is skipped with a note rather than failed.
+fn a_unix_listener_with_a_full_backlog(path: &Path) -> Option<(UnixListener, Vec<OwnedFd>)> {
+    use rustix::io::Errno;
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
+    };
+    let addr = SocketAddrUnix::new(path).unwrap();
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    bind(&fd, &addr).unwrap();
+    listen(&fd, 0).unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..8 {
+        let client = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        match connect(&client, &addr) {
+            Ok(()) => queued.push(client),
+            Err(Errno::AGAIN) => return Some((UnixListener::from(fd), queued)),
+            Err(e) => panic!("filling the accept queue: {e}"),
+        }
+    }
+    eprintln!("skipping: the listener's accept queue never filled on this kernel");
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unixsrc_whose_listener_has_a_full_backlog_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full.sock");
+    let Some((listener, queued)) = a_unix_listener_with_a_full_backlog(&path) else {
+        return;
+    };
+    let src = UnixSrc::connect(&path).unwrap();
+    let ended = stops_while_idle(src, move || {
+        // A closed listener refuses the blocked connect, which ends it.
+        drop(queued);
+        drop(listener);
+    })
+    .await;
+    assert!(
+        ended,
+        "stop() did not reach a unixsrc whose listener has a full accept queue"
     );
 }
 

@@ -6,11 +6,12 @@
 //! cancel a task inside a blocking syscall. A socket read with no timeout
 //! therefore made a source with no traffic impossible to stop: `stop()`
 //! waited for the next datagram, and so did `abort_and_wait()` (#572). Each
-//! wait is bounded now: for data, for a connection to accept, and for a
+//! wait is bounded now: for data, for a connection to accept, for a
 //! `TcpSrc`'s connect to complete (#639, which [`start_connect`] and
-//! [`connected_within`] answer). A source that heard nothing in it answers
-//! `ProduceResult::WouldBlock` (as `HttpStream::read` does after its
-//! `POLL_SLICE`).
+//! [`connected_within`] answer), and for room in the accept queue a
+//! `UnixSrc` connects to (#763, [`connect_unix_within`]). A source that
+//! heard nothing in it answers `ProduceResult::WouldBlock` (as
+//! `HttpStream::read` does after its `POLL_SLICE`).
 //!
 //! A caller's read timeout does not lengthen the wait (#640): it used to be
 //! the wait, and so also how long `stop()` could take. Where a source has
@@ -21,11 +22,14 @@
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The longest one `produce` call of a sync network source waits: for data,
-/// for a connection to accept, or for a TCP connect to complete. `stop()`
-/// and `abort()` take effect within it, whatever read timeout the caller set.
+/// for a connection to accept, for a TCP connect to complete, or for room
+/// in the accept queue of a Unix listener. `stop()` and `abort()` take
+/// effect within it, whatever read timeout the caller set.
 pub(crate) const RECV_POLL: Duration = Duration::from_millis(100);
 
 /// Whether a receive error is the wait running out (or a signal), not a
@@ -142,6 +146,48 @@ pub(crate) fn connected_within(fd: &OwnedFd, within: Duration) -> io::Result<boo
     }
     match rustix::net::sockopt::socket_error(fd)? {
         Ok(()) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Connect to the Unix socket at `path`, waiting up to `within` for room in
+/// its listener's accept queue. `Ok(None)`: the queue stayed full (or a
+/// signal came), and the socket is closed; the next call tries a new one.
+/// An `Err` is the connect's own failure: nothing at `path`, or nobody
+/// listening there.
+///
+/// A blocking `connect()` to a listener whose queue is full waits for room
+/// for as long as the socket's send timeout allows, which by default is
+/// forever (#763). A non-blocking one answers `EAGAIN` at once and leaves no
+/// connect under way, so the TCP scheme ([`start_connect`],
+/// [`connected_within`]) has nothing to follow. The connect blocks, then,
+/// under a send timeout of `within`, after which the kernel answers
+/// `EAGAIN`; a listener that accepts wakes it at once.
+pub(crate) fn connect_unix_within(path: &Path, within: Duration) -> io::Result<Option<UnixStream>> {
+    use rustix::io::Errno;
+    use rustix::net::sockopt::{Timeout, set_socket_timeout};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let addr = SocketAddrUnix::new(path)?;
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    // rustix refuses a send timeout of zero with EINVAL (the kernel would
+    // read it as no timeout, a wait forever), so the shortest is 1 ms.
+    set_socket_timeout(
+        &fd,
+        Timeout::Send,
+        Some(within.max(Duration::from_millis(1))),
+    )?;
+    match rustix::net::connect(&fd, &addr) {
+        Ok(()) => {
+            // Connected: what is left is a plain stream.
+            set_socket_timeout(&fd, Timeout::Send, None)?;
+            Ok(Some(UnixStream::from(fd)))
+        }
+        Err(Errno::AGAIN) | Err(Errno::INTR) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
