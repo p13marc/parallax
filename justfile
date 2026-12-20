@@ -12,9 +12,11 @@ build:
 build-release:
     cargo build --release
 
-# Run all tests with nextest
+# Run all tests with nextest. tests/plugin_load.rs loads the example
+# plugin's library, built first with the same (default) features (#735).
 test:
-    cargo nextest run
+    cargo build -p example-plugin
+    PARALLAX_TEST_PLUGIN="${CARGO_TARGET_DIR:-target}/debug/libexample_plugin.so" cargo nextest run
 
 # Run tests with verbose output
 test-verbose:

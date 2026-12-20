@@ -43,7 +43,8 @@ What a rule may leave out is decided by what the job reads:
                   less `docs`, which documents the library only
   iced            the player and parallax-iced, which depend on the root
                   crate's library, and the files the Flatpak ships
-  workspace_members  the macros crate and the example plugin
+  workspace_members  the macros crate and the example plugin (which `test`
+                  also builds and runs: tests/plugin_load.rs loads it)
   web             parallax-core, parallax-media and parallax-web, none of
                   which depends on the root crate
   deny            manifests, the lockfile, deny.toml
@@ -126,8 +127,9 @@ ENGINE = frozenset({
 # Those that also build its tests, examples and benches (`--all-targets`,
 # `nextest`).
 ENGINE_TARGETS = ENGINE - {"docs"}
-# What depends on the root crate's library from outside it.
-DEPENDENTS = frozenset({"iced", "workspace_members"})
+# What depends on the root crate's library from outside it (`test` builds
+# the example plugin, for tests/plugin_load.rs).
+DEPENDENTS = frozenset({"iced", "test", "workspace_members"})
 # The tests `audits` runs on every change: what they read needs no rule.
 AUDIT_TESTS = frozenset({
     "tests/no_second_paths.rs", "tests/readme_features.rs",
@@ -144,7 +146,9 @@ RUNNERS = [
     ("parallax-iced/", frozenset({"iced"})),
     ("parallax-player/", frozenset({"iced"})),
     ("parallax-macros/", frozenset({"feature_gates", "workspace_members"})),
-    ("examples/example-plugin/", frozenset({"workspace_members"})),
+    # tests/plugin_load.rs builds the plugin and runs it in `test`'s
+    # default-feature run.
+    ("examples/example-plugin/", frozenset({"workspace_members", "test"})),
     ("src/", ENGINE_TARGETS),
     ("tests/", ENGINE_TARGETS),
     ("benches/", ENGINE_TARGETS),
@@ -173,7 +177,10 @@ RULES = [
     ("parallax-web/**", frozenset({"web"})),
     # Optional (`macros`), so only what enables it and what clippies it.
     ("parallax-macros/**", frozenset({"feature_gates", "workspace_members"})),
-    ("examples/example-plugin/**", frozenset({"workspace_members"})),
+    # Clippied by `workspace_members`; built, loaded and run by
+    # tests/plugin_load.rs, which names no feature: of a pull request's test
+    # runs, `test`'s default-feature one is the one that runs it.
+    ("examples/example-plugin/**", frozenset({"workspace_members", "test"})),
     # The engine. Its Rust files are narrowed, by what compiles each one,
     # in `refine`; these are the answers when it cannot say.
     ("src/**", ENGINE | DEPENDENTS),
@@ -1834,7 +1841,7 @@ SELF_TEST = [
     (["flatpak/com.github.p13marc.ParallaxPlayer.metainfo.xml"], {"iced"}),
     (["parallax-web/src/lib.rs", "parallax-web/viewer/main.js"], {"web"}),
     (["parallax-macros/src/lib.rs"], {"feature_gates", "workspace_members"}),
-    (["examples/example-plugin/src/lib.rs"], {"workspace_members"}),
+    (["examples/example-plugin/src/lib.rs"], {"workspace_members", "test"}),
     # The engine, by what compiles each file (`refine`). Ungated: everything
     # that builds the root crate, as every src/ file used to.
     (["src/pipeline/mod.rs"], ENGINE | DEPENDENTS),
@@ -2060,6 +2067,15 @@ def self_test_engine(files):
             if env.get(SELECT_ENV) != SELECT_VALUE:
                 fail(f"ci.yml: {job} selects tests but does not set `{SELECT_ENV}: {SELECT_VALUE}` "
                      "in its env: a scheduled or manual run, or a lockfile change, would select too")
+    # tests/plugin_load.rs skips without PARALLAX_TEST_PLUGIN (#735): `test`
+    # must build the example plugin and name its library, or the one run
+    # that loads it would pass having loaded nothing.
+    env, steps = job_commands(blocks["test"])
+    if "cargo build -p example-plugin" not in [script.strip() for script, _ in steps] \
+            or env.get("PARALLAX_TEST_PLUGIN") != "target/debug/libexample_plugin.so":
+        fail("ci.yml: test no longer builds the example plugin (`cargo build -p example-plugin`) and "
+             "names it (`PARALLAX_TEST_PLUGIN: target/debug/libexample_plugin.so`): "
+             "tests/plugin_load.rs would skip")
     # The reader, on lines written to exercise it: a folded block, a quoted
     # scalar, a wrapped cargo, a working directory, a quoted selection.
     for lines, wanted in [

@@ -272,10 +272,19 @@ jobs:
         with:
           cache-targets: false
           save-if: ${{ github.event_name != 'pull_request' }}
+      # tests/plugin_load.rs loads the example plugin's library (#735), and
+      # skips without PARALLAX_TEST_PLUGIN. It is built here, with the
+      # default features, and named for this run only: the types that cross
+      # into a plugin must have one layout on both sides, and the two runs
+      # below have features that change it (this one adds only the
+      # dev-dependencies' features, which touch none of those types).
+      - run: cargo build -p example-plugin
       # Every test, with no features: the one run that never selects. The
       # two below build only what their features can change (`--tests`),
       # unless `changes` says this is a full run (CI_SELECT_TESTS).
       - run: cargo nextest run
+        env:
+          PARALLAX_TEST_PLUGIN: target/debug/libexample_plugin.so
       - run: cargo test --doc
       # #176: the job's three feature combos build into one container
       # overlay on the runner's 50G root disk, and their combined target/
