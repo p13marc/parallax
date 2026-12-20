@@ -392,9 +392,11 @@ fn determine_element_strategy(hints: &ExecutionHints) -> ElementStrategy {
 /// Cooperative wind-down, shared by everything that can end the run (#191).
 ///
 /// Raising the flag alone is not enough: a *paused* pipeline holds its
-/// producer and sink loops on the pause gate and its pacers against a frozen
-/// clock, so none of them would ever observe the flag. `begin()` therefore
-/// also resumes — the pause state is installed by `start()` once it exists.
+/// pacers against a frozen clock, and nothing in their wait reads the flag.
+/// `begin()` therefore also resumes — the pause state is installed by
+/// `start()` once it exists. The loops held by the pause gate itself (the
+/// producers' and the sinks') read the flag, so it ends their hold even
+/// where no un-pause follows (#746).
 struct Shutdown {
     /// Checked by producer loops between `produce()` calls. Kept as its own
     /// `Arc` so the existing task plumbing that carries a bare
@@ -425,6 +427,19 @@ impl Shutdown {
         self.cut.load(Ordering::Acquire)
     }
 
+    /// Whether the run is winding down: the stop flag is up.
+    ///
+    /// The flag outranks the pause gate in every loop that holds on it —
+    /// the sources and the source-style demuxers read it bare, the sinks
+    /// through this (#746) — so the end of a run never rests on the
+    /// un-pause alone. The flag can be up with the gate still closed: for
+    /// the moment between the two in `begin()`, and for good when an
+    /// element on the RT thread asks to quit, which raises the flag from
+    /// that thread and opens no gate.
+    fn is_stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
     /// Under a cut, wait to be cancelled where this stands: no buffer more,
     /// no goodbye. Every sink receive path calls it before a buffer.
     async fn hold_if_cut(&self) {
@@ -438,8 +453,9 @@ impl Shutdown {
     }
 
     /// Ask the whole pipeline to wind down: raise the cooperative stop flag
-    /// and, if the pipeline is paused, resume it so the gated loops and
-    /// frozen-clock pacers can actually reach their stop checks.
+    /// and, if the pipeline is paused, resume it, so the pacers waiting
+    /// against a frozen clock see it move again. The gated loops need only
+    /// the flag (#746).
     fn begin(&self) {
         // The flag goes up before the un-pause takes the pause lock, so a
         // `pause()` racing this one either lands first and is undone here
@@ -1039,11 +1055,11 @@ impl PipelineHandle {
     /// to stop a pipeline with live (infinite) sources — [`abort`](Self::abort)
     /// alone cannot end a source loop that never reaches an await point.
     ///
-    /// A paused pipeline is resumed first, so that the held loops reach
-    /// their stop checks and the tail plays out; like
-    /// [`resume`](Self::resume), that posts `StateChanged{Idle → Running}`,
-    /// before this returns (#745). An abort and a fatal error un-pause the
-    /// same way.
+    /// A paused pipeline is resumed first, so that the tail plays out
+    /// against a running clock (the held loops end their hold on the flag
+    /// itself, #746); like [`resume`](Self::resume), that posts
+    /// `StateChanged{Idle → Running}`, before this returns (#745). An abort
+    /// and a fatal error un-pause the same way.
     ///
     /// Limitation: a source blocked *inside* a synchronous `produce()` call
     /// (e.g. waiting on a hardware frame with no timeout) only observes the
@@ -1357,19 +1373,29 @@ impl PipelineHandle {
     /// sink loops. A gated sink delivers [`Event::Pause`] to its element
     /// (`AlsaSink` pauses or silences its device buffer, so audio stops
     /// within a period instead of draining seconds of queued stream) and
-    /// holds its first fresh buffer for resume — pause is not flush, nothing
-    /// is dropped. A sink fed by an RT thread holds too, and what it holds
-    /// waits in the bridge in front of it; a source on an RT thread makes
-    /// nothing until resumed. Transforms are deliberately not gated: they
-    /// park on backpressure, and staying live is what lets a flushing seek
-    /// propagate while paused. Posts `StateChanged{Running → Idle}` on the
-    /// bus.
+    /// holds its first fresh buffer for resume — pause is not flush. It
+    /// drops only what a flushing seek has made stale, or is about to:
+    /// while a flushing seek is on its way back to it (#531), what reaches
+    /// it is from before the seek, so it is discarded rather than held, and
+    /// if a node upstream refuses that seek, the discarded backlog (no more
+    /// than the links in front of that node hold) is lost (#606). A sink
+    /// fed by an RT thread holds too, and what it holds waits in the bridge
+    /// in front of it, where nothing is dropped (a bridge carries no seek);
+    /// a source on an RT thread makes nothing until resumed. Transforms are
+    /// deliberately not gated: they park on backpressure, and staying live
+    /// is what lets a flushing seek propagate while paused. Posts
+    /// `StateChanged{Running → Idle}` on the bus.
     ///
     /// A run that is winding down — after [`stop`](Self::stop), an abort,
-    /// a fatal error or a sink's [`Error::Shutdown`] — is not paused: the
-    /// call does nothing and posts nothing. The wind-down un-pauses so the
-    /// held loops reach their stop checks, and a pause after it would hold
-    /// them again.
+    /// a fatal error or an element's [`Error::Shutdown`] — cannot be
+    /// paused: the call does nothing and posts nothing. A held sink or
+    /// source ends its hold on the wind-down itself, gate open or not. The
+    /// wind-down also un-pauses, so that the sinks pacing against the clock
+    /// see it run again (a pause after it would freeze it for good), with
+    /// one exception: when an element scheduled on an RT thread asks to
+    /// quit, nothing un-pauses. A pipeline paused at that moment stays
+    /// paused ([`is_paused`](Self::is_paused) answers `true`), and a sink
+    /// pacing against the clock waits on it until [`resume`](Self::resume).
     ///
     /// Safe from several threads at once: `pause`, [`resume`](Self::resume)
     /// and the wind-down's un-pause each change the gate and the clock and
@@ -1686,8 +1712,9 @@ impl Executor {
             events.clone(),
             bus_handle.clone(),
         ));
-        // #191: a wind-down must be able to un-pause, or gated loops and
-        // frozen-clock pacers never observe the stop flag.
+        // #191: a wind-down must be able to un-pause, or the pacers never
+        // see a frozen clock move (the gated loops read the stop flag
+        // themselves, #746).
         shutdown.install_pause(Arc::clone(&pause));
         let mut runtime = RuntimeControls {
             controls: Vec::new(),

@@ -684,9 +684,10 @@ async fn a_pause_inside_a_resume_leaves_the_gate_and_the_clock_agreeing() {
     handle.abort_and_wait().await;
 }
 
-/// A run winding down is never paused (#668). The wind-down un-pauses, so
-/// the gated loops reach their stop checks (#191); a `pause()` after it
-/// held them again, the hang that un-pause is there to prevent.
+/// A run `stop()` winds down is never paused (#668). The wind-down
+/// un-pauses, so nothing on the way down waits against a frozen clock
+/// (#191); a `pause()` after it froze the clock again, the hang that
+/// un-pause is there to prevent.
 #[tokio::test]
 async fn a_pause_after_stop_does_nothing() {
     let handle = started_handle();
@@ -824,4 +825,231 @@ async fn a_kept_stopper_holds_neither_channel_open() {
     .await;
     assert!(drained.is_ok(), "a kept Stopper held the bus open");
     drop(stopper);
+}
+
+// ---- A held sink and the stop flag (#746) -----------------------------
+
+/// `total` buffers from an arena of its own, numbered 0, 1, … in their
+/// sequence field; `made` counts what it has made.
+struct Numbered {
+    arena: SharedArena,
+    made: Arc<AtomicU64>,
+    total: u64,
+}
+
+impl Source for Numbered {
+    fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+        let made = self.made.load(Ordering::Relaxed);
+        if made == self.total {
+            return Ok(ProduceResult::Eos);
+        }
+        self.arena.reclaim();
+        let Some(slot) = self.arena.acquire() else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        self.made.fetch_add(1, Ordering::Relaxed);
+        Ok(ProduceResult::OwnBuffer(Buffer::new(
+            MemoryHandle::new(slot),
+            Metadata::from_sequence(made),
+        )))
+    }
+}
+
+/// Logs each buffer (`buf:<sequence>`) and each event (`ev:<name>`), and
+/// waits in its first consume until the test lets go, without holding a
+/// worker.
+struct ParkedSink {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    release: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl crate::element::AsyncSink for ParkedSink {
+    async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+        let sequence = ctx.metadata().sequence;
+        self.log.lock().unwrap().push(format!("buf:{sequence}"));
+        if let Some(release) = self.release.take() {
+            release.notified().await;
+        }
+        Ok(())
+    }
+
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("ev:{}", event.name()));
+        Some(event)
+    }
+}
+
+/// The buffers, the pause and the resume a [`ParkedSink`] logged, in order.
+fn held_log(log: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.starts_with("buf:") || *e == "ev:pause" || *e == "ev:resume")
+        .cloned()
+        .collect()
+}
+
+/// Bounded by the clock. Timers are safe here: the sinks in these tests
+/// wait without holding a worker.
+async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A sink holding a buffer for a pause ends its hold once the run winds
+/// down, whether the gate opens or not (#746). It left the hold only when
+/// the gate opened, and while it held a buffer it read nothing behind it:
+/// not the end of the stream, and not the stop flag. Every wind-down that
+/// goes through `Shutdown::begin` opens the gate, and #668 keeps a pause
+/// from closing it again, but the sink was only as safe as that. Here the
+/// flag goes up and the gate stays closed, which is what any path that
+/// raises the flag without the un-pause leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_sink_ends_its_hold_on_the_stop_flag() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let made = Arc::new(AtomicU64::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        Numbered {
+            arena: SharedArena::new(64, 8).unwrap(),
+            made: made.clone(),
+            total: 3,
+        },
+    );
+    let sink = pipeline.add_async_sink(
+        "sink",
+        ParkedSink {
+            log: log.clone(),
+            release: Some(release.clone()),
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+
+    // The sink waits in its first buffer; the other two queue behind it,
+    // and the end of the stream behind them.
+    wait_until(
+        || made.load(Ordering::Relaxed) == 3 && held_log(&log).contains(&"buf:0".to_string()),
+        "the sink to take its first buffer",
+    )
+    .await;
+    handle.pause();
+    release.notify_one();
+    wait_until(
+        || held_log(&log).contains(&"ev:pause".to_string()),
+        "the sink to hold for the pause",
+    )
+    .await;
+
+    // A wind-down that left the gate closed.
+    handle.shutdown.stop.store(true, Ordering::Release);
+    assert!(handle.is_paused());
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the held sink waited for the gate after the stop flag: the run never ended")
+        .unwrap();
+    assert_eq!(
+        held_log(&log),
+        ["buf:0", "ev:pause", "ev:resume", "buf:1", "buf:2"],
+        "the held buffer and the rest of the stream play out after one resume"
+    );
+}
+
+/// The bridge path's twin (#746): a sink holding for a pause in front of
+/// a full RT bridge ends its hold on the stop flag, gate open or not. It
+/// waited for the gate or the bridge's eventfd only, and with the bridge
+/// full, the RT thread's transform held back by it and the source waiting
+/// for room in front of that, neither ever came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sink_held_behind_a_full_bridge_ends_its_hold_on_the_stop_flag() {
+    /// A pass-through on the RT thread.
+    struct RtForward;
+
+    impl Transform for RtForward {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::single(buffer))
+        }
+
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        Numbered {
+            arena: SharedArena::new(64, 32).unwrap(),
+            made: Arc::new(AtomicU64::new(0)),
+            total: 24,
+        },
+    );
+    let rt = pipeline.add_transform("rt", RtForward);
+    let sink = pipeline.add_async_sink(
+        "sink",
+        ParkedSink {
+            log: log.clone(),
+            release: Some(release.clone()),
+        },
+    );
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, sink).unwrap();
+    let mut config = ExecutorConfig::hybrid();
+    config.rt.bridge_capacity = 4;
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+
+    // The sink waits in its first buffer; behind it both bridges fill, the
+    // RT transform holds a buffer it has no room for, and the source waits
+    // to push the next.
+    wait_until(
+        || {
+            held_log(&log).contains(&"buf:0".to_string())
+                && handle.bridges.len() == 2
+                && handle.bridges.iter().all(|bridge| bridge.is_full())
+        },
+        "the bridges to fill",
+    )
+    .await;
+    handle.pause();
+    release.notify_one();
+    wait_until(
+        || held_log(&log).contains(&"ev:pause".to_string()),
+        "the sink to hold for the pause",
+    )
+    .await;
+
+    // A wind-down that left the gate closed.
+    handle.shutdown.stop.store(true, Ordering::Release);
+    assert!(handle.is_paused());
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the held sink waited for the gate after the stop flag: the run never ended")
+        .unwrap();
+    let log = held_log(&log);
+    assert_eq!(log[..3], ["buf:0", "ev:pause", "ev:resume"], "{log:?}");
+    // What was in flight plays out in order: the two bridges, the buffer
+    // the RT transform held, and the one the source was pushing.
+    let played: Vec<u64> = log[3..]
+        .iter()
+        .map(|e| e.strip_prefix("buf:").unwrap().parse().unwrap())
+        .collect();
+    assert!(played.len() >= 9, "the tail was lost: {log:?}");
+    assert_eq!(
+        played,
+        (1..=played.len() as u64).collect::<Vec<_>>(),
+        "the tail was reordered or has a gap: {log:?}"
+    );
 }

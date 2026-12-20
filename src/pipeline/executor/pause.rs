@@ -43,8 +43,9 @@ pub(super) struct PauseControl {
     /// The shared running-time base, when the pipeline has a clock.
     sync: Option<Arc<SyncBase>>,
     /// The wind-down's flag (`Shutdown::stop`): a run winding down is not
-    /// paused. `begin()` un-pauses so that the held loops can reach their
-    /// stop checks (#191), and a pause after it would hold them again.
+    /// paused. `begin()` un-pauses so that nothing on the way down waits
+    /// against a frozen clock (#191), and a pause after it would freeze the
+    /// clock again.
     stopping: Arc<AtomicBool>,
     /// The handle's event channel, where a transition is announced.
     ///

@@ -12,6 +12,22 @@ pub(super) struct PositionMap {
     pub(super) shift: i64,
 }
 
+/// How long a sink holding for a pause waits before it looks again at what
+/// can end the hold. The channel path's drain polls everything this way:
+/// the gate, the stop flag, its upstream inbox and its link. The bridge
+/// path wakes for the gate and the bridge, and looks only for the stop
+/// flag, which wakes nothing (#746).
+const HOLD_POLL: Duration = Duration::from_millis(5);
+
+/// Whether a sink holds for the pause: the gate is closed and the run is
+/// not winding down. The stop flag outranks the gate (#746), as it does in
+/// the sources' loops: a held sink used to leave its hold only when the
+/// gate opened, so a run whose flag went up without the un-pause never
+/// ended (`Shutdown::is_stopping`).
+fn holds_for_pause(pause_rx: &watch::Receiver<bool>, wind_down: &Shutdown) -> bool {
+    *pause_rx.borrow() && !wind_down.is_stopping()
+}
+
 /// A sink's run ends in error: its goodbye says why, then the run hears it.
 /// Every fatal exit goes this way, the shed limit
 /// (`ExecutorConfig::shed_fatal_after`) included (#535): that exit used to
@@ -183,17 +199,28 @@ pub(super) fn spawn_sink_task(
                 // flush: it replays right after resume. Eos/Error end the
                 // hold — a run that has ended stays ended, paused or not.
                 //
+                // So does the stop flag (#746), as in the producer loops: a
+                // run winding down is not held, gate open or not. With a
+                // buffer stashed the drain reads nothing behind it, so the
+                // end of the stream the sources send on seeing the flag
+                // would wait behind the stash for a gate that may not open
+                // (an RT element that quits raises the flag and opens
+                // none). The flag ends the hold at the loop head as well:
+                // otherwise a gate left closed would bring the loop back
+                // into the drain every round, telling the element `Pause`
+                // and `Resume` with nothing in between.
+                //
                 // A sink parked on an idle channel wakes for the gate as well
                 // (#615). It used to see the gate only with the next message,
                 // which it consumed first: the first picture after a seek
                 // that landed while paused was presented while paused.
                 let msg = if let Some(msg) = replay.take() {
                     Some(msg)
-                } else if *pause_rx.borrow() {
+                } else if holds_for_pause(&pause_rx, &wind_down) {
                     let _ = element.handle_downstream_event(Event::Pause);
                     let mut stashed: Option<Message> = None;
                     let mut closed = false;
-                    while *pause_rx.borrow() {
+                    while holds_for_pause(&pause_rx, &wind_down) {
                         // Upstream events must keep moving while paused — a
                         // seek lands during pause by design (#71), and since
                         // #163 its path runs through this sink.
@@ -247,9 +274,9 @@ pub(super) fn spawn_sink_task(
                         }
                         // Holding a fresh buffer: stop draining (its
                         // successors keep FIFO order in the channel) and
-                        // just wait for resume.
+                        // just wait for resume, or the stop flag.
                         if stashed.is_some() {
-                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            tokio::time::sleep(HOLD_POLL).await;
                             continue;
                         }
                         match rx.try_recv() {
@@ -274,7 +301,7 @@ pub(super) fn spawn_sink_task(
                             }
                             Ok(terminal) => stashed = Some(terminal),
                             Err(TryRecvError::Empty) => {
-                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                tokio::time::sleep(HOLD_POLL).await;
                             }
                             // Disconnected only fires once the queue is empty
                             // AND every sender is gone, so buffered messages
@@ -593,6 +620,11 @@ pub(super) fn spawn_sink_task(
             // The end of the stream ends the hold, as on the channel path:
             // an RT thread that has finished and an empty bridge end the run,
             // paused or not; buffers still in the bridge wait for the resume.
+            // The stop flag ends it too (#746), as on the channel path: a run
+            // winding down is not held, gate open or not. Raising the flag
+            // wakes neither the gate nor the bridge, so a held sink also
+            // looks every `HOLD_POLL`: with the bridge full and the RT
+            // thread's transforms held back by it, nothing else would come.
             //
             // A sink parked on an empty bridge wakes for the gate as well
             // (#615's case on this path). The gate is read with `borrow()`,
@@ -604,7 +636,7 @@ pub(super) fn spawn_sink_task(
             // Whether the element was told `Pause` and not yet `Resume`.
             let mut held = false;
             loop {
-                let paused = *pause_rx.borrow();
+                let paused = holds_for_pause(&pause_rx, &wind_down);
                 if paused != held {
                     held = paused;
                     let event = if held { Event::Pause } else { Event::Resume };
@@ -619,7 +651,7 @@ pub(super) fn spawn_sink_task(
                 // the gate, because a resume landing after the read above
                 // has not been told to the element yet.
                 while !held
-                    && !*pause_rx.borrow()
+                    && !holds_for_pause(&pause_rx, &wind_down)
                     && let Some(buffer) = bridge.try_pop()
                 {
                     // The drain never waits, so a cut lands only here.
@@ -708,9 +740,10 @@ pub(super) fn spawn_sink_task(
                     let _ = element.handle_downstream_event(event);
                     break;
                 }
-                // Wait for more data, the end of the stream, or the gate.
-                // Both waits are cancel-safe: the eventfd is read only once it
-                // is readable, and the losing one resumes next round.
+                // Wait for more data, the end of the stream, or the gate, and
+                // while held for the stop flag too. The waits are cancel-safe:
+                // the eventfd is read only once it is readable, and the losing
+                // ones resume next round.
                 let woke = tokio::select! {
                     biased;
                     changed = pause_rx.changed(), if pause_open => {
@@ -718,6 +751,7 @@ pub(super) fn spawn_sink_task(
                         Ok(())
                     }
                     woke = bridge.data_eventfd().wait_async() => woke,
+                    () = tokio::time::sleep(HOLD_POLL), if held => Ok(()),
                 };
                 if let Err(e) = woke {
                     tracing::error!("sink '{}': bridge eventfd error: {}", name, e);

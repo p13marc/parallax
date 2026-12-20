@@ -43,6 +43,23 @@ track's position at that time names, so one landing covers every track. A
 file whose cues name only other tracks now seeks without an index, as a
 cue-less file does.
 
+### Fixed: a paused sink ends its hold when the run winds down, and `pause()` says what it drops (#746, #721)
+
+A sink holding a buffer for a pause left its hold only when the pause gate
+opened, and while it held a buffer it read nothing behind it: not the end
+of the stream, and not the run's stop flag. `stop()` opens the gate, so it
+worked, but one path raises the flag and opens no gate: an element on the
+RT thread that answers `Error::Shutdown` while the pipeline is paused. A
+sink in a task that was holding a buffer then never ended, and `wait()`
+never returned. Both of the sink's paths, the link and the RT bridge, now
+end the hold on the stop flag, as the sources' loops always did; a sink
+held behind a bridge looks at the flag every 5 ms while paused. That RT
+path still does not resume the pipeline (nor post `Idle → Running`), so a
+sink pacing against the clock waits there until `resume()`. The rustdoc of `PipelineHandle::pause`
+also said that a paused sink drops nothing. It drops what a flushing seek
+on its way back to it would discard (#531), and a seek refused upstream
+loses that backlog; it now says so.
+
 ### Fixed: `AutoVideoSink` refuses to upload a tiled dma-buf (#577)
 
 When importing a dma-buf failed, the GPU backend fell back to uploading,
