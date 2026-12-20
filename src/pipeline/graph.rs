@@ -532,6 +532,13 @@ fn pad_list(pads: &[Pad]) -> String {
     pads.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
 }
 
+/// One line per converter chain negotiation wants, for a `prepare()` error.
+fn write_insertions(msg: &mut String, pending: &[ConverterInsertion]) {
+    for conv in pending {
+        writeln!(msg, "  - Link {}: {}", conv.link_id, conv.reason).unwrap();
+    }
+}
+
 impl Pipeline {
     /// Create a new empty pipeline.
     pub fn new() -> Self {
@@ -763,9 +770,21 @@ impl Pipeline {
     /// and converters would be needed. Use `set_converter_policy()` or
     /// `prepare_with_auto_converters()` to allow automatic converter insertion.
     ///
+    /// When it inserts converters, it negotiates the graph again with them in
+    /// it, and inserts what that pass finds too — a converter can disagree
+    /// with its own neighbour, as the scaler a downscale puts first does with
+    /// a 10-bit source — until a pass finds nothing to convert (#739). A
+    /// graph that still needs converters after four rounds is an error that
+    /// names its links; a successful `prepare()` leaves
+    /// [`pending_converters`](Self::pending_converters) empty. That error
+    /// leaves the converters already inserted in the graph, and the
+    /// pipeline has no way to take them out: calling `prepare()` (or
+    /// `run()`, which prepares) again inserts more rounds on top of them,
+    /// so build the pipeline again instead of retrying.
+    ///
     /// Returns an error if the transition is invalid or negotiation fails.
     pub fn prepare(&mut self) -> Result<()> {
-        self.prepare_internal(self.converter_policy)
+        self.prepare_internal(self.converter_policy, crate::negotiation::builtin_registry)
     }
 
     /// Prepare the pipeline with automatic converter insertion.
@@ -779,11 +798,19 @@ impl Pipeline {
     /// pipeline.prepare()?;
     /// ```
     pub fn prepare_with_auto_converters(&mut self) -> Result<()> {
-        self.prepare_internal(ConverterPolicy::Warn)
+        self.prepare_internal(ConverterPolicy::Warn, crate::negotiation::builtin_registry)
     }
 
     /// Internal prepare implementation that respects the given policy.
-    fn prepare_internal(&mut self, policy: ConverterPolicy) -> Result<()> {
+    ///
+    /// `registry` builds the converter registry each negotiation pass plans
+    /// with: the built-in one, except in the test that needs a converter
+    /// which never settles.
+    fn prepare_internal(
+        &mut self,
+        policy: ConverterPolicy,
+        registry: fn() -> ConverterRegistry,
+    ) -> Result<()> {
         match self.state {
             PipelineState::Suspended => {
                 // Validate pipeline structure
@@ -794,35 +821,10 @@ impl Pipeline {
                 // link, so the error can name them instead of just reporting a
                 // format mismatch.
                 if !self.is_negotiated() {
-                    self.negotiate_with_registry(Some(crate::negotiation::builtin_registry()))?;
+                    self.negotiate_with_registry(Some(registry()))?;
                 }
 
-                // Handle pending converters based on policy
-                let pending = self.pending_converters();
-                if !pending.is_empty() {
-                    match policy {
-                        ConverterPolicy::Deny => {
-                            // Build a helpful error message
-                            return Err(self.build_converter_needed_error(pending));
-                        }
-                        ConverterPolicy::Warn => {
-                            // Log warnings for each converter
-                            for conv in pending {
-                                tracing::warn!(
-                                    "Auto-inserting converter for link {}: {}. \
-                                     Consider adding an explicit converter element to avoid hidden costs.",
-                                    conv.link_id,
-                                    conv.reason
-                                );
-                            }
-                            self.insert_pending_converters()?;
-                        }
-                        ConverterPolicy::Allow => {
-                            // Insert silently
-                            self.insert_pending_converters()?;
-                        }
-                    }
-                }
+                self.insert_converters(policy, registry)?;
 
                 self.state = PipelineState::Idle;
                 self.dump_dot_if_env("idle");
@@ -841,13 +843,85 @@ impl Pipeline {
         }
     }
 
+    /// How many rounds of insertion `prepare()` runs before it gives up on a
+    /// graph whose converters do not settle (#739).
+    ///
+    /// A chain that settles does so in a round or two: the scaler a 10-bit
+    /// downscale puts first gets a `videoconvert` in front of it, and the
+    /// next pass finds nothing. The bound is for a converter whose declared
+    /// caps re-create the conflict it was inserted for (a `videoconvert`
+    /// asked for a format it does not write emits its default), which would
+    /// otherwise be inserted for ever.
+    const CONVERTER_ROUNDS: usize = 4;
+
+    /// Splice in the converter chains negotiation found, pass after pass,
+    /// until a pass finds none to insert (#739).
+    ///
+    /// [`insert_pending_converters`](Self::insert_pending_converters)
+    /// negotiates the graph again with the chains in it, and that pass can
+    /// find more: a hop into or out of a converter whose caps do not meet
+    /// its neighbour's. `prepare()` used to splice the first pass's chains
+    /// only, and returned `Ok` with the rest pending, on a graph whose
+    /// unconverted link failed at its first buffer.
+    ///
+    /// Under Deny the error is what the first pass found; past
+    /// [`CONVERTER_ROUNDS`](Self::CONVERTER_ROUNDS) rounds it is the links
+    /// still pending. The converters already spliced stay in the graph, and
+    /// the negotiation that found the rest stays readable through
+    /// [`pending_converters`](Self::pending_converters).
+    fn insert_converters(
+        &mut self,
+        policy: ConverterPolicy,
+        registry: fn() -> ConverterRegistry,
+    ) -> Result<()> {
+        let mut rounds = 0;
+        loop {
+            let pending = self.pending_converters();
+            if pending.is_empty() {
+                return Ok(());
+            }
+            match policy {
+                ConverterPolicy::Deny => return Err(self.build_converter_needed_error(pending)),
+                _ if rounds == Self::CONVERTER_ROUNDS => {
+                    return Err(Self::converters_unsettled_error(pending, rounds));
+                }
+                ConverterPolicy::Warn => {
+                    for conv in pending {
+                        tracing::warn!(
+                            "Auto-inserting converter for link {}: {}. \
+                             Consider adding an explicit converter element to avoid hidden costs.",
+                            conv.link_id,
+                            conv.reason
+                        );
+                    }
+                }
+                ConverterPolicy::Allow => {}
+            }
+            self.insert_pending_converters(registry)?;
+            rounds += 1;
+        }
+    }
+
+    /// The error for a graph that still needs converters after
+    /// [`CONVERTER_ROUNDS`](Self::CONVERTER_ROUNDS) rounds of insertion.
+    fn converters_unsettled_error(pending: &[ConverterInsertion], rounds: usize) -> Error {
+        let mut msg = format!(
+            "converters do not settle: after {rounds} rounds of insertion, \
+             negotiation still finds links to convert.\n\n"
+        );
+        write_insertions(&mut msg, pending);
+        msg.push_str(
+            "\nA converter whose caps do not meet its neighbour's re-creates the conflict \
+             it was inserted for. Add explicit converter elements to the pipeline.\n",
+        );
+        Error::Negotiation(msg)
+    }
+
     /// Build a helpful error message when converters are needed but policy is Deny.
     fn build_converter_needed_error(&self, pending: &[ConverterInsertion]) -> Error {
         let mut msg = String::from("converters are needed but policy is Deny.\n\n");
 
-        for conv in pending {
-            writeln!(msg, "  - Link {}: {}", conv.link_id, conv.reason).unwrap();
-        }
+        write_insertions(&mut msg, pending);
 
         msg.push_str("\nSuggestions:\n");
         msg.push_str("  1. Add explicit converter elements to your pipeline\n");
@@ -2169,7 +2243,9 @@ impl Pipeline {
     /// Get the list of converters that need to be inserted (if any).
     ///
     /// After negotiation, this returns the converters that should be
-    /// inserted to bridge incompatible formats between elements.
+    /// inserted to bridge incompatible formats between elements. After a
+    /// successful [`prepare`](Self::prepare) it is empty: `prepare()` inserts
+    /// what each negotiation pass finds until one finds nothing (#739).
     pub fn pending_converters(&self) -> &[ConverterInsertion] {
         self.negotiation
             .as_ref()
@@ -2250,9 +2326,12 @@ impl Pipeline {
     /// Insert converters that were identified during negotiation.
     ///
     /// This method takes converters from `pending_converters()` and inserts them
-    /// into the pipeline graph. After insertion, it re-runs negotiation to ensure
-    /// the new elements are properly integrated.
-    fn insert_pending_converters(&mut self) -> Result<()> {
+    /// into the pipeline graph. After insertion, it re-runs negotiation, with a
+    /// registry `registry` builds, to ensure the new elements are properly
+    /// integrated. That pass can find more converters to insert:
+    /// [`insert_converters`](Self::insert_converters) calls this until one
+    /// finds none.
+    fn insert_pending_converters(&mut self, registry: fn() -> ConverterRegistry) -> Result<()> {
         // Build a map from link_id to edge info before modifying the graph.
         let mut link_info: HashMap<usize, (NodeIndex, NodeIndex, Link)> = HashMap::new();
         for (idx, edge) in self.graph.graph().edge_references().enumerate() {
@@ -2338,8 +2417,7 @@ impl Pipeline {
         }
 
         // Re-negotiate with the new elements in place.
-        let registry = crate::negotiation::builtin_registry();
-        self.negotiate_with_registry(Some(registry))
+        self.negotiate_with_registry(Some(registry()))
     }
 
     /// A node name derived from `base` that is not already taken.
@@ -4194,6 +4272,110 @@ mod tests {
         assert_eq!(
             formats,
             vec![PixelFormat::Yuyv, PixelFormat::Rgb24, PixelFormat::I420]
+        );
+    }
+
+    // ========================================================================
+    // Converters that do not settle (#739)
+    // ========================================================================
+
+    /// Raw audio of one sample format, at any rate and channel count.
+    fn audio_of(sample_format: crate::format::SampleFormat) -> ElementMediaCaps {
+        let format = crate::format::AudioFormatCaps {
+            sample_format: CapsValue::Fixed(sample_format),
+            ..crate::format::AudioFormatCaps::any()
+        };
+        ElementMediaCaps::new(vec![FormatMemoryCap::new(
+            format.into(),
+            MemoryCaps::cpu_only(),
+        )])
+    }
+
+    struct S16Source;
+    impl Source for S16Source {
+        fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+            Ok(ProduceResult::Eos)
+        }
+
+        fn output_media_caps(&self) -> ElementMediaCaps {
+            audio_of(crate::format::SampleFormat::S16Le)
+        }
+    }
+
+    struct F32Sink;
+    impl Sink for F32Sink {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            Ok(())
+        }
+
+        fn input_media_caps(&self) -> ElementMediaCaps {
+            audio_of(crate::format::SampleFormat::F32Le)
+        }
+    }
+
+    /// Registered to fix the sample format, and declares S16 out whatever it
+    /// is asked for: every converter it inserts in front of the F32 sink
+    /// leaves that hop as it found it.
+    struct StubbornConvert;
+    impl Transform for StubbornConvert {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::single(buffer))
+        }
+
+        fn output_media_caps(&self) -> ElementMediaCaps {
+            audio_of(crate::format::SampleFormat::S16Le)
+        }
+    }
+
+    fn stubborn_registry() -> ConverterRegistry {
+        use crate::negotiation::{ConversionRequest, ConvertAxes, ConverterSpec, FormatType};
+        let mut registry = ConverterRegistry::new();
+        registry.register(ConverterSpec {
+            name: "stubbornconvert",
+            from_format: FormatType::AudioRaw,
+            to_format: FormatType::AudioRaw,
+            from_memory: MemoryType::Cpu,
+            to_memory: MemoryType::Cpu,
+            axes: ConvertAxes::FORMAT,
+            cost: 1,
+            factory: Arc::new(|_: &ConversionRequest| Box::new(StubbornConvert)),
+        });
+        registry
+    }
+
+    /// A converter whose own caps re-create the conflict it was inserted for
+    /// would be inserted for ever, one more each round. `prepare()` stops
+    /// after `CONVERTER_ROUNDS` rounds and says which link never settled,
+    /// rather than looping, or returning `Ok` with the link unconverted.
+    #[test]
+    fn converters_that_never_settle_fail_prepare_naming_the_link() {
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source("app", S16Source);
+        let sink = pipeline.add_sink("device", F32Sink);
+        pipeline.link(src, sink).unwrap();
+
+        let error = pipeline
+            .prepare_internal(ConverterPolicy::Allow, stubborn_registry)
+            .unwrap_err();
+        let Error::Negotiation(message) = &error else {
+            panic!("expected a negotiation error, got {error:?}");
+        };
+        assert!(message.contains("do not settle"), "got: {message}");
+        assert!(
+            message.contains("-> device: ") && message.contains("inserting stubbornconvert"),
+            "the error names the link into the sink: {message}"
+        );
+        assert_eq!(pipeline.state(), PipelineState::Suspended);
+
+        let inserted = pipeline
+            .nodes()
+            .filter(|(_, node)| node.name().starts_with("auto_stubbornconvert"))
+            .count();
+        assert_eq!(inserted, Pipeline::CONVERTER_ROUNDS, "one per round");
+        assert_eq!(
+            pipeline.pending_converters().len(),
+            1,
+            "what is left stays readable"
         );
     }
 

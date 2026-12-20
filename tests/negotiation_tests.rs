@@ -20,7 +20,7 @@ use parallax::format::{
 };
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
-use parallax::pipeline::{ConverterPolicy, LinkPolicy, Pipeline};
+use parallax::pipeline::{ConverterPolicy, LinkPolicy, Pipeline, PipelineState};
 
 /// Bytes in one frame of this geometry and pixel format.
 fn frame_size(width: u32, height: u32, pixel_format: PixelFormat) -> usize {
@@ -287,6 +287,101 @@ fn the_default_policy_refuses_and_explains() {
     let error = pipeline.prepare().unwrap_err().to_string();
     assert!(error.contains("videoscale"), "got: {error}");
     assert!(error.contains("videoconvert"), "got: {error}");
+}
+
+/// A chain negotiation splices in is negotiated again, and a converter can
+/// disagree with its own neighbour (#739). A 10-bit source into a smaller
+/// 8-bit sink is a downscale, so the planner puts `videoscale` first, and
+/// the scaler takes no 10-bit format. The second pass found that and asked
+/// for a `videoconvert` in front of the scaler, but `prepare()` never looked
+/// again: it returned `Ok` with that conversion still pending, and the run
+/// failed at the first frame ("P010 cannot be scaled").
+#[tokio::test]
+async fn prepare_inserts_the_converters_a_later_pass_finds() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("camera", PinnedSource::new(640, 480, PixelFormat::P010, 2));
+    let sink = pipeline.add_sink(
+        "encoder",
+        PinnedSink {
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::I420,
+            seen: seen.clone(),
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+
+    pipeline.set_converter_policy(ConverterPolicy::Allow);
+    pipeline.prepare().unwrap();
+
+    assert!(
+        pipeline.pending_converters().is_empty(),
+        "what every pass found is spliced in: {:?}",
+        pipeline.pending_converters()
+    );
+    // The scaler is fed 8 bits, by a converter in front of it.
+    let into_scaler = pipeline
+        .links()
+        .find(|link| link.sink_name.starts_with("auto_videoscale"))
+        .expect("a scaler was inserted");
+    assert!(
+        into_scaler.source_name.starts_with("auto_videoconvert"),
+        "the scaler reads from {}, not a converter",
+        into_scaler.source_name
+    );
+    match into_scaler.negotiated_format {
+        Some(MediaFormat::VideoRaw(format)) => assert!(
+            PixelFormat::CONVERTIBLE.contains(&format.pixel_format),
+            "the scaler is fed {:?}",
+            format.pixel_format
+        ),
+        other => panic!("the link into the scaler negotiated {other:?}"),
+    }
+
+    pipeline.run().await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "every frame reaches the sink");
+    for (width, height, len) in seen.iter() {
+        assert_eq!((*width, *height), (320, 240), "scaled to the sink's size");
+        assert_eq!(
+            *len,
+            frame_size(320, 240, PixelFormat::I420),
+            "and converted to the sink's pixel format"
+        );
+    }
+}
+
+/// `videoconvert` reads P010 and does not write it, so the one inserted
+/// for a sink that takes only P010 emits its default RGBA, and every pass
+/// finds the hop into the sink still wrong (#739). `prepare()` returned `Ok`
+/// and the sink was handed RGBA; it now fails, naming that link, once the
+/// rounds run out.
+#[test]
+fn a_conversion_that_never_settles_fails_prepare_naming_the_link() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("camera", PinnedSource::new(64, 48, PixelFormat::I420, 1));
+    let sink = pipeline.add_sink(
+        "encoder",
+        PinnedSink {
+            width: 64,
+            height: 48,
+            pixel_format: PixelFormat::P010,
+            seen: Arc::default(),
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+    pipeline.set_converter_policy(ConverterPolicy::Allow);
+
+    let error = pipeline.prepare().unwrap_err().to_string();
+    assert!(error.contains("do not settle"), "got: {error}");
+    assert!(
+        error.contains("-> encoder: ") && error.contains("inserting videoconvert"),
+        "the error names the link into the sink: {error}"
+    );
+    assert_eq!(pipeline.state(), PipelineState::Suspended);
 }
 
 // ---------------------------------------------------------------------------

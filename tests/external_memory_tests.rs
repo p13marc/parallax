@@ -236,6 +236,21 @@ async fn memorycopy_repacks_for_cpu_only_sink() {
     pipeline.link(src, snk).unwrap();
     pipeline.prepare_with_auto_converters().unwrap();
 
+    // One repack, and nothing left to convert (#739): the repack names the
+    // External memory it reads, so the hop into it needs no repack of its
+    // own.
+    let repacks: Vec<_> = pipeline
+        .nodes()
+        .map(|(_, node)| node.name().to_string())
+        .filter(|name| name.starts_with("auto_memorycopy"))
+        .collect();
+    assert_eq!(repacks.len(), 1, "one repack: {repacks:?}");
+    assert!(
+        pipeline.pending_converters().is_empty(),
+        "nothing is left to convert: {:?}",
+        pipeline.pending_converters()
+    );
+
     let executor = Executor::new();
     let handle = executor.start(&mut pipeline).unwrap();
     handle.wait().await.unwrap();

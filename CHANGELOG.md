@@ -316,6 +316,31 @@ landed while paused could reach the screen before the seek did, which
 wakes when the gate changes, and holds what arrives while paused like any
 other sink.
 
+### Fixed: `prepare()` inserts the converters a later negotiation pass finds (#739)
+
+Under `ConverterPolicy::Warn` or `Allow`, `prepare()` spliced in the
+converter chains the first negotiation pass found and negotiated again,
+but never read what that second pass found. A converter that disagrees
+with its own neighbour left that hop pending while `prepare()` returned
+`Ok`: a 10-bit P010 source into a smaller I420 sink is a downscale, so
+`videoscale` went first, the scaler takes no 10-bit format, and the run
+failed at the first frame with "P010 cannot be scaled". `prepare()` now
+inserts what each pass finds until a pass finds nothing (here a
+`videoconvert` in front of the scaler), so a successful `prepare()`
+leaves `pending_converters()` empty. A graph that still needs converters
+after four rounds fails `prepare()` with an `Error::Negotiation` naming
+the links, where it used to prepare and then run unconverted: a sink that
+takes only a format `videoconvert` does not write, such as P010, was
+handed the converter's default RGBA. The converters it inserted stay in
+the graph after that error, and a second `prepare()` inserts more on top
+of them: build such a pipeline again rather than retry it.
+
+`MemoryCopy` now declares its caps: any format, in the memory it copies
+from (and CPU, which it passes through), out in the memory it copies to.
+It declared nothing, so behind an External-only producer the next pass
+asked for another repack in front of the inserted one: `prepare()`
+ignored that before, and would now have given up at the bound.
+
 ### Fixed: a link seen `Busy` has its backpressure event counted (#632)
 
 `SharedFlowState::set_signal` published `Busy` and only then incremented

@@ -27,7 +27,10 @@ use super::converters::{
 use crate::buffer::Buffer;
 use crate::element::{Output, Transform};
 use crate::error::Result;
-use crate::format::{AudioFormatCaps, CapsValue, FormatCaps, SampleFormat};
+use crate::format::{
+    AudioFormatCaps, CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps,
+    SampleFormat,
+};
 use crate::memory::MemoryType;
 use std::sync::Arc;
 
@@ -46,9 +49,10 @@ use std::sync::Arc;
 /// There are no GPU directions: no `GpuDevice` memory backing exists to copy
 /// into (PLAN-11, #62). They used to be registered converters that passed the
 /// buffer through untouched, so negotiation "succeeded" into a no-op; a
-/// `Cpu`↔`GpuDevice` mismatch is now an honest negotiation error, and a
-/// `MemoryCopy` built by hand for a direction it cannot do refuses its first
-/// buffer (#322).
+/// `Cpu`↔`GpuDevice` mismatch is now an honest negotiation error. A
+/// `MemoryCopy` built by hand for a direction it cannot do fails
+/// negotiation when its neighbours' caps rule out the memory it declares
+/// (#739), and refuses its first buffer otherwise (#322).
 pub struct MemoryCopy {
     /// Source memory type.
     source_type: MemoryType,
@@ -84,6 +88,37 @@ impl MemoryCopy {
 impl Transform for MemoryCopy {
     fn set_output_budget(&mut self, budget: crate::memory::OutputBudget) {
         self.output.set_budget(budget);
+    }
+
+    /// Any format, in the memory it copies from, and in CPU memory when it
+    /// copies to it: CPU input passes through.
+    ///
+    /// The source memory is *named*, not left `Any`: `External` reaches only
+    /// a consumer that names it (#194), and this element is the one that
+    /// repacks it. Left `Any`, negotiating the graph with the repack in it
+    /// finds the hop into the repack still needing one, and `prepare()`
+    /// inserts what each pass finds (#739).
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        let mut types = vec![self.source_type];
+        if self.target_type == MemoryType::Cpu && self.source_type != MemoryType::Cpu {
+            types.push(MemoryType::Cpu);
+        }
+        let memory = MemoryCaps {
+            types: CapsValue::List(types.clone()),
+            can_import: types,
+            can_export: vec![self.target_type],
+        };
+        ElementMediaCaps::single(FormatMemoryCap::new(FormatCaps::Any, memory))
+    }
+
+    /// Any format, in the memory it copies to.
+    fn output_media_caps(&self) -> ElementMediaCaps {
+        let memory = MemoryCaps {
+            types: CapsValue::Fixed(self.target_type),
+            can_import: vec![self.target_type],
+            can_export: vec![self.target_type],
+        };
+        ElementMediaCaps::single(FormatMemoryCap::new(FormatCaps::Any, memory))
     }
 
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
@@ -651,6 +686,29 @@ mod tests {
         assert_eq!(copier.input_memory(), MemoryType::DmaBuf);
         assert_eq!(copier.output_memory(), MemoryType::Cpu);
         assert_eq!(copier.cost(), 20);
+    }
+
+    /// The repack names the External memory it reads, so negotiation hands
+    /// it strided frames (#194) instead of asking for a repack in front of
+    /// it (#739), and passes CPU input through; it emits CPU memory.
+    #[test]
+    fn memory_copy_declares_the_memory_it_copies() {
+        let repack = MemoryCopy::external_to_cpu();
+        let input = repack.input_media_caps();
+        let [input] = input.capabilities() else {
+            panic!("one input cap: {input:?}");
+        };
+        assert_eq!(input.format, FormatCaps::Any);
+        assert!(input.memory.lists_memory(MemoryType::External));
+        assert!(input.memory.lists_memory(MemoryType::Cpu));
+
+        let output = repack.output_media_caps();
+        let [output] = output.capabilities() else {
+            panic!("one output cap: {output:?}");
+        };
+        assert_eq!(output.format, FormatCaps::Any);
+        assert_eq!(output.memory.fixate(), Some(MemoryType::Cpu));
+        assert!(!output.memory.lists_memory(MemoryType::External));
     }
 
     /// No converter bridges CPU and GPU memory: there is no GPU backing to
