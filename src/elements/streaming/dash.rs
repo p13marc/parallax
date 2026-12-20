@@ -67,7 +67,9 @@ pub struct DashConfig {
     pub segment_prefix: String,
     /// Initialization segment filename (default: "init.mp4").
     pub init_segment_name: String,
-    /// Whether this is a live stream (dynamic) or VOD (static).
+    /// Whether this is a live stream (dynamic) or VOD (static). A live
+    /// stream's last manifest, the one [`Sink::finish`] writes, is static:
+    /// it says the stream ended (#749).
     pub is_live: bool,
     /// Minimum buffer time in seconds (default: 6.0).
     pub min_buffer_time: f64,
@@ -221,6 +223,28 @@ impl DashRepresentation {
 /// Equal segments back to back are one `S` with a repeat count (`r`), so a
 /// regular stream's manifest stays one line a Representation however long
 /// it runs (#669).
+///
+/// A break in the timeline, a buffer flagged
+/// [`DISCONT`](crate::metadata::BufferFlags) or one more than a segment
+/// behind the last (#355), ends the segment there and starts a `Period`
+/// with its own `presentationTimeOffset` (#751): one timeline cannot hold
+/// timestamps that went back, and a jump forward would stretch the segment
+/// before it over the gap. Each Period starts where the one before it
+/// ends, so the presentation plays across the break as an HLS playlist
+/// does across `#EXT-X-DISCONTINUITY`, and a static manifest's
+/// `mediaPresentationDuration` is where the last one ends.
+///
+/// # Live
+///
+/// A live manifest is `type="dynamic"`. Its `availabilityStartTime` is the
+/// wall clock when the first media buffer arrived (#750), the moment
+/// presentation time zero stands for, and a Period after a break starts no
+/// sooner than its own first buffer arrived, so a client that places a
+/// segment by that clock does not ask for it before it is written. The
+/// manifest [`Sink::finish`] writes is `type="static"`, with the
+/// presentation's duration and no `minimumUpdatePeriod` (#749): a dynamic
+/// one reads as still running, and a client keeps asking for the segment
+/// after the last.
 pub struct DashSink {
     /// Configuration.
     config: DashConfig,
@@ -249,16 +273,85 @@ pub struct DashSink {
     total_segments: u64,
     /// Statistics: total bytes written.
     total_bytes: u64,
-    /// Stream start time for live manifest.
-    availability_start_time: Option<String>,
-    /// Total duration for VOD.
+    /// A live manifest's `availabilityStartTime`, in nanoseconds since the
+    /// Unix epoch: the wall clock when the first media buffer arrived,
+    /// rounded up to the millisecond it is written in (#750). `None` before
+    /// then, and for a static manifest. It was the wall clock in `new`, so
+    /// every segment was announced as long before it was written as the
+    /// pipeline took to start.
+    availability_start: Option<u64>,
+    /// The durations of every segment listed, summed, for [`DashStats`].
     total_duration: f64,
-    /// Where the first segment starts on the stream's timeline, in
-    /// nanoseconds: presentation time zero, the manifest's
-    /// `presentationTimeOffset` (#669). Kept apart from `segments` because
-    /// a live window slides past that segment, and the offset must not
-    /// move with it.
-    timeline_origin: Option<i64>,
+    /// The manifest's Periods, oldest first: the first opens with the first
+    /// segment, and each break in the timeline opens another (#751). Kept
+    /// apart from `segments` because a live window slides past a Period's
+    /// first segment, and its `presentationTimeOffset` must not move with
+    /// it (#669); one goes when the window lists none of its segments.
+    periods: VecDeque<DashPeriod>,
+    /// The stream ended: the manifest `finalize` writes is the last, and
+    /// says so (#749).
+    finished: bool,
+}
+
+/// One `Period` of the manifest: a stretch of the stream on one timeline
+/// (#751).
+#[derive(Debug, Clone, Copy)]
+struct DashPeriod {
+    /// `Period@id`: how many Periods were opened before it, so a live
+    /// window that drops one leaves the others' ids as they were.
+    id: u64,
+    /// `Period@start`: where it starts in the presentation, in nanoseconds.
+    start: i64,
+    /// Where its first segment starts on the stream's timeline, in
+    /// nanoseconds: its `presentationTimeOffset`, the timestamp at `start`.
+    origin: i64,
+    /// Its first segment's sequence number. The segments from there to the
+    /// next Period's first are its own.
+    first_sequence: u64,
+}
+
+/// A Period and the segments the manifest lists in it, in order.
+struct Listing<'a> {
+    period: &'a DashPeriod,
+    /// Never empty.
+    segments: Vec<&'a SegmentInfo>,
+}
+
+impl Listing<'_> {
+    /// Where the Period's last listed segment ends in the presentation, in
+    /// nanoseconds.
+    fn end(&self) -> i64 {
+        let last = self
+            .segments
+            .last()
+            .map_or(self.period.origin, |segment| segment.end_pts);
+        self.period.start + (last - self.period.origin)
+    }
+
+    /// The segments as `SegmentTimeline` runs (#669): a segment as long as
+    /// the run before it, starting where that run ends, is one more repeat
+    /// of it. A static manifest lists the whole recording and is written
+    /// again at every cut, and one `S` per segment made a day of
+    /// four-second segments 21,600 lines a Representation. Segments cut at
+    /// a fixed duration on regular keyframes are one line now; irregular
+    /// ones (keyframes at scene cuts) are still one each.
+    fn timeline(&self) -> Vec<TimelineRun> {
+        let mut runs: Vec<TimelineRun> = Vec::new();
+        for segment in &self.segments {
+            let duration = segment.end_pts - segment.start_pts;
+            match runs.last_mut() {
+                Some(run) if run.duration == duration && run.end() == segment.start_pts => {
+                    run.repeat += 1;
+                }
+                _ => runs.push(TimelineRun {
+                    start: segment.start_pts,
+                    duration,
+                    repeat: 0,
+                }),
+            }
+        }
+        runs
+    }
 }
 
 /// One `S` of a `SegmentTimeline`: `repeat + 1` segments of `duration`
@@ -294,13 +387,6 @@ impl DashSink {
 
         let boundary_detector = SegmentBoundaryDetector::new(config.segment_duration);
 
-        // Generate availability start time for live streams
-        let availability_start_time = if config.is_live {
-            Some(chrono_format_now())
-        } else {
-            None
-        };
-
         Ok(Self {
             config,
             segment_writer,
@@ -315,9 +401,10 @@ impl DashSink {
             first_segment: true,
             total_segments: 0,
             total_bytes: 0,
-            availability_start_time,
+            availability_start: None,
             total_duration: 0.0,
-            timeline_origin: None,
+            periods: VecDeque::new(),
+            finished: false,
         })
     }
 
@@ -380,11 +467,22 @@ impl DashSink {
         ));
         mpd.push_attribute(("profiles", self.config.profile.as_str()));
 
-        if self.config.is_live {
+        let listed = self.listed_periods();
+        // A live stream's manifest is dynamic until the stream ends, and
+        // the last one is static (#749), as ffmpeg's DASH muxer writes it.
+        // A dynamic manifest says more is coming: ffmpeg, reading a
+        // finished live output that said so, asked for the segment after
+        // the last listed one, and the one after that, without end.
+        if self.config.is_live && !self.finished {
             mpd.push_attribute(("type", "dynamic"));
-            if let Some(ref ast) = self.availability_start_time {
-                mpd.push_attribute(("availabilityStartTime", ast.as_str()));
-            }
+            // A dynamic manifest must state it. Before the first media
+            // there is no segment to announce, so the time of writing
+            // announces nothing.
+            let start = self.availability_start.unwrap_or_else(wall_clock);
+            mpd.push_attribute((
+                "availabilityStartTime",
+                super::m3u8::format_date_time(start).as_str(),
+            ));
             mpd.push_attribute((
                 "suggestedPresentationDelay",
                 format!("PT{}S", self.config.suggested_presentation_delay).as_str(),
@@ -404,9 +502,12 @@ impl DashSink {
             }
         } else {
             mpd.push_attribute(("type", "static"));
+            // Where the last Period ends: a sum of the durations would
+            // ignore where each Period starts (#751).
+            let end = listed.last().map_or(0, Listing::end);
             mpd.push_attribute((
                 "mediaPresentationDuration",
-                format!("PT{:.3}S", self.total_duration).as_str(),
+                format!("PT{:.3}S", end as f64 / 1e9).as_str(),
             ));
         }
 
@@ -419,21 +520,14 @@ impl DashSink {
             .write_event(Event::Start(mpd))
             .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
 
-        // Period element
-        let mut period = BytesStart::new("Period");
-        period.push_attribute(("id", "0"));
-        period.push_attribute(("start", "PT0S"));
-        writer
-            .write_event(Event::Start(period))
-            .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
-
-        // Write adaptation sets
-        self.write_adaptation_sets(&mut writer)?;
-
-        // Close Period
-        writer
-            .write_event(Event::End(BytesEnd::new("Period")))
-            .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
+        // One Period a timeline (#751); with nothing listed yet, one with
+        // no timeline.
+        if listed.is_empty() {
+            self.write_period(&mut writer, None)?;
+        }
+        for listing in &listed {
+            self.write_period(&mut writer, Some(listing))?;
+        }
 
         // Close MPD
         writer
@@ -443,14 +537,65 @@ impl DashSink {
         String::from_utf8(buffer).map_err(|e| Error::Element(format!("UTF-8 error: {}", e)))
     }
 
+    /// The Periods that list a segment, each with its segments, in order
+    /// (#751).
+    fn listed_periods(&self) -> Vec<Listing<'_>> {
+        let mut listed: Vec<Listing<'_>> = Vec::new();
+        let mut periods = self.periods.iter().peekable();
+        let mut current = None;
+        for segment in &self.segments {
+            // The Period a segment is in is the last one opened at or
+            // before it; both lists are in order.
+            while let Some(period) = periods.next_if(|p| p.first_sequence <= segment.sequence) {
+                current = Some(period);
+            }
+            let Some(period) = current else { continue };
+            match listed.last_mut() {
+                Some(listing) if listing.period.id == period.id => listing.segments.push(segment),
+                _ => listed.push(Listing {
+                    period,
+                    segments: vec![segment],
+                }),
+            }
+        }
+        listed
+    }
+
+    /// Write one `Period`, listing `listing`'s segments, or with no
+    /// timeline when there is none.
+    fn write_period<W: std::io::Write>(
+        &self,
+        writer: &mut Writer<W>,
+        listing: Option<&Listing<'_>>,
+    ) -> Result<()> {
+        let (id, start) = listing.map_or((0, 0), |l| (l.period.id, l.period.start));
+        let mut period = BytesStart::new("Period");
+        period.push_attribute(("id", id.to_string().as_str()));
+        period.push_attribute(("start", xs_duration(start).as_str()));
+        writer
+            .write_event(Event::Start(period))
+            .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
+
+        self.write_adaptation_sets(writer, listing)?;
+
+        writer
+            .write_event(Event::End(BytesEnd::new("Period")))
+            .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
+        Ok(())
+    }
+
     /// Write adaptation sets to MPD.
-    fn write_adaptation_sets<W: std::io::Write>(&self, writer: &mut Writer<W>) -> Result<()> {
+    fn write_adaptation_sets<W: std::io::Write>(
+        &self,
+        writer: &mut Writer<W>,
+        listing: Option<&Listing<'_>>,
+    ) -> Result<()> {
         // If no adaptation sets configured, create a default one
         if self.config.adaptation_sets.is_empty() {
-            self.write_default_adaptation_set(writer)?;
+            self.write_default_adaptation_set(writer, listing)?;
         } else {
             for adaptation_set in &self.config.adaptation_sets {
-                self.write_adaptation_set(writer, adaptation_set)?;
+                self.write_adaptation_set(writer, adaptation_set, listing)?;
             }
         }
         Ok(())
@@ -460,6 +605,7 @@ impl DashSink {
     fn write_default_adaptation_set<W: std::io::Write>(
         &self,
         writer: &mut Writer<W>,
+        listing: Option<&Listing<'_>>,
     ) -> Result<()> {
         let mut as_elem = BytesStart::new("AdaptationSet");
         as_elem.push_attribute(("id", "0"));
@@ -480,7 +626,7 @@ impl DashSink {
             .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
 
         // Segment template
-        self.write_segment_template(writer)?;
+        self.write_segment_template(writer, listing)?;
 
         writer
             .write_event(Event::End(BytesEnd::new("Representation")))
@@ -498,6 +644,7 @@ impl DashSink {
         &self,
         writer: &mut Writer<W>,
         adaptation_set: &DashAdaptationSet,
+        listing: Option<&Listing<'_>>,
     ) -> Result<()> {
         let mut as_elem = BytesStart::new("AdaptationSet");
         as_elem.push_attribute(("id", adaptation_set.id.to_string().as_str()));
@@ -512,7 +659,7 @@ impl DashSink {
 
         // Write representations
         for representation in &adaptation_set.representations {
-            self.write_representation(writer, representation)?;
+            self.write_representation(writer, representation, listing)?;
         }
 
         writer
@@ -527,6 +674,7 @@ impl DashSink {
         &self,
         writer: &mut Writer<W>,
         representation: &DashRepresentation,
+        listing: Option<&Listing<'_>>,
     ) -> Result<()> {
         let mut rep = BytesStart::new("Representation");
         rep.push_attribute(("id", representation.id.as_str()));
@@ -563,7 +711,7 @@ impl DashSink {
         }
 
         // Segment template
-        self.write_segment_template(writer)?;
+        self.write_segment_template(writer, listing)?;
 
         writer
             .write_event(Event::End(BytesEnd::new("Representation")))
@@ -572,21 +720,29 @@ impl DashSink {
         Ok(())
     }
 
-    /// Write segment template.
-    fn write_segment_template<W: std::io::Write>(&self, writer: &mut Writer<W>) -> Result<()> {
+    /// Write the segment template of a Period, listing `listing`'s
+    /// segments.
+    fn write_segment_template<W: std::io::Write>(
+        &self,
+        writer: &mut Writer<W>,
+        listing: Option<&Listing<'_>>,
+    ) -> Result<()> {
         let mut st = BytesStart::new("SegmentTemplate");
 
         // Timescale (nanoseconds to match our PTS)
         st.push_attribute(("timescale", "1000000000"));
-        // Where presentation time zero is on the stream's timeline: its
-        // first segment. Each `S@t` below, like the `tfdt` inside the
-        // fragment, is the stream's own timestamp, which need not start
-        // at zero (a TS remux, a recording begun after a seek). Without
-        // the offset a stream opening at 3600 s listed every segment after
-        // a six-second presentation had ended, and a live one an hour
-        // after its `availabilityStartTime` (#669).
-        if let Some(origin) = self.timeline_origin {
-            st.push_attribute(("presentationTimeOffset", origin.to_string().as_str()));
+        // Where the Period's start is on the stream's timeline: its first
+        // segment. Each `S@t` below, like the `tfdt` inside the fragment,
+        // is the stream's own timestamp, which need not start at zero (a
+        // TS remux, a recording begun after a seek). Without the offset a
+        // stream opening at 3600 s listed every segment after a six-second
+        // presentation had ended, and a live one an hour after its
+        // `availabilityStartTime` (#669).
+        if let Some(listing) = listing {
+            st.push_attribute((
+                "presentationTimeOffset",
+                listing.period.origin.to_string().as_str(),
+            ));
         }
         st.push_attribute(("initialization", self.config.init_segment_name.as_str()));
         st.push_attribute((
@@ -594,10 +750,12 @@ impl DashSink {
             // The name `SegmentWriter` gives each file: `{prefix}_{:06}.m4s`.
             format!("{}_$Number%06d$.m4s", self.config.segment_prefix).as_str(),
         ));
-        // The number of the first segment listed: once a live window has
-        // slid, `$Number$` counted from 1 named files already deleted
-        // (#553).
-        let first = self.segments.front().map_or(1, |segment| segment.sequence);
+        // The number of the first segment listed in the Period: once a live
+        // window has slid, `$Number$` counted from 1 named files already
+        // deleted (#553).
+        let first = listing
+            .and_then(|l| l.segments.first())
+            .map_or(1, |segment| segment.sequence);
         st.push_attribute(("startNumber", first.to_string().as_str()));
 
         writer
@@ -605,13 +763,13 @@ impl DashSink {
             .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
 
         // Segment timeline
-        if !self.segments.is_empty() {
+        if let Some(listing) = listing {
             let stl = BytesStart::new("SegmentTimeline");
             writer
                 .write_event(Event::Start(stl))
                 .map_err(|e| Error::Element(format!("XML write error: {}", e)))?;
 
-            for run in self.timeline() {
+            for run in listing.timeline() {
                 let mut s = BytesStart::new("S");
                 s.push_attribute(("t", run.start.to_string().as_str()));
                 s.push_attribute(("d", run.duration.to_string().as_str()));
@@ -635,32 +793,6 @@ impl DashSink {
         Ok(())
     }
 
-    /// The listed segments as `SegmentTimeline` runs (#669): a segment as
-    /// long as the run before it, starting where that run ends, is one more
-    /// repeat of it. A static manifest lists the whole recording and is
-    /// written again at every cut, and one `S` per segment made a day of
-    /// four-second segments 21,600 lines a Representation. Segments cut at
-    /// a fixed duration on regular keyframes are one line now; irregular
-    /// ones (keyframes at scene cuts) are still one each. Every run states
-    /// its `t`, so a timeline that went back (#355) stays explicit.
-    fn timeline(&self) -> Vec<TimelineRun> {
-        let mut runs: Vec<TimelineRun> = Vec::new();
-        for segment in &self.segments {
-            let duration = segment.end_pts - segment.start_pts;
-            match runs.last_mut() {
-                Some(run) if run.duration == duration && run.end() == segment.start_pts => {
-                    run.repeat += 1;
-                }
-                _ => runs.push(TimelineRun {
-                    start: segment.start_pts,
-                    duration,
-                    repeat: 0,
-                }),
-            }
-        }
-        runs
-    }
-
     /// List a finished segment, and slide a live window past the oldest.
     /// The last segment counts too: `finalize` used to list it beyond the
     /// window. A static manifest lists the whole recording (#553).
@@ -670,14 +802,9 @@ impl DashSink {
     /// at once, before the manifest that no longer lists it was written,
     /// it was gone for a client that had just been told to start there.
     /// A file that cannot be deleted then is logged (#680); one already
-    /// gone is not.
-    ///
-    /// The first segment ever listed sets the timeline's origin, the
-    /// manifest's `presentationTimeOffset` (#669). A segment after a break
-    /// back in time (#355) can start before it; that timeline would need a
-    /// Period of its own, which the sink does not write.
+    /// gone is not. A Period the window no longer lists a segment of goes
+    /// with them (#751).
     fn add_segment(&mut self, segment: SegmentInfo) {
-        self.timeline_origin.get_or_insert(segment.start_pts);
         self.total_duration += segment.duration;
         self.segments.push_back(segment);
         self.total_segments += 1;
@@ -687,6 +814,14 @@ impl DashSink {
                 if let Some(old) = self.segments.pop_front() {
                     self.retired.push_back(old.path);
                 }
+            }
+            while self.periods.len() > 1
+                && self
+                    .segments
+                    .front()
+                    .is_some_and(|first| first.sequence >= self.periods[1].first_sequence)
+            {
+                self.periods.pop_front();
             }
             while self.retired.len() > window {
                 if let Some(path) = self.retired.pop_front()
@@ -702,8 +837,43 @@ impl DashSink {
         }
     }
 
-    /// Rotate to a new segment.
-    fn rotate_segment(&mut self, pts: i64) -> Result<()> {
+    /// Open the Period of the segment just started at `origin` on the
+    /// stream's timeline (#751). The first starts the presentation. One
+    /// after a break starts where the Period before it ends, so the
+    /// presentation plays across the break, and live, no sooner than now
+    /// counted from `availabilityStartTime`: a source that took a while to
+    /// come back would otherwise have its segments announced before they
+    /// were written (#750).
+    fn open_period(&mut self, origin: i64) {
+        let first_sequence = self.segment_writer.current_sequence();
+        let (id, start) = match self.periods.back() {
+            None => (0, 0),
+            Some(before) => {
+                // The segment that ended the old timeline was just listed.
+                let end = self
+                    .segments
+                    .back()
+                    .map_or(before.origin, |segment| segment.end_pts);
+                let mut start = before.start + (end - before.origin);
+                if let Some(available) = self.availability_start {
+                    start = start.max(wall_clock().saturating_sub(available) as i64);
+                }
+                (before.id + 1, start)
+            }
+        };
+        self.periods.push_back(DashPeriod {
+            id,
+            start,
+            origin,
+            first_sequence,
+        });
+    }
+
+    /// Rotate to a new segment, which starts at `pts`. `broke`: the buffer
+    /// at `pts` does not continue the stream (#355), so the segment being
+    /// closed ends where it had got to, not at `pts`, and the new one opens
+    /// a Period (#751).
+    fn rotate_segment(&mut self, pts: i64, broke: bool) -> Result<()> {
         // Finalize current segment if open
         if self.segment_writer.is_open() {
             // Write buffered data
@@ -713,10 +883,7 @@ impl DashSink {
                 self.current_buffer.clear();
             }
 
-            // Finalize segment. Cut by a buffer that continues the stream,
-            // it ends at that buffer; cut because the timeline went back
-            // (#355), it ends where it had got to.
-            let end = if self.boundary_detector.is_break(pts) {
+            let end = if broke {
                 self.boundary_detector.segment_end()
             } else {
                 pts
@@ -733,6 +900,9 @@ impl DashSink {
         self.boundary_detector.segment_cut(pts);
         self.current_pts = pts;
         self.segment_number += 1;
+        if broke {
+            self.open_period(pts);
+        }
 
         Ok(())
     }
@@ -767,7 +937,9 @@ impl DashSink {
             self.add_segment(segment_info);
         }
 
-        // Write final manifest
+        // Set before the write: this manifest is the last, so it says the
+        // stream ended (#749).
+        self.finished = true;
         self.write_manifest()?;
 
         Ok(())
@@ -805,17 +977,28 @@ impl Sink for DashSink {
             self.last_keyframe_pts = Some(pts);
         }
 
-        // Start first segment
         if self.first_segment {
+            // The first media: presentation time zero, and, live, the
+            // moment `availabilityStartTime` says it is (#750). A break in
+            // front of the first thing there is has nothing before it to
+            // be discontinuous with.
+            if self.config.is_live {
+                self.availability_start = Some(wall_clock().div_ceil(1_000_000) * 1_000_000);
+            }
             self.segment_writer.start_segment(pts, is_keyframe)?;
             self.boundary_detector.segment_cut(pts);
             self.current_pts = pts;
+            self.open_period(pts);
             self.first_segment = false;
-        }
-
-        // Check if we should rotate segments
-        if self.boundary_detector.should_cut(pts, is_keyframe) {
-            self.rotate_segment(pts)?;
+        } else if buffer.metadata().is_discont() || self.boundary_detector.is_break(pts) {
+            // The timeline breaks here (#355): the source said so, or the
+            // timestamps did. What follows is another Period (#751),
+            // whatever the segment's length and whether or not this is a
+            // keyframe: a timeline cannot go back, and a jump forward
+            // would stretch the segment before it over the gap.
+            self.rotate_segment(pts, true)?;
+        } else if self.boundary_detector.should_cut(pts, is_keyframe) {
+            self.rotate_segment(pts, false)?;
         }
         if let Some(duration) = buffer.metadata().duration.to_option() {
             self.boundary_detector
@@ -845,7 +1028,8 @@ impl Sink for DashSink {
         ExecutionHints::io_bound()
     }
 
-    /// Write the last segment and the final manifest (#221).
+    /// Write the last segment and the final manifest (#221), which for a
+    /// live stream is static: the end the dynamic ones never stated (#749).
     ///
     /// Same reasoning as [`HlsSink::finish`](super::HlsSink): a manifest that
     /// never learns the stream ended keeps every player waiting, and doing it
@@ -863,62 +1047,25 @@ impl Drop for DashSink {
     }
 }
 
-/// Format current time as ISO 8601 for MPD.
-fn chrono_format_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
+/// Nanoseconds since the Unix epoch, now.
+fn wall_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64)
+}
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-
-    // Simple ISO 8601 format: 2024-01-15T12:00:00Z
-    let secs = now.as_secs();
-    let days_since_epoch = secs / 86400;
-    let time_of_day = secs % 86400;
-
-    // Approximate date calculation (good enough for DASH)
-    let mut year = 1970u32;
-    let mut remaining_days = days_since_epoch as u32;
-
-    loop {
-        let days_in_year =
-            if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) {
-                366
-            } else {
-                365
-            };
-        if remaining_days < days_in_year {
-            break;
-        }
-        remaining_days -= days_in_year;
-        year += 1;
-    }
-
-    let is_leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let days_in_months: [u32; 12] = if is_leap {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+/// Nanoseconds as an `xs:duration` in seconds, exactly: `PT0S`, `PT10S`,
+/// `PT0.4S`. A Period's start is where its timeline lines up with the
+/// presentation, so it is not rounded.
+fn xs_duration(nanos: i64) -> String {
+    let nanos = nanos.max(0);
+    let (seconds, fraction) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
+    if fraction == 0 {
+        format!("PT{seconds}S")
     } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
-
-    let mut month = 1u32;
-    for days in days_in_months.iter() {
-        if remaining_days < *days {
-            break;
-        }
-        remaining_days -= *days;
-        month += 1;
+        let digits = format!("{fraction:09}");
+        format!("PT{seconds}.{}S", digits.trim_end_matches('0'))
     }
-    let day = remaining_days + 1;
-
-    let hours = (time_of_day / 3600) as u32;
-    let minutes = ((time_of_day % 3600) / 60) as u32;
-    let seconds = (time_of_day % 60) as u32;
-
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month, day, hours, minutes, seconds
-    )
 }
 
 /// DASH sink statistics.
@@ -1059,23 +1206,31 @@ mod tests {
                 )
                 .unwrap();
             }
+            // While it runs, a live manifest lists segments 4 and 5.
+            let running = sink.generate_mpd().unwrap();
             sink.finalize().unwrap();
             let mpd = sink.generate_mpd().unwrap();
             let on_disk = (1..=6)
                 .filter(|n| dir.path().join(format!("chunk_{n:06}.m4s")).exists())
                 .collect::<Vec<_>>();
-            (mpd, sink.segments.len(), on_disk)
+            (running, mpd, sink.segments.len(), on_disk)
         };
 
-        let (mpd, listed, on_disk) = run(true);
+        let (running, mpd, listed, on_disk) = run(true);
+        assert!(running.contains(r#"startNumber="4""#), "{running}");
+        assert!(
+            running.contains(r#"timeShiftBufferDepth="PT2.000S""#),
+            "{running}"
+        );
         assert_eq!(listed, 2);
         // Two listed, and the two that left last still on disk for a client
         // that read the manifest before (before review: [5, 6]).
         assert_eq!(on_disk, [3, 4, 5, 6]);
+        // The last manifest is static (#749), and lists what is kept.
+        assert!(mpd.contains(r#"type="static""#), "{mpd}");
         assert!(mpd.contains(r#"startNumber="5""#), "{mpd}");
-        assert!(mpd.contains(r#"timeShiftBufferDepth="PT2.000S""#), "{mpd}");
 
-        let (mpd, listed, on_disk) = run(false);
+        let (_, mpd, listed, on_disk) = run(false);
         assert_eq!(listed, 6, "a static manifest is the whole recording");
         assert_eq!(on_disk, [1, 2, 3, 4, 5, 6]);
         assert!(mpd.contains(r#"startNumber="1""#), "{mpd}");
@@ -1202,9 +1357,10 @@ mod tests {
     /// A static manifest lists the whole recording, and it is written again
     /// at every cut: one `S` per segment was 21,600 lines a Representation
     /// for a day of four-second segments. Segments cut at a fixed duration
-    /// on regular keyframes are now one line. A segment of another length,
-    /// or one that does not start where the run ends (the stream went back,
-    /// #355), starts a new `S` with its own `t`.
+    /// on regular keyframes are now one line. A segment of another length
+    /// starts a new `S` with its own `t`, and one after the stream went back
+    /// (#355) a new Period with its own timeline (#751): two runs from the
+    /// same `t` in one timeline was what the sink wrote before.
     #[test]
     fn a_regular_timeline_is_run_length_encoded() {
         let run = |pts_ms: &[u64]| {
@@ -1237,28 +1393,316 @@ mod tests {
         );
 
         // Four seconds, then the stream starts again at zero: the same
-        // length, but not where the run ends.
+        // length, but another timeline.
         let mpd = run(&[0, 1000, 2000, 3000, 0, 1000]);
+        let periods = periods_of(&mpd);
+        assert_eq!(periods.len(), 2, "{mpd}");
         assert_eq!(
-            timeline(&mpd),
-            [
-                r#"<S t="0" d="1000000000" r="3"/>"#,
-                r#"<S t="0" d="1000000000" r="1"/>"#,
-            ],
+            timeline(periods[0]),
+            [r#"<S t="0" d="1000000000" r="3"/>"#],
+            "{mpd}"
+        );
+        assert_eq!(
+            timeline(periods[1]),
+            [r#"<S t="0" d="1000000000" r="1"/>"#],
             "{mpd}"
         );
     }
 
-    /// A live stream that ends before its first segment states no time
-    /// shift (#680): there is no window to state, and the sum of no
-    /// durations wrote `timeShiftBufferDepth="PT-0.000S"`.
+    /// The manifest's Periods, each as its text up to the next one's, with
+    /// a leading space so that `attribute` finds its `id` first.
+    fn periods_of(mpd: &str) -> Vec<&str> {
+        mpd.split("<Period").skip(1).collect()
+    }
+
+    /// An `xs:duration` in seconds as the sink writes it (`PT…S`), in
+    /// nanoseconds.
+    fn duration_ns(text: &str) -> i64 {
+        let seconds = text
+            .strip_prefix("PT")
+            .and_then(|rest| rest.strip_suffix('S'))
+            .unwrap_or_else(|| panic!("not a duration in seconds: {text}"));
+        let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+        whole.parse::<i64>().unwrap() * 1_000_000_000
+            + format!("{fraction:0<9}").parse::<i64>().unwrap()
+    }
+
+    /// A timeline that goes back starts a Period (#751).
+    ///
+    /// Ten seconds, then the stream starts again at 2 s (a source restart,
+    /// #355). The sink cut there, but wrote the new timeline into its one
+    /// Period, after segments that had reached 10 s and before its
+    /// `presentationTimeOffset`: a client could not place it. Each timeline
+    /// is a Period of its own now, with its own offset, and the second
+    /// starts where the first ends, so the presentation plays across the
+    /// break as an HLS one does across a discontinuity.
+    #[test]
+    fn a_timeline_that_goes_back_starts_a_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = opened(&dir, false, 0);
+        for second in (0..10).chain(2..5) {
+            sync_point(&mut sink, second * 1000);
+        }
+        sink.finalize().unwrap();
+        let mpd = manifest(&dir);
+        let periods = periods_of(&mpd);
+        assert_eq!(periods.len(), 2, "{mpd}");
+
+        assert_eq!(attribute(periods[0], "id")[0], "0", "{mpd}");
+        assert_eq!(attribute(periods[0], "start"), ["PT0S"], "{mpd}");
+        assert_eq!(
+            attribute(periods[0], "presentationTimeOffset"),
+            ["0"],
+            "{mpd}"
+        );
+        assert_eq!(attribute(periods[0], "startNumber"), ["1"], "{mpd}");
+        assert_eq!(
+            timeline(periods[0]),
+            [r#"<S t="0" d="1000000000" r="9"/>"#],
+            "{mpd}"
+        );
+
+        assert_eq!(attribute(periods[1], "id")[0], "1", "{mpd}");
+        assert_eq!(attribute(periods[1], "start"), ["PT10S"], "{mpd}");
+        assert_eq!(
+            attribute(periods[1], "presentationTimeOffset"),
+            ["2000000000"],
+            "{mpd}"
+        );
+        assert_eq!(attribute(periods[1], "startNumber"), ["11"], "{mpd}");
+        assert_eq!(
+            timeline(periods[1]),
+            [r#"<S t="2000000000" d="1000000000" r="2"/>"#],
+            "{mpd}"
+        );
+        // The end of the last Period, not a sum that ignores where they
+        // start.
+        assert_eq!(
+            attribute(&mpd, "mediaPresentationDuration"),
+            ["PT13.000S"],
+            "{mpd}"
+        );
+    }
+
+    /// A buffer flagged `DISCONT` starts a Period too (#751), as it starts
+    /// an `#EXT-X-DISCONTINUITY` in `HlsSink`; on the very first buffer it
+    /// has nothing before it to break from.
+    ///
+    /// The sink never read the flag. A jump forward from 3 s to an hour was
+    /// cut as an ordinary keyframe would be, and the segment before it
+    /// ended at the buffer that cut it: a 3597-second `S` in the timeline
+    /// and in the presentation's duration.
+    #[test]
+    fn a_discont_buffer_starts_a_period() {
+        use crate::metadata::BufferFlags;
+
+        let jump = |sink: &mut DashSink, pts_ms| {
+            Sink::consume(
+                sink,
+                &ConsumeContext::new(&fragment(
+                    b"moof+mdat",
+                    pts_ms,
+                    BufferFlags::SYNC_POINT | BufferFlags::DISCONT,
+                )),
+            )
+            .unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = opened(&dir, false, 0);
+        jump(&mut sink, 0);
+        for second in 1..4 {
+            sync_point(&mut sink, second * 1000);
+        }
+        jump(&mut sink, 3_600_000);
+        for second in 1..3 {
+            sync_point(&mut sink, 3_600_000 + second * 1000);
+        }
+        sink.finalize().unwrap();
+        let mpd = manifest(&dir);
+        let periods = periods_of(&mpd);
+        assert_eq!(periods.len(), 2, "{mpd}");
+        assert_eq!(
+            timeline(periods[0]),
+            [r#"<S t="0" d="1000000000" r="3"/>"#],
+            "the segment before the jump does not stretch over it: {mpd}"
+        );
+        assert_eq!(attribute(periods[1], "start"), ["PT4S"], "{mpd}");
+        assert_eq!(
+            attribute(periods[1], "presentationTimeOffset"),
+            ["3600000000000"],
+            "{mpd}"
+        );
+        assert_eq!(
+            timeline(periods[1]),
+            [r#"<S t="3600000000000" d="1000000000" r="2"/>"#],
+            "{mpd}"
+        );
+        assert_eq!(
+            attribute(&mpd, "mediaPresentationDuration"),
+            ["PT7.000S"],
+            "{mpd}"
+        );
+    }
+
+    /// A live window lists the Periods of the segments it holds, and one it
+    /// has slid past goes, leaving the others' ids and starts as they were
+    /// (#751): a client that read the manifest before still finds them.
+    #[test]
+    fn a_live_window_lists_the_periods_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = opened(&dir, true, 2);
+        for second in 0..5 {
+            sync_point(&mut sink, second * 1000);
+        }
+        // Back to half a second: segment 5, [4 s, 5 s), ends the first
+        // timeline, and segment 6 starts the second.
+        sync_point(&mut sink, 500);
+        sync_point(&mut sink, 1500);
+        let mpd = manifest(&dir);
+        let periods = periods_of(&mpd);
+        assert_eq!(periods.len(), 2, "segments 5 and 6 are listed: {mpd}");
+        assert_eq!(attribute(periods[0], "startNumber"), ["5"], "{mpd}");
+        assert_eq!(
+            attribute(periods[0], "presentationTimeOffset"),
+            ["0"],
+            "{mpd}"
+        );
+        assert_eq!(
+            timeline(periods[0]),
+            [r#"<S t="4000000000" d="1000000000"/>"#],
+            "{mpd}"
+        );
+        assert_eq!(attribute(periods[1], "id")[0], "1", "{mpd}");
+        assert_eq!(attribute(periods[1], "start"), ["PT5S"], "{mpd}");
+        assert_eq!(
+            attribute(periods[1], "presentationTimeOffset"),
+            ["500000000"],
+            "{mpd}"
+        );
+        assert_eq!(attribute(periods[1], "startNumber"), ["6"], "{mpd}");
+
+        // One cut more and the window holds the second timeline alone.
+        sync_point(&mut sink, 2500);
+        let mpd = manifest(&dir);
+        let periods = periods_of(&mpd);
+        assert_eq!(periods.len(), 1, "{mpd}");
+        assert_eq!(attribute(periods[0], "id")[0], "1", "{mpd}");
+        assert_eq!(attribute(periods[0], "start"), ["PT5S"], "{mpd}");
+        assert_eq!(
+            attribute(periods[0], "presentationTimeOffset"),
+            ["500000000"],
+            "{mpd}"
+        );
+        assert_eq!(attribute(periods[0], "startNumber"), ["6"], "{mpd}");
+        assert_eq!(
+            timeline(periods[0]),
+            [r#"<S t="500000000" d="1000000000" r="1"/>"#],
+            "{mpd}"
+        );
+    }
+
+    /// A live stream's `availabilityStartTime` is when its first media
+    /// arrived, not when the sink was built (#750).
+    ///
+    /// A client places segment k at that time plus its place on the
+    /// timeline. Taken in `new`, it announced every segment as long before
+    /// it was written as the pipeline took to start: a camera, an encoder
+    /// or a network source that took seconds put the live edge seconds
+    /// ahead of what was listed.
+    #[test]
+    fn a_live_availability_start_is_when_the_first_media_arrived() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = opened(&dir, true, 0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let arrived = wall_clock();
+        for second in 0..3 {
+            sync_point(&mut sink, second * 1000);
+        }
+        let mpd = manifest(&dir);
+        let ast = attribute(&mpd, "availabilityStartTime");
+        assert_eq!(ast.len(), 1, "{mpd}");
+        let ast = crate::elements::streaming::m3u8::parse_date_time(ast[0]).unwrap();
+        // Written to the millisecond, and read back through a float.
+        assert!(
+            ast + 1_000_000 >= arrived,
+            "announced {} ms before its first media arrived: {mpd}",
+            (arrived - ast) / 1_000_000
+        );
+    }
+
+    /// A live Period after a break starts no sooner than its first media
+    /// arrived (#750, #751). Its segments are announced from
+    /// `availabilityStartTime` plus its `start`, so a source that took
+    /// 400 ms to come back after 300 ms of media starts its Period at
+    /// 400 ms, not at the 300 ms where the first timeline ended.
+    #[test]
+    fn a_live_period_starts_no_sooner_than_its_media_arrived() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = DashSink::new(DashConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 0.1,
+            segment_window: 0,
+            is_live: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for pts_ms in [0, 100, 200] {
+            sync_point(&mut sink, pts_ms);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // The source comes back on a timeline that starts at zero again.
+        sync_point(&mut sink, 0);
+        sync_point(&mut sink, 100);
+        let mpd = manifest(&dir);
+        let periods = periods_of(&mpd);
+        assert_eq!(periods.len(), 2, "{mpd}");
+        let start = duration_ns(attribute(periods[1], "start")[0]);
+        assert!(start >= 399_000_000, "{mpd}");
+
+        // The last manifest keeps the Periods where they were, and the
+        // presentation ends where the last one does: 200 ms after its
+        // start, not at the 500 ms the segments add up to.
+        sink.finalize().unwrap();
+        let mpd = manifest(&dir);
+        assert_eq!(
+            attribute(periods_of(&mpd)[1], "start")[0],
+            xs_duration(start),
+            "{mpd}"
+        );
+        assert_eq!(
+            attribute(&mpd, "mediaPresentationDuration"),
+            [format!("PT{:.3}S", (start + 200_000_000) as f64 / 1e9)],
+            "{mpd}"
+        );
+    }
+
+    /// A live manifest with no segment states no time shift (#680): there
+    /// is no window to state, and the sum of no durations wrote
+    /// `timeShiftBufferDepth="PT-0.000S"`. It still states the
+    /// `availabilityStartTime` a dynamic manifest must have (#750), and a
+    /// stream that ends there ends with a static manifest of nothing
+    /// (#749).
     #[test]
     fn a_live_manifest_with_no_segment_states_no_time_shift() {
         let dir = tempfile::tempdir().unwrap();
         let mut sink = opened(&dir, true, 2);
+        let mpd = sink.generate_mpd().unwrap();
+        assert!(mpd.contains(r#"type="dynamic""#), "{mpd}");
+        assert_eq!(attribute(&mpd, "availabilityStartTime").len(), 1, "{mpd}");
+        assert!(!mpd.contains("timeShiftBufferDepth"), "{mpd}");
+        assert!(!mpd.contains("presentationTimeOffset"), "{mpd}");
+        assert!(timeline(&mpd).is_empty(), "{mpd}");
+
         sink.finalize().unwrap();
         let mpd = manifest(&dir);
-        assert!(!mpd.contains("timeShiftBufferDepth"), "{mpd}");
+        assert!(mpd.contains(r#"type="static""#), "{mpd}");
+        assert_eq!(
+            attribute(&mpd, "mediaPresentationDuration"),
+            ["PT0.000S"],
+            "{mpd}"
+        );
+        assert_eq!(periods_of(&mpd).len(), 1, "{mpd}");
         assert!(!mpd.contains("presentationTimeOffset"), "{mpd}");
         assert!(timeline(&mpd).is_empty(), "{mpd}");
     }
@@ -1347,13 +1791,17 @@ mod tests {
         assert_eq!(as_.representations[0].sample_rate, Some(48000));
     }
 
+    /// A Period's start is written to the nanosecond, with no trailing
+    /// zeros (#751).
     #[test]
-    fn test_chrono_format() {
-        let formatted = chrono_format_now();
-        // Should be ISO 8601 format
-        assert!(formatted.contains("T"));
-        assert!(formatted.ends_with("Z"));
-        assert_eq!(formatted.len(), 20); // YYYY-MM-DDTHH:MM:SSZ
+    fn a_period_start_is_written_exactly() {
+        assert_eq!(xs_duration(0), "PT0S");
+        assert_eq!(xs_duration(10_000_000_000), "PT10S");
+        assert_eq!(xs_duration(400_000_000), "PT0.4S");
+        assert_eq!(xs_duration(3_600_000_000_001), "PT3600.000000001S");
+        for nanos in [0, 400_000_000, 3_600_000_000_001] {
+            assert_eq!(duration_ns(&xs_duration(nanos)), nanos);
+        }
     }
 
     #[test]

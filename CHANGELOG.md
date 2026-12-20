@@ -202,6 +202,34 @@ two at start-up and five across a pause.
   position before the stream's first frame is silence, so a first quantum
   the queue filled no longer starts the clock a cycle early.
 
+### Fixed: `DashSink` says when a live stream ended and when it began, and starts a Period at a break in the timeline (#749, #750, #751)
+
+A live sink's last manifest, the one `finish()` writes, was still
+`type="dynamic"` with a `minimumUpdatePeriod` and no duration, exactly
+like a running one: ffmpeg, reading a finished live output, went on asking
+for the segment after the last listed one, and the one after that. The
+last manifest is now `type="static"` with its `mediaPresentationDuration`,
+as ffmpeg's own DASH muxer writes it, the counterpart of `HlsSink`'s
+`#EXT-X-ENDLIST`.
+
+`availabilityStartTime` was the wall clock when the sink was built, so
+every segment was announced as long before it was written as the pipeline
+took to start; a client that finds the live edge by that clock asked for
+segments that were not there. It is now the wall clock when the first
+media buffer arrives, to the millisecond (it was written to the second).
+
+A timeline that went back (#355) was written into the one Period there
+was, before its `presentationTimeOffset`, where a client cannot place it,
+and a buffer flagged `DISCONT` was not read at all: a jump forward
+stretched the segment before it over the gap. Both now end the segment
+and start a `Period` with its own `presentationTimeOffset`, starting
+where the one before it ends (live, no sooner than its first buffer
+arrived), as `HlsSink` writes `#EXT-X-DISCONTINUITY`. A static
+`mediaPresentationDuration` is where the last Period ends. A live window
+drops a Period once it lists none of its segments. ffmpeg's DASH reader
+plays only one Period, the last, so it plays such a manifest from its last
+break.
+
 ### Fixed: `PipeWireSink` queues audio in a ring, not a `Vec` per buffer (#605)
 
 `consume` copied every buffer into a new `Vec<u8>` of its size, and a

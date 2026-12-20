@@ -239,3 +239,59 @@ fn hls_finish_writes_the_endlist_that_marks_the_stream_over() {
         "finish() must close the playlist, or players wait forever: {after}"
     );
 }
+
+/// The same for `DashSink` (#749). A live manifest is `type="dynamic"` with
+/// a `minimumUpdatePeriod`, which tells a client to come back for more, and
+/// `finish()` wrote the last one in exactly that form: ffmpeg, reading a
+/// finished live output, went on asking for the segment after the last
+/// one listed, and the one after that. The last manifest is static, with
+/// the presentation's duration, as ffmpeg's own DASH muxer writes it.
+#[test]
+fn dash_finish_marks_a_live_manifest_ended() {
+    use parallax::element::{ConsumeContext, Sink};
+    use parallax::elements::streaming::{DashConfig, DashSink};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = DashConfig {
+        output_dir: dir.path().to_path_buf(),
+        segment_duration: 0.05,
+        is_live: true,
+        ..Default::default()
+    };
+    let manifest = dir.path().join(&config.manifest_name);
+    let mut sink = DashSink::new(config).expect("dash sink");
+
+    // Two keyframes far enough apart to close a segment between them.
+    for (i, pts_ms) in [0u64, 100].into_iter().enumerate() {
+        let mut meta = Metadata::new();
+        meta.pts = parallax::clock::ClockTime::from_millis(pts_ms);
+        meta.flags |= parallax::metadata::BufferFlags::SYNC_POINT;
+        meta.sequence = i as u64;
+        Sink::consume(
+            &mut sink,
+            &ConsumeContext::new(&payload(&[0xAB; 512], meta)),
+        )
+        .expect("consume");
+    }
+
+    let before = std::fs::read_to_string(&manifest).expect("a manifest once a segment is cut");
+    assert!(
+        before.contains(r#"type="dynamic""#)
+            && before.contains("minimumUpdatePeriod")
+            && !before.contains("mediaPresentationDuration"),
+        "a running stream must not claim to be over: {before}"
+    );
+
+    Sink::finish(&mut sink, EndReason::Eos).expect("finish");
+
+    let after = std::fs::read_to_string(&manifest).expect("a manifest on disk");
+    assert!(
+        after.contains(r#"type="static""#) && !after.contains("minimumUpdatePeriod"),
+        "finish() must say no more is coming, or players poll forever: {after}"
+    );
+    // Two segments, [0, 100 ms) and the last one to the end of its buffer.
+    assert!(
+        after.contains(r#"mediaPresentationDuration="PT0.200S""#),
+        "{after}"
+    );
+}
