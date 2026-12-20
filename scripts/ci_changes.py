@@ -489,6 +489,26 @@ def job_blocks(text):
     return blocks
 
 
+def unlisted_python(blocks, containerfile):
+    """The jobs that run python3 in a CI image whose Containerfile does not
+    install it, as failures; `containerfile(flavour)` is that file's text.
+    A job's `$(python3 scripts/ci_changes.py --tests …)` that finds no
+    interpreter expands to nothing, and the run builds every test: slower,
+    and nothing says so (#775). So an image does not leave python3 to come
+    with another package, or with its base, and names the package itself:
+    `python3-pip` is not `python3`."""
+    failed = []
+    for name, block in blocks.items():
+        if name in ("changes", "image") or not any(re.search(r"\bpython3\b", line) for line in block):
+            continue
+        for flavour, _ in IMAGE_REF.findall("\n".join(block)):
+            installed = [line for line in containerfile(flavour).splitlines() if not line.lstrip().startswith("#")]
+            if not any(re.search(r"(?<![\w-])python3(?![\w-])", line) for line in installed):
+                failed.append(f"ci.yml: job `{name}` runs python3 in the {flavour} image, and "
+                              f"{flavour}.Containerfile does not install it")
+    return failed
+
+
 def changed(base):
     """The files the commits since the merge base touch, or None."""
     def git(*args):
@@ -1134,7 +1154,7 @@ class Combo(NamedTuple):
 
 
 VALUED = {"--target", "--profile", "-j", "--jobs", "--color", "--message-format", "--config", "-Z",
-          "--target-dir", "--out-dir", "--partition"}
+          "--target-dir", "--out-dir", "--partition", "--run-ignored", "--test-threads"}
 FILTERS = {"-E", "--filterset", "--filter-expr"}
 BUILDS = {"build", "check", "clippy", "doc", "test", "nextest", "run", "rustc"}
 # The variable each job sets from `changes`: `--tests` selects only when it
@@ -2332,6 +2352,23 @@ def self_test():
                      r"install-action@", body):
             failed += 1
             print(f"FAIL ci.yml: job `{name}` installs what its image carries: add it to .forgejo/images/ instead")
+    # The interpreter this script runs on is one of the things an image
+    # carries: listed in its Containerfile, not left to another package.
+    def containerfile(flavour):
+        path = IMAGES / f"{flavour}.Containerfile"
+        return path.read_text() if path.exists() else ""
+    for message in unlisted_python(job_blocks(text), containerfile):
+        failed += 1
+        print(f"FAIL {message}")
+    job_sample = {"sample": ["    container:", f"      image: {IMAGE_REPO}:fedora-0123456789ab", "    steps:",
+                             "      - run: cargo nextest run $(python3 scripts/ci_changes.py --tests pipewire)"]}
+    for written, wanted in [("# python3 comes with clang-devel\nRUN dnf install -y clang-devel\n", 1),
+                            ("RUN dnf install -y clang-devel python3-pip\n", 1),
+                            ("RUN dnf install -y clang-devel \\\n      python3\n", 0)]:
+        got = unlisted_python(job_sample, lambda _, written=written: written)
+        if len(got) != wanted:
+            failed += 1
+            print(f"FAIL unlisted_python() on {written!r}: {got}, expected {wanted} failure(s)")
     # A script a gated job runs must send its changes to that job. The
     # generic `scripts/**` rule is for what no job runs.
     job = None

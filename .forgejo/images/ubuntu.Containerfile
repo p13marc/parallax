@@ -11,18 +11,21 @@
 # Packages float: an image is what the archive held when its tag was first
 # built, and the image job never builds a tag the registry has. To take
 # updates, change this directory; the date is there to be changed.
-# Refreshed: 2026-12-13
+# Refreshed: 2026-12-20
 FROM ghcr.io/catthehacker/ubuntu:act-24.04@sha256:b61957198ea993423a935a2014dae245f26deaa90cc60834baab074910e8a006
 
 # The union of what the jobs installed: the engine's system libraries
 # (udev, ALSA, VA-API, dav1d, opus, vpx; libclang for bindgen), nasm for
 # openh264, the player's window libraries and what its CI step runs (weston,
 # Mesa's Vulkan drivers, desktop-file-utils, appstream, dbus). Not npm: the
-# base image's node, the one the actions run on, carries its own.
+# base image's node, the one the actions run on, carries its own. python3,
+# which the base image carries too, is listed all the same: the jobs run
+# `scripts/ci_changes.py --tests` on it, and without it every test run would
+# quietly build every test (#775).
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       -o Dpkg::Options::=--force-unsafe-io \
-      pkg-config libclang-dev nasm \
+      pkg-config libclang-dev nasm python3 \
       libudev-dev libasound2-dev libva-dev libdav1d-dev libopus-dev libvpx-dev \
       libxkbcommon-dev libwayland-dev libx11-dev libvulkan1 fonts-dejavu-core \
       weston mesa-vulkan-drivers desktop-file-utils appstream dbus \

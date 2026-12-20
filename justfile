@@ -311,6 +311,18 @@ check-m2m:
     cargo clippy --all-targets --features v4l2-m2m -- -D warnings
     cargo nextest run --features v4l2-m2m -E 'test(v4l2_m2m)'
 
+# Lint + test PipeWire and the screen capture (mirrors the PipeWire steps of
+# CI's `libcamera` job). Two clippy combinations, because with
+# `screen-capture` on, an item only the screen capture reads looks used: a
+# dead one shows only in the build with `pipewire` alone (#765). Needs the
+# PipeWire development files (on immutable Fedora: run inside a toolbox).
+# The tests that play to a sink are `#[ignore]`d; run them against a null
+# sink as `tests/pipewire_clock_tests.rs` says, never a speaker.
+check-pipewire:
+    cargo clippy --all-targets --features pipewire,screen-capture -- -D warnings
+    cargo clippy --all-targets --features pipewire -- -D warnings
+    cargo nextest run --features pipewire,screen-capture -E 'test(/pipewire|screen_capture/)'
+
 # Run clippy with all features
 lint-all:
     cargo clippy --all-features -- -D warnings

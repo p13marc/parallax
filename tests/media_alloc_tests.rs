@@ -1572,9 +1572,11 @@ mod heap_share {
     ///
     /// Needs a PipeWire daemon and a sink it may play to, named by
     /// `PARALLAX_PIPEWIRE_SINK`: a null sink, never a speaker, made as
-    /// `tests/pipewire_clock_tests.rs` says. CI's PipeWire job has no daemon,
-    /// so it builds this and skips it; asked for with `--ignored` and no
-    /// variable, it fails saying so.
+    /// `tests/pipewire_clock_tests.rs` says. CI's `libcamera` job runs it
+    /// against a daemon and a null sink of its own (#766); asked for with
+    /// `--ignored` and no variable, it fails saying so. A stream that stops
+    /// playing fails it too, not a run that waits for ever: the warm-up and
+    /// the measured stretch each have a deadline (#767).
     ///
     /// ```text
     /// PARALLAX_PIPEWIRE_SINK=parallax-smoke cargo test --features pipewire \
@@ -1589,6 +1591,8 @@ mod heap_share {
         use parallax::event::{Event, SegmentEvent};
         use parallax::format::{AudioFormat, MediaFormat, SampleFormat};
         use parallax::pipeline::EndReason;
+        use std::io::Write;
+        use std::sync::mpsc::{self, RecvTimeoutError};
         use std::time::Duration;
 
         // 40 ms of 48 kHz stereo F32 a buffer, the spacing `buffers` stamps.
@@ -1601,6 +1605,9 @@ mod heap_share {
         // The first configures the stream; past a few more the queue is at
         // its limit, and every buffer waits for the device to take one.
         const WARM: usize = 20;
+        // The 60 measured buffers play for 2.4 s; this is the time they and
+        // the queue ahead of them get before the run is called stalled.
+        const MEASURED_WITHIN: Duration = Duration::from_secs(20);
 
         let target = std::env::var("PARALLAX_PIPEWIRE_SINK")
             .ok()
@@ -1642,6 +1649,26 @@ mod heap_share {
         });
         drop(warm);
 
+        // The measured stretch is under a deadline too, for the same reason:
+        // a stream that stops playing after the warm-up would leave the sink
+        // waiting for room for ever (#767). Not a timeout around each
+        // buffer, which would put a timer of its own in the path measured:
+        // a watchdog on another thread, which the counter does not see, and
+        // made here, outside the stretch. A stall ends the process, so it
+        // writes to stderr itself, past the harness's capture of `eprintln!`,
+        // which the exit would lose.
+        let (finished, watched) = mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if watched.recv_timeout(MEASURED_WITHIN) == Err(RecvTimeoutError::Timeout) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "pipewire_sink_heap_share: the measured stretch did not finish within \
+                     {MEASURED_WITHIN:?}: playback stalled after the warm-up (is the sink \
+                     suspended, or the stream unlinked?)"
+                );
+                std::process::exit(1);
+            }
+        });
         let measured = steady("PipeWireSink (40 ms of F32)", input.collect(), 0, |unit| {
             let len = unit.len() as u64;
             runtime
@@ -1651,6 +1678,8 @@ mod heap_share {
         });
         // Drop what is queued rather than wait for it to play.
         runtime.block_on(sink.finish(EndReason::Aborted)).unwrap();
+        drop(finished);
+        watchdog.join().unwrap();
         measured.within(super::PAYLOAD_FREE, "");
     }
 }

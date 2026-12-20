@@ -22,6 +22,17 @@
 //! they fail saying so. The audio is silence, and the sink is told not to
 //! fall back to another output.
 //!
+//! The null sink must not be the default output. WirePlumber sets a stream
+//! it has linked to the default to follow the default instead, and destroys
+//! one that may not fall back: every test fails with "defined target not
+//! found". Where it is the only sink, make a second, at a higher priority,
+//! to take the default.
+//!
+//! CI's `libcamera` job asks for them, against a PipeWire daemon and null
+//! sinks of its own (#766), and picks them by name (`$PIPEWIRE_TESTS`,
+//! `test(/pipewire|screen_capture/)`): every test here says `pipewire` in
+//! its name, or CI never runs it.
+//!
 //! The video branch is the paced stand-in from `support/sync.rs`, running
 //! the same anchor and schedule code `AutoVideoSink` runs, so what it
 //! records is what a picture paced against the PipeWire clock would do.
@@ -272,7 +283,7 @@ async fn a_pause_stops_the_pipewire_clock_and_resume_goes_on() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs PARALLAX_PIPEWIRE_SINK: a PipeWire sink to play to"]
-async fn an_underrun_stops_the_clock_instead_of_moving_the_audio_later() {
+async fn an_underrun_stops_the_pipewire_clock_instead_of_moving_the_audio_later() {
     let sink = target();
     const SECONDS: u64 = 4;
     const STALL_AT: Duration = Duration::from_secs(2);

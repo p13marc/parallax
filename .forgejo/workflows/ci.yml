@@ -246,7 +246,7 @@ jobs:
     if: always() && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -263,7 +263,7 @@ jobs:
     if: always() && needs.changes.outputs.test != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -304,7 +304,7 @@ jobs:
     if: always() && needs.changes.outputs.iced != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -366,7 +366,7 @@ jobs:
     if: always() && needs.changes.outputs.feature_gates != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       FEATURES: aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac,http,http-server
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
@@ -397,7 +397,7 @@ jobs:
     if: always() && needs.changes.outputs.libcamera != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:fedora-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:fedora-84788d503d17
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
       # What each nextest run below filters by, named once: the selection
@@ -419,13 +419,51 @@ jobs:
       # libspa 0.8 breakage (and before it, the e1f345b shutdown bug) went
       # unnoticed. Folded in here rather than a new job so the runner disk
       # carries one fedora target dir, not two (#176).
+      #
+      # Both combinations, because with `screen-capture` on, an item only
+      # the screen capture reads looks used: `RGB_FORMATS` was dead code in
+      # a build with `pipewire` alone — and in `device-capture`, which is
+      # `pipewire` and `libcamera` — and no job saw it (#657, #765).
+      # `just check-pipewire` runs the two.
       - run: cargo clippy --all-targets --features pipewire,screen-capture -- -D warnings
+      - run: cargo clippy --all-targets --features pipewire -- -D warnings
       # `/device::monitor/`, not `monitor`: the bare word matched the link-flow
       # monitor tests and never the device monitor's (#320).
       - run: cargo nextest run --features libcamera,hotplug $(python3 scripts/ci_changes.py --tests libcamera,hotplug --filter "$LIBCAMERA_TESTS") -E "$LIBCAMERA_TESTS"
-      # PipeWire's tests need no daemon (`is_available` builds a local main
-      # loop) — they were only ever clippied (#320).
+      # The PipeWire tests that need no daemon (`is_available` builds a
+      # local main loop) — they were only ever clippied (#320).
       - run: cargo nextest run --features pipewire,screen-capture $(python3 scripts/ci_changes.py --tests pipewire,screen-capture --filter "$PIPEWIRE_TESTS") -E "$PIPEWIRE_TESTS"
+      # And the ones that play to a sink, `#[ignore]`d for wanting one: the
+      # clock tests and the sink's heap measurement (#766, #702). They get a
+      # PipeWire of their own, in a private runtime directory, with
+      # WirePlumber to link the stream to the sink it names, as a desktop's
+      # does, and a null sink to play to. A second null sink stands in for
+      # the desktop's own output and takes the default: WirePlumber sets a
+      # stream linked to the default to follow the default instead, and one
+      # told not to fall back, as the sink's is, is then destroyed ("defined
+      # target not found"). WirePlumber starts once PipeWire answers: it
+      # does not wait for the socket, it exits. Ready once WirePlumber has
+      # picked that default. One step, so the daemons live as long as the
+      # run, and one test at a time, because each is timed against the same
+      # sink. The same features, selection and filter as the run above, so
+      # nothing is built again.
+      - run: |
+          mkdir -m 0700 -p "$XDG_RUNTIME_DIR"
+          pipewire > "$XDG_RUNTIME_DIR/pipewire.log" 2>&1 &
+          trap 'status=$?; kill $(jobs -p) 2> /dev/null; [ $status -eq 0 ] || tail -n 50 "$XDG_RUNTIME_DIR"/*.log' EXIT
+          null_sink() { pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$1 media.class=Audio/Sink object.linger=true audio.position=[FL FR] priority.session=$2 priority.driver=$2 }"; }
+          ready() { wpctl inspect @DEFAULT_AUDIO_SINK@ 2> /dev/null | grep -q 'node.name = "ci-default"'; }
+          for _ in $(seq 100); do pw-cli info 0 > /dev/null 2>&1 && break; sleep 0.1; done
+          pw-cli info 0 > /dev/null 2>&1 || { echo "::error::PipeWire did not answer within 10 s"; exit 1; }
+          wireplumber > "$XDG_RUNTIME_DIR/wireplumber.log" 2>&1 &
+          null_sink "$PARALLAX_PIPEWIRE_SINK" 1
+          null_sink ci-default 2000
+          for _ in $(seq 100); do ready && break; sleep 0.1; done
+          ready || { echo "::error::WirePlumber picked no default sink within 10 s"; exit 1; }
+          cargo nextest run --features pipewire,screen-capture $(python3 scripts/ci_changes.py --tests pipewire,screen-capture --filter "$PIPEWIRE_TESTS") -E "$PIPEWIRE_TESTS" --run-ignored only --test-threads 1
+        env:
+          XDG_RUNTIME_DIR: /tmp/pipewire-ci
+          PARALLAX_PIPEWIRE_SINK: parallax-smoke
 
   # The media-full combo (`just check-media-full`), which no workflow mirrored
   # (#255). `opus`, `av1-decode` and `av1-encode` were compiled by nothing at
@@ -440,7 +478,7 @@ jobs:
     if: always() && needs.changes.outputs.codec_libs != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -458,7 +496,7 @@ jobs:
     if: always() && needs.changes.outputs.clippy != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -476,7 +514,7 @@ jobs:
     if: always() && needs.changes.outputs.display_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -504,7 +542,7 @@ jobs:
     if: always() && needs.changes.outputs.msrv != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     # Outranks `rust-toolchain.toml` (rustup: RUSTUP_TOOLCHAIN > directory
     # override > default), which is the only reason this job still tests the
     # MSRV rather than re-testing the pin. The image carries both toolchains
@@ -533,7 +571,7 @@ jobs:
     if: always() && needs.changes.outputs.vaapi_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -561,7 +599,7 @@ jobs:
     if: always() && needs.changes.outputs.feature_union != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -587,7 +625,7 @@ jobs:
     if: always() && needs.changes.outputs.zenoh_degraded != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -609,7 +647,7 @@ jobs:
     if: always() && needs.changes.outputs.simd_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -627,7 +665,7 @@ jobs:
     if: always() && needs.changes.outputs.docs != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
@@ -647,7 +685,7 @@ jobs:
     if: always() && needs.changes.outputs.vulkan_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -674,7 +712,7 @@ jobs:
     if: always() && needs.changes.outputs.workspace_members != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -695,7 +733,7 @@ jobs:
     if: always() && needs.changes.outputs.web != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -774,7 +812,7 @@ jobs:
     if: always() && needs.changes.outputs.deny != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-211847a379b8
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-84788d503d17
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: cargo deny check

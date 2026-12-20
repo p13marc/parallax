@@ -2194,7 +2194,8 @@ mod tests {
     /// would pass it. The heap traffic of the whole per-buffer path —
     /// `consume`, `enqueue`, `push_when_room` — is measured by
     /// `pipewire_sink_heap_share` in `tests/media_alloc_tests.rs` (#702),
-    /// which needs a PipeWire daemon and so runs only by hand.
+    /// which needs a PipeWire daemon: CI's `libcamera` job runs it against
+    /// a private one (#766).
     #[test]
     fn a_stream_plays_through_the_ring_it_started_with() {
         let mut fifo = Fifo::default();
