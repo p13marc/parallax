@@ -13,10 +13,10 @@
 //! `POLL_SLICE`).
 //!
 //! A caller's read timeout does not lengthen the wait (#640): it used to be
-//! the wait, and so also how long `stop()` could take. Where it means more
-//! than the poll — `UnixSrc`'s heartbeat, `TcpSrc`'s end of the run — it is
-//! a [`Silence`], measured across calls; where it does not, it can only
-//! shorten the poll ([`slice_for`]).
+//! the wait, and so also how long `stop()` could take. Where a source has
+//! one — `UnixSrc`'s heartbeat, `TcpSrc`'s end of the run — it is a
+//! [`Silence`], measured across calls. `UdpSrc`, `UdpMulticastSrc` and
+//! `RtpSrc` have none (#762): there it could only have shortened the poll.
 
 use std::io;
 use std::net::SocketAddr;
@@ -27,13 +27,6 @@ use std::time::{Duration, Instant};
 /// for a connection to accept, or for a TCP connect to complete. `stop()`
 /// and `abort()` take effect within it, whatever read timeout the caller set.
 pub(crate) const RECV_POLL: Duration = Duration::from_millis(100);
-
-/// The poll of a source whose caller asked for `timeout`, for a source whose
-/// timeout means nothing beyond it: at most [`RECV_POLL`], and a zero
-/// timeout (refused by `set_read_timeout`, and no poll) becomes 1 ms.
-pub(crate) fn slice_for(timeout: Duration) -> Duration {
-    timeout.clamp(Duration::from_millis(1), RECV_POLL)
-}
 
 /// Whether a receive error is the wait running out (or a signal), not a
 /// failure. A socket receive timeout is `EAGAIN` on Linux.
@@ -156,17 +149,6 @@ pub(crate) fn connected_within(fd: &OwnedFd, within: Duration) -> io::Result<boo
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_callers_timeout_only_shortens_the_poll() {
-        assert_eq!(slice_for(Duration::from_secs(30)), RECV_POLL);
-        assert_eq!(slice_for(Duration::MAX), RECV_POLL);
-        assert_eq!(
-            slice_for(Duration::from_millis(20)),
-            Duration::from_millis(20)
-        );
-        assert_eq!(slice_for(Duration::ZERO), Duration::from_millis(1));
-    }
 
     #[test]
     fn a_silence_waits_in_slices_of_the_poll() {

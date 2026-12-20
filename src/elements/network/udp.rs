@@ -44,6 +44,10 @@ pub struct UdpSrc {
 
 impl UdpSrc {
     /// Create a new UDP source bound to the given address.
+    ///
+    /// One `produce` waits at most 100 ms for a datagram, then answers
+    /// `WouldBlock`, so `stop()` and `abort()` reach an idle source within
+    /// it (#572).
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<Self> {
         let socket = UdpSocket::bind(&addr)?;
         let local_addr = socket.local_addr()?;
@@ -83,17 +87,6 @@ impl UdpSrc {
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
-    }
-
-    /// How long one `produce` waits for a datagram before answering
-    /// `WouldBlock`: 100 ms by default, and never longer, so `stop()` and
-    /// `abort()` take effect within it. A longer `timeout` is capped at
-    /// 100 ms (#640: it used to be the wait, and so how long `stop()`
-    /// could take).
-    pub fn with_read_timeout(self, timeout: Duration) -> Result<Self> {
-        self.socket
-            .set_read_timeout(Some(recv::slice_for(timeout)))?;
-        Ok(self)
     }
 
     /// Enable or disable non-blocking mode.
@@ -164,7 +157,7 @@ impl crate::element::Source for UdpSrc {
                     Ok(ProduceResult::Produced(n))
                 }
                 Err(ref e) if recv::nothing_yet(e) => {
-                    // Nothing within the read timeout (or non-blocking mode)
+                    // Nothing within the poll (recv::RECV_POLL), or non-blocking mode
                     Ok(ProduceResult::WouldBlock)
                 }
                 Err(e) => Err(Error::Io(e)),
@@ -190,7 +183,7 @@ impl crate::element::Source for UdpSrc {
                     Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
                 }
                 Err(ref e) if recv::nothing_yet(e) => {
-                    // Nothing within the read timeout (or non-blocking mode)
+                    // Nothing within the poll (recv::RECV_POLL), or non-blocking mode
                     Ok(ProduceResult::WouldBlock)
                 }
                 Err(e) => Err(Error::Io(e)),

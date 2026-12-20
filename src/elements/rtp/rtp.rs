@@ -31,7 +31,6 @@ use crate::metadata::{BufferFlags, Metadata, RtpMeta};
 use bytes::Bytes;
 use rtp::packet::Packet;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-use std::time::Duration;
 use webrtc_util::marshal::{Marshal, MarshalSize, Unmarshal};
 
 /// Maximum RTP packet size (UDP MTU).
@@ -148,6 +147,10 @@ pub struct RtpSrcStats {
 
 impl RtpSrc {
     /// Create a new RTP source bound to the given address.
+    ///
+    /// One `produce` waits at most 100 ms for a packet, then answers
+    /// `WouldBlock`, so `stop()` and `abort()` reach an idle source within
+    /// it (#572).
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<Self> {
         let socket = UdpSocket::bind(&addr)?;
         let local_addr = socket.local_addr()?;
@@ -197,17 +200,6 @@ impl RtpSrc {
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
-    }
-
-    /// How long one `produce` waits for a packet before answering
-    /// `WouldBlock`: 100 ms by default, and never longer, so `stop()` and
-    /// `abort()` take effect within it. A longer `timeout` is capped at
-    /// 100 ms (#640: it used to be the wait, and so how long `stop()`
-    /// could take).
-    pub fn with_read_timeout(self, timeout: Duration) -> Result<Self> {
-        self.socket
-            .set_read_timeout(Some(recv::slice_for(timeout)))?;
-        Ok(self)
     }
 
     /// Enable or disable non-blocking mode.
@@ -1087,31 +1079,12 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    /// A long read timeout no longer makes one `produce` wait that long: the
-    /// wait is capped at the poll, so `stop()` reaches an idle source (#640).
-    #[test]
-    fn an_idle_rtpsrc_with_a_long_read_timeout_comes_back() {
-        let mut src = RtpSrc::bind("127.0.0.1:0")
-            .unwrap()
-            .with_read_timeout(Duration::from_secs(30))
-            .unwrap();
-        let started = std::time::Instant::now();
-        let mut ctx = ProduceContext::without_buffer();
-        assert!(matches!(
-            src.produce(&mut ctx),
-            Ok(ProduceResult::WouldBlock)
-        ));
-        assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
     #[test]
     fn test_rtp_src_filtering() {
         // Create receiver with PT filter
         let mut src = RtpSrc::bind("127.0.0.1:0")
             .unwrap()
             .with_payload_type(96)
-            .with_read_timeout(Duration::from_millis(100))
-            .unwrap()
             .set_nonblocking(true)
             .unwrap();
         let recv_addr = src.local_addr().unwrap();

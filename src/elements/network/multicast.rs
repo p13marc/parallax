@@ -12,7 +12,6 @@ use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::Duration;
 
 /// A UDP multicast source that receives data from a multicast group.
 ///
@@ -43,6 +42,10 @@ pub struct UdpMulticastSrc {
 
 impl UdpMulticastSrc {
     /// Create a new multicast source.
+    ///
+    /// One `produce` waits at most 100 ms for a datagram, then answers
+    /// `WouldBlock`, so `stop()` and `abort()` reach an idle source within
+    /// it (#572).
     ///
     /// # Arguments
     /// * `multicast_addr` - The multicast group address (e.g., "239.255.0.1")
@@ -91,17 +94,6 @@ impl UdpMulticastSrc {
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
-    }
-
-    /// How long one `produce` waits for a datagram before answering
-    /// `WouldBlock`: 100 ms by default, and never longer, so `stop()` and
-    /// `abort()` take effect within it. A longer `timeout` is capped at
-    /// 100 ms (#640: it used to be the wait, and so how long `stop()`
-    /// could take).
-    pub fn with_timeout(self, timeout: Duration) -> Result<Self> {
-        self.socket
-            .set_read_timeout(Some(recv::slice_for(timeout)))?;
-        Ok(self)
     }
 
     /// Get the multicast address.
@@ -345,6 +337,7 @@ mod tests {
     use crate::metadata::Metadata;
     use std::sync::OnceLock;
     use std::thread;
+    use std::time::Duration;
 
     fn test_arena() -> &'static SharedArena {
         static ARENA: OnceLock<SharedArena> = OnceLock::new();
@@ -440,12 +433,10 @@ mod tests {
         Ok(())
     }
 
-    /// A long timeout no longer makes one `produce` wait that long: the wait
-    /// is capped at the poll, so `stop()` reaches an idle source (#640).
+    /// With nobody sending, `produce` comes back by itself (#572).
     #[test]
-    fn an_idle_multicastsrc_with_a_long_timeout_comes_back() -> Result<()> {
-        let mut src =
-            UdpMulticastSrc::new("239.255.0.1", 0)?.with_timeout(Duration::from_secs(30))?;
+    fn an_idle_multicastsrc_comes_back() -> Result<()> {
+        let mut src = UdpMulticastSrc::new("239.255.0.1", 0)?;
         let started = std::time::Instant::now();
         let mut ctx = ProduceContext::without_buffer();
         assert!(matches!(src.produce(&mut ctx)?, ProduceResult::WouldBlock));

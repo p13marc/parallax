@@ -66,9 +66,6 @@ fn create_udpsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     if let Some(size) = props.get_usize("buffer-size")? {
         src = src.with_buffer_size(size);
     }
-    if let Some(t) = props.get_ms("timeout-ms")? {
-        src = src.with_read_timeout(t)?;
-    }
     Ok(DynAsyncElement::new_box(SourceAdapter::new(src)))
 }
 
@@ -122,9 +119,6 @@ fn create_multicastsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     let mut src = UdpMulticastSrc::new(&group, port)?;
     if let Some(size) = props.get_usize("buffer-size")? {
         src = src.with_buffer_size(size);
-    }
-    if let Some(t) = props.get_ms("timeout-ms")? {
-        src = src.with_timeout(t)?;
     }
     Ok(DynAsyncElement::new_box(SourceAdapter::new(src)))
 }
@@ -345,4 +339,77 @@ async fn create_zenohsink(props: Props) -> Result<Box<DynAsyncElement<'static>>>
         sink = sink.with_fatal_publish_errors(fatal);
     }
     Ok(DynAsyncElement::new_box(AsyncSinkAdapter::new(sink)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ElementFactory;
+    use crate::error::Result;
+    use crate::pipeline::parser::{ParsedElement, PropertyValue};
+
+    fn create(name: &str, properties: &[(&str, PropertyValue)]) -> Result<()> {
+        let parsed = ParsedElement {
+            name: name.to_string(),
+            properties: properties
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        };
+        ElementFactory::new().create(&parsed).map(drop)
+    }
+
+    fn text(value: &str) -> PropertyValue {
+        PropertyValue::String(value.to_string())
+    }
+
+    /// Build `name` with `properties`, then again with `timeout-ms` added,
+    /// which must fail as a property the element does not have.
+    fn refuses_timeout_ms(name: &str, mut properties: Vec<(&str, PropertyValue)>) {
+        create(name, &properties).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        properties.push(("timeout-ms", PropertyValue::Integer(500)));
+        let error = match create(name, &properties) {
+            Ok(()) => panic!("{name} accepted timeout-ms"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            error.contains("unknown property 'timeout-ms'") && error.contains(name),
+            "{name}: {error}"
+        );
+    }
+
+    /// A UDP or multicast source has no read timeout (#762): a wait that
+    /// hears nothing answers `WouldBlock` after the 100 ms poll, and a
+    /// `timeout-ms` could only have shortened that poll. A pipeline string
+    /// that sets one is told so, as for any property the element lacks.
+    #[test]
+    fn udpsrc_has_no_timeout_property() {
+        refuses_timeout_ms("udpsrc", vec![("address", text("127.0.0.1:0"))]);
+    }
+
+    /// The same for `multicastsrc` (#762).
+    #[test]
+    fn multicastsrc_has_no_timeout_property() {
+        refuses_timeout_ms(
+            "multicastsrc",
+            vec![
+                ("group", text("239.255.0.1")),
+                ("port", PropertyValue::Integer(0)),
+            ],
+        );
+    }
+
+    /// `udpsink`'s `timeout-ms` is its write timeout, which means something:
+    /// it stays.
+    #[test]
+    fn udpsink_keeps_its_write_timeout() {
+        create(
+            "udpsink",
+            &[
+                ("address", text("127.0.0.1:9")),
+                ("timeout-ms", PropertyValue::Integer(500)),
+            ],
+        )
+        .unwrap();
+    }
 }

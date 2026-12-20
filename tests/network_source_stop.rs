@@ -196,18 +196,3 @@ async fn a_listening_tcpsrc_with_a_long_read_timeout_stops() {
         "stop() waited for a connection to a tcpsrc with a 30 s read timeout"
     );
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_idle_udpsrc_with_a_long_read_timeout_stops() {
-    let src = UdpSrc::bind("127.0.0.1:0")
-        .unwrap()
-        .with_read_timeout(Duration::from_secs(30))
-        .unwrap();
-    let addr = src.local_addr().unwrap();
-    let ended = stops_while_idle(src, move || {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket.send_to(b"wake", addr).unwrap();
-    })
-    .await;
-    assert!(ended, "stop() waited for a udpsrc's 30 s read timeout");
-}

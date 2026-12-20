@@ -42,9 +42,9 @@ Always available:
 | `throttle` | `Throttle` | exactly one of `interval-ms` \| `rate` (buffers/s) |
 | `ratelimiter` | `RateLimiter` | exactly one of `buffers-per-second` \| `bytes-per-second` \| `delay-ms` |
 | `tcpsrc` / `tcpsink` | `AsyncTcpSrc`/`AsyncTcpSink` | `address` (req); src: `buffer-size` |
-| `udpsrc` / `udpsink` | `UdpSrc`/`UdpSink` | `address` (req), `timeout-ms`; src: `buffer-size` |
+| `udpsrc` / `udpsink` | `UdpSrc`/`UdpSink` | `address` (req); src: `buffer-size`; sink: `timeout-ms` (write timeout) |
 | `unixsrc` / `unixsink` | `UnixSrc`/`UnixSink` | `path` (req), `listen` (bool), `timeout-ms`; src: `buffer-size` |
-| `multicastsrc` / `multicastsink` | `UdpMulticastSrc`/`Sink` | `group` (req), `port` (req); src: `buffer-size`, `timeout-ms`; sink: `ttl`, `loopback` |
+| `multicastsrc` / `multicastsink` | `UdpMulticastSrc`/`Sink` | `group` (req), `port` (req); src: `buffer-size`; sink: `ttl`, `loopback` |
 | `ipcsrc` / `ipcsink` | `IpcSrc`/`IpcSink` | `path` (req); sink: `capacity` |
 | `hlssink` | `HlsSink` | `location` (dir), `target-duration` (s), `playlist-length`, `playlist-name`, `segment-prefix`, `vod` (bool), `discontinuity` (bool, default true), `program-date-time` (bool) |
 | `dashsink` | `DashSink` | `location` (dir), `segment-duration` (s), `segment-window`, `manifest-name`, `segment-prefix`, `live` (bool) |
@@ -188,7 +188,7 @@ anything, so `Aborted` comes from the handle alone.
 | `ZenohSrc` / `ZenohSink` `[zenoh]` | Zenoh subscribe/publish on key expressions. Two `WireProfile`s — `Parallax` (rkyv `WireMetadata`) and `Media` (the `@media` plane: CBOR `FrameMeta`, exact keys, `frame` QoS, byte-level keyframe promise); see `docs/zenoh-wire.md`. `ZenohSrc::control()` → `ZenohSrcHandle` (three distinct drop counters, receive rates, `publisher_losses()`, `end_stream()`), `ZenohSink::control()` → `ZenohSinkHandle` (demand signal, publish counters, `request_keyframe()`). End of stream crosses the wire (#224): a terminal sample on the parallax plane, a liveliness token on both — `on_publisher_loss` is `Wait` by default. Publishing copies nothing (#226) |
 | `ZenohQueryable` / `ZenohQuerier` `[zenoh]` | Zenoh query handling / querying |
 
-**Stopping an idle sync source** (#572, #639, #640): `TcpSrc`, `UdpSrc`, `UnixSrc`, `UdpMulticastSrc` and `RtpSrc` wait at most 100 ms in one `produce`, whatever their read timeout: for data, a listener for a connection, and a client-mode `TcpSrc` for its connect (one non-blocking handshake followed across calls, so a slow one still completes). So `stop()` and `abort()` reach an idle one within 100 ms. What the timeout means: `UdpSrc`/`UdpMulticastSrc`/`RtpSrc` answer `WouldBlock` after it, and it is capped at 100 ms; `UnixSrc` sends an empty `TIMEOUT` heartbeat and `TcpSrc` ends the run once the peer has been silent for it, measured across calls.
+**Stopping an idle sync source** (#572, #639, #640, #762): `TcpSrc`, `UdpSrc`, `UnixSrc`, `UdpMulticastSrc` and `RtpSrc` wait at most 100 ms in one `produce`: for data, a listener for a connection, and a client-mode `TcpSrc` for its connect (one non-blocking handshake followed across calls, so a slow one still completes). So `stop()` and `abort()` reach an idle one within 100 ms. `UdpSrc`/`UdpMulticastSrc`/`RtpSrc` have no read timeout: a wait that hears nothing answers `WouldBlock`. `UnixSrc` and `TcpSrc` have one, and it does not lengthen the wait: `UnixSrc` sends an empty `TIMEOUT` heartbeat and `TcpSrc` ends the run once the peer has been silent for it, measured across calls.
 
 ## RTP / RTCP / RTSP — `elements::rtp` `[rtp]`
 

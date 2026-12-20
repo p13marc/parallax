@@ -744,6 +744,21 @@ or `flush` (#758).
   `From<Duration>` cut the nanoseconds to 64 bits, so `Duration::MAX`
   became an arbitrary time. All of them stop at `ClockTime::MAX` (#586).
 
+### Removed: the read timeout of `UdpSrc`, `RtpSrc` and `UdpMulticastSrc` (#762)
+
+Since #640 one `produce` of these sources waits at most 100 ms, and a wait
+that hears nothing answers `WouldBlock`, however long it was. Their read
+timeout went through a cap at those 100 ms, so a caller who asked for 30 s
+got 100 ms, and all the setter could still do was shorten the poll: more
+wakeups for nothing. The setters are gone. An idle source still answers
+`WouldBlock` within 100 ms, so `stop()` and `abort()` reach it. `TcpSrc`
+and `UnixSrc` keep theirs, because there the timeout is a silence measured
+across calls, which ends the run or sends the heartbeat. **Breaking:**
+`UdpSrc::with_read_timeout`, `RtpSrc::with_read_timeout` and
+`UdpMulticastSrc::with_timeout` are removed, and `timeout-ms` on `udpsrc`
+and `multicastsrc` is an unknown property, which fails the parse.
+`udpsink`'s `timeout-ms`, its write timeout, stays.
+
 ### Fixed: a bare property value that begins like a bool or a number parses (#533)
 
 In a pipeline string, `filesrc location=notes.mp4` was read as
@@ -1294,12 +1309,10 @@ heartbeat or a `TcpSrc` read timeout of 30 s meant `stop()` and
 longer than 100 ms. The connect is one non-blocking handshake followed
 across calls, so a slow one still completes and a refused one still fails.
 `UnixSrc`'s heartbeat and `TcpSrc`'s end of the run come once the peer has
-been silent for the timeout, measured across calls. **Behaviour change**:
-`UdpSrc::with_read_timeout`, `RtpSrc::with_read_timeout` and
-`UdpMulticastSrc::with_timeout` (and `timeout-ms` on `udpsrc` and
-`multicastsrc`) cap the wait at 100 ms, since there the timeout meant
-nothing more. A timeout too long for a `timespec`, such as `Duration::MAX`,
-no longer fails the wait with `EINVAL`.
+been silent for the timeout, measured across calls. The read timeout of
+`UdpSrc`, `RtpSrc` and `UdpMulticastSrc` meant nothing more than the wait,
+and is gone (#762). A timeout too long for a `timespec`, such as
+`Duration::MAX`, no longer fails the wait with `EINVAL`.
 
 `AsyncRtpSrc` counted a packet lost to a full output arena in
 `packets_dropped`, the count of datagrams that are not RTP, so the
@@ -1315,12 +1328,13 @@ data, or for a connection, in a socket call with no timeout. The source task
 checks `stop()` only between `produce` calls, and `abort()` cannot cancel a
 task inside a syscall. So with nobody sending, neither `stop()` nor
 `abort_and_wait()` ever returned. Each now waits at most 100 ms in one
-`produce`, whatever its read timeout (#640), and a client-mode `TcpSrc`'s
-connect too (#639). A listener waits for a connection by polling, not in
-`accept()`. An idle source answers `WouldBlock`, except where the timeout
-already meant something else: `UnixSrc` still sends its `TIMEOUT` heartbeat,
-and `TcpSrc` now ends the run with an error that says how long it heard
-nothing (before, the bare I/O error ended it).
+`produce`, whatever the read timeout of a `TcpSrc` or `UnixSrc` (#640), and
+a client-mode `TcpSrc`'s connect too (#639). A listener waits for a
+connection by polling, not in `accept()`. An idle source answers
+`WouldBlock`, except where the timeout already meant something else:
+`UnixSrc` still sends its `TIMEOUT` heartbeat, and `TcpSrc` now ends the run
+with an error that says how long it heard nothing (before, the bare I/O
+error ended it).
 
 Related problems fixed on the way:
 - `RtpSrc` received each datagram into a `Vec` and copied the payload out.
