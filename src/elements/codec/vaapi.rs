@@ -71,7 +71,8 @@ const MAX_PENDING_METADATA: usize = 64;
 ///
 /// When it fills because a pool of travelling frames is dry, the pool grows
 /// instead of the run ending, up to [`MAX_POOL_GROWTH`] times what the budget
-/// sized (#664, `VaapiDecoder::make_room`).
+/// sized (#664, `VaapiDecoder::make_room`). A flush grows it the same way for
+/// whatever is still queued, however little (#728).
 const MAX_PENDING_INPUT: usize = 8;
 
 /// The most a pool of travelling frames may grow to, as a multiple of what
@@ -211,7 +212,8 @@ where
 /// decline its input, so a pool smaller than the graph downstream is the
 /// failure this exists to remove. (A pool of travelling frames that runs dry
 /// all the same grows, `VaapiDecoder::make_room`, but only once its input
-/// queue has filled: a stall that many frames long, #664.) An 8K NV12 frame is
+/// queue has filled: a stall that many frames long, #664; or in a flush, for
+/// what is queued at the end of the stream, #728.) An 8K NV12 frame is
 /// 50 MB: the arenas' 512 MiB ceiling affords ten, fewer than a default
 /// link holds. Past that ceiling the cost is said once
 /// ([`pool_size_warning`]): a smaller `channel_capacity` lowers it.
@@ -235,6 +237,17 @@ fn pool_size_warning(frames: usize, frame_bytes: usize) -> Option<String> {
             bytes >> 20
         )
     })
+}
+
+/// How many frame slots a flush's spill gets (#731): one for every frame
+/// the flush can still hand over — each holds a frame of the pool, or is to
+/// come of an access unit in the queue — but no more than an output arena
+/// may cost ([`MAX_OUTPUT_ARENA_BYTES`](crate::memory::defaults::MAX_OUTPUT_ARENA_BYTES)).
+/// An explicit slot count is not clamped by the arena, so the cap is here;
+/// past it the flush hands over what it has.
+fn spill_slots(pool_frames: usize, frame_bytes: usize) -> usize {
+    let affordable = (crate::memory::defaults::MAX_OUTPUT_ARENA_BYTES / frame_bytes.max(1)).max(1);
+    (pool_frames + MAX_PENDING_INPUT).min(affordable)
 }
 
 /// How many frames a dry pool grows to, or `None` when it may not grow
@@ -261,6 +274,15 @@ pub struct VaapiDecoder {
     pool_target: usize,
     /// Output arena for the readback copy.
     output: OutputArena,
+    /// A second readback arena, there only while a flush drains (#731).
+    ///
+    /// The drain keeps every frame it is handed until it returns, so each
+    /// frame of a flush needs a slot of its own at once, while the frames
+    /// still downstream keep theirs. A frame that finds `output` full takes a
+    /// slot here instead. Built on the first such frame, with a slot for
+    /// every frame the flush can still hand over, and dropped when the drain
+    /// ends; the frames it handed over keep their slots alive.
+    flush_spill: Option<OutputArena>,
     /// What the executor said the graph downstream can hold. The readback
     /// arena follows it, and so does the frame pool when the frames
     /// themselves travel (dma-buf, #575).
@@ -446,6 +468,7 @@ impl VaapiDecoder {
             ),
             pool_target: 0,
             output: OutputArena::new(defaults::VIDEO_DECODER_SLOT_COUNT),
+            flush_spill: None,
             pending_meta: InFlight::new(MAX_PENDING_METADATA),
             ready: VecDeque::new(),
             pending_input: VecDeque::new(),
@@ -620,12 +643,15 @@ impl VaapiDecoder {
         // A depth change at the same size changes the slot size too.
         if self.last_shape != Some((w, h, format)) {
             self.output.reset();
+            if let Some(spill) = self.flush_spill.as_mut() {
+                spill.reset();
+            }
             self.last_shape = Some((w, h, format));
         }
 
         let packed = PlaneLayout::packed(format, w, h);
         let total = packed.required_len(format, w, h);
-        let mut slot = self.output.acquire(total, "vaapidecoder")?;
+        let mut slot = self.readback_slot(total)?;
 
         let dst = &mut slot.data_mut()[..total];
         for (plane, out) in packed.resolved(format, w, h).enumerate() {
@@ -645,6 +671,26 @@ impl VaapiDecoder {
         self.frames_out += 1;
 
         Ok(Buffer::new(MemoryHandle::with_len(slot, total), metadata))
+    }
+
+    /// A slot of `len` bytes for a readback copy: from the readback arena,
+    /// or during a flush, from the spill when that arena is full (#731).
+    ///
+    /// `PoolExhausted` otherwise, before anything of the frame is claimed.
+    fn readback_slot(&mut self, len: usize) -> Result<crate::memory::SharedSlotRef> {
+        // `try_acquire`, not `acquire`, though this is no source: a full
+        // readback arena is not the end of the frame here, the spill is
+        // asked next, and only then is `PoolExhausted` the answer.
+        if let Some(slot) = self.output.try_acquire(len, "vaapidecoder")? {
+            return Ok(slot);
+        }
+        let Some(spill) = self.flush_spill.as_mut() else {
+            return Err(Error::PoolExhausted);
+        };
+        if !spill.is_built() {
+            spill.set_slots(spill_slots(self.pool.len(), len));
+        }
+        spill.acquire(len, "vaapidecoder")
     }
 
     /// Hand the decoded frame onward as a dma-buf, no copy at all.
@@ -748,9 +794,21 @@ impl VaapiDecoder {
     }
 
     /// Emit the oldest decoded frame that the current segment wants.
+    ///
+    /// A frame that finds no readback slot goes back to the front of `ready`
+    /// before the error goes out, as in [`ready_output`](Self::ready_output),
+    /// rather than being lost with nothing recording it. In a flush that
+    /// takes the spill to be full as well, and it is sized not to be (#731).
     fn next_output(&mut self) -> Result<Option<Buffer>> {
         while let Some(handle) = self.ready.pop_front() {
-            let buffer = self.frame_out(&handle)?;
+            let buffer = match self.frame_out(&handle) {
+                Ok(buffer) => buffer,
+                Err(Error::PoolExhausted) => {
+                    self.ready.push_front(handle);
+                    return Err(Error::PoolExhausted);
+                }
+                Err(e) => return Err(e),
+            };
             if self.clip.clips(buffer.metadata().pts) {
                 continue;
             }
@@ -775,6 +833,12 @@ impl VaapiDecoder {
     /// metadata). Only when no frame can leave at all does the error go out,
     /// and that frame is shed as before, so `ready` cannot grow behind a
     /// consumer that keeps every slot.
+    ///
+    /// Any other error ends the run, since only `PoolExhausted` is shed, and
+    /// the frames collected in this call go with it, the one that failed too
+    /// (#788). Handing them over first would mean holding the error for a
+    /// later call, and that call can be the `flush` of a seek, whose error
+    /// only reaches the log.
     fn ready_output(&mut self) -> Result<Output> {
         let mut out = Output::None;
         while let Some(handle) = self.ready.pop_front() {
@@ -827,7 +891,7 @@ impl VaapiDecoder {
                 break;
             }
             let (from, free) = (self.pool.len(), self.pool.available());
-            let cap = self.pool_target.saturating_mul(MAX_POOL_GROWTH);
+            let cap = self.pool_cap();
             match grow_to(from, free, self.frames_travel(), cap) {
                 Some(to) => {
                     tracing::warn!(
@@ -843,6 +907,12 @@ impl VaapiDecoder {
             }
         }
         Ok(())
+    }
+
+    /// The most frames a dry pool of travelling frames may grow to:
+    /// [`MAX_POOL_GROWTH`] times what the budget sized (#664).
+    fn pool_cap(&self) -> usize {
+        self.pool_target.saturating_mul(MAX_POOL_GROWTH)
     }
 
     /// The error for an input queue that stays full: a dry pool grown to its
@@ -959,7 +1029,13 @@ impl Transform for VaapiDecoder {
     }
 
     fn flush(&mut self) -> Result<Output> {
-        Output::drain(|| self.flush_one())
+        // The spill exists for the length of the drain, and is dropped
+        // however the drain ends (#731). `readback_slot` sets its slot count
+        // when it builds it, so the floor here is never read.
+        self.flush_spill = Some(OutputArena::new(1));
+        let out = Output::drain(|| self.flush_one());
+        self.flush_spill = None;
+        out
     }
 
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
@@ -1031,21 +1107,82 @@ impl VaapiDecoder {
         // Whatever is still queued has to reach the decoder before the drain,
         // or the tail of the stream is simply lost.
         self.pump()?;
+        if self.ready.is_empty() && !self.pending_input.is_empty() {
+            self.unstick_the_queue()?;
+        }
 
         if !self.eos_drained && self.pending_input.is_empty() && self.ready.is_empty() {
             // Once per cycle: this is called repeatedly, until it answers
             // `None`, and asking the decoder to drain twice restarts it.
             self.eos_drained = true;
-            if !self.pending_input.is_empty() {
-                tracing::warn!(
-                    "vaapi: {} access units never reached the decoder before the drain",
-                    self.pending_input.len()
-                );
-            }
             let _ = self.decoder.flush();
             self.drain_events()?;
         }
         self.next_output()
+    }
+
+    /// Get the access units still queued into the decoder, in a flush where
+    /// the pump took none of them and no frame is ready to go (#728).
+    ///
+    /// They wait for a free frame, and in a flush none comes free: the drain
+    /// keeps every frame it hands over until it returns, so a dry pool of
+    /// travelling frames stays dry. It grows as [`make_room`](Self::make_room)
+    /// grows it for a full queue, to the same cap, and a frame that came free
+    /// after the pump looked is offered once more. The growth is not warned
+    /// about: the pool may be dry only because its frames are still on the
+    /// link or held by the drain, which is no consumer's fault.
+    ///
+    /// What still cannot reach the decoder — a pool at its cap, a pool whose
+    /// growth failed, or a readback pool, which nothing outside the decoder
+    /// holds — is given up with a warning, and the flush goes on to drain the
+    /// frames the decoder holds. Failing the flush instead would lose every
+    /// frame it had drained.
+    fn unstick_the_queue(&mut self) -> Result<()> {
+        let mut pumped_with_a_free_frame = false;
+        while self.ready.is_empty() && !self.pending_input.is_empty() {
+            let (from, free) = (self.pool.len(), self.pool.available());
+            let cap = self.pool_cap();
+            match grow_to(from, free, self.frames_travel(), cap) {
+                Some(to) => {
+                    tracing::debug!(
+                        "vaapi: {} access units wait for a free frame in the flush; the \
+                         frame pool grows from {from} to {to} frames, at most {cap}",
+                        self.pending_input.len()
+                    );
+                    if let Err(e) = self.pool.reserve(to) {
+                        self.give_up_the_queue(format_args!(
+                            "the frame pool could not grow from {from} to {to} frames: {e}"
+                        ));
+                        return Ok(());
+                    }
+                }
+                None if free > 0 && !pumped_with_a_free_frame => pumped_with_a_free_frame = true,
+                None => {
+                    self.give_up_the_queue(format_args!(
+                        "the decoder took none of them, with the frame pool at {from} frames \
+                         ({free} free)"
+                    ));
+                    return Ok(());
+                }
+            }
+            self.pump()?;
+        }
+        Ok(())
+    }
+
+    /// Give up the access units still queued in a flush, with a warning that
+    /// counts them and says `why`, and claim their metadata, which no frame
+    /// will come back for.
+    fn give_up_the_queue(&mut self, why: std::fmt::Arguments<'_>) {
+        tracing::warn!(
+            "vaapi: {} access units never reached the decoder in the flush, and their \
+             frames are lost: {why}",
+            self.pending_input.len()
+        );
+        for au in self.pending_input.drain(..) {
+            self.pending_meta
+                .claim(FrameId(au.buffer.metadata().pts.nanos()));
+        }
     }
 }
 
@@ -1100,6 +1237,24 @@ mod tests {
         assert_eq!(pool_size(12, true, Some(budget)), 12 + 26);
         assert!(pool_size_warning(38, nv12_8k).is_some());
         assert!(pool_size_warning(27, nv12_1080p).is_none());
+    }
+
+    /// A flush's spill takes a frame for each the flush can still hand over,
+    /// but costs no more than an output arena may (batch PR #882's review):
+    /// an 8K pool of 22 frames asked for 30 slots, 1.4 GiB of memfd.
+    #[test]
+    fn a_flush_spill_costs_no_more_than_an_output_arena() {
+        let nv12_1080p = 1920 * 1088 * 3 / 2;
+        assert_eq!(spill_slots(14, nv12_1080p), 14 + MAX_PENDING_INPUT);
+        let nv12_8k = 7680 * 4320 * 3 / 2;
+        let slots = spill_slots(22, nv12_8k);
+        assert_eq!(slots, 10);
+        assert!(slots * nv12_8k <= crate::memory::defaults::MAX_OUTPUT_ARENA_BYTES);
+        // A frame larger than the whole ceiling still gets its one slot.
+        assert_eq!(
+            spill_slots(4, crate::memory::defaults::MAX_OUTPUT_ARENA_BYTES * 2),
+            1
+        );
     }
 
     /// A dry pool of travelling frames grows by the input queue's depth, to

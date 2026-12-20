@@ -829,6 +829,36 @@ is queued at its predecessor's PTS:
   predecessor's time, ahead of other pads' buffers that decode before it.
   It is placed by its DTS again. It is still due with its predecessor.
 
+### Fixed: a VA-API decoder's flush hands over the whole end of the stream (#728, #731, #788)
+
+`VaapiDecoder::flush` lost the tail of a stream in two ways, and said so
+in a log line at most:
+
+- On a dma-buf link, access units still queued behind a dry frame pool
+  were offered to the decoder once. Nothing lets a frame go during a
+  flush, since the drain keeps every frame it hands over until it returns,
+  so the queue never moved and the flush ended without them, without a
+  word. The flush now grows a dry pool of travelling frames as a full
+  queue does mid-stream, to the same cap of twice what the budget sized.
+  What still cannot reach the decoder is given up with a warning that
+  counts it, and the frames the decoder holds still come out.
+- On a readback link, every frame of the flush needs an arena slot at the
+  same time, while the frames still downstream keep theirs. The H.264
+  decoder gives up its last group of pictures only at the end of the
+  stream, so the flush ran out of slots, and the error dropped every frame
+  it had drained. A frame that finds the arena full during a flush now
+  takes a slot from a spill arena kept for the length of the flush, sized
+  for every frame the flush can still hand over.
+
+`Output::drain`, which every one-buffer-at-a-time flush goes through, now
+hands over what it drained when the element runs out of output slots
+part-way, with a warning, instead of failing. The dav1d and openh264
+decoders, the encoder element and the muxers lost a whole tail to one
+missing slot the same way. With nothing drained yet, `PoolExhausted` is
+still the error. Any other error still fails the drain, and the buffers it
+collected go with it; its documentation now says so, as `VaapiDecoder`'s
+does for the frames one call has collected (#788).
+
 ### Fixed: a buffer without a PTS no longer stalls a muxer's interleave (#557)
 
 `MuxerSyncState` took a buffer's PTS as given, and `ClockTime::NONE` is

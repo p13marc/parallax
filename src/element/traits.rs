@@ -307,6 +307,14 @@ impl Output {
     ///
     /// A producer that never answers `None` is cut off after 4096 buffers,
     /// with an error in the log, rather than looping at end of stream.
+    ///
+    /// A producer that runs out of output slots part-way
+    /// ([`Error::PoolExhausted`](crate::error::Error::PoolExhausted)) ends
+    /// the drain with what it collected, and a warning (#731): the buffer
+    /// that found no slot, and whatever the producer still held behind it,
+    /// is not delivered by this drain. With nothing collected yet, that is
+    /// still the error. Any other `Err` ends the drain as that error, and
+    /// the buffers already collected go with it (#788).
     pub fn drain(next: impl FnMut() -> Result<Option<Buffer>>) -> Result<Self> {
         drain_flush(next)
     }
@@ -2192,12 +2200,27 @@ const FLUSH_DRAIN_LIMIT: usize = 4096;
 /// at EOS — so the adapters own the loop. Without it, a decoder holding a
 /// reorder/frame-delay pipeline (dav1d, openh264) emitted only its first
 /// held frame at EOS and silently dropped the rest.
+///
+/// Every buffer drained is held until the loop ends, so each needs an output
+/// slot at the same time, while the buffers still downstream keep theirs. An
+/// element that runs out part-way hands over what was drained (#731): the
+/// error used to take all of it along, so one buffer that found no slot cost
+/// every buffer of the flush before it.
 fn drain_flush(mut flush_once: impl FnMut() -> Result<Option<Buffer>>) -> Result<Output> {
     let mut drained = Vec::new();
     loop {
-        match flush_once()? {
-            Some(buffer) => drained.push(buffer),
-            None => break,
+        match flush_once() {
+            Ok(Some(buffer)) => drained.push(buffer),
+            Ok(None) => break,
+            Err(crate::error::Error::PoolExhausted) if !drained.is_empty() => {
+                tracing::warn!(
+                    "flush ran out of output slots after {} buffers; what the element \
+                     still held is not delivered",
+                    drained.len()
+                );
+                break;
+            }
+            Err(e) => return Err(e),
         }
         if drained.len() >= FLUSH_DRAIN_LIMIT {
             tracing::error!(
@@ -4214,6 +4237,47 @@ mod tests {
             2
         );
         assert!(SendAsyncElementDyn::take_pending(&mut adapter).is_none());
+    }
+
+    /// A drain that runs out of output slots part-way hands over what it
+    /// drained (#731). It used to fail, and the buffers it had collected
+    /// went with the error: one frame without a slot cost every frame the
+    /// flush had drained before it.
+    #[test]
+    fn a_drain_out_of_slots_part_way_hands_over_what_it_drained() {
+        let arena = SharedArena::new(64, 8).unwrap();
+        let mut calls = 0;
+        let out = Output::drain(|| {
+            calls += 1;
+            match calls {
+                1 | 2 => Ok(Some(numbered(&arena, calls))),
+                _ => Err(crate::error::Error::PoolExhausted),
+            }
+        })
+        .expect("what was drained is handed over");
+        let sequences: Vec<u64> = out.into_iter().map(|b| b.metadata().sequence).collect();
+        assert_eq!(sequences, [1, 2]);
+    }
+
+    /// With nothing drained there is nothing to hand over, so running out of
+    /// slots is still the error; and any other error ends the drain, the
+    /// buffers it collected with it (#788).
+    #[test]
+    fn a_drain_fails_with_nothing_drained_or_on_another_error() {
+        let arena = SharedArena::new(64, 8).unwrap();
+        assert!(matches!(
+            Output::drain(|| Err(crate::error::Error::PoolExhausted)),
+            Err(crate::error::Error::PoolExhausted)
+        ));
+        let mut calls = 0;
+        let failed = Output::drain(|| {
+            calls += 1;
+            match calls {
+                1 => Ok(Some(numbered(&arena, calls))),
+                _ => Err(crate::error::Error::Element("the device went away".into())),
+            }
+        });
+        assert!(matches!(failed, Err(crate::error::Error::Element(_))));
     }
 
     /// The hooks `Element` had and `Transform` lacked (#452): the bus, the

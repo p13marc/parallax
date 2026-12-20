@@ -395,11 +395,78 @@ fn a_full_queue_resumes_once_the_consumer_lets_go() {
     assert_eq!(dec.pool_size(), sized, "the pool did not have to grow");
 }
 
+/// Access units queued behind a dry pool at the end of the stream reach the
+/// decoder before its drain (#728). The flush offered them once, found the
+/// pool still dry, and ended: in a flush nothing lets a frame go, since the
+/// drain keeps every frame it hands over until it returns, so the queue never
+/// moved and its frames were lost without a word. Fewer units than fill the
+/// queue never made the pool grow mid-stream either. The flush grows a dry
+/// pool of travelling frames as a full queue does, to the same cap.
+#[test]
+fn units_queued_behind_a_dry_pool_are_decoded_by_the_flush() {
+    // Fewer than the decoder queues before it calls the queue full
+    // (`MAX_PENDING_INPUT`, 8), so nothing grows the pool mid-stream.
+    const QUEUED: usize = 3;
+    let Some(mut dec) = vp9_hw() else { return };
+    dec.set_negotiated_memory(MemoryType::DmaBuf);
+    dec.set_output_budget(OutputBudget::new(1, 1));
+    // Every frame is held, through the flush too, as a link still holds the
+    // frames in it when the end of the stream arrives.
+    let mut held = Vec::new();
+    let (mut fed, mut empty_calls, mut sized) = (0, 0, 0);
+    'feed: for _ in 0..4 {
+        let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
+            .expect("fixture parses")
+            .video_only();
+        loop {
+            match demux.produce().expect("demux") {
+                DemuxerProduce::Routed(routed) => {
+                    for (_, buf) in routed {
+                        let out = dec
+                            .transform(buf)
+                            .expect("a queue short of its bound is a stall, not an error");
+                        fed += 1;
+                        if sized == 0 {
+                            sized = dec.pool_size();
+                        }
+                        empty_calls = if out.is_empty() { empty_calls + 1 } else { 0 };
+                        held.extend(out);
+                        // VP9 hands each frame over with its own access unit,
+                        // so a call that hands over nothing queued its unit.
+                        if empty_calls == QUEUED {
+                            break 'feed;
+                        }
+                    }
+                }
+                DemuxerProduce::Eos => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        empty_calls, QUEUED,
+        "the pool ran dry and units queued behind it"
+    );
+
+    let flushed = dec.flush().expect("flush");
+    assert_eq!(
+        held.len() + flushed.len(),
+        fed,
+        "every access unit fed came out as a frame"
+    );
+    let grown = dec.pool_size();
+    assert!(
+        grown > sized && grown <= 2 * sized,
+        "the pool grew from {sized} to {grown}, at most twice"
+    );
+}
+
 /// Decode `file` on a link that takes the readback copy, its arena sized by
 /// `budget` (the floor without one), into a consumer that keeps the newest
-/// `keep` frames; then let them all go and flush. The PTS of every frame
-/// that came out, in milliseconds and in order, and the most frames one call
-/// handed over.
+/// `keep` frames, and flush while it still holds them, as a link still holds
+/// the frames in it when the end of the stream arrives (#731). The PTS of
+/// every frame that came out, in milliseconds and in order, and the most
+/// frames one call handed over.
 fn read_back(
     dec: &mut VaapiDecoder,
     budget: Option<OutputBudget>,
@@ -434,10 +501,10 @@ fn read_back(
             other => panic!("unexpected {other:?}"),
         }
     }
-    held.clear();
     for frame in dec.flush().expect("flush") {
         pts.push(frame.metadata().pts.nanos() / 1_000_000);
     }
+    drop(held);
     (pts, most_at_once)
 }
 
@@ -472,6 +539,31 @@ fn a_burst_larger_than_the_free_readback_slots_loses_no_frame() {
         budget.slots() - 1,
         H264_GOP5_BFRAMES_MKV,
     );
+    assert_eq!(pts, every_frame, "every frame, in order");
+}
+
+/// A flush on a readback link hands over every frame the decoder holds,
+/// though the frames still downstream keep the arena's slots (#731). The
+/// drain keeps every frame until it returns, so each one needs a slot of its
+/// own at once, and the H.264 decoder gives up its last group of pictures
+/// only at the end of the stream. The frame that found no slot failed the
+/// flush, which took every frame drained before it along: the end of the
+/// stream was cut, with a warning in the log and nothing else. A frame that
+/// finds no slot in a flush takes one from an arena the flush keeps for it.
+#[test]
+fn a_flush_with_frames_still_downstream_loses_none() {
+    let Some(mut dec) = h264_hw() else { return };
+    // Two slots, and a consumer that holds one of them to the end: the flush
+    // has one slot for the last group of pictures and anything still waiting
+    // in the decoder for a slot.
+    let budget = OutputBudget::new(1, 1);
+    let (pts, _) = read_back(
+        &mut dec,
+        Some(budget),
+        budget.slots() - 1,
+        H264_GOP5_BFRAMES_MKV,
+    );
+    let every_frame: Vec<u64> = (0..20).map(|n| n * 100).collect();
     assert_eq!(pts, every_frame, "every frame, in order");
 }
 
