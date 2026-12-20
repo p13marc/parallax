@@ -994,7 +994,9 @@ fn test_plugin_abi_version() {
     // 22: MessageKind::Chapters (#327) — a plugin posts bus messages by value
     // 23: SyncBase grew a playout delay (#347) — a plugin reads the
     //     Arc<SyncBase> set_clock hands it inline
-    assert_eq!(PARALLAX_ABI_VERSION, 23);
+    // 24: SharedArena holds one per-process mapping (#540, #917) — it sits
+    //     inside every Buffer, which crosses by value, and its Drop changed
+    assert_eq!(PARALLAX_ABI_VERSION, 24);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.

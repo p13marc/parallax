@@ -10,6 +10,17 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed: the plugin ABI is 24, because #540 changed what a `Buffer` holds (#917)
+
+#540 replaced `SharedArena`'s `fd` and `doorbell` fields with one
+per-process mapping and moved the unmap from `SharedArena`'s `Drop` to the
+mapping's. `SharedArena` travels by value inside every `Buffer`, and a
+`Buffer` crosses the plugin boundary by value both ways, so a plugin built
+against 0.16.0 would have loaded and then read the fields after the arena
+at the wrong offsets, and could unmap an arena the engine still maps. The
+constant had stayed 23. **Breaking:** `PARALLAX_ABI_VERSION` is 24; plugins
+must be rebuilt, and an old one is refused at load.
+
 ### Fixed: stopping a paused pipeline says it is running again (#745, #747)
 
 `PipelineHandle::stop()` on a paused run un-paused it, so that the held
@@ -1531,7 +1542,9 @@ were all gone still saw its peer's and kept its mapping. So every process
 but the last to let go kept its view of every arena it had ever seen. Each
 process now counts its own handles (one `Arc` over its mapping, shared by
 every clone), and the last one unmaps. The header field is left unused, so
-the layout and the format version do not change.
+the shared-memory layout and the format version do not change. The
+`SharedArena` a `Buffer` holds does change, which moves the plugin ABI to
+24 (#917).
 
 `IpcSrc` also kept every arena it was ever sent. A receiver of an element
 that rebuilds its arena on every resize gained a mapping per resize. When
