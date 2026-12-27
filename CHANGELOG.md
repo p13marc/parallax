@@ -36,8 +36,9 @@ commit messages and the Forgejo releases.
   `RGB4` is `Argb`, which is where V4L2 puts its first byte (#847).
 - An `Ended` kept after the run no longer keeps the bus open, so a loop on
   `Bus::next()` ends with the run (#793).
-- `Mp4Mux` writes an AAC track's audio object type as it is given (29, HE-AAC
-  v2, was written as AAC-LC) and refuses one it cannot write (#813).
+- `Mp4Mux` refuses an AAC track of an audio object type other than 1 to 4. It
+  wrote an unknown one as AAC-LC, and 5 (HE-AAC) as a track ffmpeg cannot
+  open. Give HE-AAC as 2, at the rate and channels of its core (#813).
 - `FMp4Mux`: an end of stream that fails fails again when asked again, rather
   than give a stream without the frames it still held (#816).
 - Negotiation errors name the axes in conflict (`FORMAT|GEOMETRY`), not

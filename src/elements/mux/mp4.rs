@@ -228,10 +228,9 @@ pub enum AudioCodecConfig {
     /// AAC configuration.
     Aac {
         /// The MPEG-4 audio object type: 1 = AAC Main, 2 = AAC-LC,
-        /// 3 = SSR, 4 = LTP, 5 = HE-AAC (SBR), 29 = HE-AAC v2 (PS).
-        /// [`Mp4Mux::add_audio_track`] refuses a value MPEG-4 gives no
-        /// meaning, and those from 32 on, which the `esds` cannot be
-        /// written with.
+        /// 3 = SSR, 4 = LTP. [`Mp4Mux::add_audio_track`] refuses any other.
+        /// HE-AAC is 2, at the rate and channels of its AAC-LC core: a
+        /// decoder finds the SBR and PS in the frames.
         profile: u8,
     },
 }
@@ -769,18 +768,24 @@ impl<W: Write + Seek> Mp4Mux<W> {
         })
     }
 
-    /// The audio object type `profile` is the number of; an error for one
-    /// that has none, or that takes the escape code (32 and up): the `mp4`
-    /// crate writes five bits and would drop the rest.
+    /// The audio object type `profile` is the number of; an error for one an
+    /// AAC track is not written with. 5 and 29, HE-AAC stated outright, need
+    /// fields after the channel configuration that the `mp4` crate does not
+    /// write, and ffmpeg opens no such track.
     fn profile_to_audio_object_type(profile: u8) -> Result<AudioObjectType> {
-        AudioObjectType::try_from(profile)
-            .ok()
-            .filter(|_| profile < 32)
-            .ok_or_else(|| {
-                Error::Config(format!(
-                    "mp4mux: cannot write an AAC track of audio object type {profile}"
-                ))
-            })
+        match profile {
+            1 => Ok(AudioObjectType::AacMain),
+            2 => Ok(AudioObjectType::AacLowComplexity),
+            3 => Ok(AudioObjectType::AacScalableSampleRate),
+            4 => Ok(AudioObjectType::AacLongTermPrediction),
+            5 | 29 => Err(Error::Config(format!(
+                "mp4mux: cannot state HE-AAC (audio object type {profile}): give 2, at the rate \
+                 and channels of its AAC-LC core, and the decoder finds the rest"
+            ))),
+            _ => Err(Error::Config(format!(
+                "mp4mux: audio object type {profile} is not one of AAC's, 1 to 4"
+            ))),
+        }
     }
 
     /// Write a sample to a track.
@@ -3165,27 +3170,23 @@ mod tests {
     }
 
     /// An audio object type is written as itself or refused (#813): 29,
-    /// HE-AAC v2, was written as AAC-LC, and so was any number with no
-    /// meaning.
+    /// HE-AAC v2, was written as AAC-LC at whatever rate was given, and so
+    /// was any number that is no AAC. 5 was written without the fields it
+    /// needs, a track ffmpeg cannot open.
     #[test]
     fn an_aac_profile_is_written_as_itself_or_refused() {
-        for profile in [0, 10, 31, 32, 42, 255] {
-            let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+        let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+        for profile in [0, 5, 7, 29, 31, 32, 255] {
             let error = mux
                 .add_audio_track(Mp4AudioTrackConfig::aac_with_profile(48_000, 2, profile))
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(&format!("type {profile}")), "{error}");
         }
-        for (profile, written) in [
-            (2, AudioObjectType::AacLowComplexity),
-            (5, AudioObjectType::SpectralBandReplication),
-            (29, AudioObjectType::ParametricStereo),
-        ] {
-            assert_eq!(
-                Mp4Mux::<Cursor<Vec<u8>>>::profile_to_audio_object_type(profile).unwrap(),
-                written
-            );
+        for profile in 1..=4 {
+            let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+            mux.add_audio_track(Mp4AudioTrackConfig::aac_with_profile(48_000, 2, profile))
+                .unwrap();
         }
     }
 
