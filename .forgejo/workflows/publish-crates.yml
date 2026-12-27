@@ -22,6 +22,12 @@ on:
           - parallax-pipeline-media
         default: parallax-pipeline
 
+env:
+  # No debug info, as in ci.yml. With the full DWARF default, one zenkey
+  # publish job wrote 80 GB of target/ and filled the runner's disk, which
+  # stopped all CI (2026-12-23).
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
   publish:
     runs-on: ubuntu-24.04
