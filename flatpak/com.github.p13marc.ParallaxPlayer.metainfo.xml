@@ -64,6 +64,17 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.18.0" date="2026-12-27">
+      <description>
+        <p>Several windows, and YouTube on more networks.</p>
+        <ul>
+          <li>Open another player beside the running one: New Window in the menu, Ctrl+N, or the dock icon</li>
+          <li>YouTube videos open again on networks where YouTube asked to confirm you are not a bot</li>
+          <li>Settings changed in one window no longer undo those changed in another</li>
+          <li>Security: another program can no longer cut the player off from the desktop's message bus</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.17.0" date="2026-12-20">
       <description>
         <p>Fixes to seeking, to streams, and to decoding on the GPU.</p>
