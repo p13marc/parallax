@@ -10,6 +10,20 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-27
+
+YouTube opens again where its IPv6 addresses were refused, the player opens
+in several windows, and a D-Bus security fix. The rest is a batch of small
+fixes left over from 0.17.0.
+
+Three changes can break an application built on 0.17.0:
+
+- `metrics` is 0.25: a recorder built for 0.24 receives nothing.
+- `Mp4Mux` refuses an AAC track of an audio object type other than 1 to 4.
+- `PixelFormat::from_fourcc` answers `None` for `RGBP`, and `Argb` for `RGB4`.
+
+The plugin ABI stays 24, and `parallax-pipeline-macros` stays 0.3.0.
+
 ### Fixed
 
 - **Player**: YouTube videos open again on a network whose IPv6 addresses
@@ -5687,7 +5701,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.17.0...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.18.0...HEAD
+[0.18.0]: https://github.com/p13marc/parallax/releases/tag/0.18.0
 [0.17.0]: https://github.com/p13marc/parallax/releases/tag/0.17.0
 [0.16.0]: https://github.com/p13marc/parallax/releases/tag/0.16.0
 [0.15.0]: https://github.com/p13marc/parallax/releases/tag/0.15.0
