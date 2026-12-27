@@ -8,8 +8,8 @@
 # Packages float: an image is what the archive held when its tag was first
 # built, and the image job never builds a tag the registry has. To take
 # updates, change this directory; the date is there to be changed.
-# Refreshed: 2026-12-20
-FROM docker.io/library/fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+# Refreshed: 2026-12-27
+FROM docker.io/library/fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
 
 # python3 for `scripts/ci_changes.py --tests` (3.11 or newer, for tomllib),
 # listed rather than left to come with clang-devel: without it every test

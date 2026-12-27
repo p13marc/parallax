@@ -26,6 +26,13 @@
       "allowedVersions": "<0.4"
     },
     {
+      "description": "Docker Hub tags the Fedora still in development with its number (46 was Rawhide in 2026-12): raise this by hand when a release is out",
+      "matchPackageNames": [
+        "docker.io/library/fedora"
+      ],
+      "allowedVersions": "<=45"
+    },
+    {
       "description": "yt-dlp goes stale against YouTube within weeks: it gets its own PR, never held behind a failing cargo group (#415)",
       "matchPackageNames": [
         "yt-dlp/yt-dlp"
