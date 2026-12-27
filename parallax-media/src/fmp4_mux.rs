@@ -2128,6 +2128,29 @@ mod tests {
         assert_eq!(writer.stats().fragments, 0);
     }
 
+    /// The same, with an audio track in front that closed before the video
+    /// failed: closing it again adds nothing to it.
+    #[test]
+    fn a_track_that_closed_is_not_closed_twice() {
+        let config = AdtsConfig::lc(48_000, 2).unwrap();
+        let mut writer = FMp4Writer::new(VecStore)
+            .with_audio(Some(config))
+            .with_video();
+        for n in 0..3u64 {
+            let meta = Metadata::from_pts(ClockTime::from_nanos(n * 21_333_333));
+            writer.push(0, &[n as u8; 50], &meta).unwrap();
+        }
+        for (n, shown) in [24_000_000u64, 0].into_iter().enumerate() {
+            let (au, meta) = access_unit(n as u8, n == 0, shown);
+            writer.push(1, &au, &meta).unwrap();
+        }
+        for _ in 0..3 {
+            let error = writer.finish().unwrap_err().to_string();
+            assert!(error.contains("too far apart"), "{error}");
+            assert_eq!(writer.tracks[0].samples.len(), 3);
+        }
+    }
+
     /// An open GOP that ends before the frame that fills the reorder
     /// window (#717): the end of the stream lets the frames held go, their
     /// lead-in before the earliest frame there is. Nothing else times them:

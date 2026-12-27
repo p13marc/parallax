@@ -18,6 +18,9 @@ commit messages and the Forgejo releases.
   brought. And a stream is fetched over the IP family its address was signed
   for, so `--force-ipv4` in yt-dlp's configuration no longer ends in a 403 at
   the first segment.
+- zbus 6.9.0: any program on the session bus could cut the player off from
+  D-Bus (media keys, hand-over between windows, file dialogs) with one
+  message (RUSTSEC-2026-0724).
 - `HlsSink` and `DashSink` replace their playlists and manifests in one step,
   so a client polling them never reads an empty or half-written one (#801).
 - Dropping a `PipelineHandle` of a hybrid run stops the task that drives the
