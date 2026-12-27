@@ -497,8 +497,10 @@ fn main() -> anyhow::Result<()> {
         .thread_name("player-bus")
         .enable_all()
         .build()?;
-    let _instance = if args.new_window || args.exit_after.is_some() {
+    let _instance = if args.exit_after.is_some() {
         None
+    } else if args.new_window {
+        instance::stand_by(&bus_runtime)
     } else {
         match instance::claim(&bus_runtime, &args.files) {
             instance::Claim::Primary(connection) => Some(connection),
@@ -637,6 +639,8 @@ enum Message {
     /// Play a network stream's sound from this audio rendition, by the
     /// name its menu gives it — another language, most often.
     SelectAudio(String),
+    /// Open another window, a player of its own beside this one.
+    NewWindow,
     /// "Open Location…": show (or put away) the line an address is typed in.
     OpenLocation,
     /// The address being typed.
@@ -1188,7 +1192,7 @@ impl Player {
         if current != self.settings_saved
             && (now || self.settings_touched.elapsed() >= SETTINGS_SETTLE)
         {
-            settings::save(&current);
+            settings::save(&current, &self.settings_saved);
             self.settings_saved = current;
         }
     }
@@ -1831,6 +1835,13 @@ impl Player {
                     entry.audio = Some(name);
                 }
                 self.reopen_current()
+            }
+            Message::NewWindow => {
+                self.activity();
+                if let Err(e) = instance::open_window() {
+                    self.note(Level::Error, format!("Could not open a new window: {e}"));
+                }
+                Task::none()
             }
             Message::OpenLocation => {
                 self.activity();

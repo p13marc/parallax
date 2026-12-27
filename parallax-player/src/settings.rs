@@ -151,9 +151,31 @@ pub fn load() -> Settings {
         .unwrap_or_default()
 }
 
-/// Remember `settings`. Failure is logged, never shown: this is a
-/// convenience.
-pub fn save(settings: &Settings) {
+impl Settings {
+    /// These settings with what changed between `was` and `now` changed.
+    fn with_changes(self, now: &Settings, was: &Settings) -> Self {
+        fn pick<T: PartialEq + Clone>(kept: T, now: &T, was: &T) -> T {
+            if now == was { kept } else { now.clone() }
+        }
+        Self {
+            volume_db: pick(self.volume_db, &now.volume_db, &was.volume_db),
+            muted: pick(self.muted, &now.muted, &was.muted),
+            speed: pick(self.speed, &now.speed, &was.speed),
+            subtitle_size: pick(self.subtitle_size, &now.subtitle_size, &was.subtitle_size),
+            repeat: pick(self.repeat, &now.repeat, &was.repeat),
+            window: pick(self.window, &now.window, &was.window),
+            sign_in: pick(self.sign_in, &now.sign_in, &was.sign_in),
+            twitch: pick(self.twitch, &now.twitch, &was.twitch),
+        }
+    }
+}
+
+/// Remember what this window changed: `now`, where it differs from `was` —
+/// what it last saved, or started from. The rest of the file stays as it
+/// is, because another window may have written it since: turning the sound
+/// down here must not undo a sign-in made there. Failure is logged, never
+/// shown: this is a convenience.
+pub fn save(now: &Settings, was: &Settings) {
     let Some(path) = store() else {
         return;
     };
@@ -163,6 +185,8 @@ pub fn save(settings: &Settings) {
         tracing::debug!("could not create {}: {e}", dir.display());
         return;
     }
+    let _lock = crate::recent::lock();
+    let settings = load().with_changes(now, was);
     if let Err(e) = crate::recent::write_atomically(&path, settings.render().as_bytes()) {
         tracing::debug!("could not write {}: {e}", path.display());
     }
@@ -190,6 +214,48 @@ mod tests {
             ..settings
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
+    }
+
+    /// Two windows, started from the same settings: what one saves is what
+    /// it changed, and not its idea of the rest.
+    #[test]
+    fn a_window_saves_only_what_it_changed() {
+        let state = tempfile::tempdir().unwrap();
+        crate::recent::keep_state_in(state.path());
+        let start = Settings {
+            sign_in: SignIn::browser("firefox").ok(),
+            ..Settings::default()
+        };
+        save(&start, &Settings::default());
+        assert_eq!(load(), start);
+
+        // One signs in to Twitch, the other turns the sound down and then
+        // signs out of YouTube.
+        let one = Settings {
+            twitch: Some("Somebody".into()),
+            ..start.clone()
+        };
+        save(&one, &start);
+        let other = Settings {
+            volume_db: -12.0,
+            ..start.clone()
+        };
+        save(&other, &start);
+        assert_eq!(load().twitch.as_deref(), Some("Somebody"));
+        assert_eq!(load().volume_db, -12.0);
+        let signed_out = Settings {
+            sign_in: None,
+            ..other.clone()
+        };
+        save(&signed_out, &other);
+        assert_eq!(
+            load(),
+            Settings {
+                volume_db: -12.0,
+                twitch: Some("Somebody".into()),
+                ..Settings::default()
+            }
+        );
     }
 
     #[test]

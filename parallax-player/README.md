@@ -195,11 +195,19 @@ subtitle size, repeat and the window's size are remembered in `settings`
 in the same directory; a command-line flag wins over what was remembered.
 A key that changes one of them leaves a short readout on screen.
 
-There is one player per session. A second launch — opening files from the
+**☰ → New Window** (`Ctrl+N`, or *New Window* on the dock icon) opens a
+second player beside this one, to watch a film while a stream goes on. Each
+window is a process of its own, with its own queue, volume and media
+controls; they share the recent files and the remembered settings, where
+each writes only what was changed in it. A sign-in made in one window is
+seen by those opened after it.
+
+Without asking for a window there is one player per session. A second launch — opening files from the
 file manager while it plays — hands them to the running player over the
 session bus (`org.freedesktop.Application` at
 `com.github.p13marc.ParallaxPlayer`, the window's app id too) and exits;
-`--new-window` and `--exit-after` opt out. While a film plays the player holds
+`--new-window` and `--exit-after` opt out. With several windows it is the
+oldest one still open that takes the files. While a film plays the player holds
 an idle inhibition through the XDG portal, so the screen does not blank; it
 is released on pause, at the end and on close.
 
@@ -244,6 +252,7 @@ this far — the player will not open it at all.
 | `f`, `F11`, double-click | fullscreen |
 | `Esc` | close a menu or a sheet, else leave fullscreen; never the window |
 | `o` | open files |
+| `Ctrl+N` | another window |
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
 | `a` | the next audio track (a stream's next language) |
@@ -290,7 +299,7 @@ therefore the video, at wall rate.
 | `--subtitle-track ID` | subtitle track to show; none by default |
 | `--sub FILE.srt` | a SubRip file to show over the first file |
 | `--exit-after N` | quit after N seconds, printing the summary |
-| `--new-window` | a separate player, rather than handing the files to the running one |
+| `--new-window` | a separate player, rather than handing the files to the running one (☰ → New Window does this) |
 | `--quality NAME` | for a network stream: `best` (default), `lowest`, a height (`720`), or a variant's name (`720p60`) |
 | `--audio-lang LANG[,LANG…]` | for a stream with sound in several languages (a dubbed YouTube video): the ones to prefer, best first — `fr`, `pt-BR,en`. Default: the system's; when none is offered, the original |
 | `--low-latency` | for a live stream: play segments as they are made — on twitch.tv a few seconds behind the broadcast instead of seven. The stream is held a second before it starts, as a reserve against a hesitant network |

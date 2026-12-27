@@ -187,6 +187,22 @@ fn save(entries: &[Entry]) {
     }
 }
 
+/// Hold the state directory while a file in it is read, changed and written
+/// back: another window doing the same waits its turn, or one of the two
+/// changes would be lost. Let go when dropped, and by a process that dies.
+///
+/// `None` where it cannot be had (no directory yet, a file system without
+/// locks): the change is made all the same, as it was before there was one.
+pub(crate) fn lock() -> Option<std::fs::File> {
+    let dir = state_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = std::fs::File::create(dir.join("lock")).ok()?;
+    file.lock()
+        .inspect_err(|e| tracing::debug!("could not lock {}: {e}", dir.display()))
+        .ok()?;
+    Some(file)
+}
+
 /// Replace `path` with `bytes` so that a reader sees the old list or the new
 /// one, never half of either (#313): `fs::write` truncates first, so a player
 /// that loaded while another saved could read an empty list and save *that*.
@@ -203,6 +219,7 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()>
 /// is kept: opening a file is not the same as finishing it. So is its
 /// title, unless `title` gives a new one.
 pub fn remember(location: &Location, title: Option<&str>) {
+    let _lock = lock();
     let mut entries = promote(&load(), location);
     if let Some(title) = title {
         entries[0].title = Some(title.to_string());
@@ -213,6 +230,7 @@ pub fn remember(location: &Location, title: Option<&str>) {
 /// Record where a file was left — or, with `None`, that there is nothing to
 /// resume. A file not in the list is added at the front.
 pub fn set_position(location: &Location, position_ms: Option<u64>) {
+    let _lock = lock();
     let mut entries = load();
     match entries
         .iter_mut()
@@ -324,6 +342,29 @@ mod tests {
         assert_eq!(after[0].position_ms, Some(212_000));
         assert_eq!(after[0].title.as_deref(), Some("Big Buck Bunny"));
         assert_eq!(position_of(&after, &first), Some(212_000));
+    }
+
+    /// Windows remembering at the same moment each find the other's file
+    /// there: reading the list, adding to it and writing it back is one step.
+    #[test]
+    fn windows_remembering_at_once_lose_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for window in 0..LIMIT {
+                let dir = state.path();
+                scope.spawn(move || {
+                    keep_state_in(dir);
+                    for _ in 0..20 {
+                        remember(&Location::File(format!("/films/{window}.mkv").into()), None);
+                    }
+                });
+            }
+        });
+        keep_state_in(state.path());
+        let mut kept: Vec<String> = load().iter().map(|e| e.location.to_string()).collect();
+        kept.sort();
+        let all: Vec<String> = (0..LIMIT).map(|n| format!("/films/{n}.mkv")).collect();
+        assert_eq!(kept, all);
     }
 
     #[test]

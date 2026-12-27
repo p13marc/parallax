@@ -21,6 +21,11 @@ commit messages and the Forgejo releases.
 
 ### Added
 
+- **Player**: several windows. ☰ → New Window, `Ctrl+N` or the dock icon's
+  *New Window* opens another player beside the running one. The windows share
+  the recent files and the settings, and each now writes only the settings
+  changed in it, so one no longer undoes a sign-in made in another. When the
+  oldest window closes, the next one takes the files a file manager opens.
 - `HttpClientBuilder::local_address`: the address connections are made from;
   the unspecified one of a family keeps a client to IPv4 or IPv6.
 - `HlsMaster::url`: where the playlist was served from.

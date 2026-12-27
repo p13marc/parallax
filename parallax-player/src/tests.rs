@@ -2589,7 +2589,8 @@ fn a_youtube_list_opens_as_its_videos() {
         let wanted = format!("{wanted:?}");
         order.iter().position(|row| *row == wanted).unwrap()
     };
-    assert_eq!(at(&Message::OpenDialog), 0);
+    assert_eq!(at(&Message::NewWindow), 0);
+    assert_eq!(at(&Message::OpenDialog), 1);
     assert_eq!(at(&subscriptions), at(&Message::TogglePlaylist) + 1);
     assert!(at(&queue_its) < at(&Message::ToggleAccounts));
 }
@@ -2679,7 +2680,7 @@ fn the_keyboard_walks_the_main_menu() {
     // Nothing is playing: "Take Snapshot" and "Show in Files" are greyed
     // and are not rows.
     let rows = ui::menu_actions(&player, Menu::Main);
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 9);
     assert!(
         rows.iter().all(|row| !matches!(
             row,
@@ -2692,11 +2693,11 @@ fn the_keyboard_walks_the_main_menu() {
     let _ = player.handle(Message::MenuMove(1));
     assert_eq!(player.menu_row(), Some(0));
     let _ = player.handle(Message::MenuMove(-1));
-    assert_eq!(player.menu_row(), Some(7));
+    assert_eq!(player.menu_row(), Some(8));
     let _ = player.handle(Message::MenuMove(1));
     assert_eq!(player.menu_row(), Some(0));
     let _ = player.handle(Message::MenuEdge(Edge::End));
-    assert_eq!(player.menu_row(), Some(7));
+    assert_eq!(player.menu_row(), Some(8));
     let _ = player.handle(Message::MenuEdge(Edge::Start));
     assert_eq!(player.menu_row(), Some(0));
 

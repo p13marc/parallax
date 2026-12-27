@@ -1,4 +1,4 @@
-//! One player per session (#313).
+//! One player per session (#313), unless another window is asked for.
 //!
 //! Opening a file from the file manager while the player runs used to start a
 //! second player — five files selected, five windows, five soundtracks — and
@@ -11,10 +11,18 @@
 //! The desktop file is not `DBusActivatable`: that would need a D-Bus service
 //! file the Flatpak and a `cargo install` would each have to install. Plain
 //! `Exec=… %F` plus this hand-off gives the same behaviour from both.
+//!
+//! A second *window* is a second player: ☰ → New Window, Ctrl+N and the
+//! desktop file's "New Window" action start this program again with
+//! `--new-window` ([`open_window`]), so two films share nothing but the
+//! state on disk (`settings`, `recent`), and one that stalls leaves the
+//! other alone. Such a player waits in line for the name ([`stand_by`]):
+//! what the file manager opens goes to the oldest window still there.
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use crate::location::Location;
@@ -53,7 +61,7 @@ pub enum Claim {
     Alone(String),
 }
 
-/// Requests for the primary, taken once by [`requests`].
+/// Requests for this player, taken once by [`requests`].
 static REQUESTS: Mutex<Option<mpsc::UnboundedReceiver<Request>>> = Mutex::new(None);
 
 struct Application {
@@ -97,16 +105,10 @@ pub fn claim(runtime: &Runtime, files: &[Location]) -> Claim {
             Ok(connection) => connection,
             Err(e) => return Claim::Alone(format!("no session bus: {e}")),
         };
-        let (tx, rx) = mpsc::unbounded_channel();
-        // Serve before claiming: a launch that finds the name must find the
-        // object behind it, or its `Open` is lost.
-        if let Err(e) = connection
-            .object_server()
-            .at(OBJECT_PATH, Application { requests: tx })
-            .await
-        {
-            return Claim::Alone(format!("could not serve {INTERFACE}: {e}"));
-        }
+        let rx = match serve(&connection).await {
+            Ok(rx) => rx,
+            Err(e) => return Claim::Alone(format!("could not serve {INTERFACE}: {e}")),
+        };
         match connection
             .request_name_with_flags(APP_ID, RequestNameFlags::DO_NOT_QUEUE)
             .await
@@ -127,6 +129,85 @@ pub fn claim(runtime: &Runtime, files: &[Location]) -> Claim {
             Err(e) => Claim::Alone(format!("could not claim {APP_ID}: {e}")),
         }
     })
+}
+
+/// Serve [`INTERFACE`] on `connection`; what is asked arrives on the channel.
+///
+/// Before the name is asked for: a launch that finds the name must find the
+/// object behind it, or its `Open` is lost.
+async fn serve(connection: &zbus::Connection) -> zbus::Result<mpsc::UnboundedReceiver<Request>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    connection
+        .object_server()
+        .at(OBJECT_PATH, Application { requests: tx })
+        .await?;
+    Ok(rx)
+}
+
+/// Another window beside the instance: wait in line for its name, to be the
+/// instance once every older window has closed — or at once, when there is
+/// none. The connection keeps the place; `None` where there is no bus to
+/// wait on, which costs nothing but that.
+pub fn stand_by(runtime: &Runtime) -> Option<zbus::Connection> {
+    let waited = runtime.block_on(async {
+        let connection = zbus::Connection::session().await?;
+        let rx = wait_in_line(&connection).await?;
+        zbus::Result::Ok((connection, rx))
+    });
+    match waited {
+        Ok((connection, rx)) => {
+            *REQUESTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+            Some(connection)
+        }
+        Err(e) => {
+            tracing::debug!("not in line for {APP_ID}: {e}");
+            None
+        }
+    }
+}
+
+/// [`stand_by`] on a connection: serve, then ask for the name with no flag
+/// at all, so that its owner keeps it and the bus hands it over when that
+/// one leaves. Not zbus's *default* flags, which are the opposite: replace
+/// the owner, and do not queue.
+async fn wait_in_line(
+    connection: &zbus::Connection,
+) -> zbus::Result<mpsc::UnboundedReceiver<Request>> {
+    let rx = serve(connection).await?;
+    connection
+        .request_name_with_flags(APP_ID, RequestNameFlags::empty())
+        .await?;
+    Ok(rx)
+}
+
+/// Open another window: this program again, as a player of its own.
+///
+/// It outlives this one, in the Flatpak too, whose sandbox stays until the
+/// last process in it is gone.
+pub fn open_window() -> std::io::Result<()> {
+    let mut child = window_command(&std::env::current_exe()?).spawn()?;
+    // Wait for it somewhere, or it stays a zombie once its window closes.
+    std::thread::Builder::new()
+        .name("player-window".into())
+        .spawn(move || child.wait())?;
+    Ok(())
+}
+
+/// The command [`open_window`] runs.
+fn window_command(program: &Path) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(program);
+    command
+        .arg("--new-window")
+        // This window's launch, long since answered: not the new one's.
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID")
+        .stdin(Stdio::null())
+        // stdout is this run's `stats:` line, which something may parse.
+        .stdout(Stdio::null())
+        // ^C in the terminal this one was started from closes this one.
+        .process_group(0);
+    command
 }
 
 /// Hand `files` (or a bare activation) to the running instance.
@@ -274,6 +355,63 @@ mod tests {
         let path = crate::dialog::path_of(&uri).unwrap();
         assert!(path.is_absolute());
         assert_eq!(path, std::env::current_dir().unwrap().join("clip.mp4"));
+    }
+
+    /// Another window waits behind the instance, and is what a launch finds
+    /// once the instance has gone.
+    #[tokio::test]
+    async fn a_second_window_takes_over_when_the_first_closes() {
+        let Some(bus) = crate::test_bus::private_bus_or_skip() else {
+            return;
+        };
+        let within = std::time::Duration::from_secs(5);
+        let film = |name: &str| vec![Location::File(PathBuf::from(name))];
+        let first = bus.connect().await;
+        let mut to_first = wait_in_line(&first).await.unwrap();
+        let second = bus.connect().await;
+        let mut to_second = wait_in_line(&second).await.unwrap();
+        let launch = bus.connect().await;
+
+        forward(&launch, &film("/tmp/one.mp4")).await.unwrap();
+        let got = tokio::time::timeout(within, to_first.recv()).await.unwrap();
+        assert_eq!(got, Some(Request::Open(film("/tmp/one.mp4"))));
+        assert!(to_second.try_recv().is_err(), "the first is the instance");
+
+        first.close().await.unwrap();
+        // The bus hands the name over once it has seen the first one go; a
+        // call in between finds nobody.
+        tokio::time::timeout(within, async {
+            while forward(&launch, &film("/tmp/two.mp4")).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let got = tokio::time::timeout(within, to_second.recv())
+            .await
+            .unwrap();
+        assert_eq!(got, Some(Request::Open(film("/tmp/two.mp4"))));
+    }
+
+    #[test]
+    fn another_window_is_this_program_as_a_player_of_its_own() {
+        use clap::Parser;
+        let command = window_command(Path::new("/opt/parallax-player"));
+        assert_eq!(command.get_program(), "/opt/parallax-player");
+        let args = crate::cli::Args::try_parse_from(
+            std::iter::once(command.get_program()).chain(command.get_args()),
+        )
+        .unwrap();
+        assert!(args.new_window);
+        assert!(args.files.is_empty());
+        for token in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == token && value.is_none()),
+                "{token} was this window's"
+            );
+        }
     }
 
     /// Two "launches" on one private bus: the first claims the name, the
