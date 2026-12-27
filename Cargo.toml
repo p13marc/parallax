@@ -108,7 +108,7 @@ smallvec = "1"
 thiserror = "2"
 
 # Metrics & logging
-metrics = "0.24"
+metrics = "0.25"
 tracing = "0.1"
 # Only the `parallax-launch` binary installs a subscriber; a library must not.
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
@@ -186,7 +186,7 @@ pollster = { version = "1", optional = true }
 ash = { version = "0.38", optional = true }
 
 # H.264 bitstream parsing (optional)
-h264-reader = { version = "0.9", optional = true }
+h264-reader = { version = "0.10", optional = true }
 
 # VA-API hardware decode (optional).
 #
@@ -254,7 +254,7 @@ opus = { version = "0.3", optional = true }
 
 # AC-3 / E-AC-3 audio decoder (pure Rust; young crate — pin exact).
 # oxideav-core supplies the Packet/Decoder types its API speaks.
-oxideav-ac3 = { version = "=0.0.12", optional = true }
+oxideav-ac3 = { version = "=0.0.13", optional = true }
 oxideav-core = { version = "0.1", optional = true }
 
 # AAC audio encoder (bindings to FDK-AAC - note license restrictions)
@@ -274,7 +274,8 @@ libcamera = { version = "0.8", optional = true }
 v4l = { version = "0.14", optional = true }
 
 # V4L2 M2M stateful hardware codecs (pinned: 0.0.x API is unstable;
-# builds bindings from kernel headers, needs libclang at build time)
+# builds bindings from kernel headers, needs libclang at build time; 0.0.9
+# needs newer headers than Ubuntu 24.04 has: V4L2_CTRL_WHICH_MIN_VAL)
 v4l2r = { version = "=0.0.8", optional = true }
 
 # udev device monitoring (hotplug)
@@ -290,7 +291,7 @@ ashpd = { version = "0.14", optional = true, default-features = false, features 
 regex = "1"
 
 # XML generation (for DASH MPD)
-quick-xml = "0.42"
+quick-xml = "0.43"
 
 # Object-safe async traits
 dynosaur = "0.3"

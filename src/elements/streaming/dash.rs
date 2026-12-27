@@ -439,7 +439,7 @@ impl DashSink {
     /// Generate MPD manifest content.
     fn generate_mpd(&self) -> Result<String> {
         let mut buffer = Vec::new();
-        let mut writer = Writer::new_with_indent(&mut buffer, b' ', 2);
+        let mut writer = Writer::new_with_indent(&mut buffer, ' ', 2);
 
         // XML declaration
         writer

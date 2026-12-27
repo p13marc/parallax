@@ -56,6 +56,12 @@ commit messages and the Forgejo releases.
   the unspecified one of a family keeps a client to IPv4 or IPv6.
 - `HlsMaster::url`: where the playlist was served from.
 
+### Changed
+
+- `metrics` 0.25: an application that installs a recorder for the engine's
+  metrics needs one built for 0.25 (`metrics-exporter-prometheus` 0.19). One
+  built for 0.24 compiles beside it and receives nothing.
+
 ## [0.17.0] — 2026-12-20
 
 The fix release. Three rounds of fixes on the 0.17.0 milestone closed 173

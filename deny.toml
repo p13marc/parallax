@@ -24,7 +24,6 @@ ignore = [
     # decision, not a bump — held at 0.3 until it is made.
     "RUSTSEC-2026-0150",
     "RUSTSEC-2026-0192", # ttf-parser unmaintained (via iced's font stack)
-    "RUSTSEC-2026-0441", # pin-utils archived (nix 0.26, via webrtc-util)
     "RUSTSEC-2026-0542", # humantime unmaintained (uhlc, via zenoh)
 ]
 

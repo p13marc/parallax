@@ -246,7 +246,7 @@ jobs:
     if: always() && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -263,7 +263,7 @@ jobs:
     if: always() && needs.changes.outputs.test != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -313,7 +313,7 @@ jobs:
     if: always() && needs.changes.outputs.iced != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -375,7 +375,7 @@ jobs:
     if: always() && needs.changes.outputs.feature_gates != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       FEATURES: aac-encode,websocket,alsa,v4l2-m2m,eac3,audio-flac,audio-mp3,cli,macros,zenoh,image-png,mpeg-ts,audio-aac,http,http-server
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
@@ -406,7 +406,7 @@ jobs:
     if: always() && needs.changes.outputs.libcamera != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:fedora-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:fedora-cb879d329685
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
       # What each nextest run below filters by, named once: the selection
@@ -487,7 +487,7 @@ jobs:
     if: always() && needs.changes.outputs.codec_libs != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -505,7 +505,7 @@ jobs:
     if: always() && needs.changes.outputs.clippy != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -523,7 +523,7 @@ jobs:
     if: always() && needs.changes.outputs.display_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -551,7 +551,7 @@ jobs:
     if: always() && needs.changes.outputs.msrv != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     # Outranks `rust-toolchain.toml` (rustup: RUSTUP_TOOLCHAIN > directory
     # override > default), which is the only reason this job still tests the
     # MSRV rather than re-testing the pin. The image carries both toolchains
@@ -580,7 +580,7 @@ jobs:
     if: always() && needs.changes.outputs.vaapi_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -608,7 +608,7 @@ jobs:
     if: always() && needs.changes.outputs.feature_union != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -634,7 +634,7 @@ jobs:
     if: always() && needs.changes.outputs.zenoh_degraded != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -656,7 +656,7 @@ jobs:
     if: always() && needs.changes.outputs.simd_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -674,7 +674,7 @@ jobs:
     if: always() && needs.changes.outputs.docs != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
@@ -700,7 +700,7 @@ jobs:
     if: always() && needs.changes.outputs.vulkan_check != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     env:
       CI_SELECT_TESTS: ${{ needs.changes.outputs.select_tests }}
     steps:
@@ -727,7 +727,7 @@ jobs:
     if: always() && needs.changes.outputs.workspace_members != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -748,7 +748,7 @@ jobs:
     if: always() && needs.changes.outputs.web != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - uses: https://github.com/Swatinem/rust-cache@v2.9.3
@@ -831,7 +831,7 @@ jobs:
     if: always() && needs.changes.outputs.deny != 'false' && needs.image.result != 'cancelled'
     runs-on: ubuntu-24.04
     container:
-      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cfb349b276ab
+      image: git.marcpardo.eu/marcpardo/parallax-ci:ubuntu-cb879d329685
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
       - run: cargo deny check

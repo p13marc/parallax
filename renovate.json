@@ -33,6 +33,28 @@
       "allowedVersions": "<=45"
     },
     {
+      "description": "pretty-hex is held for retina, whose ^0.4 must resolve to 0.4.2 (0.4.3 breaks it): see Cargo.toml",
+      "matchPackageNames": [
+        "pretty-hex"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "sctk stays on the version Iced's clipboard brings in (smithay-clipboard is on 0.20)",
+      "matchPackageNames": [
+        "sctk",
+        "smithay-client-toolkit"
+      ],
+      "allowedVersions": "<0.21"
+    },
+    {
+      "description": "v4l2r 0.0.9 does not build against Ubuntu 24.04's kernel headers (V4L2_CTRL_WHICH_MIN_VAL), which is what CI builds with",
+      "matchPackageNames": [
+        "v4l2r"
+      ],
+      "allowedVersions": "<=0.0.8"
+    },
+    {
       "description": "yt-dlp goes stale against YouTube within weeks: it gets its own PR, never held behind a failing cargo group (#415)",
       "matchPackageNames": [
         "yt-dlp/yt-dlp"
