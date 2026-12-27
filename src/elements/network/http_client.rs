@@ -52,6 +52,7 @@
 //!   test against a server that needs it; it is waiting for someone who
 //!   does.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +78,7 @@ pub struct HttpClientBuilder {
     user_agent: String,
     connect_timeout: Option<Duration>,
     pool_idle_timeout: Option<Duration>,
+    local_address: Option<IpAddr>,
 }
 
 impl Default for HttpClientBuilder {
@@ -85,6 +87,7 @@ impl Default for HttpClientBuilder {
             user_agent: concat!("parallax/", env!("CARGO_PKG_VERSION")).to_string(),
             connect_timeout: Some(Duration::from_secs(10)),
             pool_idle_timeout: Some(Duration::from_secs(90)),
+            local_address: None,
         }
     }
 }
@@ -110,11 +113,25 @@ impl HttpClientBuilder {
         self
     }
 
+    /// The address connections are made from. Default: whichever the system
+    /// picks.
+    ///
+    /// Only servers of the same IP family can be reached from it, so the
+    /// unspecified address is how a client is kept to one family:
+    /// `Ipv4Addr::UNSPECIFIED` is IPv4 only, `Ipv6Addr::UNSPECIFIED` IPv6
+    /// only. That is what a URL signed for the address that asked for it
+    /// needs, on a machine that has both.
+    pub fn local_address(mut self, address: Option<IpAddr>) -> Self {
+        self.local_address = address;
+        self
+    }
+
     /// Build the client.
     pub fn build(self) -> Result<HttpClient> {
         let builder = reqwest::Client::builder()
             .tls_backend_preconfigured(tls_config()?)
             .user_agent(self.user_agent)
+            .local_address(self.local_address)
             .pool_idle_timeout(self.pool_idle_timeout);
         let builder = match self.connect_timeout {
             Some(timeout) => builder.connect_timeout(timeout),
@@ -712,6 +729,56 @@ mod tests {
             .send()
             .await;
         assert!(refused.is_err(), "a self-signed certificate was accepted");
+    }
+
+    /// The unspecified address of a family keeps a client to that family,
+    /// which is what a URL signed for one address needs (a YouTube stream
+    /// asked for over IPv4 is refused over IPv6).
+    #[tokio::test]
+    async fn a_local_address_keeps_a_client_to_its_ip_family() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve(on: IpAddr) -> Option<String> {
+            let listener = tokio::net::TcpListener::bind((on, 0)).await.ok()?;
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = socket.read(&mut [0; 1024]).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            });
+            Some(format!("http://{addr}/"))
+        }
+        let from = |address: IpAddr| {
+            HttpClient::builder()
+                .local_address(Some(address))
+                .build()
+                .unwrap()
+        };
+        let reaches = async |client: &HttpClient, url: &str| {
+            client
+                .get(url)
+                .timeout(Some(Duration::from_secs(5)))
+                .send()
+                .await
+                .is_ok()
+        };
+        let v4_only = from(Ipv4Addr::UNSPECIFIED.into());
+        let v6_only = from(Ipv6Addr::UNSPECIFIED.into());
+
+        let v4 = serve(Ipv4Addr::LOCALHOST.into()).await.unwrap();
+        assert!(reaches(&v4_only, &v4).await);
+        assert!(!reaches(&v6_only, &v4).await);
+        // A container may have no IPv6 at all.
+        if let Some(v6) = serve(Ipv6Addr::LOCALHOST.into()).await {
+            assert!(reaches(&v6_only, &v6).await);
+            assert!(!reaches(&v4_only, &v6).await);
+        }
     }
 
     /// Building a client sets up TLS with the ring provider and no process

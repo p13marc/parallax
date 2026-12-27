@@ -10,6 +10,21 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Player**: YouTube videos open again on a network whose IPv6 addresses
+  YouTube takes for a bot's ("Sign in to confirm you're not a bot"): a guest
+  refused that way is asked for again over IPv4, before the sign-in is
+  brought. And a stream is fetched over the IP family its address was signed
+  for, so `--force-ipv4` in yt-dlp's configuration no longer ends in a 403 at
+  the first segment.
+
+### Added
+
+- `HttpClientBuilder::local_address`: the address connections are made from;
+  the unspecified one of a family keeps a client to IPv4 or IPv6.
+- `HlsMaster::url`: where the playlist was served from.
+
 ## [0.17.0] — 2026-12-20
 
 The fix release. Three rounds of fixes on the 0.17.0 milestone closed 173

@@ -373,6 +373,12 @@ started yet. yt-dlp's own configuration file applies. Running yt-dlp with no
 JavaScript runtime (deno) installed still works today, with fewer formats;
 `RUST_LOG=parallax_player=debug` shows its warning.
 
+A YouTube stream plays only from the IP address it was asked for from, so
+where there are both IPv4 and IPv6 the player fetches it over the one yt-dlp
+was answered on. When YouTube takes the network for a bot's ("confirm you're
+not a bot"), the player asks again over IPv4: it is often the IPv6 network
+alone that is distrusted.
+
 ### Signing in
 
 **☰ → Accounts…** picks the browser you are signed in to YouTube with —
@@ -387,7 +393,7 @@ the command line wins over the remembered choice.
 
 A video is still asked for as nobody first, and again as you only when
 YouTube refuses for a reason signing in answers — an age check, "confirm
-you're not a bot", a private or members-only video. Signed in, yt-dlp
+you're not a bot" over IPv4 too, a private or members-only video. Signed in, yt-dlp
 cannot use the client that hands out HLS without running YouTube's
 JavaScript, so a video played that way needs a JavaScript runtime for
 yt-dlp: deno, or node with `--js-runtimes node` in yt-dlp's configuration.

@@ -38,17 +38,31 @@
 //! Nothing here logs it or shows it whole: what is shown is the youtube.com
 //! address, and anything else goes through `redact_url`, which keeps the
 //! host and the file name.
+//!
+//! # IPv4 and IPv6
+//!
+//! The address being the viewer's has a second consequence on a machine
+//! that has both: a playlist yt-dlp was given over one is refused (403, at
+//! the first segment) over the other. So [`family_of`] reads which one it
+//! is for, and the stream is fetched ([`IpFamily::client`]) and resolved
+//! again ([`Resolver::over`]) over that. It also makes the family worth
+//! choosing: YouTube distrusts whole IPv6 networks, and asks a guest there
+//! to prove they are not a bot where the same guest is answered over IPv4
+//! (observed 2026-12-27), so that refusal is put again over IPv4 before a
+//! sign-in is brought.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use parallax::clock::ClockTime;
 use parallax::elements::demux::Chapter;
-use parallax::elements::redact_url;
 use parallax::elements::streaming::UrlRefresher;
+use parallax::elements::{HttpClient, redact_url};
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
@@ -462,6 +476,42 @@ pub struct Resolver {
     /// Where a cookie jar goes (#507): `$XDG_RUNTIME_DIR` when `None`, which
     /// is every run but a test's.
     runtime_dir: Option<PathBuf>,
+    /// The only IP family to ask over: whichever answers, when `None`.
+    family: Option<IpFamily>,
+}
+
+/// IPv4 or IPv6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    /// yt-dlp's option for asking over this family alone.
+    fn arg(self) -> &'static str {
+        match self {
+            Self::V4 => "--force-ipv4",
+            Self::V6 => "--force-ipv6",
+        }
+    }
+
+    /// A client that connects over this family alone. One per family and
+    /// process, so that streams share connections as they do through
+    /// [`HttpClient::shared`].
+    pub fn client(self) -> parallax::error::Result<HttpClient> {
+        static V4: OnceLock<HttpClient> = OnceLock::new();
+        static V6: OnceLock<HttpClient> = OnceLock::new();
+        let (kept, from) = match self {
+            Self::V4 => (&V4, IpAddr::from(Ipv4Addr::UNSPECIFIED)),
+            Self::V6 => (&V6, IpAddr::from(Ipv6Addr::UNSPECIFIED)),
+        };
+        if let Some(client) = kept.get() {
+            return Ok(client.clone());
+        }
+        let client = HttpClient::builder().local_address(Some(from)).build()?;
+        Ok(kept.get_or_init(|| client).clone())
+    }
 }
 
 impl Default for Resolver {
@@ -485,6 +535,7 @@ impl Resolver {
             timeout: Duration::from_secs(60),
             sign_in: None,
             runtime_dir: None,
+            family: None,
         }
     }
 
@@ -492,6 +543,12 @@ impl Resolver {
     /// `cookies.txt` (#506), when it asks — see [`resolve`](Self::resolve).
     pub fn with_sign_in(mut self, sign_in: Option<SignIn>) -> Self {
         self.sign_in = sign_in;
+        self
+    }
+
+    /// Ask over `family` alone: for an address that will be fetched over it.
+    pub fn over(mut self, family: IpFamily) -> Self {
+        self.family = Some(family);
         self
     }
 
@@ -551,8 +608,26 @@ impl Resolver {
 
     /// Run yt-dlp with `args` as nobody, and again signed in when the
     /// refusal is one signing in may answer and there is a sign-in.
+    ///
+    /// A guest taken for a bot is asked for over IPv4 in between, unless
+    /// the family is already settled: it is the network YouTube distrusts,
+    /// not the viewer, and signing in would answer it only where yt-dlp
+    /// has a JavaScript runtime ([`resolve`](Self::resolve)). When that
+    /// does not answer either — there may be no IPv4 here at all — the
+    /// first refusal stands.
     async fn run_as_nobody_first(&self, args: &[&str]) -> Result<String, YoutubeError> {
-        match (self.run(None, args).await, &self.sign_in) {
+        let mut answer = self.run(None, args).await;
+        if self.family.is_none()
+            && let Err(YoutubeError::Refused(why)) = &answer
+            && takes_for_a_bot(why)
+        {
+            tracing::info!("YouTube takes this network for a bot's; asking again over IPv4");
+            match self.clone().over(IpFamily::V4).run(None, args).await {
+                Ok(document) => answer = Ok(document),
+                Err(e) => tracing::info!("nor over IPv4: {e}"),
+            }
+        }
+        match (answer, &self.sign_in) {
             (Err(YoutubeError::Refused(why)), Some(sign_in)) if asks_to_sign_in(&why) => {
                 // Its first sentence: the rest is yt-dlp's links to its FAQ.
                 let why = why
@@ -583,6 +658,7 @@ impl Resolver {
     async fn run(&self, sign_in: Option<&SignIn>, args: &[&str]) -> Result<String, YoutubeError> {
         let child = tokio::process::Command::new(&self.program)
             .args(sign_in.into_iter().flat_map(SignIn::args))
+            .args(self.family.map(IpFamily::arg))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -807,6 +883,12 @@ fn asks_to_sign_in(why: &str) -> bool {
     .any(|words| why.contains(words))
 }
 
+/// Whether a refusal is YouTube's bot check: "Sign in to confirm you’re
+/// not a bot", whichever apostrophe it is written with.
+fn takes_for_a_bot(why: &str) -> bool {
+    why.to_ascii_lowercase().contains("not a bot")
+}
+
 /// The JSON document in what yt-dlp printed: one line of it. A `--print`
 /// in the user's configuration could put more beside it; the document is
 /// the line that is an object.
@@ -966,6 +1048,19 @@ fn expiry(url: &str) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
+/// The IP family a googlevideo address may be fetched over: that of the
+/// viewer's address, which it carries in its path (`ip/<address>`, an IPv6
+/// one's colons percent-encoded). `None` when it names none.
+pub fn family_of(url: &str) -> Option<IpFamily> {
+    let mut segments = url.split(['?', '#']).next()?.split('/');
+    segments.find(|segment| *segment == "ip")?;
+    let address = percent_decode_str(segments.next()?).decode_utf8().ok()?;
+    Some(match address.parse().ok()? {
+        IpAddr::V4(_) => IpFamily::V4,
+        IpAddr::V6(_) => IpFamily::V6,
+    })
+}
+
 /// What yt-dlp said when it could not open the keyring a Chromium-family
 /// browser locks its cookies with: `secretstorage` missing (GNOME),
 /// `kwallet-query` missing (KDE), no key in the keyring, or the warning that
@@ -1060,7 +1155,6 @@ fn scrub(text: &str) -> String {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
 
     // Recorded with yt-dlp 2026.11.23 on 2026-12-05 and then scrubbed
     // (`tests/fixtures/youtube/`): reduced to the fields a player could
@@ -1625,6 +1719,10 @@ mod tests {
         /// flat listing (#510) with the recorded playlist.
         lister: PathBuf,
         list_log: PathBuf,
+        /// Writes what it was asked to `bot_log`, and takes a guest for a bot:
+        /// `botcheck000` unless asked over IPv4, `botcheck444` whatever.
+        bots: PathBuf,
+        bot_log: PathBuf,
     }
 
     /// The stand-ins, written once and together, before any test runs
@@ -1759,6 +1857,29 @@ tr -d '\n' < '{playlist}'; echo
             )
             .unwrap();
             std::fs::set_permissions(&lister, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let bot_log = dir.path().join("bot-argv");
+            let bots = dir.path().join("yt-dlp-bots");
+            std::fs::write(
+                &bots,
+                format!(
+                    r#"#!/bin/sh
+printf '%s\n' "$@" >> '{log}'
+echo --- >> '{log}'
+case " $* " in
+    *" --cookies "*) ;;
+    *" --force-ipv4 "*botcheck000" ") ;;
+    *)
+        echo "ERROR: [youtube] botcheck000: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication." >&2
+        exit 1 ;;
+esac
+tr -d '\n' < '{vod}'; echo
+"#,
+                    log = bot_log.display(),
+                    vod = vod.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bots, std::fs::Permissions::from_mode(0o755)).unwrap();
             StandIns {
                 _dir: dir,
                 replay: script,
@@ -1767,6 +1888,8 @@ tr -d '\n' < '{playlist}'; echo
                 jar_writer,
                 lister,
                 list_log,
+                bots,
+                bot_log,
             }
         })
     }
@@ -1989,6 +2112,86 @@ tr -d '\n' < '{playlist}'; echo
         let alone = Resolver::with_program(script).resolve(&gated).await;
         assert!(matches!(alone, Err(YoutubeError::Refused(_))), "{alone:?}");
         assert_eq!(runs(), [asked(&[], "agecheck000")]);
+    }
+
+    /// A guest YouTube takes for a bot is asked for again over IPv4, and
+    /// only then as the viewer; a resolver whose family is settled — the
+    /// refresher of a stream already being fetched — stays on it.
+    #[tokio::test]
+    async fn a_bot_check_is_put_again_over_ipv4() {
+        let StandIns { bots, bot_log, .. } = stand_ins();
+        let runs = || -> Vec<String> {
+            let text = std::fs::read_to_string(bot_log).unwrap_or_default();
+            std::fs::remove_file(bot_log).ok();
+            text.split("---\n")
+                .filter(|run| !run.is_empty())
+                .map(|run| run.lines().collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        let asked = |options: &str, id: &str| {
+            format!("{options}-J --no-playlist -- https://www.youtube.com/watch?v={id}")
+        };
+        let signed = "--cookies /home/me/cookies.txt ";
+        let file = SignIn::cookies("/home/me/cookies.txt".into()).unwrap();
+        let guest = Resolver::with_program(bots);
+        let viewer = guest.clone().with_sign_in(Some(file));
+
+        // Answered over IPv4: the sign-in is not brought.
+        let over_v4 = Target::Video("botcheck000".into());
+        viewer.resolve(&over_v4).await.unwrap();
+        assert_eq!(
+            runs(),
+            [
+                asked("", "botcheck000"),
+                asked("--force-ipv4 ", "botcheck000")
+            ]
+        );
+
+        // Refused there too: the sign-in, over whichever family answers.
+        let refused = Target::Video("botcheck444".into());
+        viewer.resolve(&refused).await.unwrap();
+        assert_eq!(
+            runs(),
+            [
+                asked("", "botcheck444"),
+                asked("--force-ipv4 ", "botcheck444"),
+                asked(signed, "botcheck444")
+            ]
+        );
+        let alone = guest.resolve(&refused).await;
+        assert!(
+            matches!(&alone, Err(YoutubeError::Refused(why)) if takes_for_a_bot(why)),
+            "{alone:?}"
+        );
+        runs();
+
+        // Settled: nothing is asked over the other family.
+        let settled = viewer.over(IpFamily::V6);
+        settled.refresher(over_v4)().await.unwrap();
+        assert_eq!(
+            runs(),
+            [
+                asked("--force-ipv6 ", "botcheck000"),
+                asked(&format!("{signed}--force-ipv6 "), "botcheck000")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_playlist_says_which_ip_family_it_is_for() {
+        let of = |ip: &str| {
+            family_of(&format!(
+                "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/ip/{ip}/file/index.m3u8"
+            ))
+        };
+        assert_eq!(of("192.0.2.1"), Some(IpFamily::V4));
+        assert_eq!(of("2001%3Adb8%3A%3A1"), Some(IpFamily::V6));
+        assert_eq!(of("2001:db8::1"), Some(IpFamily::V6));
+        assert_eq!(of("0.0.0"), None);
+        assert_eq!(family_of("https://example.com/live/index.m3u8"), None);
+        assert_eq!(family_of("https://example.com/a?x=/ip/192.0.2.1/"), None);
+        let recorded = read_document(&one_line(VOD)).unwrap();
+        assert_eq!(family_of(&recorded.playlist_url), Some(IpFamily::V4));
     }
 
     #[test]

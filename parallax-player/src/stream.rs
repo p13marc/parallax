@@ -460,13 +460,19 @@ pub(crate) async fn probe_through(
     // addresses are the origin's to expire, and when they have, this is a
     // new session after all.
     let again = match &options.session {
-        Some(master) => match HlsSrc::open_master(master.clone(), config.clone()).await {
-            Ok(src) => Some(src),
-            Err(e) => {
-                tracing::info!("the session this stream was playing in is over ({e})");
-                None
+        Some(master) => {
+            let config = match &service {
+                Some(service) => service.bind(config.clone(), master.url())?,
+                None => config.clone(),
+            };
+            match HlsSrc::open_master(master.clone(), config).await {
+                Ok(src) => Some(src),
+                Err(e) => {
+                    tracing::info!("the session this stream was playing in is over ({e})");
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
     // Opened again from the session, the service was not asked, and has
@@ -626,6 +632,23 @@ impl Service {
         }
     }
 
+    /// `config` for the playlist at `url`, which this service handed out.
+    ///
+    /// YouTube's is good only from the IP address yt-dlp asked from, so on
+    /// a machine with both IPv4 and IPv6 everything fetched from it goes
+    /// over the one it names, and so does asking for a fresh one.
+    fn bind(&self, config: HlsSrcConfig, url: &str) -> anyhow::Result<HlsSrcConfig> {
+        match self {
+            Self::Twitch(..) => Ok(config),
+            Self::YouTube(target, resolver) => Ok(match youtube::family_of(url) {
+                Some(family) => config
+                    .with_client(family.client()?)
+                    .with_url_refresher(resolver.clone().over(family).refresher(target.clone())),
+                None => config,
+            }),
+        }
+    }
+
     /// The playlist to open: a new viewing session.
     async fn resolve(&self) -> anyhow::Result<Opening> {
         match self {
@@ -745,6 +768,10 @@ async fn open_anew(
         .as_ref()
         .and_then(|opening| opening.language.as_deref());
     let config = config.with_audio(options.audio_select(original));
+    let config = match service {
+        Some(service) => service.bind(config, address)?,
+        None => config,
+    };
 
     match HlsSrc::open(address, config).await {
         Ok(src) => {

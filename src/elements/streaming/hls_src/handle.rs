@@ -25,6 +25,12 @@ pub struct HlsMaster {
 }
 
 impl HlsMaster {
+    /// Where it was served from. A signed address is a credential: do not
+    /// log it whole.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     /// The playlist itself.
     pub fn playlist(&self) -> &MasterPlaylist {
         &self.playlist
