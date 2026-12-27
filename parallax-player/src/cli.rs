@@ -107,6 +107,7 @@ pub(super) struct Args {
     /// By default a second launch passes its files to the first over the
     /// session bus and exits (#313) — what the file manager's "Open" expects.
     /// `--exit-after` implies this: a timed run must measure itself.
+    /// In the player it is ☰ → New Window, or Ctrl+N.
     #[arg(long)]
     pub(super) new_window: bool,
 

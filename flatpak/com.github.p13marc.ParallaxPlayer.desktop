@@ -12,3 +12,8 @@ Categories=AudioVideo;Video;Player;
 MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-m4v;video/mp2t;application/vnd.apple.mpegurl;application/x-mpegurl;
 StartupNotify=true
 StartupWMClass=com.github.p13marc.ParallaxPlayer
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=parallax-player --new-window

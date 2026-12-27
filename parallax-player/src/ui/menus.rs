@@ -451,6 +451,7 @@ fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
     // Rows are counted for the keyboard in the order they are built (#325),
     // so what is drawn above the service rows is built before them.
     let head = column![
+        item(rows, "New Window", "Ctrl+N", Some(Message::NewWindow)),
         item(rows, "Open…", "O", Some(Message::OpenDialog)),
         item(
             rows,
