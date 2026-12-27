@@ -1097,7 +1097,7 @@ pub(super) fn spawn_demuxer_task(
                         }
                         if restarted {
                             tracing::info!(
-                                "demuxer '{name}': a seek before the end went restarts it"
+                                "demuxer '{name}': a seek that came before the end was sent restarts the stream"
                             );
                             continue;
                         }

@@ -683,8 +683,8 @@ impl<S: UnitStore> FMp4Writer<S> {
     /// written now never is.
     pub fn finish(&mut self) -> Result<()> {
         if !self.closed {
-            self.closed = true;
             self.close()?;
+            self.closed = true;
         }
         if self.ready.is_empty() && self.started {
             if self.held.is_none() && self.tracks.iter().any(|t| !t.samples.is_empty()) {
@@ -1333,19 +1333,25 @@ impl<S: UnitStore> FMp4Writer<S> {
 
     /// The end of every track: its open sample is its last, with its
     /// duration taken on trust, and the init segment goes out with what is
-    /// known.
+    /// known. A track that cannot let its held samples go still holds them
+    /// after the error, so closing again says so again (#816).
     fn close(&mut self) -> Result<()> {
         for track in &mut self.tracks {
             track.ended = true;
+            let mark = track.mark();
             // The samples still held: a derived lead-in that ended within
             // its reorder depth, decoded before the earliest frame it has
             // (#717); a stated track's first sample alone, as it states it,
             // or a run tied to it, decoded back from the time they state,
             // the last of them at it (#886).
-            match track.derived {
-                Some(clock) => track.release_lead(clock.lead_in())?,
-                None if track.lead_len > 1 => track.untie(None)?,
-                None => track.release_stated()?,
+            let released = match track.derived {
+                Some(clock) => track.release_lead(clock.lead_in()),
+                None if track.lead_len > 1 => track.untie(None),
+                None => track.release_stated(),
+            };
+            if let Err(e) = released {
+                track.restore(mark);
+                return Err(e);
             }
             track.settled = true;
             if let Some(open) = track.open.take() {
@@ -2102,6 +2108,24 @@ mod tests {
             })
             .collect();
         assert_eq!(got, [(0x80, late), (0x81, late - 80), (0x83, late - 120)]);
+    }
+
+    /// #816: the held frames that cannot be let go at the end of the stream
+    /// are an error every time it is asked for, not a stream without them
+    /// the second time.
+    #[test]
+    fn an_end_that_cannot_let_the_lead_in_go_fails_again() {
+        let mut writer = FMp4Writer::new(VecStore).with_video();
+        // Too far apart for a 32-bit offset at 90 kHz.
+        for (n, shown) in [24_000_000u64, 0].into_iter().enumerate() {
+            let (au, meta) = access_unit(n as u8, n == 0, shown);
+            writer.push(0, &au, &meta).unwrap();
+        }
+        for _ in 0..2 {
+            let error = writer.finish().unwrap_err().to_string();
+            assert!(error.contains("too far apart"), "{error}");
+        }
+        assert_eq!(writer.stats().fragments, 0);
     }
 
     /// An open GOP that ends before the frame that fills the reorder

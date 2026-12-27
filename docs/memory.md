@@ -86,7 +86,7 @@ The `IpcSrc`/`IpcSink` elements implement this protocol for you — and since #1
 
 `memory::ipc` primitives: `send_fds`/`recv_fds`/`recv_fds_nonblocking` (up to 4 fds per message via `SCM_RIGHTS`), `send_segment_handle`/`recv_segment_handle` (fd + size pair).
 
-Arena format **v4** records `slot_stride` and `alignment` in the header, so a client reads the true stride instead of assuming 64-byte rounding — arenas from `new_avx` (32-byte alignment) are safe to share cross-process. `from_fd` validates the recorded stride against `slot_size` and `alignment` and that every slot fits the mapping, refusing the arena rather than handing back one that mis-addresses slots.
+The arena header (format **v5**) records `slot_stride` and `alignment`, so a client reads the true stride instead of assuming 64-byte rounding — arenas from `new_avx` (32-byte alignment) are safe to share cross-process. `from_fd` validates the recorded stride against `slot_size` and `alignment` and that every slot fits the mapping, refusing the arena rather than handing back one that mis-addresses slots.
 
 ## Buffers and metadata
 
@@ -94,7 +94,7 @@ Arena format **v4** records `slot_stride` and `alignment` in the header, so a cl
 
 A `Buffer` is a `MemoryHandle` (slot reference + offset + length) plus `Metadata`:
 
-- `Clone` is O(1) — two atomic refcount increments (slot and arena) plus a `Metadata` clone. No data copy, and no syscall.
+- `Clone` is O(1) — two atomic increments (the slot's count in shared memory, and this process's `Arc` of the mapping) plus a `Metadata` clone. No data copy, and no syscall.
 - `slice(offset, len)` produces a zero-copy sub-buffer (shares the slot).
 - `as_bytes()` / `as_bytes_mut()` access the data directly in the mapped arena. `as_bytes_mut()` answers `None` unless this buffer is the slot's only holder: a fan-out clone, a slice or a process the slot was sent to all count in its refcount, and writing under them would be a race they read (#541). An element that changes samples in place copies into a slot of its own then, as `Gain` does.
 - `Buffer<()>` is the dynamic form used by pipelines; `Buffer<T>` adds a compile-time type tag (`into_dynamic()` erases it).

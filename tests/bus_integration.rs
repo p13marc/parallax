@@ -435,6 +435,30 @@ async fn run_with_bus_surfaces_the_error_through_the_handler() {
     );
 }
 
+/// #800: a start that fails leaves the pipeline its bus. It was taken first,
+/// so the second run had one nothing posted to, and its handler heard nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_with_bus_hears_the_run_after_a_start_that_failed() {
+    let mut pipeline = failing_pipeline();
+    pipeline.set_error();
+    let refused = pipeline.run_with_bus(|_| true).await.unwrap_err();
+    assert!(refused.to_string().contains("suspend()"), "{refused}");
+
+    pipeline.suspend().unwrap();
+    let mut heard = false;
+    let result = tokio::time::timeout(
+        LIMIT,
+        pipeline.run_with_bus(|msg| {
+            heard |= matches!(msg.kind, MessageKind::Error { .. });
+            true
+        }),
+    )
+    .await
+    .expect("run_with_bus never returned");
+    assert!(result.is_err());
+    assert!(heard, "the second run's error never reached the handler");
+}
+
 /// "Return `false` to stop the pipeline" has been documented all along and has
 /// never worked: the handler only ever ran on an already-dead pipeline, so
 /// `false` broke a drain loop and nothing else. With a live source, that is the

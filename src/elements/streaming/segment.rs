@@ -28,6 +28,22 @@ pub struct SegmentInfo {
     pub starts_with_keyframe: bool,
 }
 
+/// Put `content` at `path` in one step: a client that reads the file while
+/// it is rewritten finds the old one or the new one, never an empty or a
+/// half-written one (#801), and a disk that fills up leaves the old one.
+///
+/// Written beside it first, under a hidden name, then renamed over it.
+pub(super) fn replace_file(path: &Path, content: &[u8]) -> Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let beside = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&beside, content)
+        .and_then(|()| fs::rename(&beside, path))
+        .map_err(|e| {
+            let _ = fs::remove_file(&beside);
+            Error::Element(format!("Failed to write {path:?}: {e}"))
+        })
+}
+
 /// Writes media segments to disk.
 pub struct SegmentWriter {
     /// Output directory for segments.
@@ -410,6 +426,33 @@ pub fn cleanup_old_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #801: whoever has the old file open goes on reading it whole, and a
+    /// write that fails leaves it in place, with nothing beside it.
+    #[test]
+    fn a_file_is_replaced_whole_or_not_at_all() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("playlist.m3u8");
+        replace_file(&path, b"#EXTM3U\nold\n").unwrap();
+        let mut reader = File::open(&path).unwrap();
+        replace_file(&path, b"#EXTM3U\nnew\n").unwrap();
+        let mut read = String::new();
+        reader.read_to_string(&mut read).unwrap();
+        assert_eq!(read, "#EXTM3U\nold\n");
+        assert_eq!(fs::read(&path).unwrap(), b"#EXTM3U\nnew\n");
+
+        // A directory in the way: the rename is refused.
+        let taken = dir.path().join("taken");
+        fs::create_dir_all(taken.join("inside")).unwrap();
+        assert!(replace_file(&taken, b"x").is_err());
+        let mut left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["playlist.m3u8", "taken"]);
+    }
 
     #[test]
     fn test_boundary_detector_basic() {

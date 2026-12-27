@@ -838,7 +838,7 @@ impl Pipeline {
                 "cannot prepare while running, pause first".into(),
             )),
             PipelineState::Error => Err(Error::Pipeline(
-                "cannot prepare from error state, reset first".into(),
+                "cannot prepare from the error state: call suspend() first".into(),
             )),
         }
     }
@@ -951,7 +951,7 @@ impl Pipeline {
                 "cannot activate from suspended, call prepare() first".into(),
             )),
             PipelineState::Error => Err(Error::Pipeline(
-                "cannot activate from error state, reset first".into(),
+                "cannot activate from the error state: call suspend() first".into(),
             )),
         }
     }
@@ -3099,9 +3099,11 @@ impl Pipeline {
     {
         use crate::pipeline::bus::{Bus, MessageKind};
 
-        let mut bus = self.take_bus().unwrap_or_else(|| Bus::new().0);
         let executor = crate::pipeline::Executor::new();
-        let handle = executor.start(self)?;
+        let mut handle = executor.start(self)?;
+        // From the handle, not from the pipeline before `start()`: a start
+        // that fails leaves the bus where it is, for the next run (#800).
+        let mut bus = handle.take_bus().unwrap_or_else(|| Bus::new().0);
         // Before `wait()` takes the handle by value. Without this the
         // documented `false` could not stop anything.
         let stopper = handle.stopper();

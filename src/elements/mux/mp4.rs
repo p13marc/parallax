@@ -228,8 +228,10 @@ pub enum AudioCodecConfig {
     /// AAC configuration.
     Aac {
         /// The MPEG-4 audio object type: 1 = AAC Main, 2 = AAC-LC,
-        /// 3 = SSR, 4 = LTP, 5 = HE-AAC (SBR). Any other value is written
-        /// as AAC-LC.
+        /// 3 = SSR, 4 = LTP, 5 = HE-AAC (SBR), 29 = HE-AAC v2 (PS).
+        /// [`Mp4Mux::add_audio_track`] refuses a value MPEG-4 gives no
+        /// meaning, and those from 32 on, which the `esds` cannot be
+        /// written with.
         profile: u8,
     },
 }
@@ -673,7 +675,7 @@ impl<W: Write + Seek> Mp4Mux<W> {
             AudioCodecConfig::Aac { profile } => {
                 let freq_index = Self::sample_rate_to_index(config.sample_rate)?;
                 let chan_conf = Self::channels_to_config(config.channels)?;
-                let audio_profile = Self::profile_to_audio_object_type(profile);
+                let audio_profile = Self::profile_to_audio_object_type(profile)?;
 
                 MediaConfig::AacConfig(AacConfig {
                     bitrate: 0, // Unknown/VBR
@@ -767,16 +769,18 @@ impl<W: Write + Seek> Mp4Mux<W> {
         })
     }
 
-    /// Convert profile number to AudioObjectType.
-    fn profile_to_audio_object_type(profile: u8) -> AudioObjectType {
-        match profile {
-            1 => AudioObjectType::AacMain,
-            2 => AudioObjectType::AacLowComplexity,
-            3 => AudioObjectType::AacScalableSampleRate,
-            4 => AudioObjectType::AacLongTermPrediction,
-            5 => AudioObjectType::SpectralBandReplication,
-            _ => AudioObjectType::AacLowComplexity, // Default to AAC-LC
-        }
+    /// The audio object type `profile` is the number of; an error for one
+    /// that has none, or that takes the escape code (32 and up): the `mp4`
+    /// crate writes five bits and would drop the rest.
+    fn profile_to_audio_object_type(profile: u8) -> Result<AudioObjectType> {
+        AudioObjectType::try_from(profile)
+            .ok()
+            .filter(|_| profile < 32)
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "mp4mux: cannot write an AAC track of audio object type {profile}"
+                ))
+            })
     }
 
     /// Write a sample to a track.
@@ -3158,6 +3162,31 @@ mod tests {
             .add_audio_track(Mp4AudioTrackConfig::aac(48_000, 8))
             .unwrap();
         assert_eq!(track, 1);
+    }
+
+    /// An audio object type is written as itself or refused (#813): 29,
+    /// HE-AAC v2, was written as AAC-LC, and so was any number with no
+    /// meaning.
+    #[test]
+    fn an_aac_profile_is_written_as_itself_or_refused() {
+        for profile in [0, 10, 31, 32, 42, 255] {
+            let mut mux = Mp4Mux::new(Cursor::new(Vec::new()), Mp4MuxConfig::default()).unwrap();
+            let error = mux
+                .add_audio_track(Mp4AudioTrackConfig::aac_with_profile(48_000, 2, profile))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("type {profile}")), "{error}");
+        }
+        for (profile, written) in [
+            (2, AudioObjectType::AacLowComplexity),
+            (5, AudioObjectType::SpectralBandReplication),
+            (29, AudioObjectType::ParametricStereo),
+        ] {
+            assert_eq!(
+                Mp4Mux::<Cursor<Vec<u8>>>::profile_to_audio_object_type(profile).unwrap(),
+                written
+            );
+        }
     }
 
     /// Every rate and channel count AAC can state is written as itself in

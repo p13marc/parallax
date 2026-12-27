@@ -89,8 +89,26 @@ pub trait ConverterElement: Transform + Send {
 /// assert!(!ConvertAxes::FORMAT.contains(needed));
 /// assert_eq!(needed.without(ConvertAxes::FORMAT), ConvertAxes::GEOMETRY);
 /// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ConvertAxes(u8);
+
+/// The names of the axes, as negotiation errors quote them:
+/// `FORMAT|GEOMETRY`, or `NONE`.
+impl std::fmt::Debug for ConvertAxes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names = [
+            (Self::FORMAT, "FORMAT"),
+            (Self::GEOMETRY, "GEOMETRY"),
+            (Self::RATE, "RATE"),
+            (Self::MEMORY, "MEMORY"),
+        ]
+        .into_iter()
+        .filter(|(axis, _)| self.contains(*axis))
+        .map(|(_, name)| name);
+        f.write_str(names.next().unwrap_or("NONE"))?;
+        names.try_for_each(|name| write!(f, "|{name}"))
+    }
+}
 
 impl ConvertAxes {
     /// Fixes nothing (an identity element).
@@ -576,6 +594,17 @@ mod tests {
     use crate::element::Output;
     use crate::error::Result;
     use crate::format::{CapsValue, MemoryCaps, PixelFormat, VideoFormatCaps};
+
+    /// #809: an error that quotes the axes names them.
+    #[test]
+    fn the_axes_are_named() {
+        assert_eq!(format!("{:?}", ConvertAxes::NONE), "NONE");
+        assert_eq!(format!("{:?}", ConvertAxes::RATE), "RATE");
+        assert_eq!(
+            format!("{:?}", ConvertAxes::MEMORY | ConvertAxes::FORMAT),
+            "FORMAT|MEMORY"
+        );
+    }
 
     struct DummyConverter {
         name: String,

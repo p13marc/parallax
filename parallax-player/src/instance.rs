@@ -187,9 +187,13 @@ async fn wait_in_line(
 pub fn open_window() -> std::io::Result<()> {
     let mut child = window_command(&std::env::current_exe()?).spawn()?;
     // Wait for it somewhere, or it stays a zombie once its window closes.
-    std::thread::Builder::new()
+    // The window is open by now, whatever becomes of the thread.
+    let waiting = std::thread::Builder::new()
         .name("player-window".into())
-        .spawn(move || child.wait())?;
+        .spawn(move || child.wait());
+    if let Err(e) = waiting {
+        tracing::warn!("no thread to wait for the new window: {e}");
+    }
     Ok(())
 }
 

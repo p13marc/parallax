@@ -8,7 +8,7 @@ A map of the public API surface. For complete signatures and doc comments, run `
 use parallax::prelude::*;
 ```
 
-brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `ClockTime`, `ClockProvider`, `PipelineClock`, `SystemClock`), element traits (`Source`, `Sink`, `Transform`, async variants, `DynAsyncElement`), `Event`/`PipelineItem`/`TagList`, format types (`Caps`, `MediaCaps`, `ElementMediaCaps`, `FormatMemoryCap`, …), `MemoryType`, `Pipeline`/`Executor`, and `Error`/`Result`.
+brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `ClockTime`, `ClockProvider`, `PipelineClock`, `SystemClock`), element traits (`Source`, `Sink`, `Transform`, async variants, `DynAsyncElement`), `Event`/`PipelineItem`/`TagList`, format types (`Caps`, `ElementMediaCaps`, `FormatMemoryCap`, …), `MemoryType`, `Pipeline`/`Executor`, and `Error`/`Result`.
 
 ## Modules
 
@@ -20,7 +20,7 @@ brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `
 | `Executor`, `ExecutorConfig`, `SchedulingMode`, `RtConfig` | Execution: strategy config, hybrid RT setup; `Executor::start` (sync) → `PipelineHandle`; `run` (async) |
 | `PipelineHandle` | `wait()`, `ended()`/`end_reason()` (terminal outcome, retained), `stop()`/`stopper()`, `abort()`, `subscribe()` (typed events), bus access |
 | `PipelineState`, `ConverterPolicy`, `DotOptions` | State enum; Deny/Warn/Allow; DOT export options |
-| `PipelineBuilder` | Typestate fluent builder (`source().then().tee().sink().build()`) |
+| `PipelineBuilder` | Typestate fluent builder (`source().then().sink().build()`; fan-out is `fanout(\|f\| f.branch(..))`) |
 | `bus::{Bus, BusHandle, BusStream, Message, MessageKind, BufferingMode}` | Element→app messaging; `poll`/`next().await`/`subscribe`/`into_stream` |
 | `parser::{parse_pipeline, ParsedPipeline, PropertyValue}` | The string grammar (linear chains only) |
 | `factory::{ElementFactory, PluginRegistry integration}` | Registered element names for `parse` |
@@ -67,7 +67,7 @@ brings in: `Buffer`, `Metadata`/`BufferFlags`/`RtpMeta`, clock types (`Clock`, `
 
 ### `parallax::format` / `parallax::negotiation`
 
-`CapsValue<T>`, `VideoFormatCaps`/`AudioFormatCaps`/`FormatCaps`, `MemoryCaps`, `MemoryLayout`, `FormatMemoryCap`, `ElementMediaCaps`, `MediaCaps`, `Caps`; concrete `MediaFormat`/`VideoFormat`/`AudioFormat`/`PixelFormat`/`VideoCodec`/`AudioCodec`/`Framerate`/`RtpFormat`; `NegotiationSolver`, `ConverterRegistry`, `ConverterElement`, `builtin_registry()`. See [formats.md](formats.md).
+`CapsValue<T>`, `VideoFormatCaps`/`AudioFormatCaps`/`FormatCaps`, `MemoryCaps`, `MemoryLayout`, `FormatMemoryCap`, `ElementMediaCaps`, `Caps`; concrete `MediaFormat`/`VideoFormat`/`AudioFormat`/`PixelFormat`/`VideoCodec`/`AudioCodec`/`Framerate`/`RtpFormat`; `NegotiationSolver`, `ConverterRegistry`, `ConverterElement`, `builtin_registry()`. See [formats.md](formats.md).
 
 ### `parallax::event` / `parallax::clock`
 
@@ -108,7 +108,7 @@ conversion is provided), `TemporalJoin`, `AlignmentStrategy`, `Lerp`.
 
 ### `parallax::converters`
 
-`VideoConvert`, `AudioConvert`/`AudioChannelMix`/`ChannelLayout`, `AudioResample`/`ResampleQuality`, `ScaleEngine`/`ScaleMode`, plus this module's own `PixelFormat`/`SampleFormat`/`ColorMatrix` (distinct from `format::` — see [formats.md](formats.md#pitfalls)).
+`VideoConvert`, `AudioConvert`/`AudioChannelMix`/`ChannelLayout`, `AudioResample`/`ResampleQuality`, `ScaleEngine`/`ScaleMode`, plus `PixelFormat`/`SampleFormat`/`ColorMatrix`, re-exported here (see [formats.md](formats.md#pitfalls)).
 
 ### `parallax::plugin`
 
@@ -124,25 +124,7 @@ conversion is provided), `TemporalJoin`, `AlignmentStrategy`, `Lerp`.
 
 ### `parallax::error`
 
-```rust
-#[non_exhaustive]
-pub enum Error {
-    PoolExhausted,
-    BufferPool(String),
-    AllocationFailed(String),
-    Memory(String),
-    Negotiation(String),
-    ValidationFailed(String),
-    InvalidCaps(String),
-    Config(String),
-    Pipeline(String),
-    Element(String),
-    Io(std::io::Error),
-    System(rustix::io::Errno),
-    Device(DeviceError),        // only with device features enabled
-}
-pub type Result<T> = std::result::Result<T, Error>;
-```
+`Error` is a `#[non_exhaustive]` enum, one variant per kind of failure, and `Result<T>` is `std::result::Result<T, Error>`; the variants are on [docs.rs](https://docs.rs/parallax-pipeline/latest/parallax/error/enum.Error.html). Two are not failures of the run: `PoolExhausted` sheds the buffer it came from, and `Shutdown` ends the run cleanly. `Panic { node, message }` names the element that panicked.
 
 ## Typed pipelines
 

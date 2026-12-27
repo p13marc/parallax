@@ -21,10 +21,11 @@
 //! POD form documents (the custom map, which overflows through the control
 //! socket, and nothing else).
 //!
-//! Both live here, always compiled, because this module is the intersection of
-//! a feature-gated transport (`zenoh`) and a default-compiled one (the IPC
-//! ring) — and because a projection-equality test that only ran with `zenoh`
-//! enabled would not be guarding the default build.
+//! This struct lives here and the descriptor in the engine
+//! (`parallax::wire::descriptor`), which owns the IPC ring. Both are always
+//! compiled, though one transport is feature-gated (`zenoh`) and the other is
+//! not: a projection-equality test that only ran with `zenoh` enabled would
+//! not be guarding the default build.
 
 use crate::clock::ClockTime;
 use crate::format::{

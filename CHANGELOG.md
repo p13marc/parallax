@@ -18,6 +18,28 @@ commit messages and the Forgejo releases.
   brought. And a stream is fetched over the IP family its address was signed
   for, so `--force-ipv4` in yt-dlp's configuration no longer ends in a 403 at
   the first segment.
+- `HlsSink` and `DashSink` replace their playlists and manifests in one step,
+  so a client polling them never reads an empty or half-written one (#801).
+- Dropping a `PipelineHandle` of a hybrid run stops the task that drives the
+  RT thread; it went on ticking for the life of the process (#859).
+- `Pipeline::run_with_bus` keeps the pipeline's bus when the start fails, so
+  a second try is heard (#800).
+- `ReceptionStats` computes the RTCP interarrival jitter with signed steps: it
+  was garbage once the jitter fell or a packet came out of order (#821).
+- `V4l2Src` stamps compressed frames (MJPG, H.264…) with their codec, picture
+  size and rate, as demuxers do (#850).
+- `PixelFormat::from_fourcc` no longer reads V4L2's `RGBP` (RGB565) as RGBA,
+  which dropped every frame of such a camera; it is no format it knows.
+  `RGB4` is `Argb`, which is where V4L2 puts its first byte (#847).
+- An `Ended` kept after the run no longer keeps the bus open, so a loop on
+  `Bus::next()` ends with the run (#793).
+- `Mp4Mux` writes an AAC track's audio object type as it is given (29, HE-AAC
+  v2, was written as AAC-LC) and refuses one it cannot write (#813).
+- `FMp4Mux`: an end of stream that fails fails again when asked again, rather
+  than give a stream without the frames it still held (#816).
+- Negotiation errors name the axes in conflict (`FORMAT|GEOMETRY`), not
+  `ConvertAxes(3)` (#809), and the errors of a pipeline in the error state
+  name the call that leaves it, `suspend()` (#799).
 
 ### Added
 
@@ -442,6 +464,9 @@ from (and CPU, which it passes through), out in the memory it copies to.
 It declared nothing, so behind an External-only producer the next pass
 asked for another repack in front of the inserted one: `prepare()`
 ignored that before, and would now have given up at the bound.
+One placed by hand is held to those caps too: between elements that offer
+or take neither memory, `prepare()` now fails where it used to run. Take it
+out, or build it for the memory its producer makes (#889).
 
 ### Fixed: a `start()` that fails leaves nothing running (#536)
 
