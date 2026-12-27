@@ -1220,14 +1220,22 @@ async fn a_kept_stopper_holds_neither_channel_open() {
         drained.is_ok(),
         "a kept Stopper and Ended held the event channel open"
     );
-    // The outcome posts its own end on the bus and keeps a handle to it,
-    // so an `Ended` holds the bus; it goes first.
-    assert_eq!(ended.await, EndReason::Eos);
+    let mut last = None;
     let drained = tokio::time::timeout(Duration::from_secs(1), async {
-        while bus.next().await.is_some() {}
+        while let Some(message) = bus.next().await {
+            last = Some(message.kind);
+        }
     })
     .await;
-    assert!(drained.is_ok(), "a kept Stopper held the bus open");
+    assert!(
+        drained.is_ok(),
+        "a kept Stopper and Ended held the bus open (#793)"
+    );
+    assert!(
+        matches!(last, Some(crate::pipeline::bus::MessageKind::Eos)),
+        "the run's end reached the bus: {last:?}"
+    );
+    assert_eq!(ended.await, EndReason::Eos);
     drop(stopper);
 }
 

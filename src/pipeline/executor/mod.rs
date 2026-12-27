@@ -40,7 +40,7 @@ use crate::event::{
     StreamStartEvent,
 };
 use crate::memory::{OutputBudget, defaults};
-use crate::pipeline::bus::{Bus, BusHandle};
+use crate::pipeline::bus::{Bus, BusHandle, WeakBusHandle};
 use crate::pipeline::flow::{LinkFlowMonitor, WaterMarks};
 use crate::pipeline::probe::{ProbeRegistry, ProbeReturn};
 use crate::pipeline::rt_bridge::AsyncRtBridge;
@@ -499,7 +499,9 @@ impl Shutdown {
 struct TerminalOutcome {
     tx: watch::Sender<Option<EndReason>>,
     live: AtomicUsize,
-    bus: BusHandle,
+    /// Weak: an `Ended` holds this, and a caller may keep one long after the
+    /// run (#793). While the run lasts, each [`TaskGuard`] holds a strong one.
+    bus: WeakBusHandle,
     /// Raised when an `Error` outcome wins (#191): one dead element must
     /// wind the whole run down, not leave the siblings playing the rest of
     /// the file into `wait()`.
@@ -507,12 +509,12 @@ struct TerminalOutcome {
 }
 
 impl TerminalOutcome {
-    fn new(bus: BusHandle, shutdown: Arc<Shutdown>) -> Arc<Self> {
+    fn new(bus: &BusHandle, shutdown: Arc<Shutdown>) -> Arc<Self> {
         let (tx, _) = watch::channel(None);
         Arc::new(Self {
             tx,
             live: AtomicUsize::new(0),
-            bus,
+            bus: bus.downgrade(),
             shutdown,
         })
     }
@@ -544,10 +546,12 @@ impl TerminalOutcome {
         // terminal message: a graph that loses three elements to the same cause
         // is one failure, not three, and `Bus::wait_for_eos_or_error` would
         // report whichever raced to the front anyway.
-        if self.record(EndReason::Error(err.clone())) {
+        if self.record(EndReason::Error(err.clone()))
+            && let Some(bus) = self.bus.upgrade()
+        {
             match err.node() {
-                Some(node) => self.bus.for_element(node).post_error(err.message(), None),
-                None => self.bus.post_error(err.message(), None),
+                Some(node) => bus.for_element(node).post_error(err.message(), None),
+                None => bus.post_error(err.message(), None),
             }
         }
     }
@@ -558,8 +562,10 @@ impl TerminalOutcome {
 
     /// Every task is done and none of them failed.
     fn finish(&self) {
-        if self.record(EndReason::Eos) {
-            self.bus.post_eos();
+        if self.record(EndReason::Eos)
+            && let Some(bus) = self.bus.upgrade()
+        {
+            bus.post_eos();
         }
     }
 
@@ -583,6 +589,8 @@ impl TerminalOutcome {
 /// Drop is the only exit every path goes through.
 struct TaskGuard {
     outcome: Arc<TerminalOutcome>,
+    /// Keeps the bus open for the end this may be the one to post.
+    _bus: Option<BusHandle>,
     node: Arc<str>,
 }
 
@@ -595,6 +603,7 @@ impl TaskGuard {
         outcome.live.fetch_add(1, Ordering::Relaxed);
         Self {
             outcome: outcome.clone(),
+            _bus: outcome.bus.upgrade(),
             node: node.into(),
         }
     }
@@ -834,8 +843,9 @@ pub struct PipelineHandle {
     driver: Option<crate::pipeline::TimerDriverHandle>,
     /// RT driver task (periodic trigger for RT data thread).
     /// Stored separately because it runs indefinitely and must be
-    /// aborted when the pipeline finishes.
-    rt_driver_task: Option<JoinHandle<Result<()>>>,
+    /// aborted when the pipeline finishes — or when the handle is dropped
+    /// (#859), which stops the RT thread it drives.
+    rt_driver_task: Spawned,
     /// Pipeline message bus (moved from Pipeline on start).
     bus: Option<Bus>,
     /// Bus handle for posting pipeline-level messages.
@@ -1002,7 +1012,7 @@ impl PipelineHandle {
         }
 
         // Abort the RT driver task (it runs indefinitely)
-        if let Some(task) = self.rt_driver_task.take() {
+        for task in std::mem::take(&mut self.rt_driver_task).keep() {
             task.abort();
             let _ = task.await; // Ignore JoinError from abort
         }
@@ -1190,7 +1200,7 @@ impl PipelineHandle {
         // The RT driver holds no element — only the trigger the data
         // thread waits on — but `abort_and_wait` promises that every task
         // of the run is over, and it is one.
-        tasks.extend(self.rt_driver_task.take());
+        tasks.extend(std::mem::take(&mut self.rt_driver_task).keep());
         for task in &tasks {
             task.abort();
         }
@@ -1693,7 +1703,7 @@ impl Executor {
                 max: l.max,
             });
         }
-        let outcome = TerminalOutcome::new(bus_handle.clone(), shutdown.clone());
+        let outcome = TerminalOutcome::new(&bus_handle, shutdown.clone());
         // The seed share, held for the whole of `start()`. Without it, a source
         // that runs dry before its siblings are even spawned would take the live
         // count to zero and declare EOS for the whole graph. `unstarted` is
@@ -1938,7 +1948,7 @@ impl Executor {
             events,
             bridges,
             driver,
-            rt_driver_task,
+            rt_driver_task: Spawned(rt_driver_task.into_iter().collect()),
             bus,
             bus_handle,
             shutdown,

@@ -30,6 +30,7 @@
 //! }
 //! ```
 
+use super::Controllable;
 use super::common::{FrameId, FramePlane, InFlight, PacketOf, PacketSink, VideoFrameRef};
 use crate::buffer::Buffer;
 use crate::control::{EncoderStatsHandle, RateControlMode};
@@ -404,7 +405,7 @@ pub struct H264Encoder {
     /// [`slice_for_threads`]). Cleared wherever the encoder is replaced.
     sliced: Slicing,
     /// Runtime control: keyframe requests plus bitrate/GOP/QP changes (shared
-    /// with [`Self::control`] and [`Self::keyframe_handle`]).
+    /// with [`Self::control()`] and [`Self::keyframe_handle`]).
     control: super::EncoderControl,
     /// The control generation last applied to the encoder.
     applied_generation: u64,
@@ -870,7 +871,7 @@ impl H264Encoder {
     }
 }
 
-impl super::Controllable for H264Encoder {
+impl Controllable for H264Encoder {
     type Control = super::EncoderControl;
 
     /// A handle for changing bitrate, keyframe interval, QP, rate-control mode
@@ -1919,7 +1920,6 @@ impl<'a> YUVSource for YuvFrame<'a> {
 mod tests {
     use super::*;
     use crate::clock::ClockTime;
-    use crate::control::Controllable;
     use crate::memory::SharedArena;
 
     #[test]
@@ -3310,7 +3310,6 @@ mod tests {
 mod qos_tests {
     use super::*;
     use crate::clock::ClockTime;
-    use crate::control::Controllable;
     use crate::event::{Event, QosEvent, QosType};
 
     fn qos(proportion: f64) -> Event {

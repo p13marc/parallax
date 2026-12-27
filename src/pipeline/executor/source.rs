@@ -359,7 +359,9 @@ pub(super) fn spawn_source_task(
                         }
                     }
                     if restarted {
-                        tracing::info!("source '{name}': a seek before the end went restarts it");
+                        tracing::info!(
+                            "source '{name}': a seek that came before the end was sent restarts the stream"
+                        );
                         continue;
                     }
                     for bridge in &output_bridges {

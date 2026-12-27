@@ -70,7 +70,7 @@ Feature-gated code is NOT compiled by default — after touching gated modules (
 - Either `Pipeline::parse("…")` (see grammar limits below) or the programmatic `add_source`/`add_transform`/`add_sink` (and the async, muxer and demuxer forms) + `link`. `add_source_with_arena`/`_with_pool` supply the source's memory.
 - `p.link(a, b)` is shorthand for `p.link_pads(a, "src", b, "sink")`.
 - `get_element::<T>(name)` / `get_element_mut::<T>(name)` downcast by node name; `name=` in parse strings sets the name, otherwise `{factory}_{index}`.
-- Fluent alternative: `PipelineBuilder` (typestate; `source().then().tee(..).sink().build()`), see `pipeline/builder.rs`.
+- Fluent alternative: `PipelineBuilder` (typestate; `source().then().sink().build()`, fan-out with `fanout(|f| f.branch(..))`), see `pipeline/builder.rs`.
 - `add_node` is `pub(crate)` — never show it in docs/examples.
 
 ### Parse grammar (IMPORTANT limitations)
@@ -184,7 +184,7 @@ Per-codec and per-device specifics — supported types, their feature flags, enc
 - thiserror for errors; tracing for logs; keep element `process()` sync (async only for real I/O).
 - Derive rkyv traits for IPC-crossing types.
 - **One way of doing a thing** (#454): what a change replaces is deleted in that change and the break goes in the CHANGELOG — no deprecated aliases, no second path kept "for compatibility". `tests/no_second_paths.rs` fails if a source file uses the word such paths were labelled with.
-- Tests colocated per module + integration tests in `tests/`; run `just check` before committing.
+- Tests colocated per module + integration tests in `tests/`; run `just check` before committing. Test threads that wait on each other use `test_support::{Backoff, wait_until}`, never a bare `spin_loop()`: on a shared core that crawls, or reports a jam that is not there (#634, #734).
 
 ## Documentation Map
 

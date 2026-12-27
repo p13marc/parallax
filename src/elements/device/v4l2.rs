@@ -576,9 +576,10 @@ impl V4l2Src {
     /// Describe the frames this device is producing, in-band on the buffer.
     ///
     /// A source *originates* geometry — downstream elements must never have to
-    /// infer it from the buffer size. Compressed captures (MJPG) get nothing:
-    /// their bytes are not raw video, and claiming a `VideoRaw` format for them
-    /// would be a lie that a decoder then has to undo.
+    /// infer it from the buffer size. A compressed capture (MJPG) says its
+    /// codec and the size of its pictures, as a demuxer's packets do (#850),
+    /// never `VideoRaw`: its bytes are not raw video. A fourcc that is
+    /// neither gets nothing.
     ///
     /// `strided` is for a frame that leaves where the driver wrote it (the
     /// dma-buf path): its rows are as far apart as the driver put them, and
@@ -586,6 +587,12 @@ impl V4l2Src {
     /// the way ([`FrameShape::copy`]) and is packed.
     fn stamp_geometry(&self, metadata: &mut Metadata, strided: bool) {
         let Some(pixel_format) = crate::converters::PixelFormat::from_fourcc(&self.fourcc) else {
+            if let Some(codec) = coded_fourcc(&self.fourcc) {
+                metadata.set_coded_video_dims(codec, self.width, self.height);
+                if let (Some(coded), Some((num, den))) = (&mut metadata.coded, self.framerate) {
+                    coded.framerate = crate::format::Framerate::new(num, den);
+                }
+            }
             return;
         };
 
@@ -2146,6 +2153,31 @@ mod tests {
             src.output_media_caps(),
             ElementMediaCaps::new([FormatMemoryCap::new(mjpg, MemoryCaps::cpu_only())])
         );
+    }
+
+    /// #850: a compressed frame says its codec, the size of its pictures and
+    /// the rate, as the caps do, and no raw geometry; one of a fourcc nobody
+    /// names says nothing.
+    #[test]
+    fn a_compressed_frame_says_its_codec_and_size() {
+        let mut src = dmabuf_src(b"MJPG", 640, 480, 0, 600_000);
+        src.framerate = Some((25, 1));
+        let mut metadata = Metadata::new();
+        src.stamp_geometry(&mut metadata, false);
+        assert_eq!(
+            metadata.format,
+            Some(crate::format::MediaFormat::Video(VideoCodec::Mjpeg))
+        );
+        assert_eq!(metadata.coded_video_dims(), Some((640, 480)));
+        assert_eq!(
+            metadata.coded.unwrap().framerate,
+            crate::format::Framerate::new(25, 1)
+        );
+        assert_eq!(metadata.video_dims(), None);
+
+        let mut metadata = Metadata::new();
+        dmabuf_src(b"RGBP", 640, 480, 0, 600_000).stamp_geometry(&mut metadata, false);
+        assert_eq!(metadata.format, None, "RGB565 has no format here (#847)");
     }
 
     /// A raw format is declared at the size it was opened at, and no other

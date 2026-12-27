@@ -1585,6 +1585,36 @@ async fn test_a_hybrid_start_in_the_error_state_spawns_nothing() {
     assert_eq!(sink_count.load(Ordering::Relaxed), num_buffers);
 }
 
+/// #859: a hybrid run whose handle is dropped leaves no task behind: the one
+/// that drives the RT thread is an interval loop that never ends by itself.
+#[tokio::test(flavor = "current_thread")]
+async fn test_a_dropped_hybrid_handle_stops_the_rt_driver() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(5));
+    let rt_elem = pipeline.add_transform("rt", RtDoubler::new("rt", Arc::new(AtomicU64::new(0))));
+    let sink = pipeline.add_sink("sink", CountingSink::new(Arc::new(AtomicU64::new(0))));
+    pipeline.link(src, rt_elem).unwrap();
+    pipeline.link(rt_elem, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+    let alive = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    assert!(alive() > 0);
+    drop(handle);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while alive() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a task outlived the dropped handle");
+}
+
 /// #480: an element that fails on the RT thread ends the run with its error,
 /// as it would from a task — it used to be a log line, and the run ended as
 /// a clean end of stream.

@@ -44,7 +44,7 @@ use std::path::PathBuf;
 use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
 
-use super::segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter};
+use super::segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter, replace_file};
 use crate::element::{ConsumeContext, ExecutionHints, Sink};
 use crate::error::{Error, Result};
 
@@ -433,18 +433,7 @@ impl DashSink {
     /// Write the MPD manifest.
     fn write_manifest(&self) -> Result<()> {
         let manifest_path = self.config.output_dir.join(&self.config.manifest_name);
-        let mut file = fs::File::create(&manifest_path).map_err(|e| {
-            Error::Element(format!(
-                "Failed to create manifest {:?}: {}",
-                manifest_path, e
-            ))
-        })?;
-
-        let content = self.generate_mpd()?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| Error::Element(format!("Failed to write manifest: {}", e)))?;
-
-        Ok(())
+        replace_file(&manifest_path, self.generate_mpd()?.as_bytes())
     }
 
     /// Generate MPD manifest content.

@@ -9,10 +9,13 @@
 //! ```rust,ignore
 //! use parallax::pipeline::PipelineBuilder;
 //!
+//! let scale = VideoScale::new();
+//! scale.control().set_target(1280, 720);
+//!
 //! // Method chaining
 //! let pipeline = PipelineBuilder::new()
 //!     .source(VideoTestSrc::new())
-//!     .then(VideoScale::new(1920, 1080, 1280, 720))
+//!     .then(scale)
 //!     .async_sink(FileSink::new("output.yuv"))
 //!     .build()?;
 //!

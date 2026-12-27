@@ -1236,6 +1236,10 @@ impl PixelFormat {
     }
 
     /// Try to parse a V4L2 fourcc code into a PixelFormat.
+    ///
+    /// `None` for a format with no variant here, among them `RGBP`, which is
+    /// RGB565: two bytes a pixel, not four (#847). `RGB4` is V4L2's RGB32,
+    /// whose first byte is the alpha or padding one.
     pub fn from_fourcc(fourcc: &[u8; 4]) -> Option<Self> {
         match fourcc {
             b"YUYV" | b"YUY2" => Some(PixelFormat::Yuyv),
@@ -1244,7 +1248,7 @@ impl PixelFormat {
             b"NV12" => Some(PixelFormat::Nv12),
             b"RGB3" => Some(PixelFormat::Rgb24),
             b"BGR3" => Some(PixelFormat::Bgr24),
-            b"RGBP" | b"RGB4" => Some(PixelFormat::Rgba),
+            b"RGB4" => Some(PixelFormat::Argb),
             b"GREY" | b"Y800" => Some(PixelFormat::Gray8),
             b"P010" => Some(PixelFormat::P010),
             _ => None,
@@ -3167,6 +3171,15 @@ mod tests {
         assert_eq!(Framerate::FPS_30.fps(), 30.0);
         assert!((Framerate::FPS_29_97.fps() - 29.97).abs() < 0.01);
         assert_eq!(Framerate::FPS_30.frame_duration_ns(), 33_333_333);
+    }
+
+    /// #847: V4L2's `RGBP` is RGB565, two bytes a pixel, and was read as
+    /// RGBA; its `RGB4` is RGB32, whose first byte is not red.
+    #[test]
+    fn a_v4l2_rgb_fourcc_is_the_format_its_bytes_are() {
+        assert_eq!(PixelFormat::from_fourcc(b"RGBP"), None);
+        assert_eq!(PixelFormat::from_fourcc(b"RGB4"), Some(PixelFormat::Argb));
+        assert_eq!(PixelFormat::from_fourcc(b"RGB3"), Some(PixelFormat::Rgb24));
     }
 
     const ALL_PIXEL_FORMATS: [PixelFormat; 15] = [

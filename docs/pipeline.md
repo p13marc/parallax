@@ -560,7 +560,7 @@ let config = MuxerSyncConfig::new()
     .with_interval_ms(40);         // 25 fps output cadence
 ```
 
-`SyncMode::Auto` resolves to Strict for non-live and Loose for live inputs. Pipeline-ready muxers (`TsMuxElement`, `Mp4Mux`) build on `MuxerSyncState`; e.g. an MPEG-TS mux with video + KLV data tracks:
+`SyncMode::Auto` resolves to Strict for non-live and Loose for live inputs. `TsMuxElement` builds on `MuxerSyncState`; e.g. an MPEG-TS mux with video + KLV data tracks:
 
 ```rust
 use parallax::elements::mux::{TsMuxConfig, TsMuxElement, TsMuxStreamType, TsMuxTrack};

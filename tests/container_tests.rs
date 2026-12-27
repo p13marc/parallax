@@ -122,13 +122,13 @@ mod mp4_mux_tests {
 
     #[test]
     fn test_audio_track_config_aac_custom_profile() {
-        let config = Mp4AudioTrackConfig::aac_with_profile(44100, 1, 5);
+        let config = Mp4AudioTrackConfig::aac_with_profile(44100, 1, 4);
         assert_eq!(config.sample_rate, 44100);
         assert_eq!(config.channels, 1);
 
         match config.codec {
             AudioCodecConfig::Aac { profile } => {
-                assert_eq!(profile, 5); // HE-AAC
+                assert_eq!(profile, 4); // LTP
             }
         }
     }

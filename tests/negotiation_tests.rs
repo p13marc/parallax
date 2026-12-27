@@ -289,6 +289,37 @@ fn the_default_policy_refuses_and_explains() {
     assert!(error.contains("videoconvert"), "got: {error}");
 }
 
+/// #800: a run that negotiation refuses leaves the pipeline its bus, so the
+/// one after `set_converter_policy` is heard.
+#[tokio::test]
+async fn run_with_bus_hears_the_run_after_one_negotiation_refused() {
+    use parallax::pipeline::bus::MessageKind;
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("camera", PinnedSource::new(640, 480, PixelFormat::Rgb24, 1));
+    let sink = pipeline.add_sink(
+        "encoder",
+        PinnedSink {
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::I420,
+            seen: Arc::new(Mutex::new(Vec::new())),
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+    assert!(pipeline.run_with_bus(|_| true).await.is_err());
+
+    pipeline.set_converter_policy(ConverterPolicy::Allow);
+    let mut ended = false;
+    pipeline
+        .run_with_bus(|msg| {
+            ended |= matches!(msg.kind, MessageKind::Eos);
+            true
+        })
+        .await
+        .unwrap();
+    assert!(ended, "the second run's end never reached the handler");
+}
+
 /// A chain negotiation splices in is negotiated again, and a converter can
 /// disagree with its own neighbour (#739). A 10-bit source into a smaller
 /// 8-bit sink is a downscale, so the planner puts `videoscale` first, and

@@ -275,7 +275,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
         &[
             (&[Hotkey::Char("o")], "Open…"),
             (&[Hotkey::Ctrl("l")], "Open Location…"),
-            (&[Hotkey::Ctrl("n")], "New window"),
+            (&[Hotkey::Ctrl("n")], "New Window"),
             (&[Hotkey::Char("c")], "Take snapshot"),
             (&[Hotkey::Char("d")], "Write the pipeline graph"),
             (&[Hotkey::Char("q"), Hotkey::Ctrl("q")], "Quit"),

@@ -36,7 +36,7 @@
 //! })?;
 //!
 //! // Add to pipeline after TS muxer
-//! pipeline.add_node("hls", sink);
+//! pipeline.add_sink("hls", sink);
 //! ```
 //!
 //! # DASH Output

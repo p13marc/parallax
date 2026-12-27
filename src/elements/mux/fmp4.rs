@@ -126,7 +126,8 @@ impl UnitStore for MuxStore {
 /// time, and each but the last would last nothing. They are given back as
 /// `Mp4Mux` gives them back (#716, #886): a run of the track's first samples
 /// that state the first one's decode time, each after the first shown later
-/// than it, at most 17 (the 16 frames a decoder holds back and one more),
+/// than it, at most [`MAX_TIED_RUN`](parallax_media::reorder::MAX_TIED_RUN)
+/// (the frames a decoder may hold back and one more),
 /// is decoded back from the first decode time that advances, each its
 /// stated duration before the next. The track's timeline is moved on by
 /// the earliest, which is before zero, and the init segment's edit list

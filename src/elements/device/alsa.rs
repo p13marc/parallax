@@ -1193,8 +1193,9 @@ impl AsyncSink for AlsaSink {
         // bytes are written as they come, so mono into a stereo device
         // played at double speed, and F32 into an S16 one as noise. A link
         // `prepare()` passes can still carry it, since `audioconvert`
-        // without `out-channels` and `audioresample` pass the channel count
-        // and sample format through (#653's review).
+        // without `out-channels` or with `keep_input_format()`, and
+        // `audioresample`, pass the channel count or the sample format
+        // through (#653's review).
         if let Some(MediaFormat::AudioRaw(stated)) = ctx.metadata().format {
             let device = &self.format;
             if u32::from(stated.channels) != device.channels

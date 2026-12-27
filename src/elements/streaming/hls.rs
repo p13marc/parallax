@@ -41,10 +41,9 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
-use super::segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter};
+use super::segment::{SegmentBoundaryDetector, SegmentInfo, SegmentWriter, replace_file};
 use crate::element::{ConsumeContext, ExecutionHints, Sink};
 use crate::error::{Error, Result};
 
@@ -259,18 +258,7 @@ impl HlsSink {
     /// Write the media playlist (M3U8).
     fn write_playlist(&self) -> Result<()> {
         let playlist_path = self.config.output_dir.join(&self.config.playlist_name);
-        let mut file = fs::File::create(&playlist_path).map_err(|e| {
-            Error::Element(format!(
-                "Failed to create playlist {:?}: {}",
-                playlist_path, e
-            ))
-        })?;
-
-        let content = self.generate_media_playlist();
-        file.write_all(content.as_bytes())
-            .map_err(|e| Error::Element(format!("Failed to write playlist: {}", e)))?;
-
-        Ok(())
+        replace_file(&playlist_path, self.generate_media_playlist().as_bytes())
     }
 
     /// Generate media playlist content.
@@ -334,18 +322,7 @@ impl HlsSink {
         }
 
         let master_path = self.config.output_dir.join("master.m3u8");
-        let mut file = fs::File::create(&master_path).map_err(|e| {
-            Error::Element(format!(
-                "Failed to create master playlist {:?}: {}",
-                master_path, e
-            ))
-        })?;
-
-        let content = self.generate_master_playlist();
-        file.write_all(content.as_bytes())
-            .map_err(|e| Error::Element(format!("Failed to write master playlist: {}", e)))?;
-
-        Ok(())
+        replace_file(&master_path, self.generate_master_playlist().as_bytes())
     }
 
     /// Generate master playlist content.

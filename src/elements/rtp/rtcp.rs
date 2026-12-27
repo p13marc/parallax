@@ -12,26 +12,7 @@
 //! - **Sender Reports (SR)**: Sent by RTP senders with transmission statistics
 //! - **Receiver Reports (RR)**: Sent by RTP receivers with reception quality metrics
 //!
-//! # Example
-//!
-//! ```rust,ignore
-//! use parallax::elements::{RtpSrc, RtcpHandler};
-//!
-//! // Create RTP receiver with RTCP feedback
-//! let mut rtp_src = RtpSrc::bind("0.0.0.0:5004")?;
-//! let mut rtcp = RtcpHandler::new(0x12345678)
-//!     .with_rtcp_port(5005);
-//!
-//! // Process RTP packets and periodically send RTCP reports
-//! loop {
-//!     if let Some(buffer) = rtp_src.produce()? {
-//!         rtcp.update_reception_stats(&buffer);
-//!     }
-//!     if rtcp.should_send_report() {
-//!         rtcp.send_receiver_report()?;
-//!     }
-//! }
-//! ```
+//! [`RtcpHandler`] shows how the pieces go together.
 
 use crate::buffer::Buffer;
 use crate::error::{Error, Result};
@@ -77,8 +58,10 @@ pub struct ReceptionStats {
     pub base_seq: Option<u16>,
     /// Last sequence number received.
     pub last_seq: u16,
-    /// Interarrival jitter estimate (in timestamp units).
+    /// Interarrival jitter estimate (in timestamp units), RFC 3550 A.8.
     pub jitter: u32,
+    /// The same, before it is rounded down: the estimate moves by sixteenths.
+    jitter_estimate: f64,
     /// Last SR NTP timestamp received (middle 32 bits).
     pub last_sr_ntp: u32,
     /// Time when last SR was received.
@@ -130,15 +113,18 @@ impl ReceptionStats {
 
         // Calculate jitter (RFC 3550 Appendix A.8)
         if let (Some(prev_arrival), Some(prev_rtp_ts)) = (self.prev_arrival, self.prev_rtp_ts) {
-            let arrival_diff = arrival_time.duration_since(prev_arrival);
-            let arrival_diff_ts =
-                (arrival_diff.as_nanos() as u64 * self.clock_rate as u64 / 1_000_000_000) as i64;
+            let apart = match arrival_time.checked_duration_since(prev_arrival) {
+                Some(after) => after.as_secs_f64(),
+                None => -prev_arrival.duration_since(arrival_time).as_secs_f64(),
+            };
+            // Signed: a packet may arrive after a later one, and its
+            // timestamp then steps back. It wraps, too.
+            let stamped = f64::from(rtp.ts.wrapping_sub(prev_rtp_ts) as i32);
+            let d = (apart * f64::from(self.clock_rate) - stamped).abs();
 
-            let rtp_diff = rtp.ts.wrapping_sub(prev_rtp_ts) as i64;
-            let d = (arrival_diff_ts - rtp_diff).unsigned_abs() as u32;
-
-            // Jitter = Jitter + (|D| - Jitter) / 16
-            self.jitter = self.jitter.wrapping_add(d.wrapping_sub(self.jitter) / 16);
+            // J += (|D| - J) / 16, which goes down as well as up (#821).
+            self.jitter_estimate += (d - self.jitter_estimate) / 16.0;
+            self.jitter = self.jitter_estimate as u32;
         }
 
         self.prev_arrival = Some(arrival_time);
@@ -668,6 +654,44 @@ mod tests {
         assert_eq!(stats.packets_received, 2);
         assert_eq!(stats.last_seq, 1001);
         assert_eq!(stats.highest_seq, 1001);
+    }
+
+    /// #821: the estimate falls when the packets come on time again, and one
+    /// out of order moves it a sixteenth of the way to its own difference.
+    #[test]
+    fn the_jitter_falls_and_survives_a_reordered_packet() {
+        let t0 = Instant::now();
+        // 20 ms of 90 kHz timestamps apart, from just before they wrap.
+        let feed = |arrivals: &[(u16, u64)]| -> Vec<u32> {
+            let mut stats = ReceptionStats::new(1, 90_000);
+            arrivals
+                .iter()
+                .map(|&(seq, ms)| {
+                    let rtp = RtpMeta {
+                        seq,
+                        ts: (u32::MAX - 3_000).wrapping_add(u32::from(seq) * 1_800),
+                        ssrc: 1,
+                        pt: 96,
+                        marker: false,
+                    };
+                    stats.update(&rtp, t0 + Duration::from_millis(ms));
+                    stats.jitter
+                })
+                .collect()
+        };
+        // One packet 32 ms late: |D| is 2880 ticks, a sixteenth of it 180.
+        // The one after it is as early; then every one is on time.
+        let late = feed(&[(0, 0), (1, 52), (2, 40), (3, 60), (4, 80)]);
+        assert_eq!(late[..2], [0, 180]);
+        assert_eq!(late[2], 348, "180 + (2880 - 180) / 16, rounded down");
+        assert!(late[3] < late[2] && late[4] < late[3], "{late:?}");
+
+        // 2 arrives after 3: 20 ms early, 40 late, 20 early.
+        let swapped = feed(&[(0, 0), (1, 20), (3, 40), (2, 60), (4, 80)]);
+        assert_eq!(swapped[1], 0);
+        assert_eq!(swapped[2], 112);
+        assert_eq!(swapped[3], 330);
+        assert!(swapped[4] < 450, "{swapped:?}");
     }
 
     #[test]
