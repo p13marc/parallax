@@ -2727,6 +2727,31 @@ async fn a_film_keeps_its_subtitles_when_the_list_moves_under_it() {
     assert_eq!(offered, [1, 0]);
 }
 
+/// The line on screen goes with its film (#939): not over the start page, nor
+/// over the wait for the next one.
+#[test]
+fn a_subtitle_leaves_the_screen_with_its_film() {
+    let subtitled = || {
+        let mut player = idle_player();
+        player.playlist.extend(["a.mp4", "b.mp4"]);
+        player.playlist.select(0);
+        player.cues = vec![parallax::subtitle::Cue::new(
+            "a line",
+            ClockTime::ZERO,
+            ClockTime::from_secs(5),
+        )];
+        player
+    };
+
+    let mut player = subtitled();
+    let _ = player.stop_playback();
+    assert!(player.cues.is_empty());
+
+    let mut player = subtitled();
+    let _ = player.update(Message::PlayIndex(1));
+    assert!(player.cues.is_empty());
+}
+
 /// "Repeat one" repeats a file that plays (#938): one that cannot be opened is
 /// passed over like any other, not tried until the player gives up.
 #[test]

@@ -432,6 +432,8 @@ impl Player {
 
     fn reset_transport(&mut self) {
         self.position = ClockTime::ZERO;
+        // With no engine nothing looks for the next ones (`poll`).
+        self.cues.clear();
         self.paused = false;
         self.ended = false;
         self.repause_from = None;
