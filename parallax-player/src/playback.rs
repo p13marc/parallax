@@ -649,14 +649,17 @@ impl Player {
         let Some(index) = self.playlist.current() else {
             return Task::none();
         };
-        let at = self
-            .seek
-            .target()
-            .or_else(|| self.position.to_option().map(|p| p.nanos()))
-            .unwrap_or(0);
         // A paused film stays paused across a track or device change, and
         // nothing of its opening is seen or heard on the way (#315).
         let play = !self.paused && !self.ended;
+        let position = self.position.to_option().map(|p| p.nanos());
+        let at = match (self.seek.target(), position) {
+            (Some(target), _) => target,
+            (None, Some(at)) if play => at,
+            // The same picture stays up.
+            (None, Some(at)) => self.up_to_the_picture(at),
+            (None, None) => 0,
+        };
         // A live stream has no "where it was": it is rejoined at the edge.
         // Nor has anything else that cannot seek, and asking it to would
         // only say so.

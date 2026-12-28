@@ -1433,6 +1433,23 @@ impl Player {
         }
     }
 
+    /// `at`, or the picture on screen if that is earlier. The sound may have
+    /// run on past the last picture, and a rebuild that stays paused there
+    /// would find none to show, end, and open the next film. Not behind HLS,
+    /// whose timestamps are not places in the recording, nor for a picture
+    /// from before a seek.
+    fn up_to_the_picture(&self, at: u64) -> u64 {
+        self.engine
+            .as_ref()
+            .filter(|engine| engine.hls.is_none())
+            .and_then(|engine| {
+                let paced = engine.mailbox.last_presented()?;
+                (paced.generation == engine.mailbox.generation())
+                    .then(|| paced.frame.data.metadata().pts.to_option())?
+            })
+            .map_or(at, |shown| at.min(shown.nanos()))
+    }
+
     /// After the end, a seek rebuilds at its target instead of being sent to
     /// a pipeline whose tasks have finished ("this source cannot seek").
     fn restart_if_ended(&mut self, play: bool) -> Task<Message> {
@@ -2420,8 +2437,9 @@ impl Player {
                     else {
                         return Task::none();
                     };
-                    let target = step_target(self.step_origin(), frame, frames, self.duration());
-                    return self.restart_at(target, false);
+                    let from = self.up_to_the_picture(self.step_origin().max(0) as u64);
+                    let target = step_target(from as i64, frame, frames, self.duration());
+                    return self.restart_at(self.up_to_the_picture(target), false);
                 }
                 self.step(frames)
             }

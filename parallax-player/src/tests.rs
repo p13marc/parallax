@@ -1820,6 +1820,45 @@ async fn a_held_seek_lands_on_the_frame_it_was_left_at() {
     );
 }
 
+/// A rebuild that stays paused goes to a place with a picture (#937): the
+/// sound runs on past the last one, and an accurate seek to where the sound
+/// is would show nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_rebuild_goes_no_further_than_the_picture() {
+    let last = 1_900_000_000;
+    let select = || Message::SelectTrack(engine::TrackKind::Audio, 2);
+    for (message, ended, at) in [
+        (Message::StepBy(-1), true, last - 100_000_000),
+        (Message::StepBy(1), true, last),
+        (select(), true, last),
+        // Paused in the tail, before the end.
+        (select(), false, last),
+    ] {
+        let mut player = playing_file();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !player.ended {
+            assert!(Instant::now() < deadline, "the file never ended");
+            let mailbox = &player.engine.as_ref().expect("playing").mailbox;
+            while mailbox
+                .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
+                .is_some()
+            {}
+            let _ = player.update(Message::Tick);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        player.ended = ended;
+        // Where the sound sink leaves the position.
+        player.position = ClockTime::from_millis(2_020);
+        let what = format!("{message:?}, ended: {ended}");
+        let _ = player.update(message);
+        assert_eq!(
+            player.resume_at,
+            Some(ResumeAt { at, play: false }),
+            "{what}"
+        );
+    }
+}
+
 /// A fine seek lands on the frame; Home and End go to the ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_fine_seek_is_accurate_and_the_ends_are_the_ends() {

@@ -1064,9 +1064,9 @@ impl<R: Read + Seek> MkvDemux<R> {
         self.cues.len()
     }
 
-    /// The default video track, if any: the one the file flags as default,
-    /// else the first. It is the one routed unless
-    /// [`with_tracks`](Self::with_tracks) names another.
+    /// The default video track, if any: the enabled one the file flags as
+    /// default, else the first enabled one, else the first. It is the one
+    /// routed unless [`with_tracks`](Self::with_tracks) names another.
     pub fn video_track(&self) -> Option<&MkvTrack> {
         self.default_track(|t| t.track_type == MkvTrackType::Video && t.codec.is_video())
     }
