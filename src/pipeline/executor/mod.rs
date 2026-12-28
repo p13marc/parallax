@@ -395,8 +395,8 @@ fn determine_element_strategy(hints: &ExecutionHints) -> ElementStrategy {
 /// pacers against a frozen clock, and nothing in their wait reads the flag.
 /// `begin()` therefore also resumes — the pause state is installed by
 /// `start()` once it exists. The loops held by the pause gate itself (the
-/// producers' and the sinks') read the flag, so it ends their hold even
-/// where no un-pause follows (#746).
+/// producers' and the sinks') read the flag, so it ends their hold without
+/// waiting for the un-pause (#746).
 struct Shutdown {
     /// Checked by producer loops between `produce()` calls. Kept as its own
     /// `Arc` so the existing task plumbing that carries a bare
@@ -1640,8 +1640,8 @@ impl Executor {
     /// refused before anything is spawned (#756): recover it with
     /// [`Pipeline::suspend`], then start it.
     ///
-    /// A run moves the elements out of the pipeline, so a pipeline is started
-    /// once: a second `start()` is refused, whatever state it was put in.
+    /// A run moves the elements out of the pipeline, so one that has run is
+    /// refused too, whatever state it was put in: build a new one.
     ///
     /// # Errors
     ///
@@ -1669,8 +1669,8 @@ impl Executor {
                 && node.element().is_none()
             {
                 return Err(Error::Pipeline(format!(
-                    "cannot start: element '{}' was moved into an earlier run; \
-                     build a new pipeline to run again",
+                    "cannot start: an earlier start() moved element '{}' out of \
+                     the pipeline; build a new one to run again",
                     node.name()
                 )));
             }

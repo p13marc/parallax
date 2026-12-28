@@ -1658,7 +1658,7 @@ async fn test_a_pipeline_that_has_run_is_not_started_again() {
             assert!(said.is_none(), "{mode:?}, {state:?}: posted {said:?}");
             let e = e.to_string();
             assert!(
-                e.contains("'src'") && e.contains("earlier run"),
+                e.contains("'src'") && e.contains("earlier start()"),
                 "{mode:?}, {state:?}: {e}"
             );
         }
