@@ -339,13 +339,26 @@ fn needs_audioconvert(request: &ConversionRequest) -> bool {
 }
 
 /// The sample format the planner's `audioconvert` reads a buffer that
-/// states none as: the input end's when it pins one, S16 otherwise.
+/// states none as: the one the link delivers, when the input can already be
+/// it, so a stream the sink takes is not read as something else (#811); the
+/// input's first otherwise, and S16 when neither end names one.
+///
+/// The sample rate has no such rule. `audioresample` is planned only when the
+/// two ends share no rate, so the input never lists the one the link
+/// delivers, and a source that lists several must stamp its buffers.
 fn audioconvert_input_format(request: &ConversionRequest) -> SampleFormat {
-    match &request.input {
-        FormatCaps::AudioRaw(caps) => caps.sample_format.fixate(),
-        _ => None,
-    }
-    .unwrap_or(SampleFormat::S16Le)
+    let FormatCaps::AudioRaw(input) = &request.input else {
+        return SampleFormat::S16Le;
+    };
+    target_sample_format(request)
+        .filter(|&target| {
+            input
+                .sample_format
+                .intersect(&CapsValue::Fixed(target))
+                .is_some()
+        })
+        .or_else(|| input.sample_format.fixate())
+        .unwrap_or(SampleFormat::S16Le)
 }
 
 /// The channel count a converted audio link delivers: the downstream end's
@@ -772,6 +785,44 @@ mod tests {
             .into_single()
             .unwrap();
         assert_eq!(s16_samples(&out), [100, 100, -200, -200, 300, 300]);
+    }
+
+    /// A buffer that states no format is read in the sample format the link
+    /// delivers, when the source lists it (#811), as it is with the channel
+    /// count. It was read in the format the source lists first: S16 samples
+    /// from a source declaring F32 or S16 were read as F32, which is noise.
+    #[test]
+    fn an_unstamped_buffer_is_read_in_the_format_the_link_delivers() {
+        let input = AudioFormatCaps {
+            sample_format: CapsValue::List(vec![SampleFormat::F32Le, SampleFormat::S16Le]),
+            ..AudioFormatCaps::any().with_channels(1)
+        };
+        let mut convert = audio_converter(
+            "audioconvert",
+            &audio_request(input.clone(), AudioFormatCaps::s16().with_channels(2)),
+        );
+        let out = convert
+            .transform(audio_buffer(&s16_bytes(&[100, -200, 300, -400]), None))
+            .unwrap()
+            .into_single()
+            .unwrap();
+        assert_eq!(
+            s16_samples(&out),
+            [100, 100, -200, -200, 300, 300, -400, -400]
+        );
+
+        // A format the source does not list is no evidence of what it sends:
+        // its first is still the guess.
+        assert_eq!(
+            audioconvert_input_format(&audio_request(
+                input,
+                AudioFormatCaps {
+                    sample_format: CapsValue::Fixed(SampleFormat::S32Le),
+                    ..AudioFormatCaps::any()
+                },
+            )),
+            SampleFormat::F32Le
+        );
     }
 
     /// The `audioresample` factory tells the element what a buffer that
