@@ -77,7 +77,7 @@ The original "Principle 0" was per-element sandboxed processes (seccomp, namespa
 
 ### stabby plugin ABI (never implemented)
 
-Early drafts chose [stabby](https://github.com/ZettaScaleLabs/stabby) for ABI-stable plugins. The shipped implementation is a hand-rolled `#[repr(C)]` descriptor + `extern "C"` factory functions loaded via libloading, with an ABI version gate (`PARALLAX_ABI_VERSION`) — simpler, no macro-heavy dependency, and sufficient because element trait objects are double-boxed and only cross the boundary opaquely. Cost: plugins must be built with the same toolchain/parallax version (enforced socially, not technically). stabby may be revisited if third-party plugin distribution becomes real.
+Early drafts chose [stabby](https://github.com/ZettaScaleLabs/stabby) for ABI-stable plugins. The shipped implementation is a hand-rolled `#[repr(C)]` descriptor + `extern "C"` factory functions loaded via libloading, with an ABI version gate (`PARALLAX_ABI_VERSION`) — simpler, no macro-heavy dependency, and sufficient because element trait objects are double-boxed and only cross the boundary opaquely. Cost: plugins must be built with the host's toolchain, parallax version, cargo features and resolved dependency features; the gate sees only the ABI version, so the rest is enforced socially, not technically (see [plugins.md](plugins.md#build-discipline)). stabby may be revisited if third-party plugin distribution becomes real.
 
 ### `parallax-launch` CLI
 
