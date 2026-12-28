@@ -289,8 +289,8 @@ pub struct StreamOptions {
     /// The audio rendition to play, by its `NAME`: one chosen from the
     /// menu, or the one playing when the stream is opened again.
     pub audio: Option<String>,
-    /// The languages the viewer would rather hear, best first:
-    /// `--audio-lang`, else the system's ([`system_languages`]).
+    /// The languages the viewer understands, best first: `--audio-lang`,
+    /// else the remembered ones, else the system's ([`system_languages`]).
     pub languages: Vec<String>,
     /// Whose session a service is asked as (#506): a browser's, or a
     /// `cookies.txt`'s. `None` asks as nobody.
@@ -304,9 +304,11 @@ impl StreamOptions {
     /// Which audio rendition to ask for. `original` is the language the
     /// stream was made in, when its service says (YouTube does; its
     /// playlist marks no rendition default when a video has dubbed sound,
-    /// and lists the original last): it comes after the viewer's own
-    /// languages, so that a video with no dub in any of them plays as it
-    /// was made rather than in whatever dub is listed first.
+    /// and lists the original last). A video made in a language the viewer
+    /// understands plays as it was made, whichever of theirs that is
+    /// (#929); any other plays dubbed in the first of theirs it offers,
+    /// and with no such dub as it was made, rather than in whatever dub is
+    /// listed first.
     fn audio_select(&self, original: Option<&str>) -> AudioSelect {
         if self.no_audio {
             return AudioSelect::Off;
@@ -315,7 +317,11 @@ impl StreamOptions {
             return AudioSelect::Named(name.clone());
         }
         let mut languages = self.languages.clone();
-        languages.extend(original.map(str::to_string));
+        if let Some(original) = original {
+            let understood = languages.iter().any(|tag| same_language(tag, original));
+            let at = if understood { 0 } else { languages.len() };
+            languages.insert(at, original.to_string());
+        }
         if languages.is_empty() {
             AudioSelect::Auto
         } else {
@@ -334,6 +340,51 @@ impl StreamOptions {
             Some(other) => other.parse().unwrap_or_default(),
         }
     }
+}
+
+/// Whether two tags name one language, whatever the region or script: who
+/// understands `en` understands `en-US`.
+fn same_language(a: &str, b: &str) -> bool {
+    let primary = |tag: &str| {
+        tag.split('-')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    primary(a) == primary(b)
+}
+
+/// One language tag, as `HlsSrc` compares them.
+pub(crate) fn language_tag(text: &str) -> Result<String, String> {
+    match text.trim().parse::<AudioSelect>() {
+        Ok(AudioSelect::Languages(tags)) if tags.len() == 1 => Ok(tags[0].clone()),
+        _ => Err(format!(
+            "{text:?} is not a language tag — two or three letters, then any \
+             region or script: fr, pt-BR, zh-Hant"
+        )),
+    }
+}
+
+/// A list of language tags as a person types one — `fr, en` — each kept
+/// once. Nothing typed is no languages.
+pub(crate) fn read_languages(text: &str) -> Result<Vec<String>, String> {
+    let mut languages: Vec<String> = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let tag = language_tag(item)?;
+        if !languages.iter().any(|kept| kept.eq_ignore_ascii_case(&tag)) {
+            languages.push(tag);
+        }
+    }
+    Ok(languages)
+}
+
+/// The first of `lists` that names any language, else the system's.
+pub(crate) fn languages_in_use(lists: [&Vec<String>; 2]) -> Vec<String> {
+    lists
+        .into_iter()
+        .find(|list| !list.is_empty())
+        .cloned()
+        .unwrap_or_else(system_languages)
 }
 
 /// The languages this system's user reads, best first, as language tags
@@ -2667,10 +2718,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// The viewer's languages first, then the one the stream was made in;
-    /// a rendition chosen by name over both; nothing at all without sound.
+    /// The original where the viewer understands it (#929), else the
+    /// viewer's languages and then the original; a rendition chosen by name
+    /// over both; nothing at all without sound.
     #[test]
-    fn the_audio_asked_for_is_the_viewers_then_the_original() {
+    fn the_audio_asked_for_is_the_original_when_it_is_understood() {
         let options = StreamOptions {
             languages: vec!["fr".into(), "de".into()],
             ..Default::default()
@@ -2681,6 +2733,26 @@ pub(crate) mod tests {
             options.audio_select(Some("en-US")),
             languages(&["fr", "de", "en-US"])
         );
+        // German is understood, so a German video is not heard in French.
+        assert_eq!(
+            options.audio_select(Some("de")),
+            languages(&["de", "fr", "de"])
+        );
+        // Whatever the region, on either side.
+        assert_eq!(
+            options.audio_select(Some("de-AT")),
+            languages(&["de-AT", "fr", "de"])
+        );
+        let british = StreamOptions {
+            languages: vec!["fr".into(), "en-GB".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            british.audio_select(Some("en-US")),
+            languages(&["en-US", "fr", "en-GB"])
+        );
+        // `fil` is not `fi`.
+        assert!(!same_language("fi", "fil"));
         assert_eq!(options.audio_select(None), languages(&["fr", "de"]));
         assert_eq!(
             StreamOptions::default().audio_select(Some("ja")),
@@ -2703,6 +2775,18 @@ pub(crate) mod tests {
             ..chosen
         };
         assert_eq!(quiet.audio_select(Some("en")), AudioSelect::Off);
+    }
+
+    /// A list of languages, as a person types it.
+    #[test]
+    fn a_typed_list_of_languages_is_read() {
+        assert_eq!(read_languages(" fr, en ,FR,").unwrap(), ["fr", "en"]);
+        assert!(read_languages("  ").unwrap().is_empty());
+        let why = read_languages("fr, english").unwrap_err();
+        assert!(why.contains("\"english\""), "{why}");
+        // A word `AudioSelect` reads otherwise is no language.
+        assert!(read_languages("fr, auto").is_err());
+        assert!(read_languages("off").is_err());
     }
 
     /// What the system says its user reads, as gettext reads it.

@@ -105,9 +105,11 @@ so rather than offering controls that do nothing:
   rebuild stays in the viewing session the stream was opened in, so on
   twitch.tv a quality change does not bring the opening advertisement back;
 - a stream whose sound comes in several languages — a YouTube video with
-  dubbed tracks — plays in yours: the first of `--audio-lang` (or, without
-  it, of the system's languages, `LANGUAGE` then `LANG`) that it offers,
-  else the language it was made in. The ⚙ menu lists its **languages** and
+  dubbed tracks — plays as it was made when you understand that language,
+  else dubbed in the first of yours it offers, else as it was made. Yours
+  are the ones set under **☰ → Languages I Understand…** (`fr, en`, best
+  first), or `--audio-lang` for one run (until you set some in it); without
+  either, the system's (`LANGUAGE` then `LANG`). The ⚙ menu lists its **languages** and
   `a` goes round them; a choice is that stream's, and stays across a
   quality change;
 - a stream that **runs dry** — YouTube serves each request at a fraction of
@@ -161,8 +163,8 @@ open):
   with mute and level) and ⚙ (playback speed, audio language, subtitles and
   their size, audio output); a full-width seek bar; elapsed time on the left
   and the length on the right — click it for the time remaining.
-- **☰** — open, queue, snapshot, show in files, statistics, keyboard
-  shortcuts, about, quit.
+- **☰** — open, queue, snapshot, show in files, accounts, the languages you
+  understand, statistics, keyboard shortcuts, about, quit.
 
 Every button names itself, and its key, on hover. A click on the picture
 pauses once it is clear it was not half of a double-click — so the pause
@@ -301,7 +303,7 @@ therefore the video, at wall rate.
 | `--exit-after N` | quit after N seconds, printing the summary |
 | `--new-window` | a separate player, rather than handing the files to the running one (☰ → New Window does this) |
 | `--quality NAME` | for a network stream: `best` (default), `lowest`, a height (`720`), or a variant's name (`720p60`) |
-| `--audio-lang LANG[,LANG…]` | for a stream with sound in several languages (a dubbed YouTube video): the ones to prefer, best first — `fr`, `pt-BR,en`. Default: the system's; when none is offered, the original |
+| `--audio-lang LANG[,LANG…]` | for a stream with sound in several languages (a dubbed YouTube video): the ones you understand, best first — `fr`, `pt-BR,en`. The original plays if it is in one of them, else the first dub in them, else the original. Default: the ones set in the player, else the system's |
 | `--low-latency` | for a live stream: play segments as they are made — on twitch.tv a few seconds behind the broadcast instead of seven. The stream is held a second before it starts, as a reserve against a hesitant network |
 | `--resolve URL` | print the HLS playlist a twitch.tv or YouTube address resolves to, and exit |
 

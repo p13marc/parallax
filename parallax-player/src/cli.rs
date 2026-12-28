@@ -117,16 +117,17 @@ pub(super) struct Args {
     pub(super) quality: Option<String>,
 
     /// For a network stream whose sound comes in several languages — a
-    /// YouTube video with dubbed tracks — the languages to prefer, best
-    /// first: `fr`, or `pt-BR,en`. Default: the system's (`LANGUAGE`, then
-    /// `LC_ALL`, `LC_MESSAGES`, `LANG`). When the stream offers none of
-    /// them, it plays in the language it was made in, where the service
-    /// says which that is.
+    /// YouTube video with dubbed tracks — the languages you understand,
+    /// best first: `fr`, or `pt-BR,en`. A video made in one of them plays
+    /// as it was made; another plays dubbed in the first of them it
+    /// offers, else as it was made. Default: the ones set under ☰ →
+    /// Languages I Understand, else the system's (`LANGUAGE`, then
+    /// `LC_ALL`, `LC_MESSAGES`, `LANG`).
     #[arg(
         long,
         value_name = "LANG[,LANG…]",
         value_delimiter = ',',
-        value_parser = language_tag
+        value_parser = stream::language_tag
     )]
     pub(super) audio_lang: Vec<String>,
 
@@ -211,7 +212,8 @@ impl Args {
 
     /// What to ask of a stream: the command line's choices, and the
     /// sign-ins `saved` remembers — the browser when the command line gives
-    /// none, and whether Twitch is signed in to.
+    /// none, and whether Twitch is signed in to — and the languages, the
+    /// same way.
     pub(super) fn stream_options(&self, saved: &settings::Settings) -> stream::StreamOptions {
         stream::StreamOptions {
             quality: self.quality.clone(),
@@ -219,26 +221,10 @@ impl Args {
             session: None,
             no_audio: self.no_audio,
             audio: None,
-            languages: if self.audio_lang.is_empty() {
-                stream::system_languages()
-            } else {
-                self.audio_lang.clone()
-            },
+            languages: stream::languages_in_use([&self.audio_lang, &saved.languages]),
             sign_in: self.sign_in().or_else(|| saved.sign_in.clone()),
             twitch: saved.twitch.is_some(),
         }
-    }
-}
-
-/// One `--audio-lang` item: a language tag, as `HlsSrc` compares them.
-fn language_tag(text: &str) -> Result<String, String> {
-    use parallax::elements::streaming::AudioSelect;
-    match text.trim().parse::<AudioSelect>() {
-        Ok(AudioSelect::Languages(tags)) if tags.len() == 1 => Ok(tags[0].clone()),
-        _ => Err(format!(
-            "{text:?} is not a language tag — two or three letters, then any \
-             region or script: fr, pt-BR, zh-Hant"
-        )),
     }
 }
 

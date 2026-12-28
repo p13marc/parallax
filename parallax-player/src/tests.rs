@@ -1148,6 +1148,66 @@ fn an_audio_rendition_belongs_to_the_stream_it_was_chosen_for() {
     assert!(Args::try_parse_from(["parallax-player", "--audio-lang", "french"]).is_err());
 }
 
+/// "Languages I Understand…" (#929): typed once, used from the next
+/// address opened and remembered; the command line's win for their run, until some are typed in it.
+#[test]
+fn the_languages_the_viewer_understands_are_typed_once() {
+    let state = tempfile::tempdir().unwrap();
+    recent::keep_state_in(state.path());
+    let args = |line: &[&str]| {
+        Args::try_parse_from(std::iter::once(&"parallax-player").chain(line)).unwrap()
+    };
+    let mut player = Player::boot(args(&[]), None).0;
+    player.persist = true;
+
+    let _ = player.update(Message::EditLanguages);
+    assert_eq!(player.languages_input.as_deref(), Some(""));
+    // A word is not a code: it says so, and the line stays to be put right.
+    let _ = player.update(Message::LanguagesEdited("fr, english".into()));
+    let _ = player.update(Message::LanguagesSubmitted);
+    assert!(last_notice(&player).contains("english"));
+    assert_eq!(player.languages_input.as_deref(), Some("fr, english"));
+    assert!(player.languages.is_empty());
+
+    let _ = player.update(Message::LanguagesEdited("fr, en".into()));
+    let _ = player.update(Message::LanguagesSubmitted);
+    assert_eq!(player.languages_input, None);
+    assert_eq!(player.stream.languages, ["fr", "en"]);
+    let saved = settings::load();
+    assert_eq!(saved.languages, ["fr", "en"]);
+    assert_eq!(args(&[]).stream_options(&saved).languages, ["fr", "en"]);
+    assert_eq!(
+        args(&["--audio-lang", "de"])
+            .stream_options(&saved)
+            .languages,
+        ["de"]
+    );
+
+    // It opens on what is set, Escape changes nothing, and emptied it goes
+    // back to the system's.
+    let _ = player.update(Message::EditLanguages);
+    assert_eq!(player.languages_input.as_deref(), Some("fr, en"));
+    let _ = player.update(Message::LanguagesEdited("de".into()));
+    let _ = player.update(Message::Escape);
+    assert_eq!(player.languages_input, None);
+    assert_eq!(player.languages, ["fr", "en"]);
+    let _ = player.update(Message::EditLanguages);
+    let _ = player.update(Message::LanguagesEdited(String::new()));
+    let _ = player.update(Message::LanguagesSubmitted);
+    assert_eq!(player.stream.languages, stream::system_languages());
+    assert!(settings::load().languages.is_empty());
+
+    // Typed over the command line's, they are in use at once; cleared, the
+    // command line's are again.
+    let mut player = Player::boot(args(&["--audio-lang", "de"]), None).0;
+    for (typed, used) in [("fr", "fr"), ("", "de")] {
+        let _ = player.update(Message::EditLanguages);
+        let _ = player.update(Message::LanguagesEdited(typed.into()));
+        let _ = player.update(Message::LanguagesSubmitted);
+        assert_eq!(player.stream.languages, [used]);
+    }
+}
+
 /// "Open Location…" takes an address, and while it is being typed the
 /// key map is off: it is made of letters, and so is an address.
 #[test]
@@ -2276,6 +2336,7 @@ fn remembered_settings_apply_and_the_command_line_wins() {
         window: Some((900.0, 600.0)),
         sign_in: signin::SignIn::browser("firefox").ok(),
         twitch: Some("Somebody".into()),
+        languages: vec!["fr".into(), "en".into()],
     };
     let args = Args::try_parse_from(["parallax-player"]).unwrap();
     let (player, _) = Player::boot(args, Some(saved.clone()));
@@ -2680,7 +2741,7 @@ fn the_keyboard_walks_the_main_menu() {
     // Nothing is playing: "Take Snapshot" and "Show in Files" are greyed
     // and are not rows.
     let rows = ui::menu_actions(&player, Menu::Main);
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 10);
     assert!(
         rows.iter().all(|row| !matches!(
             row,
@@ -2693,11 +2754,11 @@ fn the_keyboard_walks_the_main_menu() {
     let _ = player.handle(Message::MenuMove(1));
     assert_eq!(player.menu_row(), Some(0));
     let _ = player.handle(Message::MenuMove(-1));
-    assert_eq!(player.menu_row(), Some(8));
+    assert_eq!(player.menu_row(), Some(9));
     let _ = player.handle(Message::MenuMove(1));
     assert_eq!(player.menu_row(), Some(0));
     let _ = player.handle(Message::MenuEdge(Edge::End));
-    assert_eq!(player.menu_row(), Some(8));
+    assert_eq!(player.menu_row(), Some(9));
     let _ = player.handle(Message::MenuEdge(Edge::Start));
     assert_eq!(player.menu_row(), Some(0));
 

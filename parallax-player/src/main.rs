@@ -195,7 +195,7 @@ struct Request {
     /// For a network stream, the audio rendition to play, by name: the
     /// entry's own choice, if it has one.
     audio: Option<String>,
-    /// The languages to prefer among a stream's audio renditions.
+    /// The languages the viewer understands, best first.
     languages: Vec<String>,
     /// Whose session the service is asked as (#506).
     sign_in: Option<signin::SignIn>,
@@ -647,6 +647,12 @@ enum Message {
     LocationEdited(String),
     /// Enter, in the address line.
     LocationSubmitted,
+    /// ☰ → Languages I Understand… (#929).
+    EditLanguages,
+    /// A keystroke in it.
+    LanguagesEdited(String),
+    /// Enter in it.
+    LanguagesSubmitted,
     /// Play/pause.
     TogglePause,
     /// Seek by a number of seconds, relative to where the transport is headed.
@@ -858,6 +864,16 @@ struct Player {
     twitch: Option<String>,
     /// The address being typed into "Open Location…", while it is open.
     location_input: Option<String>,
+    /// What is being typed into "Languages I Understand…", while it is up
+    /// (#929).
+    languages_input: Option<String>,
+    /// The languages remembered: what the next run starts from. The ones in
+    /// use are `stream.languages` — the command line's, or the system's
+    /// when these are none.
+    languages: Vec<String>,
+    /// `--audio-lang`: in use until some are typed in the player, and again
+    /// when what was typed is cleared.
+    audio_lang: Vec<String>,
     engine: Option<Engine>,
     /// Where the open chain is. `Engine` exists only in `Stage::Playing`.
     stage: Stage,
@@ -1043,6 +1059,9 @@ impl Player {
             sign_in: saved.sign_in.clone(),
             accounts: accounts::Accounts::default(),
             location_input: None,
+            languages_input: None,
+            languages: saved.languages.clone(),
+            audio_lang: args.audio_lang.clone(),
             engine: None,
             stage: Stage::Idle,
             seq: 0,
@@ -1172,6 +1191,7 @@ impl Player {
             window: self.windowed_size.map(|s| (s.width, s.height)),
             sign_in: self.sign_in.clone(),
             twitch: self.twitch.clone(),
+            languages: self.languages.clone(),
         }
     }
 
@@ -1846,6 +1866,7 @@ impl Player {
             Message::OpenLocation => {
                 self.activity();
                 self.menu = None;
+                self.languages_input = None;
                 self.location_input = match self.location_input {
                     Some(_) => None,
                     None => Some(String::new()),
@@ -1869,6 +1890,45 @@ impl Player {
                     return Task::none();
                 }
                 self.handle(Message::Open(vec![Location::parse(&text)]))
+            }
+            Message::EditLanguages => {
+                self.activity();
+                self.menu = None;
+                self.location_input = None;
+                self.languages_input = match self.languages_input {
+                    Some(_) => None,
+                    None => Some(self.languages.join(", ")),
+                };
+                match self.languages_input {
+                    Some(_) => iced::widget::operation::focus(ui::LANGUAGES_INPUT),
+                    None => Task::none(),
+                }
+            }
+            Message::LanguagesEdited(text) => {
+                if self.languages_input.is_some() {
+                    self.languages_input = Some(text);
+                }
+                Task::none()
+            }
+            Message::LanguagesSubmitted => {
+                let Some(text) = self.languages_input.as_deref() else {
+                    return Task::none();
+                };
+                match stream::read_languages(text) {
+                    Ok(languages) => {
+                        self.languages_input = None;
+                        // What was just typed is what is wanted now, over
+                        // the command line's, as a sign-in chosen in the
+                        // Accounts panel is.
+                        self.stream.languages =
+                            stream::languages_in_use([&languages, &self.audio_lang]);
+                        self.languages = languages;
+                        self.remember_settings(true);
+                    }
+                    // The line stays up, to be put right.
+                    Err(why) => self.note(Level::Warning, why),
+                }
+                Task::none()
             }
             Message::SelectTrack(kind, id) => {
                 self.activity();
@@ -2210,7 +2270,7 @@ impl Player {
                 self.activity();
                 // The nearest thing first: an open menu, then the shortcuts
                 // sheet, then fullscreen — and only then the window itself.
-                if self.location_input.take().is_some() {
+                if self.location_input.take().is_some() || self.languages_input.take().is_some() {
                     return Task::none();
                 }
                 if self.menu.take().is_some() {
@@ -2604,7 +2664,7 @@ impl Player {
             iced::time::every(TICK).map(|_| Message::Tick),
             keyboard::listen()
                 .with((
-                    self.location_input.is_some(),
+                    self.location_input.is_some() || self.languages_input.is_some(),
                     matches!(self.menu, Some(Menu::Options | Menu::Main | Menu::Window)),
                 ))
                 .filter_map(|((typing, in_menu), event)| match event {

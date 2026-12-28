@@ -28,6 +28,9 @@ pub struct Settings {
     /// Signed in to Twitch, as this name (#507). The session is in the
     /// keyring, never here.
     pub twitch: Option<String>,
+    /// The languages the viewer understands, best first, as language tags
+    /// (#929). Empty when they never said: the system's are taken then.
+    pub languages: Vec<String>,
 }
 
 impl Default for Settings {
@@ -41,6 +44,7 @@ impl Default for Settings {
             window: None,
             sign_in: None,
             twitch: None,
+            languages: Vec::new(),
         }
     }
 }
@@ -103,6 +107,13 @@ impl Settings {
                 }
                 "sign_in" => settings.sign_in = SignIn::parse(value),
                 "twitch" => settings.twitch = one_line(value),
+                "languages" => {
+                    // What is no language tag costs itself, not the rest.
+                    settings.languages = value
+                        .split(',')
+                        .filter_map(|tag| crate::stream::language_tag(tag).ok())
+                        .collect();
+                }
                 _ => {}
             }
         }
@@ -131,6 +142,9 @@ impl Settings {
         }
         if let Some(name) = self.twitch.as_deref().and_then(one_line) {
             text.push_str(&format!("twitch={name}\n"));
+        }
+        if !self.languages.is_empty() {
+            text.push_str(&format!("languages={}\n", self.languages.join(",")));
         }
         text
     }
@@ -166,6 +180,7 @@ impl Settings {
             window: pick(self.window, &now.window, &was.window),
             sign_in: pick(self.sign_in, &now.sign_in, &was.sign_in),
             twitch: pick(self.twitch, &now.twitch, &was.twitch),
+            languages: pick(self.languages, &now.languages, &was.languages),
         }
     }
 }
@@ -207,6 +222,7 @@ mod tests {
             window: Some((1280.0, 720.0)),
             sign_in: SignIn::browser("firefox:/home/me/.config/mozilla/firefox").ok(),
             twitch: Some("Somebody".into()),
+            languages: vec!["fr".into(), "pt-BR".into()],
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
         let settings = Settings {
@@ -243,6 +259,21 @@ mod tests {
         save(&other, &start);
         assert_eq!(load().twitch.as_deref(), Some("Somebody"));
         assert_eq!(load().volume_db, -12.0);
+        // One says which languages it understands (#929); the other, which
+        // never heard of them, saves something else.
+        let speaks = Settings {
+            languages: vec!["fr".into(), "en".into()],
+            ..one.clone()
+        };
+        save(&speaks, &one);
+        let louder = Settings {
+            volume_db: -6.0,
+            ..other.clone()
+        };
+        save(&louder, &other);
+        assert_eq!(load().languages, ["fr", "en"]);
+        save(&one, &speaks);
+        save(&other, &louder);
         let signed_out = Settings {
             sign_in: None,
             ..other.clone()
@@ -271,6 +302,8 @@ mod tests {
         assert_eq!(parsed.subtitle_size, 64.0, "clamped, like the control");
         let parsed = Settings::parse("sign_in=browser:netscape\n");
         assert_eq!(parsed.sign_in, None, "a browser yt-dlp does not read");
+        let parsed = Settings::parse("languages=fr,english,en\n");
+        assert_eq!(parsed.languages, ["fr", "en"], "only the tags");
         assert_eq!(Settings::parse(""), Settings::default());
     }
 }

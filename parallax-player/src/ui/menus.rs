@@ -528,6 +528,12 @@ fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
             ),
             separator(),
             item(rows, "Accounts…", "", Some(Message::ToggleAccounts)),
+            item(
+                rows,
+                "Languages I Understand…",
+                "",
+                Some(Message::EditLanguages)
+            ),
             item(rows, "Statistics", "I", Some(Message::ToggleStats)),
             item(
                 rows,

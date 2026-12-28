@@ -598,6 +598,38 @@ pub fn location(typed: &str) -> Element<'_, Message> {
     center(panel).into()
 }
 
+/// "Languages I Understand…": one line of language tags, best first (#929).
+///
+/// Enter keeps them and Escape puts the line away; the key map is off while
+/// it is up, as it is for [`location`].
+pub fn languages(typed: &str) -> Element<'_, Message> {
+    let field = text_input("for example: fr, en", typed)
+        .id(super::LANGUAGES_INPUT)
+        .on_input(Message::LanguagesEdited)
+        .on_submit(Message::LanguagesSubmitted)
+        .padding(10)
+        .size(15);
+    let panel = container(
+        column![
+            text("Languages I Understand").size(14).font(BOLD),
+            field,
+            text(
+                "Language codes, best first. A video made in one of them plays its original \
+                 sound; any other plays dubbed in the first of them it offers. Leave it empty \
+                 for the system's. Used from the next video opened."
+            )
+            .size(13)
+            .color(style::white(0.7)),
+        ]
+        .spacing(10)
+        .width(Length::Fixed(520.0)),
+    )
+    .padding(18)
+    // Opaque: there is text to read, over the welcome screen's own.
+    .style(style::popover);
+    center(panel).into()
+}
+
 /// "Drop Video to Play", while a file is dragged over the window.
 ///
 /// Raised by winit's hover events on X11 and by `dnd.rs` on Wayland — only
