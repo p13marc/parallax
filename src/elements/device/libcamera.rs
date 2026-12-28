@@ -773,10 +773,11 @@ fn ship(
 }
 
 /// Count a frame dropped because the consumer is behind, and say so on the
-/// first and every 30th.
+/// 1st, 2nd, 4th, 8th…: a source nothing reads drops every frame, and every
+/// 30th was a warning a second.
 fn dropped_for_backpressure(stats: &CaptureStatsHandle, why: &str) {
     let dropped = stats.record_backpressure();
-    if dropped == 1 || dropped.is_multiple_of(30) {
+    if dropped.is_power_of_two() {
         tracing::warn!(
             "libcamera: dropping frame due to backpressure, {why} (total dropped: {dropped})"
         );

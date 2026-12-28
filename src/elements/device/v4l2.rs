@@ -1099,7 +1099,7 @@ impl Source for V4l2Src {
             {
                 let dropped = self.stats.record_backpressure();
                 flow_state.record_drop();
-                if dropped == 1 || dropped.is_multiple_of(30) {
+                if dropped.is_power_of_two() {
                     tracing::warn!(
                         "V4L2: dropping frame due to backpressure (total dropped: {dropped})"
                     );
