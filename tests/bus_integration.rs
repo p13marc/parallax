@@ -596,25 +596,32 @@ async fn the_handle_posts_to_its_own_bus() {
 // `Eos`, and the bus says what was lost and where.
 // ---------------------------------------------------------------------------
 
-/// Passes everything on, and fails its `failing`th flush.
+/// Passes everything on, and fails the flushes `failing` names, counted
+/// from 1.
 struct FailsItsFlush {
     pads: Vec<(PadId, Caps)>,
-    failing: u32,
+    failing: &'static [u32],
+    /// Fail as an element that found no free output slot does.
+    no_slot: bool,
     flushes: u32,
 }
 
 impl FailsItsFlush {
-    fn new(failing: u32) -> Self {
+    fn new(failing: &'static [u32]) -> Self {
         Self {
             pads: vec![(PadId(0), Caps::any())],
             failing,
+            no_slot: false,
             flushes: 0,
         }
     }
 
     fn flush_once(&mut self) -> Result<()> {
         self.flushes += 1;
-        if self.flushes == self.failing {
+        if self.failing.contains(&self.flushes) {
+            if self.no_slot {
+                return Err(Error::PoolExhausted);
+            }
             return Err(Error::Element("the tail is gone".into()));
         }
         Ok(())
@@ -718,28 +725,50 @@ fn assert_one_lost_tail(warnings: &[(String, String)], what: &str) {
 async fn a_transform_that_fails_its_last_flush_is_a_warning() {
     for config in [ExecutorConfig::default(), ExecutorConfig::hybrid()] {
         let mode = format!("{:?}", config.scheduling);
-        let warnings =
-            warnings_of_a_run(config, |p| p.add_transform("held", FailsItsFlush::new(1))).await;
+        let warnings = warnings_of_a_run(config, |p| {
+            p.add_transform("held", FailsItsFlush::new(&[1]))
+        })
+        .await;
         assert_one_lost_tail(&warnings, &mode);
     }
 }
 
-/// The executor asks a muxer for its tail twice; either answer may fail.
+/// The executor asks a muxer for its tail twice; either answer may fail, or
+/// both, and that is one loss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_muxer_that_fails_its_last_flush_is_a_warning() {
-    for failing in [1, 2] {
+    for failing in [&[1][..], &[2], &[1, 2]] {
         let warnings = warnings_of_a_run(ExecutorConfig::default(), |p| {
             p.add_muxer("held", FailsItsFlush::new(failing))
         })
         .await;
-        assert_one_lost_tail(&warnings, &format!("flush {failing}"));
+        assert_one_lost_tail(&warnings, &format!("flushes {failing:?}"));
+    }
+}
+
+/// With no free slot for the first answer nothing is lost yet: the second
+/// one brings the tail. Only when that finds none either is it a loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_muxer_that_finds_a_slot_when_asked_again_lost_nothing() {
+    for (failing, lost) in [(&[1][..], 0), (&[1, 2], 1)] {
+        let warnings = warnings_of_a_run(ExecutorConfig::default(), |p| {
+            p.add_muxer(
+                "held",
+                FailsItsFlush {
+                    no_slot: true,
+                    ..FailsItsFlush::new(failing)
+                },
+            )
+        })
+        .await;
+        assert_eq!(warnings.len(), lost, "flushes {failing:?}: {warnings:?}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_demuxer_that_fails_its_last_flush_is_a_warning() {
     let warnings = warnings_of_a_run(ExecutorConfig::default(), |p| {
-        p.add_demuxer("held", FailsItsFlush::new(1))
+        p.add_demuxer("held", FailsItsFlush::new(&[1]))
     })
     .await;
     assert_one_lost_tail(&warnings, "demuxer");

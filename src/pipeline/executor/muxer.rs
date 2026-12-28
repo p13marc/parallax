@@ -294,13 +294,49 @@ pub(super) fn spawn_muxer_task(
                     eos_count += 1;
                     if eos_count >= total {
                         // Flush any remaining data from final processing
-                        match guard(&name, hybrid_process(&mut element, inline_dispatch, None))
-                            .await
-                        {
-                            Ok(Some(out)) => {
+                        let refused =
+                            match guard(&name, hybrid_process(&mut element, inline_dispatch, None))
+                                .await
+                            {
+                                Ok(Some(out)) => {
+                                    let sending = muxed(
+                                        &outputs,
+                                        out,
+                                        in_epoch,
+                                        &mut segment_sent,
+                                        &src_pad,
+                                        &probe_registry,
+                                    );
+                                    send_through!(sending, in_epoch);
+                                    None
+                                }
+                                // No output slot: nothing is lost by that yet,
+                                // the flush below asks again.
+                                Ok(None) | Err(Error::PoolExhausted) => None,
+                                Err(e) => Some(e),
+                            };
+                        // Flush any buffered data before propagating EOS
+                        let flushed = guard(&name, element.flush()).await;
+                        // Said once, though both may have failed: the second
+                        // is most often the first again.
+                        if let Some(e) = refused.as_ref().or(flushed.as_ref().err()) {
+                            lost_tail(&name, &bus, e);
+                        }
+                        if let Ok(output) = flushed {
+                            let buffers = match output {
+                                Output::None => vec![],
+                                Output::Single(b) => vec![b],
+                                Output::Multiple(v) => v,
+                            };
+                            for buffer in buffers {
+                                // From before a flush this muxer
+                                // handled meanwhile (#606).
+                                if own_epoch.load(Ordering::Acquire) > in_epoch {
+                                    break;
+                                }
                                 let sending = muxed(
                                     &outputs,
-                                    out,
+                                    buffer,
                                     in_epoch,
                                     &mut segment_sent,
                                     &src_pad,
@@ -308,35 +344,6 @@ pub(super) fn spawn_muxer_task(
                                 );
                                 send_through!(sending, in_epoch);
                             }
-                            Ok(None) => {}
-                            Err(e) => lost_tail(&name, &bus, &e),
-                        }
-                        // Flush any buffered data before propagating EOS
-                        match guard(&name, element.flush()).await {
-                            Ok(output) => {
-                                let buffers = match output {
-                                    Output::None => vec![],
-                                    Output::Single(b) => vec![b],
-                                    Output::Multiple(v) => v,
-                                };
-                                for buffer in buffers {
-                                    // From before a flush this muxer
-                                    // handled meanwhile (#606).
-                                    if own_epoch.load(Ordering::Acquire) > in_epoch {
-                                        break;
-                                    }
-                                    let sending = muxed(
-                                        &outputs,
-                                        buffer,
-                                        in_epoch,
-                                        &mut segment_sent,
-                                        &src_pad,
-                                        &probe_registry,
-                                    );
-                                    send_through!(sending, in_epoch);
-                                }
-                            }
-                            Err(e) => lost_tail(&name, &bus, &e),
                         }
                         // A muxer does not restart on a flush it handles, so
                         // its end still goes (`superseded` keeps it).
