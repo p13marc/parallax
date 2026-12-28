@@ -64,6 +64,21 @@
     <keyword>iced</keyword>
   </keywords>
   <releases>
+    <release version="0.19.0" date="2026-12-28">
+      <description>
+        <p>Seeking while paused, YouTube subtitles, and chapter titles.</p>
+        <ul>
+          <li>While paused, a seek or a frame step shows its picture at once</li>
+          <li>A dubbed YouTube video plays its original sound when you understand the language: say which under Languages I Understand</li>
+          <li>YouTube subtitles, in the settings menu and on the J key</li>
+          <li>Chapters show their titles, beside the time and over the seek bar</li>
+          <li>The settings menu is a short list of pages, and the bar has a subtitles button</li>
+          <li>Ctrl+V opens an address or a file, and 0 to 9 jump through the film</li>
+          <li>Subtitle files keep their accents, and no longer show their styling tags</li>
+          <li>A film resumes where it was left, not at the next keyframe</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.18.0" date="2026-12-27">
       <description>
         <p>Several windows, and YouTube on more networks.</p>
