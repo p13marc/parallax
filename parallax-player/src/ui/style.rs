@@ -123,25 +123,6 @@ pub fn menu_row(focused: bool) -> impl Fn(&Theme, button::Status) -> button::Sty
     }
 }
 
-/// One choice in a segmented row (the playback speeds).
-pub fn segment(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let fill = match (selected, status) {
-            (true, _) => Some(white(0.20)),
-            (false, button::Status::Hovered) => Some(white(0.08)),
-            (false, button::Status::Pressed) => Some(white(0.14)),
-            _ => None,
-        };
-        button::Style {
-            background: fill.map(Background::Color),
-            text_color: Color::WHITE,
-            border: border::rounded(8),
-            shadow: Shadow::default(),
-            snap: true,
-        }
-    }
-}
-
 /// A secondary button on a panel: a faint fill, so it reads as a button
 /// over whatever the video is doing behind the panel.
 pub fn flat(_: &Theme, status: button::Status) -> button::Style {

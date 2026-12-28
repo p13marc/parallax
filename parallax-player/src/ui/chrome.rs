@@ -16,9 +16,10 @@ use iced::{Alignment, Element, Font, Length, font, mouse};
 
 use parallax::clock::ClockTime;
 
-use super::{icons, keys, menus, style, timecode};
+use super::{icons, keys, menus, options, style, timecode};
+use crate::engine::TrackKind;
 use crate::playlist::Repeat;
-use crate::{Menu, Message, Player, thumbnail};
+use crate::{Menu, Message, Page, Player, thumbnail};
 
 /// The height of the band across the top that drags the window.
 pub const TOP_STRIP: f32 = 56.0;
@@ -31,7 +32,7 @@ const PAD: f32 = 8.0;
 const GAP: f32 = 4.0;
 
 /// The title face: the system sans, bold.
-const BOLD: Font = Font {
+pub(super) const BOLD: Font = Font {
     weight: font::Weight::Bold,
     ..Font::DEFAULT
 };
@@ -249,17 +250,19 @@ pub fn bottom(player: &Player, alpha: f32) -> Element<'_, Message> {
     // Popovers open upwards from the buttons that own them, and growing the
     // bar upwards moves nothing that is already on screen.
     match player.menu {
-        Some(Menu::Options) => {
+        Some(Menu::Options(page)) => {
             bar = bar.push(row![
                 Space::new().width(Length::Fill),
-                menus::options(player)
+                options::options(player, page)
             ]);
         }
         Some(Menu::Volume) => {
+            // Over its own button, which ⚙ and perhaps subtitles follow.
+            let after = if has_subtitles(player) { 2.0 } else { 1.0 };
             bar = bar.push(row![
                 Space::new().width(Length::Fill),
                 menus::volume(player),
-                Space::new().width(Length::Fixed(BUTTON + GAP)),
+                Space::new().width(Length::Fixed(after * (BUTTON + GAP))),
             ]);
         }
         _ => {}
@@ -304,7 +307,16 @@ pub fn bottom(player: &Player, alpha: f32) -> Element<'_, Message> {
         .into()
 }
 
-/// The title, then repeat, volume and options.
+/// Whether the bar has a subtitles button.
+fn has_subtitles(player: &Player) -> bool {
+    let sidecars = |entry: &crate::playlist::Entry| !entry.sidecars.is_empty();
+    player.subtitles_on().is_some()
+        || player.tracks(TrackKind::Subtitle).next().is_some()
+        || !player.captions().is_empty()
+        || player.playlist.current_entry().is_some_and(sidecars)
+}
+
+/// The title, then repeat, volume, subtitles and options.
 fn title_row(player: &Player, alpha: f32) -> Element<'_, Message> {
     let title = container(
         text(player.media_title())
@@ -388,12 +400,29 @@ fn title_row(player: &Player, alpha: f32) -> Element<'_, Message> {
             above,
         ));
     }
+    // Where there are any (#933): on is lit, off is dimmed, as repeat is.
+    if has_subtitles(player) {
+        let on = player.subtitles_on();
+        let label = match &on {
+            Some(on) => format!("Subtitles: {} (J: the next)", player.subtitle_label(on)),
+            None => "Subtitles: off (J)".into(),
+        };
+        let tint = style::white(if on.is_some() { 1.0 } else { 0.55 } * alpha);
+        row = row.push(tip(
+            button(style::icon(&icons::SUBTITLES, ICON, tint))
+                .padding(PAD)
+                .style(style::osd_button(alpha, on.is_some()))
+                .on_press(Message::ToggleSubtitles),
+            label,
+            above,
+        ));
+    }
     row.push(tip(
         icon_button(
             &icons::SETTINGS,
             alpha,
-            player.menu == Some(Menu::Options),
-            Message::OpenMenu(Menu::Options),
+            matches!(player.menu, Some(Menu::Options(_))),
+            Message::OpenMenu(Menu::Options(Page::Root)),
         ),
         "Playback options (Shift+F10)",
         above,

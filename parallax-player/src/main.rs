@@ -64,7 +64,7 @@ use parallax::pipeline::MessageKind;
 use parallax::video::FrameMailbox;
 
 use engine::{Engine, HwDec, Options, Probed, SourceDescription};
-use playlist::Playlist;
+use playlist::{Playlist, Shown};
 use sidecar::Subtitle;
 
 /// How long a press on the picture waits to be sure it is not the first
@@ -118,14 +118,45 @@ const WINDOW_MIN: Size = Size::new(360.0, 202.0);
 pub enum Menu {
     /// Mute and level, from the speaker button.
     Volume,
-    /// Speed, language, subtitles and output, from ⚙.
-    Options,
+    /// Speed, quality, sound, subtitles and output, from ⚙: a page of it.
+    Options(Page),
     /// Open, queue, snapshot, statistics and the rest, from ☰.
     Main,
     /// Minimise, maximise, full screen and close: what a right-click on
     /// the title band opens where the desktop offers no menu of its own
     /// (X11 — #325).
     Window,
+}
+
+/// A page of the ⚙ menu (#933).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// What can be chosen, and what is in force.
+    Root,
+    /// The speeds.
+    Speed,
+    /// A stream's qualities.
+    Quality,
+    /// Its languages, or a file's audio tracks; `all` of them, or the ones
+    /// this viewer is likely to want.
+    Audio { all: bool },
+    /// The subtitles; `all` as for the audio.
+    Subtitles { all: bool },
+    /// Where the sound goes; `all` with each card's layouts.
+    Output { all: bool },
+}
+
+impl Page {
+    /// The page this one was opened from.
+    fn parent(self) -> Option<Self> {
+        match self {
+            Self::Root => None,
+            Self::Audio { all: true } => Some(Self::Audio { all: false }),
+            Self::Subtitles { all: true } => Some(Self::Subtitles { all: false }),
+            Self::Output { all: true } => Some(Self::Output { all: false }),
+            _ => Some(Self::Root),
+        }
+    }
 }
 
 /// The speeds `s` cycles through, in that order; the ⚙ menu shows them
@@ -648,7 +679,7 @@ enum Message {
     LocationEdited(String),
     /// Enter, in the address line.
     LocationSubmitted,
-    /// ☰ → Languages I Understand… (#929).
+    /// ⚙ → Audio, or Subtitles → Languages I Understand… (#929).
     EditLanguages,
     /// A keystroke in it.
     LanguagesEdited(String),
@@ -759,6 +790,14 @@ enum Message {
     MenuEdge(Edge),
     /// Choose the row the keyboard is on.
     MenuActivate,
+    /// → in a menu: open the page behind the keyboard's row, if it has one.
+    MenuInto,
+    /// ← in a menu: back to the page before, if there is one.
+    MenuBack,
+    /// Turn to a page of the ⚙ menu.
+    OpenPage(Page),
+    /// The subtitles button: off, or on again.
+    ToggleSubtitles,
     /// A menu entry was chosen: close the menu, then do this.
     FromMenu(Box<Message>),
     /// The pointer entered or left the bottom bar.
@@ -1459,17 +1498,88 @@ impl Player {
             })
     }
 
+    /// Whether the viewer understands `language`.
+    fn understands(&self, language: &str) -> bool {
+        self.stream
+            .languages
+            .iter()
+            .any(|tag| stream::same_language(tag, language))
+    }
+
+    /// The tracks of `kind` in what is playing.
+    fn tracks(&self, kind: engine::TrackKind) -> impl Iterator<Item = &engine::TrackChoice> {
+        self.source()
+            .into_iter()
+            .flat_map(|source| &source.tracks)
+            .filter(move |track| track.kind == kind)
+    }
+
+    /// The subtitles on screen, if any are chosen.
+    fn subtitles_on(&self) -> Option<Shown> {
+        let entry = self.playlist.current_entry()?;
+        if let Some(own) = &entry.subtitle {
+            return Some(Shown::Own(own.clone()));
+        }
+        // A choice left over from another file is not among this one's.
+        let id = self.options.subtitle_track?;
+        self.tracks(engine::TrackKind::Subtitle)
+            .any(|track| track.id == id)
+            .then_some(Shown::Track(id))
+    }
+
+    /// Every subtitle there is for what is playing, in the order the menu
+    /// lists them: its own tracks, its service's, the files beside it.
+    fn subtitles_offered(&self) -> Vec<Shown> {
+        let tracks = self
+            .tracks(engine::TrackKind::Subtitle)
+            .map(|track| Shown::Track(track.id));
+        let captions = self
+            .captions()
+            .into_iter()
+            .map(|caption| Shown::Own(Subtitle::Caption(caption.id.clone())));
+        let files = self
+            .playlist
+            .current_entry()
+            .into_iter()
+            .flat_map(|entry| &entry.sidecars)
+            .map(|path| Shown::Own(Subtitle::File(path.clone())));
+        tracks.chain(captions).chain(files).collect()
+    }
+
+    /// What to call `shown`.
+    fn subtitle_label(&self, shown: &Shown) -> String {
+        let entry = self.playlist.current_entry();
+        match shown {
+            Shown::Track(id) => self
+                .tracks(engine::TrackKind::Subtitle)
+                .find(|track| track.id == *id)
+                .map(|track| track.label.clone()),
+            Shown::Own(Subtitle::Caption(id)) => entry
+                .and_then(|entry| entry.about.captions.iter().find(|c| c.id == *id))
+                .map(youtube::Caption::label),
+            Shown::Own(Subtitle::File(path)) => Some(sidecar::label(
+                path,
+                entry.and_then(|entry| entry.location.path()),
+            )),
+        }
+        .unwrap_or_else(|| "on".into())
+    }
+
+    /// The message that puts `shown` on screen.
+    fn show_subtitles(shown: Shown) -> Message {
+        match shown {
+            Shown::Track(id) => Message::SelectTrack(engine::TrackKind::Subtitle, id),
+            Shown::Own(Subtitle::Caption(id)) => Message::ShowCaption(id),
+            Shown::Own(Subtitle::File(path)) => Message::ShowSidecar(path),
+        }
+    }
+
     /// The next of the service's subtitles after the one on screen, and off
     /// after the last. Only those in the viewer's languages, where there
     /// are any: a video may have a hundred.
     fn cycle_caption(&mut self) -> Task<Message> {
         let mut offered = self.captions();
-        let theirs = |caption: &&youtube::Caption| {
-            self.stream
-                .languages
-                .iter()
-                .any(|tag| stream::same_language(tag, &caption.language))
-        };
+        let theirs = |caption: &&youtube::Caption| self.understands(&caption.language);
         if offered.iter().any(theirs) {
             offered.retain(theirs);
         }
@@ -2087,6 +2197,12 @@ impl Player {
             }
             Message::TrackOff(kind) => {
                 self.activity();
+                if kind == engine::TrackKind::Subtitle
+                    && let Some(on) = self.subtitles_on()
+                    && let Some(entry) = self.playlist.current_entry_mut()
+                {
+                    entry.last_subtitles = Some(on);
+                }
                 let slot = match kind {
                     engine::TrackKind::Video => &mut self.options.video_track,
                     engine::TrackKind::Audio => &mut self.options.audio_track,
@@ -2353,6 +2469,11 @@ impl Player {
                 if self.location_input.take().is_some() || self.languages_input.take().is_some() {
                     return Task::none();
                 }
+                if let Some(Menu::Options(page)) = self.menu
+                    && page.parent().is_some()
+                {
+                    return self.handle(Message::MenuBack);
+                }
                 if self.menu.take().is_some() {
                     return Task::none();
                 }
@@ -2461,10 +2582,15 @@ impl Player {
             }
             Message::OpenMenu(menu) => {
                 self.activity();
-                if self.menu == Some(menu) {
+                // ⚙ closes its menu from any page of it.
+                let open = match (self.menu, menu) {
+                    (Some(Menu::Options(_)), Menu::Options(_)) => true,
+                    (open, menu) => open == Some(menu),
+                };
+                if open {
                     self.menu = None;
                 } else {
-                    if menu == Menu::Options {
+                    if matches!(menu, Menu::Options(_)) {
                         self.ensure_audio_devices();
                     }
                     self.menu = Some(menu);
@@ -2497,9 +2623,67 @@ impl Player {
                     .zip(self.menu_row())
                     .and_then(|(menu, row)| ui::menu_actions(self, menu).into_iter().nth(row));
                 match chosen {
+                    // The keyboard goes with it, onto what is in force.
+                    Some(Message::OpenPage(page)) => {
+                        self.menu = Some(Menu::Options(page));
+                        self.menu_light(|row| matches!(row, Message::CloseMenu))
+                    }
                     Some(message) => self.handle(message),
                     None => Task::none(),
                 }
+            }
+            Message::MenuInto => {
+                self.activity();
+                let opens = self
+                    .menu
+                    .zip(self.menu_row())
+                    .and_then(|(menu, row)| ui::menu_actions(self, menu).into_iter().nth(row));
+                match opens {
+                    Some(Message::OpenPage(_)) => self.handle(Message::MenuActivate),
+                    _ => Task::none(),
+                }
+            }
+            Message::MenuBack => {
+                self.activity();
+                let Some(Menu::Options(page)) = self.menu else {
+                    return Task::none();
+                };
+                let Some(parent) = page.parent() else {
+                    return Task::none();
+                };
+                // Onto the row it was opened from.
+                self.menu = Some(Menu::Options(parent));
+                self.menu_light(|row| matches!(row, Message::OpenPage(to) if *to == page))
+            }
+            Message::OpenPage(page) => {
+                self.activity();
+                self.menu = Some(Menu::Options(page));
+                self.menu_cursor = None;
+                // Pages share one scrolling list, which would open where the
+                // last one was left.
+                iced::widget::operation::snap_to(
+                    ui::OPTIONS_LIST,
+                    iced::widget::scrollable::RelativeOffset::START,
+                )
+            }
+            Message::ToggleSubtitles => {
+                self.activity();
+                if self.subtitles_on().is_some() {
+                    self.flash("Subtitles: off");
+                    return self.handle(Message::TrackOff(engine::TrackKind::Subtitle));
+                }
+                let mut offered = self.subtitles_offered();
+                let last = self
+                    .playlist
+                    .current_entry()
+                    .and_then(|entry| entry.last_subtitles.as_ref())
+                    .and_then(|last| offered.iter().position(|shown| shown == last));
+                if offered.is_empty() {
+                    return Task::none();
+                }
+                let shown = offered.swap_remove(last.unwrap_or(0));
+                self.flash(format!("Subtitles: {}", self.subtitle_label(&shown)));
+                self.handle(Self::show_subtitles(shown))
             }
             Message::CloseMenu => {
                 self.activity();
@@ -2708,6 +2892,15 @@ impl Player {
         (Some(of) == self.menu).then_some(row)
     }
 
+    /// Put the keyboard on the first row `wanted` picks out, else on the
+    /// first there is.
+    fn menu_light(&mut self, wanted: impl Fn(&Message) -> bool) -> Task<Message> {
+        let row = self
+            .menu
+            .and_then(|menu| ui::menu_actions(self, menu).iter().position(wanted));
+        self.menu_go(|_| row.unwrap_or(0))
+    }
+
     /// Put the keyboard on the row `pick` chooses out of the open menu's
     /// rows, and bring that row into view.
     fn menu_go(&mut self, pick: impl FnOnce(usize) -> usize) -> Task<Message> {
@@ -2720,7 +2913,7 @@ impl Player {
         }
         let row = pick(rows).min(rows - 1);
         self.menu_cursor = Some((menu, row));
-        if menu != Menu::Options {
+        if !matches!(menu, Menu::Options(_)) {
             return Task::none();
         }
         // The ⚙ list scrolls. Rows are near enough one height that the
@@ -2745,7 +2938,10 @@ impl Player {
             keyboard::listen()
                 .with((
                     self.location_input.is_some() || self.languages_input.is_some(),
-                    matches!(self.menu, Some(Menu::Options | Menu::Main | Menu::Window)),
+                    matches!(
+                        self.menu,
+                        Some(Menu::Options(_) | Menu::Main | Menu::Window)
+                    ),
                 ))
                 .filter_map(|((typing, in_menu), event)| match event {
                     keyboard::Event::KeyPressed { key, .. } if typing => {

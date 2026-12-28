@@ -70,7 +70,7 @@ pub(super) fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> 
     match key {
         // Each chord exactly: Ctrl+Shift+← is not Shift+←.
         Key::Named(Named::F10) if modifiers == Modifiers::SHIFT => {
-            Some(Message::OpenMenu(Menu::Options))
+            Some(Message::OpenMenu(Menu::Options(Page::Root)))
         }
         Key::Named(Named::ArrowLeft) if modifiers == Modifiers::SHIFT => {
             Some(Message::SeekFine(-1))
@@ -108,9 +108,10 @@ pub(super) fn shortcut_in_menu(key: &Key, modifiers: Modifiers) -> Option<Messag
             Key::Named(Named::Home) => return Some(Message::MenuEdge(Edge::Start)),
             Key::Named(Named::End) => return Some(Message::MenuEdge(Edge::End)),
             Key::Named(Named::Enter) => return Some(Message::MenuActivate),
-            // Seeking from under a menu would be a surprise; the menu has
-            // no use for sideways.
-            Key::Named(Named::ArrowLeft | Named::ArrowRight) => return None,
+            // Into a page of the ⚙ menu and out of it (#933). Never a seek:
+            // from under a menu that would be a surprise.
+            Key::Named(Named::ArrowRight) => return Some(Message::MenuInto),
+            Key::Named(Named::ArrowLeft) => return Some(Message::MenuBack),
             _ => {}
         }
     }

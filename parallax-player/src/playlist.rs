@@ -42,6 +42,16 @@ impl Repeat {
     }
 }
 
+/// Subtitles on screen: a track of the file's own, or an
+/// [`Entry::subtitle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    /// A container's track, by its id.
+    Track(u64),
+    /// A file beside it, or its service's.
+    Own(Subtitle),
+}
+
 /// One file in the list.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -60,6 +70,9 @@ pub struct Entry {
     /// The one on screen, if any: one of those, or one of the service's own
     /// (`about.captions`, #930).
     pub subtitle: Option<Subtitle>,
+    /// The ones that were on when they were last turned off: what the bar's
+    /// button turns on again (#933).
+    pub last_subtitles: Option<Shown>,
     /// The quality chosen for it from the menu, when it is a network
     /// stream and one was chosen. It belongs to the entry: `720p60` is one
     /// channel's name for one of its variants, and means nothing — or
@@ -84,6 +97,7 @@ impl Entry {
             failed: false,
             sidecars: Vec::new(),
             subtitle: None,
+            last_subtitles: None,
             quality: None,
             audio: None,
             about: crate::engine::About::default(),

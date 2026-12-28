@@ -130,7 +130,7 @@ fn the_track_keys_go_round_sound_and_through_subtitles_to_off() {
 fn shift_f10_opens_the_options_and_plain_f10_does_not() {
     assert!(matches!(
         shortcut_with(&Key::Named(Named::F10), Modifiers::SHIFT),
-        Some(Message::OpenMenu(Menu::Options))
+        Some(Message::OpenMenu(Menu::Options(Page::Root)))
     ));
     assert!(shortcut_with(&Key::Named(Named::F10), Modifiers::empty()).is_none());
     assert!(matches!(
@@ -2144,7 +2144,8 @@ async fn a_services_subtitles_are_shown_once_chosen() {
 
     // Nothing is on until it is chosen.
     assert_eq!(shown(&player), None);
-    let rows: Vec<String> = ui::menu_actions(&player, Menu::Options)
+    let page = Menu::Options(Page::Subtitles { all: false });
+    let rows: Vec<String> = ui::menu_actions(&player, page)
         .into_iter()
         .filter_map(|row| match row {
             Message::FromMenu(inner) => match *inner {
@@ -2828,7 +2829,7 @@ fn the_keyboard_walks_the_main_menu() {
     // Nothing is playing: "Take Snapshot" and "Show in Files" are greyed
     // and are not rows.
     let rows = ui::menu_actions(&player, Menu::Main);
-    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.len(), 9);
     assert!(
         rows.iter().all(|row| !matches!(
             row,
@@ -2841,11 +2842,11 @@ fn the_keyboard_walks_the_main_menu() {
     let _ = player.handle(Message::MenuMove(1));
     assert_eq!(player.menu_row(), Some(0));
     let _ = player.handle(Message::MenuMove(-1));
-    assert_eq!(player.menu_row(), Some(9));
+    assert_eq!(player.menu_row(), Some(8));
     let _ = player.handle(Message::MenuMove(1));
     assert_eq!(player.menu_row(), Some(0));
     let _ = player.handle(Message::MenuEdge(Edge::End));
-    assert_eq!(player.menu_row(), Some(9));
+    assert_eq!(player.menu_row(), Some(8));
     let _ = player.handle(Message::MenuEdge(Edge::Start));
     assert_eq!(player.menu_row(), Some(0));
 
@@ -2878,9 +2879,9 @@ fn a_cursor_does_not_outlive_its_menu() {
     assert!(!player.show_shortcuts && !player.show_about);
 
     // Another menu, or the same one again, starts with no row lit.
-    let _ = player.handle(Message::OpenMenu(Menu::Options));
+    let _ = player.handle(Message::OpenMenu(Menu::Options(Page::Root)));
     assert_eq!(player.menu_row(), None);
-    let _ = player.handle(Message::OpenMenu(Menu::Options));
+    let _ = player.handle(Message::OpenMenu(Menu::Options(Page::Root)));
     let _ = player.handle(Message::OpenMenu(Menu::Main));
     assert_eq!(player.menu_row(), None);
 
@@ -2891,24 +2892,30 @@ fn a_cursor_does_not_outlive_its_menu() {
     assert_eq!(player.menu_row(), None);
 }
 
-/// With nothing playing the ⚙ menu still has its speeds — which are not
-/// rows — and walking it must not divide by its row count.
+/// With nothing playing the ⚙ menu is down to the speed and the languages
+/// the next video opens in, and walking a menu with no rows at all must not
+/// divide by their count.
 #[test]
-fn the_options_menu_with_no_rows_takes_the_keys_quietly() {
+fn a_menu_with_little_in_it_takes_the_keys_quietly() {
     let mut player = idle_player();
-    let _ = player.handle(Message::OpenMenu(Menu::Options));
-    let rows = ui::menu_actions(&player, Menu::Options).len();
-    assert_eq!(
-        rows, 0,
-        "with nothing open the ⚙ menu has nothing to choose"
+    let rows = ui::menu_actions(&player, Menu::Options(Page::Root));
+    assert!(
+        matches!(
+            &rows[..],
+            [Message::OpenPage(Page::Speed), Message::FromMenu(languages)]
+                if matches!(**languages, Message::EditLanguages)
+        ),
+        "{rows:?}"
     );
+    let _ = player.handle(Message::OpenMenu(Menu::Volume));
     let _ = player.handle(Message::MenuMove(1));
-    let _ = player.handle(Message::MenuMove(-1));
     let _ = player.handle(Message::MenuEdge(Edge::End));
     assert_eq!(player.menu_row(), None);
     // Enter with nothing lit chooses nothing, and closes nothing.
     let _ = player.handle(Message::MenuActivate);
-    assert_eq!(player.menu, Some(Menu::Options));
+    let _ = player.handle(Message::MenuInto);
+    let _ = player.handle(Message::MenuBack);
+    assert_eq!(player.menu, Some(Menu::Volume));
 }
 
 #[test]
@@ -2930,8 +2937,15 @@ fn in_a_menu_the_arrows_are_the_menus() {
         shortcut_in_menu(&Key::Named(Named::Home), none),
         Some(Message::MenuEdge(Edge::Start))
     ));
-    // No seeking from under a menu.
-    assert!(shortcut_in_menu(&Key::Named(Named::ArrowRight), none).is_none());
+    // Into a page and out of it; no seeking from under a menu.
+    assert!(matches!(
+        shortcut_in_menu(&Key::Named(Named::ArrowRight), none),
+        Some(Message::MenuInto)
+    ));
+    assert!(matches!(
+        shortcut_in_menu(&Key::Named(Named::ArrowLeft), none),
+        Some(Message::MenuBack)
+    ));
     // Everything else keeps its meaning — Esc closes, `s` changes speed —
     // and Shift+→ is still the fine seek, which is not a bare arrow.
     assert!(matches!(
@@ -2948,28 +2962,263 @@ fn in_a_menu_the_arrows_are_the_menus() {
     ));
 }
 
-/// With something playing the ⚙ menu has rows — at the least "Off" and
-/// "Load from File…" under Subtitles — and Enter on the choice already in
-/// force closes the menu, as a click on it does.
+/// The ⚙ menu by keyboard (#933): a row for each thing there is a choice
+/// of; Enter or → into its page, onto what is in force; ← and Esc back,
+/// onto the row it was opened from; Enter on what is in force closes the
+/// menu, as a click on it does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_keyboard_walks_the_options_menu_of_a_stream() {
-    let (mut player, _site) = live_player().await;
-    let _ = player.handle(Message::OpenMenu(Menu::Options));
-    let rows = ui::menu_actions(&player, Menu::Options);
-    assert!(rows.len() >= 2, "{rows:?}");
-    assert!(matches!(rows.last(), Some(Message::LoadSubtitles)));
+async fn the_keyboard_walks_the_options_menu_in_pages() {
+    let mut player = playing_file();
+    player.audio_devices.clear();
+    let _ = player.handle(Message::OpenMenu(Menu::Options(Page::Root)));
+    player.audio_devices.clear(); // this machine's own are not the test's
+    let subtitles = Page::Subtitles { all: false };
+    let rows = ui::menu_actions(&player, Menu::Options(Page::Root));
+    // One quality, one audio track, no outputs: no rows for those.
+    assert!(
+        matches!(
+            rows[..],
+            [Message::OpenPage(Page::Speed), Message::OpenPage(page)] if page == subtitles
+        ),
+        "{rows:?}"
+    );
 
-    let off = rows
-        .iter()
-        .position(|row| matches!(row, Message::CloseMenu))
-        .expect("no subtitles are showing, so Off is the choice in force");
-    let _ = player.handle(Message::MenuEdge(Edge::Start));
-    for _ in 0..off {
-        let _ = player.handle(Message::MenuMove(1));
-    }
-    assert_eq!(player.menu_row(), Some(off));
+    // Nothing is lit until a key is pressed, and → then does nothing.
+    let _ = player.handle(Message::MenuInto);
+    assert_eq!(player.menu, Some(Menu::Options(Page::Root)));
+
+    // Into the speeds, onto 1.0×; ← back onto the row it came from.
+    let _ = player.handle(Message::MenuMove(1));
+    let _ = player.handle(Message::MenuInto);
+    assert_eq!(player.menu, Some(Menu::Options(Page::Speed)));
+    let speeds = ui::menu_actions(&player, Menu::Options(Page::Speed));
+    let lit = &speeds[player.menu_row().expect("a row is lit")];
+    assert!(matches!(lit, Message::CloseMenu), "{lit:?}");
+    let _ = player.handle(Message::MenuBack);
+    assert_eq!(player.menu, Some(Menu::Options(Page::Root)));
+    assert_eq!(player.menu_row(), Some(0));
+    // There is nothing before the first page.
+    let _ = player.handle(Message::MenuBack);
+    assert_eq!(player.menu, Some(Menu::Options(Page::Root)));
+
+    // Into the subtitles with Enter: off is in force. Esc goes back a page
+    // and then closes.
+    let _ = player.handle(Message::MenuMove(1));
     let _ = player.handle(Message::MenuActivate);
+    assert_eq!(player.menu, Some(Menu::Options(subtitles)));
+    assert_eq!(player.menu_row(), Some(0));
+    let _ = player.handle(Message::Escape);
+    assert_eq!(player.menu, Some(Menu::Options(Page::Root)));
+    assert_eq!(player.menu_row(), Some(1));
+    let _ = player.handle(Message::MenuActivate);
+    let _ = player.handle(Message::MenuActivate);
+    assert_eq!(player.menu, None, "Off is in force already");
+
+    // A page opened with the pointer lights no row, and ⚙ closes the menu
+    // from it.
+    let _ = player.handle(Message::OpenMenu(Menu::Options(Page::Root)));
+    let _ = player.handle(Message::OpenPage(Page::Speed));
+    assert_eq!(player.menu_row(), None);
+    let _ = player.handle(Message::OpenMenu(Menu::Options(Page::Root)));
     assert_eq!(player.menu, None);
+
+    // A choice on a page closes the menu.
+    let _ = player.handle(Message::OpenMenu(Menu::Options(Page::Speed)));
+    let _ = player.handle(Message::MenuEdge(Edge::End));
+    let _ = player.handle(Message::MenuActivate);
+    assert_eq!(player.speed, 2.0);
+    assert_eq!(player.menu, None);
+}
+
+/// The first page of a dubbed video with subtitles and two qualities, as
+/// YouTube serves one: a row for each, and the Audio page opens on the
+/// original, the viewer's language and the one playing (#933).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dubbed_stream_has_a_page_for_each_choice() {
+    use stream::fixture;
+    let segments = fixture::segments(2).await;
+    let site = fixture::site(&segments);
+    {
+        let mut files = site.lock().unwrap();
+        let mut master = String::from("#EXTM3U\n");
+        for tag in ["ar", "de", "es", "fr", "hi", "ja", "en-US"] {
+            master += &format!(
+                "#EXT-X-MEDIA:URI=\"audio.m3u8\",TYPE=AUDIO,GROUP-ID=\"a\",\
+                 LANGUAGE=\"{tag}\",NAME=\"{tag}\",DEFAULT=NO,AUTOSELECT=YES\n"
+            );
+        }
+        for (rate, size) in [(900_000, "160x120"), (400_000, "80x60")] {
+            master += &format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={rate},RESOLUTION={size},\
+                 CODECS=\"avc1.42c00d,mp4a.40.2\",AUDIO=\"a\"\nvideo.m3u8\n"
+            );
+        }
+        files.insert("/live/master.m3u8".into(), master.into_bytes());
+        let video = fixture::playlist(0, 2, &[], true);
+        let audio = String::from_utf8(video.clone()).unwrap();
+        files.insert("/live/video.m3u8".into(), video);
+        files.insert(
+            "/live/audio.m3u8".into(),
+            audio.replace("seg/", "a/").into_bytes(),
+        );
+        for (n, segment) in segments.iter().enumerate() {
+            let mut demux = parallax::elements::TsDemux::new();
+            let mut frames = demux.push(segment).unwrap();
+            frames.extend(demux.flush());
+            let start = frames.iter().filter_map(|f| f.pts).min().unwrap();
+            files.insert(format!("/live/a/{n}.ts"), fixture::packed_audio(start, 1.0));
+        }
+    }
+    let mut player = playing(&site, "/live/master.m3u8").await;
+    player.stream.languages = vec!["fr".into(), "en".into()];
+    let playing = player
+        .audio_renditions()
+        .iter()
+        .find(|r| r.selected)
+        .map(|r| r.name.clone())
+        .expect("one is playing");
+    player.playlist.current_entry_mut().unwrap().about.language = Some("en-US".into());
+
+    let rows = ui::menu_actions(&player, Menu::Options(Page::Root));
+    let pages: Vec<Page> = rows
+        .iter()
+        .map(|row| match row {
+            Message::OpenPage(page) => *page,
+            other => panic!("not a page: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            Page::Speed,
+            Page::Quality,
+            Page::Audio { all: false },
+            Page::Subtitles { all: false }
+        ]
+    );
+    // Auto and the two there are.
+    let qualities = ui::menu_actions(&player, Menu::Options(Page::Quality));
+    assert_eq!(qualities.len(), 3);
+
+    // `None` is the one playing: its row closes the menu.
+    let languages = |all| -> Vec<Option<String>> {
+        ui::menu_actions(&player, Menu::Options(Page::Audio { all }))
+            .into_iter()
+            .filter_map(|row| match row {
+                Message::CloseMenu => Some(None),
+                Message::FromMenu(inner) => match *inner {
+                    Message::SelectAudio(name) => Some(Some(name)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let short = languages(false);
+    let mut expected = vec!["en-US".to_string(), "fr".to_string()];
+    if !expected.contains(&playing) {
+        expected.push(playing.clone());
+    }
+    let named: Vec<String> = short
+        .into_iter()
+        .map(|name| name.unwrap_or_else(|| playing.clone()))
+        .collect();
+    assert_eq!(named, expected);
+    assert_eq!(languages(true).len(), 7);
+}
+
+/// A long page opens on what the viewer understands, with the rest a row
+/// away (#933).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_page_opens_on_what_the_viewer_wants() {
+    let mut player = playing_file();
+    player.stream.languages = vec!["fr".into(), "en".into()];
+    let languages = ["ar", "de", "en", "es", "fr", "hi"];
+    player.playlist.current_entry_mut().unwrap().about.captions = languages
+        .map(|tag| youtube::Caption {
+            id: tag.into(),
+            language: tag.into(),
+            name: tag.into(),
+            generated: false,
+            url: String::new(),
+            family: None,
+        })
+        .into();
+    let rows = |player: &Player, all| -> Vec<Message> {
+        ui::menu_actions(player, Menu::Options(Page::Subtitles { all }))
+    };
+    let captions = |rows: &[Message]| -> Vec<String> {
+        rows.iter()
+            .filter_map(|row| match row {
+                Message::FromMenu(inner) => match &**inner {
+                    Message::ShowCaption(id) => Some(id.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let more = Page::Subtitles { all: true };
+    let opens_more = |row: &Message| matches!(row, Message::OpenPage(page) if *page == more);
+    let short = rows(&player, false);
+    assert_eq!(captions(&short), ["fr", "en"]);
+    assert!(short.iter().any(opens_more));
+    let long = rows(&player, true);
+    assert_eq!(captions(&long), ["fr", "en", "ar", "de", "es", "hi"]);
+    assert!(!long.iter().any(opens_more));
+
+    // The one on screen is on the short page too, whatever its language:
+    // it is the row that closes the menu.
+    player.playlist.current_entry_mut().unwrap().subtitle = Some(Subtitle::Caption("hi".into()));
+    let short = rows(&player, false);
+    assert_eq!(captions(&short), ["fr", "en"]);
+    assert!(matches!(short[3], Message::CloseMenu), "{short:?}");
+}
+
+/// The bar's subtitles button (#933): on with the first there is, off, and
+/// on again with the ones that were on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_subtitles_button_turns_the_same_ones_on_again() {
+    let mut player = playing_file();
+    let _ = player.update(Message::ToggleSubtitles);
+    assert_eq!(player.subtitles_on(), None, "there are none");
+
+    let file = |name: &str| Shown::Own(Subtitle::File(name.into()));
+    player
+        .playlist
+        .current_entry_mut()
+        .unwrap()
+        .offer(["a.srt".into(), "b.srt".into()]);
+    let _ = player.update(Message::ToggleSubtitles);
+    assert_eq!(player.subtitles_on(), Some(file("a.srt")));
+    let _ = player.update(Message::ShowSidecar("b.srt".into()));
+    let _ = player.update(Message::ToggleSubtitles);
+    assert_eq!(player.subtitles_on(), None);
+    let _ = player.update(Message::ToggleSubtitles);
+    assert_eq!(player.subtitles_on(), Some(file("b.srt")));
+    // Turned off from the menu, it is remembered as well.
+    let _ = player.update(Message::TrackOff(engine::TrackKind::Subtitle));
+    let _ = player.update(Message::ToggleSubtitles);
+    assert_eq!(player.subtitles_on(), Some(file("b.srt")));
+
+    // And off with `j`, after the last of a video's own.
+    let caption = |id: &str| youtube::Caption {
+        id: id.into(),
+        language: id.into(),
+        name: id.into(),
+        generated: false,
+        url: String::new(),
+        family: None,
+    };
+    let about = &mut player.playlist.current_entry_mut().unwrap().about;
+    about.captions = vec![caption("de"), caption("es")];
+    let last = Some(Shown::Own(Subtitle::Caption("es".into())));
+    let _ = player.update(Message::ShowCaption("es".into()));
+    assert_eq!(player.subtitles_on(), last);
+    let _ = player.update(Message::CycleTrack(engine::TrackKind::Subtitle));
+    assert_eq!(player.subtitles_on(), None);
+    let _ = player.update(Message::ToggleSubtitles);
+    assert_eq!(player.subtitles_on(), last);
 }
 
 /// #327: the loop key against a real file. Where the film "is" is where
