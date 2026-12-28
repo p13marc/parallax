@@ -389,6 +389,17 @@ fn typed_location(text: &str) -> Option<Location> {
     (!text.trim().is_empty()).then(|| Location::parse(text).absolute())
 }
 
+/// What Ctrl+V opens: the first line of the clipboard with something on it,
+/// when that is an address, or a file or folder that is there. Unlike a typed
+/// path, any other text is not an attempt to open something.
+fn pasted_location(text: &str) -> Option<Location> {
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    typed_location(line).filter(|location| match location {
+        Location::Url(_) => true,
+        Location::File(path) => path.is_file() || path.is_dir(),
+    })
+}
+
 /// List the folders among what was opened on a blocking thread, then go on
 /// with `then` (#325). `seq` orders the answers, which come back in the
 /// order they finish.
@@ -686,6 +697,11 @@ enum Message {
     NewWindow,
     /// "Open Location…": show (or put away) the line an address is typed in.
     OpenLocation,
+    /// Ctrl+V: read the clipboard, and open what is on it. The only thing
+    /// that reads it.
+    Paste,
+    /// What was on the clipboard, if it was text.
+    Pasted(Option<String>),
     /// The address being typed.
     LocationEdited(String),
     /// Enter, in the address line.
@@ -2146,6 +2162,22 @@ impl Player {
                     None => Task::none(),
                 }
             }
+            Message::Paste => {
+                self.activity();
+                self.menu = None;
+                iced::clipboard::read().map(Message::Pasted)
+            }
+            Message::Pasted(text) => match text.as_deref().and_then(pasted_location) {
+                Some(location) => self.handle(Message::Open(vec![location])),
+                // Without quoting it: a clipboard may hold a password.
+                None => {
+                    self.note(
+                        Level::Info,
+                        "The clipboard holds no address or file to open",
+                    );
+                    Task::none()
+                }
+            },
             Message::LocationEdited(text) => {
                 if self.location_input.is_some() {
                     self.location_input = Some(text);

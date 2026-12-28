@@ -1421,6 +1421,50 @@ fn typing_an_address_does_not_press_the_keys_it_is_made_of() {
     );
 }
 
+/// Ctrl+V opens what is on the clipboard, an address or a file (#940).
+#[test]
+fn an_address_on_the_clipboard_opens() {
+    let (key, modifiers) = Hotkey::Ctrl("v").event();
+    assert!(matches!(
+        shortcut_with(&key, modifiers),
+        Some(Message::Paste)
+    ));
+    // In the address line it is the text field's own.
+    assert!(shortcut_while_typing(&key).is_none());
+
+    let here = env!("CARGO_MANIFEST_DIR");
+    for opens in [
+        " https://youtu.be/aqz-KE-bpKQ\n".to_string(),
+        "\n\nyoutu.be/aqz-KE-bpKQ\nand more".to_string(),
+        format!("{here}/Cargo.toml"),
+        // A folder opens too.
+        here.to_string(),
+    ] {
+        let mut player = idle_player();
+        let _ = player.update(Message::Pasted(Some(opens.clone())));
+        assert_eq!(player.listings, 1, "{opens:?}");
+        assert_eq!(last_notice(&player), "");
+    }
+
+    // As Ctrl+L does, it puts an open menu away.
+    let mut player = idle_player();
+    player.menu = Some(Menu::Main);
+    let _ = player.update(Message::Paste);
+    assert_eq!(player.menu, None);
+
+    // Anything else is refused without being shown: a clipboard may hold
+    // a password.
+    for refused in [Some("hello there".to_string()), Some(" \n".into()), None] {
+        let mut player = idle_player();
+        let _ = player.update(Message::Pasted(refused));
+        assert_eq!(player.listings, 0);
+        assert_eq!(
+            last_notice(&player),
+            "The clipboard holds no address or file to open"
+        );
+    }
+}
+
 /// A dropped or handed-over address is played, not looked for on disk;
 /// a subtitle file beside it is still a subtitle file.
 #[test]

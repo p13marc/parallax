@@ -112,7 +112,8 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
 
 /// The key map, with the bindings that need a modifier: Shift+F10 (the
 /// desktop's "open the context menu") opens ⚙, Shift+←/→ seek finely,
-/// Ctrl+L opens an address, Ctrl+N another window, and Ctrl+Q quits.
+/// Ctrl+L opens an address, Ctrl+V what is on the clipboard, Ctrl+N another
+/// window, and Ctrl+Q quits.
 pub(super) fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> {
     match key {
         // Each chord exactly: Ctrl+Shift+← is not Shift+←.
@@ -127,6 +128,9 @@ pub(super) fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> 
         }
         Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "l" => {
             Some(Message::OpenLocation)
+        }
+        Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "v" => {
+            Some(Message::Paste)
         }
         Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "n" => {
             Some(Message::NewWindow)
@@ -331,6 +335,10 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
         &[
             (&[Hotkey::Char("o")], "Open…"),
             (&[Hotkey::Ctrl("l")], "Open Location…"),
+            (
+                &[Hotkey::Ctrl("v")],
+                "Open the address or file on the clipboard",
+            ),
             (&[Hotkey::Ctrl("n")], "New Window"),
             (&[Hotkey::Char("c")], "Take snapshot"),
             (&[Hotkey::Char("d")], "Write the pipeline graph"),

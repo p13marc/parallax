@@ -586,7 +586,7 @@ pub fn resume(player: &Player, at_ns: u64) -> Element<'_, Message> {
 /// Enter opens it and Escape puts the line away. While it is up the key map
 /// is off — it is made of letters, and an address is too.
 pub fn location(typed: &str) -> Element<'_, Message> {
-    let field = text_input("https://…/playlist.m3u8  ·  twitch.tv/channel", typed)
+    let field = text_input("https://…  ·  youtu.be/…  ·  twitch.tv/channel", typed)
         .id(super::LOCATION_INPUT)
         .on_input(Message::LocationEdited)
         .on_submit(Message::LocationSubmitted)

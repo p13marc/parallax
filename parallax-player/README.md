@@ -49,8 +49,9 @@ when the driver has not got it.
 ## Network streams
 
 An address plays like a file: on the command line, dropped onto the window
-(a link dragged out of a browser), or typed into **Open Location…**
-(`Ctrl+L`, or the ☰ menu). What it can be:
+(a link dragged out of a browser), typed into **Open Location…**
+(`Ctrl+L`, the start page or the ☰ menu), or opened straight from the
+clipboard with `Ctrl+V`. What it can be:
 
 - a **twitch.tv** channel, video or clip — resolved to its playlist (a
   clip: its file) first, see [Twitch addresses](#twitch-addresses);
@@ -270,6 +271,8 @@ this far — the player will not open it at all.
 | `f`, `F11`, double-click | fullscreen |
 | `Esc` | close a menu or a sheet, else leave fullscreen; never the window |
 | `o` | open files |
+| `Ctrl+L` | open an address |
+| `Ctrl+V` | open the address or file on the clipboard |
 | `Ctrl+N` | another window |
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
