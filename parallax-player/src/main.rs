@@ -712,7 +712,7 @@ enum Message {
     ToChapter(usize),
     /// Step by a number of frames, pausing first.
     StepBy(i32),
-    /// Seek to a fraction of the duration — the scrubber.
+    /// Seek to a fraction of the duration — the scrubber, and `0` to `9`.
     SeekTo(f32),
     /// Set the volume in dB — the slider.
     VolumeTo(f32),
@@ -2473,10 +2473,17 @@ impl Player {
             }
             Message::SeekTo(fraction) => {
                 self.activity();
-                if let Some(total) = self.duration().to_option() {
-                    let target = (fraction.clamp(0.0, 1.0) as f64 * total.nanos() as f64) as u64;
-                    self.aim(target);
+                // Said for the digits: the bar is not there to drag on a
+                // live stream, nor without a length.
+                if self.engine.is_none() || self.refuse_live("there is no part of it to go to") {
+                    return Task::none();
                 }
+                let Some(total) = self.duration().to_option() else {
+                    self.note(Level::Warning, "this file does not state its length");
+                    return Task::none();
+                };
+                let target = (fraction.clamp(0.0, 1.0) as f64 * total.nanos() as f64) as u64;
+                self.aim(target);
                 self.restart_if_ended(true)
             }
             Message::VolumeTo(db) => {

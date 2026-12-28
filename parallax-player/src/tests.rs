@@ -860,6 +860,15 @@ async fn a_live_stream_refuses_what_it_cannot_do_and_says_why() {
     assert_eq!(player.notices.len(), before + 1);
     assert!(last_notice(&player).contains("stepped"));
 
+    // A digit goes to a part of the film, and this has none.
+    let _ = player.update(Message::SeekTo(0.5));
+    assert!(
+        last_notice(&player).contains("live stream") && last_notice(&player).contains("part"),
+        "{}",
+        last_notice(&player)
+    );
+    assert_eq!(player.seek.target(), None);
+
     for message in [Message::SpeedTo(2.0), Message::CycleSpeed] {
         let _ = player.update(message);
         assert_eq!(player.speed, 1.0);
@@ -2191,6 +2200,34 @@ fn repeat_starts_at_one_when_asked_on_the_command_line() {
         playlist::Repeat::One
     );
     assert_eq!(idle_player().playlist.repeat, playlist::Repeat::Off);
+}
+
+/// 0 to 9 go to that many tenths of the film (#940).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_digits_go_to_tenths_of_the_film() {
+    let digit = |d: &str| shortcut(&Key::Character(d.into()));
+    assert!(matches!(digit("0"), Some(Message::SeekTo(f)) if f == 0.0));
+    assert!(matches!(digit("5"), Some(Message::SeekTo(f)) if f == 0.5));
+    assert!(matches!(digit("9"), Some(Message::SeekTo(f)) if f == 0.9));
+
+    let mut player = playing_file();
+    let total = player.duration_ns();
+    assert!(total > 0);
+    let _ = player.update(digit("5").unwrap());
+    assert_eq!(player.seek.target(), Some(total / 2));
+
+    // No length, so no tenths of it: said, as End says it.
+    player.seek = SeekState::default();
+    player.engine.as_mut().unwrap().source.duration = ClockTime::NONE;
+    let _ = player.update(digit("5").unwrap());
+    assert_eq!(player.seek.target(), None);
+    assert_eq!(last_notice(&player), "this file does not state its length");
+    player.engine.take().unwrap().teardown().await;
+
+    // With nothing open there is nothing to say it of.
+    let mut player = idle_player();
+    let _ = player.update(digit("5").unwrap());
+    assert_eq!(last_notice(&player), "");
 }
 
 /// Moving the transport answers the resume prompt: the user has started

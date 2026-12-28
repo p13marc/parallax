@@ -82,6 +82,11 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
             "j" => Some(Message::CycleTrack(engine::TrackKind::Subtitle)),
             "?" => Some(Message::ToggleShortcuts),
             " " => Some(Message::TogglePause),
+            // Tenths of the film, as on YouTube.
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                let tenths: f32 = c.parse().ok()?;
+                Some(Message::SeekTo(tenths / 10.0))
+            }
             _ => None,
         },
         Key::Named(Named::F1) => Some(Message::ToggleShortcuts),
@@ -254,6 +259,10 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
             (
                 &[Hotkey::Named(Named::Home), Hotkey::Named(Named::End)],
                 "Start / end",
+            ),
+            (
+                &[Hotkey::Char("0"), Hotkey::Char("9")],
+                "0 to 9: to 0 % … 90 % of the film",
             ),
             (
                 &[Hotkey::Named(Named::PageDown), Hotkey::Named(Named::PageUp)],
