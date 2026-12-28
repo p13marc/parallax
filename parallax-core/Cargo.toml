@@ -25,7 +25,7 @@ name = "parallax_core"
 thiserror = "2"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 serde = { version = "1", features = ["derive"] }
-smallvec = "1"
+smallvec = "2"
 tracing = "0.1"
 ciborium = { version = "0.2", optional = true }
 

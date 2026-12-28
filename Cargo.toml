@@ -102,7 +102,7 @@ serde_json = { version = "1", optional = true } # zenoh's config overrides
 
 # Buffer utilities
 bytes = "1.9" # `Bytes::from_owner`
-smallvec = "1"
+smallvec = "2"
 
 # Error handling
 thiserror = "2"
