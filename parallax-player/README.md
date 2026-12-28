@@ -381,8 +381,8 @@ a few minutes, but a credential all the same. No test talks to Twitch — the
 resolver's tests replay recorded responses — so `just play-twitch` is the
 check that the API still answers the way it did.
 
-Not done: signing in (so nothing for subscribers only), filtering the
-advertisement Twitch stitches in front of a stream, chat. A channel on
+Not done: filtering the advertisement Twitch stitches in front of a stream,
+chat. A channel on
 Twitch's multi-codec ladder is served as fragmented MP4 rather than MPEG-TS;
 both play, the player picking the demuxer from what the playlist says.
 

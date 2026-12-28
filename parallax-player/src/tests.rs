@@ -3591,6 +3591,23 @@ fn the_keyboard_walks_the_main_menu() {
     assert_eq!(player.menu, None);
 }
 
+/// "Show in Files" is for a file: an address is in no folder (#940).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_is_not_shown_in_files() {
+    let offered = |player: &Player| {
+        ui::menu_actions(player, Menu::Main).iter().any(
+            |row| matches!(row, Message::FromMenu(inner) if matches!(**inner, Message::ShowInFiles)),
+        )
+    };
+    let mut file = playing_file();
+    assert!(offered(&file));
+    file.engine.take().unwrap().teardown().await;
+
+    let (mut stream, _site) = live_player().await;
+    assert!(!offered(&stream));
+    stream.engine.take().unwrap().teardown().await;
+}
+
 #[test]
 fn a_cursor_does_not_outlive_its_menu() {
     let mut player = idle_player();
