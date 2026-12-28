@@ -26,6 +26,7 @@
 use super::protocol::{ControlMessage, MAX_CONTROL_MESSAGE_SIZE, frame_message, unframe_message};
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{AsyncSink, AsyncSource, ConsumeContext, ProduceContext, ProduceResult};
+use crate::elements::network::recv;
 use crate::error::{Error, Result};
 use crate::event::Event;
 use crate::format::Caps;
@@ -64,10 +65,13 @@ fn accept_nonblocking(listener: &UnixListener) -> Result<Option<UnixStream>> {
 ///
 /// `Ok(None)` on ENOENT/ECONNREFUSED, so a client-mode element started
 /// before its server-mode peer retries instead of erroring — start order
-/// independence.
+/// independence. The same on a peer whose accept queue is full: a plain
+/// `connect()` waits for room there, on a tokio worker, for as long as the
+/// peer accepts nobody (#825). The callers are async and try again, so this
+/// waits as short a time as the kernel can (one tick of its clock).
 fn connect_nonfatal(path: &Path) -> Result<Option<UnixStream>> {
-    match UnixStream::connect(path) {
-        Ok(socket) => Ok(Some(socket)),
+    match recv::connect_unix_within(path, Duration::from_millis(1)) {
+        Ok(socket) => Ok(socket),
         Err(ref e)
             if matches!(
                 e.kind(),
@@ -977,6 +981,46 @@ mod tests {
         // Seen again after its retirement, the id needs its fd sent again.
         let again = std::sync::Arc::new(4u8);
         assert!(registry.note(7, std::sync::Arc::downgrade(&again)));
+    }
+
+    /// A connect to a listener whose accept queue is full comes back as "no
+    /// peer yet" and completes once there is room (#825). It blocked a tokio
+    /// worker until the server accepted, out of reach of `abort()` too.
+    #[test]
+    fn a_connect_to_a_full_backlog_is_no_peer_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.sock");
+        let Some((listener, _queued)) = crate::test_support::a_listener_with_a_full_backlog(&path)
+        else {
+            return;
+        };
+
+        // On a thread of its own, so a connect that blocks fails the test
+        // instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let connect_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(connect_nonfatal(&connect_path).map(|s| s.is_some()));
+        });
+        let answer = rx.recv_timeout(Duration::from_secs(2));
+        // Room in the queue either way: a connect still blocked completes,
+        // and the worker ends.
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {}
+        worker.join().unwrap();
+        let connected = answer.expect("the connect blocked on a full accept queue");
+        assert!(!connected.unwrap(), "a full accept queue is not yet a peer");
+
+        // With room it connects, and the connect's send timeout is not left
+        // on the control socket.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let socket = loop {
+            if let Some(socket) = connect_nonfatal(&path).unwrap() {
+                break socket;
+            }
+            assert!(Instant::now() < deadline, "never connected");
+        };
+        assert_eq!(socket.write_timeout().unwrap(), None);
     }
 
     #[test]

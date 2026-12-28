@@ -13,6 +13,9 @@
 //! heard nothing in it answers `ProduceResult::WouldBlock` (as
 //! `HttpStream::read` does after its `POLL_SLICE`).
 //!
+//! `IpcSink` and `IpcSrc` make their connect here too, with a wait of 1 ms:
+//! they are async elements, which must not hold a tokio worker (#825).
+//!
 //! A caller's read timeout does not lengthen the wait (#640): it used to be
 //! the wait, and so also how long `stop()` could take. Where a source has
 //! one — `UnixSrc`'s heartbeat, `TcpSrc`'s end of the run — it is a
