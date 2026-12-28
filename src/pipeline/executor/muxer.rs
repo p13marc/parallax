@@ -294,18 +294,22 @@ pub(super) fn spawn_muxer_task(
                     eos_count += 1;
                     if eos_count >= total {
                         // Flush any remaining data from final processing
-                        if let Ok(Some(out)) =
-                            guard(&name, hybrid_process(&mut element, inline_dispatch, None)).await
+                        match guard(&name, hybrid_process(&mut element, inline_dispatch, None))
+                            .await
                         {
-                            let sending = muxed(
-                                &outputs,
-                                out,
-                                in_epoch,
-                                &mut segment_sent,
-                                &src_pad,
-                                &probe_registry,
-                            );
-                            send_through!(sending, in_epoch);
+                            Ok(Some(out)) => {
+                                let sending = muxed(
+                                    &outputs,
+                                    out,
+                                    in_epoch,
+                                    &mut segment_sent,
+                                    &src_pad,
+                                    &probe_registry,
+                                );
+                                send_through!(sending, in_epoch);
+                            }
+                            Ok(None) => {}
+                            Err(e) => lost_tail(&name, &bus, &e),
                         }
                         // Flush any buffered data before propagating EOS
                         match guard(&name, element.flush()).await {
@@ -332,9 +336,7 @@ pub(super) fn spawn_muxer_task(
                                     send_through!(sending, in_epoch);
                                 }
                             }
-                            Err(e) => {
-                                tracing::warn!("flush error in '{}': {}", name, e);
-                            }
+                            Err(e) => lost_tail(&name, &bus, &e),
                         }
                         // A muxer does not restart on a flush it handles, so
                         // its end still goes (`superseded` keeps it).

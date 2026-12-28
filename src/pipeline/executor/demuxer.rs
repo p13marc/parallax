@@ -754,7 +754,7 @@ pub(super) fn spawn_demuxer_task(
                                     }
                                 }
                             }
-                            Err(e) => tracing::warn!("EOS flush error in '{}': {}", name, e),
+                            Err(e) => lost_tail(&name, &bus, &e),
                         }
                         // The end of this demuxer's input: a flush it
                         // handles meanwhile does not restart that, so it

@@ -1201,6 +1201,19 @@ pub(super) async fn finish_sink(
     }
 }
 
+/// Report a flush that failed at the end of the stream (#890).
+///
+/// The run still ends as `Eos`, so the bus has to say that what the element
+/// was holding never came out. A flush for a seek is not reported this way:
+/// what it drains is thrown away in any case.
+pub(super) fn lost_tail(name: &str, bus: &BusHandle, e: &Error) {
+    tracing::warn!("flush error in '{name}': {e}");
+    bus.post_warning(
+        format!("flush failed: {e}; what the element still held is lost"),
+        None,
+    );
+}
+
 /// Send a terminal error to every branch, **always delivered**.
 ///
 /// Same reasoning as [`broadcast_eos`]: a dropped terminal message wedges the
