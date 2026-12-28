@@ -186,6 +186,15 @@ fn a_key_is_the_character_it_types() {
                 Some(Message::ToggleFullscreen)
             ));
         }
+        // Nor the space bar, where Shift makes its space a no-break one.
+        assert!(matches!(
+            pressed(
+                Key::Named(Named::Space),
+                character("\u{a0}"),
+                Modifiers::SHIFT
+            ),
+            Some(Message::TogglePause)
+        ));
         // A chord is the key, not what it types: Ctrl+Q may type a control
         // character.
         assert!(matches!(

@@ -30,10 +30,12 @@ pub(super) fn key_pressed(event: keyboard::Event, typing: bool, in_menu: bool) -
 /// Iced's `key` is what the key types with nothing held, and `?` needs
 /// Shift on most keyboards, `.` and the digits on a French one, and a
 /// numpad's digits NumLock (#940). Letters are matched in lower case, so
-/// Shift and Caps Lock do not take them away. With Ctrl, Alt or the logo
+/// Shift and Caps Lock do not take them away, nor the space bar, which types
+/// a no-break space with Shift on some keyboards. With Ctrl, Alt or the logo
 /// key held it is a chord, which is named by the key itself.
 fn typed(key: Key, modified: Key, modifiers: Modifiers) -> Key {
-    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+    let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+    if chord || key == Key::Named(Named::Space) {
         return key;
     }
     match modified {
@@ -242,10 +244,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
         "Playback",
         &[
             (&[Hotkey::Named(Named::Space)], "Play / pause"),
-            (
-                &[Hotkey::Named(Named::Enter)],
-                "Resume where the film was left, when asked",
-            ),
+            (&[Hotkey::Named(Named::Enter)], "Resume, when asked"),
             (
                 &[
                     Hotkey::Named(Named::ArrowLeft),
@@ -266,7 +265,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
             ),
             (
                 &[Hotkey::Char("0"), Hotkey::Char("9")],
-                "0 to 9: to 0 % … 90 % of the film",
+                "0 to 9: 0 % … 90 % of the film",
             ),
             (
                 &[Hotkey::Named(Named::PageDown), Hotkey::Named(Named::PageUp)],
@@ -335,10 +334,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
         &[
             (&[Hotkey::Char("o")], "Open…"),
             (&[Hotkey::Ctrl("l")], "Open Location…"),
-            (
-                &[Hotkey::Ctrl("v")],
-                "Open the address or file on the clipboard",
-            ),
+            (&[Hotkey::Ctrl("v")], "Open what is on the clipboard"),
             (&[Hotkey::Ctrl("n")], "New Window"),
             (&[Hotkey::Char("c")], "Take snapshot"),
             (&[Hotkey::Char("d")], "Write the pipeline graph"),
