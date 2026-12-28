@@ -198,7 +198,7 @@ fn short(value: &str, room: usize) -> String {
     if line.chars().count() <= room {
         return line.to_string();
     }
-    let cut: String = line.chars().take(room - 1).collect();
+    let cut: String = line.chars().take(room.saturating_sub(1)).collect();
     format!("{}…", cut.trim_end())
 }
 

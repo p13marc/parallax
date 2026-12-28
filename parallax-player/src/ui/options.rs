@@ -370,7 +370,8 @@ fn chapter_list<'a>(player: &'a Player, rows: &mut Rows) -> Column<'a> {
         let name = chapters::name(player.chapters(), index);
         list = list.push(ticked(
             rows,
-            format!("{start}  {name}"),
+            // On one line, for the scroll to count rows of one height.
+            format!("{start}  {}", short(&name, 28)),
             now == Some(index),
             Message::FromMenu(Box::new(Message::ToChapter(index))),
         ));

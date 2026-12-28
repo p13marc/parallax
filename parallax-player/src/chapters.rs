@@ -55,8 +55,9 @@ pub fn title_at(chapters: &[Chapter], position_ns: u64) -> Option<&str> {
     title(chapters, index)
 }
 
+/// One line of it: everything that shows a title gives it one.
 fn title(chapters: &[Chapter], index: usize) -> Option<&str> {
-    let title = chapters.get(index)?.title.trim();
+    let title = chapters.get(index)?.title.trim().lines().next()?.trim_end();
     (!title.is_empty()).then_some(title)
 }
 
@@ -144,5 +145,8 @@ mod tests {
         assert_eq!(title_at(&chapters, 2_500_000_000), None, "it has no name");
         assert_eq!(title_at(&chapters, 90_000_000_000), Some("at 3000"));
         assert_eq!(title_at(&[], 0), None);
+        chapters[2].title = "\nThe end \r\nand the credits".into();
+        assert_eq!(title_at(&chapters, 3_000_000_000), Some("The end"));
+        assert_eq!(label(&chapters, 2), "Chapter 3: The end");
     }
 }
