@@ -1179,10 +1179,7 @@ impl Player {
             track_serial: 0,
             seeks_landed: (0, 0),
         };
-        // `--sub` goes through the same routing as a dropped `.srt`: it
-        // attaches to the first film on the command line.
-        let mut files = args.files;
-        files.extend(args.sidecar.map(Location::File));
+        let files = args.to_open();
         let task = if files.is_empty() {
             Task::none()
         } else {

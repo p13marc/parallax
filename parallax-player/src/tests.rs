@@ -2184,13 +2184,39 @@ fn a_command_line_sub_attaches_to_the_first_film_only() {
     let args = Args::try_parse_from(["parallax-player", "a.mp4", "b.mp4", "--sub", "a.srt"])
         .expect("arguments parse");
     let (mut player, _) = Player::boot(args.clone(), None);
-    let mut files = args.files;
-    files.extend(args.sidecar.map(Location::File));
-    open_now(&mut player, Then::Queue, files);
+    open_now(&mut player, Then::Queue, args.to_open());
     let entries = player.playlist.entries();
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].subtitle, Some(Subtitle::File("a.srt".into())));
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(
+        entries[0].subtitle,
+        Some(Subtitle::File(here.join("a.srt")))
+    );
     assert_eq!(entries[1].subtitle, None);
+}
+
+/// A file named from the directory the player was started in is remembered by
+/// where it is (#938): from the dock, that directory is another one.
+#[test]
+fn a_command_line_file_is_known_by_its_whole_path() {
+    let args = Args::try_parse_from(["parallax-player", "01.mkv", "https://example.com/a.m3u8"])
+        .expect("arguments parse");
+    let mut player = idle_player();
+    open_now(&mut player, Then::Queue, args.to_open());
+    let opened: Vec<_> = player
+        .playlist
+        .entries()
+        .iter()
+        .map(|entry| entry.location.clone())
+        .collect();
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(
+        opened,
+        [
+            Location::File(here.join("01.mkv")),
+            Location::Url("https://example.com/a.m3u8".into())
+        ]
+    );
 }
 
 /// A YouTube video's own subtitles (#930): offered in the menu and on `j`,

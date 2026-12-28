@@ -314,7 +314,7 @@ pub fn file_uri(path: &Path) -> String {
         .remove(b'.')
         .remove(b'_')
         .remove(b'~');
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let absolute = crate::location::absolute(path);
     format!(
         "file://{}",
         percent_encode(absolute.as_os_str().as_bytes(), PATH)
