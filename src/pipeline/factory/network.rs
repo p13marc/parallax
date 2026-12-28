@@ -6,9 +6,7 @@
 //! the run.
 
 use super::{ElementFactory, Props};
-use crate::element::{
-    AsyncSinkAdapter, AsyncSourceAdapter, DynAsyncElement, SinkAdapter, SourceAdapter,
-};
+use crate::element::{AsyncSinkAdapter, DynAsyncElement, SinkAdapter, SourceAdapter};
 use crate::error::Result;
 
 pub(super) fn register(f: &mut ElementFactory) {
@@ -40,14 +38,24 @@ pub(super) fn register(f: &mut ElementFactory) {
     }
 }
 
+// `TcpSrc`, not `AsyncTcpSrc`: `stop()` does not reach that one while its
+// peer is silent (#830).
 fn create_tcpsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    use crate::elements::AsyncTcpSrc;
+    use crate::elements::TcpSrc;
     let address = props.req_str("address")?;
-    let mut src = AsyncTcpSrc::connect(address.as_str())?;
+    let listen = props.get_bool("listen")?.unwrap_or(false);
+    let mut src = if listen {
+        TcpSrc::listen(address.as_str())?
+    } else {
+        TcpSrc::connect(address.as_str())?
+    };
     if let Some(size) = props.get_usize("buffer-size")? {
         src = src.with_buffer_size(size);
     }
-    Ok(DynAsyncElement::new_box(AsyncSourceAdapter::new(src)))
+    if let Some(t) = props.get_ms("timeout-ms")? {
+        src = src.with_read_timeout(t);
+    }
+    Ok(DynAsyncElement::new_box(SourceAdapter::new(src)))
 }
 
 fn create_tcpsink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
@@ -247,6 +255,7 @@ fn create_wssink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 /// that keeps the stream open, `stream-timeout-ms` ends it.
 #[cfg(feature = "zenoh")]
 async fn create_zenohsrc(props: Props) -> Result<Box<DynAsyncElement<'static>>> {
+    use crate::element::AsyncSourceAdapter;
     use crate::elements::network::shared_session;
     use crate::elements::{PublisherLoss, ZenohSrc, network::WireProfile};
 
@@ -400,6 +409,22 @@ mod tests {
         )
         .unwrap();
         the_port_is_taken_when_listening("tcpsink");
+    }
+
+    /// `tcpsrc` has what `unixsrc` has (#830).
+    #[test]
+    fn tcpsrc_listens_and_has_a_read_timeout() {
+        create(
+            "tcpsrc",
+            &[
+                ("address", text("127.0.0.1:0")),
+                ("listen", PropertyValue::Bool(true)),
+                ("buffer-size", PropertyValue::Integer(4096)),
+                ("timeout-ms", PropertyValue::Integer(500)),
+            ],
+        )
+        .unwrap();
+        the_port_is_taken_when_listening("tcpsrc");
     }
 
     /// `listen=true` on a port somebody holds fails, and `listen=false`,

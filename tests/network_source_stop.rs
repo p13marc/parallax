@@ -31,7 +31,11 @@ async fn stops_while_idle(source: impl Source + 'static, unstick: impl FnOnce())
     let src = pipeline.add_source("src", source);
     let sink = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src, sink).unwrap();
+    pipeline_stops_while_idle(pipeline, unstick).await
+}
 
+/// The same for a pipeline already built.
+async fn pipeline_stops_while_idle(mut pipeline: Pipeline, unstick: impl FnOnce()) -> bool {
     let handle = Executor::new().start(&mut pipeline).unwrap();
     let stopper = handle.stopper();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -90,6 +94,19 @@ async fn a_connected_tcpsrc_with_no_data_stops() {
     // Closing the peer ends a read that is still waiting.
     drop(peer.join().unwrap());
     assert!(ended, "stop() did not reach a tcpsrc with no data");
+}
+
+/// The `tcpsrc` of a pipeline string (#830). It was built from `AsyncTcpSrc`,
+/// whose read awaits for as long as the peer is silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parsed_tcpsrc_with_no_data_stops() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pipeline = Pipeline::parse(&format!("tcpsrc address={addr} ! nullsink")).unwrap();
+    let peer = std::thread::spawn(move || listener.accept().unwrap().0);
+    // Closing the peer ends a read that is still waiting.
+    let ended = pipeline_stops_while_idle(pipeline, move || drop(peer.join().unwrap())).await;
+    assert!(ended, "stop() did not reach a parsed tcpsrc with no data");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
