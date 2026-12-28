@@ -19,6 +19,17 @@ use std::sync::Arc;
 use parallax::clock::ClockTime;
 use parallax::subtitle::Cue;
 
+/// What an entry shows as its subtitles: which one, not what it says.
+/// Parsed, it is a [`Sidecar`], and this is what it is kept under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Subtitle {
+    /// A SubRip file.
+    File(PathBuf),
+    /// One of the service's own (#930), by
+    /// [`Caption::id`](crate::youtube::Caption::id).
+    Caption(String),
+}
+
 /// A parsed subtitle file.
 #[derive(Debug, Default)]
 pub struct Sidecar {
@@ -101,12 +112,16 @@ pub fn load(path: &Path) -> Result<Arc<Sidecar>, String> {
     // replacement character beats refusing the whole file.
     let text = String::from_utf8_lossy(&bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let cues =
-        parallax::subtitle::srt::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Arc::new(Sidecar::new(cues)))
+    let sidecar = Sidecar::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Arc::new(sidecar))
 }
 
 impl Sidecar {
+    /// Read the text of a SubRip file.
+    pub fn parse(text: &str) -> parallax::error::Result<Self> {
+        parallax::subtitle::srt::parse(text).map(Self::new)
+    }
+
     pub fn new(mut cues: Vec<Cue>) -> Self {
         cues.retain(|cue| cue.start.to_option().is_some() && cue.duration.to_option().is_some());
         cues.sort_by_key(|cue| cue.start.nanos());

@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use crate::location::Location;
+use crate::sidecar::Subtitle;
 
 /// What happens when a file ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,8 +57,9 @@ pub struct Entry {
     /// or loaded from the subtitles menu. They belong to the entry, not to
     /// the process — `--sub` used to show one file over every entry.
     pub sidecars: Vec<PathBuf>,
-    /// The one on screen, if any.
-    pub subtitle: Option<PathBuf>,
+    /// The one on screen, if any: one of those, or one of the service's own
+    /// (`about.captions`, #930).
+    pub subtitle: Option<Subtitle>,
     /// The quality chosen for it from the menu, when it is a network
     /// stream and one was chosen. It belongs to the entry: `720p60` is one
     /// channel's name for one of its variants, and means nothing — or
@@ -100,7 +102,7 @@ impl Entry {
     /// Add `sidecar` and show it.
     pub fn attach(&mut self, sidecar: PathBuf) {
         self.offer([sidecar.clone()]);
-        self.subtitle = Some(sidecar);
+        self.subtitle = Some(Subtitle::File(sidecar));
     }
 
     /// Settle what its service said about it, on opening it: a fresh
