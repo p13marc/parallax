@@ -2570,11 +2570,37 @@ async fn chapters_are_probed_and_stepped_through() {
     let _ = player.update(Message::Chapter(false));
     assert_eq!(player.seek.target(), Some(600_000_000));
 
+    // ⚙ → Chapters (#935): a row for each, the keyboard on the one playing,
+    // and choosing one goes to its start — the one playing too.
+    let _ = player.update(Message::OpenMenu(Menu::Options(Page::Root)));
+    let root = ui::menu_actions(&player, Menu::Options(Page::Root));
+    assert!(matches!(root[0], Message::OpenPage(Page::Chapters)));
+    let _ = player.update(Message::MenuMove(1));
+    let _ = player.update(Message::MenuInto);
+    assert_eq!(player.menu, Some(Menu::Options(Page::Chapters)));
+    assert_eq!(
+        ui::menu_actions(&player, Menu::Options(Page::Chapters)).len(),
+        3
+    );
+    assert_eq!(player.menu_row(), Some(1), "The middle");
+    player.seek.pending = Some(1_000_000_000);
+    let _ = player.update(Message::MenuActivate);
+    assert_eq!(player.seek.target(), Some(600_000_000), "from its start");
+    assert!(player.seek.accurate);
+    assert_eq!(player.menu, None);
+    let _ = player.update(Message::ToChapter(2));
+    assert_eq!(player.seek.target(), Some(1_400_000_000));
+    assert_eq!(player.osd.as_ref().unwrap().0, "Chapter 3: Ending");
+    let _ = player.update(Message::ToChapter(3));
+    assert_eq!(player.seek.target(), Some(1_400_000_000), "there is none");
+
     // A file with none says so and aims nowhere.
     let mut plain = playing_file();
     let _ = plain.update(Message::Chapter(true));
     assert_eq!(plain.seek.target(), None);
     assert_eq!(plain.osd.as_ref().unwrap().0, "No chapters");
+    let root = ui::menu_actions(&plain, Menu::Options(Page::Root));
+    assert!(matches!(root[0], Message::OpenPage(Page::Speed)));
 }
 
 fn player_listed(seq: u64, listed: folder::Listed) -> Message {

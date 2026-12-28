@@ -39,15 +39,15 @@ impl Player {
     /// To the next chapter, or back one (#327): to the frame, since a
     /// chapter starts where the file says and not at the keyframe before.
     pub(super) fn chapter_step(&mut self, forward: bool) -> Task<Message> {
-        let Some(chapters) = self.source().map(|s| s.chapters.clone()) else {
+        if self.source().is_none() {
             return Task::none();
-        };
-        if chapters.is_empty() {
+        }
+        if self.chapters().is_empty() {
             self.flash("No chapters");
             return Task::none();
         }
         let from = self.seek_origin_ns().max(0) as u64;
-        let Some(index) = crate::chapters::step(&chapters, from, forward) else {
+        let Some(index) = crate::chapters::step(self.chapters(), from, forward) else {
             self.flash(if forward {
                 "Last chapter"
             } else {
@@ -55,9 +55,20 @@ impl Player {
             });
             return Task::none();
         };
-        self.aim(chapters[index].start.nanos());
+        self.go_to_chapter(index)
+    }
+
+    /// To the start of chapter `index`.
+    pub(super) fn go_to_chapter(&mut self, index: usize) -> Task<Message> {
+        let chapters = self.chapters();
+        let Some(chapter) = chapters.get(index) else {
+            return Task::none();
+        };
+        let start = chapter.start.nanos();
+        let label = crate::chapters::label(chapters, index);
+        self.aim(start);
         self.seek.accurate = true;
-        self.flash(crate::chapters::label(&chapters, index));
+        self.flash(label);
         self.restart_if_ended(true)
     }
 

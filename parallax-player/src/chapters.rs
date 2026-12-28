@@ -48,11 +48,29 @@ pub fn step(chapters: &[Chapter], position_ns: u64, forward: bool) -> Option<usi
     }
 }
 
-/// What to call chapter `index` on screen.
+/// The title of the chapter at `position_ns`: nothing before the first one,
+/// or in one the file does not name.
+pub fn title_at(chapters: &[Chapter], position_ns: u64) -> Option<&str> {
+    let index = Chapter::at(chapters, ClockTime::from_nanos(position_ns))?;
+    title(chapters, index)
+}
+
+/// One line of it: everything that shows a title gives it one.
+fn title(chapters: &[Chapter], index: usize) -> Option<&str> {
+    let title = chapters.get(index)?.title.trim().lines().next()?.trim_end();
+    (!title.is_empty()).then_some(title)
+}
+
+/// What a list calls chapter `index`: its title, else its number.
+pub fn name(chapters: &[Chapter], index: usize) -> String {
+    title(chapters, index).map_or_else(|| format!("Chapter {}", index + 1), str::to_owned)
+}
+
+/// What to say on going to chapter `index`.
 pub fn label(chapters: &[Chapter], index: usize) -> String {
-    match chapters.get(index).map(|c| c.title.as_str()) {
-        Some(title) if !title.is_empty() => format!("Chapter {}: {title}", index + 1),
-        _ => format!("Chapter {}", index + 1),
+    match title(chapters, index) {
+        Some(title) => format!("Chapter {}: {title}", index + 1),
+        None => name(chapters, index),
     }
 }
 
@@ -113,5 +131,22 @@ mod tests {
         chapters[1].title.clear();
         assert_eq!(label(&chapters, 0), "Chapter 1: at 0");
         assert_eq!(label(&chapters, 1), "Chapter 2");
+        assert_eq!(name(&chapters, 0), "at 0");
+        assert_eq!(name(&chapters, 1), "Chapter 2");
+    }
+
+    /// Only a name is worth a place beside the time.
+    #[test]
+    fn a_position_is_named_when_its_chapter_is() {
+        let mut chapters = list(&[1_000, 2_000, 3_000]);
+        chapters[1].title = " ".into();
+        assert_eq!(title_at(&chapters, 999_999_999), None, "before the first");
+        assert_eq!(title_at(&chapters, 1_000_000_000), Some("at 1000"));
+        assert_eq!(title_at(&chapters, 2_500_000_000), None, "it has no name");
+        assert_eq!(title_at(&chapters, 90_000_000_000), Some("at 3000"));
+        assert_eq!(title_at(&[], 0), None);
+        chapters[2].title = "\nThe end \r\nand the credits".into();
+        assert_eq!(title_at(&chapters, 3_000_000_000), Some("The end"));
+        assert_eq!(label(&chapters, 2), "Chapter 3: The end");
     }
 }

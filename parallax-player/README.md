@@ -163,13 +163,14 @@ open):
   more than one), repeat (off / all / one), volume (a popover
   with mute and level), the subtitles, where there are any (off, and on again
   to the same ones), and ⚙ (see below); a full-width seek bar; elapsed time on
-  the left and the length on the right — click it for the time remaining.
+  the left, with the chapter playing where the film names them (click it for
+  the list), and the length on the right — click it for the time remaining.
 - **⚙** — a short list of what there is a choice of, each row saying what is
-  in force and opening a page of its own: speed, quality, audio, subtitles
-  and their size, audio output. A long page opens on what you are likely to
-  want — the original and the languages you understand, a sound card without
-  its dozen speaker layouts, and always what is in force — with the rest
-  behind **More**.
+  in force and opening a page of its own: chapters, speed, quality, audio,
+  subtitles and their size, audio output. A long page opens on what you are
+  likely to want — the original and the languages you understand, a sound card
+  without its dozen speaker layouts, and always what is in force — with the
+  rest behind **More**.
 - **☰** — open, queue, snapshot, show in files, accounts, statistics, keyboard
   shortcuts, about, quit.
 
@@ -256,7 +257,7 @@ this far — the player will not open it at all.
 | `←` `→` | seek 10 s; on a live stream `→` goes to the live edge |
 | `Shift+←` `Shift+→` | seek 1 s, to the frame |
 | `Home` `End` | the start / the end (live: `End` is the live edge) |
-| `PgDn` `PgUp` | the previous / next chapter, where the file or the YouTube video has them (they are marked on the seek bar) |
+| `PgDn` `PgUp` | the previous / next chapter, where the file or the YouTube video has them (they are marked on the seek bar, which names the one under the pointer; ⚙ → Chapters lists them) |
 | `↑` `↓`, wheel | volume — over the seek bar too |
 | `m` | mute |
 | `f`, `F11`, double-click | fullscreen |

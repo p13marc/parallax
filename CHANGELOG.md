@@ -14,6 +14,9 @@ commit messages and the Forgejo releases.
 
 - **Player**: a YouTube video's subtitles, uploaded or auto-generated, are in
   the ⚙ menu and on `j`, the languages you understand first (#930).
+- **Player**: chapters say what they are. The one playing is named beside the
+  time, the one under the pointer over the seek bar (a stream's too, which had
+  no label there at all), and ⚙ → Chapters lists them to go to one (#935).
 - **Player**: a subtitles button on the bar, where there are any: off, and on
   again to the same ones (#933).
 
