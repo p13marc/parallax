@@ -1465,8 +1465,95 @@ impl<S: UnitStore> std::fmt::Debug for FMp4Writer<S> {
     }
 }
 
+/// Test helpers shared with the engine's `tests/fmp4_mux_tests.rs`: what the
+/// writer wrote, read box by box rather than through a parser that would
+/// apply it. Behind `test-util`, as `converters::testutil` is.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod testutil {
+    /// The bodies of the boxes at `path`, from the top of `data`.
+    fn boxes<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Vec<&'a [u8]> {
+        let Some((first, rest)) = path.split_first() else {
+            return vec![data];
+        };
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at + 8 <= data.len() {
+            let len = be32(&data[at..]) as usize;
+            assert!(len >= 8 && at + len <= data.len(), "a box at {at}");
+            if &data[at + 4..at + 8] == *first {
+                found.extend(boxes(&data[at + 8..at + len], rest));
+            }
+            at += len;
+        }
+        found
+    }
+
+    fn be32(b: &[u8]) -> u32 {
+        u32::from_be_bytes(b[..4].try_into().unwrap())
+    }
+
+    /// Each track's edit list, as `(segment_duration, media_time)`.
+    pub fn edit_lists(stream: &[u8]) -> Vec<Vec<(u64, i64)>> {
+        boxes(stream, &[b"moov", b"trak", b"edts", b"elst"])
+            .into_iter()
+            .map(|elst| {
+                let long = elst[0] == 1;
+                let entry = if long { 20 } else { 12 };
+                (0..be32(&elst[4..]) as usize)
+                    .map(|i| {
+                        let e = &elst[8 + i * entry..];
+                        if long {
+                            let field = |at: usize| e[at..at + 8].try_into().unwrap();
+                            (u64::from_be_bytes(field(0)), i64::from_be_bytes(field(8)))
+                        } else {
+                            (u64::from(be32(e)), i64::from(be32(&e[4..]) as i32))
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Every `trun`'s version, and each sample's decode time and composition
+    /// offset as the fragments write them: its `tfdt` plus the durations before
+    /// it, and its offset (0 when the `trun` carries none).
+    pub fn written_times(stream: &[u8]) -> (Vec<u8>, Vec<(u64, i64)>) {
+        let (mut versions, mut times) = (Vec::new(), Vec::new());
+        for traf in boxes(stream, &[b"moof", b"traf"]) {
+            let tfdt = boxes(traf, &[b"tfdt"])[0];
+            let mut dts = u64::from_be_bytes(tfdt[4..12].try_into().unwrap());
+            for trun in boxes(traf, &[b"trun"]) {
+                versions.push(trun[0]);
+                let flags = be32(trun) & 0x00FF_FFFF;
+                let mut at = 8 + if flags & 0x001 != 0 { 4 } else { 0 };
+                at += if flags & 0x004 != 0 { 4 } else { 0 };
+                for _ in 0..be32(&trun[4..]) {
+                    let mut field = |bit: u32| {
+                        (flags & bit != 0).then(|| {
+                            at += 4;
+                            be32(&trun[at - 4..])
+                        })
+                    };
+                    let duration = field(0x100).expect("a duration per sample");
+                    field(0x200);
+                    field(0x400);
+                    let cts = field(0x800).map_or(0, |cts| match trun[0] {
+                        0 => i64::from(cts),
+                        _ => i64::from(cts as i32),
+                    });
+                    times.push((dts, cts));
+                    dts += u64::from(duration);
+                }
+            }
+        }
+        (versions, times)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testutil::{edit_lists, written_times};
     use super::*;
     use crate::fmp4::FMp4Parser;
     use crate::output::{UnitStore, VecStore};
@@ -1557,83 +1644,6 @@ mod tests {
             meta = meta.keyframe();
         }
         (au, meta)
-    }
-
-    /// The bodies of the boxes at `path`, from the top of `data`.
-    fn boxes<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Vec<&'a [u8]> {
-        let Some((first, rest)) = path.split_first() else {
-            return vec![data];
-        };
-        let mut found = Vec::new();
-        let mut at = 0;
-        while let Some((kind, len)) = box_at(&data[at..]) {
-            if &kind == *first {
-                found.extend(boxes(&data[at + 8..at + len], rest));
-            }
-            at += len;
-        }
-        found
-    }
-
-    fn be32(b: &[u8]) -> u32 {
-        u32::from_be_bytes(b[..4].try_into().unwrap())
-    }
-
-    /// Each track's edit list, as `(segment_duration, media_time)`.
-    fn edit_lists(stream: &[u8]) -> Vec<Vec<(u64, i64)>> {
-        boxes(stream, &[b"moov", b"trak", b"edts", b"elst"])
-            .into_iter()
-            .map(|elst| {
-                let long = elst[0] == 1;
-                let entry = if long { 20 } else { 12 };
-                (0..be32(&elst[4..]) as usize)
-                    .map(|i| {
-                        let e = &elst[8 + i * entry..];
-                        if long {
-                            let field = |at: usize| e[at..at + 8].try_into().unwrap();
-                            (u64::from_be_bytes(field(0)), i64::from_be_bytes(field(8)))
-                        } else {
-                            (u64::from(be32(e)), i64::from(be32(&e[4..]) as i32))
-                        }
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// Every `trun`'s version, and each sample's decode time and composition
-    /// offset as the fragments write them: its `tfdt` plus the durations
-    /// before it, and its offset (0 when the `trun` carries none).
-    fn written_times(stream: &[u8]) -> (Vec<u8>, Vec<(u64, i64)>) {
-        let (mut versions, mut times) = (Vec::new(), Vec::new());
-        for traf in boxes(stream, &[b"moof", b"traf"]) {
-            let tfdt = boxes(traf, &[b"tfdt"])[0];
-            let mut dts = u64::from_be_bytes(tfdt[4..12].try_into().unwrap());
-            for trun in boxes(traf, &[b"trun"]) {
-                versions.push(trun[0]);
-                let flags = be32(trun) & 0x00FF_FFFF;
-                let mut at = 8 + if flags & 0x001 != 0 { 4 } else { 0 };
-                at += if flags & 0x004 != 0 { 4 } else { 0 };
-                for _ in 0..be32(&trun[4..]) {
-                    let mut field = |bit: u32| {
-                        (flags & bit != 0).then(|| {
-                            at += 4;
-                            be32(&trun[at - 4..])
-                        })
-                    };
-                    let duration = field(0x100).unwrap();
-                    field(0x200);
-                    field(0x400);
-                    let cts = field(0x800).map_or(0, |cts| match trun[0] {
-                        0 => i64::from(cts),
-                        _ => i64::from(cts as i32),
-                    });
-                    times.push((dts, cts));
-                    dts += u64::from(duration);
-                }
-            }
-        }
-        (versions, times)
     }
 
     /// Everything `writer` writes for `frames`, pushed on track 0, and the

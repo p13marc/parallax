@@ -39,8 +39,9 @@ smallvec = { version = "1", optional = true }
 # The SIMD colourspace arm (the `yuv` crate). The scalar arm is its twin and
 # is what builds without it; a conversion change needs both.
 simd-colorspace = ["dep:yuv"]
-# Compiles `converters::testutil` for another crate's tests. Not API: the
-# engine enables it from its dev-dependencies and nothing else should.
+# Compiles `converters::testutil` and `fmp4_mux::testutil` for another
+# crate's tests. Not API: the engine enables it from its dev-dependencies and
+# nothing else should.
 test-util = []
 # The MPEG-TS parser (`ts`), on the `mpeg2ts-reader` crate.
 mpeg-ts = ["dep:mpeg2ts-reader"]

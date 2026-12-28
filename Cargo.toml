@@ -301,7 +301,8 @@ trait-variant = "0.1"
 clap = { version = "4", features = ["derive"], optional = true }
 
 [dev-dependencies]
-# The converters' test helpers (`strided_twin`), for the element tests.
+# The test helpers of the converters (`strided_twin`) and of the
+# fragmented-MP4 writer (`fmp4_mux::testutil`).
 parallax-media = { package = "parallax-pipeline-media", version = "0.18.0", path = "parallax-media", features = ["test-util"] }
 tokio-test = "0.4"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
