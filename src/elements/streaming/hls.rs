@@ -61,14 +61,14 @@ pub struct HlsConfig {
     /// Target segment duration in seconds (default: 6.0).
     pub segment_duration: f64,
     /// Number of segments to keep in playlist for live streams (default: 5).
-    /// Set to 0 for VOD (all segments kept).
+    /// 0 keeps every segment, and so does [`is_vod`](Self::is_vod) whatever
+    /// this says.
     ///
     /// A segment that leaves the playlist keeps its file while a client
-    /// that read a playlist listing it may still ask for it, for
-    /// `playlist_length + 1` more segments. That is RFC 8216 §6.2.2's bound
-    /// (its own length and the playlist's) when the segments are equally
-    /// long; one longer than those after it, such as a force-cut segment,
-    /// goes sooner than the RFC allows. The file is deleted once the
+    /// that read a playlist listing it may still ask for it: for as long as
+    /// the segment lasts and the longest playlist that listed it does (RFC
+    /// 8216 §6.2.2), in stream time. That is `playlist_length + 1` more
+    /// segments when they are equally long. The file is deleted once the
     /// playlist of that later cut has been written. A file that cannot be
     /// deleted is logged; the files still kept when the stream ends stay on
     /// disk.
@@ -79,7 +79,9 @@ pub struct HlsConfig {
     pub segment_prefix: String,
     /// HLS version (default: 3).
     pub hls_version: u32,
-    /// Whether this is a VOD stream (adds EXT-X-ENDLIST).
+    /// Whether this is a VOD stream (adds EXT-X-ENDLIST). Its playlist is
+    /// the whole recording: every segment is listed and kept, whatever
+    /// [`playlist_length`](Self::playlist_length) says.
     pub is_vod: bool,
     /// Multiple variants for ABR (optional).
     pub variants: Vec<HlsVariant>,
@@ -186,9 +188,9 @@ pub struct HlsSink {
     boundary_detector: SegmentBoundaryDetector,
     /// Recent segments for playlist.
     segments: VecDeque<Listed>,
-    /// Files of segments that have left the live window, oldest first,
-    /// kept until a client can no longer ask for them (#748).
-    retired: VecDeque<PathBuf>,
+    /// Segments that have left the live window, oldest first, whose files
+    /// are kept until a client can no longer ask for them (#748).
+    retired: VecDeque<Retired>,
     /// What the playlist will say of the segment being written.
     open: Marks,
     /// `#EXT-X-DISCONTINUITY` tags that have slid out of the window with
@@ -372,12 +374,23 @@ impl HlsSink {
             if let Some(segment_info) = self.segment_writer.finalize(end)? {
                 self.list(segment_info);
 
-                // Slide a live window. What leaves it is not deleted yet: a
+                // The segments already retired have been so for as long as
+                // the one just closed lasts.
+                let closed = self.segments.back().map_or(0, Listed::length);
+                for retired in &mut self.retired {
+                    retired.keep -= closed;
+                }
+
+                // Slide a live window; a VOD has none, it lists the whole
+                // recording (#802). What leaves it is not deleted yet: a
                 // client may have just read the playlist that listed it.
-                if self.config.playlist_length > 0 {
+                if !self.config.is_vod && self.config.playlist_length > 0 {
                     while self.segments.len() > self.config.playlist_length as usize {
                         if let Some(old) = self.segments.pop_front() {
-                            self.retired.push_back(old.info.path);
+                            self.retired.push_back(Retired {
+                                keep: old.length() + old.longest_playlist,
+                                path: old.info.path,
+                            });
                             self.media_sequence += 1;
                             // Its tag went with it.
                             if old.marks.discontinuity {
@@ -391,6 +404,10 @@ impl HlsSink {
                 // long stopped listing: a cut whose playlist cannot be
                 // written deletes nothing.
                 self.write_playlist()?;
+                let playlist = self.segments.iter().map(Listed::length).sum();
+                for listed in &mut self.segments {
+                    listed.longest_playlist = listed.longest_playlist.max(playlist);
+                }
                 self.delete_retired();
             }
         }
@@ -405,19 +422,17 @@ impl HlsSink {
     ///
     /// RFC 8216 §6.2.2: a segment removed from the playlist must stay
     /// available for its own duration and that of the longest playlist that
-    /// listed it. Counted in segments, as here, that is `playlist_length + 1`
-    /// cuts after it left — exact when the segments are equally long, short
-    /// of the RFC for a segment longer than those that follow it (a
-    /// force-cut one, say). It used to be deleted at once, before the
-    /// playlist that no longer listed it was written, so a client that had
-    /// just been told to start at the oldest segment asked for a file that
-    /// was gone. A file already gone is passed over; one that cannot be
-    /// deleted is logged, where the error used to be dropped.
+    /// listed it; [`Retired::keep`] is what is left of that. It used to be
+    /// deleted at once, before the playlist that no longer listed it was
+    /// written, so a client that had just been told to start at the oldest
+    /// segment asked for a file that was gone. Files go in order: one that
+    /// is due waits for a longer one retired before it, which keeps it
+    /// longer than it must, never shorter. A file already gone is passed
+    /// over; one that cannot be deleted is logged, where the error used to
+    /// be dropped.
     fn delete_retired(&mut self) {
-        let keep = self.config.playlist_length as usize + 1;
-        while self.retired.len() > keep {
-            if let Some(path) = self.retired.pop_front()
-                && let Err(e) = fs::remove_file(&path)
+        while let Some(Retired { path, .. }) = self.retired.pop_front_if(|old| old.keep <= 0) {
+            if let Err(e) = fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!(
@@ -462,6 +477,7 @@ impl HlsSink {
         self.segments.push_back(Listed {
             info,
             marks: self.open,
+            longest_playlist: 0,
         });
         self.total_segments += 1;
     }
@@ -607,6 +623,25 @@ struct Marks {
 struct Listed {
     info: SegmentInfo,
     marks: Marks,
+    /// How long the longest playlist written with it in it was, in
+    /// nanoseconds.
+    longest_playlist: i64,
+}
+
+impl Listed {
+    /// How long it lasts, in nanoseconds. Never negative: a segment that
+    /// seems to end before it starts must not shorten what is kept.
+    fn length(&self) -> i64 {
+        (self.info.end_pts - self.info.start_pts).max(0)
+    }
+}
+
+/// A segment that has left the playlist and whose file is kept (#862).
+#[derive(Debug)]
+struct Retired {
+    path: PathBuf,
+    /// For how much more of the stream, in nanoseconds.
+    keep: i64,
 }
 
 /// HLS sink statistics.
@@ -660,6 +695,7 @@ mod tests {
         let listed = |info| Listed {
             info,
             marks: Marks::default(),
+            longest_playlist: 0,
         };
         let sink = HlsSink {
             config,
@@ -1174,6 +1210,59 @@ mod tests {
         // the last playlist but one.
         sink.finalize().unwrap();
         assert_eq!(segments_on_disk(&dir, 9), [3, 4, 5, 6, 7, 8]);
+    }
+
+    /// A segment longer than those after it is kept for as long as it lasts
+    /// and the longest playlist that listed it does (RFC 8216 §6.2.2,
+    /// #862). Counted in segments, it was deleted two seconds early here.
+    #[test]
+    fn a_long_segment_is_kept_by_its_length_not_by_a_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = live_sink_in(&dir, 2);
+        // Segment 1 is two seconds long: there is no keyframe at one second.
+        feed(&mut sink, 0, 10, |m| m);
+        feed(&mut sink, 1_000, 10, |mut m| {
+            m.flags = m.flags.remove(crate::metadata::BufferFlags::SYNC_POINT);
+            m
+        });
+        // Then a segment a second. It leaves the playlist at four seconds,
+        // last listed with segment 2 by a playlist of three seconds, so its
+        // file is due at 4 + 2 + 3.
+        for second in 2..9u64 {
+            feed(&mut sink, second * 1_000, 10, |m| m);
+        }
+        assert_eq!(
+            listed_on_disk(&dir),
+            ["segment_000006.ts", "segment_000007.ts"]
+        );
+        assert_eq!(segments_on_disk(&dir, 9), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // At nine seconds segments 2 and 3 are due too: 2 was listed by the
+        // three-second playlist as well and left at five, 3 only by ones of
+        // two seconds and left at six.
+        feed(&mut sink, 9_000, 10, |m| m);
+        assert_eq!(segments_on_disk(&dir, 10), [4, 5, 6, 7, 8, 9]);
+    }
+
+    /// A VOD playlist is the whole recording, whatever `playlist_length`
+    /// says (#802): with `is_vod` alone set, the default of five slid it
+    /// and deleted the start of the recording.
+    #[test]
+    fn a_vod_keeps_every_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = HlsSink::new(HlsConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 1.0,
+            playlist_length: 1,
+            is_vod: true,
+            ..Default::default()
+        })
+        .unwrap();
+        feed(&mut sink, 0, 80, |m| m);
+        let playlist = written(sink, &dir);
+        assert_eq!(playlist.media_sequence, 1);
+        assert_eq!(playlist.segments.len(), 8);
+        assert_eq!(segments_on_disk(&dir, 9), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     /// A retired segment the sink cannot delete is logged; one already gone
