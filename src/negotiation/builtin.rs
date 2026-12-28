@@ -283,14 +283,24 @@ impl ConverterElement for Identity {
 // Factory helpers: read the target out of the request
 // ============================================================================
 
-/// The pixel format the downstream element wants, if it pins one the
-/// converter can write — it reads 10-bit and does not write it (#324).
+/// The pixel format the downstream element wants, if it names one the
+/// converter can write — it reads 10-bit and does not write it (#324). Of a
+/// downstream end that lists several, the first it can write (#807): a sink
+/// taking P010 or I420 gets I420.
 fn target_pixel_format(request: &ConversionRequest) -> Option<crate::converters::PixelFormat> {
     let FormatCaps::VideoRaw(caps) = &request.output else {
         return None;
     };
-    let format = caps.pixel_format.fixate()?;
-    (format.is_convertible() && !format.is_high_bit_depth()).then_some(format)
+    if matches!(caps.pixel_format, CapsValue::Any) {
+        return None;
+    }
+    // The sink's caps first: a list met with a list keeps the order of the
+    // first, and the preference is the sink's.
+    caps.pixel_format
+        .intersect(&CapsValue::List(
+            crate::converters::PixelFormat::CONVERTIBLE.to_vec(),
+        ))?
+        .fixate()
 }
 
 /// The geometry the downstream element wants, if it pins one.

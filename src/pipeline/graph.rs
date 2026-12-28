@@ -778,10 +778,10 @@ impl Pipeline {
     ///
     /// When it inserts converters, it negotiates the graph again with them in
     /// it, and inserts what that pass finds too — a converter can disagree
-    /// with its own neighbour, as the scaler a downscale puts first does with
-    /// a 10-bit source — until a pass finds nothing to convert (#739). A
-    /// graph that still needs converters after four rounds is an error that
-    /// names its links; a successful `prepare()` leaves
+    /// with its own neighbour, as a scaler does with a 10-bit source — until
+    /// a pass finds nothing to convert (#739). A graph that still needs
+    /// converters after four rounds is an error that names its links; a
+    /// successful `prepare()` leaves
     /// [`pending_converters`](Self::pending_converters) empty. That error
     /// leaves the converters already inserted in the graph, and the
     /// pipeline has no way to take them out: calling `prepare()` (or
@@ -859,12 +859,13 @@ impl Pipeline {
     /// How many rounds of insertion `prepare()` runs before it gives up on a
     /// graph whose converters do not settle (#739).
     ///
-    /// A chain that settles does so in a round or two: the scaler a 10-bit
-    /// downscale puts first gets a `videoconvert` in front of it, and the
-    /// next pass finds nothing. The bound is for a converter whose declared
-    /// caps re-create the conflict it was inserted for (a `videoconvert`
-    /// asked for a format it does not write emits its default), which would
-    /// otherwise be inserted for ever.
+    /// A chain that settles does so in a round or two: the scaler between a
+    /// 10-bit source and a smaller sink of any pixel format gets a
+    /// `videoconvert` in front of it, and the next pass finds nothing. The
+    /// bound is for a converter whose declared caps re-create the conflict it
+    /// was inserted for, which would otherwise be inserted for ever. The
+    /// solver keeps the built-in ones out of that by refusing a pixel format
+    /// or a channel count they do not convert (#807, #778).
     const CONVERTER_ROUNDS: usize = 4;
 
     /// Splice in the converter chains negotiation found, pass after pass,
