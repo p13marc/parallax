@@ -792,25 +792,37 @@ impl MuxerSyncState {
 
     /// The next input to write: the head of whichever pad is earliest, taken
     /// off its queue. With a `limit`, only heads at or before it count — an
-    /// interval's worth, one at a time; with none, everything, in order.
+    /// interval's worth, one at a time — and those of an older timeline than
+    /// one of them, or than one already written; with none, everything, in
+    /// order.
     ///
     /// This is [`collect_for_output`](Self::collect_for_output) without the
     /// list: a muxer that takes inputs from here as it writes them asks the
     /// heap for nothing per interval, where collecting them built a vector
     /// per pad and another to merge them into (#381).
     pub fn pop_next(&mut self, limit: Option<ClockTime>) -> Option<CollectedInput> {
+        let due = |head: &TimestampedBuffer| limit.is_none_or(|limit| head.pts <= limit);
+        // The newest timeline written, or about to be: a head on it is due.
+        let newest = self
+            .pads
+            .values()
+            .filter_map(|state| state.queue.front())
+            .filter(|head| due(head))
+            .map(|head| head.timeline)
+            .fold(self.crossed, u32::max);
         let (&pad_id, _) = self
             .pads
             .iter()
             .filter_map(|(pad, state)| {
                 let head = state.queue.front()?;
-                // A head from before a break already written is late, not
-                // early: its timestamps are the old timeline's, and after a
-                // backward jump they would read as seconds ahead of a target
-                // that now counts the new one — with the pad's newer
-                // buffers stuck behind it.
-                let late = head.timeline < self.crossed;
-                (late || limit.is_none_or(|limit| head.pts <= limit)).then(|| {
+                // A head from before that break is late, not early: its
+                // timestamps are the old timeline's, and after a backward
+                // jump they would read as seconds ahead of a target that
+                // now counts the new one — with the pad's newer buffers
+                // stuck behind it. It goes before the break is written, not
+                // after it (#818).
+                let late = head.timeline < newest;
+                (late || due(head)).then(|| {
                     let key = decode_key(
                         head.buffer.metadata(),
                         head.pts,
@@ -1342,6 +1354,33 @@ mod tests {
         // What is on the new timeline still waits for its time.
         sync.push(video, make_buffer(10_021, 2)).unwrap();
         assert!(sync.pop_next(limit).is_none());
+    }
+
+    /// One pad has crossed a backward jump, and its new timeline's head is
+    /// due, a small time now; another pad's last frame from before the jump
+    /// is past the target. The old frame goes first all the same (#818): it
+    /// was not due until the break had been written, and came after it.
+    #[test]
+    fn a_new_timeline_waits_for_an_old_tail_past_the_target() {
+        let mut sync = MuxerSyncState::new(MuxerSyncConfig::new());
+        let video = sync.add_pad(PadInfo::new("video_0", StreamType::Video));
+        let audio = sync.add_pad(PadInfo::new("audio_0", StreamType::Audio));
+        sync.push(video, make_buffer(10_000, 0)).unwrap();
+        sync.push(audio, make_buffer(10_000, 0)).unwrap();
+        sync.push(audio, make_buffer(10_020, 1)).unwrap();
+        sync.push(audio, make_buffer(10_060, 2)).unwrap();
+        sync.push(video, discont(make_buffer(0, 1))).unwrap();
+
+        assert_eq!(
+            take_due(&mut sync, 10_040),
+            [
+                (StreamType::Video, Some(10_000), 0),
+                (StreamType::Audio, Some(10_000), 0),
+                (StreamType::Audio, Some(10_020), 0),
+                (StreamType::Audio, Some(10_060), 0),
+                (StreamType::Video, Some(0), 1),
+            ]
+        );
     }
 
     /// A pad behind a written break is muxed as it arrives. For an old tail
