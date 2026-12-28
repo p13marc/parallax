@@ -184,6 +184,7 @@ impl Player {
         self.seek.due = Some(Instant::now());
         self.seek.accurate = true;
         self.seek.early = Duration::ZERO;
+        self.seek.stepped_from = None;
     }
 
     pub(super) fn aim(&mut self, target_ns: u64) {
@@ -191,6 +192,7 @@ impl Player {
         self.seek.due = Some(Instant::now() + SEEK_DEBOUNCE);
         self.seek.accurate = false;
         self.seek.early = Duration::ZERO;
+        self.seek.stepped_from = None;
     }
 
     /// Step one frame, pausing first (#281).
@@ -230,7 +232,7 @@ impl Player {
             self.update(Message::TogglePause)
         };
 
-        let target = step_target(self.step_origin(), frame, frames, self.duration());
+        let target = step_target(self.step_origin(frames), frame, frames, self.duration());
 
         // No debounce: holding `.` should step frame by frame, not coalesce
         // four presses into one. And ACCURATE, or the seek lands on the
@@ -239,31 +241,61 @@ impl Player {
         self.seek.due = None;
         self.seek.accurate = true;
         self.seek.early = self.half_a_frame();
+        self.seek.stepped_from = self.picture_at().or(self.seek.stepped_from);
         self.dispatch_seek();
         task
     }
 
-    /// Where a step counts from: the picture on screen, or the one on its
-    /// way.
+    /// Where a step of `frames` counts from.
     ///
     /// The last aim if there is one, for the same reason `seek_relative`
     /// walks from it: `position()` does not move until the seek's Segment
     /// lands, so counting from it would make the second of two quick steps
-    /// undo the first. And where the last seek landed until its picture has
-    /// been shown: the position is then the place aimed at, which for a step
-    /// is ahead of the picture ([`SeekState::early`]). Otherwise the picture,
-    /// not the sound, which may have run on into the time of the next one: a
-    /// step back from there would show the same picture again.
-    pub(super) fn step_origin(&self) -> i64 {
-        let landed = self
-            .seek
-            .landed
-            .filter(|_| self.shown_since_the_seek() != Some(true));
-        self.seek
-            .target()
-            .or(landed)
-            .or_else(|| Some(self.up_to_the_picture(self.position.to_option()?.nanos())))
-            .unwrap_or(0) as i64
+    /// undo the first. Otherwise the [`place`](Self::place) the film is at,
+    /// but for one thing: a step back over a gap, as a dropped frame leaves,
+    /// brings up the picture it started from, and the next one goes on from
+    /// where that one aimed, or it would never get past.
+    pub(super) fn step_origin(&self, frames: i32) -> i64 {
+        let place = self.place().unwrap_or(0);
+        let past_a_gap = self.seek.landed.filter(|landed| {
+            frames < 0
+                && self
+                    .seek
+                    .stepped_from
+                    .is_some_and(|from| *landed < from && from <= place)
+        });
+        self.seek.target().or(past_a_gap).unwrap_or(place) as i64
+    }
+
+    /// The place the film is at, with no seek on its way: that of the picture
+    /// on screen.
+    ///
+    /// The picture's and not the position, which the sound may have run on
+    /// from. And where the last seek landed until its picture is there, the
+    /// position being the place aimed at until then, which for a step is
+    /// ahead of the picture ([`SeekState::early`]). A step past the last
+    /// picture, into what only the sound has left, never gets one: then it is
+    /// the picture still on screen.
+    pub(super) fn place(&self) -> Option<u64> {
+        let position = || {
+            let read = self.engine.as_ref().filter(|_| !self.ended);
+            let position = read.map_or(self.position, Engine::position);
+            Some(position.to_option()?.nanos())
+        };
+        let Some(landed) = self.seek.landed else {
+            return self.picture_at().or_else(position);
+        };
+        match self.shown_since_the_seek() {
+            Some(true) => self.picture_at().or_else(position),
+            Some(false) => {
+                let waited = self.seek.sent.map(|sent| sent.elapsed());
+                let none_there = waited.is_some_and(|waited| waited >= SEEK_SUPERSEDE);
+                let stayed = self.seek.stepped_from.filter(|from| *from < landed);
+                Some(stayed.filter(|_| none_there).unwrap_or(landed))
+            }
+            // No pictures at all: the later one, as `run_failed` has it.
+            None => position().max(Some(landed)),
+        }
     }
 
     /// Whether the picture on screen came after the last seek was sent.

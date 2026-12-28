@@ -256,6 +256,8 @@ commit messages and the Forgejo releases.
   way. `,` no longer sticks on a picture whose timestamp the file rounded, as
   Matroska does at 23.976 frames a second. A change of track while paused no
   longer plays a moment without sound to find its picture (#950).
+- **Player**: the statistics panel no longer says that the pictures are over
+  once a seek has brought them back (#950).
 
 ### Removed
 

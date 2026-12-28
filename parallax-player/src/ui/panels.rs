@@ -440,7 +440,17 @@ pub(crate) fn twitch_buttons(
 /// in the ⚙ menu; this panel only reports.
 pub fn stats(player: &Player) -> Element<'_, Message> {
     let line = |s: String| text(s).size(12).color(style::white(0.9));
-    let mut lines = column![text(player.status.clone()).size(13)].spacing(2);
+    // Read now, not remembered: a seek brings pictures back that had ended.
+    let ended = player
+        .engine
+        .as_ref()
+        .filter(|_| !player.ended)
+        .and_then(|engine| engine.mailbox.end_reason());
+    let status = match ended {
+        Some(reason) => format!("{} · {reason:?}", player.status),
+        None => player.status.clone(),
+    };
+    let mut lines = column![text(status).size(13)].spacing(2);
 
     // Why the seek bar has no previews (#282). A limit worth surfacing rather
     // than hiding: "no cue table" is a fact about the file, and a user seeing

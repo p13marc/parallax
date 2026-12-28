@@ -2192,20 +2192,116 @@ async fn every_seek_while_paused_shows_its_picture() {
 async fn a_held_step_key_shows_pictures_on_the_way() {
     let mut player = paused_file().await;
     let (count, at) = on_screen(&player);
-    for _ in 0..8 {
-        let _ = player.update(Message::StepBy(1));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut steps = 0;
+    while on_screen(&player).0 < count + 3 {
+        assert!(Instant::now() < deadline, "{:?}", on_screen(&player));
+        // The key does not repeat past the end of the film.
+        if steps < 12 {
+            let _ = player.update(Message::StepBy(1));
+            steps += 1;
+        }
         look_on(&mut player, 30).await;
     }
-    let (on_the_way, _) = on_screen(&player);
-    assert!(on_the_way > count + 2, "{count} then {on_the_way}");
-    let last = at.unwrap() + 800;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let last = at.unwrap() + 100 * steps;
     while on_screen(&player).1 != Some(last) {
         assert!(Instant::now() < deadline, "{:?}", on_screen(&player));
         window_turn(&mut player).await;
     }
     assert!(player.paused);
     player.engine.take().unwrap().teardown().await;
+}
+
+/// Ticks are 50 ms apart and the picture comes between two of them. The next
+/// press counts from that picture, not from the place aimed at, which is
+/// half a frame ahead of it: `.` showed the same picture twice, and `,` left
+/// one out (#950).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_counts_from_a_picture_no_tick_has_seen() {
+    let mut player = paused_file().await;
+    let mut at = on_screen(&player).1.unwrap();
+    for frames in [1, 1, 1, -1, -1, -1, 1] {
+        let (count, _) = on_screen(&player);
+        let _ = player.update(Message::StepBy(frames));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // The seek is reported done, and its place read, with no picture yet.
+        while player.seek.in_flight.is_some() || player.seek.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let _ = player.update(Message::Tick);
+        }
+        while on_screen(&player).0 == count {
+            assert!(Instant::now() < deadline, "no picture");
+            let mailbox = &player.engine.as_ref().unwrap().mailbox;
+            let now = mailbox.clock().unwrap().now();
+            let _ = mailbox.take_due(now, parallax_iced::DEFAULT_MAX_LATENESS);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        at = at.saturating_add_signed(100 * i64::from(frames));
+        assert_eq!(on_screen(&player).1, Some(at), "by {frames}");
+    }
+    player.engine.take().unwrap().teardown().await;
+}
+
+/// `.` past the last picture has nothing to show, however often it is
+/// pressed: `,` then goes back one from the picture still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_back_from_where_there_is_no_picture_counts_from_the_last() {
+    let mut player = paused_file().await;
+    let (count, _) = on_screen(&player);
+    player.seek_held(1_900_000_000, false);
+    until_shown(&mut player, count + 1, "the last picture").await;
+    for _ in 0..2 {
+        let _ = player.update(Message::StepBy(1));
+        look_on(&mut player, 1_100).await;
+        assert_eq!(on_screen(&player), (count + 1, Some(1_900)));
+    }
+    let _ = player.update(Message::StepBy(-1));
+    until_shown(&mut player, count + 2, "a step back").await;
+    assert_eq!(on_screen(&player).1, Some(1_800));
+    player.engine.take().unwrap().teardown().await;
+}
+
+/// A step back over a dropped frame brings up the picture it started from.
+/// The next press goes on back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_back_gets_past_a_gap() {
+    let mut player = paused_file().await;
+    let (count, _) = on_screen(&player);
+    player.seek_held(1_000_000_000, false);
+    until_shown(&mut player, count + 1, "a picture").await;
+    look_on(&mut player, 60).await;
+    assert_eq!(on_screen(&player).1, Some(1_000));
+    // As though `,` had been pressed here and aimed at 900, where this film
+    // had none.
+    player.seek.stepped_from = Some(1_000_000_000);
+    player.seek.landed = Some(900_000_000);
+    assert_eq!(player.step_origin(1), 1_000_000_000);
+    let _ = player.update(Message::StepBy(-1));
+    until_shown(&mut player, count + 2, "a step back").await;
+    assert_eq!(on_screen(&player).1, Some(800));
+    player.engine.take().unwrap().teardown().await;
+}
+
+/// A track changed after a step has landed and before its picture is there:
+/// the film comes back at the picture stepped to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_track_changed_before_a_steps_picture_keeps_the_step() {
+    let mut player = paused_file().await;
+    let at = on_screen(&player).1.unwrap();
+    let _ = player.update(Message::StepBy(1));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while player.seek.target().is_some() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let _ = player.update(Message::Tick);
+    }
+    let _ = player.reopen_current();
+    let expected = ResumeAt {
+        at: (at + 100) * 1_000_000,
+        play: false,
+    };
+    assert_eq!(player.resume_at, Some(expected));
 }
 
 /// A step from the last picture has none to show. The film stays open and

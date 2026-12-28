@@ -610,12 +610,6 @@ impl Player {
             resumed = false;
         }
 
-        if let Some(engine) = &self.engine
-            && let Some(reason) = engine.mailbox.end_reason()
-        {
-            self.status = format!("{} · {reason:?}", engine.source.summary());
-        }
-
         // The A–B loop (#327): back to the start once the end is reached.
         // Not while a seek is on its way, and once a wrap — the position
         // is the old one until a picture from the new place is shown, which
@@ -700,13 +694,11 @@ impl Player {
         // A paused film stays paused across a track or device change, and
         // nothing of its opening is seen or heard on the way (#315).
         let play = !self.paused && !self.ended;
-        let position = self.position.to_option().map(|p| p.nanos());
-        let at = match (self.seek.target(), position) {
-            (Some(target), _) => target,
-            (None, Some(at)) if play => at,
+        let at = match self.seek.target() {
+            Some(target) => target,
+            None if play => self.position.to_option().map_or(0, |p| p.nanos()),
             // The same picture stays up.
-            (None, Some(at)) => self.up_to_the_picture(at),
-            (None, None) => 0,
+            None => self.place().unwrap_or(0),
         };
         // A live stream has no "where it was": it is rejoined at the edge.
         // Nor has anything else that cannot seek, and asking it to would

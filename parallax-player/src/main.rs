@@ -903,6 +903,10 @@ struct SeekState {
     /// anything from there does, and until something has, `position()` is the
     /// old place, then a count from zero.
     landed: Option<u64>,
+    /// Where the picture on screen was when the last step was asked for. A
+    /// step that brings up no earlier one, or none at all, is told by it
+    /// ([`Player::place`], [`Player::step_origin`]).
+    stepped_from: Option<u64>,
     /// Whether the pending seek must land on the frame asked for (#281).
     ///
     /// A scrub wants the nearest keyframe — it is faster and nobody can see
@@ -1486,15 +1490,16 @@ impl Player {
     /// whose timestamps are not places in the recording, nor for a picture
     /// from before a seek.
     fn up_to_the_picture(&self, at: u64) -> u64 {
-        self.engine
-            .as_ref()
-            .filter(|engine| engine.hls.is_none())
-            .and_then(|engine| {
-                let paced = engine.mailbox.last_presented()?;
-                (paced.generation == engine.mailbox.generation())
-                    .then(|| paced.frame.data.metadata().pts.to_option())?
-            })
-            .map_or(at, |shown| at.min(shown.nanos()))
+        self.picture_at().map_or(at, |shown| at.min(shown))
+    }
+
+    /// The time of the picture on screen, if it belongs to where the film is
+    /// now, and if it is a place in it.
+    fn picture_at(&self) -> Option<u64> {
+        let engine = self.engine.as_ref().filter(|e| e.hls.is_none())?;
+        let paced = engine.mailbox.last_presented()?;
+        let shown = paced.frame.data.metadata().pts.to_option()?;
+        (paced.generation == engine.mailbox.generation()).then(|| shown.nanos())
     }
 
     /// After the end, a seek rebuilds at its target instead of being sent to
@@ -2509,7 +2514,8 @@ impl Player {
                     else {
                         return Task::none();
                     };
-                    let target = step_target(self.step_origin(), frame, frames, self.duration());
+                    let target =
+                        step_target(self.step_origin(frames), frame, frames, self.duration());
                     return self.restart_at(self.up_to_the_picture(target), false);
                 }
                 self.step(frames)
