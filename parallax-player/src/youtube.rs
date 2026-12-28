@@ -485,9 +485,10 @@ impl Caption {
             .unwrap_or_else(|_| Err(format!("no answer within {CAPTION_TIMEOUT:?}")))
             .map_err(|why| format!("Could not get the {} subtitles: {why}", self.label()))?;
         // YouTube answers 200 and nothing when it would rather not.
-        Sidecar::parse(&text)
-            .map(Arc::new)
-            .map_err(|_| format!("YouTube sent no {} subtitles", self.label()))
+        Sidecar::parse(&text).map(Arc::new).map_err(|e| {
+            tracing::debug!("{self:?}: {} bytes, {e}", text.len());
+            format!("YouTube sent no {} subtitles", self.label())
+        })
     }
 
     async fn download(&self) -> Result<String, String> {
@@ -1351,7 +1352,8 @@ mod tests {
     // `captions.json` is `vod.json`'s formats under the id, title, channel,
     // duration and language of dQw4w9WgXcQ, with three of its `subtitles`
     // and three of its `automatic_captions` as yt-dlp 2026.12.12 printed
-    // them on 2026-12-28 (#930), their addresses scrubbed as the rest are.
+    // them on 2026-12-28 (#930), their addresses scrubbed as the rest are;
+    // `_version` is still `vod.json`'s.
     const CAPTIONS: &str = include_str!("../tests/fixtures/youtube/captions.json");
     // `playlist.json` is `yt-dlp -J --flat-playlist -I 1:3` of the public
     // "Blender Conference 2024" playlist, signed out, on 2026-12-13 (#510),
@@ -1739,7 +1741,7 @@ mod tests {
 
     /// YouTube answers 200 and nothing when it would rather not say.
     #[tokio::test]
-    async fn an_empty_subtitle_file_is_said_to_be_one() {
+    async fn subtitles_that_cannot_be_had_say_why() {
         let site = crate::stream::fixture::site(&[]);
         site.lock().unwrap().insert("/en".into(), Vec::new());
         let addr = crate::stream::fixture::serve(site).await;
@@ -1751,8 +1753,20 @@ mod tests {
             url: format!("http://{addr}/en"),
             family: Some(IpFamily::V4),
         };
-        let why = caption.load().await.unwrap_err();
+        let why = caption.clone().load().await.unwrap_err();
         assert_eq!(why, "YouTube sent no English subtitles");
+
+        // And a server that cannot be reached is named without the address.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let unreachable = Caption {
+            url: format!("http://{addr}/en?signature=SECRET"),
+            ..caption
+        };
+        let why = unreachable.load().await.unwrap_err();
+        assert!(why.starts_with("Could not get the English"), "{why}");
+        assert!(!why.contains("SECRET"), "{why}");
     }
 
     #[test]

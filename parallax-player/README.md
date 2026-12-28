@@ -259,7 +259,7 @@ this far — the player will not open it at all.
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
 | `a` | the next audio track (a stream's next language) |
-| `j` | the next subtitle track, then off (of a YouTube video, the ones in your languages, if it has any) |
+| `j` | the next subtitle track, then off (of a YouTube video, its own in your languages, if it has any; a `.srt` file is chosen in ⚙) |
 | `s` | playback speed |
 | `Shift+F10` | playback options (⚙) |
 | `↑` `↓` `Home` `End`, `Enter` | in an open ⚙ or ☰ menu: move through its entries, choose one |
