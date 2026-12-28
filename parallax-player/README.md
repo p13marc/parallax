@@ -189,7 +189,8 @@ offered in ⚙ → Subtitles; opening or dropping a `.srt` while a film plays
 attaches it to that film and shows it; ⚙ → Subtitles → *Load from File…*
 asks for one. `--sub FILE.srt` attaches to the first file on the command
 line. A sidecar is timed against the film's own position, so seeking, speed
-and going backwards keep it in step.
+and going backwards keep it in step. The file may be UTF-8, UTF-16 with a
+byte-order mark, or Windows-1252 (Latin-1).
 
 A file left part-way through (more than 10 s in, less than 95 % of the way)
 is remembered, and opening it again offers **Resume** or **Start Again**

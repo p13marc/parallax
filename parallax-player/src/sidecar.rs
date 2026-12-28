@@ -105,14 +105,55 @@ pub fn label(sidecar: &Path, video: Option<&Path>) -> String {
     }
 }
 
+/// The text of a subtitle file. SubRip declares no encoding, so this goes by
+/// the bytes: UTF-16 announces itself with a byte-order mark, and what is not
+/// UTF-8 is most often Windows-1252 (Latin-1 with its gaps filled).
+///
+/// Bytes that are not UTF-8 may also be a damaged UTF-8 file. One valid
+/// multi-byte sequence is taken as the sign of that, and the file then loses
+/// its damaged characters and keeps the rest: read as Windows-1252 it would
+/// lose every accent.
+fn decode(bytes: &[u8]) -> String {
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => return decode_utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => return decode_utf16(rest, u16::from_be_bytes),
+        _ => {}
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.utf8_chunks().any(|chunk| !chunk.valid().is_ascii()) {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        // Plain ASCII comes this way too, and reads the same either way.
+        bytes.iter().map(|&b| windows_1252(b)).collect()
+    }
+}
+
+fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+    let units = bytes.as_chunks().0.iter().map(|&pair| unit(pair));
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
+
+/// Windows-1252 is Latin-1, which is the first 256 code points, except for
+/// 0x80 to 0x9F. The five bytes it leaves undefined stay control characters.
+fn windows_1252(byte: u8) -> char {
+    const HIGH_CONTROLS: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => HIGH_CONTROLS[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
 /// Read and parse a SubRip file. Blocking: run it off the interface thread.
 pub fn load(path: &Path) -> Result<Arc<Sidecar>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // SubRip has no declared encoding and plenty of files are Latin-1; a
-    // replacement character beats refusing the whole file.
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let sidecar = Sidecar::parse(text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let sidecar =
+        Sidecar::parse(&decode(&bytes)).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Arc::new(sidecar))
 }
 
@@ -254,21 +295,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn a_latin1_file_with_a_bom_still_loads() {
-        let dir = std::env::temp_dir().join(format!("parallax-sidecar-l1-{}", std::process::id()));
+    /// The one cue of a file that holds `bytes`, read from disk.
+    fn loaded(name: &str, bytes: &[u8]) -> String {
+        let dir =
+            std::env::temp_dir().join(format!("parallax-sidecar-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("film.srt");
-        let mut bytes = "\u{feff}1\n00:00:01,000 --> 00:00:02,000\nCaf"
-            .as_bytes()
-            .to_vec();
-        bytes.push(0xE9); // Latin-1 é, not UTF-8
-        bytes.extend_from_slice(b"\n\n");
         std::fs::write(&path, bytes).unwrap();
-        let sidecar = load(&path).unwrap();
-        let on = sidecar.active(ClockTime::from_millis(1_500));
-        assert_eq!(on.len(), 1);
-        assert!(on[0].text.starts_with("Caf"));
+        let sidecar = load(&path);
         std::fs::remove_dir_all(&dir).unwrap();
+        let on = sidecar.unwrap().active(ClockTime::from_millis(1_500));
+        assert_eq!(on.len(), 1);
+        on[0].text.clone()
+    }
+
+    const TIMING: &[u8] = b"1\r\n00:00:01,000 --> 00:00:02,000\r\n";
+
+    #[test]
+    fn a_latin1_file_with_a_bom_still_loads() {
+        let bytes = [b"\xEF\xBB\xBF", TIMING, b"Caf\xE9\r\n\r\n"].concat();
+        assert_eq!(loaded("l1-bom", &bytes), "Café");
+    }
+
+    #[test]
+    fn a_windows_1252_file_keeps_its_accents() {
+        let bytes = [TIMING, b"\xC0 l\x92\x9Cuvre, 5 \x80\r\n"].concat();
+        assert_eq!(loaded("cp1252", &bytes), "À l\u{2019}œuvre, 5 €");
+    }
+
+    #[test]
+    fn a_utf16_file_is_read() {
+        let text = format!(
+            "\u{feff}{}Ça va 🙂\r\n",
+            std::str::from_utf8(TIMING).unwrap()
+        );
+        let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(loaded("utf16le", &le), "Ça va 🙂");
+        assert_eq!(loaded("utf16be", &be), "Ça va 🙂");
+    }
+
+    /// Read as Windows-1252, one bad byte would cost every other accent.
+    #[test]
+    fn a_damaged_utf8_file_loses_only_the_damaged_character() {
+        let bytes = [
+            "\u{feff}".as_bytes(),
+            TIMING,
+            "Été caf".as_bytes(),
+            b"\xC3\r\n",
+        ]
+        .concat();
+        assert_eq!(loaded("damaged", &bytes), "Été caf\u{fffd}");
     }
 }
