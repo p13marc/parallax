@@ -105,13 +105,14 @@ so rather than offering controls that do nothing:
   rebuild stays in the viewing session the stream was opened in, so on
   twitch.tv a quality change does not bring the opening advertisement back;
 - a stream whose sound comes in several languages — a YouTube video with
-  dubbed tracks — plays as it was made when you understand that language,
-  else dubbed in the first of yours it offers, else as it was made. Yours
-  are the ones set under **⚙ → Audio → Languages I Understand…** (`fr, en`,
-  best first; it is under ⚙ → Subtitles too, for a video in one language), or `--audio-lang` for one run (until you set some in it); without
-  either, the system's (`LANGUAGE` then `LANG`). **⚙ → Audio** lists its languages and
-  `a` goes round them; a choice is that stream's, and stays across a
-  quality change;
+  dubbed tracks — plays as it was made when you understand that language, else
+  dubbed in the first of yours it offers, else as it was made. Yours are the
+  ones set under **⚙ → Audio → Languages I Understand…** (`fr, en`, best
+  first; it is under ⚙ → Subtitles too, and on ⚙'s first page while nothing is
+  open), or `--audio-lang` for one run (until you set some in it); without
+  either, the system's (`LANGUAGE` then `LANG`). **⚙ → Audio** lists its
+  languages and `a` goes round them; a choice is that stream's, and stays
+  across a quality change;
 - a stream that **runs dry** — YouTube serves each request at a fraction of
   what a 1080p video needs, so the player downloads four segments at once,
   and even so the first ones can come slowly — pauses with "Buffering… n %"

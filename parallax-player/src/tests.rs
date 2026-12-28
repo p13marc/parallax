@@ -2892,14 +2892,19 @@ fn a_cursor_does_not_outlive_its_menu() {
     assert_eq!(player.menu_row(), None);
 }
 
-/// With nothing playing the ⚙ menu is down to the speed, and walking a
-/// menu with no rows at all must not divide by their count.
+/// With nothing playing the ⚙ menu is down to the speed and the languages
+/// the next video opens in, and walking a menu with no rows at all must not
+/// divide by their count.
 #[test]
 fn a_menu_with_little_in_it_takes_the_keys_quietly() {
     let mut player = idle_player();
     let rows = ui::menu_actions(&player, Menu::Options(Page::Root));
     assert!(
-        matches!(rows[..], [Message::OpenPage(Page::Speed)]),
+        matches!(
+            &rows[..],
+            [Message::OpenPage(Page::Speed), Message::FromMenu(languages)]
+                if matches!(**languages, Message::EditLanguages)
+        ),
         "{rows:?}"
     );
     let _ = player.handle(Message::OpenMenu(Menu::Volume));
@@ -3195,6 +3200,25 @@ async fn the_subtitles_button_turns_the_same_ones_on_again() {
     let _ = player.update(Message::TrackOff(engine::TrackKind::Subtitle));
     let _ = player.update(Message::ToggleSubtitles);
     assert_eq!(player.subtitles_on(), Some(file("b.srt")));
+
+    // And off with `j`, after the last of a video's own.
+    let caption = |id: &str| youtube::Caption {
+        id: id.into(),
+        language: id.into(),
+        name: id.into(),
+        generated: false,
+        url: String::new(),
+        family: None,
+    };
+    let about = &mut player.playlist.current_entry_mut().unwrap().about;
+    about.captions = vec![caption("de"), caption("es")];
+    let last = Some(Shown::Own(Subtitle::Caption("es".into())));
+    let _ = player.update(Message::ShowCaption("es".into()));
+    assert_eq!(player.subtitles_on(), last);
+    let _ = player.update(Message::CycleTrack(engine::TrackKind::Subtitle));
+    assert_eq!(player.subtitles_on(), None);
+    let _ = player.update(Message::ToggleSubtitles);
+    assert_eq!(player.subtitles_on(), last);
 }
 
 /// #327: the loop key against a real file. Where the film "is" is where

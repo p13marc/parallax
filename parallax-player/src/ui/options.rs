@@ -340,6 +340,11 @@ fn root<'a>(player: &'a Player, rows: &mut Rows) -> Column<'a> {
     for (page, value) in pages {
         list = list.push(opens(rows, title(page).into(), value, page));
     }
+    // It decides what the next video opens in, so it is set before one is
+    // too, when neither page that has it is there.
+    if player.source().is_none() {
+        list = list.push(separator()).push(languages(rows));
+    }
     list
 }
 
@@ -355,6 +360,7 @@ fn speeds<'a>(player: &'a Player, rows: &mut Rows) -> Column<'a> {
             Message::SpeedTo(rate),
         ));
     }
+    // Said before a speed is chosen, because choosing one closes the menu.
     // Audio is muted away from 1x — `AlsaSink` plays at the hardware rate and
     // this tree has no pitch-preserving time-stretch — so say so rather than
     // leave the user wondering whether the sound broke.
