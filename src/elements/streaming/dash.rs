@@ -318,6 +318,17 @@ struct Listing<'a> {
 }
 
 impl Listing<'_> {
+    /// Where the Period's first listed segment starts in the presentation,
+    /// in nanoseconds: past `Period@start` once a live window has slid into
+    /// it.
+    fn start(&self) -> i64 {
+        let first = self
+            .segments
+            .first()
+            .map_or(self.period.origin, |segment| segment.start_pts);
+        self.period.start + (first - self.period.origin)
+    }
+
     /// Where the Period's last listed segment ends in the presentation, in
     /// nanoseconds.
     fn end(&self) -> i64 {
@@ -482,11 +493,15 @@ impl DashSink {
             ));
             // What the window holds: without it a client reads the time
             // shift as unbounded, and may start further back than is kept.
-            // With nothing listed (a stream that ended before its first
-            // segment) there is no window to state: the sum of no
-            // durations wrote `PT-0.000S` (#680).
-            if self.config.segment_window > 0 && !self.segments.is_empty() {
-                let window: f64 = self.segments.iter().map(|s| s.duration).sum();
+            // From where the first listed segment starts to where the last
+            // one ends: a sum of the durations would leave out the wait
+            // between two Periods (#864). With nothing listed (a stream
+            // that ended before its first segment) there is no window to
+            // state (#680).
+            if self.config.segment_window > 0
+                && let (Some(first), Some(last)) = (listed.first(), listed.last())
+            {
+                let window = (last.end() - first.start()) as f64 / 1e9;
                 mpd.push_attribute(("timeShiftBufferDepth", format!("PT{window:.3}S").as_str()));
             }
         } else {
@@ -1665,6 +1680,43 @@ mod tests {
         assert_eq!(
             attribute(&mpd, "mediaPresentationDuration"),
             [format!("PT{:.3}S", (start + 200_000_000) as f64 / 1e9)],
+            "{mpd}"
+        );
+    }
+
+    /// The time shift a live manifest states is from where its first listed
+    /// segment starts to where its last one ends (#864). The sum of the
+    /// segments' durations left out the wait between two Periods, so a
+    /// client read the oldest listed segments as out of reach.
+    #[test]
+    fn the_time_shift_covers_the_wait_between_two_periods() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = DashSink::new(DashConfig {
+            output_dir: dir.path().to_path_buf(),
+            segment_duration: 0.1,
+            segment_window: 3,
+            is_live: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for pts_ms in [0, 100, 200] {
+            sync_point(&mut sink, pts_ms);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // The source comes back on a timeline that starts at zero again.
+        sync_point(&mut sink, 0);
+        sync_point(&mut sink, 100);
+
+        // Four segments closed and three listed: the window opens 100 ms
+        // into the first Period and ends 100 ms into the second.
+        let mpd = manifest(&dir);
+        let periods = periods_of(&mpd);
+        assert_eq!(periods.len(), 2, "{mpd}");
+        let start = duration_ns(attribute(periods[1], "start")[0]);
+        assert!(start >= 399_000_000, "{mpd}");
+        assert_eq!(
+            attribute(&mpd, "timeShiftBufferDepth"),
+            [format!("PT{:.3}S", start as f64 / 1e9)],
             "{mpd}"
         );
     }
