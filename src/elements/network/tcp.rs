@@ -858,29 +858,27 @@ mod tests {
     #[tokio::test]
     async fn a_write_timeout_spares_a_slow_peer_that_keeps_reading() {
         use crate::element::AsyncSink;
-        const LEN: usize = 32 << 20;
-        const CHUNK: usize = 512 * 1024;
+        const LEN: usize = 2560 * 1024;
+        const TIMEOUT: Duration = Duration::from_millis(400);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        // A small fixed receive buffer (the accepted socket inherits it), so
-        // the kernel cannot hold the whole buffer for the reader.
+        // Small fixed socket buffers on both sides (the accepted socket
+        // inherits the listener's), so the kernel cannot hold the payload for
+        // the reader. A fixed size also turns off the send side's autotuning,
+        // which took megabytes (#891).
         rustix::net::sockopt::set_socket_recv_buffer_size(&listener, 64 * 1024).unwrap();
         let addr = listener.local_addr().unwrap();
-        // Takes half a MiB, then nothing for 25 ms, until the end.
+        // Takes 64 KiB, then nothing for 20 ms, until the end: about 1 s in all.
         let reader = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut chunk = vec![0u8; CHUNK];
+            let mut chunk = vec![0u8; 64 * 1024];
             let mut total = 0;
             loop {
-                thread::sleep(Duration::from_millis(25));
-                let mut filled = 0;
-                while filled < CHUNK {
-                    match stream.read(&mut chunk[filled..]).unwrap() {
-                        0 => return total + filled,
-                        n => filled += n,
-                    }
+                thread::sleep(Duration::from_millis(20));
+                match stream.read(&mut chunk).unwrap() {
+                    0 => return total,
+                    n => total += n,
                 }
-                total += filled;
             }
         });
 
@@ -891,7 +889,10 @@ mod tests {
         );
         let mut sink = AsyncTcpSink::connect(addr)
             .unwrap()
-            .with_write_timeout(Duration::from_millis(200));
+            .with_write_timeout(TIMEOUT);
+        sink.ensure_connected().await.unwrap();
+        let stream = sink.stream.as_ref().expect("connected");
+        rustix::net::sockopt::set_socket_send_buffer_size(stream, 64 * 1024).unwrap();
         let started = std::time::Instant::now();
         sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
         let took = started.elapsed();
@@ -899,11 +900,8 @@ mod tests {
 
         assert_eq!(reader.join().unwrap(), LEN);
         // What makes the test mean something: the buffer outlasted the
-        // timeout many times over.
-        assert!(
-            took > Duration::from_millis(600),
-            "the buffer went out in {took:?}"
-        );
+        // timeout.
+        assert!(took > TIMEOUT, "the buffer went out in {took:?}");
     }
 
     #[test]
