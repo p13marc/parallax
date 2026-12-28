@@ -2179,8 +2179,22 @@ async fn a_services_subtitles_are_shown_once_chosen() {
     assert_eq!(player.cues.len(), 1);
     assert_eq!(player.cues[0].text, "Hello");
     let _ = player.reopen_current();
+    let _ = player.update(Message::TornDown);
+    let Stage::Probing(request) = &player.stage else {
+        panic!("not probing: {:?}", player.stage);
+    };
+    // The probe says nothing about the video, as one from the same session
+    // does not.
+    let seq = request.seq;
+    let path = request.location.path().unwrap().to_path_buf();
+    let probed = engine::probe(&path).map_err(|e| format!("{e:#}"));
+    let _ = player.update(Message::Probed(seq, ProbeCell::new(probed)));
+    assert!(matches!(player.stage, Stage::Playing));
     assert_eq!(shown(&player), Some(id("en")));
-    assert!(player.sidecars.contains_key(&id("en")));
+    assert_eq!(player.captions().len(), 3, "still offered");
+    player.cues.clear();
+    let _ = player.update(Message::Tick);
+    assert_eq!(player.cues.len(), 1, "and still drawn");
 
     // One YouTube will not give: said, without its address, and off.
     let _ = player.update(Message::ShowCaption("aqz-KE-bpKQ/de".into()));
