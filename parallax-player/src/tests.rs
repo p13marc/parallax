@@ -2547,6 +2547,42 @@ fn a_key_leaves_a_readout_of_what_it_changed() {
     assert_eq!(player.osd_label(), None);
 }
 
+/// An address takes seconds to resolve and probe, with the start page up as
+/// if the click had done nothing (#939). A file that opens at once says
+/// nothing.
+#[test]
+fn opening_an_address_says_so_until_it_opens() {
+    let mut player = idle_player();
+    player
+        .playlist
+        .extend([Location::Url("https://example.com/a.m3u8".into())]);
+    let _ = player.play(0);
+    let waited = |player: &mut Player| {
+        player.now = player.opening_since + Duration::from_secs(1);
+        player.osd_label().map(str::to_owned)
+    };
+
+    player.now = player.opening_since;
+    assert_eq!(player.osd_label(), None, "not at once");
+    let said = waited(&mut player).expect("said by now");
+    assert!(said.contains("opening"), "{said}");
+
+    // While the film before it is wound down too, but not when nothing
+    // comes after it.
+    let next = Some(request(1));
+    player.stage = Stage::TearingDown { next };
+    assert!(waited(&mut player).is_some());
+    player.stage = Stage::TearingDown { next: None };
+    assert_eq!(waited(&mut player), None);
+    player.stage = Stage::Idle;
+    assert_eq!(waited(&mut player), None);
+
+    // A key's readout goes first.
+    player.stage = Stage::Probing(request(1));
+    let _ = player.update(Message::ToggleMute);
+    assert_eq!(player.osd_label(), Some("Muted"));
+}
+
 #[test]
 fn the_title_is_the_application_until_a_film_plays() {
     assert_eq!(idle_player().title(), "Parallax Player");

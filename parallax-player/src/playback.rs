@@ -77,6 +77,7 @@ impl Player {
             offer,
         };
         self.status = format!("opening {}…", request.location.label());
+        self.opening_since = Instant::now();
         self.reset_transport();
 
         match self.stage.open() {

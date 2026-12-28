@@ -106,6 +106,10 @@ const WINDOW_SIZE: Size = Size::new(1280.0, 720.0);
 /// How long a key's readout stays on screen.
 const OSD_FOR: Duration = Duration::from_millis(1200);
 
+/// How long an open may take before the player says what it is doing: a local
+/// file is there sooner, and should not flash a readout.
+const OPENING_SAID_AFTER: Duration = Duration::from_millis(400);
+
 /// How long the settings must be still before they are written.
 const SETTINGS_SETTLE: Duration = Duration::from_secs(1);
 
@@ -1075,6 +1079,8 @@ struct Player {
     view: parallax::video::fit::ViewAdjust,
     view_of: Option<Location>,
     status: String,
+    /// When the open that is on its way was asked for.
+    opening_since: Instant,
     /// What the pipeline has said lately, newest last.
     notices: VecDeque<Notice>,
     /// What it has said about itself.
@@ -1180,6 +1186,7 @@ impl Player {
             view: Default::default(),
             view_of: None,
             status: "no file open".into(),
+            opening_since: Instant::now(),
             notices: VecDeque::new(),
             diagnostics: Diagnostics::default(),
             previews: thumbnail::Previews::default(),
@@ -1206,15 +1213,25 @@ impl Player {
         }
     }
 
-    /// The readout on screen now, if one is.
-    /// The readout: a key press's while it is fresh, else a wait for the
-    /// stream's.
+    /// The readout on screen now, if one is: a key press's while it is
+    /// fresh, else a wait for the stream, or for what is being opened.
     pub fn osd_label(&self) -> Option<&str> {
         self.osd
             .as_ref()
             .filter(|(_, at)| self.now.saturating_duration_since(*at) < OSD_FOR)
             .map(|(label, _)| label.as_str())
             .or(self.buffering.as_deref())
+            .or_else(|| self.opening())
+    }
+
+    /// What is being opened, once it has taken long enough to wonder about.
+    fn opening(&self) -> Option<&str> {
+        let under_way = matches!(
+            self.stage,
+            Stage::Probing(_) | Stage::TearingDown { next: Some(_) }
+        );
+        let waited = self.now.saturating_duration_since(self.opening_since);
+        (under_way && waited >= OPENING_SAID_AFTER).then_some(self.status.as_str())
     }
 
     fn flash(&mut self, label: impl Into<String>) {
