@@ -108,7 +108,11 @@ impl Settings {
                 "sign_in" => settings.sign_in = SignIn::parse(value),
                 "twitch" => settings.twitch = one_line(value),
                 "languages" => {
-                    settings.languages = crate::stream::read_languages(value).unwrap_or_default();
+                    // What is no language tag costs itself, not the rest.
+                    settings.languages = value
+                        .split(',')
+                        .filter_map(|tag| crate::stream::language_tag(tag).ok())
+                        .collect();
                 }
                 _ => {}
             }
@@ -298,8 +302,8 @@ mod tests {
         assert_eq!(parsed.subtitle_size, 64.0, "clamped, like the control");
         let parsed = Settings::parse("sign_in=browser:netscape\n");
         assert_eq!(parsed.sign_in, None, "a browser yt-dlp does not read");
-        let parsed = Settings::parse("languages=french\n");
-        assert!(parsed.languages.is_empty(), "not a language tag");
+        let parsed = Settings::parse("languages=fr,english,en\n");
+        assert_eq!(parsed.languages, ["fr", "en"], "only the tags");
         assert_eq!(Settings::parse(""), Settings::default());
     }
 }
