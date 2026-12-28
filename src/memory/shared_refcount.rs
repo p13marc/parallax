@@ -142,7 +142,7 @@ const QUEUE_EMPTY: u32 = u32::MAX;
 /// println!("Slots: {} allocated, {} free, {} pending",
 ///     metrics.allocated_slots, metrics.free_slots, metrics.pending_release);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct ArenaMetrics {
     /// Unique arena identifier.

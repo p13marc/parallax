@@ -673,7 +673,7 @@ impl AppSinkHandle {
 }
 
 /// Statistics about AppSink operation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct AppSinkStats {
     /// Number of buffers currently queued.

@@ -274,7 +274,7 @@ impl ConcatStream {
 }
 
 /// Statistics about concat operation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct ConcatStats {
     /// Total number of streams.

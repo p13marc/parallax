@@ -645,7 +645,7 @@ struct Retired {
 }
 
 /// HLS sink statistics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct HlsStats {
     /// Total segments written.
