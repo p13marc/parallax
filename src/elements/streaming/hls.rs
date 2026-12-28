@@ -1218,30 +1218,40 @@ mod tests {
     #[test]
     fn a_long_segment_is_kept_by_its_length_not_by_a_count() {
         let dir = tempfile::tempdir().unwrap();
-        let mut sink = live_sink_in(&dir, 2);
+        let mut sink = live_sink_in(&dir, 3);
         // Segment 1 is two seconds long: there is no keyframe at one second.
         feed(&mut sink, 0, 10, |m| m);
         feed(&mut sink, 1_000, 10, |mut m| {
             m.flags = m.flags.remove(crate::metadata::BufferFlags::SYNC_POINT);
             m
         });
-        // Then a segment a second. It leaves the playlist at four seconds,
-        // last listed with segment 2 by a playlist of three seconds, so its
-        // file is due at 4 + 2 + 3.
-        for second in 2..9u64 {
+        // Then a segment a second. It leaves the playlist at five seconds,
+        // and the longest one that listed it is four seconds long, so its
+        // file is due at 5 + 2 + 4.
+        for second in 2..11u64 {
             feed(&mut sink, second * 1_000, 10, |m| m);
         }
         assert_eq!(
             listed_on_disk(&dir),
-            ["segment_000006.ts", "segment_000007.ts"]
+            [
+                "segment_000007.ts",
+                "segment_000008.ts",
+                "segment_000009.ts"
+            ]
         );
-        assert_eq!(segments_on_disk(&dir, 9), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(segments_on_disk(&dir, 11), (1..=10).collect::<Vec<_>>());
 
-        // At nine seconds segments 2 and 3 are due too: 2 was listed by the
-        // three-second playlist as well and left at five, 3 only by ones of
-        // two seconds and left at six.
-        feed(&mut sink, 9_000, 10, |m| m);
-        assert_eq!(segments_on_disk(&dir, 10), [4, 5, 6, 7, 8, 9]);
+        // Segment 2 left a second later and lasts a second less: due too.
+        // Segment 3 is not: it left at seven, and what counts is the
+        // four-second playlist that listed it first, not the three-second
+        // one that listed it last.
+        feed(&mut sink, 11_000, 10, |m| m);
+        assert_eq!(segments_on_disk(&dir, 12), (3..=11).collect::<Vec<_>>());
+
+        // At twelve seconds it is, and segment 4, which only playlists of
+        // three seconds listed and which left at eight.
+        feed(&mut sink, 12_000, 10, |m| m);
+        assert_eq!(segments_on_disk(&dir, 13), (5..=12).collect::<Vec<_>>());
     }
 
     /// A VOD playlist is the whole recording, whatever `playlist_length`
