@@ -6,7 +6,7 @@
 //! - [`AsyncTcpSink`]: Writes data to a TCP connection (client or listener),
 //!   an async sink
 
-use super::recv;
+use super::{recv, send};
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{AsyncSource, ConsumeContext, ProduceContext, ProduceResult};
 use crate::error::{Error, Result};
@@ -633,8 +633,6 @@ impl AsyncTcpSink {
 
 impl crate::element::AsyncSink for AsyncTcpSink {
     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-
         self.ensure_connected().await?;
 
         let stream = self
@@ -642,29 +640,14 @@ impl crate::element::AsyncSink for AsyncTcpSink {
             .as_mut()
             .ok_or_else(|| Error::Pipeline("TCP stream not connected".into()))?;
 
-        let mut rest = ctx.input();
-        while !rest.is_empty() {
-            // tokio streams have no socket send timeout: the deadline wraps
-            // each write instead, so it is the time the peer took nothing.
-            let written = match self.write_timeout {
-                Some(limit) => tokio::time::timeout(limit, stream.write(rest))
-                    .await
-                    .map_err(|_| {
-                        Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("{}: the peer took nothing for {limit:?}", self.name),
-                        ))
-                    })??,
-                None => stream.write(rest).await?,
-            };
-            if written == 0 {
-                return Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
-            }
-            self.bytes_written += written as u64;
-            rest = &rest[written..];
-        }
-
-        Ok(())
+        send::write_unless_stalled(
+            stream,
+            ctx.input(),
+            self.write_timeout,
+            &self.name,
+            &mut self.bytes_written,
+        )
+        .await
     }
 
     fn name(&self) -> &str {

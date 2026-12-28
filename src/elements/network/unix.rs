@@ -10,7 +10,7 @@
 //! the socket path) on every call, which was never a usable transport.
 //! `UnixSink` itself is the async one now.
 
-use super::recv;
+use super::{recv, send};
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{AsyncSink, ConsumeContext, ProduceContext, ProduceResult, Source};
 use crate::error::{Error, Result};
@@ -20,7 +20,6 @@ use std::io::Read;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 
 /// Mode of operation for Unix socket source.
 #[derive(Debug, Clone)]
@@ -287,6 +286,10 @@ impl Drop for UnixSrc {
     }
 }
 
+/// How long a [`UnixSink`] waits between two connects to a server whose
+/// accept queue is full.
+const CONNECT_RETRY: Duration = Duration::from_millis(20);
+
 /// A Unix domain socket sink that writes data to a local connection.
 ///
 /// An [`AsyncSink`] (#172): the accept, the connect and every write await on
@@ -325,6 +328,11 @@ pub struct UnixSink {
 
 impl UnixSink {
     /// Create a new Unix socket sink in client mode.
+    ///
+    /// Connects at the first buffer. A server whose accept queue is full is
+    /// waited for, for as long as it takes: the write timeout does not bound
+    /// that, `abort()` cuts it, and `stop()`, which drains, waits for the
+    /// server too. A missing or refused socket fails the run.
     pub fn connect<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let name = format!("unixsink-{}", path.display());
@@ -371,7 +379,14 @@ impl UnixSink {
         self
     }
 
-    /// Set the write timeout.
+    /// End the run when the peer takes nothing for `timeout`: a write that
+    /// moves no byte for that long fails with an [`Error::Io`] of kind
+    /// [`TimedOut`](std::io::ErrorKind::TimedOut).
+    ///
+    /// It measures a stall, not how long one buffer takes: a slow peer that
+    /// keeps reading is not cut off. It does not bound the connect or the
+    /// accept. Without one, a peer that stops reading holds the sink for as
+    /// long as the connection lasts, and `abort()` is the way out.
     pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
         self
@@ -396,7 +411,18 @@ impl UnixSink {
 
         match &self.mode {
             UnixMode::Client(path) => {
-                self.stream = Some(tokio::net::UnixStream::connect(path).await?);
+                self.stream = Some(loop {
+                    match tokio::net::UnixStream::connect(path).await {
+                        Ok(stream) => break stream,
+                        // The server's accept queue is full. The kernel
+                        // leaves no connect under way to wait on, so the way
+                        // to wait is to try again (#826).
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            tokio::time::sleep(CONNECT_RETRY).await;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                });
             }
             UnixMode::Server(_) => {
                 if let Some(listener) = self.listener.take() {
@@ -424,20 +450,14 @@ impl AsyncSink for UnixSink {
             .as_mut()
             .ok_or_else(|| Error::Element("not connected".into()))?;
 
-        let data = ctx.input();
-        // tokio streams have no socket-level write timeout; the deadline
-        // wraps the future instead, which covers the same stall.
-        match self.write_timeout {
-            Some(limit) => tokio::time::timeout(limit, stream.write_all(data))
-                .await
-                .map_err(|_| {
-                    Error::Element(format!("unix sink write timed out after {limit:?}"))
-                })??,
-            None => stream.write_all(data).await?,
-        }
-        self.bytes_written += data.len() as u64;
-
-        Ok(())
+        send::write_unless_stalled(
+            stream,
+            ctx.input(),
+            self.write_timeout,
+            &self.name,
+            &mut self.bytes_written,
+        )
+        .await
     }
 
     fn name(&self) -> &str {
@@ -461,8 +481,8 @@ mod tests {
     use crate::buffer::{Buffer, MemoryHandle};
     use crate::memory::SharedArena;
     use crate::metadata::Metadata;
+    use crate::test_support::a_listener_with_a_full_backlog;
     use std::io::Write;
-    use std::os::fd::OwnedFd;
     use std::sync::OnceLock;
     use std::thread;
     use std::time::Instant;
@@ -506,7 +526,6 @@ mod tests {
                             break;
                         }
                     }
-                    ProduceResult::Eos => break,
                     _ => break,
                 }
             }
@@ -627,47 +646,6 @@ mod tests {
         Ok(())
     }
 
-    /// A Unix listener whose accept queue is full, and the connections that
-    /// fill it. A backlog of zero holds one connection; with that one never
-    /// accepted, a blocking connect waits for room and a non-blocking one
-    /// answers `EAGAIN`. That is Linux's behaviour, not a promise: a kernel
-    /// that queues more leaves the queue unfilled, and the test that asked is
-    /// skipped with a note rather than failed.
-    fn a_listener_with_a_full_backlog(path: &Path) -> Option<(UnixListener, Vec<OwnedFd>)> {
-        use rustix::io::Errno;
-        use rustix::net::{
-            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
-            socket_with,
-        };
-        let addr = SocketAddrUnix::new(path).unwrap();
-        let fd = socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
-        bind(&fd, &addr).unwrap();
-        listen(&fd, 0).unwrap();
-        let mut queued = Vec::new();
-        for _ in 0..8 {
-            let client = socket_with(
-                AddressFamily::UNIX,
-                SocketType::STREAM,
-                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-                None,
-            )
-            .unwrap();
-            match connect(&client, &addr) {
-                Ok(()) => queued.push(client),
-                Err(Errno::AGAIN) => return Some((UnixListener::from(fd), queued)),
-                Err(e) => panic!("filling the accept queue: {e}"),
-            }
-        }
-        eprintln!("skipping: the listener's accept queue never filled on this kernel");
-        None
-    }
-
     /// A connect to a listener whose accept queue is full comes back within
     /// the poll, as `WouldBlock`, and completes once the listener makes room
     /// (#763). `produce` used to block in `UnixStream::connect` until the
@@ -749,6 +727,138 @@ mod tests {
             Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
             other => panic!("expected the refusal, got {other:?}"),
         }
+    }
+
+    /// A full accept queue is waited for, as `UnixSrc` waits (#763) and as a
+    /// TCP connect does: the connect's `EAGAIN` used to end the run (#826).
+    #[tokio::test]
+    async fn a_sink_waits_for_room_in_a_full_backlog() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("full.sock");
+        let Some((listener, _queued)) = a_listener_with_a_full_backlog(&path) else {
+            return;
+        };
+        // The write timeout does not bound the wait for room.
+        let mut sink = UnixSink::connect(&path)
+            .unwrap()
+            .with_write_timeout(Duration::from_millis(50));
+        let buffer = make_buffer(b"patient", 0);
+        let ctx = ConsumeContext::new(&buffer);
+        {
+            let mut consume = std::pin::pin!(sink.consume(&ctx));
+            let early = tokio::time::timeout(Duration::from_millis(300), &mut consume).await;
+            assert!(early.is_err(), "the queue is full, and got {early:?}");
+
+            listener.set_nonblocking(true).unwrap();
+            while listener.accept().is_ok() {}
+            tokio::time::timeout(Duration::from_secs(5), consume)
+                .await
+                .expect("never connected")
+                .unwrap();
+        }
+        drop(sink);
+
+        let (mut peer, _) = listener.accept().expect("the sink's connection");
+        peer.set_nonblocking(false).unwrap();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"patient");
+    }
+
+    /// Only a full accept queue is a reason to wait: a sink with no server
+    /// behind the path fails the run.
+    #[tokio::test]
+    async fn a_sink_connect_to_no_server_is_still_an_error() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        let gone = dir.path().join("gone.sock");
+        drop(UnixListener::bind(&gone).unwrap());
+        for (path, kind) in [
+            (missing, std::io::ErrorKind::NotFound),
+            (gone, std::io::ErrorKind::ConnectionRefused),
+        ] {
+            let mut sink = UnixSink::connect(&path).unwrap();
+            let buffer = make_buffer(b"nobody", 0);
+            match sink.consume(&ConsumeContext::new(&buffer)).await {
+                Err(Error::Io(e)) => assert_eq!(e.kind(), kind),
+                other => panic!("expected {kind:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// A peer that takes nothing ends the run once the write timeout has
+    /// passed with nothing written, with the error `AsyncTcpSink` gives.
+    #[tokio::test]
+    async fn a_write_timeout_ends_the_run_when_the_peer_takes_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("deaf.sock");
+        // Connected (the listener queues it) and never read.
+        let _listener = UnixListener::bind(&path).unwrap();
+        let mut sink = UnixSink::connect(&path)
+            .unwrap()
+            .with_write_timeout(Duration::from_millis(200));
+        const LEN: usize = 4 << 20;
+        let arena = SharedArena::new(LEN, 1).unwrap();
+        let buffer = Buffer::new(
+            MemoryHandle::with_len(arena.acquire().unwrap(), LEN),
+            Metadata::default(),
+        );
+        match sink.consume(&ConsumeContext::new(&buffer)).await {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+                assert!(
+                    e.to_string().contains("the peer took nothing for 200ms"),
+                    "{e}"
+                );
+            }
+            other => panic!("expected the write timeout, got {other:?}"),
+        }
+        // What the socket buffer took is counted.
+        assert!(sink.bytes_written() > 0 && sink.bytes_written() < LEN as u64);
+    }
+
+    /// The write timeout is the time the peer took nothing, not the time one
+    /// buffer takes: a slow peer that keeps reading is not cut off (#828).
+    #[tokio::test]
+    async fn a_write_timeout_spares_a_slow_peer_that_keeps_reading() {
+        const LEN: usize = 2560 * 1024;
+        const TIMEOUT: Duration = Duration::from_millis(400);
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("slow.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Takes 64 KiB, then nothing for 20 ms, until the end: 0.8 s in all.
+        let reader = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut total = 0;
+            loop {
+                thread::sleep(Duration::from_millis(20));
+                match stream.read(&mut chunk).unwrap() {
+                    0 => return total,
+                    n => total += n,
+                }
+            }
+        });
+
+        let arena = SharedArena::new(LEN, 1).unwrap();
+        let buffer = Buffer::new(
+            MemoryHandle::with_len(arena.acquire().unwrap(), LEN),
+            Metadata::default(),
+        );
+        let mut sink = UnixSink::connect(&path)
+            .unwrap()
+            .with_write_timeout(TIMEOUT);
+        let started = Instant::now();
+        sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
+        let took = started.elapsed();
+        assert_eq!(sink.bytes_written(), LEN as u64);
+        drop(sink);
+
+        assert_eq!(reader.join().unwrap(), LEN);
+        // What makes the test mean something: the buffer outlasted the
+        // timeout.
+        assert!(took > TIMEOUT, "the buffer went out in {took:?}");
     }
 
     #[test]
