@@ -112,6 +112,17 @@ async fn example_plugin_loads_outlives_its_unload_and_reloads() {
     .expect("parse a pipeline with a plugin element");
     let counted = count_buffers(&pipeline, "counted");
 
+    // A plugin's constructor takes no argument, so a property could reach no
+    // one: refused like a built-in's unknown one, not dropped (#857).
+    match Pipeline::parse_with_factory("nullsource ! counter bogus=1 ! nullsink", &factory) {
+        Ok(_) => panic!("a property no plugin element can read was accepted"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("unknown property 'bogus' on element 'counter'"),
+            "{e}"
+        ),
+    }
+
     // Unloaded: no new element, while the one made before keeps its code.
     assert!(registry.unload_plugin("example"));
     assert!(!registry.has_plugin("example"));

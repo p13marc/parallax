@@ -249,6 +249,8 @@ let factory = ElementFactory::with_plugin_registry(Arc::new(registry));
 let pipeline = Pipeline::parse_with_factory("nullsource ! doubler ! nullsink", &factory)?;
 ```
 
+A plugin element takes no properties from the string: the descriptor's `create` has no argument to pass them in. `name=` works, because the pipeline reads it to name the node; any other property is an error, as an unknown one is on a built-in.
+
 ## Element Types
 
 ### Source Elements

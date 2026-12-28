@@ -259,6 +259,12 @@ impl ElementFactory {
         if let Some(ref registry) = self.plugin_registry
             && registry.has_element(&parsed.name)
         {
+            // The descriptor's constructor takes no argument: a property here
+            // would be dropped in silence, so any but `name` is refused.
+            let map: HashMap<String, PropertyValue> = parsed.properties.iter().cloned().collect();
+            Props::new(&parsed.name, map).finish().map_err(|e| {
+                Error::Parse(format!("{e}: a plugin's elements take no properties"))
+            })?;
             return registry.create_element(&parsed.name).map_err(|e| {
                 Error::Parse(format!("failed to create element '{}': {}", parsed.name, e))
             });
