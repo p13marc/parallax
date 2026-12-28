@@ -2935,23 +2935,24 @@ impl Caps {
     // Convenience constructors for video formats
     // ========================================================================
 
-    /// Create caps for raw video with specific dimensions and pixel format.
+    /// Create caps for raw video with specific dimensions, pixel format and
+    /// framerate.
+    ///
+    /// Caps list concrete formats, so the framerate binds like the rest: caps
+    /// at 30 fps do not meet a 25 fps stream.
     ///
     /// # Example
     ///
     /// ```rust
-    /// use parallax_core::format::{Caps, PixelFormat};
+    /// use parallax_core::format::{Caps, Framerate, PixelFormat};
     ///
-    /// let caps = Caps::video_raw(1920, 1080, PixelFormat::Rgba);
+    /// let caps = Caps::video_raw(1920, 1080, PixelFormat::Rgba, Framerate::FPS_30);
     /// assert!(!caps.is_any());
     /// ```
-    pub fn video_raw(width: u32, height: u32, format: PixelFormat) -> Self {
-        Self::new(MediaFormat::VideoRaw(VideoFormat {
-            width,
-            height,
-            pixel_format: format,
-            ..Default::default()
-        }))
+    pub fn video_raw(width: u32, height: u32, format: PixelFormat, framerate: Framerate) -> Self {
+        Self::new(MediaFormat::VideoRaw(VideoFormat::new(
+            width, height, format, framerate,
+        )))
     }
 
     // ========================================================================
@@ -3912,8 +3913,18 @@ mod tests {
         let mono = ElementMediaCaps::from_caps(&Caps::audio_raw(48_000, 1, SampleFormat::F32Le));
         assert!(!any_rate.intersects(&mono), "the channel count still binds");
 
-        let hd = ElementMediaCaps::from_caps(&Caps::video_raw(1920, 1080, PixelFormat::Rgba));
-        let zero_size = ElementMediaCaps::from_caps(&Caps::video_raw(0, 0, PixelFormat::Rgba));
+        let hd = ElementMediaCaps::from_caps(&Caps::video_raw(
+            1920,
+            1080,
+            PixelFormat::Rgba,
+            Framerate::FPS_30,
+        ));
+        let zero_size = ElementMediaCaps::from_caps(&Caps::video_raw(
+            0,
+            0,
+            PixelFormat::Rgba,
+            Framerate::FPS_30,
+        ));
         let zero_video =
             ElementMediaCaps::from_caps(&Caps::new(MediaFormat::VideoRaw(VideoFormat::default())));
         assert!(!zero_size.intersects(&hd));
@@ -3921,11 +3932,36 @@ mod tests {
 
         assert!(wrap(VideoFormatCaps::any().into()).intersects(&hd));
         assert!(wrap(VideoFormatCaps::rgba().into()).intersects(&hd));
-        let i420 = ElementMediaCaps::from_caps(&Caps::video_raw(1920, 1080, PixelFormat::I420));
+        let i420 = ElementMediaCaps::from_caps(&Caps::video_raw(
+            1920,
+            1080,
+            PixelFormat::I420,
+            Framerate::FPS_30,
+        ));
         assert!(
             !wrap(VideoFormatCaps::rgba().into()).intersects(&i420),
             "the pixel format still binds"
         );
+    }
+
+    /// `Caps::video_raw` states the rate it is given (#806). It filled in
+    /// 30 fps without saying so, and caps for a 25 fps stream met no 25 fps
+    /// stream.
+    #[test]
+    fn video_raw_caps_have_the_framerate_they_were_given() {
+        let stream = |framerate| {
+            ElementMediaCaps::from_caps(&Caps::new(MediaFormat::VideoRaw(VideoFormat::new(
+                1920,
+                1080,
+                PixelFormat::I420,
+                framerate,
+            ))))
+        };
+        let pal = Framerate::new(25, 1);
+        let caps =
+            ElementMediaCaps::from_caps(&Caps::video_raw(1920, 1080, PixelFormat::I420, pal));
+        assert!(caps.intersects(&stream(pal)));
+        assert!(!caps.intersects(&stream(Framerate::FPS_30)));
     }
 
     #[test]
