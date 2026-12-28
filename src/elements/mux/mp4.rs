@@ -160,8 +160,13 @@ pub enum VideoCodecConfig {
         /// Picture Parameter Set, likewise (`0x68` first).
         pps: Vec<u8>,
     },
-    /// VP9 configuration.
-    /// Note: mp4 crate v0.14 only stores dimensions.
+    /// VP9.
+    ///
+    /// The track's `vpcC` record always says profile 0, 8-bit 4:2:0, level
+    /// 3.1, whatever the stream is: the `mp4` crate takes the picture size
+    /// and nothing else. A 10-bit or 4:4:4 stream, or one of a higher level,
+    /// is so described wrongly, and a reader that goes by the record may
+    /// refuse it or decode it as 8-bit (#868).
     Vp9,
 }
 
