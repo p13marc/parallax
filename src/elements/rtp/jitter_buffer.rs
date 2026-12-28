@@ -717,6 +717,7 @@ impl RtpJitterBuffer {
                 .checked_div(expected)
                 .map_or(0, |f| f.min(255) as u8),
             highest_seq: self.state.highest_ext as u32,
+            jitter: self.state.jitter as u32,
         }
     }
 }
@@ -752,6 +753,7 @@ impl Transform for RtpJitterBuffer {
 
 /// Information about packet loss for RTCP reporting.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct LossInfo {
     /// Expected number of packets.
     pub expected: u32,
@@ -763,6 +765,10 @@ pub struct LossInfo {
     pub fraction_lost: u8,
     /// Highest extended sequence number received.
     pub highest_seq: u32,
+    /// The current stream's interarrival jitter in RTP timestamp units, as
+    /// a receiver report carries it (RFC 3550 6.4.1).
+    /// [`JitterBufferStats::jitter_ms`] is the same estimate in milliseconds.
+    pub jitter: u32,
 }
 
 // ============================================================================
@@ -1514,6 +1520,15 @@ mod tests {
                 "after {n} differences: {ms}, not {want}"
             );
         }
+
+        // The receiver report's field is the same estimate in timestamp
+        // units (#822): towards 900 ticks of 90 kHz.
+        let ticks = (jitter[63] * 90.0) as u32;
+        assert!(ticks > 800, "{ticks}");
+        let reported = jb.get_loss_info().jitter;
+        assert!(reported.abs_diff(ticks) <= 1, "{reported}, not {ticks}");
+        jb.reset();
+        assert_eq!(jb.get_loss_info().jitter, 0);
     }
 
     /// The clock rate is what the timestamps are read at (#757): it was
