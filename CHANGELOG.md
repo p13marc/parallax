@@ -234,6 +234,10 @@ commit messages and the Forgejo releases.
   sink of its graph, so it can hear a flush after `Event::Eos`:
   `FrameMailbox::end_reason()` is `None` again after such a seek, and
   `parallax_iced::frames` goes on for as long as it is subscribed to (#950).
+- `AlsaSink` through PipeWire: a flush of a device that holds nothing leaves
+  the clock where it is. It went back by the latency PipeWire reports, about
+  20 ms each time, so after a held step key the picture ran without a clock
+  for the first half second, and after any seek it was 20 ms late (#951).
 - An MP4 file played through a full output arena loses no sample: the reader
   took the shortage for the end of the track, whose sound or picture then
   stopped (#950).

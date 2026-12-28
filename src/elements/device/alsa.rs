@@ -678,6 +678,9 @@ pub struct AlsaSink {
     clock_provider: AudioClockProvider,
     /// Frames handed to the device so far.
     written_frames: u64,
+    /// `written_frames` when the device was last emptied: what was written
+    /// since is all it can hold ([`frames_held`]).
+    emptied_at: u64,
     /// Whether the hardware supports `snd_pcm_pause` (queried at setup).
     can_pause: bool,
     /// Whether the device is currently paused via `snd_pcm_pause`.
@@ -865,6 +868,7 @@ impl AlsaSink {
             frame_size,
             clock_provider,
             written_frames: 0,
+            emptied_at: 0,
             can_pause,
             dev_paused: false,
             poll: None,
@@ -950,6 +954,15 @@ impl AlsaSink {
         );
     }
 
+    /// The frames of this sink's that the device still holds.
+    ///
+    /// In an XRUN the delay query fails; that is nothing held, the device
+    /// already discarded its buffer on its own.
+    fn held(&self) -> u64 {
+        let delay = self.pcm.delay().unwrap_or(0);
+        frames_held(delay, self.written_frames, self.emptied_at)
+    }
+
     /// Discard whatever the device still holds and reconcile the frame
     /// accounting the master clock is built on.
     ///
@@ -963,9 +976,7 @@ impl AlsaSink {
     ///   the advance in one deliberate step instead of letting the
     ///   interpolation clamp absorb a mystery jump.
     fn discard_queued(&mut self, count_as_played: bool) {
-        // In an XRUN the delay query fails; treat that as nothing queued —
-        // the device already discarded its buffer on its own.
-        let queued = self.pcm.delay().map(|d| d.max(0) as u64).unwrap_or(0);
+        let queued = self.held();
         let _ = self.pcm.drop();
         let _ = self.pcm.prepare();
         // snd_pcm_drop leaves any pause state behind with the stream.
@@ -980,6 +991,7 @@ impl AlsaSink {
                 self.written_frames = self.position.frames_at(reached);
             }
         }
+        self.emptied_at = self.written_frames;
         self.position.update(self.written_frames, now);
         if !count_as_played {
             // A flush: the device is stopped and empty until fresh audio
@@ -1066,7 +1078,7 @@ impl AlsaSink {
             rate,
         ));
         loop {
-            let queued = self.pcm.delay().map_or(0, |d| d.max(0) as u64);
+            let queued = self.held();
             match self.pcm.state() {
                 State::Running if queued > 0 => {}
                 // Written but never started: a configuration's start
@@ -1092,6 +1104,20 @@ impl AlsaSink {
     pub fn create_clock(&self) -> AudioClock {
         AudioClock::new(Arc::clone(&self.position), "alsa-audio-clock")
     }
+}
+
+/// How many of the frames written since the device was emptied it still holds,
+/// when `snd_pcm_delay` answers `delay`.
+///
+/// The delay is not that number: through PipeWire's plugin it includes the
+/// graph's own latency, and an empty device answers 20 ms or so (#951). Taken
+/// for frames to cancel, it put the clock back by as much at every flush, and
+/// a held step key while paused is a dozen of those a second: at the resume
+/// the clock stood still until the count had caught up.
+fn frames_held(delay: i64, written: u64, emptied_at: u64) -> u64 {
+    u64::try_from(delay)
+        .unwrap_or(0)
+        .min(written.saturating_sub(emptied_at))
 }
 
 /// What `written_frames` becomes after discarding `queued` device frames.
@@ -1269,7 +1295,7 @@ impl AsyncSink for AlsaSink {
         {
             match self.anchor.settle(sync, sync.flush_epoch()).await {
                 Anchor::Yours => {
-                    let queued = self.pcm.delay().unwrap_or(0).max(0) as u64;
+                    let queued = self.held();
                     let heard_at =
                         ctx.clock_time()
                             .saturating_add(ClockTime::from_nanos(frames_to_nanos(
@@ -1829,6 +1855,22 @@ mod tests {
         assert_eq!(rebase_written(10_000, 4_096, false), 5_904);
         // Never underflows, even if the delay query over-reports.
         assert_eq!(rebase_written(100, 4_096, false), 0);
+    }
+
+    /// #951: an empty device that answers a latency holds nothing, however
+    /// often it is flushed.
+    #[test]
+    fn a_device_holds_no_more_than_was_written_since_it_was_emptied() {
+        assert_eq!(frames_held(941, 10_000, 10_000), 0);
+        assert_eq!(frames_held(941, 10_100, 10_000), 100);
+        assert_eq!(frames_held(4_532, 20_000, 10_000), 4_532);
+        assert_eq!(frames_held(-3, 20_000, 10_000), 0, "a late report");
+        let mut written = 10_000;
+        for _flush in 0..25 {
+            let held = frames_held(941, written, 10_000);
+            written = rebase_written(written, held, false);
+        }
+        assert_eq!(written, 10_000);
     }
 
     #[test]
