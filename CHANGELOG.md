@@ -10,6 +10,32 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-28
+
+The player shows the right picture when you seek or step while paused, plays
+a video's original sound when you understand its language, and has YouTube
+subtitles and chapter titles. The library has a batch of fixes to seeking,
+muxing, negotiation and stopping.
+
+These changes can break an application built on 0.18.0:
+
+- `Caps::video_raw` takes the framerate as a fourth argument.
+- `PipelineHandle::bus_handle()` returns `&BusHandle`, not an `Option`.
+- `LossInfo` has a new field, `jitter`, and is `#[non_exhaustive]`.
+- `MkvDemux::video_track()` and `audio_track()` return the track routed by
+  default, not the first in the file.
+- A property on a plugin's element in a pipeline string is an error.
+- `UnixSink`'s write timeout is the time the peer took nothing, and a stall is
+  an `Error::Io`.
+- A `tcpsrc` in a pipeline string is a `TcpSrc`, not an `AsyncTcpSrc`:
+  `get_element` finds it only as that.
+- `Mp4FileSink::extract_sps_pps`, `Mp4FileSink::annex_b_to_avcc`,
+  `UdpSrc::set_nonblocking` and `RtpSrc::set_nonblocking` are gone.
+- A sink of raw video may be given a flush and more buffers after
+  `Event::Eos`, and one buffer while paused after a seek.
+
+The plugin ABI stays 24, and `parallax-pipeline-macros` stays 0.3.0.
+
 ### Added
 
 - **Player**: a YouTube video's subtitles, uploaded or auto-generated, are in
@@ -80,9 +106,12 @@ commit messages and the Forgejo releases.
   viewing history therefore stays on disk, in
   `$XDG_STATE_HOME/parallax-player/recent`; the start page still lists five
   (#938).
-- After a flushing seek that lands while paused, the end of the stream waits
-  for the resume, and a sink of raw video is given one buffer between
-  `Event::Pause` and `Event::Resume`: the seek's picture (#950).
+- **Breaking**: after a flushing seek that lands while paused, the end of the
+  stream waits for the resume, and a sink of raw video is given one buffer
+  between `Event::Pause` and `Event::Resume`: the seek's picture. Such a sink
+  may also be given a flush, and buffers, after `Event::Eos`, while another
+  sink still plays, so one that finishes its output there must be ready for
+  more (#950).
 
 ### Fixed
 
@@ -167,9 +196,10 @@ commit messages and the Forgejo releases.
   pipeline is paused resumes it, as one in a task does. The run stayed paused,
   and a sink pacing against the clock waited for a `resume()` that never came
   (#794).
-- `stop()` reaches a `tcpsrc` of a pipeline string whose peer is silent. It
-  was built from `AsyncTcpSrc`, whose read waits for as long as the peer does;
-  it is a `TcpSrc` now (#830).
+- **Breaking**: `stop()` reaches a `tcpsrc` of a pipeline string whose peer is
+  silent. It was built from `AsyncTcpSrc`, whose read waits for as long as the
+  peer does; it is a `TcpSrc` now, which is what `get_element` has to ask for
+  (#830).
 - **Breaking**: `UnixSink`'s write timeout is the time the peer took nothing,
   as `AsyncTcpSink`'s is, and a stall is an `Error::Io` of kind `TimedOut`,
   not an `Error::Element`. The timeout covered the whole buffer, so a slow
@@ -5959,7 +5989,8 @@ rather than rejected (#61).
 0.4.0 and 0.5.0 were never published to crates.io, so 0.6.0 carried
 everything since 0.3.0.
 
-[Unreleased]: https://github.com/p13marc/parallax/compare/0.18.0...HEAD
+[Unreleased]: https://github.com/p13marc/parallax/compare/0.19.0...HEAD
+[0.19.0]: https://github.com/p13marc/parallax/releases/tag/0.19.0
 [0.18.0]: https://github.com/p13marc/parallax/releases/tag/0.18.0
 [0.17.0]: https://github.com/p13marc/parallax/releases/tag/0.17.0
 [0.16.0]: https://github.com/p13marc/parallax/releases/tag/0.16.0
