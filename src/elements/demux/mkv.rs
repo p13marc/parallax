@@ -41,7 +41,7 @@
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
-use crate::codec::annexb::{NalConfig, parse_avcc, parse_hvcc};
+use crate::codec::annexb::{NalCodec, NalConfig, parse_avcc, parse_hvcc};
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::{BufferFlags, Metadata};
@@ -1305,16 +1305,9 @@ impl<R: Read + Seek> MkvDemux<R> {
                     .first()
                     .map(|(_, c)| c.length_size as usize)
                     .unwrap_or(4);
-                let is_irap = |first: u8, second: u8| match codec {
-                    // H.264: nal_unit_type 5 is an IDR slice.
-                    MkvCodec::H264 => first & 0x1f == 5,
-                    // HEVC: types 16..=23 are the IRAP set (BLA, IDR, CRA),
-                    // and the type lives in the first byte's bits 1..6 of a
-                    // two-byte header.
-                    _ => {
-                        let _ = second;
-                        matches!((first >> 1) & 0x3f, 16..=23)
-                    }
+                let nal_codec = match codec {
+                    MkvCodec::H264 => NalCodec::H264,
+                    _ => NalCodec::H265,
                 };
                 let mut pos = 0usize;
                 while pos + len_size <= data.len() {
@@ -1323,9 +1316,9 @@ impl<R: Read + Seek> MkvDemux<R> {
                         len = (len << 8) | b as usize;
                     }
                     pos += len_size;
-                    if let Some(&first) = data.get(pos)
-                        && is_irap(first, data.get(pos + 1).copied().unwrap_or(0))
-                    {
+                    // The header alone is read: a NAL unit cut short by the
+                    // end of the block still says what it is.
+                    if nal_codec.nal_is_entry_point(&data[pos..]) {
                         return true;
                     }
                     pos = pos.saturating_add(len);
@@ -2098,6 +2091,39 @@ mod tests {
         assert!(parse_avcc(&[]).is_err());
         assert!(parse_avcc(&[2, 0, 0, 0, 0xff, 0xe1]).is_err());
         assert!(parse_avcc(&[1, 0, 0, 0, 0xff, 0xe1, 0x00]).is_err());
+    }
+
+    /// An H.264 or H.265 frame with no keyframe flag is a keyframe if one of
+    /// its NAL units is an entry point (#820). One whose length runs past
+    /// the block still says so by its header.
+    #[test]
+    fn a_nal_frame_without_a_flag_is_read_by_its_nal_headers() {
+        let path = format!(
+            "{}/tests/fixtures/tiny_h264_bframes.mkv",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let demux = MkvDemux::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+        // An SEI message, then a slice: H.264's of type 5 or 1, H.265's
+        // SEI (39) then IDR_W_RADL (19) or TRAIL_R (1).
+        for (codec, sei, idr, delta) in [
+            (MkvCodec::H264, 0x06, 0x65, 0x41),
+            (MkvCodec::H265, 39 << 1, 19 << 1, 1 << 1),
+        ] {
+            let frame = |slice: u8, len: u8| [0, 0, 0, 2, sei, 0x01, 0, 0, 0, len, slice, 0x01];
+            for (slice, len, key) in [
+                (idr, 2, true),
+                (idr, 99, true),
+                (delta, 2, false),
+                (delta, 99, false),
+            ] {
+                assert_eq!(
+                    demux.is_keyframe(&codec, None, &frame(slice, len)),
+                    key,
+                    "{codec:?} {slice:#04x} of {len} bytes"
+                );
+            }
+            assert!(!demux.is_keyframe(&codec, None, &[0, 0, 0, 2]));
+        }
     }
 
     /// A VPx frame with no keyframe flag, which is what a BlockGroup gives,
