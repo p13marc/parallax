@@ -28,6 +28,9 @@ pub struct Settings {
     /// Signed in to Twitch, as this name (#507). The session is in the
     /// keyring, never here.
     pub twitch: Option<String>,
+    /// The languages the viewer understands, best first, as language tags
+    /// (#929). Empty when they never said: the system's are taken then.
+    pub languages: Vec<String>,
 }
 
 impl Default for Settings {
@@ -41,6 +44,7 @@ impl Default for Settings {
             window: None,
             sign_in: None,
             twitch: None,
+            languages: Vec::new(),
         }
     }
 }
@@ -103,6 +107,9 @@ impl Settings {
                 }
                 "sign_in" => settings.sign_in = SignIn::parse(value),
                 "twitch" => settings.twitch = one_line(value),
+                "languages" => {
+                    settings.languages = crate::stream::read_languages(value).unwrap_or_default();
+                }
                 _ => {}
             }
         }
@@ -131,6 +138,9 @@ impl Settings {
         }
         if let Some(name) = self.twitch.as_deref().and_then(one_line) {
             text.push_str(&format!("twitch={name}\n"));
+        }
+        if !self.languages.is_empty() {
+            text.push_str(&format!("languages={}\n", self.languages.join(",")));
         }
         text
     }
@@ -166,6 +176,7 @@ impl Settings {
             window: pick(self.window, &now.window, &was.window),
             sign_in: pick(self.sign_in, &now.sign_in, &was.sign_in),
             twitch: pick(self.twitch, &now.twitch, &was.twitch),
+            languages: pick(self.languages, &now.languages, &was.languages),
         }
     }
 }
@@ -207,6 +218,7 @@ mod tests {
             window: Some((1280.0, 720.0)),
             sign_in: SignIn::browser("firefox:/home/me/.config/mozilla/firefox").ok(),
             twitch: Some("Somebody".into()),
+            languages: vec!["fr".into(), "pt-BR".into()],
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
         let settings = Settings {
@@ -271,6 +283,8 @@ mod tests {
         assert_eq!(parsed.subtitle_size, 64.0, "clamped, like the control");
         let parsed = Settings::parse("sign_in=browser:netscape\n");
         assert_eq!(parsed.sign_in, None, "a browser yt-dlp does not read");
+        let parsed = Settings::parse("languages=french\n");
+        assert!(parsed.languages.is_empty(), "not a language tag");
         assert_eq!(Settings::parse(""), Settings::default());
     }
 }

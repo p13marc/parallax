@@ -30,6 +30,9 @@ use crate::{Message, Player};
 /// when it appears.
 pub const LOCATION_INPUT: iced::widget::Id = iced::widget::Id::new("open-location");
 
+/// The "Languages I Understand…" field, so opening it can focus it.
+pub const LANGUAGES_INPUT: iced::widget::Id = iced::widget::Id::new("languages");
+
 pub use chrome::TOP_STRIP;
 pub use menus::speed_label;
 pub use menus::{OPTIONS_LIST, actions as menu_actions};
@@ -99,6 +102,9 @@ pub fn overlay(player: &Player) -> Element<'_, Message> {
     }
     if let Some(typed) = &player.location_input {
         layers = layers.push(panels::location(typed));
+    }
+    if let Some(typed) = &player.languages_input {
+        layers = layers.push(panels::languages(typed));
     }
     if player.drop_hover {
         layers = layers.push(panels::drop_target());

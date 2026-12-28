@@ -10,6 +10,14 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Changed
+
+- **Player**: a dubbed YouTube video plays its original sound when you
+  understand the language it was made in, whichever of yours that is; it used
+  to play the first of yours it was dubbed in. Say which you understand under
+  ☰ → Languages I Understand… (remembered), or with `--audio-lang` for one
+  run (#929).
+
 ## [0.18.0] — 2026-12-27
 
 YouTube opens again where its IPv6 addresses were refused, the player opens
