@@ -53,6 +53,11 @@ impl PictureOwed {
         }
     }
 
+    /// Whether this is a sink of pictures.
+    pub(super) fn takes_pictures(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(super) fn is_asked(&self) -> bool {
         self.0
             .as_ref()

@@ -1448,7 +1448,8 @@ impl Player {
     /// seek has landed, so that nothing of the opening is seen or heard. With
     /// `play` false it is not started at all: the seek itself puts the
     /// picture at `at` on screen (#950), which is why it is sent for the very
-    /// start too. The resume prompt and every rebuild go through here (#315).
+    /// start too. What cannot be sought stays paused all the same. The resume
+    /// prompt and every rebuild go through here (#315).
     fn seek_held(&mut self, at: u64, play: bool) {
         let Some(engine) = &self.engine else {
             return;
@@ -1474,8 +1475,8 @@ impl Player {
         self.dispatch_seek();
         match self.seek.in_flight {
             Some((seqnum, _)) if play => self.resume_after = Some((seqnum, Instant::now())),
-            Some(_) => {}
-            None => self.release_resume(),
+            None if play => self.release_resume(),
+            _ => {}
         }
     }
 
@@ -2496,6 +2497,10 @@ impl Player {
             Message::StepBy(frames) => {
                 self.activity();
                 if self.ended {
+                    // What is over cannot be wound back if it was live.
+                    if self.refuse_live("it cannot be stepped through") {
+                        return Task::none();
+                    }
                     // A step is a paused gesture, after the end too.
                     let Some(frame) = self
                         .source()

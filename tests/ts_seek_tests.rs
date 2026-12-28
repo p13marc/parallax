@@ -12,8 +12,12 @@
 
 #![cfg(feature = "mpeg-ts")]
 
+#[path = "support/decoder.rs"]
+mod decoder;
+
 use std::time::Duration;
 
+use decoder::StubDecoder;
 use parallax::clock::ClockTime;
 use parallax::elements::{
     AppSink, FileSrc, Pulled, TsDemuxElement, TsMux, TsMuxConfig, TsMuxStreamType, TsMuxTrack,
@@ -1095,38 +1099,14 @@ async fn a_refinement_round_after_the_end_still_lands() {
     );
 }
 
-/// Stands in for a decoder: a picture for every buffer, stamped as it was.
-struct StubDecoder(parallax::memory::SharedArena);
-
-impl StubDecoder {
-    fn new() -> Self {
-        Self(parallax::memory::SharedArena::new(16 * 16 * 4, 64).unwrap())
-    }
-}
-
-impl parallax::element::Transform for StubDecoder {
-    fn transform(
-        &mut self,
-        buffer: parallax::buffer::Buffer,
-    ) -> parallax::error::Result<parallax::element::Output> {
-        use parallax::format::PixelFormat;
-        self.0.reclaim();
-        let slot = self
-            .0
-            .acquire()
-            .ok_or(parallax::error::Error::PoolExhausted)?;
-        let mut metadata = parallax::metadata::Metadata::new();
-        metadata.pts = buffer.metadata().pts;
-        metadata.set_video_dims(16, 16, PixelFormat::Rgba);
-        let memory = parallax::buffer::MemoryHandle::with_len(slot, 16 * 16 * 4);
-        Ok(parallax::buffer::Buffer::new(memory, metadata).into())
-    }
-}
-
 /// A paused seek through a fed demuxer shows its picture (#950). The demuxer
 /// is not gated; what has to go on is the file source above it, which hears
 /// of a sink two tasks down, whoever answered the seek and however many
 /// rounds it took.
+///
+/// A picture near the place, not the one at it: the demuxer finds its way by
+/// byte rate, and calls half a second off an ACCURATE seek's landing. A
+/// landing behind the target leaves the next keyframe for the first picture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paused_seek_through_a_fed_demuxer_shows_its_picture() {
     use parallax::elements::AppVideoSink;

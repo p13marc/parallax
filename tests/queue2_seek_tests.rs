@@ -7,6 +7,10 @@
 //! pass through to the source, and the downloaded-ranges bookkeeping stays
 //! honest across the resulting discontinuity.
 
+#[path = "support/decoder.rs"]
+mod decoder;
+
+use decoder::StubDecoder;
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::control::Controllable;
 use parallax::element::{ProduceContext, ProduceResult, Source};
@@ -439,31 +443,6 @@ async fn a_flush_from_upstream_reaches_queue2_through_the_adapter() {
     handle.stop();
     drain.await.unwrap();
     handle.wait().await.unwrap();
-}
-
-/// Stands in for a decoder: a picture for every buffer, stamped as it was.
-struct StubDecoder(SharedArena);
-
-impl StubDecoder {
-    fn new() -> Self {
-        Self(SharedArena::new(16 * 16 * 4, 64).unwrap())
-    }
-}
-
-impl parallax::element::Transform for StubDecoder {
-    fn transform(&mut self, buffer: Buffer) -> Result<parallax::element::Output> {
-        use parallax::format::PixelFormat;
-        self.0.reclaim();
-        let slot = self
-            .0
-            .acquire()
-            .ok_or(parallax::error::Error::PoolExhausted)?;
-        let mut metadata = Metadata::new();
-        metadata.pts = buffer.metadata().pts;
-        metadata.set_video_dims(16, 16, PixelFormat::Rgba);
-        let memory = MemoryHandle::with_len(slot, 16 * 16 * 4);
-        Ok(Buffer::new(memory, metadata).into())
-    }
 }
 
 /// A paused seek the queue absorbs shows its picture too (#950): the flush

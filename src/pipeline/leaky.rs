@@ -32,8 +32,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-#[cfg(test)]
-use tokio::sync::mpsc::error::TryRecvError;
 
 /// Create a leaky channel bounded (for buffers) at `capacity` entries.
 pub(crate) fn channel<T>(capacity: usize) -> (LeakySender<T>, LeakyReceiver<T>) {
@@ -236,22 +234,6 @@ impl<T> LeakyReceiver<T> {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
 
-    /// Non-blocking receive, mirroring tokio's semantics: `Disconnected` only
-    /// when the queue is empty *and* every sender is gone. For this module's
-    /// tests, as [`recv`](Self::recv).
-    #[cfg(test)]
-    pub(crate) fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        let mut st = self.shared.state.lock().unwrap();
-        match st.queue.pop_front() {
-            Some((item, _)) => {
-                self.shared.len.store(st.queue.len(), Ordering::Release);
-                Ok(item)
-            }
-            None if st.tx_count == 0 => Err(TryRecvError::Disconnected),
-            None => Err(TryRecvError::Empty),
-        }
-    }
-
     /// Current queue occupancy (for flow monitors).
     pub(crate) fn len(&self) -> usize {
         self.shared.len.load(Ordering::Acquire)
@@ -261,6 +243,7 @@ impl<T> LeakyReceiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
 
     #[tokio::test]
     async fn closed_completes_when_the_receiver_goes() {
@@ -285,7 +268,7 @@ mod tests {
         assert!(matches!(tx.send_lossy(3), LossyPush::SentEvictedOldest(0)));
         assert!(matches!(tx.send_lossy(4), LossyPush::SentEvictedOldest(1)));
         let mut got = Vec::new();
-        while let Ok(v) = rx.try_recv() {
+        while let Some(Some(v)) = rx.recv().now_or_never() {
             got.push(v);
         }
         assert_eq!(got, [2, 3, 4], "survivors keep FIFO order, newest kept");
@@ -305,7 +288,7 @@ mod tests {
         // Control keeps enqueueing past capacity.
         assert!(tx.send_control(-3));
         let mut got = Vec::new();
-        while let Ok(v) = rx.try_recv() {
+        while let Some(Some(v)) = rx.recv().now_or_never() {
             got.push(v);
         }
         assert_eq!(got, [-1, -2, 2, -3], "control kept, in order");
@@ -319,7 +302,7 @@ mod tests {
         tx.send_lossy(2);
         tx.send_control(-2);
         let mut got = Vec::new();
-        while let Ok(v) = rx.try_recv() {
+        while let Some(Some(v)) = rx.recv().now_or_never() {
             got.push(v);
         }
         assert_eq!(got, [1, -1, 2, -2]);
@@ -345,7 +328,6 @@ mod tests {
         // Drains what is queued, then reports the close.
         assert_eq!(rx.recv().await, Some(7));
         assert_eq!(rx.recv().await, None);
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     }
 
     #[tokio::test]
@@ -402,7 +384,7 @@ mod tests {
         tx.send_lossy(2);
         assert_eq!(tx.len(), 2);
         assert_eq!(rx.len(), 2);
-        let _ = rx.try_recv();
+        assert_eq!(rx.recv().now_or_never(), Some(Some(1)));
         assert_eq!(rx.len(), 1);
     }
 }

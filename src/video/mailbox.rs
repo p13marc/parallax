@@ -272,7 +272,8 @@ impl FrameMailbox {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Why the stream ended, once it has.
+    /// Why the stream ended, once it has. A flushing seek takes it back,
+    /// when the rest of the graph had not ended with it.
     pub fn end_reason(&self) -> Option<EndReason> {
         self.lock().end.clone()
     }
@@ -451,9 +452,11 @@ impl FrameMailbox {
         self.data.notify_waiters();
     }
 
-    /// A `FlushStop` names the generation the next frames belong to.
+    /// A `FlushStop` names the generation the next frames belong to. A
+    /// stream that had ended goes on with them.
     pub(crate) fn open(&self, generation: u64) {
         self.generation.store(generation, Ordering::Release);
+        self.lock().end = None;
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {

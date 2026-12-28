@@ -74,6 +74,8 @@ struct Film {
     next: u64,
     pictures: u64,
     seekable: bool,
+    /// Says it can seek, and answers no seek.
+    refuses: bool,
     made: Arc<AtomicU64>,
 }
 
@@ -84,8 +86,14 @@ impl Film {
             next: 0,
             pictures,
             seekable: true,
+            refuses: false,
             made: Arc::default(),
         }
+    }
+
+    fn refusing(mut self) -> Self {
+        self.refuses = true;
+        self
     }
 
     fn unseekable(mut self) -> Self {
@@ -125,7 +133,7 @@ impl Source for Film {
     }
 
     fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
-        if !self.seekable {
+        if !self.seekable || self.refuses {
             return EventResult::NotHandled;
         }
         let Some(target) = target_ms(event) else {
@@ -192,7 +200,7 @@ impl AvFilm {
         };
         Self {
             arena: SharedArena::new(16 * 16 * 4, 200).unwrap(),
-            sound: SharedArena::new(SOUND_BYTES, 400).unwrap(),
+            sound: SharedArena::new(SOUND_BYTES, 1_500).unwrap(),
             second,
             gop: GOP,
             picture: 0,
@@ -362,7 +370,8 @@ fn pts_of(shown: &[Shown]) -> Vec<u64> {
     shown.iter().map(|s| s.pts).collect()
 }
 
-/// A redraw loop at 200 Hz or so, until the mailbox ends.
+/// A redraw loop at 200 Hz or so, for as long as the test runs: a window
+/// goes on after the last picture, and a seek can bring more.
 fn host(mailbox: Arc<FrameMailbox>) -> Screen {
     let screen = Screen::default();
     let into = Arc::clone(&screen);
@@ -376,9 +385,6 @@ fn host(mailbox: Arc<FrameMailbox>) -> Screen {
                         origin: clock.clock_time().nanos() as i128 - paced.target.nanos() as i128,
                     });
                 }
-            }
-            if mailbox.end_reason().is_some() && !mailbox.has_frame() {
-                return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -844,6 +850,257 @@ async fn a_paused_seek_past_the_end_of_the_sound_keeps_the_sound_sink() {
     graph.step(&handle, 1_000).await;
     graph.resume_from(&handle, 1_000).await;
     handle.abort_and_wait().await;
+}
+
+/// Paused in the last pictures of a film with sound. The window's sink has
+/// the end of its stream by then, with pictures still queued in front of the
+/// viewer, and the sound has a while to go. A step back finds the sink all
+/// the same, and so does a seek while the rest of the sound plays.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_pictures_of_a_film_with_sound_can_be_stepped_back_from() {
+    for ahead in [0, 3] {
+        let mut film = AvFilm::new(100);
+        film.others += 50;
+        let mut graph = av_graph(film, 96);
+        let handle = Executor::new().start(&mut graph.pipeline).unwrap();
+        until(|| on(&graph.screen).len() >= 3, "playback").await;
+        assert!(handle.seek(step_to(3_600)).await);
+        let on_screen = (99 - ahead) * FRAME;
+        until(
+            || on(&graph.screen).last().unwrap().pts == on_screen,
+            "the last pictures",
+        )
+        .await;
+        if ahead == 0 {
+            // The sink has had its end. With pictures still ahead the pause
+            // may come first, and it is held.
+            until(|| graph.mailbox.end_reason().is_some(), "the end").await;
+        }
+        pause(&handle).await;
+        assert_eq!(handle.end_reason(), None);
+        graph.step(&handle, 2_040).await;
+        graph.step(&handle, 2_000).await;
+        graph.resume_from(&handle, 2_000).await;
+
+        // And without a pause, in what the sound has left.
+        assert!(handle.seek(step_to(3_600)).await);
+        until(
+            || graph.mailbox.end_reason() == Some(EndReason::Eos),
+            "the end of the pictures",
+        )
+        .await;
+        let (before, seen) = (on(&graph.screen).len(), graph.seen().len());
+        assert!(handle.seek(step_to(1_000)).await);
+        until(
+            || on(&graph.screen).len() >= before + 5 && graph.seen().len() >= seen + 5,
+            "pictures after a seek back",
+        )
+        .await;
+        assert_eq!(on(&graph.screen)[before].pts, 1_000);
+        assert_eq!(graph.mailbox.end_reason(), None);
+
+        // The run ends when both have, and not before.
+        assert!(handle.seek(step_to(3_600)).await);
+        let ended = tokio::time::timeout(LONG, handle.ended()).await;
+        assert_eq!(ended.expect("the run ends"), EndReason::Eos);
+        assert_eq!(graph.heard().last(), Some(&(4_500 - SOUND / 2)));
+        handle.wait().await.unwrap();
+    }
+}
+
+/// The sound goes on for longer than a seek has to be answered (10 s): the
+/// first seek after that is not taken for one nobody answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_long_after_the_last_picture_is_not_warned_about() {
+    let mut film = AvFilm::new(5);
+    film.others += 1_300;
+    // Room for all of the sound, so that the pictures can end first.
+    let mut graph = av_graph(film, 1_400);
+    let mut handle = Executor::new().start(&mut graph.pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    let ended = || graph.mailbox.end_reason().is_some();
+    until(ended, "the end of the pictures").await;
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    let before = on(&graph.screen).len();
+    assert!(handle.seek(step_to(0)).await);
+    until(|| on(&graph.screen).len() > before, "a picture").await;
+    while let Some(message) = bus.poll() {
+        assert!(
+            !matches!(message.kind, MessageKind::Warning { .. }),
+            "{message:?}"
+        );
+    }
+    handle.abort_and_wait().await;
+}
+
+/// How many pictures are missing from `shown`, in which each should be
+/// `FRAME` after the one before.
+fn missing(shown: &[u64]) -> u64 {
+    shown
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]) / FRAME - 1)
+        .sum()
+}
+
+/// A seek nobody took brings no flush. A pause after it, however many there
+/// are, loses at most the one picture given up for that seek.
+#[tokio::test(flavor = "multi_thread")]
+async fn pauses_after_a_refused_seek_lose_no_pictures() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(1_000).refusing());
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let window = pipeline.add_async_sink("window", app);
+    let paced = PacedVideoSink::new();
+    let log = paced.log();
+    let paced = pipeline.add_async_sink("paced", paced);
+    pipeline.link(src, window).unwrap();
+    pipeline.link(src, paced).unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    until(|| mailbox.stats().queued >= 1, "playback").await;
+    let presented = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&presented);
+    let taken = Arc::clone(&mailbox);
+    tokio::spawn(async move {
+        loop {
+            if let Some(clock) = taken.clock() {
+                while let Some(paced) = taken.take_due(clock.now(), Duration::from_secs(5)) {
+                    let pts = paced.frame.data.metadata().pts.nanos() / 1_000_000;
+                    into.lock().unwrap().push(pts);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(handle.seek(step_to(8_000)).await, "it was dispatched");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // What the seek itself cost, while playing, is behind us.
+    let from = presented.lock().unwrap().len();
+    let gave_up = || log.lock().unwrap().superseded;
+    let before = gave_up();
+    for _ in 0..6 {
+        pause(&handle).await;
+        handle.resume();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let shown = presented.lock().unwrap()[from..].to_vec();
+    assert!(shown.len() > 10, "{shown:?}");
+    assert!(missing(&shown) <= 1, "{shown:?}");
+    assert!(gave_up() - before <= 1, "gave up {}", gave_up() - before);
+    handle.abort_and_wait().await;
+}
+
+/// Behind an RT thread no flush arrives, for a seek that landed either: the
+/// sinks there are not told of one, and lose nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn pauses_after_a_seek_in_a_hybrid_run_lose_no_pictures() {
+    struct Pass;
+    impl Transform for Pass {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::single(buffer))
+        }
+
+        fn execution_hints(&self) -> parallax::element::ExecutionHints {
+            parallax::element::ExecutionHints::rt_safe()
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(1_000));
+    let rt = pipeline.add_transform("rt", Pass);
+    let paced = PacedVideoSink::new();
+    let log = paced.log();
+    let paced = pipeline.add_async_sink("paced", paced);
+    pipeline.link(src, rt).unwrap();
+    pipeline.link(rt, paced).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+    let seen = || log.lock().unwrap().presented.len();
+    until(|| seen() >= 3, "playback").await;
+    // Back to the start, so that what it brings is due.
+    assert!(handle.seek(step_to(0)).await);
+    for _ in 0..4 {
+        let before = seen();
+        until(|| seen() >= before + 3, "playback").await;
+        pause(&handle).await;
+        handle.resume();
+    }
+    assert_eq!(log.lock().unwrap().superseded, 0);
+    handle.abort_and_wait().await;
+}
+
+/// A sink that fails over the picture it was given while paused, or asks to
+/// quit, hears `Resume` before its goodbye, as every other sink does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sink_that_fails_over_a_paused_picture_hears_the_resume_first() {
+    struct Fails {
+        inner: PacedVideoSink,
+        quit: bool,
+        paused: bool,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl AsyncSink for Fails {
+        async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+            if !self.paused {
+                return self.inner.consume(ctx).await;
+            }
+            self.log.lock().unwrap().push("picture");
+            Err(if self.quit {
+                Error::Shutdown
+            } else {
+                Error::Element("no screen".into())
+            })
+        }
+
+        fn input_media_caps(&self) -> ElementMediaCaps {
+            self.inner.input_media_caps()
+        }
+
+        fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+            match &event {
+                Event::Pause => {
+                    self.paused = true;
+                    self.log.lock().unwrap().push("pause");
+                }
+                Event::Resume => self.log.lock().unwrap().push("resume"),
+                _ => {}
+            }
+            self.inner.handle_downstream_event(event)
+        }
+
+        async fn finish(&mut self, _reason: EndReason) -> Result<()> {
+            self.log.lock().unwrap().push("finish");
+            Ok(())
+        }
+    }
+
+    for quit in [false, true] {
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source("film", Film::new(500));
+        let inner = PacedVideoSink::new();
+        let seen = inner.log();
+        let sink = Fails {
+            inner,
+            quit,
+            paused: false,
+            log: Arc::clone(&log),
+        };
+        let sink = pipeline.add_async_sink("sink", sink);
+        pipeline.link(src, sink).unwrap();
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        until(|| seen.lock().unwrap().presented.len() >= 3, "playback").await;
+        pause(&handle).await;
+        assert!(handle.seek(step_to(8_000)).await);
+        let ended = tokio::time::timeout(LONG, handle.ended()).await;
+        let ended = ended.expect("it ends the run");
+        assert_eq!(matches!(ended, EndReason::Error(_)), !quit, "{ended:?}");
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["pause", "picture", "resume", "finish"]
+        );
+    }
 }
 
 /// How a run ends, or goes on, while the picture is still being made.

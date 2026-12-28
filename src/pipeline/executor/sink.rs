@@ -91,6 +91,17 @@ fn is_picture(buffer: &Buffer) -> bool {
     matches!(buffer.metadata().format, Some(MediaFormat::VideoRaw(_)))
 }
 
+/// Tell a held element that the hold is over, once.
+///
+/// Before anything else it hears or is given, and before its goodbye: a sink
+/// that fails, or asks to quit, over the picture it was given while paused is
+/// still held then.
+fn resume_held(element: &mut Box<DynAsyncElement<'static>>, held: &mut bool) {
+    if std::mem::take(held) {
+        let _ = element.handle_downstream_event(Event::Resume);
+    }
+}
+
 /// A sink's run ends in error: its goodbye says why, then the run hears it.
 /// Every fatal exit goes this way, the shed limit
 /// (`ExecutorConfig::shed_fatal_after`) included (#535): that exit used to
@@ -123,6 +134,7 @@ pub(super) fn spawn_sink_task(
     own_epoch: Arc<AtomicU64>,
     pause_rx: watch::Receiver<bool>,
     owed: PictureOwed,
+    mut ends: EndWatch,
     upstream: Option<UpstreamHop>,
     bus: BusHandle,
     mut shed: ShedTracker,
@@ -271,7 +283,9 @@ pub(super) fn spawn_sink_task(
                 // silence the device now, not at resume), and the first
                 // fresh buffer is *stashed*, because pause is not flush: it
                 // replays right after resume. Eos/Error end the hold: a run
-                // that has ended stays ended, paused or not.
+                // that has ended stays ended, paused or not. An Eos does so
+                // once every sink of the graph has its own: until then a
+                // seek can bring this one back (`ends.rs`).
                 //
                 // A flush changes what is held for (#950). A sink of raw
                 // video then owes its viewer the picture of the new
@@ -299,9 +313,8 @@ pub(super) fn spawn_sink_task(
                 // A sink parked on an idle channel wakes for the gate as well
                 // (#615). It used to see the gate only with the next message,
                 // which it consumed first.
-                if held && !holds_for_pause(&pause_rx, &wind_down) {
-                    held = false;
-                    let _ = element.handle_downstream_event(Event::Resume);
+                if !holds_for_pause(&pause_rx, &wind_down) {
+                    resume_held(&mut element, &mut held);
                 }
                 let msg = if let Some(msg) = replay.take() {
                     Some(msg)
@@ -341,10 +354,13 @@ pub(super) fn spawn_sink_task(
                             }
                         }
                         // A run that has ended stays ended, paused or not,
-                        // unless a seek's viewer is still looking.
+                        // unless a seek's viewer is still looking, or
+                        // another sink is not at its end.
                         match stashed {
                             Some(Message::Error(_)) => break,
-                            Some(Message::Eos) if !generation.opened => break,
+                            Some(Message::Eos) if !generation.opened && !ends.others_playing() => {
+                                break;
+                            }
                             _ => {}
                         }
                         // A flush on its way here (#531): a node above has
@@ -374,6 +390,7 @@ pub(super) fn spawn_sink_task(
                                 tracers.notify_drop(&name);
                             }
                             stashed = None;
+                            ends.reopened();
                         }
                         // Holding a fresh buffer: stop draining (its
                         // successors keep FIFO order in the channel) and
@@ -420,6 +437,9 @@ pub(super) fn spawn_sink_task(
                             Some(terminal) => {
                                 // No picture is coming any more, only a seek.
                                 generation.owed.settle();
+                                if matches!(terminal, Message::Eos) {
+                                    ends.reached();
+                                }
                                 stashed = Some(terminal);
                             }
                             // Every sender is gone, and the queue is empty.
@@ -434,8 +454,7 @@ pub(super) fn spawn_sink_task(
                         wind_down.hold_if_cut().await;
                         Some(picture)
                     } else {
-                        held = false;
-                        let _ = element.handle_downstream_event(Event::Resume);
+                        resume_held(&mut element, &mut held);
                         match stashed {
                             // An abort un-pauses before it cancels the tasks,
                             // so the drain can end under a cut: the held
@@ -573,6 +592,7 @@ pub(super) fn spawn_sink_task(
                             // picture still owed is asked for again.
                             Err(Error::PoolExhausted) => {
                                 if let Err(e) = shed.record(&name, &tracers) {
+                                    resume_held(&mut element, &mut held);
                                     return Err(fail_sink(
                                         &mut element,
                                         &name,
@@ -590,6 +610,7 @@ pub(super) fn spawn_sink_task(
                             // ends EndReason::Eos once the cascade drains.
                             Err(Error::Shutdown) => {
                                 tracing::info!("sink '{name}': element requested shutdown");
+                                resume_held(&mut element, &mut held);
                                 // A cooperative shutdown ends the run as Eos
                                 // (#191), so that is what the goodbye says.
                                 finish_sink(
@@ -604,6 +625,7 @@ pub(super) fn spawn_sink_task(
                                 return Ok(());
                             }
                             Err(e) => {
+                                resume_held(&mut element, &mut held);
                                 return Err(fail_sink(
                                     &mut element,
                                     &name,
@@ -647,79 +669,112 @@ pub(super) fn spawn_sink_task(
                         );
                     }
                     Some(Message::Eos) => {
+                        ends.reached();
                         // #391: a flushing seek this sink sent upstream may
                         // still come back as a flush — the seek and the end
                         // passed each other on the way, and the source
                         // that took the seek is restarting. Until the
                         // ledger says it will not, this end is not the end.
-                        if let Some(marker) = up_marker.as_ref()
-                            && marker.awaits_flush(generation.answered)
-                        {
-                            tracing::debug!(
-                                "sink '{name}': holding the end of the stream for a seek"
-                            );
-                            let backstop = tokio::time::sleep(HOLD_BACKSTOP);
-                            tokio::pin!(backstop);
-                            let resumed = loop {
-                                let changed = marker.changed();
-                                if !marker.awaits_flush(generation.answered) {
+                        //
+                        // And when it is, the element hears so, but a sink
+                        // of pictures stays while another sink of the graph
+                        // plays (#950, `ends.rs`): a seek is still possible
+                        // then, and its flush has to find this one.
+                        let backstop = tokio::time::sleep(HOLD_BACKSTOP);
+                        tokio::pin!(backstop);
+                        let mut holding = false;
+                        let mut unanswered = false;
+                        let mut told = false;
+                        let reopened = loop {
+                            let ledger = up_marker.as_ref().map(SeekMarker::changed);
+                            let sinks = ends.changed();
+                            let awaited = up_marker
+                                .as_ref()
+                                .is_some_and(|marker| marker.awaits_flush(generation.answered));
+                            unanswered &= awaited;
+                            let awaited = awaited && !unanswered;
+                            if awaited {
+                                if !std::mem::replace(&mut holding, true) {
+                                    tracing::debug!(
+                                        "sink '{name}': holding the end of the stream for a seek"
+                                    );
+                                    // From now: this sink may have been here
+                                    // for longer than that already.
+                                    backstop
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + HOLD_BACKSTOP);
+                                }
+                            } else {
+                                holding = false;
+                                if !std::mem::replace(&mut told, true) {
+                                    tracing::debug!("sink '{}': EOS after {}", name, count);
+                                    // Deliver EOS to the element so sinks with
+                                    // external consumers (AppSink) can unblock
+                                    // them.
+                                    let _ =
+                                        element.handle_downstream_event(crate::event::Event::Eos);
+                                }
+                                if !generation.owed.takes_pictures() || !ends.others_playing() {
                                     break None;
                                 }
-                                tokio::select! {
-                                    biased;
-                                    event = next_upstream(&mut up_rx) => match event {
-                                        Some(event) => {
-                                            let _ = handle_upstream_hop(
-                                                &name,
-                                                &mut element,
-                                                &event,
-                                                &[],
-                                                &sink_pad,
-                                                &probe_registry,
-                                                &own_epoch,
-                                                &bus,
-                                                &up_parents,
-                                                up_marker.as_ref(),
-                                                &mut last_seek_epoch,
-                                                false,
-                                                &mut pending_translation,
-                                                None,
-                                                None,
-                                                &tracers,
-                                            )
-                                            .await;
-                                        }
-                                        None => up_rx = None,
-                                    },
-                                    msg = rx.recv() => match msg {
-                                        Some(Message::Eos) => {}
-                                        // The flush, as a rule: whatever it
-                                        // is, the run goes on with it.
-                                        other => break other,
-                                    },
-                                    () = changed => {}
-                                    () = &mut backstop => {
-                                        bus.post_warning(
-                                            format!(
-                                                "sink '{name}': a seek sent before the end \
-                                                 of the stream was not answered in {}s; ending",
-                                                HOLD_BACKSTOP.as_secs()
-                                            ),
-                                            None,
-                                        );
-                                        break None;
-                                    }
-                                }
-                            };
-                            if let Some(msg) = resumed {
-                                replay = Some(msg);
-                                continue;
                             }
+                            tokio::select! {
+                                biased;
+                                event = next_upstream(&mut up_rx) => match event {
+                                    Some(event) => {
+                                        let _ = handle_upstream_hop(
+                                            &name,
+                                            &mut element,
+                                            &event,
+                                            &[],
+                                            &sink_pad,
+                                            &probe_registry,
+                                            &own_epoch,
+                                            &bus,
+                                            &up_parents,
+                                            up_marker.as_ref(),
+                                            &mut last_seek_epoch,
+                                            false,
+                                            &mut pending_translation,
+                                            None,
+                                            None,
+                                            &tracers,
+                                        )
+                                        .await;
+                                    }
+                                    None => up_rx = None,
+                                },
+                                msg = rx.recv() => match msg {
+                                    Some(Message::Eos) => {}
+                                    // The flush, as a rule: whatever it
+                                    // is, the run goes on with it.
+                                    other => break other,
+                                },
+                                () = async {
+                                    match ledger {
+                                        Some(changed) => changed.await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => {}
+                                () = sinks => {}
+                                () = &mut backstop, if awaited => {
+                                    bus.post_warning(
+                                        format!(
+                                            "sink '{name}': a seek sent before the end \
+                                             of the stream was not answered in {}s; ending",
+                                            HOLD_BACKSTOP.as_secs()
+                                        ),
+                                        None,
+                                    );
+                                    unanswered = true;
+                                }
+                            }
+                        };
+                        if let Some(msg) = reopened {
+                            ends.reopened();
+                            replay = Some(msg);
+                            continue;
                         }
-                        tracing::debug!("sink '{}': EOS after {}", name, count);
-                        // Deliver EOS to the element so sinks with external
-                        // consumers (AppSink) can unblock them.
-                        let _ = element.handle_downstream_event(crate::event::Event::Eos);
                         end_reason = Some(EndReason::Eos);
                         break;
                     }

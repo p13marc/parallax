@@ -228,6 +228,19 @@ commit messages and the Forgejo releases.
   place. The clock stands still, no sound is played and the resume loses
   none. Until now the picture came only with the resume, and behind an
   `AppVideoSink` whose mailbox was full the seek itself did not land (#950).
+- A seek back in the last pictures of a film whose sound still plays brings
+  the pictures back, and shows one if it is paused. The sink of the pictures
+  had ended with them, and the film went on without. It now ends with the last
+  sink of its graph, so it can hear a flush after `Event::Eos`:
+  `FrameMailbox::end_reason()` is `None` again after such a seek, and
+  `parallax_iced::frames` goes on for as long as it is subscribed to (#950).
+- An MP4 file played through a full output arena loses no sample: the reader
+  took the shortage for the end of the track, whose sound or picture then
+  stopped (#950).
+- A sink that fails, or asks to quit, over the picture it is given while
+  paused hears `Event::Resume` before its goodbye (#950).
+- **Player**: `,` and `.` after a live stream has ended say that it cannot be
+  stepped through; they opened it again (#950).
 - **Player**: stepping (`.` and `,`), a digit, an arrow and the seek bar show
   where they went while paused, and a held step key shows the pictures on the
   way. `,` no longer sticks on a picture whose timestamp the file rounded, as

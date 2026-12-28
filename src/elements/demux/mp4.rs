@@ -49,6 +49,29 @@ fn track_caps<R: Read + Seek + Send>(demux: &Mp4Demux<R>, id: u32) -> crate::for
         .map_or_else(crate::format::Caps::any, crate::format::Caps::new)
 }
 
+/// What is known of a track's next sample.
+///
+/// Three states, because two of them were once one: a track whose refill
+/// had failed for want of a slot looked like one that had ended, and stayed
+/// silent, or black, until the next seek.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one for each track, and a box would be an allocation for each sample"
+)]
+enum ReadAhead {
+    /// Not read yet, or the read is to be tried again.
+    Unread,
+    Sample(Mp4Sample),
+    /// There is none.
+    Ended,
+}
+
+/// The read-ahead of `tracks` tracks that are to be read from where the
+/// reader stands.
+fn unread(tracks: usize) -> Vec<ReadAhead> {
+    (0..tracks).map(|_| ReadAhead::Unread).collect()
+}
+
 /// [`Mp4Demux`] as a *source-style* pipeline element with routed A/V pads.
 ///
 /// The demuxer owns its reader (MP4 needs `Seek` over the whole file, so it
@@ -83,8 +106,7 @@ pub struct Mp4DemuxSource<R: Read + Seek + Send> {
     /// Whether the stream collection has gone out.
     reported: bool,
     /// Read-ahead of one sample per track, for DTS-ordered interleaving.
-    pending: Vec<Option<Mp4Sample>>,
-    primed: bool,
+    pending: Vec<ReadAhead>,
     /// Restart from the top at EOS instead of ending (see [`with_loop`](Self::with_loop)).
     looping: crate::control::LoopControl,
     /// A Segment staged for the executor to emit on every pad before the
@@ -128,7 +150,7 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             outputs.push((PadId(1), track_caps(&demux, id)));
             tracks.push((id, PadId(1)));
         }
-        let pending = (0..tracks.len()).map(|_| None).collect();
+        let pending = unread(tracks.len());
         Self {
             demux,
             outputs,
@@ -136,7 +158,6 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             bus: None,
             reported: false,
             pending,
-            primed: false,
             looping: crate::control::LoopControl::new(false),
             staged_segment: None,
             trick_rate: 1.0,
@@ -164,8 +185,7 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
     pub fn drop_audio(mut self) -> Self {
         self.tracks.retain(|(_, pad)| pad.0 != 1);
         self.outputs.retain(|(pad, _)| pad.0 != 1);
-        self.pending = (0..self.tracks.len()).map(|_| None).collect();
-        self.primed = false;
+        self.pending = unread(self.tracks.len());
         self
     }
 
@@ -200,8 +220,7 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             self.outputs.push((PadId(1), track_caps(&self.demux, id)));
             self.tracks.push((id, PadId(1)));
         }
-        self.pending = (0..self.tracks.len()).map(|_| None).collect();
-        self.primed = false;
+        self.pending = unread(self.tracks.len());
         Ok(self)
     }
 
@@ -226,8 +245,7 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             self.outputs.push((PAD, track_caps(&self.demux, id)));
             self.tracks.push((id, PAD));
         }
-        self.pending = (0..self.tracks.len()).map(|_| None).collect();
-        self.primed = false;
+        self.pending = unread(self.tracks.len());
         Ok(self)
     }
 
@@ -317,10 +335,17 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
         &mut self.demux
     }
 
-    /// Refill the read-ahead slot for track index `i` if it is empty.
+    /// Read ahead on track index `i`, unless that is done.
+    ///
+    /// An error leaves the track where it was. [`Error::PoolExhausted`] is
+    /// one the executor calls `produce` again after, so it must cost a retry
+    /// and nothing else.
     fn refill(&mut self, i: usize) -> Result<()> {
-        if self.pending[i].is_none() {
-            self.pending[i] = self.demux.read_sample(self.tracks[i].0)?;
+        if matches!(self.pending[i], ReadAhead::Unread) {
+            self.pending[i] = match self.demux.read_sample(self.tracks[i].0)? {
+                Some(sample) => ReadAhead::Sample(sample),
+                None => ReadAhead::Ended,
+            };
         }
         Ok(())
     }
@@ -394,11 +419,10 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
             return self.produce_reverse();
         }
 
-        if !self.primed {
-            for i in 0..self.tracks.len() {
-                self.refill(i)?;
-            }
-            self.primed = true;
+        // Before a sample is taken, so that a refill that fails takes none
+        // with it.
+        for i in 0..self.tracks.len() {
+            self.refill(i)?;
         }
 
         // Fast-forward (#165): drop pending samples that are not video
@@ -409,8 +433,8 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
             for i in 0..self.tracks.len() {
                 loop {
                     match &self.pending[i] {
-                        Some(s) if self.tracks[i].1.0 != 0 || !s.is_keyframe => {
-                            self.pending[i] = None;
+                        ReadAhead::Sample(s) if self.tracks[i].1.0 != 0 || !s.is_keyframe => {
+                            self.pending[i] = ReadAhead::Unread;
                             self.refill(i)?;
                         }
                         _ => break,
@@ -430,7 +454,10 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
             .pending
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| s.as_ref().map(|s| (i, s)))
+            .filter_map(|(i, ahead)| match ahead {
+                ReadAhead::Sample(sample) => Some((i, sample)),
+                ReadAhead::Unread | ReadAhead::Ended => None,
+            })
             .filter(|(_, s)| !past_stop(s))
             .min_by_key(|(_, s)| s.dts_ns)
             .map(|(i, _)| i);
@@ -438,9 +465,9 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
         let Some(i) = next else {
             if self.looping.is_enabled() {
                 // Rewind and keep going — one keyframe-snapped seek to zero,
-                // then re-prime the read-ahead on the next call.
+                // then read ahead again.
                 self.demux.seek_all_to_time(0, SeekSnap::Before)?;
-                self.primed = false;
+                self.pending = unread(self.tracks.len());
                 // Re-establish the timeline for the new lap: PTS restart at
                 // zero, running time must not. The executor fills in the
                 // base already consumed (#265).
@@ -452,9 +479,10 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
             }
             return Ok(DemuxerProduce::Eos);
         };
-        let sample = self.pending[i].take().expect("selected a pending sample");
-        self.refill(i)?;
-
+        let ReadAhead::Sample(sample) = std::mem::replace(&mut self.pending[i], ReadAhead::Unread)
+        else {
+            unreachable!("selected a pending sample");
+        };
         Ok(DemuxerProduce::Routed(RoutedOutput::single(
             self.tracks[i].1,
             sample.buffer,
@@ -508,11 +536,8 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
                 tracing::warn!("mp4demux: reverse seek range is empty ({start_ns}..{stop_ns})");
                 return EventResult::Error;
             }
-            for slot in &mut self.pending {
-                *slot = None;
-            }
+            self.pending = unread(self.tracks.len());
             self.staged_segment = None;
-            self.primed = true; // reverse path bypasses forward priming
             self.trick_rate = seek.rate;
             self.stop_ns = None;
             self.reverse_end_ns = start_ns;
@@ -534,10 +559,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
                     seek.start.position,
                     point.time_ns
                 );
-                for slot in &mut self.pending {
-                    *slot = None;
-                }
-                self.primed = false;
+                self.pending = unread(self.tracks.len());
                 // A loop rewind may have staged a Segment that this seek just
                 // superseded; emitting it afterwards would re-anchor both pads
                 // at zero on top of the seek's own segment (#265).
@@ -589,5 +611,59 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
 
     fn set_output_budget(&mut self, budget: OutputBudget) {
         self.demux.store_mut().set_budget(budget);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::{Demuxer, DemuxerProduce, PadId};
+
+    const FILM: &[u8] = include_bytes!("../../../tests/fixtures/tiny_h264_aac_chapters.mp4");
+
+    /// Everything the film's demuxer sends, by pad and timestamp, and how
+    /// often it had no slot for a sample. The buffers sent are kept until
+    /// that happens.
+    fn read_through(budget: Option<OutputBudget>) -> (Vec<(PadId, u64)>, usize) {
+        let demux = Mp4Demux::new(std::io::Cursor::new(FILM), FILM.len() as u64).unwrap();
+        let mut source = Mp4DemuxSource::new(demux);
+        if let Some(budget) = budget {
+            source.set_output_budget(budget);
+        }
+        let (mut sent, mut held, mut starved) = (Vec::new(), Vec::new(), 0);
+        loop {
+            match source.produce() {
+                Ok(DemuxerProduce::Routed(output)) => {
+                    for (pad, buffer) in output {
+                        sent.push((pad, buffer.metadata().pts.nanos()));
+                        held.push(buffer);
+                    }
+                }
+                Ok(DemuxerProduce::Eos) => return (sent, starved),
+                Ok(DemuxerProduce::WouldBlock) => {}
+                Err(Error::PoolExhausted) => {
+                    assert!(!held.is_empty(), "no slot, and nobody holds one");
+                    starved += 1;
+                    held.clear();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// Being out of slots costs a retry. It used to cost the sample in hand,
+    /// and then the rest of its track: the one that could not be read ahead
+    /// was taken for the end of it.
+    #[test]
+    fn a_full_arena_loses_no_sample_and_ends_no_track() {
+        let (all, _) = read_through(None);
+        assert!(
+            [0, 1]
+                .iter()
+                .all(|n| all.iter().any(|(pad, _)| pad.0 == *n))
+        );
+        let (sent, starved) = read_through(Some(OutputBudget::new(2, 1)));
+        assert_eq!(sent, all);
+        assert!(starved > 3, "out of slots {starved} time(s)");
     }
 }

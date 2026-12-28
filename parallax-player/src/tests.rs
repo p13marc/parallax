@@ -2064,6 +2064,33 @@ async fn a_held_seek_lands_on_the_frame_it_was_left_at() {
     );
 }
 
+/// A pipeline that cannot be sought, rebuilt to stay paused, stays paused:
+/// it used to be let go, as one that is to play is (#950). A live stream is
+/// one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_cannot_be_sought_is_still_held() {
+    let (mut player, _site) = live_player().await;
+    let held = |player: &Player| {
+        let handle_paused = player.engine.as_ref().unwrap().handle().is_paused();
+        assert_eq!(player.paused, handle_paused);
+        handle_paused
+    };
+    for at in [0, 600_000_000] {
+        player.seek_held(at, false);
+        assert!(held(&player), "at {at}");
+    }
+    player.seek_held(600_000_000, true);
+    assert!(!held(&player), "and one that is to play does");
+
+    // A step after its end does not start it again.
+    player.ended = true;
+    let _ = player.update(Message::StepBy(-1));
+    assert!(last_notice(&player).contains("stepped"));
+    assert_eq!(player.resume_at, None);
+    assert!(player.engine.is_some());
+    player.engine.take().unwrap().teardown().await;
+}
+
 /// One turn of a window: take the pictures that are due, as the video widget
 /// does, wait, and tick.
 async fn window_turn(player: &mut Player) {

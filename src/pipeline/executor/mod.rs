@@ -793,6 +793,12 @@ struct RuntimeControls {
     /// What each sink of raw video asks for its picture through after a seek
     /// (#950). Empty in a hybrid run, whose bridges carry no flush.
     pictures: HashMap<NodeId, PictureCell>,
+    /// Which sinks of a sink's graph still play (#950). An entry for each
+    /// sink a seek can bring back from its end; empty in a hybrid run.
+    ends: HashMap<NodeId, Arc<Ends>>,
+    /// Whether the flush of a seek can reach a sink at all (#950): not when
+    /// every way there crosses an RT thread.
+    flush_reaches_a_sink: bool,
 }
 
 /// What each consumer does to buffers it receives (#189), snapshotted from
@@ -878,6 +884,9 @@ pub struct PipelineHandle {
     /// only through it (#747), for [`position`](Self::position)'s fallback
     /// and a seek's flush epoch.
     pause: Arc<PauseControl>,
+    /// Whether a seek's flush can reach a sink. If not, the sinks are not
+    /// told to expect one ([`note_flush`](Self::note_flush)).
+    flush_reaches_a_sink: bool,
     /// Last-presented PTS in nanoseconds, written by the sink tasks;
     /// `u64::MAX` until a sink has presented (or after a flush reset it).
     position: Arc<AtomicU64>,
@@ -1254,10 +1263,8 @@ impl PipelineHandle {
         // sent through the escape hatch still abandons the position they are
         // pacing, so they still need telling before the flush trio catches
         // up with them.
-        if let Event::Seek(seek) = &event
-            && seek.flags.contains(crate::event::SeekFlags::FLUSH)
-        {
-            self.pause.note_flush(seek.epoch());
+        if let Event::Seek(seek) = &event {
+            self.note_flush(seek);
         }
         // #163: enter at the sinks and travel hop-by-hop toward the sources
         // (mid-graph elements get their chance to handle or translate);
@@ -1307,19 +1314,25 @@ impl PipelineHandle {
     /// for room on a full link reads the seek while it waits (#606), and
     /// once an element has answered it with a flush, the sinks discard what
     /// reaches them until that flush arrives (#531) — it was sent ahead of
-    /// the flush, which would discard it anyway. A seek that is refused, or
-    /// passed on as one that does not flush, discards nothing but a picture
-    /// a sink was waiting to hand over: playback resumes where it paused.
+    /// the flush, which would discard it anyway. A seek that brings no flush
+    /// (refused, or passed on as one that does not) leaves playback to resume
+    /// where it paused, less one picture: a sink of pictures gives up the one
+    /// it is waiting to show, at this pause or the next, because it cannot
+    /// tell that no flush is coming.
     ///
     /// Each sink of raw video then shows **one picture** (#950): the first
     /// at the new position, or with
-    /// [`ACCURATE`](crate::event::SeekFlags::ACCURATE) the one asked for.
+    /// [`ACCURATE`](crate::event::SeekFlags::ACCURATE) the one asked for, or
+    /// from a transport stream, which has no index, one near it.
     /// The clock stands still, no sound is played, and the resume goes on
     /// from there. It comes after `SeekDone`, and of seeks sent faster than
     /// pictures are made only the last one's is sure to be seen. Where there
     /// is none, past the last picture, the run stays open: after such a seek
-    /// the end of the stream waits for the resume. A run with elements on RT
-    /// threads shows the picture at the resume.
+    /// the end of the stream waits for the resume. Where the sound for the
+    /// new position fills the link to its sink before the video for the
+    /// picture has been read, the picture comes at the resume: give that link
+    /// room for it (`link_pads_full`). A run with elements on RT threads
+    /// shows the picture at the resume.
     pub async fn seek(&self, seek: SeekEvent) -> bool {
         self.dispatch_seek(seek)
     }
@@ -1352,9 +1365,7 @@ impl PipelineHandle {
         // abandoning. Raising the epoch here is what lets the wait be cut
         // short, which is also what keeps a seek from deadlocking against a
         // clock the waiting sink is itself starving.
-        if seek.flags.contains(crate::event::SeekFlags::FLUSH) {
-            self.pause.note_flush(seek.epoch());
-        }
+        self.note_flush(&seek);
         // #163: dispatch via the sinks so the seek travels hop-by-hop and
         // mid-graph elements can handle it; hybrid pipelines (no sink
         // inboxes) go straight to the seekable sources.
@@ -1374,6 +1385,20 @@ impl PipelineHandle {
             }
         }
         delivered
+    }
+
+    /// Tell the paced sinks that `seek` abandons what they are waiting to
+    /// play, if it flushes.
+    ///
+    /// Not where no flush can reach them. They play what is queued in front
+    /// of them whatever is said here, and would only drop the buffer in hand,
+    /// and one more at the next pause ([`AnchorGate::superseded`]).
+    ///
+    /// [`AnchorGate::superseded`]: crate::pipeline::AnchorGate::superseded
+    fn note_flush(&self, seek: &SeekEvent) {
+        if self.flush_reaches_a_sink && seek.flags.contains(crate::event::SeekFlags::FLUSH) {
+            self.pause.note_flush(seek.epoch());
+        }
     }
 
     /// Whether any source in the running pipeline declared seek support.
@@ -1863,6 +1888,8 @@ impl Executor {
             // arena slots; snapshot while every element is still in its node.
             holds: HoldSnapshot::capture(pipeline),
             pictures: HashMap::new(),
+            ends: HashMap::new(),
+            flush_reaches_a_sink: true,
         };
 
         // Execute based on scheduling mode
@@ -1988,6 +2015,7 @@ impl Executor {
             upstream_entries: runtime.upstream_entries,
             translations: runtime.translations,
             pause,
+            flush_reaches_a_sink: runtime.flush_reaches_a_sink,
             position: runtime.position,
             latency,
         })
@@ -2471,6 +2499,7 @@ impl Executor {
             })
             .map(|id| (*id, PictureCell::default()))
             .collect();
+        runtime.ends = Self::sinks_a_seek_brings_back(pipeline);
 
         for node_id in node_ids {
             let parents: Vec<(String, tokio::sync::mpsc::UnboundedSender<Event>)> = pipeline
@@ -2548,6 +2577,7 @@ impl Executor {
         runtime: &mut RuntimeControls,
     ) -> Result<Vec<JoinHandle<Result<()>>>> {
         self.check_before_spawning(pipeline, &channels, partition.async_nodes.iter().copied())?;
+        runtime.flush_reaches_a_sink = Self::flush_reaches_a_sink(pipeline, partition);
         let mut tasks = Spawned::default();
 
         for &node_id in &partition.async_nodes {
@@ -2763,6 +2793,7 @@ impl Executor {
                     channels.epoch_cell(node_id),
                     runtime.pause_rx.clone(),
                     PictureOwed::new(runtime.pictures.get(&node_id).cloned()),
+                    EndWatch::new(runtime.ends.get(&node_id).cloned()),
                     hop,
                     bus,
                     ShedTracker::new(self.config.shed_fatal_after),
@@ -2908,6 +2939,58 @@ impl Executor {
         PrerollWatch::new(name, cells)
     }
 
+    /// The sinks of each connected part of the graph that has a source which
+    /// can seek, with the count they share (#950, `ends.rs`).
+    fn sinks_a_seek_brings_back(pipeline: &Pipeline) -> HashMap<NodeId, Arc<Ends>> {
+        use crate::element::SendAsyncElementDyn;
+        let mut ends = HashMap::new();
+        let mut seen = HashSet::new();
+        for start in pipeline.sources() {
+            let (mut sinks, mut seekable) = (Vec::new(), false);
+            let mut open = vec![start];
+            while let Some(id) = open.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let (parents, children) = (pipeline.parents(id), pipeline.children(id));
+                if let Some(node) = pipeline.get_node(id) {
+                    if node.element_type() == ElementType::Sink {
+                        sinks.push(id);
+                    }
+                    seekable |= parents.is_empty()
+                        && node.element().is_some_and(SendAsyncElementDyn::is_seekable);
+                }
+                open.extend(parents.into_iter().chain(children).map(|(next, _)| next));
+            }
+            if seekable && sinks.len() > 1 {
+                let shared = Ends::new(sinks.len());
+                ends.extend(sinks.into_iter().map(|id| (id, Arc::clone(&shared))));
+            }
+        }
+        ends
+    }
+
+    /// Whether some sink of a hybrid run is linked to a source by tasks all
+    /// the way. A flush crosses no RT thread.
+    fn flush_reaches_a_sink(pipeline: &Pipeline, partition: &GraphPartition) -> bool {
+        let tasks: HashSet<NodeId> = partition.async_nodes.iter().copied().collect();
+        let mut open = pipeline.sources();
+        let mut seen = HashSet::new();
+        while let Some(id) = open.pop() {
+            if !tasks.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            if pipeline
+                .get_node(id)
+                .is_some_and(|node| node.element_type() == ElementType::Sink)
+            {
+                return true;
+            }
+            open.extend(pipeline.children(id).into_iter().map(|(next, _)| next));
+        }
+        false
+    }
+
     fn collect_from(
         &self,
         pipeline: &Pipeline,
@@ -2939,6 +3022,7 @@ impl Default for Executor {
 mod channels;
 mod demuxer;
 mod dispatch;
+mod ends;
 mod muxer;
 mod pause;
 mod preroll;
@@ -2951,6 +3035,7 @@ mod upstream;
 use channels::*;
 use demuxer::*;
 use dispatch::*;
+use ends::{EndWatch, Ends};
 use muxer::*;
 use pause::PauseControl;
 use preroll::{PictureCell, PictureOwed, PrerollWatch};

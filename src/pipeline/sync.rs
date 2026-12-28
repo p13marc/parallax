@@ -760,6 +760,9 @@ pub struct AnchorGate {
     claimed: Option<u64>,
     /// Whether the sink shows pictures, which it can do while paused.
     pictures: bool,
+    /// The newest seek a buffer was given up for while paused
+    /// ([`superseded`](Self::superseded)).
+    given_up_for: u64,
 }
 
 impl Default for AnchorGate {
@@ -770,6 +773,7 @@ impl Default for AnchorGate {
             waited: Duration::ZERO,
             claimed: None,
             pictures: false,
+            given_up_for: INITIAL_GENERATION,
         }
     }
 }
@@ -821,19 +825,37 @@ impl AnchorGate {
 
     /// Whether a flushing seek has abandoned the buffer this sink is
     /// handling, which it began at flush epoch `entered_at`
-    /// ([`SyncHandle::flush_epoch`]). For a wait that is this sink's own:
-    /// [`settle`](Self::settle) asks for itself.
+    /// ([`SyncHandle::flush_epoch`]). The sink then gives that buffer up. For
+    /// a wait that is this sink's own: [`settle`](Self::settle) asks for
+    /// itself.
     ///
     /// A seek dispatched since then has. While paused, so has one whose
     /// flush has not arrived yet, even if it was dispatched before the
     /// buffer was taken: the clock stands still, so a wait for it would keep
-    /// the sink from the flush until the resume. If that seek was refused,
-    /// no flush comes and the buffer is lost, one for each pause. The epoch
-    /// does not say which it is, and while the clock runs the wait is short,
-    /// so there it does not count.
-    pub fn superseded(&self, sync: &SyncHandle, entered_at: u64) -> bool {
+    /// the sink from the flush until the resume.
+    ///
+    /// That flush may never come: the seek was refused, or it went to a
+    /// source this sink is not behind, or the way here is an RT bridge,
+    /// which carries no flush. The epoch does not say which, and it stays
+    /// ahead of this gate for the rest of the run. So a seek costs one
+    /// buffer while paused and no more. One is enough: with that buffer out
+    /// of its hands the sink is back in its task, which takes the flush
+    /// whenever it comes.
+    ///
+    /// While the clock runs, a seek from before the buffer was taken does not
+    /// count: the buffer's time comes, and the flush is behind it. That can
+    /// take a second when the seek lands far from where the buffer belongs.
+    pub fn superseded(&mut self, sync: &SyncHandle, entered_at: u64) -> bool {
         let epoch = sync.flush_epoch();
-        epoch > entered_at || (sync.is_paused() && epoch > self.generation)
+        if !sync.is_paused() {
+            return epoch > entered_at;
+        }
+        let abandoned =
+            epoch > entered_at || (epoch > self.generation && epoch > self.given_up_for);
+        if abandoned {
+            self.given_up_for = epoch;
+        }
+        abandoned
     }
 
     /// What a sink of pictures does while the pipeline is paused after a
@@ -1354,16 +1376,41 @@ mod tests {
     fn a_seek_supersedes_a_wait_it_came_after_or_any_wait_while_paused() {
         let base = delayed(None, Duration::ZERO);
         let sync = slave_of(&base);
-        let gate = AnchorGate::for_pictures();
+        let mut gate = AnchorGate::for_pictures();
         assert!(!gate.superseded(&sync, 0));
         base.note_flush(16);
         assert!(gate.superseded(&sync, 0), "dispatched since");
         assert!(!gate.superseded(&sync, 16), "the clock runs");
         base.set_paused(true);
-        assert!(gate.superseded(&sync, 16), "its flush is still to come");
-        let mut opened = gate;
+        let mut opened = AnchorGate::for_pictures();
         opened.open(16);
-        assert!(!opened.superseded(&sync, 16));
+        assert!(!opened.superseded(&sync, 16), "its flush has come");
+        assert!(gate.superseded(&sync, 16), "its flush is still to come");
+    }
+
+    /// A seek whose flush never comes, refused or gone another way, costs
+    /// one buffer. The epoch stays ahead of the gate for good, and every
+    /// later pause used to cost one more.
+    #[test]
+    fn a_seek_that_brings_no_flush_costs_one_buffer() {
+        let base = delayed(None, Duration::ZERO);
+        let sync = slave_of(&base);
+        let mut gate = AnchorGate::for_pictures();
+        base.note_flush(16);
+        let mut given_up = 0;
+        for _pause in 0..3 {
+            base.set_paused(true);
+            given_up += usize::from(gate.superseded(&sync, 16));
+            base.set_paused(false);
+            given_up += usize::from(gate.superseded(&sync, 16));
+        }
+        assert_eq!(given_up, 1);
+
+        // Dispatched while paused, with a buffer in hand: the same one.
+        base.set_paused(true);
+        base.note_flush(32);
+        assert!(gate.superseded(&sync, 16));
+        assert!(!gate.superseded(&sync, 32));
     }
 
     #[test]
