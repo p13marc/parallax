@@ -1646,6 +1646,9 @@ impl Executor {
     /// refused before anything is spawned (#756): recover it with
     /// [`Pipeline::suspend`], then start it.
     ///
+    /// A run moves the elements out of the pipeline, so a pipeline is started
+    /// once: a second `start()` is refused, whatever state it was put in.
+    ///
     /// # Errors
     ///
     /// A `start()` that fails leaves nothing running (#536) and posts nothing
@@ -1663,6 +1666,20 @@ impl Executor {
             return Err(Error::Pipeline(
                 "cannot start from the error state; call suspend() first".into(),
             ));
+        }
+        // Asked of the elements, not of the state (#798): a pipeline the
+        // caller activated is `Running` too, and has them all, while one that
+        // has run can be paused or suspended and still has none.
+        for id in pipeline.node_ids() {
+            if let Some(node) = pipeline.get_node(id)
+                && node.element().is_none()
+            {
+                return Err(Error::Pipeline(format!(
+                    "cannot start: element '{}' was moved into an earlier run; \
+                     build a new pipeline to run again",
+                    node.name()
+                )));
+            }
         }
 
         // Create event sender

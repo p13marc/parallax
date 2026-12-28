@@ -152,7 +152,7 @@ Suspended <──> Idle <──> Running
 | `pause()` | Running → Idle | stop processing, keep resources |
 | `suspend()` | Idle → Suspended | release resources |
 
-`prepare_with_auto_converters()` is `prepare()` with converter auto-insertion enabled for that call. `run()`/`start()` auto-prepare a `Suspended` pipeline, and refuse one in `Error` before anything is spawned: `suspend()` it, then start it again. The PipeWire insight applies: "paused" and "stopped" are the same state (Idle) — the difference is intent.
+`prepare_with_auto_converters()` is `prepare()` with converter auto-insertion enabled for that call. `run()`/`start()` auto-prepare a `Suspended` pipeline, and refuse one in `Error` before anything is spawned: `suspend()` it, then start it again. A run moves the elements out of the pipeline, so one that has run is refused too, in any state: build a new one. The PipeWire insight applies: "paused" and "stopped" are the same state (Idle) — the difference is intent.
 
 ## Running
 
