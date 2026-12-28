@@ -55,6 +55,8 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
         // what every other application does with it; `f` is the toggle. What
         // it does from a window is decided in `update`, where the state is.
         Key::Named(Named::Escape) => Some(Message::Escape),
+        // Yes to the resume prompt, to which Space is no; nothing without one.
+        Key::Named(Named::Enter) => Some(Message::Resume(true)),
         Key::Character(c) => match c.as_str() {
             "q" => Some(Message::Quit),
             "f" => Some(Message::ToggleFullscreen),
@@ -231,6 +233,10 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
         "Playback",
         &[
             (&[Hotkey::Named(Named::Space)], "Play / pause"),
+            (
+                &[Hotkey::Named(Named::Enter)],
+                "Resume where the film was left, when asked",
+            ),
             (
                 &[
                     Hotkey::Named(Named::ArrowLeft),

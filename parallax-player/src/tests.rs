@@ -2203,6 +2203,20 @@ fn seeking_withdraws_the_resume_offer() {
     assert_eq!(player.resume_offer, None);
 }
 
+/// The question can be answered yes from the keyboard too (#940): Space has
+/// always been no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enter_resumes_where_the_film_was_left() {
+    let mut player = playing_file();
+    player.resume_offer = Some(1_000_000_000);
+    let answer = shortcut(&Key::Named(Named::Enter)).expect("Enter is bound");
+    assert!(matches!(answer, Message::Resume(true)));
+    let _ = player.update(answer);
+    assert_eq!(player.resume_offer, None);
+    assert_eq!(player.seek.target(), Some(1_000_000_000));
+    player.engine.take().unwrap().teardown().await;
+}
+
 /// Escape leaves fullscreen; it does not enter it (#274).
 #[test]
 fn escape_is_a_way_out_not_a_toggle() {

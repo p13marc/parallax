@@ -195,9 +195,10 @@ and going backwards keep it in step. The file may be UTF-8, UTF-16 with a
 byte-order mark, or Windows-1252 (Latin-1).
 
 A file left part-way through (more than 10 s in, less than 95 % of the way)
-is remembered, and opening it again offers **Resume** or **Start Again**
-before anything plays. So is a YouTube video or a twitch.tv recording opened
-by its page, under whichever of its addresses it is opened by next —
+is remembered, and opening it again offers **Resume** (`Enter`) or **Start
+Again** (`Space`) before anything plays. So is a YouTube video or a twitch.tv
+recording opened by its page, under whichever of its addresses it is opened
+by next —
 `youtu.be/…`, `watch?v=…&t=…` and `shorts/…` are one video; a live stream
 and a playlist's own address are not, having no position to come back to and
 a token that expires. An address that names a start (`t=90`, `t=1m30s`,
@@ -258,6 +259,7 @@ this far — the player will not open it at all.
 | | |
 |---|---|
 | `Space`, click | play / pause |
+| `Enter`, `Space` | when asked whether to resume: resume, start again |
 | `←` `→` | seek 10 s; on a live stream `→` goes to the live edge |
 | `Shift+←` `Shift+→` | seek 1 s, to the frame |
 | `Home` `End` | the start / the end (live: `End` is the live edge) |
