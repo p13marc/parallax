@@ -53,7 +53,15 @@ fn create_tcpsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 fn create_tcpsink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::AsyncTcpSink;
     let address = props.req_str("address")?;
-    let sink = AsyncTcpSink::connect(address.as_str())?;
+    let listen = props.get_bool("listen")?.unwrap_or(false);
+    let mut sink = if listen {
+        AsyncTcpSink::listen(address.as_str())?
+    } else {
+        AsyncTcpSink::connect(address.as_str())?
+    };
+    if let Some(t) = props.get_ms("timeout-ms")? {
+        sink = sink.with_write_timeout(t);
+    }
     Ok(DynAsyncElement::new_box(AsyncSinkAdapter::new(sink)))
 }
 
@@ -376,6 +384,45 @@ mod tests {
             error.contains("unknown property 'timeout-ms'") && error.contains(name),
             "{name}: {error}"
         );
+    }
+
+    /// `tcpsink` has what `unixsink` has: `listen` binds the address, at
+    /// parse time, and `timeout-ms` is the write timeout (#829).
+    #[test]
+    fn tcpsink_listens_and_has_a_write_timeout() {
+        create(
+            "tcpsink",
+            &[
+                ("address", text("127.0.0.1:0")),
+                ("listen", PropertyValue::Bool(true)),
+                ("timeout-ms", PropertyValue::Integer(500)),
+            ],
+        )
+        .unwrap();
+        the_port_is_taken_when_listening("tcpsink");
+    }
+
+    /// `listen=true` on a port somebody holds fails, and `listen=false`,
+    /// which only connects, and later, does not.
+    fn the_port_is_taken_when_listening(name: &str) {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = text(&held.local_addr().unwrap().to_string());
+        let with_listen = |listen| {
+            create(
+                name,
+                &[
+                    ("address", address.clone()),
+                    ("listen", PropertyValue::Bool(listen)),
+                ],
+            )
+        };
+        with_listen(false).unwrap();
+        match with_listen(true) {
+            Err(crate::error::Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse)
+            }
+            other => panic!("{name}: expected the port to be taken, got {other:?}"),
+        }
     }
 
     /// A UDP or multicast source has no read timeout (#762): a wait that

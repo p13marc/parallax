@@ -41,7 +41,7 @@ Always available:
 | `delay` | `Delay` | `ms` (req) |
 | `throttle` | `Throttle` | exactly one of `interval-ms` \| `rate` (buffers/s) |
 | `ratelimiter` | `RateLimiter` | exactly one of `buffers-per-second` \| `bytes-per-second` \| `delay-ms` |
-| `tcpsrc` / `tcpsink` | `AsyncTcpSrc`/`AsyncTcpSink` | `address` (req); src: `buffer-size` |
+| `tcpsrc` / `tcpsink` | `AsyncTcpSrc`/`AsyncTcpSink` | `address` (req); src: `buffer-size`; sink: `listen` (bool), `timeout-ms` (ends the run when the peer takes nothing for it) |
 | `udpsrc` / `udpsink` | `UdpSrc`/`UdpSink` | `address` (req); src: `buffer-size`; sink: `timeout-ms` (write timeout) |
 | `unixsrc` / `unixsink` | `UnixSrc`/`UnixSink` | `path` (req), `listen` (bool), `timeout-ms`; src: `buffer-size` |
 | `multicastsrc` / `multicastsink` | `UdpMulticastSrc`/`Sink` | `group` (req), `port` (req); src: `buffer-size`; sink: `ttl`, `loopback` |
