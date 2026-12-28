@@ -73,9 +73,10 @@ impl DataSrc {
 
     /// Set the chunk size for splitting data into multiple buffers.
     ///
-    /// If not set, all data is returned in a single buffer.
+    /// If not set, all data is returned in a single buffer. 0 counts as 1: an
+    /// empty chunk would never get to the end of the data.
     pub fn with_chunk_size(mut self, size: usize) -> Self {
-        self.chunk_size = Some(size);
+        self.chunk_size = Some(size.max(1));
         self
     }
 
@@ -151,7 +152,7 @@ impl Source for DataSrc {
             let full = self
                 .chunk_size
                 .map_or(self.data.len(), |size| size.min(self.data.len()));
-            match self.output.try_acquire(full.max(1), "datasrc")? {
+            match self.output.try_acquire(full, "datasrc")? {
                 Some(slot) => Some(slot),
                 None => return Ok(ProduceResult::WouldBlock),
             }
@@ -363,6 +364,16 @@ mod tests {
             }
         }
         assert_eq!(chunks, [&b"o"[..], b"he", b"ll", b"o"]);
+    }
+
+    #[test]
+    fn test_datasrc_chunk_size_of_zero_ends() {
+        let mut src = DataSrc::from_bytes(b"ab").with_chunk_size(0);
+        for chunk in [b"a", b"b"] {
+            let buffer = produce_with_arena(&mut src).unwrap().unwrap();
+            assert_eq!(buffer.as_bytes(), chunk);
+        }
+        assert!(produce_with_arena(&mut src).unwrap().is_none());
     }
 
     /// Every slot still held downstream: the source waits without counting
