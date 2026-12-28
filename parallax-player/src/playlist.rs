@@ -57,7 +57,7 @@ pub enum Shown {
 pub struct Entry {
     /// Where it is: a file, or an address (#350).
     pub location: Location,
-    /// Whether opening it has already failed once.
+    /// Whether it could not be opened, the last time that was tried.
     ///
     /// Kept rather than removed: a file that failed to probe is still
     /// something the user put in the list, and silently dropping it looks

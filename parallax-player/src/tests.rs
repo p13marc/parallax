@@ -481,16 +481,17 @@ fn playing_file() -> Player {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_h264_aac.mkv");
     let probed = engine::probe(&path).expect("the fixture probes");
-    let options = Options {
+    let mut player = idle_player();
+    // The player's own, so that a rebuild opens no sound device either.
+    player.options = Options {
         hwdec: engine::HwDec::Off,
         audio: false,
         sync: false,
         ..Options::default()
     };
-    let mut player = idle_player();
     player.playlist.extend([Location::File(path)]);
     player.playlist.select(0);
-    player.engine = Some(Engine::build(probed, &options).expect("the pipeline builds"));
+    player.engine = Some(Engine::build(probed, &player.options).expect("the pipeline builds"));
     player.stage = Stage::Playing;
     player.track_serial = 1;
     player
@@ -2690,6 +2691,35 @@ async fn a_film_keeps_its_subtitles_when_the_list_moves_under_it() {
         .map(|e| e.sidecars.len())
         .collect();
     assert_eq!(offered, [1, 0]);
+}
+
+/// "Repeat one" repeats a file that plays (#938): one that cannot be opened is
+/// passed over like any other, not tried until the player gives up.
+#[test]
+fn repeat_one_does_not_repeat_a_file_that_cannot_be_opened() {
+    let mut player = idle_player();
+    player.playlist.repeat = playlist::Repeat::One;
+    player.playlist.extend(["a.mp4", "b.mp4", "c.mp4"]);
+    let _ = player.update(Message::PlayIndex(0));
+    answer(&mut player, Err("no".into()));
+    assert_eq!(player.playlist.current(), Some(1));
+    assert!(matches!(player.stage, Stage::Probing(_)));
+}
+
+/// An entry that opens is not listed as one that could not be, whatever
+/// happened the time before (#938).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_opens_after_all_is_not_marked_as_failed() {
+    let mut player = playing_file();
+    let film = player.playlist.entries()[0].location.clone();
+    let _ = player.update(Message::PlayIndex(0));
+    answer(&mut player, Err("no".into()));
+    assert!(player.playlist.entries()[0].failed);
+    let _ = player.update(Message::PlayIndex(0));
+    let probed = engine::probe(film.path().unwrap()).map_err(|e| format!("{e:#}"));
+    answer(&mut player, probed);
+    assert!(matches!(player.stage, Stage::Playing));
+    assert!(!player.playlist.entries()[0].failed);
 }
 
 /// #327: a file's chapters are probed, mark the seek bar, and PgUp/PgDn

@@ -176,6 +176,7 @@ impl Player {
         match Engine::build(probed, &self.options) {
             Ok(mut engine) => {
                 if let Some(entry) = index.and_then(|index| self.playlist.entry_mut(index)) {
+                    entry.failed = false;
                     entry.settle_about(&mut engine.source);
                 }
                 self.status = engine.source.summary();
@@ -284,7 +285,8 @@ impl Player {
         if self.playlist.len() <= 1 {
             return Task::none();
         }
-        match self.playlist.advance() {
+        // Not `advance`: under "repeat one" that is this same file again.
+        match self.playlist.next() {
             Some(next) => self.play(next),
             None => Task::none(),
         }
