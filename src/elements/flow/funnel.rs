@@ -251,7 +251,7 @@ impl Drop for FunnelInput {
 }
 
 /// Statistics about funnel operation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct FunnelStats {
     /// Total number of inputs created.

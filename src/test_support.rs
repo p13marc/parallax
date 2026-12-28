@@ -78,3 +78,46 @@ pub(crate) fn pin_this_thread_to(cpu: usize) {
         std::io::Error::last_os_error()
     );
 }
+
+/// A Unix listener whose accept queue is full, and the connections that
+/// fill it. A backlog of zero holds one connection; with that one never
+/// accepted, a blocking connect waits for room and a non-blocking one
+/// answers `EAGAIN`. That is Linux's behaviour, not a promise: a kernel
+/// that queues more leaves the queue unfilled, and the test that asked is
+/// skipped with a note rather than failed.
+pub(crate) fn a_listener_with_a_full_backlog(
+    path: &std::path::Path,
+) -> Option<(std::os::unix::net::UnixListener, Vec<std::os::fd::OwnedFd>)> {
+    use rustix::io::Errno;
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
+    };
+    use std::os::unix::net::UnixListener;
+    let addr = SocketAddrUnix::new(path).unwrap();
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    bind(&fd, &addr).unwrap();
+    listen(&fd, 0).unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..8 {
+        let client = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        match connect(&client, &addr) {
+            Ok(()) => queued.push(client),
+            Err(Errno::AGAIN) => return Some((UnixListener::from(fd), queued)),
+            Err(e) => panic!("filling the accept queue: {e}"),
+        }
+    }
+    eprintln!("skipping: the listener's accept queue never filled on this kernel");
+    None
+}

@@ -189,7 +189,8 @@ offered in ⚙ → Subtitles; opening or dropping a `.srt` while a film plays
 attaches it to that film and shows it; ⚙ → Subtitles → *Load from File…*
 asks for one. `--sub FILE.srt` attaches to the first file on the command
 line. A sidecar is timed against the film's own position, so seeking, speed
-and going backwards keep it in step.
+and going backwards keep it in step. The file may be UTF-8, UTF-16 with a
+byte-order mark, or Windows-1252 (Latin-1).
 
 A file left part-way through (more than 10 s in, less than 95 % of the way)
 is remembered, and opening it again offers **Resume** or **Start Again**
@@ -306,9 +307,9 @@ therefore the video, at wall rate.
 | `--no-sync` | decode as fast as possible; the batch-decode floor |
 | `--headless` | play with no window at all |
 | `--audio-device NAME` | ALSA device to play through; `list` prints them |
-| `--video-track ID` | video track to play, by container id |
-| `--audio-track ID` | audio track to play, by container id |
-| `--subtitle-track ID` | subtitle track to show; none by default |
+| `--video-track ID` | video track to play, by container id; a file without it plays its default |
+| `--audio-track ID` | audio track to play, by container id; a file without it plays its default |
+| `--subtitle-track ID` | subtitle track to show; none by default, or in a file without it |
 | `--sub FILE.srt` | a SubRip file to show over the first file |
 | `--exit-after N` | quit after N seconds, printing the summary |
 | `--new-window` | a separate player, rather than handing the files to the running one (☰ → New Window does this) |

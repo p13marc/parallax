@@ -1806,6 +1806,59 @@ async fn first_after_the_seek(player: &mut Player, landed: u64) -> ClockTime {
     }
 }
 
+/// Resuming, or changing a track, goes on where it was (#937) and not at the
+/// next keyframe: a Matroska file's own snap is forward, and here there is a
+/// keyframe every 500 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_seek_lands_on_the_frame_it_was_left_at() {
+    let mut player = playing_file();
+    let landed = player.seeks_landed.0;
+    player.seek_held(600_000_000, true);
+    assert_eq!(
+        first_after_the_seek(&mut player, landed).await,
+        ClockTime::from_millis(600)
+    );
+}
+
+/// A rebuild that stays paused goes to a place with a picture (#937): the
+/// sound runs on past the last one, and an accurate seek to where the sound
+/// is would show nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_rebuild_goes_no_further_than_the_picture() {
+    let last = 1_900_000_000;
+    let select = || Message::SelectTrack(engine::TrackKind::Audio, 2);
+    for (message, ended, at) in [
+        (Message::StepBy(-1), true, last - 100_000_000),
+        (Message::StepBy(1), true, last),
+        (select(), true, last),
+        // Paused in the tail, before the end.
+        (select(), false, last),
+    ] {
+        let mut player = playing_file();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !player.ended {
+            assert!(Instant::now() < deadline, "the file never ended");
+            let mailbox = &player.engine.as_ref().expect("playing").mailbox;
+            while mailbox
+                .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
+                .is_some()
+            {}
+            let _ = player.update(Message::Tick);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        player.ended = ended;
+        // Where the sound sink leaves the position.
+        player.position = ClockTime::from_millis(2_020);
+        let what = format!("{message:?}, ended: {ended}");
+        let _ = player.update(message);
+        assert_eq!(
+            player.resume_at,
+            Some(ResumeAt { at, play: false }),
+            "{what}"
+        );
+    }
+}
+
 /// A fine seek lands on the frame; Home and End go to the ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_fine_seek_is_accurate_and_the_ends_are_the_ends() {
@@ -1850,6 +1903,33 @@ async fn a_double_click_does_not_pause_on_the_way_to_fullscreen() {
     // A stale settle — an older press — does nothing.
     let _ = player.update(Message::ClickSettled(2));
     assert!(player.paused);
+}
+
+/// A soundtrack chosen in another film is not this one's (#937): the menu
+/// ticks the one that plays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_left_over_choice_leaves_the_playing_soundtrack_ticked() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/tiny_h264_aac_ac3_srt.mkv");
+    let mut player = idle_player();
+    player.options = Options {
+        hwdec: engine::HwDec::Off,
+        audio: false,
+        sync: false,
+        audio_track: Some(9),
+        ..Options::default()
+    };
+    let probed = engine::probe(&path).expect("the fixture probes");
+    let engine = Engine::build(probed, &player.options).expect("the pipeline builds");
+    player.engine = Some(engine);
+    let sound = engine::TrackKind::Audio;
+    let ids: Vec<u64> = player.tracks(sound).map(|track| track.id).collect();
+    let [aac, ac3] = ids[..] else {
+        panic!("two soundtracks: {ids:?}")
+    };
+    assert_eq!(player.track_in_force(sound), Some(ac3), "the default");
+    player.options.audio_track = Some(aac);
+    assert_eq!(player.track_in_force(sound), Some(aac), "one it has");
 }
 
 /// `Open` or `Enqueue` as the window sends it, then the listing its

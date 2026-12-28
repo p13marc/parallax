@@ -89,12 +89,6 @@ impl UdpSrc {
         self
     }
 
-    /// Enable or disable non-blocking mode.
-    pub fn set_nonblocking(self, nonblocking: bool) -> Result<Self> {
-        self.socket.set_nonblocking(nonblocking)?;
-        Ok(self)
-    }
-
     /// Get the number of bytes read so far.
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read
@@ -157,7 +151,7 @@ impl crate::element::Source for UdpSrc {
                     Ok(ProduceResult::Produced(n))
                 }
                 Err(ref e) if recv::nothing_yet(e) => {
-                    // Nothing within the poll (recv::RECV_POLL), or non-blocking mode
+                    // Nothing within the poll (recv::RECV_POLL)
                     Ok(ProduceResult::WouldBlock)
                 }
                 Err(e) => Err(Error::Io(e)),
@@ -183,7 +177,7 @@ impl crate::element::Source for UdpSrc {
                     Ok(ProduceResult::OwnBuffer(Buffer::new(handle, metadata)))
                 }
                 Err(ref e) if recv::nothing_yet(e) => {
-                    // Nothing within the poll (recv::RECV_POLL), or non-blocking mode
+                    // Nothing within the poll (recv::RECV_POLL)
                     Ok(ProduceResult::WouldBlock)
                 }
                 Err(e) => Err(Error::Io(e)),

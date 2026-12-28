@@ -57,11 +57,9 @@ const DEFAULT_MTU: usize = 1400;
 /// Whether a length-prefixed (AVC/HVCC) buffer contains a decoder entry point.
 ///
 /// `annexb::is_entry_point` scans for start codes, so it cannot read the
-/// `avc_format()` output — 4-byte big-endian lengths instead. Same NAL-type
-/// rules, different framing.
+/// `avc_format()` output — 4-byte big-endian lengths instead. A NAL unit cut
+/// short ends the walk: it is not a keyframe a decoder can start at.
 fn length_prefixed_has_entry_point(data: &[u8], codec: crate::codec::annexb::NalCodec) -> bool {
-    use crate::codec::annexb::NalCodec;
-
     let mut i = 0usize;
     while i + 4 <= data.len() {
         let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
@@ -70,18 +68,8 @@ fn length_prefixed_has_entry_point(data: &[u8], codec: crate::codec::annexb::Nal
             Some(e) if e <= data.len() => e,
             _ => break,
         };
-        if start < end {
-            let nal_type = match codec {
-                NalCodec::H264 => data[start] & 0x1F,
-                NalCodec::H265 => (data[start] >> 1) & 0x3F,
-            };
-            let entry = match codec {
-                NalCodec::H264 => nal_type == 5,
-                NalCodec::H265 => (16..=23).contains(&nal_type),
-            };
-            if entry {
-                return true;
-            }
+        if codec.nal_is_entry_point(&data[start..end]) {
+            return true;
         }
         i = end;
     }

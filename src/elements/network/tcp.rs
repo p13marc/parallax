@@ -6,7 +6,7 @@
 //! - [`AsyncTcpSink`]: Writes data to a TCP connection (client or listener),
 //!   an async sink
 
-use super::recv;
+use super::{recv, send};
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{AsyncSource, ConsumeContext, ProduceContext, ProduceResult};
 use crate::error::{Error, Result};
@@ -154,10 +154,12 @@ impl TcpSrc {
     }
 
     /// Connect, or accept the one connection. `Ok(false)`: not connected
-    /// within one [`recv::RECV_POLL`], and the next call carries on. Out of
-    /// reach of `stop()`, `accept()` used to block until somebody connected
-    /// (#572), and `connect()` until the kernel gave up on its SYN retries
-    /// against a host that does not answer (#639).
+    /// within one [`recv::RECV_POLL`], and the next call carries on; or
+    /// connected by this call, which has waited already, so the first read is
+    /// the next call's (#869). Out of reach of `stop()`, `accept()` used to
+    /// block until somebody connected (#572), and `connect()` until the
+    /// kernel gave up on its SYN retries against a host that does not answer
+    /// (#639).
     fn ensure_connected(&mut self) -> Result<bool> {
         if self.connected {
             return Ok(true);
@@ -199,7 +201,7 @@ impl TcpSrc {
         }
         self.stream = Some(stream);
         self.connected = true;
-        Ok(true)
+        Ok(false)
     }
 }
 
@@ -633,8 +635,6 @@ impl AsyncTcpSink {
 
 impl crate::element::AsyncSink for AsyncTcpSink {
     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-
         self.ensure_connected().await?;
 
         let stream = self
@@ -642,29 +642,14 @@ impl crate::element::AsyncSink for AsyncTcpSink {
             .as_mut()
             .ok_or_else(|| Error::Pipeline("TCP stream not connected".into()))?;
 
-        let mut rest = ctx.input();
-        while !rest.is_empty() {
-            // tokio streams have no socket send timeout: the deadline wraps
-            // each write instead, so it is the time the peer took nothing.
-            let written = match self.write_timeout {
-                Some(limit) => tokio::time::timeout(limit, stream.write(rest))
-                    .await
-                    .map_err(|_| {
-                        Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("{}: the peer took nothing for {limit:?}", self.name),
-                        ))
-                    })??,
-                None => stream.write(rest).await?,
-            };
-            if written == 0 {
-                return Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
-            }
-            self.bytes_written += written as u64;
-            rest = &rest[written..];
-        }
-
-        Ok(())
+        send::write_unless_stalled(
+            stream,
+            ctx.input(),
+            self.write_timeout,
+            &self.name,
+            &mut self.bytes_written,
+        )
+        .await
     }
 
     fn name(&self) -> &str {
@@ -717,17 +702,23 @@ mod tests {
             drop(stream);
         });
 
-        // Read from the source using the new context-based API
-        let slot = test_arena().acquire().unwrap();
-        let mut ctx = ProduceContext::new(slot);
-        let result = src.produce(&mut ctx).unwrap();
-
-        match result {
-            ProduceResult::Produced(n) => {
-                let buffer = ctx.finalize(n);
-                assert_eq!(buffer.as_bytes(), b"hello world");
+        // Read from the source using the new context-based API. The calls
+        // that wait for the client and accept it answer `WouldBlock`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            // `acquire` alone does not free the slots of the calls before.
+            test_arena().reclaim();
+            let slot = test_arena().acquire().unwrap();
+            let mut ctx = ProduceContext::new(slot);
+            match src.produce(&mut ctx).unwrap() {
+                ProduceResult::Produced(n) => {
+                    let buffer = ctx.finalize(n);
+                    assert_eq!(buffer.as_bytes(), b"hello world");
+                    break;
+                }
+                ProduceResult::WouldBlock if std::time::Instant::now() < deadline => {}
+                other => panic!("expected the data, got {other:?}"),
             }
-            _ => panic!("expected Produced result"),
         }
 
         // Next read should return Eos (connection closed)
@@ -869,29 +860,27 @@ mod tests {
     #[tokio::test]
     async fn a_write_timeout_spares_a_slow_peer_that_keeps_reading() {
         use crate::element::AsyncSink;
-        const LEN: usize = 32 << 20;
-        const CHUNK: usize = 512 * 1024;
+        const LEN: usize = 2560 * 1024;
+        const TIMEOUT: Duration = Duration::from_millis(400);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        // A small fixed receive buffer (the accepted socket inherits it), so
-        // the kernel cannot hold the whole buffer for the reader.
+        // Small fixed socket buffers on both sides (the accepted socket
+        // inherits the listener's), so the kernel cannot hold the payload for
+        // the reader. A fixed size also turns off the send side's autotuning,
+        // which took megabytes (#891).
         rustix::net::sockopt::set_socket_recv_buffer_size(&listener, 64 * 1024).unwrap();
         let addr = listener.local_addr().unwrap();
-        // Takes half a MiB, then nothing for 25 ms, until the end.
+        // Takes 64 KiB, then nothing for 20 ms, until the end: about 1 s in all.
         let reader = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut chunk = vec![0u8; CHUNK];
+            let mut chunk = vec![0u8; 64 * 1024];
             let mut total = 0;
             loop {
-                thread::sleep(Duration::from_millis(25));
-                let mut filled = 0;
-                while filled < CHUNK {
-                    match stream.read(&mut chunk[filled..]).unwrap() {
-                        0 => return total + filled,
-                        n => filled += n,
-                    }
+                thread::sleep(Duration::from_millis(20));
+                match stream.read(&mut chunk).unwrap() {
+                    0 => return total,
+                    n => total += n,
                 }
-                total += filled;
             }
         });
 
@@ -902,7 +891,10 @@ mod tests {
         );
         let mut sink = AsyncTcpSink::connect(addr)
             .unwrap()
-            .with_write_timeout(Duration::from_millis(200));
+            .with_write_timeout(TIMEOUT);
+        sink.ensure_connected().await.unwrap();
+        let stream = sink.stream.as_ref().expect("connected");
+        rustix::net::sockopt::set_socket_send_buffer_size(stream, 64 * 1024).unwrap();
         let started = std::time::Instant::now();
         sink.consume(&ConsumeContext::new(&buffer)).await.unwrap();
         let took = started.elapsed();
@@ -910,11 +902,8 @@ mod tests {
 
         assert_eq!(reader.join().unwrap(), LEN);
         // What makes the test mean something: the buffer outlasted the
-        // timeout many times over.
-        assert!(
-            took > Duration::from_millis(600),
-            "the buffer went out in {took:?}"
-        );
+        // timeout.
+        assert!(took > TIMEOUT, "the buffer went out in {took:?}");
     }
 
     #[test]
@@ -931,6 +920,41 @@ mod tests {
             .unwrap()
             .with_name("my-tcp-source");
         assert_eq!(src.name(), "my-tcp-source");
+    }
+
+    /// The call that connects or accepts does not go on to a read: that
+    /// was a second wait of up to 100 ms in one `produce` (#869).
+    #[test]
+    fn the_call_that_connects_does_not_read() {
+        let mut accepts = TcpSrc::listen("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(accepts.local_addr().unwrap()).unwrap();
+        client.write_all(b"early").unwrap();
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut connects = TcpSrc::connect(server.local_addr().unwrap()).unwrap();
+
+        for src in [&mut accepts, &mut connects] {
+            let mut ctx = ProduceContext::without_buffer();
+            let first = src.produce(&mut ctx).unwrap();
+            assert!(src.connected);
+            assert!(matches!(first, ProduceResult::WouldBlock), "got {first:?}");
+        }
+        let (mut peer, _) = server.accept().unwrap();
+        peer.write_all(b"early").unwrap();
+        for src in [&mut accepts, &mut connects] {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut ctx = ProduceContext::without_buffer();
+                match src.produce(&mut ctx).unwrap() {
+                    ProduceResult::OwnBuffer(buffer) => {
+                        assert_eq!(buffer.as_bytes(), b"early");
+                        break;
+                    }
+                    ProduceResult::WouldBlock if std::time::Instant::now() < deadline => {}
+                    other => panic!("expected the data, got {other:?}"),
+                }
+            }
+        }
     }
 
     /// With a read timeout, each `produce` still comes back within the poll,

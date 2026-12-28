@@ -152,7 +152,7 @@ Suspended <──> Idle <──> Running
 | `pause()` | Running → Idle | stop processing, keep resources |
 | `suspend()` | Idle → Suspended | release resources |
 
-`prepare_with_auto_converters()` is `prepare()` with converter auto-insertion enabled for that call. `run()`/`start()` auto-prepare a `Suspended` pipeline, and refuse one in `Error` before anything is spawned: `suspend()` it, then start it again. The PipeWire insight applies: "paused" and "stopped" are the same state (Idle) — the difference is intent.
+`prepare_with_auto_converters()` is `prepare()` with converter auto-insertion enabled for that call. `run()`/`start()` auto-prepare a `Suspended` pipeline, and refuse one in `Error` before anything is spawned: `suspend()` it, then start it again. A run moves the elements out of the pipeline, so one that has run is refused too, in any state: build a new one. The PipeWire insight applies: "paused" and "stopped" are the same state (Idle) — the difference is intent.
 
 ## Running
 
@@ -232,12 +232,10 @@ both.
 bound that wait themselves, so one whose device or peer falls silent still
 lets the pipeline stop: `V4l2Src` waits for its camera at most 100 ms per
 call (#783), and a sync network source for the network at most 100 ms
-(#572). Not every source does: a client-mode `UnixSrc` still makes a
-blocking `connect()`, which a listener with a full backlog holds, and
-`FdSrc` makes a plain blocking `read()`, so on a pipe or terminal whose
-writer falls silent it is held for as long as that read takes. Nothing in
-the executor can do better without interrupting a call that may be
-mid-syscall.
+(#572), its connect or accept included. Not every source does: `FdSrc`
+makes a plain blocking `read()`, so on a pipe or terminal whose writer
+falls silent it is held for as long as that read takes. Nothing in the
+executor can do better without interrupting a call that may be mid-syscall.
 
 #### You do not need to wrap your sources
 
@@ -354,7 +352,7 @@ let pos = handle.position();       // where in the content the last-presented fr
 handle.resume();                   // gap-free: running time continues where it froze
 ```
 
-Pause freezes the shared clock, so clock-paced sinks (e.g. `AutoVideoSink` with `sync`) stall mid-wait and resume without a burst of late frames; sources stop producing until resumed, those on an RT thread included. Each sink tells its element `Event::Pause` and holds what reaches it until `Event::Resume` — a sink fed by an RT thread too, whose held buffers wait in the bridge in front of it, and a sink scheduled on an RT thread, whose input waits in its bridge or on the thread (#722); at the end of the stream, what is left for a held sink waits for the resume. What a held sink does drop is what a flushing seek is about to, and only once that flush is actually on its way: when an element upstream has answered the seek with a flush, what reaches the sink before the flush was sent ahead of it, so it is discarded at once rather than held. Until then nothing is dropped — an element waiting for room on a full link reads the seek while it waits, so the seek needs no room made for it — and a seek that is refused, or passed on as one that does not flush, loses nothing. `pause()` and `resume()` both post `MessageKind::StateChanged` (`Running ↔ Idle`), and both may be called from several threads at once: each changes the gate, the clock and the message together, so they always agree. Once the run is winding down (`stop()`, an abort, a fatal error, an element asking to quit), `pause()` does nothing, and a held sink or source stops holding whether or not the pipeline is resumed. The wind-down also resumes a paused run, so the sinks pacing against the clock can drain their tail, and posts `Idle → Running` as `resume()` does: `stop()` has posted it by the time it returns, and a failure posts it on the bus before the `Error` (on the event channel the failing element's own `Error` comes first). The exception is an element on an RT thread asking to quit, which resumes nothing and posts nothing: a pipeline paused at that moment stays paused, and a clock-paced sink in it waits for `resume()`. `position()` re-anchors on a runtime seek and falls back to running time before the first frame is presented.
+Pause freezes the shared clock, so clock-paced sinks (e.g. `AutoVideoSink` with `sync`) stall mid-wait and resume without a burst of late frames; sources stop producing until resumed, those on an RT thread included. Each sink tells its element `Event::Pause` and holds what reaches it until `Event::Resume` — a sink fed by an RT thread too, whose held buffers wait in the bridge in front of it, and a sink scheduled on an RT thread, whose input waits in its bridge or on the thread (#722); at the end of the stream, what is left for a held sink waits for the resume. What a held sink does drop is what a flushing seek is about to, and only once that flush is actually on its way: when an element upstream has answered the seek with a flush, what reaches the sink before the flush was sent ahead of it, so it is discarded at once rather than held. Until then nothing is dropped — an element waiting for room on a full link reads the seek while it waits, so the seek needs no room made for it — and a seek that is refused, or passed on as one that does not flush, loses nothing. `pause()` and `resume()` both post `MessageKind::StateChanged` (`Running ↔ Idle`), and both may be called from several threads at once: each changes the gate, the clock and the message together, so they always agree. Once the run is winding down (`stop()`, an abort, a fatal error, an element asking to quit), `pause()` does nothing, and a held sink or source stops holding whether or not the pipeline is resumed. The wind-down also resumes a paused run, so the sinks pacing against the clock can drain their tail, and posts `Idle → Running` as `resume()` does: `stop()` has posted it by the time it returns, and a failure posts it on the bus before the `Error` (on the event channel the failing element's own `Error` comes first). `position()` re-anchors on a runtime seek and falls back to running time before the first frame is presented.
 
 A cooperative `stop()` additionally **detaches** the clock: one provided by a device stops when the device does, which is correct during playback and a deadlock on the way down, so from that point it runs at wall rate (never backwards — the device still wins while it plays out) and every paced branch can drain its tail.
 

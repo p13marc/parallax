@@ -4,13 +4,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use parallax::buffer::{Buffer, MemoryHandle};
-use parallax::element::{ProduceContext, ProduceResult, Source};
-use parallax::elements::{NullSink, NullSource};
+use parallax::element::{
+    Demuxer, Muxer, MuxerInput, Output, PadAddedCallback, PadId, ProduceContext, ProduceResult,
+    RoutedOutput, Source, Transform,
+};
+use parallax::elements::{NullSink, NullSource, PassThrough};
 use parallax::error::{Error, Result};
+use parallax::format::Caps;
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
 use parallax::pipeline::bus::{Bus, MessageKind};
-use parallax::pipeline::{Executor, Pipeline, PipelineState};
+use parallax::pipeline::{EndReason, Executor, ExecutorConfig, Pipeline, PipelineState};
 
 /// Test that a pipeline creates a bus and handle automatically.
 #[test]
@@ -569,4 +573,203 @@ async fn test_bus_stream_select() {
             panic!("Timed out waiting for bus message");
         }
     }
+}
+
+/// What the application posts through the run's handle comes out of its bus.
+#[tokio::test]
+async fn the_handle_posts_to_its_own_bus() {
+    let mut pipeline = clean_pipeline();
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    handle.bus_handle().post_info("from the application");
+    handle.wait().await.unwrap();
+
+    let mut heard = false;
+    while let Some(msg) = bus.poll() {
+        heard |= matches!(&msg.kind, MessageKind::Info { info } if info == "from the application");
+    }
+    assert!(heard);
+}
+
+// ---------------------------------------------------------------------------
+// A flush that fails at the end of the stream (#890): the run still ends as
+// `Eos`, and the bus says what was lost and where.
+// ---------------------------------------------------------------------------
+
+/// Passes everything on, and fails the flushes `failing` names, counted
+/// from 1.
+struct FailsItsFlush {
+    pads: Vec<(PadId, Caps)>,
+    failing: &'static [u32],
+    /// Fail as an element that found no free output slot does.
+    no_slot: bool,
+    flushes: u32,
+}
+
+impl FailsItsFlush {
+    fn new(failing: &'static [u32]) -> Self {
+        Self {
+            pads: vec![(PadId(0), Caps::any())],
+            failing,
+            no_slot: false,
+            flushes: 0,
+        }
+    }
+
+    fn flush_once(&mut self) -> Result<()> {
+        self.flushes += 1;
+        if self.failing.contains(&self.flushes) {
+            if self.no_slot {
+                return Err(Error::PoolExhausted);
+            }
+            return Err(Error::Element("the tail is gone".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Transform for FailsItsFlush {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        Ok(Output::single(buffer))
+    }
+
+    fn flush(&mut self) -> Result<Output> {
+        self.flush_once().map(|()| Output::None)
+    }
+}
+
+impl Muxer for FailsItsFlush {
+    fn mux(&mut self, input: MuxerInput) -> Result<Option<Buffer>> {
+        Ok(Some(input.buffer))
+    }
+
+    // The names `link` uses.
+    fn pad_name(&self, _pad: PadId) -> String {
+        "sink".into()
+    }
+
+    fn inputs(&self) -> &[(PadId, Caps)] {
+        &self.pads
+    }
+
+    fn on_pad_added(&mut self, _callback: PadAddedCallback) {}
+
+    fn flush(&mut self) -> Result<Option<Buffer>> {
+        self.flush_once().map(|()| None)
+    }
+}
+
+impl Demuxer for FailsItsFlush {
+    fn demux(&mut self, buffer: Buffer) -> Result<RoutedOutput> {
+        Ok(RoutedOutput::single(PadId(0), buffer))
+    }
+
+    fn pad_name(&self, _pad: PadId) -> String {
+        "src".into()
+    }
+
+    fn outputs(&self) -> &[(PadId, Caps)] {
+        &self.pads
+    }
+
+    fn on_pad_added(&mut self, _callback: PadAddedCallback) {}
+
+    fn flush(&mut self) -> Result<RoutedOutput> {
+        self.flush_once().map(|()| RoutedOutput::new())
+    }
+}
+
+/// Run `src → held → sink`, `held` being what `add` puts there, and return
+/// the warnings of the run, which must end as `Eos`.
+async fn warnings_of_a_run(
+    config: ExecutorConfig,
+    add: impl FnOnce(&mut Pipeline) -> parallax::pipeline::NodeId,
+) -> Vec<(String, String)> {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(5));
+    // Runs on the real-time thread in a hybrid run, so `held` is then fed
+    // through a bridge.
+    let pass = pipeline.add_transform("pass", PassThrough::new());
+    let held = add(&mut pipeline);
+    let sink = pipeline.add_sink("sink", NullSink::new());
+    pipeline.link(src, pass).unwrap();
+    pipeline.link(pass, held).unwrap();
+    pipeline.link(held, sink).unwrap();
+    let mut bus = pipeline.take_bus().unwrap();
+
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+    let ended = handle.ended();
+    tokio::time::timeout(LIMIT, handle.wait())
+        .await
+        .expect("the run never ended")
+        .unwrap();
+    assert!(matches!(ended.await, EndReason::Eos));
+
+    let mut warnings = Vec::new();
+    while let Some(msg) = bus.poll() {
+        if let MessageKind::Warning { warning, .. } = msg.kind {
+            warnings.push((msg.source, warning));
+        }
+    }
+    warnings
+}
+
+fn assert_one_lost_tail(warnings: &[(String, String)], what: &str) {
+    assert_eq!(warnings.len(), 1, "{what}: {warnings:?}");
+    let (source, warning) = &warnings[0];
+    assert_eq!(source, "held", "{what}");
+    assert!(warning.contains("the tail is gone"), "{what}: {warning}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transform_that_fails_its_last_flush_is_a_warning() {
+    for config in [ExecutorConfig::default(), ExecutorConfig::hybrid()] {
+        let mode = format!("{:?}", config.scheduling);
+        let warnings = warnings_of_a_run(config, |p| {
+            p.add_transform("held", FailsItsFlush::new(&[1]))
+        })
+        .await;
+        assert_one_lost_tail(&warnings, &mode);
+    }
+}
+
+/// The executor asks a muxer for its tail twice; either answer may fail, or
+/// both, and that is one loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_muxer_that_fails_its_last_flush_is_a_warning() {
+    for failing in [&[1][..], &[2], &[1, 2]] {
+        let warnings = warnings_of_a_run(ExecutorConfig::default(), |p| {
+            p.add_muxer("held", FailsItsFlush::new(failing))
+        })
+        .await;
+        assert_one_lost_tail(&warnings, &format!("flushes {failing:?}"));
+    }
+}
+
+/// With no free slot for the first answer nothing is lost yet: the second
+/// one brings the tail. Only when that finds none either is it a loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_muxer_that_finds_a_slot_when_asked_again_lost_nothing() {
+    for (failing, lost) in [(&[1][..], 0), (&[1, 2], 1)] {
+        let warnings = warnings_of_a_run(ExecutorConfig::default(), |p| {
+            p.add_muxer(
+                "held",
+                FailsItsFlush {
+                    no_slot: true,
+                    ..FailsItsFlush::new(failing)
+                },
+            )
+        })
+        .await;
+        assert_eq!(warnings.len(), lost, "flushes {failing:?}: {warnings:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_demuxer_that_fails_its_last_flush_is_a_warning() {
+    let warnings = warnings_of_a_run(ExecutorConfig::default(), |p| {
+        p.add_demuxer("held", FailsItsFlush::new(&[1]))
+    })
+    .await;
+    assert_one_lost_tail(&warnings, "demuxer");
 }

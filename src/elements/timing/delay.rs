@@ -122,7 +122,7 @@ impl AsyncTransform for Delay {
 }
 
 /// Statistics for Delay element.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct DelayStats {
     /// Number of buffers processed.

@@ -320,13 +320,43 @@ async fn run_with_bus_hears_the_run_after_one_negotiation_refused() {
     assert!(ended, "the second run's end never reached the handler");
 }
 
+/// A sink that takes one geometry in any pixel format, and records the format
+/// of every frame it is handed.
+struct SizedSink {
+    width: u32,
+    height: u32,
+    seen: Arc<Mutex<Vec<VideoFormat>>>,
+}
+
+impl Sink for SizedSink {
+    fn consume(&mut self, ctx: &ConsumeContext) -> Result<()> {
+        let Some(MediaFormat::VideoRaw(format)) = &ctx.buffer().metadata().format else {
+            panic!("a frame that does not say what it is");
+        };
+        self.seen.lock().unwrap().push(*format);
+        Ok(())
+    }
+
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        ElementMediaCaps::single(FormatMemoryCap::new(
+            VideoFormatCaps {
+                width: CapsValue::Fixed(self.width),
+                height: CapsValue::Fixed(self.height),
+                ..VideoFormatCaps::any()
+            }
+            .into(),
+            MemoryCaps::cpu_only(),
+        ))
+    }
+}
+
 /// A chain negotiation splices in is negotiated again, and a converter can
 /// disagree with its own neighbour (#739). A 10-bit source into a smaller
-/// 8-bit sink is a downscale, so the planner puts `videoscale` first, and
-/// the scaler takes no 10-bit format. The second pass found that and asked
-/// for a `videoconvert` in front of the scaler, but `prepare()` never looked
-/// again: it returned `Ok` with that conversion still pending, and the run
-/// failed at the first frame ("P010 cannot be scaled").
+/// sink of any pixel format disagrees on the size alone, so the first pass
+/// plans a scaler, and the scaler takes no 10-bit format. The second pass
+/// finds that and asks for a `videoconvert` in front of it. `prepare()` never
+/// looked again: it returned `Ok` with that conversion still pending, and the
+/// run failed at the first frame ("P010 cannot be scaled").
 #[tokio::test]
 async fn prepare_inserts_the_converters_a_later_pass_finds() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -334,11 +364,10 @@ async fn prepare_inserts_the_converters_a_later_pass_finds() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("camera", PinnedSource::new(640, 480, PixelFormat::P010, 2));
     let sink = pipeline.add_sink(
-        "encoder",
-        PinnedSink {
+        "display",
+        SizedSink {
             width: 320,
             height: 240,
-            pixel_format: PixelFormat::I420,
             seen: seen.clone(),
         },
     );
@@ -375,23 +404,60 @@ async fn prepare_inserts_the_converters_a_later_pass_finds() {
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2, "every frame reaches the sink");
-    for (width, height, len) in seen.iter() {
-        assert_eq!((*width, *height), (320, 240), "scaled to the sink's size");
-        assert_eq!(
-            *len,
-            frame_size(320, 240, PixelFormat::I420),
-            "and converted to the sink's pixel format"
+    for format in seen.iter() {
+        assert_eq!((format.width, format.height), (320, 240));
+        assert!(
+            PixelFormat::CONVERTIBLE.contains(&format.pixel_format),
+            "{format:?}"
         );
     }
 }
 
-/// `videoconvert` reads P010 and does not write it, so the one inserted
-/// for a sink that takes only P010 emits its default RGBA, and every pass
-/// finds the hop into the sink still wrong (#739). `prepare()` returned `Ok`
-/// and the sink was handed RGBA; it now fails, naming that link, once the
-/// rounds run out.
+/// A 10-bit downscale into an 8-bit sink converts first, because the scaler
+/// takes no 10-bit format (#808). It was planned scaler first, like every
+/// downscale: the next pass put a second converter in front of the scaler,
+/// and the one behind it copied I420 to I420.
+#[tokio::test]
+async fn a_10_bit_downscale_converts_once() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("camera", PinnedSource::new(640, 480, PixelFormat::P010, 2));
+    let sink = pipeline.add_sink(
+        "encoder",
+        PinnedSink {
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::I420,
+            seen: seen.clone(),
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+
+    pipeline.set_converter_policy(ConverterPolicy::Allow);
+    pipeline.prepare().unwrap();
+
+    let mut inserted = auto_nodes(&pipeline);
+    inserted.sort();
+    assert_eq!(inserted, ["auto_videoconvert", "auto_videoscale"]);
+    let into_scaler = pipeline
+        .links()
+        .find(|link| link.sink_name == "auto_videoscale")
+        .expect("something feeds the scaler");
+    assert_eq!(into_scaler.source_name, "auto_videoconvert");
+
+    pipeline.run().await.unwrap();
+
+    let expected = (320, 240, frame_size(320, 240, PixelFormat::I420));
+    assert_eq!(*seen.lock().unwrap(), [expected, expected]);
+}
+
+/// `videoconvert` reads P010 and does not write it, so nothing is inserted
+/// for a sink that takes only P010, and `prepare()` says what each end takes
+/// (#807). One was planned all the same, emitted its default RGBA, and
+/// `prepare()` spliced four of them before it gave up.
 #[test]
-fn a_conversion_that_never_settles_fails_prepare_naming_the_link() {
+fn a_pixel_format_no_converter_writes_fails_prepare_naming_it() {
     let mut pipeline = Pipeline::new();
     let src = pipeline.add_source("camera", PinnedSource::new(64, 48, PixelFormat::I420, 1));
     let sink = pipeline.add_sink(
@@ -407,11 +473,11 @@ fn a_conversion_that_never_settles_fails_prepare_naming_the_link() {
     pipeline.set_converter_policy(ConverterPolicy::Allow);
 
     let error = pipeline.prepare().unwrap_err().to_string();
-    assert!(error.contains("do not settle"), "got: {error}");
-    assert!(
-        error.contains("-> encoder: ") && error.contains("inserting videoconvert"),
-        "the error names the link into the sink: {error}"
-    );
+    assert!(!error.contains("do not settle"), "got: {error}");
+    for named in ["camera", "I420", "encoder", "P010"] {
+        assert!(error.contains(named), "{named} is not in: {error}");
+    }
+    assert_eq!(auto_nodes(&pipeline), Vec::<String>::new());
     assert_eq!(pipeline.state(), PipelineState::Suspended);
 }
 

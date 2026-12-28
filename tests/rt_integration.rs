@@ -1585,6 +1585,99 @@ async fn test_a_hybrid_start_in_the_error_state_spawns_nothing() {
     assert_eq!(sink_count.load(Ordering::Relaxed), num_buffers);
 }
 
+/// A source and a sink that go to the RT thread in every mode but `Async`,
+/// and the count of what reaches the sink.
+fn rt_safe_pipeline() -> (Pipeline, Arc<AtomicU64>) {
+    let seen = Arc::new(AtomicU64::new(0));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        RtSource(parallax::memory::SharedArena::new(64, 16).unwrap()),
+    );
+    let sink = pipeline.add_sink("sink", RtSink(Arc::clone(&seen), Arc::default()));
+    pipeline.link(src, sink).unwrap();
+    (pipeline, seen)
+}
+
+/// Run the pipeline until something has reached its sink, then stop it.
+async fn run_a_little(executor: &Executor, pipeline: &mut Pipeline, seen: &AtomicU64) {
+    let handle = executor.start(pipeline).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while seen.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        handle.stop();
+        handle.wait().await
+    })
+    .await
+    .expect("the run delivers, and ends when stopped")
+    .unwrap();
+}
+
+/// #798: a run moves the elements out of the pipeline, so one that has run
+/// is refused a second start, and before the start does anything: after a
+/// `suspend()` it used to prepare the empty pipeline, and to say so on the
+/// bus, before it came to the first missing element.
+#[tokio::test]
+async fn test_a_pipeline_that_has_run_is_not_started_again() {
+    use parallax::pipeline::PipelineState;
+
+    for mode in [
+        SchedulingMode::RealTime,
+        SchedulingMode::Hybrid,
+        SchedulingMode::Async,
+    ] {
+        let (mut pipeline, seen) = rt_safe_pipeline();
+        let mut bus = pipeline.take_bus().unwrap();
+        let executor = Executor::with_config(ExecutorConfig::default().with_scheduling(mode));
+        run_a_little(&executor, &mut pipeline, &seen).await;
+
+        // As the run left it, and in the two states below that one.
+        for state in [
+            PipelineState::Running,
+            PipelineState::Idle,
+            PipelineState::Suspended,
+        ] {
+            match state {
+                PipelineState::Idle => pipeline.pause().unwrap(),
+                PipelineState::Suspended => pipeline.suspend().unwrap(),
+                _ => {}
+            }
+            assert_eq!(pipeline.state(), state);
+            while bus.poll().is_some() {}
+
+            let Err(e) = executor.start(&mut pipeline) else {
+                panic!("{mode:?}, {state:?}: a second start was accepted");
+            };
+            assert_eq!(
+                pipeline.state(),
+                state,
+                "{mode:?}: a refused start moved it"
+            );
+            let said = bus.poll();
+            assert!(said.is_none(), "{mode:?}, {state:?}: posted {said:?}");
+            let e = e.to_string();
+            assert!(
+                e.contains("'src'") && e.contains("earlier start()"),
+                "{mode:?}, {state:?}: {e}"
+            );
+        }
+    }
+}
+
+/// The documented `prepare()`, `activate()` and then a run: the pipeline is
+/// `Running` before `start()`, with every element still in it.
+#[tokio::test]
+async fn test_an_activated_pipeline_runs() {
+    for mode in [SchedulingMode::Async, SchedulingMode::RealTime] {
+        let (mut pipeline, seen) = rt_safe_pipeline();
+        pipeline.prepare().unwrap();
+        pipeline.activate().unwrap();
+        let executor = Executor::with_config(ExecutorConfig::default().with_scheduling(mode));
+        run_a_little(&executor, &mut pipeline, &seen).await;
+    }
+}
+
 /// #859: a hybrid run whose handle is dropped leaves no task behind: the one
 /// that drives the RT thread is an interval loop that never ends by itself.
 #[tokio::test(flavor = "current_thread")]

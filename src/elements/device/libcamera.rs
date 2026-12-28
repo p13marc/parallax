@@ -773,10 +773,11 @@ fn ship(
 }
 
 /// Count a frame dropped because the consumer is behind, and say so on the
-/// first and every 30th.
+/// 1st, 2nd, 4th, 8th…: a source nothing reads drops every frame, and every
+/// 30th was a warning a second.
 fn dropped_for_backpressure(stats: &CaptureStatsHandle, why: &str) {
     let dropped = stats.record_backpressure();
-    if dropped == 1 || dropped.is_multiple_of(30) {
+    if dropped.is_power_of_two() {
         tracing::warn!(
             "libcamera: dropping frame due to backpressure, {why} (total dropped: {dropped})"
         );
@@ -808,10 +809,13 @@ impl AsyncSource for LibCameraSrc {
         {
             // Drain one frame from the receiver to keep the capture thread
             // running, and count it once there is one.
-            if self.receiver.recv().await.is_some() {
-                dropped_for_backpressure(&self.stats, "downstream is busy");
-                flow_state.record_drop();
+            if self.receiver.recv().await.is_none() {
+                // The capture thread ended: no frame will come, whatever
+                // downstream does.
+                return Ok(ProduceResult::Eos);
             }
+            dropped_for_backpressure(&self.stats, "downstream is busy");
+            flow_state.record_drop();
 
             return Ok(ProduceResult::WouldBlock);
         }
@@ -1063,6 +1067,33 @@ mod tests {
         assert!(!ship(&frames, frame(6), &stats));
     }
 
+    /// The capture thread ended (the camera is gone) while downstream is
+    /// busy: the source ends, as it does when downstream is ready (#843).
+    #[tokio::test]
+    async fn libcamera_ends_when_the_capture_thread_does_under_backpressure() {
+        let (mut src, frames) = without_camera();
+        let stats = src.control();
+        let flow = crate::pipeline::flow::new_flow_state();
+        flow.set_signal(crate::pipeline::flow::FlowSignal::Busy);
+        src.set_flow_state(flow.clone());
+        frames.send(frame(0)).await.unwrap();
+        drop(frames);
+
+        // The frame captured before the end is dropped, and counted.
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx).await.unwrap(),
+            ProduceResult::WouldBlock
+        ));
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(
+            src.produce(&mut ctx).await.unwrap(),
+            ProduceResult::Eos
+        ));
+        assert_eq!(stats.frames_dropped(), 1, "the end is not a drop");
+        assert_eq!(flow.frames_dropped(), 1);
+    }
+
     /// The drop counters are read while the pipeline runs, through the
     /// handle taken before `start()` moved the source into its task (#712).
     /// They were getters on the element, which nothing can call once the
@@ -1186,26 +1217,5 @@ mod tests {
             "shutdown took {:?}",
             begin.elapsed()
         );
-    }
-
-    #[test]
-    fn test_is_available() {
-        let available = is_available();
-        println!("libcamera available: {}", available);
-    }
-
-    #[test]
-    fn test_enumerate_cameras() {
-        match enumerate_cameras() {
-            Ok(cameras) => {
-                println!("Found {} cameras:", cameras.len());
-                for camera in &cameras {
-                    println!("  {} - {} ({:?})", camera.id, camera.model, camera.location);
-                }
-            }
-            Err(e) => {
-                println!("Failed to enumerate cameras: {}", e);
-            }
-        }
     }
 }

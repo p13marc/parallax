@@ -14,6 +14,7 @@ use parallax::element::{Demuxer, Muxer, MuxerInput, PadId};
 use parallax::elements::{FMp4Demux, FMp4Mux};
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
+use parallax_media::fmp4_mux::testutil::{edit_lists, written_times};
 
 const VIDEO: PadId = PadId(0);
 const AUDIO: PadId = PadId(1);
@@ -71,85 +72,6 @@ fn on(samples: &[(PadId, Buffer)], pad: PadId) -> Vec<&Buffer> {
         .filter(|(p, _)| *p == pad)
         .map(|(_, b)| b)
         .collect()
-}
-
-/// The bodies of the boxes at `path`, from the top of `data`.
-fn boxes<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Vec<&'a [u8]> {
-    let Some((first, rest)) = path.split_first() else {
-        return vec![data];
-    };
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at + 8 <= data.len() {
-        let len = be32(&data[at..]) as usize;
-        assert!(len >= 8 && at + len <= data.len(), "a box at {at}");
-        if &data[at + 4..at + 8] == *first {
-            found.extend(boxes(&data[at + 8..at + len], rest));
-        }
-        at += len;
-    }
-    found
-}
-
-fn be32(b: &[u8]) -> u32 {
-    u32::from_be_bytes(b[..4].try_into().unwrap())
-}
-
-/// Each track's edit list, as `(segment_duration, media_time)`.
-fn edit_lists(stream: &[u8]) -> Vec<Vec<(u64, i64)>> {
-    boxes(stream, &[b"moov", b"trak", b"edts", b"elst"])
-        .into_iter()
-        .map(|elst| {
-            let long = elst[0] == 1;
-            let entry = if long { 20 } else { 12 };
-            (0..be32(&elst[4..]) as usize)
-                .map(|i| {
-                    let e = &elst[8 + i * entry..];
-                    if long {
-                        let field = |at: usize| e[at..at + 8].try_into().unwrap();
-                        (u64::from_be_bytes(field(0)), i64::from_be_bytes(field(8)))
-                    } else {
-                        (u64::from(be32(e)), i64::from(be32(&e[4..]) as i32))
-                    }
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// Every `trun`'s version, and each sample's decode time and composition
-/// offset as the fragments write them: its `tfdt` plus the durations before
-/// it, and its offset (0 when the `trun` carries none).
-fn written_times(stream: &[u8]) -> (Vec<u8>, Vec<(u64, i64)>) {
-    let (mut versions, mut times) = (Vec::new(), Vec::new());
-    for traf in boxes(stream, &[b"moof", b"traf"]) {
-        let tfdt = boxes(traf, &[b"tfdt"])[0];
-        let mut dts = u64::from_be_bytes(tfdt[4..12].try_into().unwrap());
-        for trun in boxes(traf, &[b"trun"]) {
-            versions.push(trun[0]);
-            let flags = be32(trun) & 0x00FF_FFFF;
-            let mut at = 8 + if flags & 0x001 != 0 { 4 } else { 0 };
-            at += if flags & 0x004 != 0 { 4 } else { 0 };
-            for _ in 0..be32(&trun[4..]) {
-                let mut field = |bit: u32| {
-                    (flags & bit != 0).then(|| {
-                        at += 4;
-                        be32(&trun[at - 4..])
-                    })
-                };
-                let duration = field(0x100).expect("a duration per sample");
-                field(0x200);
-                field(0x400);
-                let cts = field(0x800).map_or(0, |cts| match trun[0] {
-                    0 => i64::from(cts),
-                    _ => i64::from(cts as i32),
-                });
-                times.push((dts, cts));
-                dts += u64::from(duration);
-            }
-        }
-    }
-    (versions, times)
 }
 
 /// The whole stream comes back as it went in: every sample's bytes, its

@@ -6,9 +6,7 @@
 //! the run.
 
 use super::{ElementFactory, Props};
-use crate::element::{
-    AsyncSinkAdapter, AsyncSourceAdapter, DynAsyncElement, SinkAdapter, SourceAdapter,
-};
+use crate::element::{AsyncSinkAdapter, DynAsyncElement, SinkAdapter, SourceAdapter};
 use crate::error::Result;
 
 pub(super) fn register(f: &mut ElementFactory) {
@@ -40,20 +38,38 @@ pub(super) fn register(f: &mut ElementFactory) {
     }
 }
 
+// `TcpSrc`, not `AsyncTcpSrc`: `stop()` does not reach that one while its
+// peer is silent (#830).
 fn create_tcpsrc(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
-    use crate::elements::AsyncTcpSrc;
+    use crate::elements::TcpSrc;
     let address = props.req_str("address")?;
-    let mut src = AsyncTcpSrc::connect(address.as_str())?;
+    let listen = props.get_bool("listen")?.unwrap_or(false);
+    let mut src = if listen {
+        TcpSrc::listen(address.as_str())?
+    } else {
+        TcpSrc::connect(address.as_str())?
+    };
     if let Some(size) = props.get_usize("buffer-size")? {
         src = src.with_buffer_size(size);
     }
-    Ok(DynAsyncElement::new_box(AsyncSourceAdapter::new(src)))
+    if let Some(t) = props.get_ms("timeout-ms")? {
+        src = src.with_read_timeout(t);
+    }
+    Ok(DynAsyncElement::new_box(SourceAdapter::new(src)))
 }
 
 fn create_tcpsink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
     use crate::elements::AsyncTcpSink;
     let address = props.req_str("address")?;
-    let sink = AsyncTcpSink::connect(address.as_str())?;
+    let listen = props.get_bool("listen")?.unwrap_or(false);
+    let mut sink = if listen {
+        AsyncTcpSink::listen(address.as_str())?
+    } else {
+        AsyncTcpSink::connect(address.as_str())?
+    };
+    if let Some(t) = props.get_ms("timeout-ms")? {
+        sink = sink.with_write_timeout(t);
+    }
     Ok(DynAsyncElement::new_box(AsyncSinkAdapter::new(sink)))
 }
 
@@ -239,6 +255,7 @@ fn create_wssink(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 /// that keeps the stream open, `stream-timeout-ms` ends it.
 #[cfg(feature = "zenoh")]
 async fn create_zenohsrc(props: Props) -> Result<Box<DynAsyncElement<'static>>> {
+    use crate::element::AsyncSourceAdapter;
     use crate::elements::network::shared_session;
     use crate::elements::{PublisherLoss, ZenohSrc, network::WireProfile};
 
@@ -376,6 +393,89 @@ mod tests {
             error.contains("unknown property 'timeout-ms'") && error.contains(name),
             "{name}: {error}"
         );
+    }
+
+    /// `tcpsink` has what `unixsink` has: `listen` binds the address, at
+    /// parse time, and `timeout-ms` is the write timeout (#829).
+    #[test]
+    fn tcpsink_listens_and_has_a_write_timeout() {
+        create(
+            "tcpsink",
+            &[
+                ("address", text("127.0.0.1:0")),
+                ("listen", PropertyValue::Bool(true)),
+                ("timeout-ms", PropertyValue::Integer(500)),
+            ],
+        )
+        .unwrap();
+        the_port_is_taken_when_listening("tcpsink");
+    }
+
+    /// `tcpsrc` has what `unixsrc` has (#830).
+    #[test]
+    fn tcpsrc_listens_and_has_a_read_timeout() {
+        create(
+            "tcpsrc",
+            &[
+                ("address", text("127.0.0.1:0")),
+                ("listen", PropertyValue::Bool(true)),
+                ("buffer-size", PropertyValue::Integer(4096)),
+                ("timeout-ms", PropertyValue::Integer(500)),
+            ],
+        )
+        .unwrap();
+        the_port_is_taken_when_listening("tcpsrc");
+    }
+
+    /// `listen=true` on a port somebody holds fails, and `listen=false`,
+    /// which only connects, and later, does not.
+    fn the_port_is_taken_when_listening(name: &str) {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = text(&held.local_addr().unwrap().to_string());
+        let with_listen = |listen| {
+            create(
+                name,
+                &[
+                    ("address", address.clone()),
+                    ("listen", PropertyValue::Bool(listen)),
+                ],
+            )
+        };
+        with_listen(false).unwrap();
+        match with_listen(true) {
+            Err(crate::error::Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse)
+            }
+            other => panic!("{name}: expected the port to be taken, got {other:?}"),
+        }
+    }
+
+    /// `timeout-ms` reaches the element: a parsed `tcpsrc` whose peer sends
+    /// nothing, and a parsed `tcpsink` whose peer takes nothing, end the run
+    /// with the timeout (#830, #829).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parsed_tcp_element_times_out() {
+        // Connections are queued by the kernel, and never accepted or read.
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = peer.local_addr().unwrap();
+        for (description, expected) in [
+            (
+                format!("tcpsrc address={address} timeout-ms=200 ! nullsink"),
+                "nothing received for 200ms",
+            ),
+            (
+                format!("videotestsrc ! tcpsink address={address} timeout-ms=200"),
+                "the peer took nothing for 200ms",
+            ),
+        ] {
+            let mut pipeline = crate::pipeline::Pipeline::parse(&description).unwrap();
+            let error = tokio::time::timeout(std::time::Duration::from_secs(20), pipeline.run())
+                .await
+                .unwrap_or_else(|_| panic!("{description}: still running"))
+                .expect_err(&description)
+                .to_string();
+            assert!(error.contains(expected), "{description}: {error}");
+        }
     }
 
     /// A UDP or multicast source has no read timeout (#762): a wait that

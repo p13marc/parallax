@@ -11,7 +11,12 @@
 //! [`connected_within`] answer), and for room in the accept queue a
 //! `UnixSrc` connects to (#763, [`connect_unix_within`]). A source that
 //! heard nothing in it answers `ProduceResult::WouldBlock` (as
-//! `HttpStream::read` does after its `POLL_SLICE`).
+//! `HttpStream::read` does after its `POLL_SLICE`), and so does the call that
+//! makes the connection: it has had its wait, and a read would be a second
+//! one (#869).
+//!
+//! `IpcSink` and `IpcSrc` make their connect here too, with a wait of 1 ms:
+//! they are async elements, which must not hold a tokio worker (#825).
 //!
 //! A caller's read timeout does not lengthen the wait (#640): it used to be
 //! the wait, and so also how long `stop()` could take. Where a source has

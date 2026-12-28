@@ -8,7 +8,7 @@
 //! encrypted samples, more than one video and one audio track) are said
 //! there, once.
 //!
-//! [`FMp4Demux`] is a *fed* demuxer, the counterpart of [`TsDemuxElement`]:
+//! [`FMp4Demux`] is a *fed* demuxer, the counterpart of `TsDemuxElement`:
 //! it emits one buffer per sample on its `video` and `audio` pads, each
 //! stamped the way [`Mp4Demux`] stamps the same track in a file.
 //!
@@ -17,7 +17,7 @@
 //! A `DISCONT` on the input is a new timeline: what was half-read is
 //! dropped, the first sample out on each pad is flagged, and a segment that
 //! re-anchors the pads at the new first timestamp is staged for the
-//! executor — the same contract as [`TsDemuxElement`]. What a timestamp is
+//! executor — the same contract as `TsDemuxElement`. What a timestamp is
 //! counted *from* is the encoder's business; see `SegmentEvent::position`
 //! for how a pipeline's position is kept apart from it.
 //!
@@ -27,7 +27,6 @@
 //! the seek on.
 //!
 //! [`Mp4Demux`]: super::Mp4Demux
-//! [`TsDemuxElement`]: super::TsDemuxElement
 
 use super::mp4::Mp4Track;
 use crate::buffer::Buffer;

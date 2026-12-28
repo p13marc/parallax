@@ -1,11 +1,10 @@
 //! Streaming Vorbis decoder (symphonia, pure Rust).
 //!
-//! Decodes raw Vorbis packets — the form [`MkvDemux`] emits them in — one at
+//! Decodes raw Vorbis packets — the form `MkvDemux` emits them in — one at
 //! a time, unlike [`SymphoniaDecoder`], which re-probes its input as a
 //! *container* on every call and therefore cannot decode a demuxed
 //! elementary stream at all. The audio sibling of what #68 did for AAC.
 //!
-//! [`MkvDemux`]: crate::elements::demux::MkvDemux
 //! [`SymphoniaDecoder`]: crate::elements::codec::SymphoniaDecoder
 
 use super::audio_traits::{AudioDecoder, AudioSamples};

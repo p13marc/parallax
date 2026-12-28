@@ -110,7 +110,7 @@ impl Transform for BufferTrim {
 }
 
 /// Statistics for BufferTrim.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct BufferTrimStats {
     /// Total buffers processed.
@@ -378,7 +378,7 @@ impl Transform for BufferPad {
 }
 
 /// Statistics for BufferPad.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct BufferPadStats {
     /// Total buffers processed.

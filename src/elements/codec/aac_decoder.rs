@@ -7,14 +7,13 @@
 //! AAC reaches a decoder in two shapes, and this takes both:
 //!
 //! - **Raw access units with the configuration out of band** — what
-//!   [`Mp4Demux`] and `MkvDemux` emit. The container states the
+//!   `Mp4Demux` and `MkvDemux` emit. The container states the
 //!   `AudioSpecificConfig` once; build with [`AacDecoder::from_asc`].
 //! - **ADTS**, where every frame carries its own header — what
 //!   `TsDemuxElement` emits for MPEG-TS, and so what HLS audio is. There is
 //!   no configuration to hand over up front, and it can change mid-stream;
 //!   build with [`AacDecoder::adts`].
 //!
-//! [`Mp4Demux`]: crate::elements::demux::Mp4Demux
 //! [`SymphoniaDecoder`]: crate::elements::codec::SymphoniaDecoder
 
 use super::audio_traits::{AudioDecoder, AudioSamples};
@@ -32,7 +31,7 @@ use symphonia::core::units::{Duration, Timestamp};
 /// Streaming AAC decoder implementing [`AudioDecoder`].
 ///
 /// Initialize it from the `AudioSpecificConfig` a demuxer provides — for MP4,
-/// [`Mp4AudioInfo::audio_specific_config`] — and feed it raw access units.
+/// `Mp4AudioInfo::audio_specific_config` — and feed it raw access units.
 /// Wrap it in [`AudioDecoderElement`] to use it as a pipeline element:
 ///
 /// ```rust,ignore
@@ -49,7 +48,6 @@ use symphonia::core::units::{Duration, Timestamp};
 /// construction for [`from_asc`](Self::from_asc), on the first frame for
 /// [`adts`](Self::adts).
 ///
-/// [`Mp4AudioInfo::audio_specific_config`]: crate::elements::demux::Mp4AudioInfo::audio_specific_config
 /// [`AudioDecoderElement`]: crate::elements::codec::AudioDecoderElement
 pub struct AacDecoder {
     /// `None` only for an ADTS decoder that has not seen its first frame.
@@ -70,9 +68,7 @@ impl AacDecoder {
     /// Create a decoder from `AudioSpecificConfig` bytes.
     ///
     /// This is the out-of-band configuration MP4 carries in the esds box —
-    /// see [`Mp4AudioInfo::audio_specific_config`].
-    ///
-    /// [`Mp4AudioInfo::audio_specific_config`]: crate::elements::demux::Mp4AudioInfo::audio_specific_config
+    /// see `Mp4AudioInfo::audio_specific_config`.
     pub fn from_asc(asc: &[u8]) -> Result<Self> {
         let mut params = AudioCodecParameters::new();
         params.codec = CODEC_ID_AAC;

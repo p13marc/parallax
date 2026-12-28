@@ -184,7 +184,10 @@ impl ValveControl {
 }
 
 /// Statistics about valve operation.
-#[derive(Debug, Clone, Copy)]
+///
+/// The `Default` is all zeros, so its `is_open` is `false`: a new
+/// [`Valve`] is open.
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct ValveStats {
     /// Whether the valve is currently open.

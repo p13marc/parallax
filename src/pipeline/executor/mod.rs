@@ -395,8 +395,8 @@ fn determine_element_strategy(hints: &ExecutionHints) -> ElementStrategy {
 /// pacers against a frozen clock, and nothing in their wait reads the flag.
 /// `begin()` therefore also resumes — the pause state is installed by
 /// `start()` once it exists. The loops held by the pause gate itself (the
-/// producers' and the sinks') read the flag, so it ends their hold even
-/// where no un-pause follows (#746).
+/// producers' and the sinks') read the flag, so it ends their hold without
+/// waiting for the un-pause (#746).
 struct Shutdown {
     /// Checked by producer loops between `produce()` calls. Kept as its own
     /// `Arc` so the existing task plumbing that carries a bare
@@ -432,10 +432,8 @@ impl Shutdown {
     /// The flag outranks the pause gate in every loop that holds on it —
     /// the sources and the source-style demuxers read it bare, the sinks
     /// through this (#746) — so the end of a run never rests on the
-    /// un-pause alone. The flag can be up with the gate still closed: for
-    /// the moment between the two in `begin()`, and for good when an
-    /// element on the RT thread asks to quit, which raises the flag from
-    /// that thread and opens no gate.
+    /// un-pause alone: the flag is up with the gate still closed for the
+    /// moment between the two in `begin()`.
     fn is_stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -849,7 +847,7 @@ pub struct PipelineHandle {
     /// Pipeline message bus (moved from Pipeline on start).
     bus: Option<Bus>,
     /// Bus handle for posting pipeline-level messages.
-    bus_handle: Option<BusHandle>,
+    bus_handle: BusHandle,
     /// Cooperative wind-down (#191): the stop flag inside is checked by
     /// source tasks between `produce()` calls (see [`PipelineHandle::stop`]);
     /// `begin()` also un-pauses a paused pipeline.
@@ -1474,11 +1472,7 @@ impl PipelineHandle {
     /// paused: the call does nothing and posts nothing. A held sink or
     /// source ends its hold on the wind-down itself, gate open or not. The
     /// wind-down also un-pauses, so that the sinks pacing against the clock
-    /// see it run again (a pause after it would freeze it for good), with
-    /// one exception: when an element scheduled on an RT thread asks to
-    /// quit, nothing un-pauses. A pipeline paused at that moment stays
-    /// paused ([`is_paused`](Self::is_paused) answers `true`), and a sink
-    /// pacing against the clock waits on it until [`resume`](Self::resume).
+    /// see it run again (a pause after it would freeze it for good).
     ///
     /// Safe from several threads at once: `pause`, [`resume`](Self::resume)
     /// and the wind-down's un-pause each change the gate and the clock and
@@ -1563,8 +1557,8 @@ impl PipelineHandle {
     }
 
     /// Get the bus handle for posting pipeline-level messages.
-    pub fn bus_handle(&self) -> Option<&BusHandle> {
-        self.bus_handle.as_ref()
+    pub fn bus_handle(&self) -> &BusHandle {
+        &self.bus_handle
     }
 }
 
@@ -1646,6 +1640,9 @@ impl Executor {
     /// refused before anything is spawned (#756): recover it with
     /// [`Pipeline::suspend`], then start it.
     ///
+    /// A run moves the elements out of the pipeline, so one that has run is
+    /// refused too, whatever state it was put in: build a new one.
+    ///
     /// # Errors
     ///
     /// A `start()` that fails leaves nothing running (#536) and posts nothing
@@ -1663,6 +1660,20 @@ impl Executor {
             return Err(Error::Pipeline(
                 "cannot start from the error state; call suspend() first".into(),
             ));
+        }
+        // Asked of the elements, not of the state (#798): a pipeline the
+        // caller activated is `Running` too, and has them all, while one that
+        // has run can be paused or suspended and still has none.
+        for id in pipeline.node_ids() {
+            if let Some(node) = pipeline.get_node(id)
+                && node.element().is_none()
+            {
+                return Err(Error::Pipeline(format!(
+                    "cannot start: an earlier start() moved element '{}' out of \
+                     the pipeline; build a new one to run again",
+                    node.name()
+                )));
+            }
         }
 
         // Create event sender
@@ -1925,7 +1936,6 @@ impl Executor {
 
         // Take the bus from the pipeline and store it on the handle.
         let bus = pipeline.take_bus();
-        let bus_handle = Some(pipeline.bus_handle().clone());
 
         // Release the seed share of the live count, now that every task holds
         // its own — but only for an all-async run. RT threads loop until told to
@@ -2138,6 +2148,10 @@ impl Executor {
                 fail: {
                     let outcome = outcome.clone();
                     Box::new(move |node, error| outcome.fail(node, error))
+                },
+                wind_down: {
+                    let shutdown = outcome.shutdown.clone();
+                    Box::new(move || shutdown.begin())
                 },
                 outcome: {
                     let outcome = outcome.clone();

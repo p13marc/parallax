@@ -240,7 +240,7 @@ impl Transform for Batch {
 }
 
 /// Statistics for Batch element.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct BatchStats {
     /// Total buffers received.
@@ -356,7 +356,7 @@ impl Transform for Unbatch {
 }
 
 /// Statistics for Unbatch element.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct UnbatchStats {
     /// Total buffers received.

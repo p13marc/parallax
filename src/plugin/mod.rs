@@ -1,8 +1,11 @@
 //! Plugin system for dynamically loading elements.
 //!
 //! This module provides a plugin architecture that allows elements to be
-//! loaded at runtime from shared libraries. The plugin ABI is kept minimal
-//! and C-compatible for maximum interoperability.
+//! loaded at runtime from shared libraries. The descriptor a plugin exports
+//! is C-compatible, but its elements are Rust objects: build a plugin with
+//! the host's toolchain, parallax version, cargo features and resolved
+//! dependencies. The loader checks only [`PARALLAX_ABI_VERSION`] and cannot
+//! detect another mismatch (`docs/plugins.md`, "Build discipline").
 //!
 //! # Plugin Structure
 //!

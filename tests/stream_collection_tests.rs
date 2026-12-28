@@ -17,6 +17,8 @@ use parallax::pipeline::tags::tag_keys;
 use parallax::pipeline::{Executor, Pipeline};
 
 const H264_AAC_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_aac.mkv");
+/// AAC, then AC-3 flagged as the default (`make_two_audio.sh`).
+const TWO_AUDIO_MKV: &[u8] = include_bytes!("fixtures/tiny_h264_aac_ac3_srt.mkv");
 
 /// Drain the bus for the one collection and the one tag list.
 async fn collect(data: &[u8]) -> (Vec<parallax::pipeline::bus::StreamInfo>, Vec<MessageKind>) {
@@ -179,6 +181,32 @@ fn no_audio_is_not_the_same_as_the_default_audio() {
         .expect("defaults route")
         .video_only();
     assert_eq!(pads(&explicit_none), 1, "video only, and no audio pad");
+}
+
+/// One rule says which track is the default (#937): what `audio_track()`
+/// describes is what the pad carries, whether or not `with_tracks` was
+/// called. A player builds its decoder from the first and is fed the second.
+#[test]
+fn the_default_track_is_the_one_described_and_the_one_routed() {
+    use parallax::format::{AudioCodec, Caps, MediaFormat};
+
+    let open = || MkvDemux::new(Cursor::new(TWO_AUDIO_MKV.to_vec())).expect("fixture parses");
+    let routed = |demux: &MkvDemux<Cursor<Vec<u8>>>| {
+        demux
+            .outputs()
+            .iter()
+            .find(|(pad, _)| pad.0 == 1)
+            .map(|(_, caps)| caps.clone())
+            .expect("an audio pad")
+    };
+    let ac3 = Caps::new(MediaFormat::Audio(AudioCodec::Eac3));
+
+    let demux = open();
+    let described = demux.audio_track().expect("an audio track");
+    assert_eq!(described.codec_id, "A_AC3", "the track flagged default");
+    assert_eq!(routed(&demux), ac3, "as opened");
+    let defaulted = demux.with_tracks(None, None).expect("defaults route");
+    assert_eq!(routed(&defaulted), ac3, "and with the defaults asked for");
 }
 
 /// Language, name and flags reach the track table (#278).

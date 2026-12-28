@@ -2,8 +2,11 @@
 //!
 //! Generates various test patterns for pipeline testing and benchmarking.
 
+use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{ProduceContext, ProduceResult, Source};
 use crate::error::Result;
+use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::metadata::Metadata;
 use std::time::{Duration, Instant};
 
 /// Test pattern types.
@@ -56,6 +59,8 @@ pub struct TestSrc {
     last_produce: Option<Instant>,
     counter: u8,
     rng_state: u64,
+    /// Slots for a source the pipeline gave no arena, or one that is full.
+    output: OutputArena,
 }
 
 impl TestSrc {
@@ -72,6 +77,7 @@ impl TestSrc {
             last_produce: None,
             counter: 0,
             rng_state: 0x853c49e6748fea9b, // Arbitrary seed
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         }
     }
 
@@ -209,12 +215,33 @@ impl Default for TestSrc {
 }
 
 impl Source for TestSrc {
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
+    }
+
     fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
         // Check buffer limit
         if let Some(max) = self.num_buffers
             && self.sequence >= max
         {
             return Ok(ProduceResult::Eos);
+        }
+
+        if !ctx.has_buffer() {
+            // Before the rate limit: a wait for a slot sends nothing, so it
+            // must not use up the interval.
+            let Some(mut slot) = self.output.try_acquire(self.buffer_size, "testsrc")? else {
+                return Ok(ProduceResult::WouldBlock);
+            };
+            self.apply_rate_limit();
+            self.fill_buffer(&mut slot.data_mut()[..self.buffer_size]);
+            let buffer = Buffer::new(
+                MemoryHandle::with_len(slot, self.buffer_size),
+                Metadata::from_sequence(self.sequence),
+            );
+            self.sequence += 1;
+            self.bytes_produced += self.buffer_size as u64;
+            return Ok(ProduceResult::OwnBuffer(buffer));
         }
 
         // Apply rate limiting
@@ -246,7 +273,7 @@ impl Source for TestSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::SharedArena;
+    use crate::memory::{OutputBudget, SharedArena};
     use std::sync::OnceLock;
 
     fn test_arena() -> &'static SharedArena {
@@ -401,5 +428,57 @@ mod tests {
     fn test_testsrc_with_name() {
         let src = TestSrc::new().with_name("my-test");
         assert_eq!(src.name(), "my-test");
+    }
+
+    /// With no slot from an arena, as `Pipeline::parse` builds it, the source
+    /// writes into its own (#827).
+    #[test]
+    fn test_testsrc_without_a_context_buffer() {
+        let mut src = TestSrc::new()
+            .with_pattern(TestPattern::Counter)
+            .with_buffer_size(4)
+            .with_num_buffers(2);
+
+        for sequence in 0..2u8 {
+            let mut ctx = ProduceContext::without_buffer();
+            let ProduceResult::OwnBuffer(buffer) = src.produce(&mut ctx).unwrap() else {
+                panic!("expected the source's own buffer");
+            };
+            let first = sequence * 4;
+            assert_eq!(buffer.as_bytes(), [first, first + 1, first + 2, first + 3]);
+            assert_eq!(buffer.metadata().sequence, sequence as u64);
+        }
+        let mut ctx = ProduceContext::without_buffer();
+        assert!(matches!(src.produce(&mut ctx).unwrap(), ProduceResult::Eos));
+        assert_eq!(src.bytes_produced(), 8);
+    }
+
+    /// Every slot still held downstream: the source waits, and the buffer it
+    /// could not place is the next one out, not a lost one.
+    #[test]
+    fn test_testsrc_waits_for_a_slot_of_its_own() {
+        let mut src = TestSrc::new().with_buffer_size(4).with_rate(1_000_000);
+        src.set_output_budget(OutputBudget::new(1, 0));
+
+        let ProduceResult::OwnBuffer(held) =
+            src.produce(&mut ProduceContext::without_buffer()).unwrap()
+        else {
+            panic!("expected the source's own buffer");
+        };
+        let paced_from = src.last_produce;
+        assert!(matches!(
+            src.produce(&mut ProduceContext::without_buffer()).unwrap(),
+            ProduceResult::WouldBlock
+        ));
+        assert_eq!(src.buffers_produced(), 1);
+        assert_eq!(src.last_produce, paced_from, "nothing went out to pace");
+
+        drop(held);
+        let ProduceResult::OwnBuffer(next) =
+            src.produce(&mut ProduceContext::without_buffer()).unwrap()
+        else {
+            panic!("expected the source's own buffer");
+        };
+        assert_eq!(next.metadata().sequence, 1);
     }
 }

@@ -508,6 +508,10 @@ pub struct Pipeline {
     link_counter: u64,
     /// Negotiation results (populated after negotiate() is called).
     negotiation: Option<NegotiationResult>,
+    /// Whether [`Self::negotiation`] is what was left when `prepare()` ran
+    /// out of rounds: a retry on it reports the same error instead of
+    /// inserting more converters (#860). The next negotiation clears it.
+    converters_unsettled: bool,
     /// Pipeline-level buffer pool for sources.
     /// Policy for automatic converter insertion.
     converter_policy: ConverterPolicy,
@@ -551,6 +555,7 @@ impl Pipeline {
             name_counter: 0,
             link_counter: 0,
             negotiation: None,
+            converters_unsettled: false,
             converter_policy: ConverterPolicy::default(),
             clock: PipelineClock::system(),
             clock_provider: None,
@@ -572,6 +577,7 @@ impl Pipeline {
             name_counter: 0,
             link_counter: 0,
             negotiation: None,
+            converters_unsettled: false,
             converter_policy: ConverterPolicy::default(),
             clock: PipelineClock::new(clock),
             clock_provider: None,
@@ -772,15 +778,16 @@ impl Pipeline {
     ///
     /// When it inserts converters, it negotiates the graph again with them in
     /// it, and inserts what that pass finds too — a converter can disagree
-    /// with its own neighbour, as the scaler a downscale puts first does with
-    /// a 10-bit source — until a pass finds nothing to convert (#739). A
-    /// graph that still needs converters after four rounds is an error that
-    /// names its links; a successful `prepare()` leaves
+    /// with its own neighbour, as a scaler does with a 10-bit source — until
+    /// a pass finds nothing to convert (#739). A graph that still needs
+    /// converters after four rounds is an error that names its links; a
+    /// successful `prepare()` leaves
     /// [`pending_converters`](Self::pending_converters) empty. That error
     /// leaves the converters already inserted in the graph, and the
     /// pipeline has no way to take them out: calling `prepare()` (or
-    /// `run()`, which prepares) again inserts more rounds on top of them,
-    /// so build the pipeline again instead of retrying.
+    /// `run()`, which prepares) again returns the same error until the
+    /// graph is edited or negotiated again (#860), so build the pipeline
+    /// again instead of retrying.
     ///
     /// Returns an error if the transition is invalid or negotiation fails.
     pub fn prepare(&mut self) -> Result<()> {
@@ -824,6 +831,12 @@ impl Pipeline {
                     self.negotiate_with_registry(Some(registry()))?;
                 }
 
+                // Nothing changed since the rounds ran out: more of them
+                // would only pile more converters onto the graph (#860).
+                if self.converters_unsettled {
+                    return Err(Self::converters_unsettled_error(self.pending_converters()));
+                }
+
                 self.insert_converters(policy, registry)?;
 
                 self.state = PipelineState::Idle;
@@ -846,12 +859,13 @@ impl Pipeline {
     /// How many rounds of insertion `prepare()` runs before it gives up on a
     /// graph whose converters do not settle (#739).
     ///
-    /// A chain that settles does so in a round or two: the scaler a 10-bit
-    /// downscale puts first gets a `videoconvert` in front of it, and the
-    /// next pass finds nothing. The bound is for a converter whose declared
-    /// caps re-create the conflict it was inserted for (a `videoconvert`
-    /// asked for a format it does not write emits its default), which would
-    /// otherwise be inserted for ever.
+    /// A chain that settles does so in a round or two: the scaler between a
+    /// 10-bit source and a smaller sink of any pixel format gets a
+    /// `videoconvert` in front of it, and the next pass finds nothing. The
+    /// bound is for a converter whose declared caps re-create the conflict it
+    /// was inserted for, which would otherwise be inserted for ever. The
+    /// solver keeps the built-in ones out of that by refusing a pixel format
+    /// or a channel count they do not convert (#807, #778).
     const CONVERTER_ROUNDS: usize = 4;
 
     /// Splice in the converter chains negotiation found, pass after pass,
@@ -880,11 +894,14 @@ impl Pipeline {
             if pending.is_empty() {
                 return Ok(());
             }
+            // Deny inserts nothing, so it has no rounds to run out of.
+            if policy != ConverterPolicy::Deny && rounds == Self::CONVERTER_ROUNDS {
+                let error = Self::converters_unsettled_error(pending);
+                self.converters_unsettled = true;
+                return Err(error);
+            }
             match policy {
                 ConverterPolicy::Deny => return Err(self.build_converter_needed_error(pending)),
-                _ if rounds == Self::CONVERTER_ROUNDS => {
-                    return Err(Self::converters_unsettled_error(pending, rounds));
-                }
                 ConverterPolicy::Warn => {
                     for conv in pending {
                         tracing::warn!(
@@ -904,10 +921,11 @@ impl Pipeline {
 
     /// The error for a graph that still needs converters after
     /// [`CONVERTER_ROUNDS`](Self::CONVERTER_ROUNDS) rounds of insertion.
-    fn converters_unsettled_error(pending: &[ConverterInsertion], rounds: usize) -> Error {
+    fn converters_unsettled_error(pending: &[ConverterInsertion]) -> Error {
         let mut msg = format!(
-            "converters do not settle: after {rounds} rounds of insertion, \
-             negotiation still finds links to convert.\n\n"
+            "converters do not settle: after {} rounds of insertion, \
+             negotiation still finds links to convert.\n\n",
+            Self::CONVERTER_ROUNDS
         );
         write_insertions(&mut msg, pending);
         msg.push_str(
@@ -2320,6 +2338,7 @@ impl Pipeline {
             .map_err(|e| Error::Negotiation(e.to_string()))?;
 
         self.negotiation = Some(result);
+        self.converters_unsettled = false;
         Ok(())
     }
 
@@ -4369,16 +4388,42 @@ mod tests {
         );
         assert_eq!(pipeline.state(), PipelineState::Suspended);
 
-        let inserted = pipeline
-            .nodes()
-            .filter(|(_, node)| node.name().starts_with("auto_stubbornconvert"))
-            .count();
-        assert_eq!(inserted, Pipeline::CONVERTER_ROUNDS, "one per round");
+        let inserted = |pipeline: &Pipeline| {
+            pipeline
+                .nodes()
+                .filter(|(_, node)| node.name().starts_with("auto_stubbornconvert"))
+                .count()
+        };
+        assert_eq!(
+            inserted(&pipeline),
+            Pipeline::CONVERTER_ROUNDS,
+            "one per round"
+        );
         assert_eq!(
             pipeline.pending_converters().len(),
             1,
             "what is left stays readable"
         );
+
+        // A retry on the same graph would fail the same way: it says so, and
+        // adds no more converters on top of the ones already there (#860).
+        let again = pipeline
+            .prepare_internal(ConverterPolicy::Allow, stubborn_registry)
+            .unwrap_err();
+        assert_eq!(again.to_string(), error.to_string());
+        assert_eq!(
+            inserted(&pipeline),
+            Pipeline::CONVERTER_ROUNDS,
+            "the retry inserted none"
+        );
+
+        // An edited graph is a new question, and gets its rounds.
+        let other = pipeline.add_sink("other", F32Sink);
+        pipeline.link(src, other).unwrap();
+        pipeline
+            .prepare_internal(ConverterPolicy::Allow, stubborn_registry)
+            .unwrap_err();
+        assert!(inserted(&pipeline) > Pipeline::CONVERTER_ROUNDS);
     }
 
     #[test]

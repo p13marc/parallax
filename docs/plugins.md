@@ -6,7 +6,7 @@ This guide explains how to create plugins for Parallax.
 
 ## Overview
 
-Parallax plugins are dynamic libraries (`.so` files on Linux) that provide additional elements. Plugins use a C-compatible ABI for stability across Rust versions.
+Parallax plugins are dynamic libraries (`.so` files on Linux) that provide additional elements. The descriptor a plugin exports is C-compatible, but its elements are Rust objects, so a plugin must be built like the host that loads it (see [Build discipline](#build-discipline)).
 
 ## Creating a Plugin
 
@@ -202,7 +202,18 @@ plugin! {
 
 Both paths generate the same descriptor and entry point.
 
-> **Version discipline:** although the descriptor itself is C ABI, the element trait objects crossing the boundary are Rust types — build plugins with the **same Rust toolchain and parallax version** as the host, or expect undefined behavior.
+### Build discipline
+
+The descriptor is C ABI, but the element trait objects that cross the boundary, and the buffers and handles they are given, are Rust types. Their layout must be the same in the plugin and in the host, or the behavior is undefined. Build a plugin with:
+
+- the **same Rust toolchain** as the host;
+- the **same parallax version**;
+- the **same parallax cargo features**;
+- the **same resolved versions and features of the dependencies**. Cargo unifies features over everything it builds together, so a crate that neither manifest names can change a type that crosses. The `rtp` feature is one case: it pulls in a crate that turns on tokio's `parking_lot`, and that changes the channel inside the `BusHandle` every element is handed. A plugin built without `rtp` must not be loaded by a host built with it.
+
+Building the host and the plugin with one `cargo build`, in one workspace, gives them all four.
+
+**The loader cannot detect a mismatch.** It checks `PARALLAX_ABI_VERSION` and nothing else about the build: a plugin built with other features passes that check and then runs with the wrong layouts.
 
 ## Loading Plugins
 
@@ -248,6 +259,8 @@ use parallax::pipeline::{factory::ElementFactory, Pipeline};
 let factory = ElementFactory::with_plugin_registry(Arc::new(registry));
 let pipeline = Pipeline::parse_with_factory("nullsource ! doubler ! nullsink", &factory)?;
 ```
+
+A plugin element takes no properties from the string: the descriptor's `create` has no argument to pass them in. `name=` works, because the pipeline reads it to name the node; any other property is an error, as an unknown one is on a built-in.
 
 ## Element Types
 

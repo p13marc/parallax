@@ -364,9 +364,7 @@ pub(super) fn spawn_transform_task(
                                     send_through!(sending, in_epoch);
                                 }
                             }
-                            Err(e) => {
-                                tracing::warn!("flush error in '{}': {}", name, e);
-                            }
+                            Err(e) => lost_tail(&name, &bus, &e),
                         }
                         // The end of this element's input: a flush it
                         // handles meanwhile does not restart that, so it
@@ -521,9 +519,7 @@ pub(super) fn spawn_transform_task(
                                     .await;
                             }
                         }
-                        Err(e) => {
-                            tracing::warn!("flush error in '{}': {}", name, e);
-                        }
+                        Err(e) => lost_tail(&name, &bus, &e),
                     }
                     match bridge.take_error() {
                         Some(err) => send_error(&outputs, &output_bridges, &err).await,

@@ -5,7 +5,9 @@ use super::converters::{
     diff_caps,
 };
 use super::error::NegotiationError;
-use crate::format::{CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MediaFormat};
+use crate::format::{
+    CapsValue, ElementMediaCaps, FormatCaps, FormatMemoryCap, MediaFormat, PixelFormat,
+};
 use crate::memory::MemoryType;
 use std::collections::HashMap;
 
@@ -75,12 +77,15 @@ fn pixel_count(caps: &FormatCaps) -> Option<u64> {
 /// fewer pixels; scaling up after converting means the same. The dominant real
 /// pipeline (a 1080p camera feeding a 720p encoder) is a downscale, so this is
 /// worth roughly 2x on the hottest CPU path.
-fn order_chain(steps: Vec<ConversionStep>, downscale: bool) -> Vec<ConversionStep> {
+///
+/// `scale_first` is that choice, and a downscale is not enough to make it:
+/// see [`scaler_takes`].
+fn order_chain(steps: Vec<ConversionStep>, scale_first: bool) -> Vec<ConversionStep> {
     let (geometry, rest): (Vec<_>, Vec<_>) = steps
         .into_iter()
         .partition(|s| s.info.axes.contains(ConvertAxes::GEOMETRY));
 
-    if downscale {
+    if scale_first {
         geometry.into_iter().chain(rest).collect()
     } else {
         rest.into_iter().chain(geometry).collect()
@@ -266,6 +271,13 @@ impl NegotiationSolver {
                     if !channels_mixable(source_cap, sink_cap) {
                         continue;
                     }
+                    // The same for `videoconvert`, which reads 10-bit and
+                    // does not write it, and has no code for 4:2:2 or 4:4:4
+                    // planar: planned anyway, it emitted its default RGBA
+                    // (#807).
+                    if !pixels_convertible(source_cap, sink_cap) {
+                        continue;
+                    }
 
                     let mut source_memory = source_cap.memory.fixate().unwrap_or(MemoryType::Cpu);
                     let sink_memory = sink_cap.memory.fixate().unwrap_or(MemoryType::Cpu);
@@ -357,7 +369,7 @@ impl NegotiationSolver {
 
         ConverterInsertion {
             link_id: link.id,
-            chain: order_chain(plan.steps, downscale),
+            chain: order_chain(plan.steps, downscale && scaler_takes(&source_cap.format)),
             request: ConversionRequest {
                 input: source_cap.format.clone(),
                 output: sink_cap.format.clone(),
@@ -459,12 +471,43 @@ fn channels_mixable(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> bool {
     source_mixed && sink_mixed.is_some()
 }
 
+/// Whether a raw-video pair's pixel formats agree, or disagree only in a way
+/// the inserted `videoconvert` covers: it reads one of the source's and writes
+/// one of the sink's (#807). Any other pair (or a pair that is not raw video)
+/// is not this function's to refuse.
+fn pixels_convertible(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> bool {
+    let (FormatCaps::VideoRaw(a), FormatCaps::VideoRaw(b)) = (&source.format, &sink.format) else {
+        return true;
+    };
+    if a.pixel_format.intersect(&b.pixel_format).is_some() {
+        return true;
+    }
+    let written = CapsValue::List(PixelFormat::CONVERTIBLE.to_vec());
+    let read = CapsValue::List(
+        PixelFormat::CONVERTIBLE
+            .into_iter()
+            .chain(PixelFormat::HIGH_BIT_DEPTH)
+            .collect(),
+    );
+    a.pixel_format.intersect(&read).is_some() && b.pixel_format.intersect(&written).is_some()
+}
+
+/// Whether the inserted `videoscale` takes a pixel format this source
+/// declares. It takes no 10-bit one, so a 10-bit downscale converts first
+/// (#808): scaler first, the next pass had to put a second converter in front
+/// of it, and the one behind it had nothing left to convert.
+fn scaler_takes(source: &FormatCaps) -> bool {
+    let FormatCaps::VideoRaw(caps) = source else {
+        return false;
+    };
+    let scaled = CapsValue::List(PixelFormat::CONVERTIBLE.to_vec());
+    caps.pixel_format.intersect(&scaled).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{
-        FormatCaps, Framerate, MemoryCaps, PixelFormat, VideoCodec, VideoFormat, VideoFormatCaps,
-    };
+    use crate::format::{Framerate, MemoryCaps, VideoCodec, VideoFormat, VideoFormatCaps};
 
     fn video_1080p() -> MediaFormat {
         MediaFormat::VideoRaw(VideoFormat::new(
@@ -755,6 +798,151 @@ mod tests {
                 .map(|s| s.info.name)
                 .collect();
             assert_eq!(chain, ["audioconvert"], "{label}");
+        }
+    }
+
+    // ---- Raw-video pixel format conflicts (#807, #808) ----
+
+    /// Raw video in CPU memory, at any size, of these pixel formats.
+    fn pixels(pixel_format: CapsValue<PixelFormat>) -> FormatMemoryCap {
+        FormatMemoryCap::new(
+            FormatCaps::VideoRaw(VideoFormatCaps {
+                pixel_format,
+                ..VideoFormatCaps::any()
+            }),
+            MemoryCaps::cpu_only(),
+        )
+    }
+
+    /// A solver with the built-in converters over one link.
+    fn video_solver(
+        source: impl Into<ElementMediaCaps>,
+        sink: impl Into<ElementMediaCaps>,
+    ) -> NegotiationSolver {
+        let mut solver =
+            NegotiationSolver::new().with_converters(crate::negotiation::builtin_registry());
+        let mut source_caps = ElementCaps::new("source");
+        source_caps.add_source_pad("src", source);
+        solver.add_element(source_caps);
+        let mut sink_caps = ElementCaps::new("sink");
+        sink_caps.add_sink_pad("sink", sink);
+        solver.add_element(sink_caps);
+        solver.add_link(LinkInfo {
+            id: 0,
+            source_element: "source".into(),
+            source_pad: "src".into(),
+            sink_element: "sink".into(),
+            sink_pad: "sink".into(),
+        });
+        solver
+    }
+
+    /// The names of the one chain `result` inserts, upstream first.
+    fn chain_names(result: &NegotiationResult) -> Vec<&'static str> {
+        assert_eq!(result.converters.len(), 1, "{:?}", result.converters);
+        let chain = &result.converters[0].chain;
+        chain.iter().map(|step| step.info.name).collect()
+    }
+
+    /// A pixel format conflict is planned only when `videoconvert` reads the
+    /// source's format and writes the sink's (#807). One into a sink that
+    /// takes only P010 was planned, and the converter, which writes no
+    /// 10-bit format, emitted its default RGBA.
+    #[test]
+    fn a_pixel_format_conflict_is_planned_only_when_the_converter_covers_it() {
+        use CapsValue::{Fixed, List};
+        use PixelFormat::{I420, I420_10Le, I422, P010, Rgb24};
+
+        for (source, sink) in [
+            (Fixed(I420), Fixed(P010)),
+            (Fixed(I420), List(vec![P010, I420_10Le, I422])),
+            (Fixed(P010), Fixed(I420_10Le)),
+            (Fixed(I422), Fixed(I420)),
+        ] {
+            let label = format!("{source:?} -> {sink:?}");
+            let error = match video_solver(pixels(source), pixels(sink.clone())).solve() {
+                Ok(result) => panic!("{label} was planned: {:?}", result.converters),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, NegotiationError::NoCommonFormat { .. }),
+                "{label}: {error:?}"
+            );
+            let sink = format!("{:?}", sink.fixate().unwrap());
+            assert!(
+                error.to_string().contains(&sink),
+                "{label}: the error names what the sink takes: {error}"
+            );
+        }
+
+        for (source, sink) in [
+            (Fixed(Rgb24), Fixed(I420)),
+            (Fixed(P010), Fixed(I420)),
+            (Fixed(I420_10Le), List(vec![P010, I420])),
+        ] {
+            let label = format!("{source:?} -> {sink:?}");
+            let result = video_solver(pixels(source), pixels(sink))
+                .solve()
+                .expect(&label);
+            assert_eq!(chain_names(&result), ["videoconvert"], "{label}");
+        }
+    }
+
+    /// Of a sink that takes several pixel formats, the converter emits one
+    /// it can write, whether the sink lists them in one cap or in several
+    /// (#807). It took the first, P010, which it cannot write, and emitted
+    /// its default RGBA instead.
+    #[test]
+    fn the_converter_emits_a_format_of_the_sinks_it_can_write() {
+        use PixelFormat::{I420, P010, Rgb24};
+
+        let one_cap = ElementMediaCaps::single(pixels(CapsValue::List(vec![P010, I420])));
+        let two_caps = ElementMediaCaps::new(vec![
+            pixels(CapsValue::Fixed(P010)),
+            pixels(CapsValue::Fixed(I420)),
+        ]);
+        for sink in [one_cap, two_caps] {
+            let label = format!("{sink:?}");
+            let result = video_solver(pixels(CapsValue::Fixed(Rgb24)), sink)
+                .solve()
+                .expect(&label);
+            assert_eq!(chain_names(&result), ["videoconvert"], "{label}");
+            let insertion = &result.converters[0];
+            let converter = (insertion.chain[0].factory)(&insertion.request);
+            let output = converter.output_media_caps();
+            let FormatCaps::VideoRaw(output) = &output.capabilities()[0].format else {
+                panic!("videoconvert emits raw video");
+            };
+            assert_eq!(output.pixel_format, CapsValue::Fixed(I420), "{label}");
+        }
+    }
+
+    /// A downscale scales first, on fewer pixels to convert, unless the
+    /// scaler does not take the source's format (#808): then it converts
+    /// first, rather than leave the next pass to put a second converter in
+    /// front of the scaler.
+    #[test]
+    fn a_downscale_scales_first_only_from_a_format_the_scaler_takes() {
+        let sized = |width, height, pixel_format| {
+            FormatMemoryCap::new(
+                FormatCaps::VideoRaw(VideoFormatCaps {
+                    width: CapsValue::Fixed(width),
+                    height: CapsValue::Fixed(height),
+                    pixel_format: CapsValue::Fixed(pixel_format),
+                    ..VideoFormatCaps::any()
+                }),
+                MemoryCaps::cpu_only(),
+            )
+        };
+        for (source, chain) in [
+            (PixelFormat::Rgb24, ["videoscale", "videoconvert"]),
+            (PixelFormat::P010, ["videoconvert", "videoscale"]),
+            (PixelFormat::I420_10Le, ["videoconvert", "videoscale"]),
+        ] {
+            let result = video_solver(sized(640, 480, source), sized(320, 240, PixelFormat::I420))
+                .solve()
+                .unwrap();
+            assert_eq!(chain_names(&result), chain, "from {source:?}");
         }
     }
 

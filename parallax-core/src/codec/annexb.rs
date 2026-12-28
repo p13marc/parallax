@@ -172,11 +172,19 @@ impl NalCodec {
         }
     }
 
-    /// Whether this NAL type is a decoder entry point.
+    /// Whether a NAL unit, its header first and no start code or length
+    /// before it, is a decoder entry point: an IDR slice (H.264), or one of
+    /// the IRAP set (H.265: BLA, IDR and CRA, types 16 to 23). An empty one
+    /// is not.
     ///
-    /// H.264: an IDR slice. H.265: the IRAP set (BLA/IDR/CRA), types 16..=23 —
-    /// the same test `MkvDemux::is_keyframe` uses.
-    fn is_entry_point(self, nal_type: u8) -> bool {
+    /// Only the header is read, so a NAL unit cut short still answers. For
+    /// a stream that is not Annex B, whose NAL units the caller walks itself;
+    /// [`is_entry_point`] walks an Annex-B access unit.
+    pub fn nal_is_entry_point(self, nal: &[u8]) -> bool {
+        if nal.is_empty() {
+            return false;
+        }
+        let nal_type = self.nal_type(nal);
         match self {
             Self::H264 => nal_type == NAL_IDR,
             Self::H265 => matches!(nal_type, 16..=23),
@@ -191,7 +199,7 @@ impl NalCodec {
 /// its subscribers: a sample advertised as a keyframe must be one *in the
 /// bytes*, not merely in whatever metadata the upstream element attached.
 pub fn is_entry_point(data: &[u8], codec: NalCodec) -> bool {
-    nal_units(data).any(|nal| codec.is_entry_point(codec.nal_type(nal.data)))
+    nal_units(data).any(|nal| codec.nal_is_entry_point(nal.data))
 }
 
 /// Whether this access unit carries its own parameter sets.
@@ -781,6 +789,35 @@ mod tests {
         for idc in [66u32, 77, 100] {
             assert!(h264_browser_compatible(idc << 16).is_ok());
         }
+    }
+
+    /// One NAL unit is judged by its header alone (#820): H.264's IDR
+    /// slice, H.265's types 16 to 23 and not their neighbours, whatever the
+    /// bits of the header around the type say.
+    #[test]
+    fn one_nal_unit_is_an_entry_point_by_its_header() {
+        for nal_type in 0..32u8 {
+            // `nal_ref_idc` above the type.
+            for header in [nal_type, 0x60 | nal_type] {
+                assert_eq!(
+                    NalCodec::H264.nal_is_entry_point(&[header]),
+                    nal_type == 5,
+                    "H.264 {header:#04x}"
+                );
+            }
+        }
+        for nal_type in 0..64u8 {
+            // The layer id's first bit below the type.
+            for header in [nal_type << 1, nal_type << 1 | 1] {
+                assert_eq!(
+                    NalCodec::H265.nal_is_entry_point(&[header, 0x01]),
+                    (16..=23).contains(&nal_type),
+                    "H.265 {header:#04x}"
+                );
+            }
+        }
+        assert!(!NalCodec::H264.nal_is_entry_point(&[]));
+        assert!(!NalCodec::H265.nal_is_entry_point(&[]));
     }
 
     #[test]

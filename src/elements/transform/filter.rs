@@ -106,7 +106,7 @@ where
 }
 
 /// Statistics for Filter elements.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct FilterStats {
     /// Buffers that passed the filter.

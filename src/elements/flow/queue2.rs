@@ -236,7 +236,7 @@ impl Queue2RangesHandle {
 // ============================================================================
 
 /// Statistics for Queue2.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct Queue2Stats {
     /// Current buffering percentage (0-100).

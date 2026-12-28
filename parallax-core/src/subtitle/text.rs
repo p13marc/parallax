@@ -71,6 +71,62 @@ pub fn webvtt_payload(body: &str) -> String {
     out.trim().to_string()
 }
 
+/// The plain text of a SubRip cue: a `.srt` block, or a Matroska
+/// `S_TEXT/UTF8` block, which keeps the tags of the file it was made from.
+///
+/// SubRip has no escape for `<`, so only the tags the format really uses are
+/// dropped and every other angle bracket is dialogue: `I <3 you` is a line
+/// somebody wrote. `{\an8}` and its like are ASS overrides that players came
+/// to accept in SubRip; a brace without the backslash is text.
+pub fn srt_payload(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find(['<', '{']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // What is not markup is text: keep the bracket and read on behind it.
+        let skip = srt_markup_len(rest).unwrap_or_else(|| {
+            out.push_str(&rest[..1]);
+            1
+        });
+        rest = &rest[skip..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// How long the tag or override block at the start of `text` is, if it is one.
+///
+/// It must close on its own line and before another one opens, so that an
+/// unclosed `<i` costs the viewer two odd characters and not the dialogue
+/// behind it.
+fn srt_markup_len(text: &str) -> Option<usize> {
+    let (open, close) = if text.starts_with('{') {
+        ('{', '}')
+    } else {
+        ('<', '>')
+    };
+    let inner = text.strip_prefix(open)?;
+    let end = inner.find([open, close, '\r', '\n'])?;
+    if !inner[end..].starts_with(close) {
+        return None;
+    }
+    let inner = &inner[..end];
+    let is_markup = if open == '{' {
+        inner.starts_with('\\')
+    } else {
+        let name = inner.strip_prefix('/').unwrap_or(inner);
+        ["i", "b", "u", "s", "font"]
+            .iter()
+            .any(|tag| name.eq_ignore_ascii_case(tag))
+            // The one tag that takes attributes: `<font color="#ffff00">`.
+            || inner
+                .split_once(char::is_whitespace)
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("font"))
+    };
+    is_markup.then_some(end + 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +179,44 @@ mod tests {
     fn webvtt_inline_tags_are_dropped() {
         assert_eq!(webvtt_payload("<v Roger>Hello <b>there</b>"), "Hello there");
         assert_eq!(webvtt_payload("plain"), "plain");
+    }
+
+    #[test]
+    fn subrip_tags_are_dropped_and_other_angle_brackets_kept() {
+        assert_eq!(srt_payload("<i>Bonjour</i>"), "Bonjour");
+        assert_eq!(srt_payload("<B><u>a</u></B> <s>b</s>\n<I>c</I>"), "a b\nc");
+        assert_eq!(
+            srt_payload("<font color=\"#ffff00\" size=14>Été</font>"),
+            "Été"
+        );
+        assert_eq!(srt_payload(r"{\an8}Up here{\i1}!"), "Up here!");
+
+        for text in [
+            "I <3 you",
+            "a < b, b > c",
+            "<image> <strong> <fontaine x>",
+            "{sighs} well",
+            "<v Roger>Hello",
+        ] {
+            assert_eq!(srt_payload(text), text);
+        }
+    }
+
+    /// Unclosed markup stays on screen: dropping it would mean guessing how
+    /// much of the dialogue belongs to it.
+    #[test]
+    fn unclosed_subrip_markup_does_not_eat_the_cue() {
+        for text in [
+            "<i",
+            "{",
+            r"{\",
+            r"{\an8 Hello",
+            "<font color=red Hello\nthere >",
+            "Hello <",
+        ] {
+            assert_eq!(srt_payload(text), text);
+        }
+        assert_eq!(srt_payload("<i<b>Hello</b>"), "<iHello");
+        assert_eq!(srt_payload(r"{\an8{\i1}Hello"), r"{\an8Hello");
     }
 }

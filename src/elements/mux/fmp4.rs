@@ -98,14 +98,15 @@ impl UnitStore for MuxStore {
 /// At a video keyframe, once the fragment holds at least
 /// [`with_fragment_duration`](FMp4Mux::with_fragment_duration) of video (one
 /// second by default: with the usual GOP of a second or two, a fragment per
-/// keyframe). Without video, as soon as the audio reaches that duration.
+/// keyframe). Without video, or once the video pad has ended and the audio
+/// has got as far, as soon as the audio reaches that duration.
 ///
 /// A sample's duration is the next sample's decode time minus its own, so
 /// each track keeps its newest sample back until the next one arrives — the
 /// one after a fragment's end opens the next fragment. That is why a
 /// fragment's timing is exact without any sample stating a duration, and
-/// why the stream's very last sample is the only one whose duration is
-/// taken on trust (its `Metadata::duration`, else its predecessor's).
+/// why a track's very last sample is the only one whose duration is taken
+/// on trust (its `Metadata::duration`, else its predecessor's).
 ///
 /// # A stream that states no decode times
 ///
@@ -149,7 +150,7 @@ impl UnitStore for MuxStore {
 /// warning, rather than holding the stream back for good. A video track
 /// that states its decode times holds it back until its edit is known
 /// (above): to its second sample, or past a tied run at its start — at most
-/// 17 samples — or to the end of the stream. Nothing is cut meanwhile: no
+/// 17 samples — or to the end of the track. Nothing is cut meanwhile: no
 /// fragment ends before the video's second sample. One that states none —
 /// an encoder's, which decodes each frame when it is shown — has no edit to
 /// wait for, and does not hold it back.

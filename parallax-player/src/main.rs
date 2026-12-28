@@ -1423,12 +1423,31 @@ impl Player {
         }
         self.seek.pending = Some(at);
         self.seek.due = None;
-        self.seek.accurate = false;
+        // The place itself, not a keyframe near it (#937): Matroska's is the
+        // one after, and a change of language would skip to it.
+        self.seek.accurate = true;
         self.dispatch_seek();
         match self.seek.in_flight {
             Some((seqnum, _)) => self.resume_after = Some((seqnum, Instant::now())),
             None => self.release_resume(),
         }
+    }
+
+    /// `at`, or the picture on screen if that is earlier. The sound may have
+    /// run on past the last picture, and a rebuild that stays paused there
+    /// would find none to show, end, and open the next film. Not behind HLS,
+    /// whose timestamps are not places in the recording, nor for a picture
+    /// from before a seek.
+    fn up_to_the_picture(&self, at: u64) -> u64 {
+        self.engine
+            .as_ref()
+            .filter(|engine| engine.hls.is_none())
+            .and_then(|engine| {
+                let paced = engine.mailbox.last_presented()?;
+                (paced.generation == engine.mailbox.generation())
+                    .then(|| paced.frame.data.metadata().pts.to_option())?
+            })
+            .map_or(at, |shown| at.min(shown.nanos()))
     }
 
     /// After the end, a seek rebuilds at its target instead of being sent to
@@ -1536,6 +1555,19 @@ impl Player {
             .into_iter()
             .flat_map(|source| &source.tracks)
             .filter(move |track| track.kind == kind)
+    }
+
+    /// The track of `kind` that plays: the one asked for if this file has
+    /// it, else its default.
+    fn track_in_force(&self, kind: engine::TrackKind) -> Option<u64> {
+        let chosen = match kind {
+            engine::TrackKind::Video => self.options.video_track,
+            engine::TrackKind::Audio => self.options.audio_track,
+            engine::TrackKind::Subtitle => self.options.subtitle_track,
+        };
+        let ids: Vec<u64> = self.tracks(kind).map(|track| track.id).collect();
+        let default = self.tracks(kind).find(|track| track.selected);
+        current_track(&ids, chosen, default.map(|track| track.id))
     }
 
     /// The subtitles on screen, if any are chosen.
@@ -2183,18 +2215,13 @@ impl Player {
                     .filter(|t| t.kind == kind)
                     .map(|t| (t.id, t.label.clone()))
                     .collect();
-                let playing = source
-                    .tracks
-                    .iter()
-                    .find(|t| t.kind == kind && t.selected)
-                    .map(|t| t.id);
                 let ids: Vec<u64> = tracks.iter().map(|(id, _)| *id).collect();
-                let (chosen, ends_off, what) = match kind {
-                    engine::TrackKind::Audio => (self.options.audio_track, false, "Audio"),
-                    engine::TrackKind::Subtitle => (self.options.subtitle_track, true, "Subtitles"),
+                let (ends_off, what) = match kind {
+                    engine::TrackKind::Audio => (false, "Audio"),
+                    engine::TrackKind::Subtitle => (true, "Subtitles"),
                     engine::TrackKind::Video => return Task::none(),
                 };
-                let current = current_track(&ids, chosen, playing);
+                let current = self.track_in_force(kind);
                 match next_track(&ids, current, ends_off) {
                     None => {
                         let why = match (kind, ids.len()) {
@@ -2410,8 +2437,9 @@ impl Player {
                     else {
                         return Task::none();
                     };
-                    let target = step_target(self.step_origin(), frame, frames, self.duration());
-                    return self.restart_at(target, false);
+                    let from = self.up_to_the_picture(self.step_origin().max(0) as u64);
+                    let target = step_target(from as i64, frame, frames, self.duration());
+                    return self.restart_at(self.up_to_the_picture(target), false);
                 }
                 self.step(frames)
             }

@@ -160,8 +160,13 @@ pub enum VideoCodecConfig {
         /// Picture Parameter Set, likewise (`0x68` first).
         pps: Vec<u8>,
     },
-    /// VP9 configuration.
-    /// Note: mp4 crate v0.14 only stores dimensions.
+    /// VP9.
+    ///
+    /// The track's `vpcC` record always says profile 0, 8-bit 4:2:0, level
+    /// 3.1, whatever the stream is: the `mp4` crate takes the picture size
+    /// and nothing else. A 10-bit or 4:4:4 stream, or one of a higher level,
+    /// is so described wrongly, and a reader that goes by the record may
+    /// refuse it or decode it as 8-bit (#868).
     Vp9,
 }
 
@@ -1495,9 +1500,9 @@ impl Mp4FileSinkConfig {
 
     /// Set the H.264 SPS and PPS: each NAL unit whole, its header byte
     /// (`0x67`, `0x68`) first and no start code, as
-    /// [`Mp4FileSink::extract_sps_pps`] returns them. The SPS is read for
-    /// the picture size when the stream states none, and for how far the
-    /// stream reorders.
+    /// [`annexb::extract_param_sets`](crate::codec::annexb::extract_param_sets)
+    /// returns them. The SPS is read for the picture size when the stream
+    /// states none, and for how far the stream reorders.
     pub fn with_codec_data(mut self, sps: Vec<u8>, pps: Vec<u8>) -> Self {
         self.sps = Some(sps);
         self.pps = Some(pps);
@@ -1541,24 +1546,6 @@ impl Mp4FileSink {
             config,
             track: H264Track::new(),
         })
-    }
-
-    /// Extract SPS and PPS from H.264 NAL units.
-    ///
-    /// Delegates to [`annexb::extract_param_sets`](crate::codec::annexb::extract_param_sets);
-    /// this shim exists only so callers of the sink keep working.
-    pub fn extract_sps_pps(data: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        crate::codec::annexb::extract_param_sets(data)
-    }
-
-    /// Convert Annex-B format to AVCC (length-prefixed) format, as MP4 requires.
-    ///
-    /// Delegates to [`annexb::annex_b_to_avcc`](crate::codec::annexb::annex_b_to_avcc).
-    /// The sink itself no longer calls it: it hands the access unit to
-    /// [`Mp4Mux::write_video_sample_annex_b`], which writes the same bytes
-    /// without making this `Vec`.
-    pub fn annex_b_to_avcc(data: &[u8]) -> Vec<u8> {
-        crate::codec::annexb::annex_b_to_avcc(data)
     }
 
     /// Get the number of frames written.
@@ -1683,9 +1670,9 @@ impl Mp4MuxTransformConfig {
 
     /// Set the H.264 SPS and PPS: each NAL unit whole, its header byte
     /// (`0x67`, `0x68`) first and no start code, as
-    /// [`Mp4FileSink::extract_sps_pps`] returns them. The SPS is read for
-    /// the picture size when the stream states none, and for how far the
-    /// stream reorders.
+    /// [`annexb::extract_param_sets`](crate::codec::annexb::extract_param_sets)
+    /// returns them. The SPS is read for the picture size when the stream
+    /// states none, and for how far the stream reorders.
     pub fn with_codec_data(mut self, sps: Vec<u8>, pps: Vec<u8>) -> Self {
         self.sps = Some(sps);
         self.pps = Some(pps);

@@ -121,7 +121,7 @@ impl Transform for DuplicateFilter {
 }
 
 /// Statistics for duplicate filter.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct DuplicateFilterStats {
     /// Buffers that passed (unique).
@@ -286,7 +286,7 @@ impl Transform for RangeFilter {
 }
 
 /// Statistics for range filter.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct RangeFilterStats {
     /// Buffers that passed.
@@ -385,7 +385,7 @@ impl Transform for RegexFilter {
 }
 
 /// Statistics for regex filter.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct RegexFilterStats {
     /// Buffers that passed.
@@ -630,7 +630,7 @@ impl Transform for BufferSplit {
 }
 
 /// Statistics for buffer split.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct BufferSplitStats {
     /// Number of input buffers processed.
@@ -777,7 +777,7 @@ impl Transform for BufferJoin {
 }
 
 /// Statistics for buffer join.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct BufferJoinStats {
     /// Number of input buffers received.
@@ -939,7 +939,7 @@ impl Transform for BufferConcat {
 }
 
 /// Statistics for buffer concat.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct BufferConcatStats {
     /// Number of input buffers received.

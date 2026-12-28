@@ -8,6 +8,7 @@ use parallax::metadata::Metadata;
 use parallax::pipeline::bus::MessageKind;
 use parallax::pipeline::probe::{PadRef, ProbeReturn, ProbeType};
 use parallax::pipeline::{Executor, Pipeline, PipelineState};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1699,40 +1700,36 @@ async fn an_abort_inside_the_end_of_the_stream_is_no_resume_for_a_held_rt_sink()
     assert_eq!(told, Some(EndReason::Aborted), "the sink's goodbye");
 }
 
-/// #746, by a way in that exists: an element on the RT thread that asks to
-/// quit (`Error::Shutdown`) raises the run's stop flag from that thread,
-/// and the pause gate stays closed. A sink in a task holding a buffer for
-/// the pause read nothing behind it, so the end of the stream the source
-/// sent on seeing the flag waited behind the held buffer, and the run never
-/// ended. The hold now ends on the stop flag, as the sources' does.
+/// On the RT thread: stays in its first buffer until the test says
+/// quit, then asks the run to wind down.
+struct Quitter {
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    quit: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl parallax::element::Sink for Quitter {
+    fn consume(&mut self, _ctx: &parallax::element::ConsumeContext) -> parallax::error::Result<()> {
+        self.busy.store(true, Ordering::Release);
+        while !self.quit.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(parallax::error::Error::Shutdown)
+    }
+
+    fn execution_hints(&self) -> parallax::element::ExecutionHints {
+        parallax::element::ExecutionHints::rt_safe()
+    }
+}
+
+/// #746: an element on the RT thread asks to quit (`Error::Shutdown`) while a
+/// sink in a task holds a buffer for the pause. The sink reads nothing
+/// behind that buffer, so the end of the stream the source sends on seeing
+/// the stop flag waited there, and the run never ended. The wind-down ends
+/// the hold, and what was held is delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_sink_ends_when_an_rt_element_quits_while_paused() {
     use parallax::pipeline::ExecutorConfig;
     use std::sync::atomic::AtomicBool;
-
-    /// On the RT thread: stays in its first buffer until the test says
-    /// quit, then asks the run to wind down.
-    struct Quitter {
-        busy: Arc<AtomicBool>,
-        quit: Arc<AtomicBool>,
-    }
-
-    impl parallax::element::Sink for Quitter {
-        fn consume(
-            &mut self,
-            _ctx: &parallax::element::ConsumeContext,
-        ) -> parallax::error::Result<()> {
-            self.busy.store(true, Ordering::Release);
-            while !self.quit.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(parallax::error::Error::Shutdown)
-        }
-
-        fn execution_hints(&self) -> parallax::element::ExecutionHints {
-            parallax::element::ExecutionHints::rt_safe()
-        }
-    }
 
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let busy = Arc::new(AtomicBool::new(false));
@@ -1784,13 +1781,115 @@ async fn a_held_sink_ends_when_an_rt_element_quits_while_paused() {
     quit.store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(10), handle.wait())
         .await
-        .expect("the held sink waited for a gate the RT thread never opens: the run never ended")
+        .expect("the held sink kept holding: the run never ended")
         .unwrap();
     let log: Vec<String> = snapshot(&log)
         .into_iter()
         .filter(|e| e.starts_with("buf:") || e == "ev:pause" || e == "ev:resume")
         .collect();
     assert_eq!(log, ["buf:1000", "ev:pause", "ev:resume", "buf:2000"]);
+}
+
+/// #794: an element on the RT thread that asks to quit winds the run down as
+/// one in a task does: the pause is lifted, and says so, and the clock is
+/// detached. It only raised the stop flag, which a sink pacing against the
+/// clock does not read: such a sink waited for a `resume()` nobody was going
+/// to call. The clock here stands still, as a device's does once it stops,
+/// so the un-pause alone would not free the sink either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rt_element_that_quits_while_paused_resumes_the_run() {
+    use parallax::clock::Clock;
+    use parallax::pipeline::ExecutorConfig;
+    use std::sync::atomic::AtomicBool;
+
+    struct StoppedClock;
+    impl Clock for StoppedClock {
+        fn now(&self) -> ClockTime {
+            ClockTime::from_secs(1)
+        }
+    }
+
+    /// Once the test lets go, presents its buffer 5 ms of clock time later.
+    struct Paced {
+        entered: Arc<AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+        pacing: Arc<AtomicBool>,
+    }
+    impl parallax::element::AsyncSink for Paced {
+        async fn consume(
+            &mut self,
+            ctx: &parallax::element::ConsumeContext<'_>,
+        ) -> parallax::error::Result<()> {
+            self.entered.store(true, Ordering::Release);
+            self.release.notified().await;
+            let due = ctx.clock_time() + ClockTime::from_millis(5);
+            self.pacing.store(true, Ordering::Release);
+            while ctx.clock_time() < due {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Ok(())
+        }
+    }
+
+    let [busy, quit, entered, pacing] = [(); 4].map(|()| Arc::new(AtomicBool::new(false)));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut pipeline = Pipeline::new();
+    pipeline.set_clock(Arc::new(StoppedClock));
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let quitter = pipeline.add_sink(
+        "quitter",
+        Quitter {
+            busy: busy.clone(),
+            quit: quit.clone(),
+        },
+    );
+    let paced = pipeline.add_async_sink(
+        "paced",
+        Paced {
+            entered: entered.clone(),
+            release: release.clone(),
+            pacing: pacing.clone(),
+        },
+    );
+    pipeline.link(src, quitter).unwrap();
+    pipeline.link(src, paced).unwrap();
+    let mut bus = pipeline.take_bus().unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+
+    // Both sinks are inside the one buffer, and the pause comes before the
+    // paced one reads the clock: it waits against a frozen one.
+    src_handle
+        .push_buffer(buffer_with_pts(1_000))
+        .await
+        .unwrap();
+    wait_until(
+        || busy.load(Ordering::Acquire) && entered.load(Ordering::Acquire),
+        "both sinks to take the buffer",
+    )
+    .await;
+    handle.pause();
+    release.notify_one();
+    wait_until(|| pacing.load(Ordering::Acquire), "the sink to pace").await;
+    assert!(handle.is_paused());
+    while bus.poll().is_some() {}
+
+    quit.store(true, Ordering::Release);
+    wait_until(|| !handle.is_paused(), "the wind-down to lift the pause").await;
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("the paced sink still waits on the clock: the run never ended")
+        .unwrap();
+    let mut changes = Vec::new();
+    while let Some(message) = bus.poll() {
+        if let MessageKind::StateChanged { old, new } = message.kind {
+            changes.push((old, new));
+        }
+    }
+    assert_eq!(changes, [(PipelineState::Idle, PipelineState::Running)]);
 }
 
 /// Pausing a pipeline whose Block links are completely full must not
@@ -2374,9 +2473,12 @@ async fn a_seek_reaches_the_source_past_a_transform_parked_on_a_full_link() {
         ("stopped", snapshot(&stopped_log)),
     ] {
         let buffers: Vec<&String> = log.iter().filter(|e| e.starts_with("buf:")).collect();
-        let mut once = buffers.clone();
-        once.dedup();
-        assert_eq!(buffers, once, "{sink} got a buffer twice: {log:?}");
+        let once: HashSet<&String> = buffers.iter().copied().collect();
+        assert_eq!(
+            buffers.len(),
+            once.len(),
+            "{sink} got a buffer twice: {log:?}"
+        );
     }
     let idle_log = snapshot(&idle_log);
     assert_eq!(

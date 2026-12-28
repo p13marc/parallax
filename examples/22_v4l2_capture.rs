@@ -13,7 +13,6 @@
 use parallax::elements::NullSink;
 use parallax::elements::device::{V4l2Src, enumerate_video_devices};
 use parallax::error::Result;
-use parallax::memory::SharedArena;
 use parallax::pipeline::Pipeline;
 use std::time::Duration;
 
@@ -69,23 +68,13 @@ async fn main() -> Result<()> {
         std::str::from_utf8(src.fourcc()).unwrap_or("????")
     );
 
-    // Calculate frame size for buffer
-    let frame_size = match src.fourcc() {
-        b"MJPG" | b"JPEG" => (src.width() * src.height() / 4) as usize,
-        b"YUYV" | b"UYVY" => (src.width() * src.height() * 2) as usize,
-        _ => (src.width() * src.height() * 3) as usize,
-    };
-
-    println!("  Estimated frame size: {} bytes", frame_size);
     println!("\nCapturing for 3 seconds...\n");
 
-    // Create arena for buffers
-    let arena = SharedArena::new(frame_size, 4)?;
-
-    // Build pipeline: v4l2src → nullsink
+    // Build pipeline: v4l2src → nullsink. The source allocates its own
+    // buffers, at the size the driver states.
     let mut pipeline = Pipeline::new();
 
-    let src_node = pipeline.add_source_with_arena("v4l2src", src, arena);
+    let src_node = pipeline.add_source("v4l2src", src);
     let sink_node = pipeline.add_sink("sink", NullSink::new());
     pipeline.link(src_node, sink_node)?;
 

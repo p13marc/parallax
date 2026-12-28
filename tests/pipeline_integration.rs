@@ -1460,3 +1460,33 @@ async fn a_transform_with_several_outputs_per_input_loses_none() {
     Executor::new().run(&mut pipeline).await.unwrap();
     assert_eq!(count.load(Ordering::Relaxed), 30);
 }
+
+/// `testsrc` and `datasrc` run from a parse string, which gives a source no
+/// arena (#827).
+#[tokio::test]
+async fn the_byte_sources_run_from_a_parse_string() {
+    for (text, buffers) in [
+        (
+            "testsrc num-buffers=50 buffer-size=16 name=src ! nullsink",
+            50,
+        ),
+        ("datasrc data=hello chunk-size=2 name=src ! nullsink", 3),
+    ] {
+        let mut pipeline = Pipeline::parse(text).unwrap();
+        let seen = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&seen);
+        let src = pipeline.get_node_id("src").unwrap();
+        let _ = pipeline.add_probe(
+            parallax::pipeline::PadRef::src(src),
+            parallax::pipeline::ProbeType::BUFFER,
+            move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                parallax::pipeline::ProbeReturn::Ok
+            },
+        );
+        if let Err(e) = pipeline.run().await {
+            panic!("{text}: {e}");
+        }
+        assert_eq!(seen.load(Ordering::Relaxed), buffers, "{text}");
+    }
+}

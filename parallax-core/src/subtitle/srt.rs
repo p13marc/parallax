@@ -3,12 +3,15 @@
 //! This is the *only* place SRT is parsed, and it exists for sidecar files.
 //! Matroska never stores SRT as SRT: a muxer converts it to `S_TEXT/UTF8`
 //! with the timing in the container, so a subtitle track inside an MKV needs
-//! no parsing at all — the block payload *is* the cue text.
+//! no parsing at all — the block payload *is* the cue text. What the two have
+//! in common is the styling tags in that text, and [`srt_payload`] drops them
+//! for both.
 
 use crate::clock::ClockTime;
 use crate::error::{Error, Result};
 
 use super::Cue;
+use super::text::srt_payload;
 
 /// Parse a SubRip document into cues.
 ///
@@ -62,7 +65,7 @@ fn parse_block(block: &str) -> Option<Cue> {
     let (start, end) = parse_timing(timing)?;
 
     let text: Vec<&str> = lines.map(str::trim_end).collect();
-    let text = text.join("\n").trim().to_string();
+    let text = srt_payload(&text.join("\n"));
     if text.is_empty() {
         return None;
     }
@@ -184,6 +187,15 @@ mod tests {
         let short = "1\n01:30,000 --> 01:31,000\nlate\n";
         let cues = parse(short).expect("it parses");
         assert_eq!(cues[0].start, ClockTime::from_secs(90));
+    }
+
+    #[test]
+    fn styling_tags_are_not_part_of_the_text() {
+        let styled = "1\n00:00:01,000 --> 00:00:02,000\n<i>Hello</i>\n{\\an8}there\n\n\
+                      2\n00:00:03,000 --> 00:00:04,000\n<i></i>\n";
+        let cues = parse(styled).expect("it parses");
+        assert_eq!(cues.len(), 1, "a cue of nothing but tags says nothing");
+        assert_eq!(cues[0].text, "Hello\nthere");
     }
 
     #[test]

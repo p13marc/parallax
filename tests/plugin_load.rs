@@ -91,9 +91,72 @@ async fn example_plugin_loads_outlives_its_unload_and_reloads() {
         return;
     };
 
-    // The loader refuses a library whose ABI version is not this host's
-    // (`AbiMismatch`) or whose descriptor does not validate, so a load is
-    // both checks; the descriptor then reads as the plugin wrote it.
+    // Through a registry and a factory, into a pipeline. This load comes
+    // first: the reference a direct load takes on the library would keep it
+    // mapped, and hide a registry that closes its own.
+    let registry = Arc::new(PluginRegistry::new());
+    unsafe { registry.load_plugin(&library) }.expect("the registry loads the plugin");
+    assert!(registry.has_plugin("example"));
+    assert!(registry.has_element("counter") && registry.has_element("doubler"));
+    let mapped = executable_mappings(&library);
+    assert!(
+        mapped > 0,
+        "no executable mapping of {} after loading it",
+        library.display()
+    );
+    let factory = ElementFactory::with_plugin_registry(registry.clone());
+    let mut pipeline = Pipeline::parse_with_factory(
+        "nullsource count=50 ! counter name=counted ! nullsink",
+        &factory,
+    )
+    .expect("parse a pipeline with a plugin element");
+    let counted = count_buffers(&pipeline, "counted");
+
+    // A plugin's constructor takes no argument, so a property could reach no
+    // one: refused like a built-in's unknown one, not dropped (#857).
+    match Pipeline::parse_with_factory("nullsource ! counter bogus=1 ! nullsink", &factory) {
+        Ok(_) => panic!("a property no plugin element can read was accepted"),
+        Err(e) => assert!(
+            e.to_string()
+                .contains("unknown property 'bogus' on element 'counter'"),
+            "{e}"
+        ),
+    }
+
+    // Unloaded: no new element, while the one made before keeps its code.
+    assert!(registry.unload_plugin("example"));
+    assert!(!registry.has_plugin("example"));
+    assert!(!registry.has_element("counter") && !registry.has_element("doubler"));
+    match Pipeline::parse_with_factory("nullsource ! counter ! nullsink", &factory) {
+        Ok(_) => panic!("an unloaded plugin's element was created"),
+        Err(e) => assert!(e.to_string().contains("unknown element: counter"), "{e}"),
+    }
+    drop(factory);
+    drop(registry);
+    let after_unload = executable_mappings(&library);
+    if after_unload != mapped {
+        // The element's code went with the mapping: dropping the pipeline
+        // as this panic unwinds would kill the test (SIGSEGV) before it
+        // could say why.
+        std::mem::forget(pipeline);
+        panic!(
+            "unloading the plugin and dropping its registry unmapped the library while an \
+             element it made was still in a pipeline (#542): {after_unload} executable \
+             mappings of it, {mapped} before"
+        );
+    }
+    pipeline
+        .run()
+        .await
+        .expect("run the element made before the unload");
+    assert_eq!(counted.load(Ordering::Relaxed), 50);
+    drop(pipeline);
+
+    // The same path again, by the loader itself: a second reference on the
+    // library already mapped. The loader refuses a library whose ABI version
+    // is not this host's (`AbiMismatch`) or whose descriptor does not
+    // validate, so a load is both checks; the descriptor then reads as the
+    // plugin wrote it.
     let plugin = unsafe { PluginLoader::new().load_from_path(&library) }
         .unwrap_or_else(|e| panic!("load {}: {e}", library.display()));
     let info = plugin.info();
@@ -132,68 +195,14 @@ async fn example_plugin_loads_outlives_its_unload_and_reloads() {
         Err(PluginError::ElementNotFound(_))
     ));
 
-    let mapped = executable_mappings(&library);
-    assert!(
-        mapped > 0,
-        "no executable mapping of {} after loading it",
-        library.display()
+    assert_eq!(
+        executable_mappings(&library),
+        mapped,
+        "a direct load of the same path mapped the library again"
     );
     drop(plugin);
-    assert_eq!(
-        executable_mappings(&library),
-        mapped,
-        "dropping the Plugin unmapped its library"
-    );
 
-    // Through a registry and a factory, into a pipeline: the second load of
-    // the same path.
-    let registry = Arc::new(PluginRegistry::new());
-    unsafe { registry.load_plugin(&library) }.expect("the registry loads the plugin");
-    assert!(registry.has_plugin("example"));
-    assert!(registry.has_element("counter") && registry.has_element("doubler"));
-    assert_eq!(
-        executable_mappings(&library),
-        mapped,
-        "a reload mapped the library again"
-    );
-    let factory = ElementFactory::with_plugin_registry(registry.clone());
-    let mut pipeline = Pipeline::parse_with_factory(
-        "nullsource count=50 ! counter name=counted ! nullsink",
-        &factory,
-    )
-    .expect("parse a pipeline with a plugin element");
-    let counted = count_buffers(&pipeline, "counted");
-
-    // Unloaded: no new element, while the one made before keeps its code.
-    assert!(registry.unload_plugin("example"));
-    assert!(!registry.has_plugin("example"));
-    assert!(!registry.has_element("counter") && !registry.has_element("doubler"));
-    match Pipeline::parse_with_factory("nullsource ! counter ! nullsink", &factory) {
-        Ok(_) => panic!("an unloaded plugin's element was created"),
-        Err(e) => assert!(e.to_string().contains("unknown element: counter"), "{e}"),
-    }
-    drop(factory);
-    drop(registry);
-    let after_unload = executable_mappings(&library);
-    if after_unload != mapped {
-        // The element's code went with the mapping: dropping the pipeline
-        // as this panic unwinds would kill the test (SIGSEGV) before it
-        // could say why.
-        std::mem::forget(pipeline);
-        panic!(
-            "unloading the plugin and dropping its registry unmapped the library while an \
-             element it made was still in a pipeline (#542): {after_unload} executable \
-             mappings of it, {mapped} before"
-        );
-    }
-    pipeline
-        .run()
-        .await
-        .expect("run the element made before the unload");
-    assert_eq!(counted.load(Ordering::Relaxed), 50);
-    drop(pipeline);
-
-    // The same library again, found by name this time, after an unload:
+    // And once more, found by name in a new registry, after an unload:
     // the path #627 fixed a leak on, a `Box` per load, which is heap and
     // which this cannot see. What it does see is that the elements run, and
     // that the dynamic loader hands back the mapping already there, as

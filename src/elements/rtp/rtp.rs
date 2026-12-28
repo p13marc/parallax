@@ -203,12 +203,6 @@ impl RtpSrc {
         self
     }
 
-    /// Enable or disable non-blocking mode.
-    pub fn set_nonblocking(self, nonblocking: bool) -> Result<Self> {
-        self.socket.set_nonblocking(nonblocking)?;
-        Ok(self)
-    }
-
     /// Get the local address this socket is bound to.
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.socket.local_addr()?)
@@ -1084,11 +1078,7 @@ mod tests {
     #[test]
     fn test_rtp_src_filtering() {
         // Create receiver with PT filter
-        let mut src = RtpSrc::bind("127.0.0.1:0")
-            .unwrap()
-            .with_payload_type(96)
-            .set_nonblocking(true)
-            .unwrap();
+        let mut src = RtpSrc::bind("127.0.0.1:0").unwrap().with_payload_type(96);
         let recv_addr = src.local_addr().unwrap();
 
         // Send packet with wrong PT
@@ -1109,6 +1099,8 @@ mod tests {
         let mut ctx = ProduceContext::without_buffer();
         let result = src.produce(&mut ctx);
         assert!(matches!(result, Ok(ProduceResult::WouldBlock)));
+        // Received and dropped, not a wait that ran out.
+        assert_eq!(src.stats().packets_filtered, 1);
     }
 
     #[tokio::test]

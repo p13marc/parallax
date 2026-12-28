@@ -239,7 +239,7 @@ impl SelectorInput {
 }
 
 /// Statistics for InputSelector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct InputSelectorStats {
     /// Number of inputs.
@@ -472,7 +472,7 @@ impl SelectorOutput {
 }
 
 /// Statistics for OutputSelector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct OutputSelectorStats {
     /// Number of outputs.

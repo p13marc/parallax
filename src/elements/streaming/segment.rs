@@ -4,7 +4,7 @@
 //! HLS and DASH streaming.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -382,45 +382,6 @@ impl SegmentBoundaryDetector {
         self.last_duration = None;
         self.started = false;
     }
-}
-
-/// Delete old segments beyond a retention count.
-///
-/// Used for live streams to limit disk usage.
-#[allow(dead_code)]
-pub fn cleanup_old_segments(
-    output_dir: &Path,
-    prefix: &str,
-    extension: &str,
-    keep_count: usize,
-) -> io::Result<Vec<PathBuf>> {
-    let mut segments: Vec<PathBuf> = fs::read_dir(output_dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with(prefix) && n.ends_with(extension))
-                .unwrap_or(false)
-        })
-        .collect();
-
-    // Sort by name (which includes sequence number)
-    segments.sort();
-
-    let mut deleted = Vec::new();
-
-    // Delete oldest segments beyond keep_count
-    if segments.len() > keep_count {
-        let to_delete = segments.len() - keep_count;
-        for path in segments.into_iter().take(to_delete) {
-            if fs::remove_file(&path).is_ok() {
-                deleted.push(path);
-            }
-        }
-    }
-
-    Ok(deleted)
 }
 
 #[cfg(test)]

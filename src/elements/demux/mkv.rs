@@ -41,7 +41,7 @@
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::clock::ClockTime;
-use crate::codec::annexb::{NalConfig, parse_avcc, parse_hvcc};
+use crate::codec::annexb::{NalCodec, NalConfig, parse_avcc, parse_hvcc};
 use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::{BufferFlags, Metadata};
@@ -425,10 +425,12 @@ pub struct MkvTrack {
 
 /// Matroska/WebM demuxer — a source-style pipeline [`Demuxer`].
 ///
-/// The first video track routes to the `"video"` pad and the first audio
-/// track to `"audio"`; subtitle and additional tracks are listed but never
-/// routed. See the module documentation for payload conversion and seek
-/// behavior.
+/// The default video track ([`video_track`](Self::video_track)) routes to the
+/// `"video"` pad and the default audio track to `"audio"`; subtitle and
+/// additional tracks are listed, and routed only when asked for
+/// ([`with_tracks`](Self::with_tracks),
+/// [`with_subtitle_track`](Self::with_subtitle_track)). See the module
+/// documentation for payload conversion and seek behavior.
 ///
 /// [`Demuxer`]: crate::element::Demuxer
 pub struct MkvDemux<R: Read + Seek> {
@@ -544,8 +546,9 @@ struct PendingFrame {
 }
 
 impl<R: Read + Seek> MkvDemux<R> {
-    /// Open a Matroska/WebM stream and select its first video and first
-    /// audio track for routing.
+    /// Open a Matroska/WebM stream and select its default video and default
+    /// audio track for routing ([`video_track`](Self::video_track),
+    /// [`audio_track`](Self::audio_track)).
     ///
     /// # Errors
     ///
@@ -689,16 +692,8 @@ impl<R: Read + Seek> MkvDemux<R> {
             scan_budget: DEFAULT_SCAN_BUDGET,
         };
 
-        let video = this
-            .tracks
-            .iter()
-            .find(|t| t.track_type == MkvTrackType::Video && t.codec.is_video())
-            .map(|t| t.id);
-        let audio = this
-            .tracks
-            .iter()
-            .find(|t| t.track_type == MkvTrackType::Audio && t.codec.is_audio())
-            .map(|t| t.id);
+        let video = this.video_track().map(|t| t.id);
+        let audio = this.audio_track().map(|t| t.id);
 
         if let Some(id) = video {
             this.route(id, PadId(0))?;
@@ -871,7 +866,7 @@ impl<R: Read + Seek> MkvDemux<R> {
         }
     }
 
-    /// Route specific tracks instead of the first of each type (#278).
+    /// Route specific tracks instead of the default of each type (#278).
     ///
     /// `None` keeps the default pick, so `with_tracks(None, Some(3))` changes
     /// only the audio. An id that is not in the file is an error rather than
@@ -920,11 +915,11 @@ impl<R: Read + Seek> MkvDemux<R> {
     ) -> Result<Self> {
         let video = match video {
             Some(id) => Some(self.require_track(id, MkvTrackType::Video)?),
-            None => self.default_track(MkvTrackType::Video),
+            None => self.video_track().map(|t| t.id),
         };
         let audio = match audio {
             Some(id) => Some(self.require_track(id, MkvTrackType::Audio)?),
-            None => self.default_track(MkvTrackType::Audio),
+            None => self.audio_track().map(|t| t.id),
         };
         let subtitle = match subtitle {
             Some(id) => {
@@ -981,25 +976,19 @@ impl<R: Read + Seek> MkvDemux<R> {
         }
     }
 
-    /// The track this demuxer picks for `kind` when nobody says otherwise.
+    /// The track to play among those `playable` accepts, when nobody says
+    /// otherwise.
     ///
     /// The container's own default flag first — that is what it is for — then
-    /// the first playable track, which is what this always did.
-    fn default_track(&self, kind: MkvTrackType) -> Option<u64> {
-        let playable = |t: &&MkvTrack| {
-            t.track_type == kind
-                && t.label.enabled
-                && match kind {
-                    MkvTrackType::Video => t.codec.is_video(),
-                    MkvTrackType::Audio => t.codec.is_audio(),
-                    _ => true,
-                }
+    /// the first enabled track, then the first of all: a file whose only
+    /// track is marked disabled is still asked to play.
+    fn default_track(&self, playable: impl Fn(&MkvTrack) -> bool) -> Option<&MkvTrack> {
+        let first = |wanted: fn(&super::TrackLabel) -> bool| {
+            self.tracks.iter().find(|t| playable(t) && wanted(&t.label))
         };
-        self.tracks
-            .iter()
-            .find(|t| playable(t) && t.label.default)
-            .or_else(|| self.tracks.iter().find(playable))
-            .map(|t| t.id)
+        first(|label| label.enabled && label.default)
+            .or_else(|| first(|label| label.enabled))
+            .or_else(|| first(|_| true))
     }
 
     /// Tell the bus what this file holds, once (#278).
@@ -1075,18 +1064,17 @@ impl<R: Read + Seek> MkvDemux<R> {
         self.cues.len()
     }
 
-    /// The first video track, if any.
+    /// The default video track, if any: the enabled one the file flags as
+    /// default, else the first enabled one, else the first. It is the one
+    /// routed unless [`with_tracks`](Self::with_tracks) names another.
     pub fn video_track(&self) -> Option<&MkvTrack> {
-        self.tracks
-            .iter()
-            .find(|t| t.track_type == MkvTrackType::Video && t.codec.is_video())
+        self.default_track(|t| t.track_type == MkvTrackType::Video && t.codec.is_video())
     }
 
-    /// The first audio track, if any.
+    /// The default audio track, if any, chosen as
+    /// [`video_track`](Self::video_track) is.
     pub fn audio_track(&self) -> Option<&MkvTrack> {
-        self.tracks
-            .iter()
-            .find(|t| t.track_type == MkvTrackType::Audio && t.codec.is_audio())
+        self.default_track(|t| t.track_type == MkvTrackType::Audio && t.codec.is_audio())
     }
 
     /// Total duration in nanoseconds, when the segment declares one.
@@ -1317,16 +1305,9 @@ impl<R: Read + Seek> MkvDemux<R> {
                     .first()
                     .map(|(_, c)| c.length_size as usize)
                     .unwrap_or(4);
-                let is_irap = |first: u8, second: u8| match codec {
-                    // H.264: nal_unit_type 5 is an IDR slice.
-                    MkvCodec::H264 => first & 0x1f == 5,
-                    // HEVC: types 16..=23 are the IRAP set (BLA, IDR, CRA),
-                    // and the type lives in the first byte's bits 1..6 of a
-                    // two-byte header.
-                    _ => {
-                        let _ = second;
-                        matches!((first >> 1) & 0x3f, 16..=23)
-                    }
+                let nal_codec = match codec {
+                    MkvCodec::H264 => NalCodec::H264,
+                    _ => NalCodec::H265,
                 };
                 let mut pos = 0usize;
                 while pos + len_size <= data.len() {
@@ -1335,9 +1316,9 @@ impl<R: Read + Seek> MkvDemux<R> {
                         len = (len << 8) | b as usize;
                     }
                     pos += len_size;
-                    if let Some(&first) = data.get(pos)
-                        && is_irap(first, data.get(pos + 1).copied().unwrap_or(0))
-                    {
+                    // The header alone is read: a NAL unit cut short by the
+                    // end of the block still says what it is.
+                    if nal_codec.nal_is_entry_point(&data[pos..]) {
                         return true;
                     }
                     pos = pos.saturating_add(len);
@@ -2110,6 +2091,39 @@ mod tests {
         assert!(parse_avcc(&[]).is_err());
         assert!(parse_avcc(&[2, 0, 0, 0, 0xff, 0xe1]).is_err());
         assert!(parse_avcc(&[1, 0, 0, 0, 0xff, 0xe1, 0x00]).is_err());
+    }
+
+    /// An H.264 or H.265 frame with no keyframe flag is a keyframe if one of
+    /// its NAL units is an entry point (#820). One whose length runs past
+    /// the block still says so by its header.
+    #[test]
+    fn a_nal_frame_without_a_flag_is_read_by_its_nal_headers() {
+        let path = format!(
+            "{}/tests/fixtures/tiny_h264_bframes.mkv",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let demux = MkvDemux::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+        // An SEI message, then a slice: H.264's of type 5 or 1, H.265's
+        // SEI (39) then IDR_W_RADL (19) or TRAIL_R (1).
+        for (codec, sei, idr, delta) in [
+            (MkvCodec::H264, 0x06, 0x65, 0x41),
+            (MkvCodec::H265, 39 << 1, 19 << 1, 1 << 1),
+        ] {
+            let frame = |slice: u8, len: u8| [0, 0, 0, 2, sei, 0x01, 0, 0, 0, len, slice, 0x01];
+            for (slice, len, key) in [
+                (idr, 2, true),
+                (idr, 99, true),
+                (delta, 2, false),
+                (delta, 99, false),
+            ] {
+                assert_eq!(
+                    demux.is_keyframe(&codec, None, &frame(slice, len)),
+                    key,
+                    "{codec:?} {slice:#04x} of {len} bytes"
+                );
+            }
+            assert!(!demux.is_keyframe(&codec, None, &[0, 0, 0, 2]));
+        }
     }
 
     /// A VPx frame with no keyframe flag, which is what a BlockGroup gives,

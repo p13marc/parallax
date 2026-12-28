@@ -5,26 +5,6 @@
 //! [`v4l2r`] crate. Raw frames are queued on the OUTPUT queue, encoded
 //! packets are drained from the CAPTURE queue.
 //!
-//! [`V4l2M2mH264Encoder`] implements [`VideoEncoder`], so it drops into
-//! the standard [`EncoderElement`](super::EncoderElement) wrapper:
-//!
-//! ```rust,ignore
-//! let device = find_m2m_encoder(b"H264").ok_or("no hardware encoder")?;
-//! let config = V4l2M2mEncoderConfig::new().bitrate(4_000_000);
-//! let encoder = V4l2M2mH264Encoder::new(&device, config)?;
-//! let element = EncoderElement::new(encoder);
-//! ```
-//!
-//! Neither the config nor the wrapper takes dimensions: geometry travels
-//! in-band in each buffer's `Metadata`, and the driver queues are configured
-//! from the first frame (and reconfigured if it changes).
-//!
-//! # Memory model
-//!
-//! Version 1 uses MMAP buffers on both queues and copies frame data in and
-//! packet data out. A DMABUF zero-copy path (importing `V4l2Src`'s exported
-//! buffers directly) is a planned follow-up.
-//!
 //! # Testing without hardware
 //!
 //! The `vicodec` virtual driver (`modprobe vicodec`) implements the same
@@ -196,8 +176,27 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// V4L2 M2M stateful hardware H.264 encoder.
 ///
-/// See the [module docs](self) for usage. Not `Sync`: one pipeline element
-/// owns the device.
+/// Not `Sync`: one pipeline element owns the device.
+///
+/// It implements [`VideoEncoder`], so it drops into the standard
+/// [`EncoderElement`](super::EncoderElement) wrapper:
+///
+/// ```rust,ignore
+/// let device = find_m2m_encoder(b"H264").ok_or("no hardware encoder")?;
+/// let config = V4l2M2mEncoderConfig::new().bitrate(4_000_000);
+/// let encoder = V4l2M2mH264Encoder::new(&device, config)?;
+/// let element = EncoderElement::new(encoder);
+/// ```
+///
+/// Neither the config nor the wrapper takes dimensions: geometry travels
+/// in-band in each buffer's `Metadata`, and the driver queues are configured
+/// from the first frame (and reconfigured if it changes).
+///
+/// # Memory model
+///
+/// Version 1 uses MMAP buffers on both queues and copies frame data in and
+/// packet data out. A DMABUF zero-copy path (importing `V4l2Src`'s exported
+/// buffers directly) is a planned follow-up.
 ///
 /// # Runtime control, and how far to trust it
 ///

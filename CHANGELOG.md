@@ -19,6 +19,20 @@ commit messages and the Forgejo releases.
   no label there at all), and ⚙ → Chapters lists them to go to one (#935).
 - **Player**: a subtitles button on the bar, where there are any: off, and on
   again to the same ones (#933).
+- `annexb::NalCodec::nal_is_entry_point` says whether one H.264 or H.265 NAL
+  unit is a place a decoder can start, for streams that are not Annex B
+  (#820).
+- Every public stats struct has a `Default`, so a test outside the crate can
+  build one: 29 of these `#[non_exhaustive]` structs had none (`RtReport`
+  keeps `detached()`) (#894).
+- `tcpsink` in a pipeline string takes `listen` (bind and accept one client)
+  and `timeout-ms` (end the run when the peer takes nothing for that long), as
+  `unixsink` does (#829).
+- `tcpsrc` in a pipeline string takes `listen` and `timeout-ms` (end the run
+  when the peer sends nothing for that long) (#830).
+- **Breaking**: `LossInfo` has `jitter`, the stream's interarrival jitter in
+  RTP timestamp units, as an RTCP receiver report carries it, and is
+  `#[non_exhaustive]` (#822).
 
 ### Changed
 
@@ -32,6 +46,132 @@ commit messages and the Forgejo releases.
   original and the ones you understand, and the audio outputs without each
   card's speaker layouts; the rest is a row away. → and ← go in and out of a
   page (#933).
+- **Player**: `--video-track`, `--audio-track` and `--subtitle-track` with an
+  id the file does not have warn and play the default, instead of failing
+  (#937).
+- **Breaking**: `MkvDemux::video_track()` and `audio_track()` return the track
+  that is routed by default (the enabled one the file flags as default, else
+  the first enabled, else the first), not the first in the file, and
+  `MkvDemux::new` routes that one without `with_tracks` too (#937).
+- **Breaking**: `Caps::video_raw` (`parallax-pipeline-core`) takes the
+  framerate as a fourth argument. It filled in 30 fps without saying so, so
+  caps built with it met no stream at another rate (#806).
+- **Breaking**: `PipelineHandle::bus_handle()` returns `&BusHandle`, not an
+  `Option` that was never `None` (#792).
+- **Breaking**: a property on a plugin's element in a pipeline string is an
+  error, as an unknown one is on a built-in. It used to be dropped without a
+  word; a plugin's elements take no properties, only `name=` (#857).
+- **Plugins**: the guide says a plugin must be built with the host's cargo
+  features and resolved dependencies too, not only its toolchain and parallax
+  version, and that the loader cannot detect a mismatch (#858).
+
+### Fixed
+
+- **Player**: a soundtrack or subtitle chosen in one film no longer stops the
+  films after it from opening when they have no such track; they play their
+  default (#937).
+- **Player**: choosing another soundtrack decodes it as what it is. The
+  decoder was built for the file's default track, so a film with, say, E-AC-3
+  and AAC could not change between them (#937).
+- **Player**: the bitmap subtitles of a Matroska file (PGS, VobSub) are no
+  longer offered. They cannot be drawn, and choosing one closed the film
+  (#937).
+- **Player**: resuming a film, or changing its track or audio output, goes on
+  where it was. In a Matroska file it skipped to the next keyframe (#937).
+- **Player**: a frame step or a change of track after the end of a film shows
+  a picture also when the sound runs on past the last one (#937).
+- SubRip's styling tags are no longer shown as text: `<i>Bonjour</i>` in a
+  `.srt` file, a YouTube caption or a Matroska `S_TEXT/UTF8` track reads
+  `Bonjour`. `subtitle::text::srt_payload` drops `<i> <b> <u> <s> <font …>`
+  and `{\an8}`-style overrides, and keeps every other `<` or `{` (`I <3 you`);
+  `subtitle::srt::parse` and `AppSubtitleSink` (for plain text, MP4's `tx3g`
+  included) use it (#941).
+- **Player**: a Windows-1252 (Latin-1) `.srt` file keeps its accents, where
+  every `é` used to become `�`, and a UTF-16 file with a byte-order mark opens
+  instead of being refused. A file that holds any valid multi-byte UTF-8
+  sequence is still read as UTF-8, so that a damaged one loses only its
+  damaged characters (#941).
+- `HlsSink` with `is_vod` set (`hlssink vod=true`) lists and keeps every
+  segment, whatever `playlist_length` says. With the default `playlist_length`
+  of 5 it slid the playlist like a live one and deleted the start of the
+  recording (#802).
+- `HlsSink` keeps a segment that left a live playlist for its own length and
+  that of the longest playlist that listed it, in stream time, as RFC 8216
+  §6.2.2 asks. It was kept for `playlist_length + 1` more segments, which
+  deleted a segment longer than those after it (a force-cut one, say) too
+  soon. With segments of equal length nothing changes (#862).
+- `DashSink`'s `timeShiftBufferDepth` is the time from the start of the first
+  listed segment to the end of the last one. It was the sum of the segments'
+  durations, which left out the wait between two live Periods, so a client
+  read the oldest listed segments as out of reach (#864).
+- `FMp4Mux` goes on writing fragments when the video ends before the audio:
+  from there on the audio ends them, once it has got as far as the video did.
+  It piled up in memory until the end of the stream, and a video track of a
+  single frame could hold the init segment back as long (#910).
+- `TsMuxElement` writes what a pad still holds from before a backward jump
+  ahead of the first frame after it; a frame past the current interval came
+  out after the break (#818).
+- `LibCameraSrc` ends the run when its capture thread ends while downstream is
+  busy; it went on answering "nothing yet" for ever (#843).
+- `LibCameraSrc` and `V4l2Src` warn about frames dropped under backpressure on
+  the 1st, 2nd, 4th, 8th… one, not every 30th: a libcamera source not started
+  yet, or paused, logged a warning about once a second (#901).
+- `prepare()` no longer inserts a `videoconvert` for a sink that takes only
+  pixel formats it cannot write (P010, I422, …), or for a source it cannot
+  read. A sink that takes only P010 got four of them and a "do not settle"
+  error; the error now says what each end takes, and nothing is inserted. For
+  a sink that lists several formats, the converter emits the first it can
+  write, where it used to emit RGBA if the sink's first was 10-bit (#807).
+- A 10-bit source into a smaller 8-bit sink gets one `videoconvert` in front
+  of the scaler, not a second one behind it that copied I420 to I420 (#808).
+- An inserted `audioconvert` reads a buffer that states no format in the
+  sample format the link delivers, unless the source declares only others. It
+  took the source's first, or S16 for a source that leaves its format open, so
+  S16 samples from a source declaring F32 or S16 were read as F32 (#811).
+- Calling `prepare()` again after "converters do not settle" returns the same
+  error at once, until the graph is edited or negotiated again. It used to
+  insert four more converters each time (#860).
+- `testsrc` and `datasrc` run from a parse string: `parallax-launch testsrc !
+  nullsink` panicked on the first buffer, because a source built that way is
+  given no arena. They keep one of their own now, as `nullsource` does. A
+  `datasrc` `chunk-size` of 0 counts as 1; it never got to the end of the data
+  (#827).
+- A decoder, muxer or demuxer whose last flush fails at the end of the stream
+  says so with a bus `Warning` naming the element. It was only logged, so a
+  run that lost its tail looked like a clean one. The run still ends as `Eos`
+  (#890).
+- `start()` on a pipeline that has already run is refused before it does
+  anything, and the error says why: an earlier `start()` moved the elements
+  out of it. A suspended one used to be prepared again first, with a
+  `StateChanged` on the bus for a run that never began (#798).
+- An element on the RT thread that asks to quit (`Error::Shutdown`) while the
+  pipeline is paused resumes it, as one in a task does. The run stayed paused,
+  and a sink pacing against the clock waited for a `resume()` that never came
+  (#794).
+- `stop()` reaches a `tcpsrc` of a pipeline string whose peer is silent. It
+  was built from `AsyncTcpSrc`, whose read waits for as long as the peer does;
+  it is a `TcpSrc` now (#830).
+- **Breaking**: `UnixSink`'s write timeout is the time the peer took nothing,
+  as `AsyncTcpSink`'s is, and a stall is an `Error::Io` of kind `TimedOut`,
+  not an `Error::Element`. The timeout covered the whole buffer, so a slow
+  peer that kept reading ended the run (#828).
+- A client-mode `UnixSink` waits for room in a server's full accept queue
+  instead of ending the run with `EAGAIN`. `abort()` cuts the wait (#826).
+- A client-mode `IpcSink` or `IpcSrc` no longer blocks a tokio worker, where
+  `abort()` could not reach it, while its peer's accept queue is full: that
+  counts as no peer yet, and it tries again (#825).
+- `TcpSrc` and `UnixSrc` keep to 100 ms in the `produce` call that connects or
+  accepts, too: it answers `WouldBlock`, and the next call reads. It could
+  wait twice that, and so could `stop()` (#869).
+
+### Removed
+
+- **Breaking**: `Mp4FileSink::extract_sps_pps` and
+  `Mp4FileSink::annex_b_to_avcc`. Call `codec::annexb::extract_param_sets` and
+  `codec::annexb::annex_b_to_avcc`, which is all they did (#815).
+- **Breaking**: `UdpSrc::set_nonblocking` and `RtpSrc::set_nonblocking`, which
+  made an idle source wake every millisecond. Without them a `produce` that
+  hears nothing comes back after 100 ms (#824).
 
 ## [0.18.0] — 2026-12-27
 
