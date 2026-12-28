@@ -788,7 +788,7 @@ mod tests {
     }
 
     /// A buffer that states no format is read in the sample format the link
-    /// delivers, when the source lists it (#811), as it is with the channel
+    /// delivers, when the source can be it (#811), as it is with the channel
     /// count. It was read in the format the source lists first: S16 samples
     /// from a source declaring F32 or S16 were read as F32, which is noise.
     #[test]
@@ -820,6 +820,15 @@ mod tests {
                     sample_format: CapsValue::Fixed(SampleFormat::S32Le),
                     ..AudioFormatCaps::any()
                 },
+            )),
+            SampleFormat::F32Le
+        );
+        // A source that leaves its format open can be what the link delivers:
+        // it was read as S16, whatever the sink takes.
+        assert_eq!(
+            audioconvert_input_format(&audio_request(
+                AudioFormatCaps::any().with_channels(1),
+                AudioFormatCaps::f32().with_channels(2),
             )),
             SampleFormat::F32Le
         );
