@@ -871,6 +871,9 @@ struct Player {
     /// use are `stream.languages` — the command line's, or the system's
     /// when these are none.
     languages: Vec<String>,
+    /// `--audio-lang`: in use until some are typed in the player, and again
+    /// when what was typed is cleared.
+    audio_lang: Vec<String>,
     engine: Option<Engine>,
     /// Where the open chain is. `Engine` exists only in `Stage::Playing`.
     stage: Stage,
@@ -1058,6 +1061,7 @@ impl Player {
             location_input: None,
             languages_input: None,
             languages: saved.languages.clone(),
+            audio_lang: args.audio_lang.clone(),
             engine: None,
             stage: Stage::Idle,
             seq: 0,
@@ -1913,11 +1917,11 @@ impl Player {
                 match stream::read_languages(text) {
                     Ok(languages) => {
                         self.languages_input = None;
-                        self.stream.languages = if languages.is_empty() {
-                            stream::system_languages()
-                        } else {
-                            languages.clone()
-                        };
+                        // What was just typed is what is wanted now, over
+                        // the command line's, as a sign-in chosen in the
+                        // Accounts panel is.
+                        self.stream.languages =
+                            stream::languages_in_use([&languages, &self.audio_lang]);
                         self.languages = languages;
                         self.remember_settings(true);
                     }

@@ -1149,7 +1149,7 @@ fn an_audio_rendition_belongs_to_the_stream_it_was_chosen_for() {
 }
 
 /// "Languages I Understand…" (#929): typed once, used from the next
-/// address opened and remembered; the command line's win for their run.
+/// address opened and remembered; the command line's win for their run, until some are typed in it.
 #[test]
 fn the_languages_the_viewer_understands_are_typed_once() {
     let state = tempfile::tempdir().unwrap();
@@ -1196,6 +1196,16 @@ fn the_languages_the_viewer_understands_are_typed_once() {
     let _ = player.update(Message::LanguagesSubmitted);
     assert_eq!(player.stream.languages, stream::system_languages());
     assert!(settings::load().languages.is_empty());
+
+    // Typed over the command line's, they are in use at once; cleared, the
+    // command line's are again.
+    let mut player = Player::boot(args(&["--audio-lang", "de"]), None).0;
+    for (typed, used) in [("fr", "fr"), ("", "de")] {
+        let _ = player.update(Message::EditLanguages);
+        let _ = player.update(Message::LanguagesEdited(typed.into()));
+        let _ = player.update(Message::LanguagesSubmitted);
+        assert_eq!(player.stream.languages, [used]);
+    }
 }
 
 /// "Open Location…" takes an address, and while it is being typed the

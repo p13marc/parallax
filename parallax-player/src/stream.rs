@@ -378,6 +378,15 @@ pub(crate) fn read_languages(text: &str) -> Result<Vec<String>, String> {
     Ok(languages)
 }
 
+/// The first of `lists` that names any language, else the system's.
+pub(crate) fn languages_in_use(lists: [&Vec<String>; 2]) -> Vec<String> {
+    lists
+        .into_iter()
+        .find(|list| !list.is_empty())
+        .cloned()
+        .unwrap_or_else(system_languages)
+}
+
 /// The languages this system's user reads, best first, as language tags
 /// (`fr-FR`): gettext's `LANGUAGE` list, then the locale messages are shown
 /// in (`LC_ALL`, else `LC_MESSAGES`, else `LANG`). None under the `C` or

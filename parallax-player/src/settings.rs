@@ -255,6 +255,21 @@ mod tests {
         save(&other, &start);
         assert_eq!(load().twitch.as_deref(), Some("Somebody"));
         assert_eq!(load().volume_db, -12.0);
+        // One says which languages it understands (#929); the other, which
+        // never heard of them, saves something else.
+        let speaks = Settings {
+            languages: vec!["fr".into(), "en".into()],
+            ..one.clone()
+        };
+        save(&speaks, &one);
+        let louder = Settings {
+            volume_db: -6.0,
+            ..other.clone()
+        };
+        save(&louder, &other);
+        assert_eq!(load().languages, ["fr", "en"]);
+        save(&one, &speaks);
+        save(&other, &louder);
         let signed_out = Settings {
             sign_in: None,
             ..other.clone()

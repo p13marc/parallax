@@ -221,13 +221,7 @@ impl Args {
             session: None,
             no_audio: self.no_audio,
             audio: None,
-            languages: if !self.audio_lang.is_empty() {
-                self.audio_lang.clone()
-            } else if !saved.languages.is_empty() {
-                saved.languages.clone()
-            } else {
-                stream::system_languages()
-            },
+            languages: stream::languages_in_use([&self.audio_lang, &saved.languages]),
             sign_in: self.sign_in().or_else(|| saved.sign_in.clone()),
             twitch: saved.twitch.is_some(),
         }

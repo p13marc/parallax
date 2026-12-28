@@ -108,7 +108,7 @@ so rather than offering controls that do nothing:
   dubbed tracks — plays as it was made when you understand that language,
   else dubbed in the first of yours it offers, else as it was made. Yours
   are the ones set under **☰ → Languages I Understand…** (`fr, en`, best
-  first), or `--audio-lang` for one run; without either, the system's
+  first), or `--audio-lang` for one run (until you set some in it); without either, the system's
   (`LANGUAGE` then `LANG`). The ⚙ menu lists its **languages** and
   `a` goes round them; a choice is that stream's, and stays across a
   quality change;
