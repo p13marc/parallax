@@ -25,6 +25,8 @@ pub(super) fn spawn_source_task(
     stop: Arc<AtomicBool>,
     upstream: UpstreamHop,
     pause_rx: watch::Receiver<bool>,
+    // Whether a sink below waits for a seek's picture while paused (#950).
+    mut preroll: PrerollWatch,
     own_epoch: Arc<AtomicU64>,
     bus: BusHandle,
     // Whether this source claimed seekability at start — an unhandled seek
@@ -177,8 +179,12 @@ pub(super) fn spawn_source_task(
 
             // Runtime pause (PipelineHandle::pause): stop producing until
             // resumed. Control events still drain so a seek can land while
-            // paused, and stop still wins.
-            while *pause_rx.borrow() && !stop.load(Ordering::Acquire) {
+            // paused, and stop still wins. A seek that has landed is the one
+            // thing the gate opens for (#950): this source goes on, one
+            // `produce` a round, until every picture sink below has the
+            // picture of the new position. What it makes past that waits in
+            // the links, in order, for the resume.
+            while *pause_rx.borrow() && !stop.load(Ordering::Acquire) && !preroll.wanted() {
                 while let Some(event) = up_rx.try_recv() {
                     let outcome = handle_upstream_hop(
                         &name,

@@ -349,7 +349,7 @@ impl AutoVideoSink {
             name: "autovideosink".to_string(),
             sync: false,
             max_lateness: DEFAULT_MAX_LATENESS,
-            anchor: crate::pipeline::AnchorGate::default(),
+            anchor: crate::pipeline::AnchorGate::for_pictures(),
             stall_limit: crate::pipeline::STALL_LIMIT,
             generation_opened: false,
             last_pts: ClockTime::NONE,
@@ -829,12 +829,19 @@ impl AsyncSink for AutoVideoSink {
             let mut stall = crate::pipeline::StallWatch::new(self.stall_limit);
             let mut abandoned = false;
             while let Pace::Wait(delay) = pace {
+                // The picture of a seek that landed while paused goes up now
+                // (#950). It can still have a wait ahead of it when another
+                // sink fixed the origin with a picture a little earlier, and
+                // the clock it would wait for stands still.
+                if self.generation_opened && ctx.sync().is_some_and(|sync| sync.is_paused()) {
+                    break;
+                }
                 tokio::time::sleep(delay.min(Duration::from_millis(10))).await;
                 let Some(now) = ctx.running_time().to_option() else {
                     break;
                 };
                 if let Some(sync) = ctx.sync() {
-                    if sync.flush_epoch() > entered_at {
+                    if self.anchor.superseded(sync, entered_at) {
                         // A flushing seek abandoned the position this frame
                         // belongs to. Waiting out its presentation time would
                         // hold the seek up by however long that is — and the

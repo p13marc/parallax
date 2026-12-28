@@ -719,17 +719,19 @@ rather than at flush speed.
    paced against running time — it is presented on arrival, and the sink's
    `position()` must advance by the frame it released or the readout lies.
 2. **Running out of queued frames is not EOS.** A step past the end of the
-   queue has to either unblock the producer for one frame (raising the pause
-   gate for a single buffer, which the `watch` cannot express today) or answer
+   queue has to either unblock the producer for one frame or answer
    `StepDone { eos: false, amount: 0 }` and let the caller retry. The second
-   is honest and simple; the first is what makes holding `.` smooth.
+   is honest and simple; the first is what makes holding `.` smooth. Since
+   #950 the first is there to build on: a sink can ask the producers above it
+   for one picture while paused (`executor/preroll.rs`), which today only a
+   flush does.
 3. **`rate` is not the playback rate.** GStreamer's step rate scales the
    *step*, which is how frame-accurate scrubbing at 0.1× works. Ignoring it
    is fine for v1 but the field should exist, or adding it later is another
    ABI bump.
 
-**Cost**: a new `Event` variant (no ABI implication — `Event` is not returned
-by value across the plugin boundary, unlike `MediaFormat`), a
+**Cost**: a new `Event` variant (an ABI bump: `Event` crosses to plugins by
+value, as `handle_downstream_event`'s argument and answer), a
 `handle_upstream_event` arm on the paced sinks, a `PipelineHandle::step`, and
 the pause-gate change in (2) if smoothness is wanted. Backward stepping stays
 out: it needs decode-order buffering the engine does not do, and a backward

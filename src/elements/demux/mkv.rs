@@ -1719,7 +1719,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for MkvDemux<R> {
         let next_ticks = self
             .cues
             .iter()
-            .find(|c| c.time_ticks > ticks)
+            .find(|c| c.time_ticks >= ticks)
             .map(|c| c.time_ticks);
         use crate::event::SeekSnap;
         let snap = if self.cues.is_empty() {

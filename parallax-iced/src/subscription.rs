@@ -56,6 +56,10 @@ impl Hash for FrameSignal {
 /// A [`Subscription`] that yields `()` whenever the mailbox goes from empty to
 /// occupied, and once more when the stream ends.
 ///
+/// It goes on after the end, for as long as the subscription is there: while
+/// the sound of a film still plays, a seek can bring pictures again, and Iced
+/// does not start a stream over that has finished.
+///
 /// Map it to whatever message wakes your interface:
 ///
 /// ```no_run
@@ -75,11 +79,6 @@ pub fn frames(mailbox: Arc<FrameMailbox>) -> Subscription<()> {
 
 fn doorbell(mailbox: Arc<FrameMailbox>) -> impl Stream<Item = ()> {
     stream::unfold(mailbox, |mailbox| async move {
-        // Ended and drained: nothing more will arrive, so end the stream
-        // rather than leave a task parked on a doorbell nobody will ring.
-        if mailbox.end_reason().is_some() && !mailbox.has_frame() {
-            return None;
-        }
         // The sink rings this only on the empty-to-occupied edge and at
         // end-of-stream, which is exactly the set of moments a parked
         // interface needs to hear about.
@@ -97,6 +96,43 @@ mod tests {
         let mut h = DefaultHasher::new();
         signal.hash(&mut h);
         h.finish()
+    }
+
+    /// The pictures had ended, all of them shown, and a seek brings one more
+    /// (#950): the window hears of it.
+    #[tokio::test]
+    async fn a_picture_after_the_end_still_wakes_the_interface() {
+        use iced::futures::{FutureExt, StreamExt};
+        use parallax::element::{AsyncSink, ConsumeContext};
+        use parallax::elements::AppVideoSink;
+        use parallax::event::{Event, FlushStopEvent};
+        use parallax::format::PixelFormat;
+
+        let mut sink = AppVideoSink::new();
+        let mailbox = sink.mailbox();
+        let mut bell = Box::pin(doorbell(Arc::clone(&mailbox)));
+        sink.handle_downstream_event(Event::Eos);
+        assert!(mailbox.end_reason().is_some());
+        while let Some(rung) = bell.next().now_or_never() {
+            assert!(rung.is_some(), "it is over at the end");
+        }
+
+        sink.handle_downstream_event(Event::FlushStart);
+        sink.handle_downstream_event(Event::FlushStop(FlushStopEvent {
+            epoch: 16,
+            ..FlushStopEvent::new(true)
+        }));
+        while bell.next().now_or_never().is_some() {}
+        let arena = parallax::memory::SharedArena::new(16 * 16 * 4, 1).unwrap();
+        let mut metadata = parallax::metadata::Metadata::new();
+        metadata.set_video_dims(16, 16, PixelFormat::Rgba);
+        let memory =
+            parallax::buffer::MemoryHandle::with_len(arena.acquire().unwrap(), 16 * 16 * 4);
+        let picture = parallax::buffer::Buffer::new(memory, metadata);
+        sink.consume(&ConsumeContext::new(&picture)).await.unwrap();
+        assert!(mailbox.has_frame());
+        let rung = tokio::time::timeout(std::time::Duration::from_secs(5), bell.next()).await;
+        assert_eq!(rung, Ok(Some(())));
     }
 
     #[test]

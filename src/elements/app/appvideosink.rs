@@ -81,7 +81,9 @@
 //! throw the picture away for doing its job (see `host_is_merely_waiting`).
 //!
 //! A *paused* pipeline is excluded throughout: the clock is supposed to stop
-//! there, and the executor gates this task anyway.
+//! there, and the executor gates this task anyway. A flushing seek is what
+//! ends a wait then (#950): the frame belongs to the position it left, and
+//! the flush that empties the mailbox is queued behind that very frame.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -236,7 +238,7 @@ impl AppVideoSink {
             sync: false,
             max_lateness: DEFAULT_MAX_LATENESS,
             shed_after: DEFAULT_SHED_AFTER,
-            anchor: AnchorGate::default(),
+            anchor: AnchorGate::for_pictures(),
             generation_opened: false,
             segment: None,
             last_pts: ClockTime::NONE,
@@ -354,7 +356,9 @@ impl AppVideoSink {
     }
 
     /// Put the frame in the mailbox, by whichever of the three routes applies.
-    async fn enqueue(&mut self, frame: PacedFrame) {
+    ///
+    /// `entered_at` is the flush epoch `consume` began at.
+    async fn enqueue(&mut self, frame: PacedFrame, entered_at: u64) {
         let clock = self.mailbox.clock();
         // No clock yet means no timeline: the first buffer has not been
         // through `consume` anywhere, so there is nothing to pace against.
@@ -365,14 +369,20 @@ impl AppVideoSink {
         match mode {
             ShedMode::PaceOurselves => {
                 let clock = clock.expect("PaceOurselves is only reachable with a clock");
-                self.pace_then_shed(frame, &clock).await;
+                self.pace_then_shed(frame, &clock, entered_at).await;
             }
-            ShedMode::WaitForHost => self.wait_for_host(frame, clock.as_ref()).await,
+            ShedMode::WaitForHost => self.wait_for_host(frame, clock.as_ref(), entered_at).await,
         }
     }
 
-    /// Wait for the host to make room, and give up on it after `shed_after`.
-    async fn wait_for_host(&mut self, mut frame: PacedFrame, clock: Option<&PresentationClock>) {
+    /// Wait for the host to make room, and give up on it after `shed_after`,
+    /// or on the frame when a seek abandons it.
+    async fn wait_for_host(
+        &mut self,
+        mut frame: PacedFrame,
+        clock: Option<&PresentationClock>,
+        entered_at: u64,
+    ) {
         // A local handle, not `self.mailbox`: the `Notified` future borrows the
         // mailbox for as long as it is alive, and the latch transitions below
         // need `&mut self` inside that span.
@@ -396,7 +406,17 @@ impl AppVideoSink {
                 Err(returned) => frame = returned,
             }
 
-            if tokio::time::timeout_at(deadline, wait).await.is_err() {
+            // In slices, because a seek raises the flush epoch and wakes
+            // nobody.
+            let slice = deadline.min(tokio::time::Instant::now() + PACE_SLICE);
+            if tokio::time::timeout_at(slice, wait).await.is_err() {
+                // A seek dispatched while we waited abandoned this position.
+                // This wait used to go on for as long as a pause lasted, and
+                // the seek with it (#950).
+                if clock.is_some_and(|clock| self.anchor.superseded(clock.sync(), entered_at)) {
+                    mailbox.count_stale();
+                    return;
+                }
                 // A paused pipeline is not a stalled host: the clock is meant
                 // to have stopped, and the executor gates this task on the
                 // next message anyway. Give it a fresh window rather than
@@ -412,8 +432,10 @@ impl AppVideoSink {
                 // before the executor's gate takes effect, which is precisely
                 // the window that matters here.
                 if clock.is_some_and(|clock| clock.is_paused()) {
-                    tokio::time::sleep(PACE_SLICE).await;
                     deadline = tokio::time::Instant::now() + self.shed_after;
+                    continue;
+                }
+                if tokio::time::Instant::now() < deadline {
                     continue;
                 }
                 // Nor is a host that has taken nothing because nothing is
@@ -479,8 +501,12 @@ impl AppVideoSink {
     /// branches are being drained at. What it must never do is consume
     /// *slower* than that — which is precisely what a wait bounded by a
     /// wall-clock deadline, rather than by the frame's own due time, does.
-    async fn pace_then_shed(&mut self, mut frame: PacedFrame, clock: &PresentationClock) {
-        let entered_at = clock.flush_epoch();
+    async fn pace_then_shed(
+        &mut self,
+        mut frame: PacedFrame,
+        clock: &PresentationClock,
+        entered_at: u64,
+    ) {
         let mut stall = crate::pipeline::StallWatch::new(self.stall_limit);
         loop {
             // Checked every slice, not just at the top: the host coming back
@@ -491,7 +517,7 @@ impl AppVideoSink {
             }
 
             // A seek dispatched while we waited abandoned this position.
-            if clock.flush_epoch() > entered_at {
+            if self.anchor.superseded(clock.sync(), entered_at) {
                 self.mailbox.count_stale();
                 return;
             }
@@ -583,6 +609,10 @@ impl AppVideoSink {
 
 impl AsyncSink for AppVideoSink {
     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+        // The flush epoch this frame is being handled under. A seek raises it
+        // the moment it is dispatched, which is the only signal that reaches
+        // a sink already inside one of the waits below (#265).
+        let entered_at = ctx.sync().map_or(0, |sync| sync.flush_epoch());
         let view = FrameView::from_metadata(ctx.metadata(), ctx.len())?;
         self.drawable(view.format)?;
 
@@ -617,10 +647,6 @@ impl AsyncSink for AppVideoSink {
         };
 
         if target != ClockTime::NONE {
-            // The flush epoch this frame is being handled under. A seek
-            // raises it the moment it is dispatched, which is the only signal
-            // that reaches a sink already inside the anchor wait (#265).
-            let entered_at = ctx.sync().map(|s| s.flush_epoch()).unwrap_or(0);
             if self.settle_anchor(ctx, target, entered_at).await == Anchor::Superseded {
                 self.mailbox.count_stale();
                 return Ok(());
@@ -629,15 +655,15 @@ impl AsyncSink for AppVideoSink {
         }
 
         let must_present = std::mem::take(&mut self.generation_opened);
-        self.enqueue(PacedFrame {
+        let frame = PacedFrame {
             // Refcount bump, not a copy: the host maps the same arena slot —
             // or pins the same decoder picture (#194) — the producer wrote.
             frame: VideoFrame::new(ctx.buffer().clone(), view),
             target,
             generation: self.mailbox.generation(),
             must_present,
-        })
-        .await;
+        };
+        self.enqueue(frame, entered_at).await;
 
         Ok(())
     }

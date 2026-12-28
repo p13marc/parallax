@@ -134,7 +134,12 @@ impl AppSinkInner {
         // buffer rather than erroring — the executor treats any Err from a
         // sink as fatal, so returning one here would turn every seek into a
         // teardown (the same reasoning as `AppSrc::produce`).
-        if state.flushing {
+        //
+        // Ended: the application has been told, and may have stopped
+        // pulling. A sink of pictures is kept for a seek that comes after its
+        // end (`executor/ends.rs`), and what that seek brings must not fill a
+        // queue nobody empties and stop the other branches with it.
+        if state.flushing || state.end.is_some() {
             state.total_dropped += 1;
             return Enqueued::Accepted;
         }
@@ -708,6 +713,23 @@ mod tests {
         let slot = arena.acquire().unwrap();
         let handle = MemoryHandle::with_len(slot, 100);
         Buffer::new(handle, Metadata::from_sequence(seq))
+    }
+
+    /// `Ended` is final: a seek that brings the stream back after it is not
+    /// queued for an application that has stopped pulling.
+    #[tokio::test]
+    async fn what_comes_after_the_end_does_not_wait_for_the_application() {
+        let sink = AppSink::with_max_buffers(1);
+        let handle = sink.handle();
+        sink.send_eos();
+        for seq in 0..3 {
+            let buffer = create_test_buffer(seq);
+            tokio::time::timeout(Duration::from_secs(5), sink.inner.enqueue(&buffer))
+                .await
+                .expect("not held up");
+        }
+        assert!(matches!(handle.try_pull_buffer(), Pulled::Ended(_)));
+        assert_eq!(handle.stats().total_dropped, 3);
     }
 
     #[test]

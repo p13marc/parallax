@@ -7,6 +7,10 @@
 //! pass through to the source, and the downloaded-ranges bookkeeping stays
 //! honest across the resulting discontinuity.
 
+#[path = "support/decoder.rs"]
+mod decoder;
+
+use decoder::StubDecoder;
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::control::Controllable;
 use parallax::element::{ProduceContext, ProduceResult, Source};
@@ -439,4 +443,62 @@ async fn a_flush_from_upstream_reaches_queue2_through_the_adapter() {
     handle.stop();
     drain.await.unwrap();
     handle.wait().await.unwrap();
+}
+
+/// A paused seek the queue absorbs shows its picture too (#950): the flush
+/// begins in the middle of the graph, and it is the source above that has to
+/// go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seek_the_queue_absorbs_shows_its_picture() {
+    let source_seeks = Arc::new(AtomicU64::new(0));
+    let limit = Arc::new(AtomicU64::new(10 * CHUNK));
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        StampedByteSource {
+            pos: 0,
+            limit: limit.clone(),
+            seeks: source_seeks.clone(),
+        },
+    );
+    let queue = Queue2::download(temp.path(), Some(100_000));
+    let ranges = queue.control();
+    let q = pipeline.add_transform("queue2", queue);
+    let decode = pipeline.add_transform("decode", StubDecoder::new());
+    // Not paced: bytes have no timeline. The host takes what there is.
+    let sink = parallax::elements::AppVideoSink::new();
+    let mailbox = sink.mailbox();
+    let display = pipeline.add_async_sink("display", sink);
+    pipeline.link(src, q).unwrap();
+    pipeline.link(q, decode).unwrap();
+    pipeline.link(decode, display).unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let presented = || {
+        while mailbox
+            .take_due(parallax::clock::ClockTime::NONE, Duration::ZERO)
+            .is_some()
+        {}
+        mailbox.stats().presented
+    };
+    wait_until(
+        || presented() == 10 && ranges.write_pos() == 10 * CHUNK,
+        "the head of the stream",
+    )
+    .await;
+
+    handle.pause();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    limit.store(200 * CHUNK, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(presented(), 10, "paused");
+    assert!(handle.seek_bytes(12 * CHUNK).await);
+    wait_until(|| presented() == 11, "a picture while paused").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(presented(), 11, "and one only");
+    assert_eq!(source_seeks.load(Ordering::SeqCst), 0, "it was absorbed");
+    assert!(handle.is_paused());
+    handle.resume();
+    wait_until(|| presented() > 20, "playback after the resume").await;
+    handle.abort_and_wait().await;
 }

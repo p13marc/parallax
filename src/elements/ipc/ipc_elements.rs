@@ -232,6 +232,10 @@ pub struct IpcSink {
     capacity: u32,
     /// Capabilities.
     caps: Caps,
+    /// The end of the stream has been sent. The ring does not come back from
+    /// it, so what a later seek brings is dropped: the peer has gone, and
+    /// waiting for it to take a buffer would stop the other branches.
+    ended: bool,
 }
 
 /// The arenas an [`IpcSink`] has sent its peer, by id, each with handles
@@ -307,6 +311,7 @@ impl IpcSink {
             next_seq: 0,
             capacity: DEFAULT_IPC_RING_CAPACITY,
             caps: Caps::any(),
+            ended: false,
         }
     }
 
@@ -449,6 +454,9 @@ impl AsyncSink for IpcSink {
     /// the ack doorbell (cancel-safe), timeout-sliced to keep the 5 s
     /// stall warning.
     async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+        if self.ended {
+            return Ok(());
+        }
         let mut waiting_since: Option<Instant> = None;
         while !self.ensure_connected()? {
             Self::stall_tick(&mut waiting_since, "no peer has connected").await;
@@ -554,6 +562,7 @@ impl AsyncSink for IpcSink {
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
         match &event {
             Event::Eos => {
+                self.ended = true;
                 if let Some(shared) = &self.shared {
                     shared.channel.set_eos();
                 }

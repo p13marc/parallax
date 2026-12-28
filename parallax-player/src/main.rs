@@ -903,6 +903,10 @@ struct SeekState {
     /// anything from there does, and until something has, `position()` is the
     /// old place, then a count from zero.
     landed: Option<u64>,
+    /// Where the picture on screen was when the last step was asked for. A
+    /// step that brings up no earlier one, or none at all, is told by it
+    /// ([`Player::place`], [`Player::step_origin`]).
+    stepped_from: Option<u64>,
     /// Whether the pending seek must land on the frame asked for (#281).
     ///
     /// A scrub wants the nearest keyframe — it is faster and nobody can see
@@ -911,6 +915,13 @@ struct SeekState {
     /// request while data starts at the keyframe, and the decoder
     /// decodes-but-drops the gap.
     accurate: bool,
+    /// How far ahead of the pending target to aim, for the picture *at* the
+    /// target: half a frame. A target counted in frame durations is a hair
+    /// off the time the container wrote, which Matroska rounds to a
+    /// millisecond, and a target a hair late names the picture after. Zero
+    /// when the frame rate is not known. Only the event carries it: what the
+    /// transport shows and counts from is the target.
+    early: Duration,
 }
 
 impl SeekState {
@@ -1010,11 +1021,6 @@ struct Player {
     /// When the resume position was last written; it is written every
     /// `POSITION_SAVE_EVERY` while playing, not only on quit (#317).
     position_saved: Instant,
-    /// A paused rebuild resumes for one frame so the picture at the target
-    /// is on screen, then pauses again: this is the presented count to wait
-    /// past. The sound is hushed meanwhile (`hushed`).
-    repause_from: Option<u64>,
-    hushed: bool,
     /// Parsed subtitles (#316), a service's among them (#930).
     sidecars: HashMap<Subtitle, Arc<sidecar::Sidecar>>,
 
@@ -1168,8 +1174,6 @@ impl Player {
             settings_touched: Instant::now(),
             windowed_size: saved.window.map(|(w, h)| Size::new(w, h)),
             position_saved: Instant::now(),
-            repause_from: None,
-            hushed: false,
             sidecars: HashMap::new(),
             position: ClockTime::ZERO,
             paused: false,
@@ -1440,42 +1444,43 @@ impl Player {
         self.resume_after = None;
         if let Some(engine) = &self.engine {
             engine.handle().resume();
-            // The rebuild was paused: run just long enough to put the frame
-            // at the target on screen — a paused sink holds the first fresh
-            // buffer rather than presenting it — and keep it quiet.
-            if self.repause_from.is_some() {
-                self.repause_from = Some(engine.mailbox.stats().presented);
-                self.hushed = true;
-                self.apply_volume_to(engine);
-            }
         }
         self.paused = false;
     }
 
     /// Hold the new pipeline, seek it to `at`, and start it only once the
-    /// seek has landed — so nothing of the opening is seen or heard. `play`
-    /// false pauses it again after one frame. The resume prompt and every
-    /// rebuild go through here (#315).
+    /// seek has landed, so that nothing of the opening is seen or heard. With
+    /// `play` false it is not started at all: the seek itself puts the
+    /// picture at `at` on screen (#950), which is why it is sent for the very
+    /// start too. What cannot be sought stays paused all the same. The resume
+    /// prompt and every rebuild go through here (#315).
     fn seek_held(&mut self, at: u64, play: bool) {
         let Some(engine) = &self.engine else {
             return;
         };
         engine.handle().pause();
         self.paused = true;
-        self.repause_from = (!play).then_some(0);
-        if at == 0 {
+        if at == 0 && play {
             self.release_resume();
             return;
         }
-        self.seek.pending = Some(at);
-        self.seek.due = None;
-        // The place itself, not a keyframe near it (#937): Matroska's is the
-        // one after, and a change of language would skip to it.
-        self.seek.accurate = true;
+        self.seek = SeekState {
+            pending: Some(at),
+            // The place itself, not a keyframe near it (#937): Matroska's is
+            // the one after, and a change of language would skip to it.
+            accurate: true,
+            early: if play {
+                Duration::ZERO
+            } else {
+                self.half_a_frame()
+            },
+            ..SeekState::default()
+        };
         self.dispatch_seek();
         match self.seek.in_flight {
-            Some((seqnum, _)) => self.resume_after = Some((seqnum, Instant::now())),
-            None => self.release_resume(),
+            Some((seqnum, _)) if play => self.resume_after = Some((seqnum, Instant::now())),
+            None if play => self.release_resume(),
+            _ => {}
         }
     }
 
@@ -1485,15 +1490,16 @@ impl Player {
     /// whose timestamps are not places in the recording, nor for a picture
     /// from before a seek.
     fn up_to_the_picture(&self, at: u64) -> u64 {
-        self.engine
-            .as_ref()
-            .filter(|engine| engine.hls.is_none())
-            .and_then(|engine| {
-                let paced = engine.mailbox.last_presented()?;
-                (paced.generation == engine.mailbox.generation())
-                    .then(|| paced.frame.data.metadata().pts.to_option())?
-            })
-            .map_or(at, |shown| at.min(shown.nanos()))
+        self.picture_at().map_or(at, |shown| at.min(shown))
+    }
+
+    /// The time of the picture on screen, if it belongs to where the film is
+    /// now, and if it is a place in it.
+    fn picture_at(&self) -> Option<u64> {
+        let engine = self.engine.as_ref().filter(|e| e.hls.is_none())?;
+        let paced = engine.mailbox.last_presented()?;
+        let shown = paced.frame.data.metadata().pts.to_option()?;
+        (paced.generation == engine.mailbox.generation()).then(|| shown.nanos())
     }
 
     /// After the end, a seek rebuilds at its target instead of being sent to
@@ -2496,6 +2502,10 @@ impl Player {
             Message::StepBy(frames) => {
                 self.activity();
                 if self.ended {
+                    // What is over cannot be wound back if it was live.
+                    if self.refuse_live("it cannot be stepped through") {
+                        return Task::none();
+                    }
                     // A step is a paused gesture, after the end too.
                     let Some(frame) = self
                         .source()
@@ -2504,8 +2514,8 @@ impl Player {
                     else {
                         return Task::none();
                     };
-                    let from = self.up_to_the_picture(self.step_origin().max(0) as u64);
-                    let target = step_target(from as i64, frame, frames, self.duration());
+                    let target =
+                        step_target(self.step_origin(frames), frame, frames, self.duration());
                     return self.restart_at(self.up_to_the_picture(target), false);
                 }
                 self.step(frames)
@@ -2955,7 +2965,7 @@ impl Player {
     }
 
     fn apply_volume_to(&self, engine: &Engine) {
-        engine.set_volume(volume_factor(self.muted || self.hushed, self.volume_db));
+        engine.set_volume(volume_factor(self.muted, self.volume_db));
     }
 
     fn view(&self) -> Element<'_, Message> {

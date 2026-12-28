@@ -85,6 +85,15 @@
 //! cannot say: a frame due at zero would read as due, and [`StallWatch`]
 //! would take the motionless running time for a stopped clock.
 //!
+//! # A seek while paused
+//!
+//! A flushing seek shows its picture without a resume (#950), and the master
+//! is held then: it plays nothing, so it fixes no origin. A video sink does
+//! not wait for it ([`AnchorGate::for_pictures`]). It fixes the origin itself
+//! at the frozen clock reading, shows the one picture, and the master
+//! overrides that origin when the resume brings its first buffer. An audio
+//! sink keeps waiting: what it takes is heard.
+//!
 //! # Scope: one origin per pipeline
 //!
 //! The base is pipeline-wide, as GStreamer's `base_time` is. A flushing seek
@@ -735,7 +744,9 @@ pub enum Anchor {
 /// - with a [playout delay](SyncBase::set_playout_delay), whoever is to
 ///   anchor holds that long first, and a slave waits that much longer for
 ///   the master. With no master, a sink that arrives during another's hold
-///   plays as soon as that one anchors.
+///   plays as soon as that one anchors;
+/// - a sink of pictures ([`for_pictures`](Self::for_pictures)) waits for
+///   nobody while the pipeline is paused after a seek.
 #[derive(Debug)]
 pub struct AnchorGate {
     generation: u64,
@@ -747,6 +758,15 @@ pub struct AnchorGate {
     /// The generation this sink has already answered for, so the common path
     /// is an atomic load rather than the anchor's mutex on every buffer.
     claimed: Option<u64>,
+    /// Whether the sink shows pictures, which it can do while paused.
+    pictures: bool,
+    /// The newest seek a buffer was given up for while paused
+    /// ([`superseded`](Self::superseded)).
+    given_up_for: u64,
+    /// A picture of this generation went up while paused and left the
+    /// playout delay to be held. The buffers behind it are for after the
+    /// resume, and wait out a further pause.
+    shown_early: bool,
 }
 
 impl Default for AnchorGate {
@@ -756,6 +776,9 @@ impl Default for AnchorGate {
             grace: ANCHOR_GRACE,
             waited: Duration::ZERO,
             claimed: None,
+            pictures: false,
+            given_up_for: INITIAL_GENERATION,
+            shown_early: false,
         }
     }
 }
@@ -765,6 +788,20 @@ impl AnchorGate {
     pub fn with_grace(grace: Duration) -> Self {
         Self {
             grace,
+            ..Self::default()
+        }
+    }
+
+    /// The gate of a sink that shows pictures.
+    ///
+    /// The picture of a flushing seek goes up while the pipeline is paused
+    /// (#950), when the master, which plays nothing, fixes no origin and no
+    /// playout delay runs. So this gate does not wait then. Before the first
+    /// seek it does: nobody has asked for a picture, and the resume shows
+    /// the opening one in its turn.
+    pub fn for_pictures() -> Self {
+        Self {
+            pictures: true,
             ..Self::default()
         }
     }
@@ -789,6 +826,64 @@ impl AnchorGate {
         self.generation = generation;
         self.waited = Duration::ZERO;
         self.claimed = None;
+        self.shown_early = false;
+    }
+
+    /// Whether a flushing seek has abandoned the buffer this sink is
+    /// handling, which it began at flush epoch `entered_at`
+    /// ([`SyncHandle::flush_epoch`]). The sink then gives that buffer up. For
+    /// a wait that is this sink's own: [`settle`](Self::settle) asks for
+    /// itself.
+    ///
+    /// A seek dispatched since then has. While paused, so has one whose
+    /// flush has not arrived yet, even if it was dispatched before the
+    /// buffer was taken: the clock stands still, so a wait for it would keep
+    /// the sink from the flush until the resume.
+    ///
+    /// That flush may never come: the seek was refused, or it went to a
+    /// source this sink is not behind, or the way here is an RT bridge,
+    /// which carries no flush. The epoch does not say which, and it stays
+    /// ahead of this gate for the rest of the run. So a seek costs one
+    /// buffer while paused and no more. One is enough: with that buffer out
+    /// of its hands the sink is back in its task, which takes the flush
+    /// whenever it comes.
+    ///
+    /// While the clock runs, a seek from before the buffer was taken does not
+    /// count: the buffer's time comes, and the flush is behind it. That can
+    /// take a second when the seek lands far from where the buffer belongs.
+    pub fn superseded(&mut self, sync: &SyncHandle, entered_at: u64) -> bool {
+        let epoch = sync.flush_epoch();
+        if !sync.is_paused() {
+            return epoch > entered_at;
+        }
+        let abandoned =
+            epoch > entered_at || (epoch > self.generation && epoch > self.given_up_for);
+        if abandoned {
+            self.given_up_for = epoch;
+        }
+        abandoned
+    }
+
+    /// What a sink of pictures does while the pipeline is paused after a
+    /// seek (see [`for_pictures`](Self::for_pictures)), or `None` when that
+    /// is not where things stand.
+    fn while_paused(&mut self, sync: &SyncHandle) -> Option<Anchor> {
+        if !self.pictures
+            || self.generation == INITIAL_GENERATION
+            || !sync.is_paused()
+            || self.shown_early
+            || sync.is_anchored(self.generation)
+        {
+            return None;
+        }
+        if sync.playout_delay().is_zero() {
+            self.claimed = Some(self.generation);
+            return Some(Anchor::Yours);
+        }
+        // Not claimed: the next buffer, after the resume, holds the delay
+        // and fixes the origin, or waits for the master to.
+        self.shown_early = true;
+        Some(Anchor::Ready)
     }
 
     /// Decide what this sink should do about the current generation's origin.
@@ -802,12 +897,18 @@ impl AnchorGate {
     /// Comparing against the generation instead would look tidier and would
     /// be a trap — an element that declares seekability and then declines the
     /// seek leaves the epoch permanently ahead, and every buffer thereafter
-    /// would be dropped.
+    /// would be dropped. The exception is a gate of
+    /// [pictures](Self::for_pictures) while paused: a seek whose flush has
+    /// not come yet supersedes too, once for each seek
+    /// ([`superseded`](Self::superseded)).
     pub async fn settle(&mut self, sync: &SyncHandle, entered_at: u64) -> Anchor {
         // Already dealt with by this sink: the common path, and the reason it
         // costs an atomic load rather than the anchor's mutex per buffer.
         if self.claimed == Some(self.generation) {
             return Anchor::Ready;
+        }
+        if let Some(answer) = self.while_paused(sync) {
+            return answer;
         }
         // A seek is on its way that this gate has not opened the generation
         // of: the buffer is pre-seek data the flush has not shed yet, or the
@@ -842,6 +943,13 @@ impl AnchorGate {
                 return Anchor::Ready;
             }
             if sync.flush_epoch() > entered_at {
+                return Anchor::Superseded;
+            }
+            // A pause that lands during the wait stops the master too.
+            if let Some(answer) = self.while_paused(sync) {
+                return answer;
+            }
+            if self.pictures && self.superseded(sync, entered_at) {
                 return Anchor::Superseded;
             }
             if self.waited >= grace {
@@ -884,6 +992,12 @@ impl AnchorGate {
             // arrived later would start that much late.
             if !sync.is_master() && sync.is_anchored(self.generation) {
                 return Anchor::Ready;
+            }
+            // A pause that lands in the hold: a picture goes up now, and
+            // the next buffer holds the delay from its beginning.
+            if let Some(answer) = self.while_paused(sync) {
+                self.claimed = None;
+                return answer;
             }
             tokio::time::sleep(left.min(Duration::from_millis(10))).await;
             let now = tokio::time::Instant::now();
@@ -1163,6 +1277,180 @@ mod tests {
         );
         anchoring.await.unwrap();
         pausing.await.unwrap();
+    }
+
+    /// A handle on `base` as a sink that is not the clock master sees it.
+    fn slave_of(base: &Arc<SyncBase>) -> SyncHandle {
+        SyncHandle::new(Arc::clone(base), SyncRole::Slave)
+    }
+
+    /// While paused after a seek, a sink of pictures waits for nobody, with
+    /// a master in the graph or none, and whether the pause was there when
+    /// the picture came or landed in its wait (#950).
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_does_not_wait_for_the_master_while_paused() {
+        for master in [Some(0), None] {
+            for paused_after in [0, 50] {
+                let base = delayed(master, Duration::ZERO);
+                base.note_flush(16);
+                let pause = Arc::clone(&base);
+                let pausing = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(paused_after)).await;
+                    pause.set_paused(true);
+                });
+                if paused_after == 0 {
+                    pausing.await.unwrap();
+                }
+                let sync = SyncHandle::new(Arc::clone(&base), base.role_for(1));
+                let mut gate = AnchorGate::for_pictures();
+                gate.open(16);
+                let started = tokio::time::Instant::now();
+                assert_eq!(gate.settle(&sync, 16).await, Anchor::Yours);
+                assert!(started.elapsed() <= Duration::from_millis(60));
+            }
+        }
+    }
+
+    /// The origin a picture fixed while paused is the master's to replace,
+    /// once, when the sound starts.
+    #[tokio::test(start_paused = true)]
+    async fn the_master_replaces_the_origin_of_a_picture_shown_while_paused() {
+        let base = delayed(Some(0), Duration::ZERO);
+        base.note_flush(16);
+        base.set_paused(true);
+        let slave = slave_of(&base);
+        let mut pictures = AnchorGate::for_pictures();
+        pictures.open(16);
+        assert_eq!(pictures.settle(&slave, 16).await, Anchor::Yours);
+        assert!(slave.anchor(16, t(5), ClockTime::ZERO));
+
+        base.set_paused(false);
+        let master = SyncHandle::new(Arc::clone(&base), SyncRole::Master);
+        let mut sound = AnchorGate::default();
+        sound.open(16);
+        assert_eq!(sound.settle(&master, 16).await, Anchor::Yours);
+        assert!(master.anchor(16, t(6), ClockTime::ZERO));
+        assert_eq!(base.running_time(t(7)), t(1));
+        assert!(!slave.anchor(16, t(9), ClockTime::ZERO));
+        assert_eq!(pictures.settle(&slave, 16).await, Anchor::Ready);
+    }
+
+    /// With a playout delay the picture goes up, and the delay is still to
+    /// be held by the buffer that starts playback, also when the pause
+    /// landed in the hold.
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_shown_while_paused_leaves_the_playout_delay_to_be_held() {
+        let delay = Duration::from_millis(500);
+        for paused_after in [0, 50] {
+            let base = delayed(None, delay);
+            base.note_flush(16);
+            let pause = Arc::clone(&base);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(paused_after)).await;
+                pause.set_paused(true);
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let sync = SyncHandle::new(Arc::clone(&base), base.role_for(0));
+            let mut gate = AnchorGate::for_pictures();
+            gate.open(16);
+            let settled = tokio::time::timeout(delay, gate.settle(&sync, 16)).await;
+            assert_eq!(settled.expect("shown while paused"), Anchor::Ready);
+            assert!(!base.is_anchored(16));
+
+            base.set_paused(false);
+            let started = tokio::time::Instant::now();
+            assert_eq!(gate.settle(&sync, 16).await, Anchor::Yours);
+            assert_eq!(started.elapsed(), delay);
+        }
+    }
+
+    /// One picture goes up while paused, whatever pauses follow in the hold:
+    /// the one behind it waits, or it would be shown against the origin of
+    /// the place before and dropped as late.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_pause_in_the_playout_delay_shows_nothing_more() {
+        let delay = Duration::from_millis(500);
+        for master in [None, Some(0)] {
+            let base = delayed(master, delay);
+            base.note_flush(16);
+            base.set_paused(true);
+            let sync = SyncHandle::new(Arc::clone(&base), base.role_for(1));
+            let mut gate = AnchorGate::for_pictures();
+            gate.open(16);
+            assert_eq!(gate.settle(&sync, 16).await, Anchor::Ready);
+
+            base.set_paused(false);
+            let pause = Arc::clone(&base);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                pause.set_paused(true);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                pause.set_paused(false);
+            });
+            let started = tokio::time::Instant::now();
+            assert_eq!(gate.settle(&sync, 16).await, Anchor::Yours);
+            assert!(started.elapsed() > Duration::from_secs(60), "{master:?}");
+        }
+    }
+
+    /// Two that do wait while paused: a gate of a sink that shows nothing,
+    /// and one of pictures before any seek asked for one.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_without_a_seek_or_a_picture_is_waited_out() {
+        for (mut gate, generation) in [
+            (AnchorGate::default(), 16),
+            (AnchorGate::for_pictures(), INITIAL_GENERATION),
+        ] {
+            let base = delayed(Some(0), Duration::ZERO);
+            base.note_flush(generation);
+            base.set_paused(true);
+            gate.open(generation);
+            let sync = slave_of(&base);
+            let wait = tokio::time::timeout(t(60).into(), gate.settle(&sync, generation));
+            assert!(wait.await.is_err(), "{gate:?}");
+        }
+    }
+
+    /// Which seeks abandon a buffer already in hand.
+    #[test]
+    fn a_seek_supersedes_a_wait_it_came_after_or_any_wait_while_paused() {
+        let base = delayed(None, Duration::ZERO);
+        let sync = slave_of(&base);
+        let mut gate = AnchorGate::for_pictures();
+        assert!(!gate.superseded(&sync, 0));
+        base.note_flush(16);
+        assert!(gate.superseded(&sync, 0), "dispatched since");
+        assert!(!gate.superseded(&sync, 16), "the clock runs");
+        base.set_paused(true);
+        let mut opened = AnchorGate::for_pictures();
+        opened.open(16);
+        assert!(!opened.superseded(&sync, 16), "its flush has come");
+        assert!(gate.superseded(&sync, 16), "its flush is still to come");
+    }
+
+    /// A seek whose flush never comes, refused or gone another way, costs
+    /// one buffer. The epoch stays ahead of the gate for good, and every
+    /// later pause used to cost one more.
+    #[test]
+    fn a_seek_that_brings_no_flush_costs_one_buffer() {
+        let base = delayed(None, Duration::ZERO);
+        let sync = slave_of(&base);
+        let mut gate = AnchorGate::for_pictures();
+        base.note_flush(16);
+        let mut given_up = 0;
+        for _pause in 0..3 {
+            base.set_paused(true);
+            given_up += usize::from(gate.superseded(&sync, 16));
+            base.set_paused(false);
+            given_up += usize::from(gate.superseded(&sync, 16));
+        }
+        assert_eq!(given_up, 1);
+
+        // Dispatched while paused, with a buffer in hand: the same one.
+        base.set_paused(true);
+        base.note_flush(32);
+        assert!(gate.superseded(&sync, 16));
+        assert!(!gate.superseded(&sync, 32));
     }
 
     #[test]

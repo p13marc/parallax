@@ -41,6 +41,9 @@ commit messages and the Forgejo releases.
 - **Player**: `0` to `9` go to 0 % to 90 % of the film (#940).
 - **Player**: Enter answers the resume prompt with Resume; Space still starts
   again, and the two tiles name their keys (#940).
+- `AnchorGate::for_pictures()` and `AnchorGate::superseded()`, for a sink that
+  shows pictures: with them its waits do not hold back the picture of a seek
+  that lands while paused (#950).
 
 ### Changed
 
@@ -77,6 +80,9 @@ commit messages and the Forgejo releases.
   viewing history therefore stays on disk, in
   `$XDG_STATE_HOME/parallax-player/recent`; the start page still lists five
   (#938).
+- After a flushing seek that lands while paused, the end of the stream waits
+  for the resume, and a sink of raw video is given one buffer between
+  `Event::Pause` and `Event::Resume`: the seek's picture (#950).
 
 ### Fixed
 
@@ -217,6 +223,41 @@ commit messages and the Forgejo releases.
   dismisses the resume prompt and forgets the place on offer (#940).
 - **Player**: ☰ → Show in Files is grey while a stream plays, where it did
   nothing (#940).
+- A flushing seek that lands while paused shows one picture in each video
+  sink: the one asked for if it is `ACCURATE`, else the first at the new
+  place. The clock stands still, no sound is played and the resume loses
+  none. Until now the picture came only with the resume, and behind an
+  `AppVideoSink` whose mailbox was full the seek itself did not land (#950).
+- A seek back in the last pictures of a film whose sound still plays brings
+  the pictures back, and shows one if it is paused. The sink of the pictures
+  had ended with them, and the film went on without. It now ends with the last
+  sink of its graph, so it can hear a flush after `Event::Eos`:
+  `FrameMailbox::end_reason()` is `None` again after such a seek, and
+  `parallax_iced::frames` goes on for as long as it is subscribed to (#950).
+- `AlsaSink` through PipeWire: a flush of a device that holds nothing leaves
+  the clock where it is. It went back by the latency PipeWire reports, about
+  20 ms each time, so after a held step key the picture ran without a clock
+  for the first half second, and after any seek it was 20 ms late (#951).
+- A seek to exactly a keyframe of a Matroska file lands on it and not on the
+  next one: in the player, Home skipped up to ten seconds of a film (#950).
+- An MP4 file with an empty track, as a recording without sound has, can be
+  sought in and looped; the seek was refused and the pictures jumped all the
+  same. A loop with nothing to play ends instead of overflowing the stack
+  (#950).
+- An MP4 file played through a full output arena loses no sample: the reader
+  took the shortage for the end of the track, whose sound or picture then
+  stopped (#950).
+- A sink that fails, or asks to quit, over the picture it is given while
+  paused hears `Event::Resume` before its goodbye (#950).
+- **Player**: `,` and `.` after a live stream has ended say that it cannot be
+  stepped through; they opened it again (#950).
+- **Player**: stepping (`.` and `,`), a digit, an arrow and the seek bar show
+  where they went while paused, and a held step key shows the pictures on the
+  way. `,` no longer sticks on a picture whose timestamp the file rounded, as
+  Matroska does at 23.976 frames a second. A change of track while paused no
+  longer plays a moment without sound to find its picture (#950).
+- **Player**: the statistics panel no longer says that the pictures are over
+  once a seek has brought them back (#950).
 
 ### Removed
 

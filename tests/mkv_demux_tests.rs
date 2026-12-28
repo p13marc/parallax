@@ -505,6 +505,21 @@ mod cue_seek {
         assert!(delta < 9_000, "seek re-read {delta} bytes — a rescan");
     }
 
+    /// "At or after" is at, when a keyframe is there: Home went to the second
+    /// keyframe of a film.
+    #[test]
+    fn a_forward_seek_to_a_keyframe_lands_on_it() {
+        for at in [0, 1500] {
+            let (mut demux, _) = counting(H264_AAC_MKV);
+            let mut yields = 0;
+            next_buffer(&mut demux, &mut yields).expect("head frame");
+            seek_to(&mut demux, at);
+            let landing = std::iter::from_fn(|| next_buffer(&mut demux, &mut yields))
+                .find(|(pad, ..)| *pad == 0);
+            assert_eq!(landing, Some((0, at, true)));
+        }
+    }
+
     /// (B) SimpleBlock fixtures: same landing contract on both WebM codecs
     /// (keyframes verified at 0 and 500 ms).
     #[test]
