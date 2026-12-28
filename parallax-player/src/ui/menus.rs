@@ -319,7 +319,11 @@ fn main_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message> {
                 rows,
                 "Show in Files",
                 "",
-                playing.then_some(Message::ShowInFiles)
+                // An address is in no folder.
+                player
+                    .source()
+                    .is_some_and(|source| source.location.path().is_some())
+                    .then_some(Message::ShowInFiles)
             ),
             separator(),
             item(rows, "Accounts…", "", Some(Message::ToggleAccounts)),

@@ -1,7 +1,7 @@
 //! What an empty window shows.
 //!
-//! Not a slogan: the two things a player with nothing open can offer are a
-//! way in and the files it opened last time.
+//! Not a slogan: the two things a player with nothing open can offer are the
+//! ways in and the files it opened last time.
 
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Font, Length, font};
@@ -20,7 +20,7 @@ const BOLD: Font = Font {
 /// a list long enough to scroll is a file manager.
 const SHOWN: usize = 5;
 
-/// The start page: an icon, a line, the Open button, and the recent files.
+/// The start page: an icon, a line, the Open buttons, and the recent files.
 pub fn welcome(player: &Player) -> Element<'_, Message> {
     // Drops arrive on both backends: winit's on X11, `dnd.rs` on Wayland.
     let hint = "Drag and drop videos here";
@@ -31,10 +31,17 @@ pub fn welcome(player: &Player) -> Element<'_, Message> {
         text("Watch Videos").size(30).font(BOLD),
         text(hint).size(15).color(style::white(0.7)),
         Space::new().height(Length::Fixed(10.0)),
-        button(text("Open…").size(15))
-            .on_press(Message::OpenDialog)
-            .padding([10, 32])
-            .style(style::pill),
+        row![
+            button(text("Open…").size(15))
+                .on_press(Message::OpenDialog)
+                .padding([10, 32])
+                .style(style::pill),
+            button(text("Open Location…").size(15))
+                .on_press(Message::OpenLocation)
+                .padding([10, 20])
+                .style(style::flat),
+        ]
+        .spacing(10),
     ]
     .spacing(8)
     .align_x(Alignment::Center);

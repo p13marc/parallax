@@ -15,8 +15,10 @@ use crate::location::Location;
 
 use parallax::clock::ClockTime;
 
-/// How many are remembered. A list long enough to scroll is a file manager.
-const LIMIT: usize = 10;
+/// How many are remembered, each with where it was left. Far more than the
+/// start page lists: this is the only place a position is kept, and every
+/// channel and video opened takes one of them.
+const LIMIT: usize = 200;
 
 /// Less than this far in, a file was only started: asking whether to resume
 /// would cost the user more than the ten seconds it saves.
@@ -348,9 +350,10 @@ mod tests {
     /// there: reading the list, adding to it and writing it back is one step.
     #[test]
     fn windows_remembering_at_once_lose_nothing() {
+        const WINDOWS: usize = 10;
         let state = tempfile::tempdir().unwrap();
         std::thread::scope(|scope| {
-            for window in 0..LIMIT {
+            for window in 0..WINDOWS {
                 let dir = state.path();
                 scope.spawn(move || {
                     keep_state_in(dir);
@@ -363,8 +366,22 @@ mod tests {
         keep_state_in(state.path());
         let mut kept: Vec<String> = load().iter().map(|e| e.location.to_string()).collect();
         kept.sort();
-        let all: Vec<String> = (0..LIMIT).map(|n| format!("/films/{n}.mkv")).collect();
+        let all: Vec<String> = (0..WINDOWS).map(|n| format!("/films/{n}.mkv")).collect();
         assert_eq!(kept, all);
+    }
+
+    /// The list is the only place a position is kept: channels and videos
+    /// opened since must not push a half-watched film out of it (#938).
+    #[test]
+    fn a_position_outlives_a_week_of_other_videos() {
+        let state = tempfile::tempdir().unwrap();
+        keep_state_in(state.path());
+        let film = Location::from("/films/long.mkv");
+        set_position(&film, Some(754_321));
+        for n in 0..50 {
+            remember(&Location::File(format!("/clips/{n}.mp4").into()), None);
+        }
+        assert_eq!(position_of(&load(), &film), Some(754_321));
     }
 
     #[test]

@@ -40,6 +40,12 @@ pub fn foreign_scheme(text: &str) -> Option<&str> {
     (well_formed && !is_address(text) && !scheme.eq_ignore_ascii_case("file")).then_some(scheme)
 }
 
+/// `path` made absolute against this process's working directory, links and
+/// `..` left as they are. As it is when there is no such directory.
+pub fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Where the desktop has mounted `uri`, if it has.
 ///
 /// GVfs gives every location it mounts a path under its FUSE directory, and
@@ -132,6 +138,15 @@ impl Location {
             });
         }
         crate::dialog::path_of(uri).map(Self::File)
+    }
+
+    /// This, by a path that names it from any working directory. An address
+    /// already does.
+    pub fn absolute(self) -> Self {
+        match self {
+            Self::File(path) => Self::File(absolute(&path)),
+            address => address,
+        }
     }
 
     /// The file, if it is one.
@@ -459,6 +474,23 @@ mod tests {
             Location::parse("twitch.tv/directory"),
             file("twitch.tv/directory")
         );
+    }
+
+    /// What is remembered must name the same thing from another working
+    /// directory (#938).
+    #[test]
+    fn a_location_made_absolute_is_the_same_place() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            Location::from("film.mkv").absolute(),
+            Location::File(here.join("film.mkv"))
+        );
+        for same in [
+            Location::from("/films/film.mkv"),
+            Location::Url("https://www.twitch.tv/somebody".into()),
+        ] {
+            assert_eq!(same.clone().absolute(), same);
+        }
     }
 
     /// A file that is really there wins over looking like a channel.

@@ -545,11 +545,13 @@ pub fn stats(player: &Player) -> Element<'_, Message> {
 /// Asked while the pipeline is held paused at its very start, so nothing has
 /// been heard yet whichever way the answer goes.
 pub fn resume(player: &Player, at_ns: u64) -> Element<'_, Message> {
-    let tile = |handle, label: String, message| {
+    let tile = |handle, label: String, key, message| {
         button(
             column![
                 style::icon(handle, 40.0, iced::Color::WHITE),
                 text(label).size(14).center(),
+                // On a line of its own: beside the label it would wrap.
+                text(key).size(12).color(style::white(0.6)),
             ]
             .spacing(10)
             .align_x(Alignment::Center),
@@ -564,11 +566,13 @@ pub fn resume(player: &Player, at_ns: u64) -> Element<'_, Message> {
         tile(
             &icons::PLAY,
             format!("Resume from {at}"),
+            "Enter",
             Message::Resume(true)
         ),
         tile(
             &icons::RESTART,
             "Start Again".into(),
+            "Space",
             Message::Resume(false)
         ),
     ]
@@ -582,7 +586,7 @@ pub fn resume(player: &Player, at_ns: u64) -> Element<'_, Message> {
 /// Enter opens it and Escape puts the line away. While it is up the key map
 /// is off — it is made of letters, and an address is too.
 pub fn location(typed: &str) -> Element<'_, Message> {
-    let field = text_input("https://…/playlist.m3u8  ·  twitch.tv/channel", typed)
+    let field = text_input("https://…  ·  youtu.be/…  ·  twitch.tv/channel", typed)
         .id(super::LOCATION_INPUT)
         .on_input(Message::LocationEdited)
         .on_submit(Message::LocationSubmitted)

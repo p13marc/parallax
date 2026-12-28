@@ -181,6 +181,15 @@ pub(super) struct Args {
 }
 
 impl Args {
+    /// What to open, in order. `--sub` last: it goes through the same routing
+    /// as a dropped `.srt`, and attaches to the first film. By whole paths:
+    /// what is opened is remembered, and the next run may start elsewhere.
+    pub(super) fn to_open(&self) -> Vec<Location> {
+        let sidecar = self.sidecar.clone().map(Location::File);
+        let given = self.files.iter().cloned().chain(sidecar);
+        given.map(Location::absolute).collect()
+    }
+
     pub(super) fn options(&self) -> Options {
         Options {
             hwdec: self.hwdec,

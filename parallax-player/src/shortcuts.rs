@@ -2,6 +2,48 @@
 
 use super::*;
 
+/// What a key event the interface did not take means, given whether an
+/// address is being typed and whether a menu has the keyboard.
+pub(super) fn key_pressed(event: keyboard::Event, typing: bool, in_menu: bool) -> Option<Message> {
+    let keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if typing {
+        return shortcut_while_typing(&key);
+    }
+    let key = typed(key, modified_key, modifiers);
+    if in_menu {
+        shortcut_in_menu(&key, modifiers)
+    } else {
+        shortcut_with(&key, modifiers)
+    }
+}
+
+/// The key as the key map names it: by the character it types.
+///
+/// Iced's `key` is what the key types with nothing held, and `?` needs
+/// Shift on most keyboards, `.` and the digits on a French one, and a
+/// numpad's digits NumLock (#940). Letters are matched in lower case, so
+/// Shift and Caps Lock do not take them away, nor the space bar, which types
+/// a no-break space with Shift on some keyboards. With Ctrl, Alt or the logo
+/// key held it is a chord, which is named by the key itself.
+fn typed(key: Key, modified: Key, modifiers: Modifiers) -> Key {
+    let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+    if chord || key == Key::Named(Named::Space) {
+        return key;
+    }
+    match modified {
+        Key::Character(c) => Key::Character(c.to_lowercase().into()),
+        _ => key,
+    }
+}
+
 /// The key map. Deliberately the one the old player had, plus the diagnostics
 /// panel — muscle memory is a feature.
 pub(super) fn shortcut(key: &Key) -> Option<Message> {
@@ -15,6 +57,8 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
         // what every other application does with it; `f` is the toggle. What
         // it does from a window is decided in `update`, where the state is.
         Key::Named(Named::Escape) => Some(Message::Escape),
+        // Yes to the resume prompt, to which Space is no; nothing without one.
+        Key::Named(Named::Enter) => Some(Message::Resume(true)),
         Key::Character(c) => match c.as_str() {
             "q" => Some(Message::Quit),
             "f" => Some(Message::ToggleFullscreen),
@@ -40,6 +84,11 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
             "j" => Some(Message::CycleTrack(engine::TrackKind::Subtitle)),
             "?" => Some(Message::ToggleShortcuts),
             " " => Some(Message::TogglePause),
+            // Tenths of the film, as on YouTube.
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                let tenths: f32 = c.parse().ok()?;
+                Some(Message::SeekTo(tenths / 10.0))
+            }
             _ => None,
         },
         Key::Named(Named::F1) => Some(Message::ToggleShortcuts),
@@ -65,7 +114,8 @@ pub(super) fn shortcut(key: &Key) -> Option<Message> {
 
 /// The key map, with the bindings that need a modifier: Shift+F10 (the
 /// desktop's "open the context menu") opens ⚙, Shift+←/→ seek finely,
-/// Ctrl+L opens an address, Ctrl+N another window, and Ctrl+Q quits.
+/// Ctrl+L opens an address, Ctrl+V what is on the clipboard, Ctrl+N another
+/// window, and Ctrl+Q quits.
 pub(super) fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> {
     match key {
         // Each chord exactly: Ctrl+Shift+← is not Shift+←.
@@ -80,6 +130,9 @@ pub(super) fn shortcut_with(key: &Key, modifiers: Modifiers) -> Option<Message> 
         }
         Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "l" => {
             Some(Message::OpenLocation)
+        }
+        Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "v" => {
+            Some(Message::Paste)
         }
         Key::Character(c) if modifiers == Modifiers::CTRL && c.as_str() == "n" => {
             Some(Message::NewWindow)
@@ -191,6 +244,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
         "Playback",
         &[
             (&[Hotkey::Named(Named::Space)], "Play / pause"),
+            (&[Hotkey::Named(Named::Enter)], "Resume, when asked"),
             (
                 &[
                     Hotkey::Named(Named::ArrowLeft),
@@ -208,6 +262,10 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
             (
                 &[Hotkey::Named(Named::Home), Hotkey::Named(Named::End)],
                 "Start / end",
+            ),
+            (
+                &[Hotkey::Char("0"), Hotkey::Char("9")],
+                "0 to 9: 0 % … 90 % of the film",
             ),
             (
                 &[Hotkey::Named(Named::PageDown), Hotkey::Named(Named::PageUp)],
@@ -276,6 +334,7 @@ pub const SHORTCUTS: &[ShortcutGroup] = &[
         &[
             (&[Hotkey::Char("o")], "Open…"),
             (&[Hotkey::Ctrl("l")], "Open Location…"),
+            (&[Hotkey::Ctrl("v")], "Open what is on the clipboard"),
             (&[Hotkey::Ctrl("n")], "New Window"),
             (&[Hotkey::Char("c")], "Take snapshot"),
             (&[Hotkey::Char("d")], "Write the pipeline graph"),

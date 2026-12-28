@@ -106,6 +106,10 @@ const WINDOW_SIZE: Size = Size::new(1280.0, 720.0);
 /// How long a key's readout stays on screen.
 const OSD_FOR: Duration = Duration::from_millis(1200);
 
+/// How long an open may take before the player says what it is doing: a local
+/// file is there sooner, and should not flash a readout.
+const OPENING_SAID_AFTER: Duration = Duration::from_millis(400);
+
 /// How long the settings must be still before they are written.
 const SETTINGS_SETTLE: Duration = Duration::from_secs(1);
 
@@ -213,7 +217,6 @@ fn notice_expired(level: Level, age: Duration) -> bool {
 #[derive(Debug, Clone)]
 struct Request {
     seq: u64,
-    index: usize,
     location: Location,
     /// For a network stream, the quality to ask for: the entry's own choice
     /// if it has one, else the command line's.
@@ -378,6 +381,23 @@ impl ProbeCell {
     fn take(&self) -> Option<Result<Probed, String>> {
         self.0.lock().ok()?.take()
     }
+}
+
+/// What the address line was given, if anything. A path by its whole name, as
+/// on the command line: what is opened is remembered.
+fn typed_location(text: &str) -> Option<Location> {
+    (!text.trim().is_empty()).then(|| Location::parse(text).absolute())
+}
+
+/// What Ctrl+V opens: the first line of the clipboard with something on it,
+/// when that is an address, or a file or folder that is there. Unlike a typed
+/// path, any other text is not an attempt to open something.
+fn pasted_location(text: &str) -> Option<Location> {
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    typed_location(line).filter(|location| match location {
+        Location::Url(_) => true,
+        Location::File(path) => path.is_file() || path.is_dir(),
+    })
 }
 
 /// List the folders among what was opened on a blocking thread, then go on
@@ -677,6 +697,11 @@ enum Message {
     NewWindow,
     /// "Open Location…": show (or put away) the line an address is typed in.
     OpenLocation,
+    /// Ctrl+V: read the clipboard, and open what is on it. The only thing
+    /// that reads it.
+    Paste,
+    /// What was on the clipboard, if it was text.
+    Pasted(Option<String>),
     /// The address being typed.
     LocationEdited(String),
     /// Enter, in the address line.
@@ -703,7 +728,7 @@ enum Message {
     ToChapter(usize),
     /// Step by a number of frames, pausing first.
     StepBy(i32),
-    /// Seek to a fraction of the duration — the scrubber.
+    /// Seek to a fraction of the duration — the scrubber, and `0` to `9`.
     SeekTo(f32),
     /// Set the volume in dB — the slider.
     VolumeTo(f32),
@@ -871,6 +896,13 @@ struct SeekState {
     in_flight: Option<(u64, u64)>,
     /// When it went out, for the supersede timeout.
     sent: Option<Instant>,
+    /// The mailbox's generation when it went out: a picture from the new
+    /// place carries a later one.
+    left_generation: u64,
+    /// Where the last seek reported done went. The report comes before
+    /// anything from there does, and until something has, `position()` is the
+    /// old place, then a count from zero.
+    landed: Option<u64>,
     /// Whether the pending seek must land on the frame asked for (#281).
     ///
     /// A scrub wants the nearest keyframe — it is faster and nobody can see
@@ -956,6 +988,9 @@ struct Player {
     /// kept so the last frame stays up, the transport shows Play, and Space
     /// or a seek rebuilds it at the target.
     ended: bool,
+    /// Where the run was when it failed, which ended it too (#939): Space
+    /// tries again from there. `None` for one with no place to go back to.
+    broke_at: Option<ClockTime>,
     /// The transient readout a key press leaves, and when (#317).
     osd: Option<(String, Instant)>,
     /// A stream that ran dry, paused until it has enough to go on.
@@ -1067,6 +1102,8 @@ struct Player {
     view: parallax::video::fit::ViewAdjust,
     view_of: Option<Location>,
     status: String,
+    /// When the open that is on its way was asked for.
+    opening_since: Instant,
     /// What the pipeline has said lately, newest last.
     notices: VecDeque<Notice>,
     /// What it has said about itself.
@@ -1121,6 +1158,7 @@ impl Player {
             audio_devices: Vec::new(),
             resume_at: None,
             ended: false,
+            broke_at: None,
             osd: None,
             rebuffer: rebuffer::Rebuffer::default(),
             buffering: None,
@@ -1171,6 +1209,7 @@ impl Player {
             view: Default::default(),
             view_of: None,
             status: "no file open".into(),
+            opening_since: Instant::now(),
             notices: VecDeque::new(),
             diagnostics: Diagnostics::default(),
             previews: thumbnail::Previews::default(),
@@ -1180,10 +1219,7 @@ impl Player {
             track_serial: 0,
             seeks_landed: (0, 0),
         };
-        // `--sub` goes through the same routing as a dropped `.srt`: it
-        // attaches to the first film on the command line.
-        let mut files = args.files;
-        files.extend(args.sidecar.map(Location::File));
+        let files = args.to_open();
         let task = if files.is_empty() {
             Task::none()
         } else {
@@ -1200,15 +1236,25 @@ impl Player {
         }
     }
 
-    /// The readout on screen now, if one is.
-    /// The readout: a key press's while it is fresh, else a wait for the
-    /// stream's.
+    /// The readout on screen now, if one is: a key press's while it is
+    /// fresh, else a wait for the stream, or for what is being opened.
     pub fn osd_label(&self) -> Option<&str> {
         self.osd
             .as_ref()
             .filter(|(_, at)| self.now.saturating_duration_since(*at) < OSD_FOR)
             .map(|(label, _)| label.as_str())
             .or(self.buffering.as_deref())
+            .or_else(|| self.opening())
+    }
+
+    /// What is being opened, once it has taken long enough to wonder about.
+    fn opening(&self) -> Option<&str> {
+        let under_way = matches!(
+            self.stage,
+            Stage::Probing(_) | Stage::TearingDown { next: Some(_) }
+        );
+        let waited = self.now.saturating_duration_since(self.opening_since);
+        (under_way && waited >= OPENING_SAID_AFTER).then_some(self.status.as_str())
     }
 
     fn flash(&mut self, label: impl Into<String>) {
@@ -1822,16 +1868,20 @@ impl Player {
 
     fn handle(&mut self, message: Message) -> Task<Message> {
         // Anything that moves the transport answers the resume prompt as
-        // "no, thanks": the user has started using the file.
+        // "no, thanks": the user has started using the file. The end and a
+        // part of the film are nowhere to go in a file of unknown length:
+        // refused below, they answer nothing, or the place would be lost.
         if self.resume_offer.is_some()
-            && matches!(
-                message,
+            && match message {
                 Message::SeekBy(_)
-                    | Message::SeekFine(_)
-                    | Message::JumpTo(_)
-                    | Message::SeekTo(_)
-                    | Message::StepBy(_)
-            )
+                | Message::SeekFine(_)
+                | Message::JumpTo(Edge::Start)
+                | Message::StepBy(_) => true,
+                Message::JumpTo(Edge::End) | Message::SeekTo(_) => {
+                    self.duration().to_option().is_some()
+                }
+                _ => false,
+            }
         {
             self.resume_offer = None;
         }
@@ -2059,7 +2109,7 @@ impl Player {
             Message::LoopMark => {
                 self.activity();
                 self.loop_mark();
-                Task::none()
+                self.restart_if_ended(true)
             }
             Message::CycleRepeat => {
                 self.activity();
@@ -2119,6 +2169,22 @@ impl Player {
                     None => Task::none(),
                 }
             }
+            Message::Paste => {
+                self.activity();
+                self.menu = None;
+                iced::clipboard::read().map(Message::Pasted)
+            }
+            Message::Pasted(text) => match text.as_deref().and_then(pasted_location) {
+                Some(location) => self.handle(Message::Open(vec![location])),
+                // Without quoting it: a clipboard may hold a password.
+                None => {
+                    self.note(
+                        Level::Info,
+                        "The clipboard holds no address or file to open",
+                    );
+                    Task::none()
+                }
+            },
             Message::LocationEdited(text) => {
                 if self.location_input.is_some() {
                     self.location_input = Some(text);
@@ -2129,10 +2195,10 @@ impl Player {
                 let Some(text) = self.location_input.take() else {
                     return Task::none();
                 };
-                if text.trim().is_empty() {
-                    return Task::none();
+                match typed_location(&text) {
+                    Some(location) => self.handle(Message::Open(vec![location])),
+                    None => Task::none(),
                 }
-                self.handle(Message::Open(vec![Location::parse(&text)]))
             }
             Message::EditLanguages => {
                 self.activity();
@@ -2311,7 +2377,8 @@ impl Player {
                     return self.handle(Message::Resume(false));
                 }
                 if self.ended {
-                    return self.restart_at(0, true);
+                    let at = self.broke_at.map_or(0, |at| at.nanos());
+                    return self.restart_at(at, true);
                 }
                 if let Some(engine) = &self.engine {
                     if self.paused {
@@ -2445,10 +2512,17 @@ impl Player {
             }
             Message::SeekTo(fraction) => {
                 self.activity();
-                if let Some(total) = self.duration().to_option() {
-                    let target = (fraction.clamp(0.0, 1.0) as f64 * total.nanos() as f64) as u64;
-                    self.aim(target);
+                // Said for the digits: the bar is not there to drag on a
+                // live stream, nor without a length.
+                if self.engine.is_none() || self.refuse_live("there is no part of it to go to") {
+                    return Task::none();
                 }
+                let Some(total) = self.duration().to_option() else {
+                    self.note(Level::Warning, "this file does not state its length");
+                    return Task::none();
+                };
+                let target = (fraction.clamp(0.0, 1.0) as f64 * total.nanos() as f64) as u64;
+                self.aim(target);
                 self.restart_if_ended(true)
             }
             Message::VolumeTo(db) => {
@@ -2491,13 +2565,7 @@ impl Player {
             }
             Message::CycleSpeed => {
                 self.activity();
-                let next = SPEEDS
-                    .iter()
-                    .copied()
-                    .find(|s| *s > self.speed + 1e-6)
-                    .unwrap_or(SPEEDS[0]);
-                self.set_speed(next);
-                self.flash(format!("Speed {}", ui::speed_label(next)));
+                self.set_speed(seeking::next_speed(self.speed));
                 Task::none()
             }
             Message::SpeedTo(rate) => {
@@ -2831,6 +2899,10 @@ impl Player {
                 let Some(at) = self.resume_offer.take() else {
                     return Task::none();
                 };
+                // The run failed while the question was up.
+                if self.ended {
+                    return self.restart_at(if from_there { at } else { 0 }, true);
+                }
                 if from_there {
                     // Seek while still held, and play once it lands: resuming
                     // first would play the opening of the file for as long as
@@ -3014,18 +3086,7 @@ impl Player {
                         Some(Menu::Options(_) | Menu::Main | Menu::Window)
                     ),
                 ))
-                .filter_map(|((typing, in_menu), event)| match event {
-                    keyboard::Event::KeyPressed { key, .. } if typing => {
-                        shortcut_while_typing(&key)
-                    }
-                    keyboard::Event::KeyPressed { key, modifiers, .. } if in_menu => {
-                        shortcut_in_menu(&key, modifiers)
-                    }
-                    keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                        shortcut_with(&key, modifiers)
-                    }
-                    _ => None,
-                }),
+                .filter_map(|((typing, in_menu), event)| key_pressed(event, typing, in_menu)),
             // The window manager's close (Alt+F4, the dock) goes through the
             // same exit as `q`, so the position is saved on the way out and
             // `dnd::shutdown` runs (#417).

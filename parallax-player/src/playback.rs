@@ -26,6 +26,9 @@ impl Player {
     /// Play the entry at `index` because the user chose it — which is when
     /// the resume prompt may ask.
     pub(super) fn open(&mut self, index: usize) -> Task<Message> {
+        // A rebuild that has not landed yet had a place to come back to:
+        // its own film's, not this one's.
+        self.resume_at = None;
         self.play_with(index, true)
     }
 
@@ -62,7 +65,6 @@ impl Player {
         let audio = entry.and_then(|entry| entry.audio.clone());
         let request = Request {
             seq: self.seq,
-            index,
             location,
             quality,
             low_latency: self.stream.low_latency,
@@ -75,6 +77,7 @@ impl Player {
             offer,
         };
         self.status = format!("opening {}…", request.location.label());
+        self.opening_since = Instant::now();
         self.reset_transport();
 
         match self.stage.open() {
@@ -151,13 +154,20 @@ impl Player {
         };
         self.stage = Stage::Idle;
         debug_assert!(self.engine.is_none(), "building over a live engine");
+        // Where the entry is *now*: others may have left the list while the
+        // probe was out. Only `play_with` selects, and removing the current
+        // entry drops the probe, so the current one is the one asked for.
+        let index = self
+            .playlist
+            .current()
+            .filter(|&index| self.playlist.entries()[index].location == request.location);
 
         let probed = match result {
             Ok(p) => p,
             Err(e) => {
                 self.note(Level::Error, format!("{}: {e}", request.location.label()));
                 self.status = "no file open".into();
-                return self.skip_failed(request.index);
+                return self.skip_failed(index);
             }
         };
 
@@ -166,13 +176,8 @@ impl Player {
         self.options.looping = self.playlist.loops_current();
         match Engine::build(probed, &self.options) {
             Ok(mut engine) => {
-                // By index, and only if the entry is still the one asked
-                // for: the list can change while a probe is out.
-                if let Some(entry) = self
-                    .playlist
-                    .entry_mut(request.index)
-                    .filter(|entry| entry.location == request.location)
-                {
+                if let Some(entry) = index.and_then(|index| self.playlist.entry_mut(index)) {
+                    entry.failed = false;
                     entry.settle_about(&mut engine.source);
                 }
                 self.status = engine.source.summary();
@@ -205,7 +210,7 @@ impl Player {
                 // Subtitle files beside the film are offered in the menu, not
                 // shown: the film may well carry its own (#316).
                 let mut load = Task::none();
-                if let Some(entry) = self.playlist.entry_mut(request.index) {
+                if let Some(entry) = index.and_then(|index| self.playlist.entry_mut(index)) {
                     if let Some(path) = request.location.path() {
                         entry.offer(sidecar::detect(path));
                     }
@@ -215,6 +220,7 @@ impl Player {
                 }
                 // A start at or past the end is no place to start.
                 let duration = self.duration();
+                let rebuilt = self.resume_at.is_some();
                 let named_start = request.location.start_at().filter(|start| {
                     self.engine.as_ref().is_some_and(|e| !e.is_live())
                         && duration
@@ -245,17 +251,21 @@ impl Player {
                 // pipeline played at 1x, because nothing re-applied it.
                 if self.speed != 1.0 {
                     let rate = self.speed;
+                    let readout = self.osd.clone();
                     self.set_speed(rate);
+                    // Said when a film opens, which is silent then. The same
+                    // film rebuilt was already, and what is on screen is what
+                    // the key that asked for it did.
+                    if rebuilt {
+                        self.osd = readout;
+                    }
                 }
                 load
             }
             Err(e) => {
                 self.note(Level::Error, format!("{e:#}"));
                 self.status = "no file open".into();
-                // Whatever it was resuming to belongs to a pipeline that
-                // never started; the next file starts at its own beginning.
-                self.resume_at = None;
-                self.skip_failed(request.index)
+                self.skip_failed(index)
             }
         }
     }
@@ -266,8 +276,13 @@ impl Player {
     /// The counter that stops the skipping is reset when a file actually
     /// presents a frame, not when it builds — otherwise a directory of files
     /// that open and die 200 ms later would be walked forever.
-    fn skip_failed(&mut self, index: usize) -> Task<Message> {
-        self.playlist.mark_failed(index);
+    fn skip_failed(&mut self, index: Option<usize>) -> Task<Message> {
+        // A rebuild was to come back to this film's place; the next one
+        // starts at its own beginning.
+        self.resume_at = None;
+        if let Some(index) = index {
+            self.playlist.mark_failed(index);
+        }
         self.failures += 1;
         if give_up(self.failures, self.playlist.len()) {
             self.note(
@@ -279,7 +294,8 @@ impl Player {
         if self.playlist.len() <= 1 {
             return Task::none();
         }
-        match self.playlist.advance() {
+        // Not `advance`: under "repeat one" that is this same file again.
+        match self.playlist.next() {
             Some(next) => self.play(next),
             None => Task::none(),
         }
@@ -312,6 +328,45 @@ impl Player {
         self.ended = true;
         self.paused = true;
         Task::none()
+    }
+
+    /// The run failed: an error is its one last word, and no `Eos` follows
+    /// (#939).
+    ///
+    /// The list is not advanced. The error stays up to be read, with the
+    /// transport showing Play, and Space tries again from the same place.
+    pub(super) fn run_failed(&mut self) {
+        let seekable = self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| !engine.is_live() && engine.handle().seekable());
+        // Where it was headed, if it was on its way: the position is still
+        // the one it was leaving. The same for a seek that was taken and
+        // then found nothing to play: an address that expired answers so.
+        // Once a picture from there was shown, the position is right again.
+        // Without pictures nothing tells the two apart: the later one.
+        let shown = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.mailbox.last_presented())
+            .map(|paced| paced.generation > self.seek.left_generation);
+        let landed = self.seek.landed.map(ClockTime::from_nanos);
+        self.broke_at = match self.seek.target() {
+            _ if !seekable => None,
+            Some(target) => Some(ClockTime::from_nanos(target)),
+            None => match (shown, landed) {
+                (Some(false), Some(landed)) => Some(landed),
+                (Some(true), Some(_)) | (_, None) => self.position.to_option(),
+                (None, Some(_)) => self.position.to_option().max(landed),
+            },
+        };
+        self.position = self.broke_at.unwrap_or(self.position);
+        // What was waiting for that seek would set a dead pipeline going.
+        self.seek = SeekState::default();
+        self.resume_after = None;
+        self.repause_from = None;
+        self.ended = true;
+        self.paused = true;
     }
 
     /// One machine-readable line, for `scripts/decode_matrix.py` and #270.
@@ -425,8 +480,11 @@ impl Player {
 
     fn reset_transport(&mut self) {
         self.position = ClockTime::ZERO;
+        // With no engine nothing looks for the next ones (`poll`).
+        self.cues.clear();
         self.paused = false;
         self.ended = false;
+        self.broke_at = None;
         self.repause_from = None;
         self.hushed = false;
         self.seek = SeekState::default();
@@ -454,7 +512,8 @@ impl Player {
         let Some(engine) = &mut self.engine else {
             return Task::none();
         };
-        self.position = engine.position();
+        // A run that failed on its way to a place never got there.
+        self.position = self.broke_at.unwrap_or_else(|| engine.position());
         // A file that reached the screen is a file that played, whatever
         // happens to it next: that is what stops the failure-skipping.
         if engine.mailbox.stats().presented > 0 {
@@ -493,6 +552,7 @@ impl Player {
         }
 
         let mut ended = false;
+        let mut broke = false;
         let mut resumed = false;
         let messages = engine.poll_bus();
         for message in &messages {
@@ -503,6 +563,7 @@ impl Player {
                     {
                         self.seek.in_flight = None;
                         self.seek.sent = None;
+                        self.seek.landed = Some(target);
                         self.seeks_landed = (self.seeks_landed.0 + 1, (target / 1000) as i64);
                     }
                     if self.resume_after.map(|(s, _)| s) == Some(*seqnum) {
@@ -511,6 +572,7 @@ impl Player {
                 }
                 MessageKind::Error { error, .. } => {
                     self.note(Level::Error, format!("{}: {error}", message.source));
+                    broke = true;
                 }
                 MessageKind::Warning { warning, .. } => {
                     tracing::warn!("{warning}");
@@ -562,6 +624,11 @@ impl Player {
             }
         }
 
+        if broke {
+            self.run_failed();
+            resumed = false;
+        }
+
         if let Some(engine) = &self.engine
             && let Some(reason) = engine.mailbox.end_reason()
         {
@@ -572,7 +639,8 @@ impl Player {
         // Not while a seek is on its way, and once a wrap — the position
         // is the old one until a picture from the new place is shown, which
         // is later than the seek being reported done (`abloop::Wrapper`).
-        if self.seek.target().is_none()
+        if !self.ended
+            && self.seek.target().is_none()
             && let Some(position) = self.position.to_option()
             && let Some(start) =
                 self.ab_wrap
@@ -698,12 +766,19 @@ impl Player {
         {
             entry.audio = Some(name);
         }
+        // Nor is it an answer to the resume prompt: held at zero until there
+        // is one, the film would come back paused there, and forget the
+        // place on offer.
+        if self.resume_offer.is_some() {
+            return self.open(index);
+        }
         self.play(index)
     }
 
     /// Stop playing, without opening anything else.
     pub(super) fn stop_playback(&mut self) -> Task<Message> {
         self.save_position();
+        self.resume_at = None;
         self.status = "no file open".into();
         self.ab = abloop::AbLoop::Off;
         self.ab_wrap = abloop::Wrapper::default();
@@ -725,10 +800,9 @@ impl Player {
                 self.stage = Stage::TearingDown { next: None };
                 Task::none()
             }
-            other => {
-                self.stage = other;
-                Task::none()
-            }
+            // An outstanding probe answers nobody: what it was opening is no
+            // longer wanted.
+            Stage::Probing(_) | Stage::Idle => Task::none(),
         }
     }
 }

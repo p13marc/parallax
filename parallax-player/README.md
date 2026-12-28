@@ -49,8 +49,9 @@ when the driver has not got it.
 ## Network streams
 
 An address plays like a file: on the command line, dropped onto the window
-(a link dragged out of a browser), or typed into **Open Location…**
-(`Ctrl+L`, or the ☰ menu). What it can be:
+(a link dragged out of a browser), typed into **Open Location…**
+(`Ctrl+L`, the start page or the ☰ menu), or opened straight from the
+clipboard with `Ctrl+V`. What it can be:
 
 - a **twitch.tv** channel, video or clip — resolved to its playlist (a
   clip: its file) first, see [Twitch addresses](#twitch-addresses);
@@ -181,8 +182,10 @@ without a pause and resume on the way.
 
 At the end of the last file the picture stays up with Play showing: Space
 plays it again, a seek or a click on the bar starts it from there, Esc goes
-back to the start page. A track or output change rebuilds the pipeline where
-it was — paused if it was paused — without a moment of the opening.
+back to the start page. A film that fails half-way stops the same way, with
+the error on screen, and Space tries again from where it was. A track or
+output change rebuilds the pipeline where it was — paused if it was paused —
+without a moment of the opening.
 
 **Subtitles.** A SubRip file next to the film (`film.srt`, `film.en.srt`) is
 offered in ⚙ → Subtitles; opening or dropping a `.srt` while a film plays
@@ -193,14 +196,16 @@ and going backwards keep it in step. The file may be UTF-8, UTF-16 with a
 byte-order mark, or Windows-1252 (Latin-1).
 
 A file left part-way through (more than 10 s in, less than 95 % of the way)
-is remembered, and opening it again offers **Resume** or **Start Again**
-before anything plays. So is a YouTube video or a twitch.tv recording opened
-by its page, under whichever of its addresses it is opened by next —
+is remembered, and opening it again offers **Resume** (`Enter`) or **Start
+Again** (`Space`) before anything plays. So is a YouTube video or a twitch.tv
+recording opened by its page, under whichever of its addresses it is opened
+by next —
 `youtu.be/…`, `watch?v=…&t=…` and `shorts/…` are one video; a live stream
 and a playlist's own address are not, having no position to come back to and
 a token that expires. An address that names a start (`t=90`, `t=1m30s`,
-YouTube's `start=`) starts there instead, and asks nothing. The position lives beside the recent-files list in
-`$XDG_STATE_HOME/parallax-player/recent`, and is written every 30 s while a
+YouTube's `start=`) starts there instead, and asks nothing. The position lives in the recent-files list,
+`$XDG_STATE_HOME/parallax-player/recent` — the last 200 things opened, of
+which the start page shows five — and is written every 30 s while a
 film plays, so a crash or a logout does not lose it. Volume, mute, speed,
 subtitle size, repeat, the languages you understand and the window's size are
 remembered in `settings`
@@ -255,15 +260,19 @@ this far — the player will not open it at all.
 | | |
 |---|---|
 | `Space`, click | play / pause |
+| `Enter`, `Space` | when asked whether to resume: resume, start again |
 | `←` `→` | seek 10 s; on a live stream `→` goes to the live edge |
 | `Shift+←` `Shift+→` | seek 1 s, to the frame |
 | `Home` `End` | the start / the end (live: `End` is the live edge) |
+| `0` … `9` | to 0 % … 90 % of the film |
 | `PgDn` `PgUp` | the previous / next chapter, where the file or the YouTube video has them (they are marked on the seek bar, which names the one under the pointer; ⚙ → Chapters lists them) |
 | `↑` `↓`, wheel | volume — over the seek bar too |
 | `m` | mute |
 | `f`, `F11`, double-click | fullscreen |
 | `Esc` | close a menu or a sheet, else leave fullscreen; never the window |
 | `o` | open files |
+| `Ctrl+L` | open an address |
+| `Ctrl+V` | open the address or file on the clipboard |
 | `Ctrl+N` | another window |
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
@@ -372,8 +381,8 @@ a few minutes, but a credential all the same. No test talks to Twitch — the
 resolver's tests replay recorded responses — so `just play-twitch` is the
 check that the API still answers the way it did.
 
-Not done: signing in (so nothing for subscribers only), filtering the
-advertisement Twitch stitches in front of a stream, chat. A channel on
+Not done: filtering the advertisement Twitch stitches in front of a stream,
+chat. A channel on
 Twitch's multi-codec ladder is served as fragmented MP4 rather than MPEG-TS;
 both play, the player picking the demuxer from what the playlist says.
 

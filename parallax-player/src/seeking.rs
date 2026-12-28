@@ -66,6 +66,10 @@ impl Player {
         };
         let start = chapter.start.nanos();
         let label = crate::chapters::label(chapters, index);
+        // It answers the resume prompt, as every seek does — here and not
+        // with the others in `handle`, where a press that finds no chapter
+        // would withdraw it too.
+        self.resume_offer = None;
         self.aim(start);
         self.seek.accurate = true;
         self.flash(label);
@@ -296,6 +300,7 @@ impl Player {
         if engine.handle().dispatch_seek(event) {
             self.seek.in_flight = Some((seqnum, target));
             self.seek.sent = Some(now);
+            self.seek.left_generation = engine.mailbox.generation();
         } else {
             self.note(Level::Warning, "this source cannot seek");
         }
@@ -312,24 +317,42 @@ impl Player {
     /// plays at the hardware rate and there is no pitch-preserving
     /// time-stretch in the tree; it keeps writing silence at the running-time
     /// rate so the clock — which that sink provides — stays true and video
-    /// stays locked to it.
+    /// stays locked to it. The readout says so, and only a speed that was set
+    /// gets one.
     pub(super) fn set_speed(&mut self, rate: f64) {
         // 1x is always allowed: it is how a rate carried over from a file
         // is put back.
         if rate != 1.0 && self.refuse_live("it plays at the speed it is sent") {
             return;
         }
-        let Some(engine) = &self.engine else {
-            return;
-        };
-        if engine
-            .handle()
-            .dispatch_seek(SeekEvent::new_instant_rate(rate))
+        // With nothing running to tell, before a film or after its end, it is
+        // the speed the next pipeline is built at.
+        if let Some(engine) = self.engine.as_ref().filter(|_| !self.ended)
+            && !engine
+                .handle()
+                .dispatch_seek(SeekEvent::new_instant_rate(rate))
         {
-            self.speed = rate;
-        } else {
             // A sign flip, or nothing playing yet. Reverse needs a real seek.
             self.note(Level::Warning, format!("cannot play at {rate}x"));
+            return;
         }
+        self.speed = rate;
+        let label = ui::speed_label(rate);
+        self.flash(if rate != 1.0 && self.has_audio() {
+            format!("Speed {label} · no sound")
+        } else {
+            format!("Speed {label}")
+        });
     }
+}
+
+/// The speed `s` goes to from `current`: the next in [`SPEEDS`], round and
+/// round. The desktop's media controls can set a rate that is not there; from
+/// one of those it is the first that is faster.
+pub(super) fn next_speed(current: f64) -> f64 {
+    let next = match SPEEDS.iter().position(|s| (s - current).abs() < 1e-6) {
+        Some(at) => SPEEDS.get(at + 1),
+        None => SPEEDS.iter().find(|s| **s > current),
+    };
+    next.copied().unwrap_or(SPEEDS[0])
 }

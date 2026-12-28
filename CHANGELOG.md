@@ -33,6 +33,14 @@ commit messages and the Forgejo releases.
 - **Breaking**: `LossInfo` has `jitter`, the stream's interarrival jitter in
   RTP timestamp units, as an RTCP receiver report carries it, and is
   `#[non_exhaustive]` (#822).
+- **Player**: opening an address says so ("opening youtube.com/…") while it is
+  resolved, once that has taken 400 ms; the start page used to sit there for
+  seconds as if nothing had been clicked (#939).
+- **Player**: Ctrl+V opens the address or the file on the clipboard, which is
+  read on that key only. The start page has an Open Location… button (#940).
+- **Player**: `0` to `9` go to 0 % to 90 % of the film (#940).
+- **Player**: Enter answers the resume prompt with Resume; Space still starts
+  again, and the two tiles name their keys (#940).
 
 ### Changed
 
@@ -64,6 +72,11 @@ commit messages and the Forgejo releases.
 - **Plugins**: the guide says a plugin must be built with the host's cargo
   features and resolved dependencies too, not only its toolchain and parallax
   version, and that the loader cannot detect a mismatch (#858).
+- **Player**: where a film was left is kept for the last 200 things opened,
+  not the last 10, so a day of channels and clips no longer forgets it. More
+  viewing history therefore stays on disk, in
+  `$XDG_STATE_HOME/parallax-player/recent`; the start page still lists five
+  (#938).
 
 ### Fixed
 
@@ -163,6 +176,47 @@ commit messages and the Forgejo releases.
 - `TcpSrc` and `UnixSrc` keep to 100 ms in the `produce` call that connects or
   accepts, too: it answers `WouldBlock`, and the next call reads. It could
   wait twice that, and so could `stop()` (#869).
+- **Player**: a film no longer starts at the previous one's position when a
+  change of track, quality or device was interrupted by opening it, or failed
+  (#938).
+- **Player**: an entry removed from the queue while it was opening no longer
+  plays anyway, and removing another one no longer gives its neighbour the
+  subtitles, or the "could not be opened", of the one being opened (#938).
+- **Player**: choosing a language, a quality or an audio output while the
+  player asks whether to resume no longer forgets the position on offer: it
+  asks again. Going to a chapter answers the question, as any other seek does
+  (#938).
+- **Player**: with repeat one on, a file that cannot be opened is passed over
+  instead of stopping the whole list, and a file that opens on a later try is
+  no longer listed as "could not be opened" (#938).
+- **Player**: a file opened by a relative path, from the command line or the
+  address line, is remembered by its whole path, so Recently Played opens it
+  from anywhere, and two files of the same name no longer share a resume
+  position. Entries already stored relative stay as they are (#938).
+- **Player**: a film or stream that fails half-way is over: the button shows
+  Play, the desktop is no longer told it is playing, the screen may blank, and
+  Space tries again from where it was, or from where a seek was taking it (a
+  live stream, from the live edge). It used to show Pause and do nothing
+  (#939).
+- **Player**: the last subtitle no longer stays on screen after its film is
+  closed, or while the next one opens (#939).
+- **Player**: `s` reaches 0.5×, which it never did, and the readout names only
+  a speed that was set, with "no sound" where the film's sound is muted by it,
+  also when a film opens at a speed remembered from the last run. A speed
+  chosen with nothing playing, or after the end, is kept for the next film
+  (#939).
+- **Player**: marking the end of an A–B loop after the film has run out plays
+  the loop, instead of saying "this source cannot seek" (#939).
+- **Player**: a key is the character it types. `?` opens the shortcuts where
+  it needs Shift, and `.` steps a frame on a French keyboard. With NumLock on,
+  the numpad's digits no longer seek by 10 s, jump to an end or change the
+  volume: they are digits, and its decimal key steps a frame where it types
+  `.`. On a US keyboard Shift with `.`, `,` or `-` no longer does what the key
+  does alone (#940).
+- **Player**: End, in a file that does not state its length, no longer
+  dismisses the resume prompt and forgets the place on offer (#940).
+- **Player**: ☰ → Show in Files is grey while a stream plays, where it did
+  nothing (#940).
 
 ### Removed
 
