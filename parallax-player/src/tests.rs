@@ -1806,6 +1806,20 @@ async fn first_after_the_seek(player: &mut Player, landed: u64) -> ClockTime {
     }
 }
 
+/// Resuming, or changing a track, goes on where it was (#937) and not at the
+/// next keyframe: a Matroska file's own snap is forward, and here there is a
+/// keyframe every 500 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_seek_lands_on_the_frame_it_was_left_at() {
+    let mut player = playing_file();
+    let landed = player.seeks_landed.0;
+    player.seek_held(600_000_000, true);
+    assert_eq!(
+        first_after_the_seek(&mut player, landed).await,
+        ClockTime::from_millis(600)
+    );
+}
+
 /// A fine seek lands on the frame; Home and End go to the ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_fine_seek_is_accurate_and_the_ends_are_the_ends() {

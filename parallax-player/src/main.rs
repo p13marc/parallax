@@ -1423,7 +1423,9 @@ impl Player {
         }
         self.seek.pending = Some(at);
         self.seek.due = None;
-        self.seek.accurate = false;
+        // The place itself, not a keyframe near it (#937): Matroska's is the
+        // one after, and a change of language would skip to it.
+        self.seek.accurate = true;
         self.dispatch_seek();
         match self.seek.in_flight {
             Some((seqnum, _)) => self.resume_after = Some((seqnum, Instant::now())),
