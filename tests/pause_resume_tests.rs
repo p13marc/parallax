@@ -8,6 +8,7 @@ use parallax::metadata::Metadata;
 use parallax::pipeline::bus::MessageKind;
 use parallax::pipeline::probe::{PadRef, ProbeReturn, ProbeType};
 use parallax::pipeline::{Executor, Pipeline, PipelineState};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -2374,9 +2375,12 @@ async fn a_seek_reaches_the_source_past_a_transform_parked_on_a_full_link() {
         ("stopped", snapshot(&stopped_log)),
     ] {
         let buffers: Vec<&String> = log.iter().filter(|e| e.starts_with("buf:")).collect();
-        let mut once = buffers.clone();
-        once.dedup();
-        assert_eq!(buffers, once, "{sink} got a buffer twice: {log:?}");
+        let once: HashSet<&String> = buffers.iter().copied().collect();
+        assert_eq!(
+            buffers.len(),
+            once.len(),
+            "{sink} got a buffer twice: {log:?}"
+        );
     }
     let idle_log = snapshot(&idle_log);
     assert_eq!(
