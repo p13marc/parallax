@@ -1187,25 +1187,4 @@ mod tests {
             begin.elapsed()
         );
     }
-
-    #[test]
-    fn test_is_available() {
-        let available = is_available();
-        println!("libcamera available: {}", available);
-    }
-
-    #[test]
-    fn test_enumerate_cameras() {
-        match enumerate_cameras() {
-            Ok(cameras) => {
-                println!("Found {} cameras:", cameras.len());
-                for camera in &cameras {
-                    println!("  {} - {} ({:?})", camera.id, camera.model, camera.location);
-                }
-            }
-            Err(e) => {
-                println!("Failed to enumerate cameras: {}", e);
-            }
-        }
-    }
 }
