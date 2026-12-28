@@ -335,7 +335,7 @@ impl Player {
     ///
     /// The list is not advanced. The error stays up to be read, with the
     /// transport showing Play, and Space tries again from the same place.
-    fn run_failed(&mut self) {
+    pub(super) fn run_failed(&mut self) {
         let seekable = self
             .engine
             .as_ref()
@@ -343,11 +343,22 @@ impl Player {
         // Where it was headed, if it was on its way: the position is still
         // the one it was leaving. The same for a seek that was taken and
         // then found nothing to play: an address that expired answers so.
+        // Once a picture from there was shown, the position is right again.
+        // Without pictures nothing tells the two apart: the later one.
+        let shown = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.mailbox.last_presented())
+            .map(|paced| paced.generation > self.seek.left_generation);
         let landed = self.seek.landed.map(ClockTime::from_nanos);
         self.broke_at = match self.seek.target() {
             _ if !seekable => None,
             Some(target) => Some(ClockTime::from_nanos(target)),
-            None => self.position.to_option().max(landed),
+            None => match (shown, landed) {
+                (Some(false), Some(landed)) => Some(landed),
+                (Some(true), Some(_)) | (_, None) => self.position.to_option(),
+                (None, Some(_)) => self.position.to_option().max(landed),
+            },
         };
         self.position = self.broke_at.unwrap_or(self.position);
         // What was waiting for that seek would set a dead pipeline going.

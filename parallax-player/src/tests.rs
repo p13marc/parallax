@@ -2728,6 +2728,44 @@ async fn a_recording_refused_after_a_seek_is_tried_again_at_the_target() {
     assert_eq!(player.resume_at, Some(ResumeAt { at, play: true }));
 }
 
+/// A seek back that was reported done, in a run that failed before a picture
+/// from there: the target is where to try again, though the position is still
+/// the later place that was left. A picture taken since makes it right again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_fails_after_a_seek_back_does_not_go_forward() {
+    let mut player = playing_file();
+    let mailbox = player.engine.as_ref().expect("playing").mailbox.clone();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let a_picture = async |after: Option<u64>| {
+        loop {
+            assert!(Instant::now() < deadline, "no picture");
+            if let Some(paced) = mailbox.take_due(ClockTime::NONE, Duration::MAX)
+                && after.is_none_or(|old| paced.generation > old)
+            {
+                return paced.generation;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let old = a_picture(None).await;
+    player.aim(0);
+    player.seek.due = None;
+    player.dispatch_seek();
+    let left = ClockTime::from_nanos(1_500_000_000);
+    player.seek.in_flight = None;
+    player.seek.landed = Some(0);
+    player.position = left;
+    player.run_failed();
+    assert_eq!(player.position.nanos(), 0, "nothing was shown from there");
+
+    a_picture(Some(old)).await;
+    player.seek.left_generation = old;
+    player.seek.landed = Some(0);
+    player.position = left;
+    player.run_failed();
+    assert_eq!(player.position, left, "a picture was shown since");
+}
+
 /// The resume prompt still means what it says when the run behind it has
 /// failed (#939).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

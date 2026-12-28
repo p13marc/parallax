@@ -896,6 +896,9 @@ struct SeekState {
     in_flight: Option<(u64, u64)>,
     /// When it went out, for the supersede timeout.
     sent: Option<Instant>,
+    /// The mailbox's generation when it went out: a picture from the new
+    /// place carries a later one.
+    left_generation: u64,
     /// Where the last seek reported done went. The report comes before
     /// anything from there does, and until something has, `position()` is the
     /// old place, then a count from zero.

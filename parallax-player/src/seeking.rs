@@ -300,6 +300,7 @@ impl Player {
         if engine.handle().dispatch_seek(event) {
             self.seek.in_flight = Some((seqnum, target));
             self.seek.sent = Some(now);
+            self.seek.left_generation = engine.mailbox.generation();
         } else {
             self.note(Level::Warning, "this source cannot seek");
         }
