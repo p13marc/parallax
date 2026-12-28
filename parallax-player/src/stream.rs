@@ -344,7 +344,7 @@ impl StreamOptions {
 
 /// Whether two tags name one language, whatever the region or script: who
 /// understands `en` understands `en-US`.
-fn same_language(a: &str, b: &str) -> bool {
+pub(crate) fn same_language(a: &str, b: &str) -> bool {
     let primary = |tag: &str| {
         tag.split('-')
             .next()
@@ -756,6 +756,7 @@ impl Service {
                         title: Some(resolved.title).filter(|title| !title.is_empty()),
                         by: resolved.channel.filter(|channel| !channel.is_empty()),
                         chapters: resolved.chapters,
+                        captions: resolved.captions,
                         ..About::default()
                     },
                 })

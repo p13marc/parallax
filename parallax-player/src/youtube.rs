@@ -56,7 +56,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use parallax::clock::ClockTime;
@@ -66,7 +66,9 @@ use parallax::elements::{HttpClient, redact_url};
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
+use crate::sidecar::Sidecar;
 use crate::signin::SignIn;
+use crate::stream::same_language;
 
 /// Where yt-dlp is, when it is not `yt-dlp` on `PATH`.
 pub const PROGRAM_VAR: &str = "PARALLAX_YTDLP";
@@ -426,6 +428,122 @@ pub struct Resolved {
     /// wrote into the description, as YouTube reads them. None for a
     /// broadcast.
     pub chapters: Vec<Chapter>,
+    /// Its subtitles (#930). None for a broadcast.
+    pub captions: Vec<Caption>,
+}
+
+/// One of a video's subtitles: uploaded with it, or made by YouTube from
+/// its sound.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Caption {
+    /// Names it among every video's: the video's id and yt-dlp's name for
+    /// the track, `aqz-KE-bpKQ/en`. The same each time the video is
+    /// resolved, which its address is not.
+    pub id: String,
+    /// Its language, as a tag.
+    pub language: String,
+    /// What YouTube calls the language: "English".
+    pub name: String,
+    /// Made by speech recognition.
+    pub generated: bool,
+    /// Where it is, as SubRip. Signed for the viewer's address: do not log
+    /// it whole.
+    pub url: String,
+    /// The IP family that address was signed for, as the playlist's was.
+    pub family: Option<IpFamily>,
+}
+
+impl fmt::Debug for Caption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Caption")
+            .field("id", &self.id)
+            .field("name", &self.label())
+            .field("url", &redact_url(&self.url))
+            .finish()
+    }
+}
+
+/// The longest a subtitle file is waited for.
+const CAPTION_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The largest subtitle file taken: some forty times a feature film's.
+const CAPTION_LIMIT: usize = 8 << 20;
+
+impl Caption {
+    /// What the menu calls it.
+    pub fn label(&self) -> String {
+        match self.generated {
+            true => format!("{} (auto-generated)", self.name),
+            false => self.name.clone(),
+        }
+    }
+
+    /// Download and read it. The error is a sentence for the viewer.
+    pub async fn load(self) -> Result<Arc<Sidecar>, String> {
+        let text = tokio::time::timeout(CAPTION_TIMEOUT, self.download())
+            .await
+            .unwrap_or_else(|_| Err(format!("no answer within {CAPTION_TIMEOUT:?}")))
+            .map_err(|why| format!("Could not get the {} subtitles: {why}", self.label()))?;
+        // YouTube answers 200 and nothing when it would rather not.
+        Sidecar::parse(&text).map(Arc::new).map_err(|e| {
+            tracing::debug!("{self:?}: {} bytes, {e}", text.len());
+            format!("YouTube sent no {} subtitles", self.label())
+        })
+    }
+
+    async fn download(&self) -> Result<String, String> {
+        let client = match self.family {
+            Some(family) => family.client(),
+            None => HttpClient::shared(),
+        }
+        .map_err(|e| e.to_string())?;
+        let mut response = client
+            .get(&self.url)
+            .accept_any_status()
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        match response.status() {
+            200 => {}
+            429 => return Err("YouTube is refusing them for now (429); try again later".into()),
+            403 | 404 => {
+                return Err(format!(
+                    "YouTube answered {}. Their address may have expired: open the video again",
+                    response.status()
+                ));
+            }
+            status => return Err(format!("YouTube answered {status}")),
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            if body.len() + chunk.len() > CAPTION_LIMIT {
+                return Err("the file is too large to be subtitles".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+/// `captions` in the order to offer them: those in the viewer's
+/// `languages` first, in that order, and of one language an uploaded one
+/// before the generated. The rest stay as YouTube lists them.
+pub fn in_order_for<'a>(captions: &'a [Caption], languages: &[String]) -> Vec<&'a Caption> {
+    let mut ordered: Vec<&Caption> = captions.iter().collect();
+    ordered.sort_by_key(|caption| {
+        let theirs = languages
+            .iter()
+            .position(|tag| same_language(tag, &caption.language));
+        match theirs {
+            Some(at) => (
+                at,
+                caption.generated,
+                !languages[at].eq_ignore_ascii_case(&caption.language),
+            ),
+            None => (usize::MAX, false, false),
+        }
+    });
+    ordered
 }
 
 impl fmt::Debug for Resolved {
@@ -439,6 +557,7 @@ impl fmt::Debug for Resolved {
             .field("expires", &self.expires)
             .field("language", &self.language)
             .field("chapters", &self.chapters.len())
+            .field("captions", &self.captions.len())
             .finish()
     }
 }
@@ -990,12 +1109,67 @@ fn read_document(stdout: &str) -> Result<Resolved, YoutubeError> {
         } else {
             chapters(&document)
         },
+        // Nor are a broadcast's subtitles a file.
+        captions: if live {
+            Vec::new()
+        } else {
+            captions(&document, family_of(&playlist_url))
+        },
         language: text("language")
             .map(str::trim)
             .filter(|language| !language.is_empty())
             .map(str::to_string),
         playlist_url,
     })
+}
+
+/// The subtitles of yt-dlp's document that come as SubRip (#930): every
+/// uploaded one, and the one YouTube generated from the sound
+/// (`<language>-orig` among `automatic_captions`). The rest of those are
+/// machine translations, which YouTube refuses too readily to offer (429,
+/// 2026-12-28), and the generated one again under its plain name.
+fn captions(document: &Value, family: Option<IpFamily>) -> Vec<Caption> {
+    let Some(video) = document.get("id").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let tracks = |key: &str| {
+        document
+            .get(key)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+    };
+    let caption = |key: &str, formats: &Value, generated: bool| {
+        let text = |format: &Value, field: &str| {
+            format
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let format = formats
+            .as_array()?
+            .iter()
+            .find(|format| format.get("ext").and_then(Value::as_str) == Some("srt"))?;
+        let url = text(format, "url").filter(|url| url.starts_with("https://"))?;
+        let language = key.strip_suffix("-orig").unwrap_or(key).to_string();
+        let name = text(format, "name")
+            .map(|name| name.trim_end_matches(" (Original)").to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| language.clone());
+        Some(Caption {
+            id: format!("{video}/{key}"),
+            language,
+            name,
+            generated,
+            url,
+            family,
+        })
+    };
+    let uploaded = tracks("subtitles").filter_map(|(key, formats)| caption(key, formats, false));
+    let generated = tracks("automatic_captions")
+        .filter(|(key, _)| key.ends_with("-orig"))
+        .filter_map(|(key, formats)| caption(key, formats, true));
+    uploaded.chain(generated).collect()
 }
 
 /// The latest a chapter may start, in seconds: half of what a `ClockTime`'s
@@ -1175,6 +1349,12 @@ mod tests {
     const VOD: &str = include_str!("../tests/fixtures/youtube/vod.json");
     const LIVE: &str = include_str!("../tests/fixtures/youtube/live.json");
     const CHAPTERS: &str = include_str!("../tests/fixtures/youtube/chapters.json");
+    // `captions.json` is `vod.json`'s formats under the id, title, channel,
+    // duration and language of dQw4w9WgXcQ, with three of its `subtitles`
+    // and three of its `automatic_captions` as yt-dlp 2026.12.12 printed
+    // them on 2026-12-28 (#930), their addresses scrubbed as the rest are;
+    // `_version` is still `vod.json`'s.
+    const CAPTIONS: &str = include_str!("../tests/fixtures/youtube/captions.json");
     // `playlist.json` is `yt-dlp -J --flat-playlist -I 1:3` of the public
     // "Blender Conference 2024" playlist, signed out, on 2026-12-13 (#510),
     // cut to the fields of the document and of each entry this reads or
@@ -1505,6 +1685,88 @@ mod tests {
         assert_eq!(with("".into()), None);
         assert_eq!(with(Value::Null), None);
         assert_eq!(read_document(&one_line(LIVE)).unwrap().language, None);
+    }
+
+    /// The uploaded subtitles and the generated one, as SubRip; not the
+    /// machine translations, nor the generated one a second time (#930).
+    #[test]
+    fn a_videos_subtitles_are_read() {
+        let captions = read_document(&one_line(CAPTIONS)).unwrap().captions;
+        let labels: Vec<_> = captions.iter().map(Caption::label).collect();
+        // serde_json keeps an object's keys sorted, or as written: either
+        // way these three, then the generated one.
+        assert_eq!(
+            labels,
+            [
+                "German (Germany)",
+                "English",
+                "Japanese",
+                "English (auto-generated)"
+            ]
+        );
+        let generated = captions.last().unwrap();
+        assert_eq!(generated.id, "dQw4w9WgXcQ/en-orig");
+        assert_eq!(generated.language, "en");
+        assert!(captions.iter().all(|c| c.url.contains("fmt=srt")));
+        assert_eq!(captions[0].family, Some(IpFamily::V4));
+        // An address is a credential.
+        let printed = format!("{captions:?}");
+        assert!(!printed.contains("SIGNATURE") && !printed.contains("192.0.2.1"));
+
+        assert!(read_document(&one_line(VOD)).unwrap().captions.is_empty());
+        let mut live: Value = serde_json::from_str(CAPTIONS).unwrap();
+        live["is_live"] = true.into();
+        assert!(
+            read_document(&live.to_string())
+                .unwrap()
+                .captions
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_viewers_languages_are_offered_first() {
+        let captions = read_document(&one_line(CAPTIONS)).unwrap().captions;
+        let offered = |languages: &[&str]| -> Vec<String> {
+            let languages: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
+            in_order_for(&captions, &languages)
+                .into_iter()
+                .map(|c| c.id.trim_start_matches("dQw4w9WgXcQ/").to_string())
+                .collect()
+        };
+        assert_eq!(offered(&["fr", "en"]), ["en", "en-orig", "de-DE", "ja"]);
+        assert_eq!(offered(&["ja", "de"]), ["ja", "de-DE", "en", "en-orig"]);
+        assert_eq!(offered(&[]), ["de-DE", "en", "ja", "en-orig"]);
+    }
+
+    /// YouTube answers 200 and nothing when it would rather not say.
+    #[tokio::test]
+    async fn subtitles_that_cannot_be_had_say_why() {
+        let site = crate::stream::fixture::site(&[]);
+        site.lock().unwrap().insert("/en".into(), Vec::new());
+        let addr = crate::stream::fixture::serve(site).await;
+        let caption = Caption {
+            id: "aqz-KE-bpKQ/en".into(),
+            language: "en".into(),
+            name: "English".into(),
+            generated: false,
+            url: format!("http://{addr}/en"),
+            family: Some(IpFamily::V4),
+        };
+        let why = caption.clone().load().await.unwrap_err();
+        assert_eq!(why, "YouTube sent no English subtitles");
+
+        // And a server that cannot be reached is named without the address.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let unreachable = Caption {
+            url: format!("http://{addr}/en?signature=SECRET"),
+            ..caption
+        };
+        let why = unreachable.load().await.unwrap_err();
+        assert!(why.starts_with("Could not get the English"), "{why}");
+        assert!(!why.contains("SECRET"), "{why}");
     }
 
     #[test]

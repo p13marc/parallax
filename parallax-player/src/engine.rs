@@ -316,6 +316,9 @@ pub struct About {
     /// Chapters the service knows and the stream does not carry: a
     /// YouTube video's (#503).
     pub chapters: Vec<parallax::elements::demux::Chapter>,
+    /// The subtitles the service has for it: a YouTube video's (#930).
+    /// None is on screen until it is chosen.
+    pub captions: Vec<crate::youtube::Caption>,
     /// How the service sees the viewer for it (#508): "signed in ·
     /// advertisements · up to 2160p", for the statistics panel.
     pub viewing: Option<String>,

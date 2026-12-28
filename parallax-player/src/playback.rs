@@ -210,7 +210,7 @@ impl Player {
                         entry.offer(sidecar::detect(path));
                     }
                     if let Some(shown) = entry.subtitle.clone() {
-                        load = self.load_sidecar(shown);
+                        load = self.load_subtitle(shown);
                     }
                 }
                 // A start at or past the end is no place to start.
@@ -487,7 +487,7 @@ impl Player {
             .playlist
             .current_entry()
             .and_then(|entry| entry.subtitle.as_ref())
-            .and_then(|path| self.sidecars.get(path))
+            .and_then(|subtitle| self.sidecars.get(subtitle))
         {
             self.cues = sidecar.active(self.position);
         }

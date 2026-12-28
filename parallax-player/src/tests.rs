@@ -2094,10 +2094,7 @@ fn a_subtitle_file_attaches_to_the_film_instead_of_replacing_it() {
     assert_eq!(player.playlist.current(), Some(0));
     assert_eq!(player.seq, seq, "nothing was torn down or re-probed");
     let entry = player.playlist.current_entry().unwrap();
-    assert_eq!(
-        entry.subtitle.as_deref(),
-        Some(std::path::Path::new("film.en.srt"))
-    );
+    assert_eq!(entry.subtitle, Some(Subtitle::File("film.en.srt".into())));
     assert_eq!(entry.sidecars.len(), 1);
 }
 
@@ -2112,11 +2109,101 @@ fn a_command_line_sub_attaches_to_the_first_film_only() {
     open_now(&mut player, Then::Queue, files);
     let entries = player.playlist.entries();
     assert_eq!(entries.len(), 2);
-    assert_eq!(
-        entries[0].subtitle.as_deref(),
-        Some(std::path::Path::new("a.srt"))
-    );
+    assert_eq!(entries[0].subtitle, Some(Subtitle::File("a.srt".into())));
     assert_eq!(entries[1].subtitle, None);
+}
+
+/// A YouTube video's own subtitles (#930): offered in the menu and on `j`,
+/// the viewer's languages first; downloaded when chosen; drawn by media
+/// position; and off, with the reason said, when they cannot be had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_services_subtitles_are_shown_once_chosen() {
+    let site = stream::fixture::site(&[]);
+    site.lock().unwrap().insert(
+        "/en".into(),
+        b"1\n00:00:00,000 --> 00:01:00,000\nHello\n\n".to_vec(),
+    );
+    let addr = stream::fixture::serve(site).await;
+    let caption = |key: &str, language: &str, name: &str| youtube::Caption {
+        id: format!("aqz-KE-bpKQ/{key}"),
+        language: language.into(),
+        name: name.into(),
+        generated: key.ends_with("-orig"),
+        url: format!("http://{addr}/{key}?signature=SECRET"),
+        family: None,
+    };
+    let mut player = playing_file();
+    player.stream.languages = vec!["fr".into(), "en".into()];
+    player.playlist.current_entry_mut().unwrap().about.captions = vec![
+        caption("de", "de", "German"),
+        caption("en-orig", "en", "English"),
+        caption("en", "en", "English"),
+    ];
+    let shown = |player: &Player| player.playlist.current_entry().unwrap().subtitle.clone();
+    let id = |key: &str| Subtitle::Caption(format!("aqz-KE-bpKQ/{key}"));
+
+    // Nothing is on until it is chosen.
+    assert_eq!(shown(&player), None);
+    let rows: Vec<String> = ui::menu_actions(&player, Menu::Options)
+        .into_iter()
+        .filter_map(|row| match row {
+            Message::FromMenu(inner) => match *inner {
+                Message::ShowCaption(id) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        ["aqz-KE-bpKQ/en", "aqz-KE-bpKQ/en-orig", "aqz-KE-bpKQ/de"]
+    );
+
+    // `j` goes round the ones in the viewer's languages, then off.
+    for on in [Some("en"), Some("en-orig"), None] {
+        let _ = player.update(Message::CycleTrack(engine::TrackKind::Subtitle));
+        assert_eq!(shown(&player), on.map(id));
+    }
+
+    // Chosen, downloaded, drawn — and there after the stream is reopened,
+    // without another download.
+    let load = |player: &Player, key: &str| {
+        let wanted = format!("aqz-KE-bpKQ/{key}");
+        let captions = &player.playlist.current_entry().unwrap().about.captions;
+        captions.iter().find(|c| c.id == wanted).unwrap().clone()
+    };
+    let _ = player.update(Message::ShowCaption("aqz-KE-bpKQ/en".into()));
+    let parsed = load(&player, "en").load().await;
+    let _ = player.update(Message::SidecarLoaded(id("en"), parsed));
+    let _ = player.update(Message::Tick);
+    assert_eq!(player.cues.len(), 1);
+    assert_eq!(player.cues[0].text, "Hello");
+    let _ = player.reopen_current();
+    let _ = player.update(Message::TornDown);
+    let Stage::Probing(request) = &player.stage else {
+        panic!("not probing: {:?}", player.stage);
+    };
+    // The probe says nothing about the video, as one from the same session
+    // does not.
+    let seq = request.seq;
+    let path = request.location.path().unwrap().to_path_buf();
+    let probed = engine::probe(&path).map_err(|e| format!("{e:#}"));
+    let _ = player.update(Message::Probed(seq, ProbeCell::new(probed)));
+    assert!(matches!(player.stage, Stage::Playing));
+    assert_eq!(shown(&player), Some(id("en")));
+    assert_eq!(player.captions().len(), 3, "still offered");
+    player.cues.clear();
+    let _ = player.update(Message::Tick);
+    assert_eq!(player.cues.len(), 1, "and still drawn");
+
+    // One YouTube will not give: said, without its address, and off.
+    let _ = player.update(Message::ShowCaption("aqz-KE-bpKQ/de".into()));
+    let refused = load(&player, "de").load().await;
+    let _ = player.update(Message::SidecarLoaded(id("de"), refused));
+    assert_eq!(shown(&player), None);
+    let said = last_notice(&player);
+    assert!(said.contains("German") && said.contains("404"), "{said}");
+    assert!(!said.contains("SECRET"), "{said}");
 }
 
 #[test]

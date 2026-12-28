@@ -65,6 +65,7 @@ use parallax::video::FrameMailbox;
 
 use engine::{Engine, HwDec, Options, Probed, SourceDescription};
 use playlist::Playlist;
+use sidecar::Subtitle;
 
 /// How long a press on the picture waits to be sure it is not the first
 /// half of a double-click — Iced's own interval, which decides what a
@@ -783,9 +784,12 @@ enum Message {
     /// Another launch asked this instance to come to the front.
     Raise,
     /// A sidecar finished parsing (#316).
-    SidecarLoaded(PathBuf, Result<Arc<sidecar::Sidecar>, String>),
+    SidecarLoaded(Subtitle, Result<Arc<sidecar::Sidecar>, String>),
     /// Show this sidecar over the current entry.
     ShowSidecar(PathBuf),
+    /// Show one of the service's own subtitles over the current entry, by
+    /// its id (#930).
+    ShowCaption(String),
     /// ⚙ → Subtitles → Load from File….
     LoadSubtitles,
     /// The subtitle dialog answered.
@@ -933,8 +937,8 @@ struct Player {
     /// past. The sound is hushed meanwhile (`hushed`).
     repause_from: Option<u64>,
     hushed: bool,
-    /// Parsed sidecars, by path (#316).
-    sidecars: HashMap<PathBuf, Arc<sidecar::Sidecar>>,
+    /// Parsed subtitles (#316), a service's among them (#930).
+    sidecars: HashMap<Subtitle, Arc<sidecar::Sidecar>>,
 
     position: ClockTime,
     paused: bool,
@@ -1407,23 +1411,88 @@ impl Player {
         self.play(index)
     }
 
-    /// Parse `path` off the interface thread, unless it already is.
-    fn load_sidecar(&mut self, path: PathBuf) -> Task<Message> {
-        if self.sidecars.contains_key(&path) {
+    /// Read `subtitle` off the interface thread, unless it already is: a
+    /// file is parsed, a service's is downloaded first.
+    fn load_subtitle(&mut self, subtitle: Subtitle) -> Task<Message> {
+        if self.sidecars.contains_key(&subtitle) {
             return Task::none();
         }
-        Task::perform(
-            async move {
-                let parsed = {
-                    let path = path.clone();
+        match &subtitle {
+            Subtitle::File(path) => {
+                let path = path.clone();
+                let read = async move {
                     tokio::task::spawn_blocking(move || sidecar::load(&path))
                         .await
                         .unwrap_or_else(|e| Err(format!("the subtitle reader panicked: {e}")))
                 };
-                (path, parsed)
-            },
-            |(path, parsed)| Message::SidecarLoaded(path, parsed),
-        )
+                Task::perform(read, move |parsed| {
+                    Message::SidecarLoaded(subtitle.clone(), parsed)
+                })
+            }
+            Subtitle::Caption(id) => {
+                let caption = self
+                    .playlist
+                    .current_entry()
+                    .and_then(|entry| entry.about.captions.iter().find(|c| c.id == *id))
+                    .cloned();
+                match caption {
+                    Some(caption) => Task::perform(caption.load(), move |parsed| {
+                        Message::SidecarLoaded(subtitle.clone(), parsed)
+                    }),
+                    // Asked again, the service no longer has it.
+                    None => Task::done(Message::SidecarLoaded(
+                        subtitle,
+                        Err("The subtitles chosen are not offered any more".into()),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// The subtitles the service has for what is playing, in the order to
+    /// offer them (#930).
+    fn captions(&self) -> Vec<&youtube::Caption> {
+        self.playlist
+            .current_entry()
+            .map_or_else(Vec::new, |entry| {
+                youtube::in_order_for(&entry.about.captions, &self.stream.languages)
+            })
+    }
+
+    /// The next of the service's subtitles after the one on screen, and off
+    /// after the last. Only those in the viewer's languages, where there
+    /// are any: a video may have a hundred.
+    fn cycle_caption(&mut self) -> Task<Message> {
+        let mut offered = self.captions();
+        let theirs = |caption: &&youtube::Caption| {
+            self.stream
+                .languages
+                .iter()
+                .any(|tag| stream::same_language(tag, &caption.language))
+        };
+        if offered.iter().any(theirs) {
+            offered.retain(theirs);
+        }
+        let shown = self
+            .playlist
+            .current_entry()
+            .and_then(|entry| entry.subtitle.as_ref());
+        let at = offered
+            .iter()
+            .position(|c| shown == Some(&Subtitle::Caption(c.id.clone())));
+        let next = offered
+            .get(at.map_or(0, |at| at + 1))
+            .map(|caption| (caption.id.clone(), caption.label()));
+        match next {
+            Some((id, label)) => {
+                self.note(Level::Info, format!("Subtitles: {label}"));
+                self.handle(Message::ShowCaption(id))
+            }
+            None => {
+                self.note(Level::Info, "Subtitles: off".to_string());
+                self.handle(Message::TrackOff(engine::TrackKind::Subtitle))
+            }
+        }
     }
 
     /// Route the subtitle files out of `paths` (#315, #316): attached to the
@@ -1443,7 +1512,7 @@ impl Player {
                     {
                         tasks.push(self.reopen_current());
                     }
-                    tasks.push(self.load_sidecar(path));
+                    tasks.push(self.load_subtitle(Subtitle::File(path)));
                 }
                 None => self.note(
                     Level::Warning,
@@ -1706,18 +1775,18 @@ impl Player {
                     move |listed| Message::Listed(Then::Queue, seq, Ok(listed)),
                 )
             }
-            Message::SidecarLoaded(path, parsed) => {
+            Message::SidecarLoaded(subtitle, parsed) => {
                 match parsed {
                     Ok(sidecar) => {
-                        tracing::info!("{} cues from {}", sidecar.len(), path.display());
-                        self.sidecars.insert(path, sidecar);
+                        tracing::info!("{} cues from {subtitle:?}", sidecar.len());
+                        self.sidecars.insert(subtitle, sidecar);
                     }
                     // A missing or malformed sidecar loses the subtitles, not
                     // the film.
                     Err(reason) => {
                         self.note(Level::Warning, reason);
                         if let Some(entry) = self.playlist.current_entry_mut()
-                            && entry.subtitle.as_ref() == Some(&path)
+                            && entry.subtitle.as_ref() == Some(&subtitle)
                         {
                             entry.subtitle = None;
                         }
@@ -1729,6 +1798,14 @@ impl Player {
                 self.activity();
                 self.menu = None;
                 self.attach_subtitles(vec![path], None)
+            }
+            Message::ShowCaption(id) => {
+                self.activity();
+                let shown = Subtitle::Caption(id);
+                if let Some(entry) = self.playlist.current_entry_mut() {
+                    entry.subtitle = Some(shown.clone());
+                }
+                self.load_subtitle(shown)
             }
             Message::LoadSubtitles => {
                 self.menu = None;
@@ -1959,6 +2036,9 @@ impl Player {
                     let name = renditions[next].name.clone();
                     self.note(Level::Info, format!("Audio: {name}"));
                     return self.handle(Message::SelectAudio(name));
+                }
+                if kind == engine::TrackKind::Subtitle && !self.captions().is_empty() {
+                    return self.cycle_caption();
                 }
                 let Some(source) = self.source() else {
                     return Task::none();

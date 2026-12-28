@@ -14,6 +14,7 @@ use iced::{Alignment, Element, Length};
 use super::{icons, style};
 use crate::engine::TrackKind;
 use crate::location::Location;
+use crate::sidecar::Subtitle;
 use crate::youtube;
 use crate::{Menu, Message, Player, SPEEDS};
 
@@ -298,11 +299,11 @@ fn options_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message>
             list = list.push(separator()).push(heading("Subtitles"));
             let current = player.options.subtitle_track;
             let entry = player.playlist.current_entry();
-            let sidecar = entry.and_then(|e| e.subtitle.as_ref());
+            let shown = entry.and_then(|e| e.subtitle.as_ref());
             list = list.push(choice(
                 rows,
                 "Off".into(),
-                current.is_none() && sidecar.is_none(),
+                current.is_none() && shown.is_none(),
                 Message::TrackOff(TrackKind::Subtitle),
             ));
             for track in subtitles {
@@ -313,11 +314,20 @@ fn options_rows<'a>(player: &'a Player, rows: &mut Rows) -> Element<'a, Message>
                     Message::SelectTrack(TrackKind::Subtitle, track.id),
                 ));
             }
+            // The service's own (#930), the viewer's languages first.
+            for caption in player.captions() {
+                list = list.push(choice(
+                    rows,
+                    caption.label(),
+                    shown == Some(&Subtitle::Caption(caption.id.clone())),
+                    Message::ShowCaption(caption.id.clone()),
+                ));
+            }
             for path in entry.map(|e| e.sidecars.as_slice()).unwrap_or_default() {
                 list = list.push(choice(
                     rows,
                     crate::sidecar::label(path, entry.and_then(|e| e.location.path())),
-                    sidecar == Some(path),
+                    shown == Some(&Subtitle::File(path.clone())),
                     Message::ShowSidecar(path.clone()),
                 ));
             }

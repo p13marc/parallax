@@ -193,7 +193,8 @@ a token that expires. An address that names a start (`t=90`, `t=1m30s`,
 YouTube's `start=`) starts there instead, and asks nothing. The position lives beside the recent-files list in
 `$XDG_STATE_HOME/parallax-player/recent`, and is written every 30 s while a
 film plays, so a crash or a logout does not lose it. Volume, mute, speed,
-subtitle size, repeat and the window's size are remembered in `settings`
+subtitle size, repeat, the languages you understand and the window's size are
+remembered in `settings`
 in the same directory; a command-line flag wins over what was remembered.
 A key that changes one of them leaves a short readout on screen.
 
@@ -258,7 +259,7 @@ this far — the player will not open it at all.
 | `.` `,` | step one frame forward / back (pauses) |
 | `+` `-` | subtitle size |
 | `a` | the next audio track (a stream's next language) |
-| `j` | the next subtitle track, then off |
+| `j` | the next subtitle track, then off (of a YouTube video, its own in your languages, if it has any; a `.srt` file is chosen in ⚙) |
 | `s` | playback speed |
 | `Shift+F10` | playback options (⚙) |
 | `↑` `↓` `Home` `End`, `Enter` | in an open ⚙ or ☰ menu: move through its entries, choose one |
@@ -421,6 +422,15 @@ only, and has its IP address in its path — keep it to yourself. A session
 that outlives it asks yt-dlp again. H.264 tops out at 1080p60 on YouTube:
 the VP9 variants above it are not offered. Not done: channel pages, DASH,
 chat.
+
+### Subtitles
+
+A video's subtitles are in the ⚙ menu, and `j` goes round them: the ones in
+the languages you understand (☰) first, the one YouTube made
+from the sound marked "auto-generated". None is on until you choose it. The
+one chosen is downloaded then, and stays on across a quality or language
+change; the next video starts without. A broadcast's are not offered, nor are
+YouTube's machine translations, which it soon refuses to serve.
 
 ### Playlists and feeds
 

@@ -10,6 +10,11 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added
+
+- **Player**: a YouTube video's subtitles, uploaded or auto-generated, are in
+  the ⚙ menu and on `j`, the languages you understand first (#930).
+
 ### Changed
 
 - **Player**: a dubbed YouTube video plays its original sound when you
