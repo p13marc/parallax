@@ -339,6 +339,12 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
         &mut self.demux
     }
 
+    /// Forget what was read ahead: the reader stands elsewhere. In place, for
+    /// a loop does it on every lap.
+    fn read_ahead_again(&mut self) {
+        self.pending.fill_with(|| ReadAhead::Unread);
+    }
+
     /// Read ahead on track index `i`, unless that is done.
     ///
     /// An error leaves the track where it was. [`Error::PoolExhausted`] is
@@ -472,7 +478,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
                 // Rewind and keep going — one keyframe-snapped seek to zero,
                 // then read ahead again.
                 self.demux.seek_all_to_time(0, SeekSnap::Before)?;
-                self.pending = unread(self.tracks.len());
+                self.read_ahead_again();
                 // Re-establish the timeline for the new lap: PTS restart at
                 // zero, running time must not. The executor fills in the
                 // base already consumed (#265).
@@ -542,7 +548,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
                 tracing::warn!("mp4demux: reverse seek range is empty ({start_ns}..{stop_ns})");
                 return EventResult::Error;
             }
-            self.pending = unread(self.tracks.len());
+            self.read_ahead_again();
             self.staged_segment = None;
             self.trick_rate = seek.rate;
             self.rewound = false;
@@ -566,7 +572,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
                     seek.start.position,
                     point.time_ns
                 );
-                self.pending = unread(self.tracks.len());
+                self.read_ahead_again();
                 // A loop rewind may have staged a Segment that this seek just
                 // superseded; emitting it afterwards would re-anchor both pads
                 // at zero on top of the seek's own segment (#265).
