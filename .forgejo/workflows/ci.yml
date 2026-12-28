@@ -119,10 +119,9 @@ jobs:
       web: ${{ steps.classify.outputs.web }}
       deny: ${{ steps.classify.outputs.deny }}
       image: ${{ steps.images.outputs.image }}
-      # `false` on a scheduled or manual run, and when the change defines CI
-      # or the build (a manifest, the lockfile, the toolchain, a workflow,
-      # the script): every test run then builds every test. Each job that
-      # selects reads it as CI_SELECT_TESTS.
+      # `false` on a scheduled or manual run, and when the change touches
+      # what the script's FULL_MATRIX lists: every test run then builds every
+      # test. Each job that selects reads it as CI_SELECT_TESTS.
       select_tests: ${{ steps.classify.outputs.select_tests }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@v7.0.1
@@ -240,7 +239,8 @@ jobs:
   # agreement with this file, and the tests that read the repository rather
   # than run the code — `no_second_paths` greps every crate's source (the
   # player's too, whose changes skip `test`), `readme_features` the README,
-  # `toolchain_pin` the workflows, `crate_versions` the manifests.
+  # `toolchain_pin` the workflows, `crate_versions` the manifests,
+  # `stats_structs` the attributes of the public stats structs.
   audits:
     needs: image
     if: always() && needs.image.result != 'cancelled'
@@ -256,7 +256,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo fmt --check
       - run: python3 scripts/ci_changes.py --self-test
-      - run: cargo test --test no_second_paths --test readme_features --test toolchain_pin --test crate_versions
+      - run: cargo test --test no_second_paths --test readme_features --test toolchain_pin --test crate_versions --test stats_structs
 
   test:
     needs: [changes, image]

@@ -24,16 +24,17 @@ lane that runs three at a time: twenty minutes of wall time for a change to
 the player, which one job reads.
 
 The rules err one way. A file no rule knows runs everything, and so does
-anything that defines CI (the workflows, this script) or the build (a
-manifest, the lockfile, the toolchain) — every job, and every test in every
-test run (`select_tests=false`, `FULL_MATRIX`). Without `--base`, or when
-the diff cannot be computed, everything runs: that is the scheduled and the
-manual run, which are also the backstop for a hole in the test selection.
+anything that defines CI (all of `.forgejo/`, this script) or the build (a
+manifest, the lockfile, the toolchain, `.cargo/`, `.config/`) — every job,
+and every test in every test run (`select_tests=false`, `FULL_MATRIX`, which
+also lists the build scripts). Without `--base`, or when the diff cannot be
+computed, everything runs: that is the scheduled and the manual run, which
+are also the backstop for a hole in the test selection.
 `audits` is not listed because it always runs: it is `cargo fmt` and the
 tests that read the repository rather than the code
-(`no_second_paths`, `readme_features`, `toolchain_pin`, `crate_versions`)
-— which is why a change to the player's source can skip `test`, though
-`no_second_paths` reads that source.
+(`no_second_paths`, `readme_features`, `toolchain_pin`, `crate_versions`,
+`stats_structs`) — which is why a change to the player's source can skip
+`test`, though `no_second_paths` reads that source.
 
 What a rule may leave out is decided by what the job reads:
 
@@ -133,7 +134,7 @@ DEPENDENTS = frozenset({"iced", "test", "workspace_members"})
 # The tests `audits` runs on every change: what they read needs no rule.
 AUDIT_TESTS = frozenset({
     "tests/no_second_paths.rs", "tests/readme_features.rs",
-    "tests/toolchain_pin.rs", "tests/crate_versions.rs",
+    "tests/toolchain_pin.rs", "tests/crate_versions.rs", "tests/stats_structs.rs",
 })
 # Which jobs build and run each part's own tests: a file that source reads
 # (`include_bytes!`, a path off `CARGO_MANIFEST_DIR`, `read_to_string`)
