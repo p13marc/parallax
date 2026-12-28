@@ -26,6 +26,9 @@ impl Player {
     /// Play the entry at `index` because the user chose it — which is when
     /// the resume prompt may ask.
     pub(super) fn open(&mut self, index: usize) -> Task<Message> {
+        // A rebuild that has not landed yet had a place to come back to:
+        // its own film's, not this one's.
+        self.resume_at = None;
         self.play_with(index, true)
     }
 
@@ -252,9 +255,6 @@ impl Player {
             Err(e) => {
                 self.note(Level::Error, format!("{e:#}"));
                 self.status = "no file open".into();
-                // Whatever it was resuming to belongs to a pipeline that
-                // never started; the next file starts at its own beginning.
-                self.resume_at = None;
                 self.skip_failed(request.index)
             }
         }
@@ -267,6 +267,9 @@ impl Player {
     /// presents a frame, not when it builds — otherwise a directory of files
     /// that open and die 200 ms later would be walked forever.
     fn skip_failed(&mut self, index: usize) -> Task<Message> {
+        // A rebuild was to come back to this film's place; the next one
+        // starts at its own beginning.
+        self.resume_at = None;
         self.playlist.mark_failed(index);
         self.failures += 1;
         if give_up(self.failures, self.playlist.len()) {
@@ -704,6 +707,7 @@ impl Player {
     /// Stop playing, without opening anything else.
     pub(super) fn stop_playback(&mut self) -> Task<Message> {
         self.save_position();
+        self.resume_at = None;
         self.status = "no file open".into();
         self.ab = abloop::AbLoop::Off;
         self.ab_wrap = abloop::Wrapper::default();

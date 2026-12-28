@@ -2591,6 +2591,50 @@ async fn an_mp4_text_track_is_offered_and_shown() {
     engine.teardown().await;
 }
 
+/// Answer the probe `player` is waiting for with `result`, after whatever
+/// it left has been torn down.
+fn answer(player: &mut Player, result: Result<engine::Probed, String>) {
+    if matches!(player.stage, Stage::TearingDown { .. }) {
+        let _ = player.update(Message::TornDown);
+    }
+    let Stage::Probing(request) = &player.stage else {
+        panic!("not probing: {:?}", player.stage);
+    };
+    let seq = request.seq;
+    let _ = player.update(Message::Probed(seq, ProbeCell::new(result)));
+}
+
+/// A rebuild comes back to its place in its own film (#938): when it does not
+/// get that far, the film after it starts at its own beginning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_place_of_a_rebuild_is_not_the_next_films() {
+    let rebuilding = || {
+        let mut player = playing_file();
+        player.playlist.extend([PathBuf::from("next.mp4")]);
+        player.position = ClockTime::from_secs(1);
+        let _ = player.reopen_current();
+        assert!(player.resume_at.is_some());
+        player
+    };
+
+    // Another film is chosen first.
+    let mut player = rebuilding();
+    let _ = player.update(Message::Next);
+    assert_eq!(player.playlist.current(), Some(1));
+    assert_eq!(player.resume_at, None);
+
+    // The rebuild fails, and the list moves on.
+    let mut player = rebuilding();
+    answer(&mut player, Err("gone".into()));
+    assert_eq!(player.playlist.current(), Some(1));
+    assert_eq!(player.resume_at, None);
+
+    // The film is taken off the list.
+    let mut player = rebuilding();
+    let _ = player.update(Message::Remove(0));
+    assert_eq!(player.resume_at, None);
+}
+
 /// #327: a file's chapters are probed, mark the seek bar, and PgUp/PgDn
 /// step through them to the frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
