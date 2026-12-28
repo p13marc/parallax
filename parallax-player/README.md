@@ -199,8 +199,9 @@ by its page, under whichever of its addresses it is opened by next —
 `youtu.be/…`, `watch?v=…&t=…` and `shorts/…` are one video; a live stream
 and a playlist's own address are not, having no position to come back to and
 a token that expires. An address that names a start (`t=90`, `t=1m30s`,
-YouTube's `start=`) starts there instead, and asks nothing. The position lives beside the recent-files list in
-`$XDG_STATE_HOME/parallax-player/recent`, and is written every 30 s while a
+YouTube's `start=`) starts there instead, and asks nothing. The position lives in the recent-files list,
+`$XDG_STATE_HOME/parallax-player/recent` — the last 200 things opened, of
+which the start page shows five — and is written every 30 s while a
 film plays, so a crash or a logout does not lose it. Volume, mute, speed,
 subtitle size, repeat, the languages you understand and the window's size are
 remembered in `settings`
