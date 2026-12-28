@@ -531,10 +531,11 @@ pub struct FMp4MuxStats {
 /// **A fragment ends** at a video keyframe, once it holds at least
 /// [`with_fragment_duration`](Self::with_fragment_duration) of video (one
 /// second by default); without video, or once the video track has ended
-/// ([`end_track`](Self::end_track)), as soon as the audio reaches that
-/// duration. A sample's duration is the next sample's decode time minus its
-/// own, so each track keeps its newest sample back until the next arrives,
-/// and only a track's last sample has its duration taken on trust.
+/// ([`end_track`](Self::end_track)) and the audio has got as far, as soon as
+/// the audio reaches that duration. A sample's duration is the next
+/// sample's decode time minus its own, so each track keeps its newest sample
+/// back until the next arrives, and only a track's last sample has its
+/// duration taken on trust.
 ///
 /// **The init segment waits for every declared track** to say what it is:
 /// the video at its first keyframe (what comes before one is dropped and
@@ -1065,7 +1066,15 @@ impl<S: UnitStore> FMp4Writer<S> {
         let at_boundary = match driving.kind {
             // The keyframe that ends this fragment opens the next.
             Kind::Video => driving.open.is_some_and(|s| s.sync),
-            Kind::Audio => true,
+            // The video that ended is all behind it: this fragment is stamped
+            // with the video's time, and the next one, which opens with this
+            // sample, must not go back from there.
+            Kind::Audio => driving.open.is_some_and(|open| {
+                self.tracks
+                    .iter()
+                    .filter_map(|t| t.samples.last())
+                    .all(|last| last.pts_ns <= open.pts_ns)
+            }),
         };
         (full && at_boundary).then(|| self.cut_all())
     }
@@ -2256,6 +2265,44 @@ mod tests {
         assert_eq!(last(video), want, "each video frame once");
         let want: Vec<u8> = (0..470u64).map(|n| n as u8).collect();
         assert_eq!(last(audio), want, "each audio frame once");
+    }
+
+    /// Audio still behind the video when it ends catches up before it ends a
+    /// fragment (#910). A fragment that holds video is stamped with the
+    /// video's time: cut at once, the ones after it went back to where the
+    /// audio was, and a step back longer than a segment is a break in the
+    /// timeline to `HlsSink` and `DashSink`.
+    #[test]
+    fn late_audio_catches_up_with_the_ended_video_first() {
+        let mut writer = FMp4Writer::new(VecStore)
+            .with_video()
+            .with_audio(Some(audio_config()));
+        // Nine seconds and a bit of video, a keyframe a second, against one
+        // frame of audio.
+        let (unit, meta) = audio_unit(0);
+        writer.push(1, &unit, &meta).unwrap();
+        let mut starts = Vec::new();
+        let mut drain = |writer: &mut FMp4Writer<VecStore>| {
+            while let Some(unit) = writer.pop() {
+                if !unit.metadata().flags.contains(BufferFlags::HEADER) {
+                    starts.push(unit.metadata().pts);
+                }
+            }
+        };
+        for n in 0..230u64 {
+            let (au, meta) = access_unit(n as u8, n % 25 == 0, n * 40);
+            writer.push(0, &au, &meta).unwrap();
+            drain(&mut writer);
+        }
+        writer.end_track(0);
+        // Twelve seconds of audio.
+        for n in 1..563u64 {
+            let (unit, meta) = audio_unit(n);
+            writer.push(1, &unit, &meta).unwrap();
+            drain(&mut writer);
+        }
+        assert_eq!(starts.len(), 9 + 3, "the video's, then the audio's");
+        assert!(starts.is_sorted(), "a fragment went back: {starts:?}");
     }
 
     /// A video track of one frame, a still picture, that states its decode
