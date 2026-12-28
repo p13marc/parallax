@@ -763,6 +763,10 @@ pub struct AnchorGate {
     /// The newest seek a buffer was given up for while paused
     /// ([`superseded`](Self::superseded)).
     given_up_for: u64,
+    /// A picture of this generation went up while paused and left the
+    /// playout delay to be held. The buffers behind it are for after the
+    /// resume, and wait out a further pause.
+    shown_early: bool,
 }
 
 impl Default for AnchorGate {
@@ -774,6 +778,7 @@ impl Default for AnchorGate {
             claimed: None,
             pictures: false,
             given_up_for: INITIAL_GENERATION,
+            shown_early: false,
         }
     }
 }
@@ -821,6 +826,7 @@ impl AnchorGate {
         self.generation = generation;
         self.waited = Duration::ZERO;
         self.claimed = None;
+        self.shown_early = false;
     }
 
     /// Whether a flushing seek has abandoned the buffer this sink is
@@ -865,6 +871,7 @@ impl AnchorGate {
         if !self.pictures
             || self.generation == INITIAL_GENERATION
             || !sync.is_paused()
+            || self.shown_early
             || sync.is_anchored(self.generation)
         {
             return None;
@@ -875,6 +882,7 @@ impl AnchorGate {
         }
         // Not claimed: the next buffer, after the resume, holds the delay
         // and fixes the origin, or waits for the master to.
+        self.shown_early = true;
         Some(Anchor::Ready)
     }
 
@@ -889,7 +897,10 @@ impl AnchorGate {
     /// Comparing against the generation instead would look tidier and would
     /// be a trap — an element that declares seekability and then declines the
     /// seek leaves the epoch permanently ahead, and every buffer thereafter
-    /// would be dropped.
+    /// would be dropped. The exception is a gate of
+    /// [pictures](Self::for_pictures) while paused: a seek whose flush has
+    /// not come yet supersedes too, once for each seek
+    /// ([`superseded`](Self::superseded)).
     pub async fn settle(&mut self, sync: &SyncHandle, entered_at: u64) -> Anchor {
         // Already dealt with by this sink: the common path, and the reason it
         // costs an atomic load rather than the anchor's mutex per buffer.
@@ -1350,6 +1361,35 @@ mod tests {
             let started = tokio::time::Instant::now();
             assert_eq!(gate.settle(&sync, 16).await, Anchor::Yours);
             assert_eq!(started.elapsed(), delay);
+        }
+    }
+
+    /// One picture goes up while paused, whatever pauses follow in the hold:
+    /// the one behind it waits, or it would be shown against the origin of
+    /// the place before and dropped as late.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_pause_in_the_playout_delay_shows_nothing_more() {
+        let delay = Duration::from_millis(500);
+        for master in [None, Some(0)] {
+            let base = delayed(master, delay);
+            base.note_flush(16);
+            base.set_paused(true);
+            let sync = SyncHandle::new(Arc::clone(&base), base.role_for(1));
+            let mut gate = AnchorGate::for_pictures();
+            gate.open(16);
+            assert_eq!(gate.settle(&sync, 16).await, Anchor::Ready);
+
+            base.set_paused(false);
+            let pause = Arc::clone(&base);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                pause.set_paused(true);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                pause.set_paused(false);
+            });
+            let started = tokio::time::Instant::now();
+            assert_eq!(gate.settle(&sync, 16).await, Anchor::Yours);
+            assert!(started.elapsed() > Duration::from_secs(60), "{master:?}");
         }
     }
 

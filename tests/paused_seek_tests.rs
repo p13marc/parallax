@@ -18,8 +18,8 @@ mod sync;
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
 use parallax::element::{
-    AsyncSink, ConsumeContext, Demuxer, DemuxerProduce, Output, PadAddedCallback, PadId,
-    ProduceContext, ProduceResult, RoutedOutput, Source, Transform,
+    AsyncSink, AsyncTransform, ConsumeContext, Demuxer, DemuxerProduce, Output, PadAddedCallback,
+    PadId, ProduceContext, ProduceResult, RoutedOutput, Source, Transform,
 };
 use parallax::elements::AppVideoSink;
 use parallax::error::{Error, Result};
@@ -908,6 +908,50 @@ async fn the_last_pictures_of_a_film_with_sound_can_be_stepped_back_from() {
     }
 }
 
+/// A stream whose end takes a moment to come through, as a decoder's does.
+struct LateEnd;
+
+impl AsyncTransform for LateEnd {
+    async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        Ok(Output::single(buffer))
+    }
+
+    async fn flush(&mut self) -> Result<Output> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(Output::None)
+    }
+}
+
+/// A seek past the end, and a pause between the window's end and the
+/// speaker's. The speaker keeps its end for the resume, so it is not at its
+/// end, and the window stays for the seek back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_between_the_ends_keeps_the_window() {
+    let mut pipeline = Pipeline::new();
+    let demux = pipeline.add_demuxer("demux", AvFilm::new(500));
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let window = pipeline.add_async_sink("window", app);
+    let late = pipeline.add_async_transform("late", LateEnd);
+    let speaker = pipeline.add_async_sink("speaker", ClockAudioSink::new(RATE, 2, 2));
+    pipeline.link_pads(demux, "video", window, "sink").unwrap();
+    pipeline.link_pads(demux, "other", late, "sink").unwrap();
+    pipeline.link(late, speaker).unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let screen = host(Arc::clone(&mailbox));
+    until(|| on(&screen).len() >= 3, "playback").await;
+
+    assert!(handle.seek(step_to(60_000)).await);
+    until(|| mailbox.end_reason().is_some(), "the window's end").await;
+    handle.pause();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let shown = paused_seek(&handle, &screen, step_to(2_000)).await;
+    assert_eq!(pts_of(&shown), [2_000]);
+    handle.resume();
+    until(|| on(&screen).last().unwrap().pts > 2_200, "playback").await;
+    handle.abort_and_wait().await;
+}
+
 /// The sound goes on for longer than a seek has to be answered (10 s): the
 /// first seek after that is not taken for one nobody answered.
 #[tokio::test(flavor = "multi_thread")]
@@ -1407,11 +1451,17 @@ async fn a_pause_before_a_seeks_picture_still_shows_it() {
         "the seek",
     )
     .await;
-    let before = on(&screen).len();
     handle.pause();
-    until(|| on(&screen).len() > before, "the picture").await;
+    // The seek is reported done before its flush gets here: a picture from
+    // before it may still come up.
+    let after = || {
+        let mut shown = on(&screen);
+        shown.retain(|shown| shown.pts >= 8_000);
+        shown
+    };
+    until(|| !after().is_empty(), "the picture").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let shown = on(&screen)[before..].to_vec();
+    let shown = after();
     assert_eq!(pts_of(&shown), [8_280]);
     assert!(shown[0].paused);
     handle.abort_and_wait().await;

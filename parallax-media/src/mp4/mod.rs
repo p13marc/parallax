@@ -1463,20 +1463,39 @@ impl<R: Read + Seek, S: UnitStore + Default> Mp4Demux<R, S> {
     /// track. Files without a video track resolve the target on the first
     /// track instead.
     ///
+    /// A track without samples is left out: a recording whose microphone
+    /// never delivered has one. Where no track has any, that is the error.
+    /// A seek that fails moves no track.
+    ///
     /// Returns the seek point of the reference track.
     pub fn seek_all_to_time(&mut self, target_ns: u64, snap: SeekSnap) -> Result<Mp4SeekPoint> {
+        let before = self.sample_indices.clone();
+        let sought = self.seek_tracks_to_time(target_ns, snap);
+        if sought.is_err() {
+            self.sample_indices = before;
+        }
+        sought
+    }
+
+    fn seek_tracks_to_time(&mut self, target_ns: u64, snap: SeekSnap) -> Result<Mp4SeekPoint> {
+        let with_samples = |id: &u32| {
+            self.tracks
+                .iter()
+                .any(|track| track.id == *id && track.sample_count > 0)
+        };
         let reference = self
             .video_track_id()
-            .or_else(|| self.tracks.first().map(|t| t.id))
-            .ok_or_else(|| Error::Config("MP4 has no tracks to seek".into()))?;
+            .filter(with_samples)
+            .or_else(|| self.tracks.iter().map(|t| t.id).find(with_samples))
+            .ok_or_else(|| Error::Config("MP4 has no samples to seek in".into()))?;
 
         let point = self.seek_to_time(reference, target_ns, snap)?;
 
         let other_ids: Vec<u32> = self
             .tracks
             .iter()
+            .filter(|t| t.id != reference && t.sample_count > 0)
             .map(|t| t.id)
-            .filter(|id| *id != reference)
             .collect();
         for id in other_ids {
             self.seek_to_time(id, point.time_ns, SeekSnap::Before)?;

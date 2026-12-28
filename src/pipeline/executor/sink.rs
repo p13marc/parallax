@@ -353,16 +353,6 @@ pub(super) fn spawn_sink_task(
                                 .await;
                             }
                         }
-                        // A run that has ended stays ended, paused or not,
-                        // unless a seek's viewer is still looking, or
-                        // another sink is not at its end.
-                        match stashed {
-                            Some(Message::Error(_)) => break,
-                            Some(Message::Eos) if !generation.opened && !ends.others_playing() => {
-                                break;
-                            }
-                            _ => {}
-                        }
                         // A flush on its way here (#531): a node above has
                         // handled a seek with one, for a seek this sink sent
                         // on or one that began above it, and the seek ledger
@@ -384,6 +374,24 @@ pub(super) fn spawn_sink_task(
                         let flush_coming = up_marker
                             .as_ref()
                             .is_some_and(|marker| marker.flush_under_way(generation.answered));
+                        // A run that has ended stays ended, paused or not,
+                        // unless a seek's viewer is still looking, or
+                        // another sink is not at its end. An end that waits
+                        // for the resume, or that a flush is about to take
+                        // back, is not counted as one: the others would
+                        // leave on the strength of it.
+                        match stashed {
+                            Some(Message::Error(_)) => break,
+                            Some(Message::Eos) if !generation.opened => {
+                                if !flush_coming {
+                                    ends.reached();
+                                }
+                                if !ends.others_playing() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
                         if flush_coming {
                             if matches!(stashed, Some(Message::Buffer(..))) {
                                 count += 1;
@@ -437,9 +445,6 @@ pub(super) fn spawn_sink_task(
                             Some(terminal) => {
                                 // No picture is coming any more, only a seek.
                                 generation.owed.settle();
-                                if matches!(terminal, Message::Eos) {
-                                    ends.reached();
-                                }
                                 stashed = Some(terminal);
                             }
                             // Every sender is gone, and the queue is empty.
@@ -669,7 +674,6 @@ pub(super) fn spawn_sink_task(
                         );
                     }
                     Some(Message::Eos) => {
-                        ends.reached();
                         // #391: a flushing seek this sink sent upstream may
                         // still come back as a flush — the seek and the end
                         // passed each other on the way, and the source
@@ -687,12 +691,19 @@ pub(super) fn spawn_sink_task(
                         let mut told = false;
                         let reopened = loop {
                             let ledger = up_marker.as_ref().map(SeekMarker::changed);
-                            let sinks = ends.changed();
                             let awaited = up_marker
                                 .as_ref()
                                 .is_some_and(|marker| marker.awaits_flush(generation.answered));
                             unanswered &= awaited;
                             let awaited = awaited && !unanswered;
+                            // One a seek is to take back is not an end the
+                            // others may leave on.
+                            if awaited {
+                                ends.reopened();
+                            } else {
+                                ends.reached();
+                            }
+                            let sinks = ends.changed();
                             if awaited {
                                 if !std::mem::replace(&mut holding, true) {
                                     tracing::debug!(

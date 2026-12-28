@@ -26,9 +26,24 @@ use super::*;
 /// of would never stop.
 pub(super) const PREROLL_LIMIT: Duration = Duration::from_secs(30);
 
-/// The cell a sink asks through: the epoch of the flush that wants a
-/// picture, or 0.
-pub(super) type PictureCell = Arc<AtomicU64>;
+/// How often a producer still goes round for the other sinks once one of
+/// them has its picture. They are fed from the same place, so theirs is a
+/// decoder's delay away. One that can get none (a closed valve in front of
+/// it) must not have the source run on: where every link on the way sheds,
+/// nothing else would stop it, and the film would be somewhere else at the
+/// resume.
+pub(super) const PREROLL_TAIL: u32 = 64;
+
+/// The cell a sink asks through.
+#[derive(Debug, Default)]
+pub(super) struct Picture {
+    /// The epoch of the flush that wants a picture, or 0.
+    asked: AtomicU64,
+    /// The epoch of the last one that got it, or 0.
+    answered: AtomicU64,
+}
+
+pub(super) type PictureCell = Arc<Picture>;
 
 /// The sink's side. `None` for a sink that takes no raw video, which never
 /// asks.
@@ -42,14 +57,19 @@ impl PictureOwed {
     /// A flush of `epoch` arrived: a picture is owed.
     pub(super) fn ask(&self, epoch: u64) {
         if let Some(cell) = &self.0 {
-            cell.store(epoch.max(1), Ordering::Release);
+            cell.answered.store(0, Ordering::Release);
+            cell.asked.store(epoch.max(1), Ordering::Release);
         }
     }
 
     /// The picture was taken, or none is coming before the resume.
     pub(super) fn settle(&self) {
         if let Some(cell) = &self.0 {
-            cell.store(0, Ordering::Release);
+            let epoch = cell.asked.load(Ordering::Acquire);
+            if epoch != 0 {
+                cell.answered.store(epoch, Ordering::Release);
+                cell.asked.store(0, Ordering::Release);
+            }
         }
     }
 
@@ -61,14 +81,16 @@ impl PictureOwed {
     pub(super) fn is_asked(&self) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|cell| cell.load(Ordering::Acquire) != 0)
+            .is_some_and(|cell| cell.asked.load(Ordering::Acquire) != 0)
     }
 }
 
 impl Drop for PictureOwed {
     /// The sink is gone, and nobody waits for its picture.
     fn drop(&mut self) {
-        self.settle();
+        if let Some(cell) = &self.0 {
+            cell.asked.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -85,7 +107,9 @@ struct Answering {
     epoch: u64,
     /// When this producer first heard of it.
     since: tokio::time::Instant,
-    /// [`PREROLL_LIMIT`] ran out.
+    /// Rounds gone since another sink had its picture ([`PREROLL_TAIL`]).
+    tail: u32,
+    /// [`PREROLL_LIMIT`] or the tail ran out.
     given_up: bool,
 }
 
@@ -104,7 +128,7 @@ impl PrerollWatch {
         let epoch = self
             .cells
             .iter()
-            .map(|cell| cell.load(Ordering::Acquire))
+            .map(|cell| cell.asked.load(Ordering::Acquire))
             .max()
             .unwrap_or(0);
         if epoch == 0 {
@@ -116,6 +140,7 @@ impl PrerollWatch {
             self.answering = Some(Answering {
                 epoch,
                 since: now,
+                tail: 0,
                 given_up: false,
             });
         }
@@ -130,6 +155,15 @@ impl PrerollWatch {
                 self.name
             );
         }
+        if !answering.given_up
+            && self
+                .cells
+                .iter()
+                .any(|cell| cell.answered.load(Ordering::Acquire) == epoch)
+        {
+            answering.tail += 1;
+            answering.given_up = answering.tail > PREROLL_TAIL;
+        }
         !answering.given_up
     }
 }
@@ -139,7 +173,7 @@ mod tests {
     use super::*;
 
     fn cell() -> PictureCell {
-        Arc::new(AtomicU64::new(0))
+        PictureCell::default()
     }
 
     #[test]
@@ -177,6 +211,21 @@ mod tests {
         assert!(watch.wanted());
         owed[1].settle();
         assert!(!watch.wanted());
+    }
+
+    /// One that gets none while another has its picture is not waited for
+    /// long, and a newer flush gets the whole tail again.
+    #[test]
+    fn a_sink_that_gets_no_picture_is_left_behind_by_one_that_did() {
+        let cells = [cell(), cell()];
+        let owed = cells.clone().map(|cell| PictureOwed::new(Some(cell)));
+        let mut watch = PrerollWatch::new("src", cells.to_vec());
+        for epoch in [16, 32] {
+            owed.iter().for_each(|owed| owed.ask(epoch));
+            assert!((0..200).all(|_| watch.wanted()), "neither has one yet");
+            owed[0].settle();
+            assert_eq!((0..200).filter(|_| watch.wanted()).count(), 64);
+        }
     }
 
     /// A producer nobody below can satisfy gives up, and a newer flush gets

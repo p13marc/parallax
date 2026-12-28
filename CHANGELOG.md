@@ -238,6 +238,12 @@ commit messages and the Forgejo releases.
   the clock where it is. It went back by the latency PipeWire reports, about
   20 ms each time, so after a held step key the picture ran without a clock
   for the first half second, and after any seek it was 20 ms late (#951).
+- A seek to exactly a keyframe of a Matroska file lands on it and not on the
+  next one: in the player, Home skipped up to ten seconds of a film (#950).
+- An MP4 file with an empty track, as a recording without sound has, can be
+  sought in and looped; the seek was refused and the pictures jumped all the
+  same. A loop with nothing to play ends instead of overflowing the stack
+  (#950).
 - An MP4 file played through a full output arena loses no sample: the reader
   took the shortage for the end of the track, whose sound or picture then
   stopped (#950).

@@ -107,6 +107,9 @@ pub struct Mp4DemuxSource<R: Read + Seek + Send> {
     reported: bool,
     /// Read-ahead of one sample per track, for DTS-ordered interleaving.
     pending: Vec<ReadAhead>,
+    /// Went back to the top and has sent nothing since: a lap with nothing
+    /// to send must not be followed by another.
+    rewound: bool,
     /// Restart from the top at EOS instead of ending (see [`with_loop`](Self::with_loop)).
     looping: crate::control::LoopControl,
     /// A Segment staged for the executor to emit on every pad before the
@@ -158,6 +161,7 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
             bus: None,
             reported: false,
             pending,
+            rewound: false,
             looping: crate::control::LoopControl::new(false),
             staged_segment: None,
             trick_rate: 1.0,
@@ -463,7 +467,8 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
             .map(|(i, _)| i);
 
         let Some(i) = next else {
-            if self.looping.is_enabled() {
+            if self.looping.is_enabled() && !self.rewound {
+                self.rewound = true;
                 // Rewind and keep going — one keyframe-snapped seek to zero,
                 // then read ahead again.
                 self.demux.seek_all_to_time(0, SeekSnap::Before)?;
@@ -483,6 +488,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
         else {
             unreachable!("selected a pending sample");
         };
+        self.rewound = false;
         Ok(DemuxerProduce::Routed(RoutedOutput::single(
             self.tracks[i].1,
             sample.buffer,
@@ -539,6 +545,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
             self.pending = unread(self.tracks.len());
             self.staged_segment = None;
             self.trick_rate = seek.rate;
+            self.rewound = false;
             self.stop_ns = None;
             self.reverse_end_ns = start_ns;
             self.reverse_cursor_ns = Some(stop_ns - 1);
@@ -568,6 +575,7 @@ impl<R: Read + Seek + Send> crate::element::Demuxer for Mp4DemuxSource<R> {
                 // the next handled seek changes it (rate 0 is nonsense —
                 // treat as normal). A forward seek always leaves reverse.
                 self.trick_rate = if seek.rate > 0.0 { seek.rate } else { 1.0 };
+                self.rewound = false;
                 self.reverse_cursor_ns = None;
                 // Honor the seek's stop (#165): playback ends there. A seek
                 // without a stop clears any previous one.
@@ -648,6 +656,64 @@ mod tests {
                 }
                 Err(e) => panic!("{e}"),
             }
+        }
+    }
+
+    /// A recording whose microphone never delivered has a sound track with
+    /// nothing in it. It can be sought in, and looped.
+    #[test]
+    fn a_track_without_samples_does_not_stop_a_seek() {
+        use crate::elements::{Mp4AudioTrackConfig, Mp4Mux, Mp4MuxConfig, Mp4VideoTrackConfig};
+        let mut mux = Mp4Mux::new(std::io::Cursor::new(Vec::new()), Mp4MuxConfig::vp9()).unwrap();
+        let video = mux
+            .add_video_track(Mp4VideoTrackConfig::vp9(16, 16))
+            .unwrap();
+        mux.add_audio_track(Mp4AudioTrackConfig::aac(48_000, 2))
+            .unwrap();
+        let ms = crate::clock::ClockTime::from_millis;
+        for n in 0..100 {
+            mux.write_video_sample(video, &[0; 32], ms(n * 40), ms(n * 40), ms(40), n % 10 == 0)
+                .unwrap();
+        }
+        let film = mux.finish().unwrap().into_inner();
+        let len = film.len() as u64;
+        let demux = Mp4Demux::new(std::io::Cursor::new(film), len).unwrap();
+        let mut source = Mp4DemuxSource::new(demux);
+        assert_eq!(source.tracks.len(), 2);
+        let next = |source: &mut Mp4DemuxSource<_>| match source.produce().unwrap() {
+            DemuxerProduce::Routed(output) => {
+                let (_, buffer) = output.into_iter().next().unwrap();
+                Some(buffer.metadata().pts)
+            }
+            _ => None,
+        };
+        assert_eq!(next(&mut source), Some(ms(0)));
+        let seek = crate::event::Event::Seek(crate::event::SeekEvent::new_time(ms(2_000)));
+        assert!(source.handle_upstream_event(&seek).is_handled());
+        for n in 50..100 {
+            assert_eq!(next(&mut source), Some(ms(n * 40)));
+        }
+        assert_eq!(next(&mut source), None);
+        source.looping.set_enabled(true);
+        assert_eq!(next(&mut source), Some(ms(0)), "round again");
+    }
+
+    /// Fast forward sends only pictures, so a film without any has nothing to
+    /// send, lap after lap: that is the end, not a loop.
+    #[test]
+    fn a_loop_with_nothing_to_send_ends() {
+        let demux = Mp4Demux::new(std::io::Cursor::new(FILM), FILM.len() as u64).unwrap();
+        let mut source = Mp4DemuxSource::new(demux);
+        source.tracks.retain(|(_, pad)| pad.0 == 1);
+        source.pending = unread(source.tracks.len());
+        source.looping.set_enabled(true);
+        source.trick_rate = 2.0;
+        assert!(matches!(source.produce(), Ok(DemuxerProduce::Eos)));
+        // At its own speed it goes round.
+        source.trick_rate = 1.0;
+        source.rewound = false;
+        for _ in 0..500 {
+            assert!(matches!(source.produce(), Ok(DemuxerProduce::Routed(_))));
         }
     }
 

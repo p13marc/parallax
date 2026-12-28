@@ -676,11 +676,8 @@ pub struct AlsaSink {
     frame_size: usize,
     /// Clock provider for automatic pipeline clock selection.
     clock_provider: AudioClockProvider,
-    /// Frames handed to the device so far.
-    written_frames: u64,
-    /// `written_frames` when the device was last emptied: what was written
-    /// since is all it can hold ([`frames_held`]).
-    emptied_at: u64,
+    /// Frames handed to the device so far, which the clock is built on.
+    written: Written,
     /// Whether the hardware supports `snd_pcm_pause` (queried at setup).
     can_pause: bool,
     /// Whether the device is currently paused via `snd_pcm_pause`.
@@ -867,8 +864,7 @@ impl AlsaSink {
             format,
             frame_size,
             clock_provider,
-            written_frames: 0,
-            emptied_at: 0,
+            written: Written::default(),
             can_pause,
             dev_paused: false,
             poll: None,
@@ -947,11 +943,8 @@ impl AlsaSink {
         let Ok(delay) = self.pcm.delay() else {
             return;
         };
-        let queued = delay.max(0) as u64;
-        self.position.update(
-            self.written_frames.saturating_sub(queued),
-            std::time::Instant::now(),
-        );
+        self.position
+            .update(self.written.played(delay), std::time::Instant::now());
     }
 
     /// The frames of this sink's that the device still holds.
@@ -959,15 +952,14 @@ impl AlsaSink {
     /// In an XRUN the delay query fails; that is nothing held, the device
     /// already discarded its buffer on its own.
     fn held(&self) -> u64 {
-        let delay = self.pcm.delay().unwrap_or(0);
-        frames_held(delay, self.written_frames, self.emptied_at)
+        self.written.held(self.pcm.delay().unwrap_or(0))
     }
 
     /// Discard whatever the device still holds and reconcile the frame
     /// accounting the master clock is built on.
     ///
     /// One primitive for every discontinuity, so the clock arithmetic lives
-    /// in exactly one place (see [`rebase_written`]):
+    /// in exactly one place (see [`Written::empty`]):
     /// - flush-seek (`count_as_played = false`): the queued frames belong to
     ///   the abandoned stream position — *cancel* them, so the published
     ///   position stays where playback actually got to, with no jump;
@@ -976,23 +968,22 @@ impl AlsaSink {
     ///   the advance in one deliberate step instead of letting the
     ///   interpolation clamp absorb a mystery jump.
     fn discard_queued(&mut self, count_as_played: bool) {
-        let queued = self.held();
+        let delay = self.pcm.delay().unwrap_or(0);
         let _ = self.pcm.drop();
         let _ = self.pcm.prepare();
         // snd_pcm_drop leaves any pause state behind with the stream.
         self.dev_paused = false;
-        self.written_frames = rebase_written(self.written_frames, queued, count_as_played);
+        self.written.empty(delay, count_as_played);
         let now = std::time::Instant::now();
         if !count_as_played {
             // Restart real playback after an EOS-released clock, from where
             // the released clock got to: the count goes on from there, or the
             // clock would hold still until the device caught up (#610).
             if let Some(reached) = self.position.unrelease(now) {
-                self.written_frames = self.position.frames_at(reached);
+                self.written.go_on_from(self.position.frames_at(reached));
             }
         }
-        self.emptied_at = self.written_frames;
-        self.position.update(self.written_frames, now);
+        self.position.update(self.written.frames, now);
         if !count_as_played {
             // A flush: the device is stopped and empty until fresh audio
             // arrives, which may be a while. Hold the clock at what was
@@ -1106,31 +1097,56 @@ impl AlsaSink {
     }
 }
 
-/// How many of the frames written since the device was emptied it still holds,
-/// when `snd_pcm_delay` answers `delay`.
-///
-/// The delay is not that number: through PipeWire's plugin it includes the
-/// graph's own latency, and an empty device answers 20 ms or so (#951). Taken
-/// for frames to cancel, it put the clock back by as much at every flush, and
-/// a held step key while paused is a dozen of those a second: at the resume
-/// the clock stood still until the count had caught up.
-fn frames_held(delay: i64, written: u64, emptied_at: u64) -> u64 {
-    u64::try_from(delay)
-        .unwrap_or(0)
-        .min(written.saturating_sub(emptied_at))
+/// The count of frames handed to a device, and what a discontinuity makes of
+/// it. Apart from the sink so that the arithmetic is tested without a sound
+/// card, at whatever delay a device may report.
+#[derive(Debug, Default)]
+struct Written {
+    /// Frames written so far, less those cancelled.
+    frames: u64,
+    /// `frames` when the device was last emptied.
+    emptied_at: u64,
 }
 
-/// What `written_frames` becomes after discarding `queued` device frames.
-///
-/// Cancelled content (flush) is subtracted so the played count — and with it
-/// the master clock — continues from what was actually heard; skipped content
-/// (underrun, unpausable-hardware pause) stands, so stream time steps over
-/// the gap. Free function so the arithmetic unit-tests without a sound card.
-fn rebase_written(written: u64, queued: u64, count_as_played: bool) -> u64 {
-    if count_as_played {
-        written
-    } else {
-        written.saturating_sub(queued)
+impl Written {
+    /// How many of these frames the device has played, when `snd_pcm_delay`
+    /// answers `delay`.
+    fn played(&self, delay: i64) -> u64 {
+        self.frames.saturating_sub(delay.max(0) as u64)
+    }
+
+    /// How many of these frames the device still holds: no more than were
+    /// written since it was emptied.
+    ///
+    /// The delay is not that number: through PipeWire's plugin it includes
+    /// the graph's own latency, and an empty device answers 20 ms or so
+    /// (#951). Taken for frames to cancel, it put the clock back by as much
+    /// at every flush, and a held step key while paused is a dozen of those a
+    /// second: at the resume the clock stood still until the count had caught
+    /// up.
+    fn held(&self, delay: i64) -> u64 {
+        (delay.max(0) as u64).min(self.frames.saturating_sub(self.emptied_at))
+    }
+
+    /// The device was emptied, when it answered `delay`.
+    ///
+    /// Cancelled content (flush) is subtracted so the played count — and with
+    /// it the master clock — continues from what was actually heard; skipped
+    /// content (underrun, unpausable-hardware pause) stands, so stream time
+    /// steps over the gap.
+    fn empty(&mut self, delay: i64, count_as_played: bool) {
+        if !count_as_played {
+            self.frames -= self.held(delay);
+        }
+        self.emptied_at = self.frames;
+    }
+
+    /// The device, empty, goes on from `frames`.
+    fn go_on_from(&mut self, frames: u64) {
+        *self = Self {
+            frames,
+            emptied_at: frames,
+        };
     }
 }
 
@@ -1171,7 +1187,7 @@ impl AlsaSink {
                 Ok(0) => self.wait_for_room().await,
                 Ok(frames_written) => {
                     written += frames_written * self.frame_size;
-                    self.written_frames += frames_written as u64;
+                    self.written.frames += frames_written as u64;
                     // Republish after every accepted chunk: the clock is the
                     // pipeline's master, so it should not go stale inside a
                     // long buffer.
@@ -1283,10 +1299,11 @@ impl AsyncSink for AlsaSink {
         // Define running-time zero for this generation, on behalf of the
         // whole pipeline (#265). This sink is the master because the clock
         // *is* its device's progress, so the honest anchor is: this sample
-        // is heard when the clock reaches `now + delay`, where `delay` is
-        // the audio already queued ahead of it. Right after a flush that is
-        // zero; at start-up it is a device buffer's worth, which used to go
-        // unaccounted and made every paced branch run that much early.
+        // is heard when the clock has played what this sink wrote ahead of
+        // it. That is nothing at start-up and after a flush, unless buffers
+        // that map to no running time went before. The device's own latency
+        // is not added: the clock counts what has been heard, so it is
+        // already in it (#951).
         //
         // With a playout delay the gate holds this buffer first (#347), and
         // a seek during the hold abandons it: it is not played.
@@ -1623,13 +1640,13 @@ mod tests {
         );
         let float = buffer(Some(AudioFormat::new(48_000, 2, SampleFormat::F32Le)));
         assert!(sink.consume(&ConsumeContext::new(&float)).await.is_err());
-        assert_eq!(sink.written_frames, 0, "nothing refused was played");
+        assert_eq!(sink.written.frames, 0, "nothing refused was played");
 
         let stereo = buffer(Some(AudioFormat::new(48_000, 2, SampleFormat::S16Le)));
         sink.consume(&ConsumeContext::new(&stereo)).await.unwrap();
         let unstated = buffer(None);
         sink.consume(&ConsumeContext::new(&unstated)).await.unwrap();
-        assert_eq!(sink.written_frames, 2 * 1024, "both played");
+        assert_eq!(sink.written.frames, 2 * 1024, "both played");
     }
 
     /// The master holds its first buffer for the playout delay (#347); a
@@ -1669,7 +1686,7 @@ mod tests {
             "the seek ended the hold"
         );
         assert_eq!(
-            sink.written_frames, 0,
+            sink.written.frames, 0,
             "the abandoned buffer was not played"
         );
         assert!(!base.is_anchored(crate::pipeline::sync::INITIAL_GENERATION));
@@ -1848,37 +1865,39 @@ mod tests {
         }
     }
 
+    /// Flush: the count falls back to what was actually heard, and the
+    /// published position cannot jump. Underrun, or a pause the hardware
+    /// cannot do: the frames are gone but stream time must step over them.
     #[test]
-    fn cancelling_queued_frames_rewinds_the_written_count() {
-        // Flush: 10_000 written, 4_096 still queued → the count falls back to
-        // what was actually heard, and the published position cannot jump.
-        assert_eq!(rebase_written(10_000, 4_096, false), 5_904);
-        // Never underflows, even if the delay query over-reports.
-        assert_eq!(rebase_written(100, 4_096, false), 0);
+    fn frames_cancelled_are_taken_back_and_frames_skipped_are_not() {
+        for (as_played, expected) in [(false, 5_904), (true, 10_000)] {
+            let mut written = Written::default();
+            written.frames += 10_000;
+            assert_eq!(written.played(4_096), 5_904);
+            written.empty(4_096, as_played);
+            assert_eq!(written.frames, expected);
+            assert_eq!(written.held(4_096), 0, "it is empty");
+        }
     }
 
     /// #951: an empty device that answers a latency holds nothing, however
-    /// often it is flushed.
+    /// often it is flushed, whatever emptied it.
     #[test]
     fn a_device_holds_no_more_than_was_written_since_it_was_emptied() {
-        assert_eq!(frames_held(941, 10_000, 10_000), 0);
-        assert_eq!(frames_held(941, 10_100, 10_000), 100);
-        assert_eq!(frames_held(4_532, 20_000, 10_000), 4_532);
-        assert_eq!(frames_held(-3, 20_000, 10_000), 0, "a late report");
-        let mut written = 10_000;
+        const LATENCY: i64 = 941;
+        let mut written = Written::default();
+        assert_eq!(written.held(LATENCY), 0, "never written to");
+        written.go_on_from(10_000);
         for _flush in 0..25 {
-            let held = frames_held(941, written, 10_000);
-            written = rebase_written(written, held, false);
+            written.empty(LATENCY, false);
         }
-        assert_eq!(written, 10_000);
-    }
-
-    #[test]
-    fn skipping_queued_frames_keeps_the_written_count() {
-        // Underrun / unpausable-hardware discard: the frames are gone but
-        // stream time must step over them — written stands.
-        assert_eq!(rebase_written(10_000, 4_096, true), 10_000);
-        assert_eq!(rebase_written(0, 0, true), 0);
+        assert_eq!(written.frames, 10_000);
+        written.frames += 100;
+        assert_eq!(written.held(LATENCY), 100);
+        assert_eq!(written.held(-3), 0, "a late report");
+        written.empty(LATENCY, true);
+        written.empty(LATENCY, false);
+        assert_eq!(written.frames, 10_100);
     }
 
     #[test]
