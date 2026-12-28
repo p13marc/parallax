@@ -265,6 +265,24 @@ async fn a_speed_without_sound_says_so() {
     player.engine.take().unwrap().teardown().await;
 }
 
+/// A rebuild plays at the speed the film had, and leaves the readout of the
+/// key that asked for it up (#939).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_does_not_say_the_speed_again() {
+    let mut player = playing_file();
+    player.speed = 1.5;
+    player.ended = true;
+    player.aim(200_000_000);
+    player.flash("Chapter 2");
+    let _ = player.restart_if_ended(true);
+    let path = player.playlist.entries()[0].location.path().unwrap();
+    let probed = engine::probe(path).map_err(|e| format!("{e:#}"));
+    answer(&mut player, probed);
+    assert!(player.engine.is_some());
+    assert_eq!(player.osd_label(), Some("Chapter 2"));
+    player.engine.take().unwrap().teardown().await;
+}
+
 /// The rule that keeps two pipelines from being alive at once (#276).
 ///
 /// `PipelineHandle` has no `Drop`: dropping one detaches its tasks and

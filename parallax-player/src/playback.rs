@@ -220,6 +220,7 @@ impl Player {
                 }
                 // A start at or past the end is no place to start.
                 let duration = self.duration();
+                let rebuilt = self.resume_at.is_some();
                 let named_start = request.location.start_at().filter(|start| {
                     self.engine.as_ref().is_some_and(|e| !e.is_live())
                         && duration
@@ -250,7 +251,14 @@ impl Player {
                 // pipeline played at 1x, because nothing re-applied it.
                 if self.speed != 1.0 {
                     let rate = self.speed;
+                    let readout = self.osd.clone();
                     self.set_speed(rate);
+                    // Said when a film opens, which is silent then. The same
+                    // film rebuilt was already, and what is on screen is what
+                    // the key that asked for it did.
+                    if rebuilt {
+                        self.osd = readout;
+                    }
                 }
                 load
             }
