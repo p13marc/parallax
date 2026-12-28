@@ -65,7 +65,6 @@ impl Player {
         let audio = entry.and_then(|entry| entry.audio.clone());
         let request = Request {
             seq: self.seq,
-            index,
             location,
             quality,
             low_latency: self.stream.low_latency,
@@ -154,13 +153,20 @@ impl Player {
         };
         self.stage = Stage::Idle;
         debug_assert!(self.engine.is_none(), "building over a live engine");
+        // Where the entry is *now*: others may have left the list while the
+        // probe was out. Only `play_with` selects, and removing the current
+        // entry drops the probe, so the current one is the one asked for.
+        let index = self
+            .playlist
+            .current()
+            .filter(|&index| self.playlist.entries()[index].location == request.location);
 
         let probed = match result {
             Ok(p) => p,
             Err(e) => {
                 self.note(Level::Error, format!("{}: {e}", request.location.label()));
                 self.status = "no file open".into();
-                return self.skip_failed(request.index);
+                return self.skip_failed(index);
             }
         };
 
@@ -169,13 +175,7 @@ impl Player {
         self.options.looping = self.playlist.loops_current();
         match Engine::build(probed, &self.options) {
             Ok(mut engine) => {
-                // By index, and only if the entry is still the one asked
-                // for: the list can change while a probe is out.
-                if let Some(entry) = self
-                    .playlist
-                    .entry_mut(request.index)
-                    .filter(|entry| entry.location == request.location)
-                {
+                if let Some(entry) = index.and_then(|index| self.playlist.entry_mut(index)) {
                     entry.settle_about(&mut engine.source);
                 }
                 self.status = engine.source.summary();
@@ -208,7 +208,7 @@ impl Player {
                 // Subtitle files beside the film are offered in the menu, not
                 // shown: the film may well carry its own (#316).
                 let mut load = Task::none();
-                if let Some(entry) = self.playlist.entry_mut(request.index) {
+                if let Some(entry) = index.and_then(|index| self.playlist.entry_mut(index)) {
                     if let Some(path) = request.location.path() {
                         entry.offer(sidecar::detect(path));
                     }
@@ -255,7 +255,7 @@ impl Player {
             Err(e) => {
                 self.note(Level::Error, format!("{e:#}"));
                 self.status = "no file open".into();
-                self.skip_failed(request.index)
+                self.skip_failed(index)
             }
         }
     }
@@ -266,11 +266,13 @@ impl Player {
     /// The counter that stops the skipping is reset when a file actually
     /// presents a frame, not when it builds — otherwise a directory of files
     /// that open and die 200 ms later would be walked forever.
-    fn skip_failed(&mut self, index: usize) -> Task<Message> {
+    fn skip_failed(&mut self, index: Option<usize>) -> Task<Message> {
         // A rebuild was to come back to this film's place; the next one
         // starts at its own beginning.
         self.resume_at = None;
-        self.playlist.mark_failed(index);
+        if let Some(index) = index {
+            self.playlist.mark_failed(index);
+        }
         self.failures += 1;
         if give_up(self.failures, self.playlist.len()) {
             self.note(
@@ -729,10 +731,9 @@ impl Player {
                 self.stage = Stage::TearingDown { next: None };
                 Task::none()
             }
-            other => {
-                self.stage = other;
-                Task::none()
-            }
+            // An outstanding probe answers nobody: what it was opening is no
+            // longer wanted.
+            Stage::Probing(_) | Stage::Idle => Task::none(),
         }
     }
 }

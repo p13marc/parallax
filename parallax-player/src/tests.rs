@@ -285,7 +285,6 @@ fn skipping_stops_after_a_full_lap_of_failures() {
 fn request(seq: u64) -> Request {
     Request {
         seq,
-        index: 0,
         location: "f.mp4".into(),
         quality: None,
         low_latency: false,
@@ -2633,6 +2632,64 @@ async fn the_place_of_a_rebuild_is_not_the_next_films() {
     let mut player = rebuilding();
     let _ = player.update(Message::Remove(0));
     assert_eq!(player.resume_at, None);
+}
+
+/// The list may change while an entry is opening (#938): one removed does not
+/// play, and what is learnt of another is not said of its neighbour.
+#[test]
+fn a_probe_answers_for_its_own_entry_whatever_the_list_did() {
+    let mut player = idle_player();
+    player.playlist.extend(["a.mp4"]);
+    let _ = player.update(Message::PlayIndex(0));
+    assert!(matches!(player.stage, Stage::Probing(_)));
+    let _ = player.update(Message::Remove(0));
+    assert!(matches!(player.stage, Stage::Idle), "{:?}", player.stage);
+
+    let mut player = idle_player();
+    player.playlist.extend(["a.mp4", "b.mp4", "c.mp4"]);
+    let _ = player.update(Message::PlayIndex(1));
+    let _ = player.update(Message::Remove(0));
+    answer(&mut player, Err("no".into()));
+    let failed: Vec<_> = player.playlist.entries().iter().map(|e| e.failed).collect();
+    assert_eq!(failed, [true, false], "b.mp4 failed, c.mp4 did not");
+    assert_eq!(player.playlist.current(), Some(1), "and c.mp4 is next");
+}
+
+/// The subtitles beside a film are offered for that film, although one before
+/// it left the list while it opened (#938).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_film_keeps_its_subtitles_when_the_list_moves_under_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let film = dir.path().join("film.mkv");
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_h264_aac.mkv");
+    std::fs::copy(fixture, &film).unwrap();
+    std::fs::write(dir.path().join("film.srt"), "").unwrap();
+
+    let mut player = idle_player();
+    player.options = Options {
+        hwdec: engine::HwDec::Off,
+        audio: false,
+        sync: false,
+        ..Options::default()
+    };
+    player
+        .playlist
+        .extend(["a.mp4".into(), film.clone(), PathBuf::from("c.mp4")]);
+    let _ = player.update(Message::PlayIndex(1));
+    let _ = player.update(Message::Remove(0));
+    answer(
+        &mut player,
+        engine::probe(&film).map_err(|e| format!("{e:#}")),
+    );
+    assert!(matches!(player.stage, Stage::Playing));
+    let offered: Vec<_> = player
+        .playlist
+        .entries()
+        .iter()
+        .map(|e| e.sidecars.len())
+        .collect();
+    assert_eq!(offered, [1, 0]);
 }
 
 /// #327: a file's chapters are probed, mark the seek bar, and PgUp/PgDn

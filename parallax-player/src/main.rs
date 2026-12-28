@@ -213,7 +213,6 @@ fn notice_expired(level: Level, age: Duration) -> bool {
 #[derive(Debug, Clone)]
 struct Request {
     seq: u64,
-    index: usize,
     location: Location,
     /// For a network stream, the quality to ask for: the entry's own choice
     /// if it has one, else the command line's.
