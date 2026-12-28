@@ -2,8 +2,11 @@
 //!
 //! Similar to GStreamer's dataurisrc, but accepts raw bytes directly.
 
+use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{ProduceContext, ProduceResult, Source};
 use crate::error::Result;
+use crate::memory::{OutputArena, OutputBudget, defaults};
+use crate::metadata::Metadata;
 
 /// A source that produces buffers from inline data.
 ///
@@ -32,21 +35,14 @@ pub struct DataSrc {
     repeat: bool,
     repeat_count: Option<usize>,
     repeats_done: usize,
+    /// Slots for a source the pipeline gave no arena, or one that is full.
+    output: OutputArena,
 }
 
 impl DataSrc {
     /// Create a DataSrc from a byte slice.
     pub fn from_bytes(data: &[u8]) -> Self {
-        Self {
-            name: "datasrc".to_string(),
-            data: data.to_vec(),
-            position: 0,
-            chunk_size: None,
-            sequence: 0,
-            repeat: false,
-            repeat_count: None,
-            repeats_done: 0,
-        }
+        Self::from_vec(data.to_vec())
     }
 
     /// Create a DataSrc from a `Vec<u8>`.
@@ -60,6 +56,7 @@ impl DataSrc {
             repeat: false,
             repeat_count: None,
             repeats_done: 0,
+            output: OutputArena::new(defaults::SOURCE_SLOT_COUNT),
         }
     }
 
@@ -125,25 +122,44 @@ impl DataSrc {
 }
 
 impl Source for DataSrc {
+    fn set_output_budget(&mut self, budget: OutputBudget) {
+        self.output.set_budget(budget);
+    }
+
     fn produce(&mut self, ctx: &mut ProduceContext) -> Result<ProduceResult> {
         if self.data.is_empty() {
             return Ok(ProduceResult::Eos);
         }
 
-        // Check if we've finished
-        if self.position >= self.data.len() {
-            // Check if we should repeat
-            if self.repeat {
-                if let Some(max_repeats) = self.repeat_count
-                    && self.repeats_done >= max_repeats
-                {
-                    return Ok(ProduceResult::Eos);
-                }
-                self.position = 0;
-                self.repeats_done += 1;
-            } else {
-                return Ok(ProduceResult::Eos);
+        // At the end of the data: start again if a repeat is owed.
+        let again = self.position >= self.data.len();
+        if again
+            && (!self.repeat
+                || self
+                    .repeat_count
+                    .is_some_and(|max_repeats| self.repeats_done >= max_repeats))
+        {
+            return Ok(ProduceResult::Eos);
+        }
+
+        let own_slot = if ctx.has_buffer() {
+            None
+        } else {
+            // Before anything moves on, so a wait for a slot loses no chunk.
+            // Sized for a full chunk: the first one asked for may be the
+            // short last one.
+            let full = self
+                .chunk_size
+                .map_or(self.data.len(), |size| size.min(self.data.len()));
+            match self.output.try_acquire(full.max(1), "datasrc")? {
+                Some(slot) => Some(slot),
+                None => return Ok(ProduceResult::WouldBlock),
             }
+        };
+
+        if again {
+            self.position = 0;
+            self.repeats_done += 1;
         }
 
         // Determine chunk to return
@@ -155,17 +171,25 @@ impl Source for DataSrc {
         let chunk = &self.data[self.position..end];
         let chunk_len = chunk.len();
 
-        // Write to the provided buffer
-        let output = ctx.output();
-        output[..chunk_len].copy_from_slice(chunk);
-
-        // Set metadata
-        ctx.set_sequence(self.sequence);
+        let result = match own_slot {
+            Some(mut slot) => {
+                slot.data_mut()[..chunk_len].copy_from_slice(chunk);
+                ProduceResult::OwnBuffer(Buffer::new(
+                    MemoryHandle::with_len(slot, chunk_len),
+                    Metadata::from_sequence(self.sequence),
+                ))
+            }
+            None => {
+                ctx.output()[..chunk_len].copy_from_slice(chunk);
+                ctx.set_sequence(self.sequence);
+                ProduceResult::Produced(chunk_len)
+            }
+        };
 
         self.position = end;
         self.sequence += 1;
 
-        Ok(ProduceResult::Produced(chunk_len))
+        Ok(result)
     }
 
     fn name(&self) -> &str {
@@ -184,7 +208,7 @@ impl Source for DataSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::SharedArena;
+    use crate::memory::{OutputBudget, SharedArena};
     use std::sync::OnceLock;
 
     fn test_arena() -> &'static SharedArena {
@@ -317,5 +341,57 @@ mod tests {
         // Empty data - returns at least 1
         let src = DataSrc::from_bytes(b"");
         assert_eq!(src.preferred_buffer_size(), Some(1));
+    }
+
+    /// With no slot from an arena, as `Pipeline::parse` builds it, the source
+    /// writes into its own (#827). The short last chunk comes first here, by
+    /// position, so the slots must be sized for a full one.
+    #[test]
+    fn test_datasrc_without_a_context_buffer() {
+        let mut src = DataSrc::from_bytes(b"hello").with_chunk_size(2).repeat_n(1);
+        src.position = 4;
+
+        let mut chunks = Vec::new();
+        loop {
+            match src.produce(&mut ProduceContext::without_buffer()).unwrap() {
+                ProduceResult::OwnBuffer(buffer) => {
+                    assert_eq!(buffer.metadata().sequence, chunks.len() as u64);
+                    chunks.push(buffer.as_bytes().to_vec());
+                }
+                ProduceResult::Eos => break,
+                other => panic!("expected the source's own buffer, got {other:?}"),
+            }
+        }
+        assert_eq!(chunks, [&b"o"[..], b"he", b"ll", b"o"]);
+    }
+
+    /// Every slot still held downstream: the source waits without counting
+    /// the chunk, or the repeat, it could not place.
+    #[test]
+    fn test_datasrc_waits_for_a_slot_of_its_own() {
+        let mut src = DataSrc::from_bytes(b"ab").repeat_n(1);
+        src.set_output_budget(OutputBudget::new(1, 0));
+
+        let ProduceResult::OwnBuffer(held) =
+            src.produce(&mut ProduceContext::without_buffer()).unwrap()
+        else {
+            panic!("expected the source's own buffer");
+        };
+        for _ in 0..3 {
+            assert!(matches!(
+                src.produce(&mut ProduceContext::without_buffer()).unwrap(),
+                ProduceResult::WouldBlock
+            ));
+        }
+        assert_eq!(src.buffers_produced(), 1);
+
+        drop(held);
+        let ProduceResult::OwnBuffer(again) =
+            src.produce(&mut ProduceContext::without_buffer()).unwrap()
+        else {
+            panic!("the repeat must still be owed");
+        };
+        assert_eq!(again.as_bytes(), b"ab");
+        assert_eq!(again.metadata().sequence, 1);
     }
 }
