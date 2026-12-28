@@ -1866,6 +1866,33 @@ async fn a_double_click_does_not_pause_on_the_way_to_fullscreen() {
     assert!(player.paused);
 }
 
+/// A soundtrack chosen in another film is not this one's (#937): the menu
+/// ticks the one that plays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_left_over_choice_leaves_the_playing_soundtrack_ticked() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/tiny_h264_aac_ac3_srt.mkv");
+    let mut player = idle_player();
+    player.options = Options {
+        hwdec: engine::HwDec::Off,
+        audio: false,
+        sync: false,
+        audio_track: Some(9),
+        ..Options::default()
+    };
+    let probed = engine::probe(&path).expect("the fixture probes");
+    let engine = Engine::build(probed, &player.options).expect("the pipeline builds");
+    player.engine = Some(engine);
+    let sound = engine::TrackKind::Audio;
+    let ids: Vec<u64> = player.tracks(sound).map(|track| track.id).collect();
+    let [aac, ac3] = ids[..] else {
+        panic!("two soundtracks: {ids:?}")
+    };
+    assert_eq!(player.track_in_force(sound), Some(ac3), "the default");
+    player.options.audio_track = Some(aac);
+    assert_eq!(player.track_in_force(sound), Some(aac), "one it has");
+}
+
 /// `Open` or `Enqueue` as the window sends it, then the listing its
 /// blocking task would have answered with.
 fn open_now(player: &mut Player, then: Then, items: Vec<Location>) {

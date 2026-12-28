@@ -1540,6 +1540,19 @@ impl Player {
             .filter(move |track| track.kind == kind)
     }
 
+    /// The track of `kind` that plays: the one asked for if this file has
+    /// it, else its default.
+    fn track_in_force(&self, kind: engine::TrackKind) -> Option<u64> {
+        let chosen = match kind {
+            engine::TrackKind::Video => self.options.video_track,
+            engine::TrackKind::Audio => self.options.audio_track,
+            engine::TrackKind::Subtitle => self.options.subtitle_track,
+        };
+        let ids: Vec<u64> = self.tracks(kind).map(|track| track.id).collect();
+        let default = self.tracks(kind).find(|track| track.selected);
+        current_track(&ids, chosen, default.map(|track| track.id))
+    }
+
     /// The subtitles on screen, if any are chosen.
     fn subtitles_on(&self) -> Option<Shown> {
         let entry = self.playlist.current_entry()?;
@@ -2185,18 +2198,13 @@ impl Player {
                     .filter(|t| t.kind == kind)
                     .map(|t| (t.id, t.label.clone()))
                     .collect();
-                let playing = source
-                    .tracks
-                    .iter()
-                    .find(|t| t.kind == kind && t.selected)
-                    .map(|t| t.id);
                 let ids: Vec<u64> = tracks.iter().map(|(id, _)| *id).collect();
-                let (chosen, ends_off, what) = match kind {
-                    engine::TrackKind::Audio => (self.options.audio_track, false, "Audio"),
-                    engine::TrackKind::Subtitle => (self.options.subtitle_track, true, "Subtitles"),
+                let (ends_off, what) = match kind {
+                    engine::TrackKind::Audio => (false, "Audio"),
+                    engine::TrackKind::Subtitle => (true, "Subtitles"),
                     engine::TrackKind::Video => return Task::none(),
                 };
-                let current = current_track(&ids, chosen, playing);
+                let current = self.track_in_force(kind);
                 match next_track(&ids, current, ends_off) {
                     None => {
                         let why = match (kind, ids.len()) {

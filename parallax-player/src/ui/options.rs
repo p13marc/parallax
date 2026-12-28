@@ -174,14 +174,12 @@ impl Player {
                 .and_then(|entry| entry.about.language.as_deref());
             return rendition_offers(renditions, original, &self.stream.languages);
         }
+        let current = self.track_in_force(TrackKind::Audio);
         let tracks: Vec<Offer> = self
             .tracks(TrackKind::Audio)
             .map(|track| Offer {
                 label: track.label.clone(),
-                selected: self
-                    .options
-                    .audio_track
-                    .map_or(track.selected, |id| id == track.id),
+                selected: current == Some(track.id),
                 message: Message::SelectTrack(TrackKind::Audio, track.id),
                 first: true,
             })

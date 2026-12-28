@@ -306,9 +306,9 @@ therefore the video, at wall rate.
 | `--no-sync` | decode as fast as possible; the batch-decode floor |
 | `--headless` | play with no window at all |
 | `--audio-device NAME` | ALSA device to play through; `list` prints them |
-| `--video-track ID` | video track to play, by container id |
-| `--audio-track ID` | audio track to play, by container id |
-| `--subtitle-track ID` | subtitle track to show; none by default |
+| `--video-track ID` | video track to play, by container id; a file without it plays its default |
+| `--audio-track ID` | audio track to play, by container id; a file without it plays its default |
+| `--subtitle-track ID` | subtitle track to show; none by default, or in a file without it |
 | `--sub FILE.srt` | a SubRip file to show over the first file |
 | `--exit-after N` | quit after N seconds, printing the summary |
 | `--new-window` | a separate player, rather than handing the files to the running one (☰ → New Window does this) |

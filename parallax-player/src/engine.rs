@@ -24,8 +24,9 @@ use parallax::elements::streaming::m3u8::Container;
 use parallax::elements::transform::{AudioConform, AudioDownmix, VideoConvertElement};
 use parallax::elements::{
     AacDecoder, AlsaFormat, AlsaSink, AppVideoSink, AudioDecoderElement, Dav1dDecoder, Eac3Decoder,
-    FileSrc, Gain, GainControl, H264Decoder, MkvCodec, MkvDemux, MkvTrackType, Mp4Codec, Mp4Demux,
-    Mp4DemuxSource, Mp4TrackType, OpusDecoder, TsDemux, TsDemuxElement, VorbisDecoder, VpxDecoder,
+    FileSrc, Gain, GainControl, H264Decoder, MkvCodec, MkvDemux, MkvTrack, MkvTrackType, Mp4Codec,
+    Mp4Demux, Mp4DemuxSource, Mp4TrackType, OpusDecoder, TsDemux, TsDemuxElement, VorbisDecoder,
+    VpxDecoder,
 };
 use parallax::elements::{FMp4Demux, FlacDecoder, Mp3Decoder, Mp4Track};
 use parallax::format::{AudioFormat, SampleFormat};
@@ -75,7 +76,8 @@ pub struct Options {
     /// configured to mean, which is usually dmix or PipeWire's bridge.
     pub audio_device: String,
     /// Video track to play, by container id. `None` takes the container's
-    /// default (#278).
+    /// default (#278), and so does an id the file does not have, here and
+    /// below: the choice outlives the film it was made in (#937).
     pub video_track: Option<u64>,
     /// Audio track to play, by container id. `None` takes the default.
     pub audio_track: Option<u64>,
@@ -877,30 +879,34 @@ fn choice_label(label: &parallax::elements::TrackLabel, codec: &str) -> String {
     }
 }
 
+/// What a Matroska video track is, for the graph.
+fn mkv_video_stream(track: &MkvTrack) -> VideoStream {
+    let info = track.video_info.as_ref();
+    VideoStream {
+        codec: (&track.codec).into(),
+        width: info.map(|i| i.width).unwrap_or(0),
+        height: info.map(|i| i.height).unwrap_or(0),
+        frame_rate: info.and_then(|i| i.frame_rate),
+        bit_depth: info.and_then(|i| i.bit_depth),
+    }
+}
+
+/// The audio half of [`mkv_video_stream`].
+fn mkv_audio_stream(track: &MkvTrack) -> Option<AudioStream> {
+    let info = track.audio_info.as_ref()?;
+    Some(AudioStream {
+        codec: (&track.codec).into(),
+        sample_rate: info.sample_rate,
+        channels: info.channels as u32,
+        extradata: info.codec_private.clone(),
+    })
+}
+
 fn describe_mkv(location: Location, demux: &ThumbMkv) -> SourceDescription {
-    let video = demux.video_track().map(|t| {
-        let info = t.video_info.as_ref();
-        VideoStream {
-            codec: (&t.codec).into(),
-            width: info.map(|i| i.width).unwrap_or(0),
-            height: info.map(|i| i.height).unwrap_or(0),
-            frame_rate: info.and_then(|i| i.frame_rate),
-            bit_depth: info.and_then(|i| i.bit_depth),
-        }
-    });
-    let audio = demux.audio_track().and_then(|t| {
-        let info = t.audio_info.as_ref()?;
-        Some(AudioStream {
-            codec: (&t.codec).into(),
-            sample_rate: info.sample_rate,
-            channels: info.channels as u32,
-            extradata: info.codec_private.clone(),
-        })
-    });
     SourceDescription {
         location,
-        video,
-        audio,
+        video: demux.video_track().map(mkv_video_stream),
+        audio: demux.audio_track().and_then(mkv_audio_stream),
         // MKV without a Segment Duration legitimately does not know: that is
         // NONE, not zero, and clamping a seek against zero sends every one to
         // the start.
@@ -918,8 +924,12 @@ fn describe_mkv(location: Location, demux: &ThumbMkv) -> SourceDescription {
                 let kind = match track.track_type {
                     MkvTrackType::Video => TrackKind::Video,
                     MkvTrackType::Audio => TrackKind::Audio,
-                    MkvTrackType::Subtitle => TrackKind::Subtitle,
-                    MkvTrackType::Unknown => return None,
+                    // Only what can be shown is offered: text, not the
+                    // bitmaps of a disc.
+                    MkvTrackType::Subtitle if ThumbMkv::text_codec(&track.codec_id).is_some() => {
+                        TrackKind::Subtitle
+                    }
+                    MkvTrackType::Subtitle | MkvTrackType::Unknown => return None,
                 };
                 Some(TrackChoice {
                     id: track.id,
@@ -933,6 +943,72 @@ fn describe_mkv(location: Location, demux: &ThumbMkv) -> SourceDescription {
                 })
             })
             .collect(),
+    }
+}
+
+/// The tracks asked for that a file has, by container id. `None` is its
+/// default, or for a subtitle none.
+struct Chosen {
+    video: Option<u64>,
+    audio: Option<u64>,
+    subtitle: Option<u64>,
+}
+
+impl Chosen {
+    /// What `opts` asks for, less what `description` does not have (#937).
+    ///
+    /// A choice belongs to the player and outlives the film it was made in,
+    /// so that a series keeps its language; a film without that track plays
+    /// its default. The demuxers refuse an id they do not have, and one bad
+    /// id used to stop every film after it from opening.
+    fn among(description: &SourceDescription, opts: &Options) -> Self {
+        let keep = |kind: TrackKind, chosen: Option<u64>| {
+            let id = chosen?;
+            let has = description
+                .tracks
+                .iter()
+                .any(|t| t.kind == kind && t.id == id);
+            if !has {
+                tracing::warn!(
+                    "{}: no {kind:?} track {id}; the choice is ignored",
+                    description.location.label()
+                );
+            }
+            has.then_some(id)
+        };
+        Self {
+            video: keep(TrackKind::Video, opts.video_track),
+            audio: keep(TrackKind::Audio, opts.audio_track),
+            subtitle: keep(TrackKind::Subtitle, opts.subtitle_track),
+        }
+    }
+
+    /// Make `description` that of the tracks that will be routed (#937): the
+    /// probe described the defaults, and the decoders are built from this.
+    fn describe(&self, source: &ProbedSource, description: &mut SourceDescription) {
+        match source {
+            ProbedSource::Mp4(demux) => {
+                let track = |id: Option<u64>| id.and_then(|id| demux.track(id as u32));
+                if let Some(track) = track(self.video) {
+                    description.video = Some(mp4_video_stream(track));
+                }
+                if let Some(track) = track(self.audio) {
+                    description.audio = mp4_audio_stream(track);
+                }
+            }
+            ProbedSource::Mkv(demux) => {
+                let track =
+                    |id: Option<u64>| id.and_then(|id| demux.tracks().iter().find(|t| t.id == id));
+                if let Some(track) = track(self.video) {
+                    description.video = Some(mkv_video_stream(track));
+                }
+                if let Some(track) = track(self.audio) {
+                    description.audio = mkv_audio_stream(track);
+                }
+            }
+            // Its streams are renditions, chosen before it is opened.
+            ProbedSource::Ts(_) => {}
+        }
     }
 }
 
@@ -1202,8 +1278,10 @@ impl Engine {
     pub fn build(probed: Probed, opts: &Options) -> anyhow::Result<Self> {
         let Probed {
             source,
-            description,
+            mut description,
         } = probed;
+        let chosen = Chosen::among(&description, opts);
+        chosen.describe(&source, &mut description);
         let (audio, audio_problem) = match audio_branch(opts, description.audio.as_ref()) {
             Ok(audio) => (audio, None),
             Err(why) => {
@@ -1228,8 +1306,8 @@ impl Engine {
         let src = match source {
             ProbedSource::Mp4(demux) => {
                 let selected = Mp4DemuxSource::new(*demux).with_tracks(
-                    opts.video_track.map(|id| id as u32),
-                    opts.audio_track.map(|id| id as u32),
+                    chosen.video.map(|id| id as u32),
+                    chosen.audio.map(|id| id as u32),
                 )?;
                 // Without an audio branch the audio pad must not exist, or
                 // every audio buffer is dropped into an unlinked pad. Note
@@ -1241,7 +1319,7 @@ impl Engine {
                     selected.drop_audio()
                 };
                 // `tx3g` text (#327), on the same pad name MKV uses.
-                let selected = match opts.subtitle_track {
+                let selected = match chosen.subtitle {
                     Some(id) => {
                         subtitle_routed = true;
                         selected.with_subtitle_track(Some(id as u32))?
@@ -1253,13 +1331,13 @@ impl Engine {
                 pipeline.add_demuxer("demux", s)
             }
             ProbedSource::Mkv(demux) => {
-                let selected = demux.with_tracks(opts.video_track, opts.audio_track)?;
+                let selected = demux.with_tracks(chosen.video, chosen.audio)?;
                 let selected = if audio.is_some() {
                     selected
                 } else {
                     selected.video_only()
                 };
-                let selected = match opts.subtitle_track {
+                let selected = match chosen.subtitle {
                     Some(id) => {
                         subtitle_routed = true;
                         selected.with_subtitle_track(Some(id))?
@@ -1765,6 +1843,164 @@ mod tests {
             assert_eq!(engine.mailbox.stats().presented, 10, "{file}");
             engine.teardown().await;
         }
+    }
+
+    /// The film with AAC, then AC-3 flagged as the default, then SubRip
+    /// (`make_two_audio.sh`).
+    fn two_audio() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/tiny_h264_aac_ac3_srt.mkv")
+    }
+
+    /// The id of the first `kind` track whose label contains `codec`.
+    fn track_named(description: &SourceDescription, kind: TrackKind, codec: &str) -> u64 {
+        description
+            .tracks
+            .iter()
+            .find(|t| t.kind == kind && t.label.contains(codec))
+            .unwrap_or_else(|| panic!("no {codec} track in {:?}", description.tracks))
+            .id
+    }
+
+    /// Tracks chosen in one film do not stop the next from opening (#937):
+    /// an id this file does not have, or has for another kind of track, is
+    /// the default again. One of each, in both containers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_choice_left_over_from_another_film_is_dropped() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        for file in ["tiny_h264_aac.mkv", "tiny_h264_aac_tx3g.mp4"] {
+            let probe = || probe(&fixtures.join(file)).expect("the fixture probes");
+            let sound = track_named(&probe().description, TrackKind::Audio, "");
+            for (video, audio, subtitle) in [
+                (Some(99), None, None),
+                (None, Some(99), None),
+                (None, None, Some(99)),
+                (Some(sound), None, None),
+                (None, None, Some(sound)),
+            ] {
+                let options = Options {
+                    hwdec: HwDec::Off,
+                    audio: false,
+                    sync: false,
+                    video_track: video,
+                    audio_track: audio,
+                    subtitle_track: subtitle,
+                    ..Options::default()
+                };
+                let engine = Engine::build(probe(), &options)
+                    .unwrap_or_else(|e| panic!("{file} {video:?} {audio:?} {subtitle:?}: {e}"));
+                engine.teardown().await;
+            }
+        }
+    }
+
+    /// The decoder is the chosen soundtrack's, not the default's (#937), and
+    /// with nothing chosen it is that of the track the file calls default.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sound_is_decoded_as_the_track_that_was_chosen() {
+        let description = probe(&two_audio()).expect("the fixture probes").description;
+        let playing: Vec<&str> = description
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio && t.selected)
+            .map(|t| t.label.as_str())
+            .collect();
+        assert_eq!(playing.len(), 1);
+        assert!(playing[0].contains("AC-3"), "ticked: {playing:?}");
+        let aac = track_named(&description, TrackKind::Audio, "AAC");
+        let ac3 = track_named(&description, TrackKind::Audio, "AC-3");
+
+        for (chosen, codec, rate, channels) in [
+            (None, AudioCodecKind::Ac3, 48_000, 2),
+            (Some(ac3), AudioCodecKind::Ac3, 48_000, 2),
+            (Some(aac), AudioCodecKind::Aac, 44_100, 1),
+        ] {
+            let options = Options {
+                hwdec: HwDec::Off,
+                audio: true,
+                audio_device: "null".into(),
+                sync: false,
+                audio_track: chosen,
+                ..Options::default()
+            };
+            let probed = probe(&two_audio()).expect("the fixture probes");
+            let engine = Engine::build(probed, &options).expect("the pipeline builds");
+            let audio = engine.source.audio.clone().expect("it has sound");
+            assert_eq!(
+                (&audio.codec, audio.sample_rate, audio.channels),
+                (&codec, rate, channels),
+                "{chosen:?}"
+            );
+            if let Some(why) = &engine.audio_problem {
+                // No ALSA configuration at all on this machine.
+                eprintln!("skipped: ALSA's null device is unavailable ({why})");
+                engine.teardown().await;
+                continue;
+            }
+            assert!(engine.has_audio(), "{chosen:?}");
+            let end = crate::stream::tests::watch(&engine, |_| false).await;
+            assert!(
+                matches!(end, Some(parallax::elements::EndReason::Eos)),
+                "{chosen:?}: {end:?}"
+            );
+            assert_eq!(engine.mailbox.stats().presented, 20, "{chosen:?}");
+            engine.teardown().await;
+        }
+    }
+
+    /// A chosen soundtrack nothing here decodes still plays the film,
+    /// without sound and saying why (#937, #317).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chosen_track_that_cannot_be_decoded_plays_without_sound() {
+        // The AAC track relabelled as a codec there is no decoder for, and
+        // no name.
+        let film = patched(b"A_AAC", b"A_DTS");
+        let probed = probe(film.path()).expect("it probes");
+        let dts = track_named(&probed.description, TrackKind::Audio, "Unknown");
+        let options = Options {
+            hwdec: HwDec::Off,
+            audio: true,
+            audio_device: "null".into(),
+            sync: false,
+            audio_track: Some(dts),
+            ..Options::default()
+        };
+        let engine = Engine::build(probed, &options).expect("the pipeline builds");
+        let why = engine.audio_problem.clone().expect("a reason is given");
+        assert!(why.contains("not supported"), "{why}");
+        assert!(!engine.has_audio());
+        engine.teardown().await;
+    }
+
+    /// Only subtitles that can be drawn are offered (#937): choosing a
+    /// bitmap track closed the film, and it would not open again.
+    #[test]
+    fn a_bitmap_subtitle_track_is_not_offered() {
+        let subtitles = |path: &Path| {
+            let tracks = probe(path).expect("it probes").description.tracks;
+            tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .count()
+        };
+        assert_eq!(subtitles(&two_audio()), 1, "SubRip is offered");
+        let film = patched(b"S_TEXT/UTF8", b"S_HDMV/PGS\0");
+        assert_eq!(subtitles(film.path()), 0, "PGS is not");
+    }
+
+    /// A copy of [`two_audio`] with one codec id written over another of the
+    /// same length: ffmpeg cannot make these tracks out of nothing.
+    fn patched(from: &[u8], to: &[u8]) -> tempfile::NamedTempFile {
+        assert_eq!(from.len(), to.len());
+        let mut bytes = std::fs::read(two_audio()).unwrap();
+        let at = bytes
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("the codec id is in the file");
+        bytes[at..at + to.len()].copy_from_slice(to);
+        let film = tempfile::NamedTempFile::with_suffix(".mkv").unwrap();
+        std::fs::write(film.path(), bytes).unwrap();
+        film
     }
 
     /// A 10-bit AV1 file plays (#324): the container says how deep it is,

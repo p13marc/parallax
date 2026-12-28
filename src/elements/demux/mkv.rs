@@ -425,10 +425,12 @@ pub struct MkvTrack {
 
 /// Matroska/WebM demuxer — a source-style pipeline [`Demuxer`].
 ///
-/// The first video track routes to the `"video"` pad and the first audio
-/// track to `"audio"`; subtitle and additional tracks are listed but never
-/// routed. See the module documentation for payload conversion and seek
-/// behavior.
+/// The default video track ([`video_track`](Self::video_track)) routes to the
+/// `"video"` pad and the default audio track to `"audio"`; subtitle and
+/// additional tracks are listed, and routed only when asked for
+/// ([`with_tracks`](Self::with_tracks),
+/// [`with_subtitle_track`](Self::with_subtitle_track)). See the module
+/// documentation for payload conversion and seek behavior.
 ///
 /// [`Demuxer`]: crate::element::Demuxer
 pub struct MkvDemux<R: Read + Seek> {
@@ -544,8 +546,9 @@ struct PendingFrame {
 }
 
 impl<R: Read + Seek> MkvDemux<R> {
-    /// Open a Matroska/WebM stream and select its first video and first
-    /// audio track for routing.
+    /// Open a Matroska/WebM stream and select its default video and default
+    /// audio track for routing ([`video_track`](Self::video_track),
+    /// [`audio_track`](Self::audio_track)).
     ///
     /// # Errors
     ///
@@ -689,16 +692,8 @@ impl<R: Read + Seek> MkvDemux<R> {
             scan_budget: DEFAULT_SCAN_BUDGET,
         };
 
-        let video = this
-            .tracks
-            .iter()
-            .find(|t| t.track_type == MkvTrackType::Video && t.codec.is_video())
-            .map(|t| t.id);
-        let audio = this
-            .tracks
-            .iter()
-            .find(|t| t.track_type == MkvTrackType::Audio && t.codec.is_audio())
-            .map(|t| t.id);
+        let video = this.video_track().map(|t| t.id);
+        let audio = this.audio_track().map(|t| t.id);
 
         if let Some(id) = video {
             this.route(id, PadId(0))?;
@@ -871,7 +866,7 @@ impl<R: Read + Seek> MkvDemux<R> {
         }
     }
 
-    /// Route specific tracks instead of the first of each type (#278).
+    /// Route specific tracks instead of the default of each type (#278).
     ///
     /// `None` keeps the default pick, so `with_tracks(None, Some(3))` changes
     /// only the audio. An id that is not in the file is an error rather than
@@ -920,11 +915,11 @@ impl<R: Read + Seek> MkvDemux<R> {
     ) -> Result<Self> {
         let video = match video {
             Some(id) => Some(self.require_track(id, MkvTrackType::Video)?),
-            None => self.default_track(MkvTrackType::Video),
+            None => self.video_track().map(|t| t.id),
         };
         let audio = match audio {
             Some(id) => Some(self.require_track(id, MkvTrackType::Audio)?),
-            None => self.default_track(MkvTrackType::Audio),
+            None => self.audio_track().map(|t| t.id),
         };
         let subtitle = match subtitle {
             Some(id) => {
@@ -981,25 +976,19 @@ impl<R: Read + Seek> MkvDemux<R> {
         }
     }
 
-    /// The track this demuxer picks for `kind` when nobody says otherwise.
+    /// The track to play among those `playable` accepts, when nobody says
+    /// otherwise.
     ///
     /// The container's own default flag first — that is what it is for — then
-    /// the first playable track, which is what this always did.
-    fn default_track(&self, kind: MkvTrackType) -> Option<u64> {
-        let playable = |t: &&MkvTrack| {
-            t.track_type == kind
-                && t.label.enabled
-                && match kind {
-                    MkvTrackType::Video => t.codec.is_video(),
-                    MkvTrackType::Audio => t.codec.is_audio(),
-                    _ => true,
-                }
+    /// the first enabled track, then the first of all: a file whose only
+    /// track is marked disabled is still asked to play.
+    fn default_track(&self, playable: impl Fn(&MkvTrack) -> bool) -> Option<&MkvTrack> {
+        let first = |wanted: fn(&super::TrackLabel) -> bool| {
+            self.tracks.iter().find(|t| playable(t) && wanted(&t.label))
         };
-        self.tracks
-            .iter()
-            .find(|t| playable(t) && t.label.default)
-            .or_else(|| self.tracks.iter().find(playable))
-            .map(|t| t.id)
+        first(|label| label.enabled && label.default)
+            .or_else(|| first(|label| label.enabled))
+            .or_else(|| first(|_| true))
     }
 
     /// Tell the bus what this file holds, once (#278).
@@ -1075,18 +1064,17 @@ impl<R: Read + Seek> MkvDemux<R> {
         self.cues.len()
     }
 
-    /// The first video track, if any.
+    /// The default video track, if any: the one the file flags as default,
+    /// else the first. It is the one routed unless
+    /// [`with_tracks`](Self::with_tracks) names another.
     pub fn video_track(&self) -> Option<&MkvTrack> {
-        self.tracks
-            .iter()
-            .find(|t| t.track_type == MkvTrackType::Video && t.codec.is_video())
+        self.default_track(|t| t.track_type == MkvTrackType::Video && t.codec.is_video())
     }
 
-    /// The first audio track, if any.
+    /// The default audio track, if any, chosen as
+    /// [`video_track`](Self::video_track) is.
     pub fn audio_track(&self) -> Option<&MkvTrack> {
-        self.tracks
-            .iter()
-            .find(|t| t.track_type == MkvTrackType::Audio && t.codec.is_audio())
+        self.default_track(|t| t.track_type == MkvTrackType::Audio && t.codec.is_audio())
     }
 
     /// Total duration in nanoseconds, when the segment declares one.
