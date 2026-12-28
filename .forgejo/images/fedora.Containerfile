@@ -9,7 +9,7 @@
 # built, and the image job never builds a tag the registry has. To take
 # updates, change this directory; the date is there to be changed.
 # Refreshed: 2026-12-27
-FROM docker.io/library/fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+FROM docker.io/library/fedora:46@sha256:78bb31de333664aa76c4bf54306791cd294c0bd4fbcfc4346e2286261de544c4
 
 # python3 for `scripts/ci_changes.py --tests` (3.11 or newer, for tomllib),
 # listed rather than left to come with clang-devel: without it every test
