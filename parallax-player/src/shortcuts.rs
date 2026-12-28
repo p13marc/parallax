@@ -2,6 +2,46 @@
 
 use super::*;
 
+/// What a key event the interface did not take means, given whether an
+/// address is being typed and whether a menu has the keyboard.
+pub(super) fn key_pressed(event: keyboard::Event, typing: bool, in_menu: bool) -> Option<Message> {
+    let keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if typing {
+        return shortcut_while_typing(&key);
+    }
+    let key = typed(key, modified_key, modifiers);
+    if in_menu {
+        shortcut_in_menu(&key, modifiers)
+    } else {
+        shortcut_with(&key, modifiers)
+    }
+}
+
+/// The key as the key map names it: by the character it types.
+///
+/// Iced's `key` is what the key types with nothing held, and `?` needs
+/// Shift on most keyboards, `.` and the digits on a French one, and a
+/// numpad's digits NumLock (#940). Letters are matched in lower case, so
+/// Shift and Caps Lock do not take them away. With Ctrl, Alt or the logo
+/// key held it is a chord, which is named by the key itself.
+fn typed(key: Key, modified: Key, modifiers: Modifiers) -> Key {
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return key;
+    }
+    match modified {
+        Key::Character(c) => Key::Character(c.to_lowercase().into()),
+        _ => key,
+    }
+}
+
 /// The key map. Deliberately the one the old player had, plus the diagnostics
 /// panel — muscle memory is a feature.
 pub(super) fn shortcut(key: &Key) -> Option<Message> {

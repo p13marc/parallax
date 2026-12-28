@@ -139,6 +139,76 @@ fn shift_f10_opens_the_options_and_plain_f10_does_not() {
     ));
 }
 
+/// A press as Iced reports it: `key` is what the key types with nothing
+/// held, `modified` what it types as pressed.
+fn press(key: Key, modified: Key, modifiers: Modifiers) -> keyboard::Event {
+    keyboard::Event::KeyPressed {
+        key,
+        modified_key: modified,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    }
+}
+
+/// A key is the character it types, whatever the keyboard needs held for
+/// it: `?` is Shift+`,` on a French keyboard and Shift+`/` on an American
+/// one, and a numpad with NumLock on types digits (#940).
+#[test]
+fn a_key_is_the_character_it_types() {
+    let character = |c: &str| Key::Character(c.into());
+    let none = Modifiers::empty();
+    for in_menu in [false, true] {
+        let pressed =
+            |key, modified, modifiers| key_pressed(press(key, modified, modifiers), false, in_menu);
+        for unshifted in [",", "/"] {
+            assert!(matches!(
+                pressed(character(unshifted), character("?"), Modifiers::SHIFT),
+                Some(Message::ToggleShortcuts)
+            ));
+        }
+        assert!(matches!(
+            pressed(character(";"), character("."), Modifiers::SHIFT),
+            Some(Message::StepBy(1))
+        ));
+        assert!(!matches!(
+            pressed(Key::Named(Named::Home), character("7"), none),
+            Some(Message::JumpTo(_) | Message::MenuEdge(_))
+        ));
+        // Caps Lock and Shift do not take the letters away.
+        for modifiers in [none, Modifiers::SHIFT] {
+            assert!(matches!(
+                pressed(character("f"), character("F"), modifiers),
+                Some(Message::ToggleFullscreen)
+            ));
+        }
+        // A chord is the key, not what it types: Ctrl+Q may type a control
+        // character.
+        assert!(matches!(
+            pressed(character("q"), character("\u{11}"), Modifiers::CTRL),
+            Some(Message::Quit)
+        ));
+        let left = Key::Named(Named::ArrowLeft);
+        assert!(matches!(
+            pressed(left.clone(), left, Modifiers::SHIFT),
+            Some(Message::SeekFine(-1))
+        ));
+    }
+    // And none of it while an address is typed.
+    assert!(
+        key_pressed(
+            press(character(","), character("?"), Modifiers::SHIFT),
+            true,
+            false
+        )
+        .is_none()
+    );
+}
+
 #[test]
 fn a_seek_target_leads_the_position_it_has_not_reached_yet() {
     let mut seek = SeekState::default();

@@ -3040,18 +3040,7 @@ impl Player {
                         Some(Menu::Options(_) | Menu::Main | Menu::Window)
                     ),
                 ))
-                .filter_map(|((typing, in_menu), event)| match event {
-                    keyboard::Event::KeyPressed { key, .. } if typing => {
-                        shortcut_while_typing(&key)
-                    }
-                    keyboard::Event::KeyPressed { key, modifiers, .. } if in_menu => {
-                        shortcut_in_menu(&key, modifiers)
-                    }
-                    keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                        shortcut_with(&key, modifiers)
-                    }
-                    _ => None,
-                }),
+                .filter_map(|((typing, in_menu), event)| key_pressed(event, typing, in_menu)),
             // The window manager's close (Alt+F4, the dock) goes through the
             // same exit as `q`, so the position is saved on the way out and
             // `dnd::shutdown` runs (#417).
