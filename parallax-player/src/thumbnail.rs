@@ -523,11 +523,16 @@ impl Previews {
     ///
     /// Returns what to do about it.
     pub fn hover(&mut self, x: f32, duration_ns: u64) -> Request {
-        if self.bar_width <= 0.0 || duration_ns == 0 || self.unavailable() {
+        if self.bar_width <= 0.0 || duration_ns == 0 {
             return Request::Idle;
         }
+        // Kept with no pictures to come as well: the time and the chapter
+        // there are worth saying on their own (#935).
         let fraction = (x / self.bar_width).clamp(0.0, 1.0);
         self.hovered = Some(fraction);
+        if self.unavailable() {
+            return Request::Idle;
+        }
 
         let at_ns = bucket(fraction, duration_ns);
         if self.cache.contains(&at_ns) {
@@ -616,15 +621,11 @@ impl Previews {
         }
     }
 
-    /// The preview to draw right now, with the fraction along the bar to draw
-    /// it at — `None` when the cursor is elsewhere or nothing is decoded yet.
-    pub fn showing(&self, duration_ns: u64) -> Option<(f32, &Preview)> {
-        let fraction = self.hovered?;
-        if duration_ns == 0 {
-            return None;
-        }
-        let preview = self.cache.peek(&bucket(fraction, duration_ns))?;
-        Some((fraction, preview))
+    /// Where along the bar the cursor is, and the preview to draw there if
+    /// one is decoded — `None` when the cursor is elsewhere.
+    pub fn showing(&self, duration_ns: u64) -> Option<(f32, Option<&Preview>)> {
+        let fraction = self.hovered.filter(|_| duration_ns > 0)?;
+        Some((fraction, self.cache.peek(&bucket(fraction, duration_ns))))
     }
 
     /// The decoder, for the blocking side.
@@ -899,7 +900,8 @@ mod tests {
             decoding(&p.hover(300.0, duration)).is_none(),
             "the same instant must come from the cache"
         );
-        assert!(p.showing(duration).is_some(), "and must be drawable");
+        let (_, preview) = p.showing(duration).expect("the cursor is on the bar");
+        assert!(preview.is_some(), "and must be drawable");
     }
 
     /// An answer for the file that was open before is not an answer about
@@ -914,7 +916,10 @@ mod tests {
         p.open(std::path::PathBuf::from("/dev/zero"));
         let _ = p.finished(stale, at, Ok(thumb(at)), true);
 
-        assert!(p.showing(duration).is_none(), "the old frame was drawn");
+        assert!(
+            !matches!(p.showing(duration), Some((_, Some(_)))),
+            "the old frame was drawn"
+        );
         assert!(
             !p.unavailable(),
             "and it must not have poisoned the new file"
@@ -964,6 +969,23 @@ mod tests {
         let mut p = Previews::default();
         p.open(std::path::PathBuf::from("/dev/null"));
         assert!(decoding(&p.hover(300.0, 60_000_000_000)).is_none());
+    }
+
+    /// With no pictures to show — a stream, a file that refused — the bar
+    /// still knows where the cursor is, for the time and the chapter (#935).
+    #[test]
+    fn the_place_under_the_cursor_is_known_without_a_picture() {
+        let mut p = Previews::default();
+        p.set_bar_width(600.0);
+        p.availability = Availability::Unavailable("no cues".into());
+        assert!(matches!(p.hover(300.0, 60_000_000_000), Request::Idle));
+        let (fraction, preview) = p.showing(60_000_000_000).expect("it is on the bar");
+        assert_eq!(fraction, 0.5);
+        assert!(preview.is_none());
+        // A live stream has no length to be at a point of.
+        assert!(p.showing(0).is_none());
+        p.leave();
+        assert!(p.showing(60_000_000_000).is_none());
     }
 
     /// A live stream has nothing to scrub against.

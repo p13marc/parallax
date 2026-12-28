@@ -11,13 +11,13 @@ use iced::{Alignment, Element, Length};
 use parallax::elements::AlsaDeviceInfo;
 use parallax::elements::streaming::HlsRenditionInfo;
 
-use super::menus::{Rows, choice, cursor, item, separator, speed_label};
-use super::{icons, style};
+use super::menus::{Rows, choice, cursor, item, separator, speed_label, ticked};
+use super::{icons, short, style, timecode};
 use crate::engine::TrackKind;
 use crate::playlist::Shown;
 use crate::sidecar::Subtitle;
 use crate::stream::same_language;
-use crate::{Menu, Message, Page, Player, SPEEDS};
+use crate::{Menu, Message, Page, Player, SPEEDS, chapters};
 
 /// The scrolling list of the ⚙ menu, so the keyboard's row can be brought
 /// into view.
@@ -247,6 +247,7 @@ pub(super) fn options_rows<'a>(
 ) -> Element<'a, Message> {
     let list = match page {
         Page::Root => root(player, rows),
+        Page::Chapters => chapter_list(player, rows),
         Page::Speed => speeds(player, rows),
         Page::Quality => choices(rows, player.quality_offers()),
         Page::Audio { all } => {
@@ -301,6 +302,7 @@ pub(super) fn options_rows<'a>(
 fn title(page: Page) -> &'static str {
     match page {
         Page::Root => "Playback Options",
+        Page::Chapters => "Chapters",
         Page::Speed => "Speed",
         Page::Quality => "Quality",
         Page::Audio { .. } => "Audio",
@@ -319,7 +321,13 @@ fn root<'a>(player: &'a Player, rows: &mut Rows) -> Column<'a> {
             .find(|offer| offer.selected)
             .map(|offer| offer.label)
     };
-    let mut pages = vec![(Page::Speed, Some(speed_label(player.speed)))];
+    let mut pages = Vec::new();
+    if player.chapters().len() >= 2 {
+        let now = player.chapter_now();
+        let name = now.map(|index| chapters::name(player.chapters(), index));
+        pages.push((Page::Chapters, name));
+    }
+    pages.push((Page::Speed, Some(speed_label(player.speed))));
     let quality = player.quality_offers();
     if !quality.is_empty() {
         pages.push((Page::Quality, in_force(quality)));
@@ -349,6 +357,23 @@ fn root<'a>(player: &'a Player, rows: &mut Rows) -> Column<'a> {
     // too, when neither page that has it is there.
     if player.source().is_none() {
         list = list.push(separator()).push(languages(rows));
+    }
+    list
+}
+
+/// The chapters by their start. Choosing the one playing starts it again.
+fn chapter_list<'a>(player: &'a Player, rows: &mut Rows) -> Column<'a> {
+    let now = player.chapter_now();
+    let mut list = column![].spacing(2);
+    for (index, chapter) in player.chapters().iter().enumerate() {
+        let start = timecode(chapter.start, player.duration());
+        let name = chapters::name(player.chapters(), index);
+        list = list.push(ticked(
+            rows,
+            format!("{start}  {name}"),
+            now == Some(index),
+            Message::FromMenu(Box::new(Message::ToChapter(index))),
+        ));
     }
     list
 }
@@ -454,7 +479,7 @@ fn opens<'a>(
         row![
             text(label).size(14),
             Space::new().width(Length::Fill),
-            text(short(&value.unwrap_or_default()))
+            text(short(&value.unwrap_or_default(), 24))
                 .size(13)
                 .color(style::white(0.6)),
             style::icon(&icons::CHEVRON_RIGHT, 18.0, style::white(0.6)),
@@ -467,17 +492,6 @@ fn opens<'a>(
     .style(style::menu_row(focused))
     .on_press(action)
     .into()
-}
-
-/// `value` cut to what stands beside a label on one line.
-fn short(value: &str) -> String {
-    const ROOM: usize = 24;
-    let line = value.lines().next().unwrap_or_default();
-    if line.chars().count() <= ROOM {
-        return line.to_string();
-    }
-    let cut: String = line.chars().take(ROOM - 1).collect();
-    format!("{}…", cut.trim_end())
 }
 
 #[cfg(test)]
@@ -573,14 +587,5 @@ mod tests {
         let (shown, more) = fold(device_offers(&devices, "surround51:CARD=PCH,DEV=0"), false);
         assert!(labels(&shown).contains(&"5.1"));
         assert_eq!(more, 3);
-    }
-
-    #[test]
-    fn a_value_stays_on_its_line() {
-        assert_eq!(short("English"), "English");
-        assert_eq!(short("HDA Intel PCH\nHDMI Audio"), "HDA Intel PCH");
-        let long = short("American English - original");
-        assert_eq!(long, "American English - orig…");
-        assert_eq!(short("ééééééééééééééééééééééééé").chars().count(), 24);
     }
 }

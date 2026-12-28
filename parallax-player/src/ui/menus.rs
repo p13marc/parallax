@@ -128,6 +128,16 @@ pub(super) fn choice<'a>(
     } else {
         Message::FromMenu(Box::new(message))
     };
+    ticked(rows, label, selected, action)
+}
+
+/// A row with a check mark when `selected`, which sends `action` either way.
+pub(super) fn ticked<'a>(
+    rows: &mut Rows,
+    label: String,
+    selected: bool,
+    action: Message,
+) -> Element<'a, Message> {
     let focused = rows.row(action.clone());
     let mark: Element<'a, Message> = if selected {
         style::icon(&icons::CHECK, 16.0, style::ACCENT).into()

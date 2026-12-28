@@ -16,7 +16,7 @@ use iced::{Alignment, Element, Font, Length, font, mouse};
 
 use parallax::clock::ClockTime;
 
-use super::{icons, keys, menus, options, style, timecode};
+use super::{icons, keys, menus, options, short, style, timecode};
 use crate::engine::TrackKind;
 use crate::playlist::Repeat;
 use crate::{Menu, Message, Page, Player, thumbnail};
@@ -237,13 +237,8 @@ pub fn bottom_clearance(player: &Player) -> f32 {
 
 /// The bottom bar: title and buttons, the seek bar, the two times.
 pub fn bottom(player: &Player, alpha: f32) -> Element<'_, Message> {
-    let position = player.position.to_option().map(|p| p.nanos()).unwrap_or(0);
     let duration = player.duration();
-    // While a seek is in flight the bar shows where the transport is
-    // *heading*, not where it is: `position()` does not move until the seek's
-    // Segment lands, and a bar that snaps back under the user's finger is
-    // worse than one that leads.
-    let shown = player.seek.target().unwrap_or(position);
+    let shown = player.shown_ns();
 
     let mut bar = column![].spacing(6).width(Length::Fill);
 
@@ -274,15 +269,11 @@ pub fn bottom(player: &Player, alpha: f32) -> Element<'_, Message> {
     if let Some(total) = duration.to_option()
         && let Some((fraction, preview)) = player.previews.showing(total.nanos())
     {
-        let chapters = player.source().map_or(&[][..], |s| &s.chapters[..]);
-        bar = bar.push(preview_lane(fraction, preview, duration, chapters));
+        bar = bar.push(preview_lane(fraction, preview, duration, player.chapters()));
     }
 
     bar = bar.push(title_row(player, alpha));
-    let marks = player
-        .source()
-        .map(|s| crate::chapters::marks(&s.chapters, duration))
-        .unwrap_or_default();
+    let marks = crate::chapters::marks(player.chapters(), duration);
     bar = bar.push(scrubber(
         shown,
         duration,
@@ -493,8 +484,8 @@ fn scrubber<'a>(
     }
 }
 
-/// Elapsed on the left; the length — or what is left, on a click — on the
-/// right.
+/// Elapsed on the left, with the chapter that is (#935); the length — or
+/// what is left, on a click — on the right.
 fn times(player: &Player, shown: u64, duration: ClockTime, alpha: f32) -> Element<'_, Message> {
     let elapsed = text(timecode(ClockTime::from_nanos(shown), duration))
         .size(13)
@@ -515,13 +506,31 @@ fn times(player: &Player, shown: u64, duration: ClockTime, alpha: f32) -> Elemen
         .style(style::osd_text_button(alpha))
         .on_press(Message::ToggleRemaining);
 
-    row![
-        container(elapsed).padding([2, 4]),
-        Space::new().width(Length::Fill),
-        end
-    ]
-    .align_y(Alignment::Center)
-    .into()
+    // A click on it opens the list of them, where there is one.
+    let chapter: Element<'_, Message> = match crate::chapters::title_at(player.chapters(), shown) {
+        Some(title) => container(
+            button(
+                text(format!("·  {title}"))
+                    .size(13)
+                    .color(style::white(0.8 * alpha))
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([2, 4])
+            .style(style::osd_text_button(alpha))
+            .on_press_maybe(
+                (player.chapters().len() >= 2)
+                    .then_some(Message::OpenMenu(Menu::Options(Page::Chapters))),
+            ),
+        )
+        .width(Length::Fill)
+        .clip(true)
+        .into(),
+        None => Space::new().width(Length::Fill).into(),
+    };
+
+    row![container(elapsed).padding([2, 4]), chapter, end]
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// The chapter marks: short strokes across the rail, each at its share of
@@ -548,7 +557,9 @@ fn chapter_marks<'a>(marks: &[u16], alpha: f32) -> Element<'a, Message> {
         .into()
 }
 
-/// The preview floating over the point on the bar it was decoded for (#282).
+/// What is at the point on the bar the cursor is over: the time, the chapter
+/// if it has a name (#935), and the picture (#282) once there is one — which
+/// for a stream there never is.
 ///
 /// Positioned with two proportional spacers rather than absolute coordinates:
 /// the picture's centre lands on the cursor in the middle of the bar and slides
@@ -556,7 +567,7 @@ fn chapter_marks<'a>(marks: &[u16], alpha: f32) -> Element<'a, Message> {
 /// and what keeps it on screen without any clamping arithmetic.
 fn preview_lane<'a>(
     fraction: f32,
-    preview: &thumbnail::Preview,
+    preview: Option<&thumbnail::Preview>,
     duration: ClockTime,
     chapters: &[parallax::elements::demux::Chapter],
 ) -> Element<'a, Message> {
@@ -567,23 +578,26 @@ fn preview_lane<'a>(
         .round()
         .clamp(0.0, f32::from(PORTIONS)) as u16;
 
-    let at = ClockTime::from_nanos(preview.pts_ns);
-    let mut picture = column![
-        image(preview.handle.clone())
-            .width(Length::Fixed(preview.width))
-            .height(Length::Fixed(preview.height)),
-        text(timecode(at, duration))
+    // The picture's own time where there is one: it is where a click lands.
+    let at = match preview {
+        Some(preview) => preview.pts_ns,
+        None => (f64::from(fraction) * duration.nanos() as f64) as u64,
+    };
+    let mut picture = column![].align_x(Alignment::Center).spacing(2);
+    if let Some(preview) = preview {
+        picture = picture.push(
+            image(preview.handle.clone())
+                .width(Length::Fixed(preview.width))
+                .height(Length::Fixed(preview.height)),
+        );
+    }
+    picture = picture.push(
+        text(timecode(ClockTime::from_nanos(at), duration))
             .size(12)
             .color(style::white(1.0)),
-    ]
-    .align_x(Alignment::Center)
-    .spacing(2);
-    // Which chapter the pointer is over, when the file names them (#327).
-    if let Some(title) = parallax::elements::demux::Chapter::at(chapters, at)
-        .map(|i| chapters[i].title.as_str())
-        .filter(|title| !title.is_empty())
-    {
-        picture = picture.push(text(title.to_owned()).size(12).color(style::white(0.8)));
+    );
+    if let Some(title) = crate::chapters::title_at(chapters, at) {
+        picture = picture.push(text(short(title, 48)).size(12).color(style::white(0.8)));
     }
 
     row![

@@ -191,3 +191,27 @@ pub fn subtitles(player: &Player) -> Element<'_, Message> {
         .align_y(Alignment::End)
         .into()
 }
+
+/// `value`'s first line, cut to `room` characters.
+fn short(value: &str, room: usize) -> String {
+    let line = value.lines().next().unwrap_or_default();
+    if line.chars().count() <= room {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(room - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short;
+
+    #[test]
+    fn a_value_stays_on_its_line() {
+        assert_eq!(short("English", 24), "English");
+        assert_eq!(short("HDA Intel PCH\nHDMI Audio", 24), "HDA Intel PCH");
+        let long = short("American English - original", 24);
+        assert_eq!(long, "American English - orig…");
+        assert_eq!(short(&"é".repeat(25), 24).chars().count(), 24);
+    }
+}

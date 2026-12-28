@@ -133,6 +133,8 @@ pub enum Menu {
 pub enum Page {
     /// What can be chosen, and what is in force.
     Root,
+    /// The chapters, to go to one (#935).
+    Chapters,
     /// The speeds.
     Speed,
     /// A stream's qualities.
@@ -697,6 +699,8 @@ enum Message {
     JumpTo(Edge),
     /// To the next chapter (`true`) or back a chapter (#327).
     Chapter(bool),
+    /// To the start of a chapter, by its place in the list (#935).
+    ToChapter(usize),
     /// Step by a number of frames, pausing first.
     StepBy(i32),
     /// Seek to a fraction of the duration — the scrubber.
@@ -1498,6 +1502,26 @@ impl Player {
             })
     }
 
+    /// The chapters of what is playing.
+    fn chapters(&self) -> &[parallax::elements::demux::Chapter] {
+        self.source().map_or(&[], |source| &source.chapters)
+    }
+
+    /// The position the interface shows. While a seek is in flight that is
+    /// where the transport is *heading*, not where it is: `position()` does
+    /// not move until the seek's Segment lands, and a bar that snaps back
+    /// under the user's finger is worse than one that leads.
+    fn shown_ns(&self) -> u64 {
+        let position = self.position.to_option().map_or(0, |p| p.nanos());
+        self.seek.target().unwrap_or(position)
+    }
+
+    /// The chapter at the position shown; none before the first.
+    fn chapter_now(&self) -> Option<usize> {
+        let at = ClockTime::from_nanos(self.shown_ns());
+        parallax::elements::demux::Chapter::at(self.chapters(), at)
+    }
+
     /// Whether the viewer understands `language`.
     fn understands(&self, language: &str) -> bool {
         self.stream
@@ -2285,6 +2309,10 @@ impl Player {
                 self.activity();
                 self.jump_to(edge)
             }
+            Message::ToChapter(index) => {
+                self.activity();
+                self.go_to_chapter(index)
+            }
             Message::Chapter(forward) => {
                 self.activity();
                 self.chapter_step(forward)
@@ -2596,7 +2624,10 @@ impl Player {
                     self.menu = Some(menu);
                 }
                 self.menu_cursor = None;
-                Task::none()
+                match self.menu {
+                    Some(Menu::Options(page)) => self.scroll_page(page),
+                    _ => Task::none(),
+                }
             }
             Message::MenuMove(by) => {
                 self.activity();
@@ -2626,7 +2657,10 @@ impl Player {
                     // The keyboard goes with it, onto what is in force.
                     Some(Message::OpenPage(page)) => {
                         self.menu = Some(Menu::Options(page));
-                        self.menu_light(|row| matches!(row, Message::CloseMenu))
+                        match (page, self.chapter_now()) {
+                            (Page::Chapters, now) => self.menu_go(|_| now.unwrap_or(0)),
+                            _ => self.menu_light(|row| matches!(row, Message::CloseMenu)),
+                        }
                     }
                     Some(message) => self.handle(message),
                     None => Task::none(),
@@ -2659,12 +2693,7 @@ impl Player {
                 self.activity();
                 self.menu = Some(Menu::Options(page));
                 self.menu_cursor = None;
-                // Pages share one scrolling list, which would open where the
-                // last one was left.
-                iced::widget::operation::snap_to(
-                    ui::OPTIONS_LIST,
-                    iced::widget::scrollable::RelativeOffset::START,
-                )
+                self.scroll_page(page)
             }
             Message::ToggleSubtitles => {
                 self.activity();
@@ -2916,8 +2945,12 @@ impl Player {
         if !matches!(menu, Menu::Options(_)) {
             return Task::none();
         }
-        // The ⚙ list scrolls. Rows are near enough one height that the
-        // row's place in the list is its place in the scroll.
+        Self::scroll_to_row(row, rows)
+    }
+
+    /// Bring a row of the ⚙ menu's list into view. Rows are near enough one
+    /// height that the row's place in the list is its place in the scroll.
+    fn scroll_to_row(row: usize, rows: usize) -> Task<Message> {
         let y = if rows > 1 {
             row as f32 / (rows - 1) as f32
         } else {
@@ -2927,6 +2960,16 @@ impl Player {
             ui::OPTIONS_LIST,
             iced::widget::scrollable::RelativeOffset { x: 0.0, y },
         )
+    }
+
+    /// Where a page opened with the pointer starts: at its top — the pages
+    /// share one list, which would open where the last one was left — but
+    /// the chapters at the one playing.
+    fn scroll_page(&self, page: Page) -> Task<Message> {
+        match (page, self.chapter_now()) {
+            (Page::Chapters, Some(now)) => Self::scroll_to_row(now, self.chapters().len()),
+            _ => Self::scroll_to_row(0, 1),
+        }
     }
 
     fn subscription(&self) -> Subscription<Message> {
