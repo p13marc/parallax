@@ -150,7 +150,7 @@ struct Track {
     /// waits for: a derived track's at its first sample, which also sets it
     /// up; a stated track's once the sample after its first says whether a
     /// tied run follows, and once that run is let go if one does — at most
-    /// [`MAX_TIED_RUN`] samples on — or at the end of the stream; a track
+    /// [`MAX_TIED_RUN`] samples on — or at the end of the track; a track
     /// whose first sample states no decode time and that does not derive
     /// (an encoder's) at that sample, as no tie can form. An audio track has
     /// none to know.
@@ -419,6 +419,34 @@ impl Track {
         )
     }
 
+    /// The end of the track: its open sample is its last, with its duration
+    /// taken on trust. Closing it again changes nothing. A track that cannot
+    /// let its held samples go still holds them after the error, so closing
+    /// it again says so again (#816).
+    fn close(&mut self) -> Result<()> {
+        self.ended = true;
+        let mark = self.mark();
+        // The samples still held: a derived lead-in that ended within its
+        // reorder depth, decoded before the earliest frame it has (#717); a
+        // stated track's first sample alone, as it states it, or a run tied
+        // to it, decoded back from the time they state, the last of them at
+        // it (#886).
+        let released = match self.derived {
+            Some(clock) => self.release_lead(clock.lead_in()),
+            None if self.lead_len > 1 => self.untie(None),
+            None => self.release_stated(),
+        };
+        if let Err(e) = released {
+            self.restore(mark);
+            return Err(e);
+        }
+        self.settled = true;
+        if let Some(open) = self.open.take() {
+            self.samples.push(open);
+        }
+        Ok(())
+    }
+
     /// The track's edit, for the init segment: a track whose media timeline
     /// is moved on (`shift`) is presented from that far into it on, to the
     /// end of whatever the fragments bring. Every other track has none.
@@ -502,10 +530,11 @@ pub struct FMp4MuxStats {
 ///
 /// **A fragment ends** at a video keyframe, once it holds at least
 /// [`with_fragment_duration`](Self::with_fragment_duration) of video (one
-/// second by default); without video, as soon as the audio reaches that
+/// second by default); without video, or once the video track has ended
+/// ([`end_track`](Self::end_track)), as soon as the audio reaches that
 /// duration. A sample's duration is the next sample's decode time minus its
 /// own, so each track keeps its newest sample back until the next arrives,
-/// and only the stream's last sample has its duration taken on trust.
+/// and only a track's last sample has its duration taken on trust.
 ///
 /// **The init segment waits for every declared track** to say what it is:
 /// the video at its first keyframe (what comes before one is dropped and
@@ -515,7 +544,7 @@ pub struct FMp4MuxStats {
 /// seconds of the others go by, is left out, with a warning. A video track
 /// that states its decode times also holds it back until its edit is known
 /// (below): to its second sample, or past a tied run at its start — at most
-/// [`MAX_TIED_RUN`] samples — or to the end of the stream. Nothing is cut
+/// [`MAX_TIED_RUN`] samples — or to the end of the track. Nothing is cut
 /// meanwhile, as no fragment ends before the video's second sample. One
 /// that states none — an encoder's, which decodes each frame when it is
 /// shown — has no edit to wait for, and does not hold it back.
@@ -669,10 +698,17 @@ impl<S: UnitStore> FMp4Writer<S> {
     }
 
     /// `track` will send nothing more. A track that ends before saying what
-    /// it is does not hold the init segment back.
+    /// it is does not hold the init segment back, and one that ends before
+    /// the others leaves them to end the fragments: the next one takes what
+    /// is left of it (#910). Nothing is written here, but by the next
+    /// [`push`](Self::push) or [`finish`](Self::finish).
     pub fn end_track(&mut self, track: usize) {
-        if let Some(track) = self.tracks.get_mut(track) {
-            track.ended = true;
+        if let Some(track) = self.tracks.get_mut(track)
+            && let Err(e) = track.close()
+        {
+            // The track holds its samples still, so `finish` fails on them
+            // again and reports it.
+            tracing::debug!("fmp4mux: the {} track's end: {e}", track.kind);
         }
     }
 
@@ -1006,15 +1042,29 @@ impl<S: UnitStore> FMp4Writer<S> {
             .or_else(|| self.tracks.iter().position(|t| present(&t)))
     }
 
+    /// The track that ends the fragments: the video, until it ends, then
+    /// the audio, which would pile up to the end of the stream if it waited
+    /// for a keyframe that never comes (#910).
+    fn driving(&self) -> Option<usize> {
+        let primary = self.primary()?;
+        if !self.tracks[primary].ended {
+            return Some(primary);
+        }
+        self.tracks
+            .iter()
+            .position(|t| !t.absent && t.setup.is_some() && !t.ended)
+            .or(Some(primary))
+    }
+
     /// Where a fragment ends now, if it does: every complete sample of every
     /// track.
     fn due(&self) -> Option<[usize; MAX_TRACKS]> {
-        let primary = &self.tracks[self.primary()?];
-        let full = primary.span_ns() >= self.fragment_duration.as_nanos() as u64
-            && !primary.samples.is_empty();
-        let at_boundary = match primary.kind {
+        let driving = &self.tracks[self.driving()?];
+        let full = driving.span_ns() >= self.fragment_duration.as_nanos() as u64
+            && !driving.samples.is_empty();
+        let at_boundary = match driving.kind {
             // The keyframe that ends this fragment opens the next.
-            Kind::Video => primary.open.is_some_and(|s| s.sync),
+            Kind::Video => driving.open.is_some_and(|s| s.sync),
             Kind::Audio => true,
         };
         (full && at_boundary).then(|| self.cut_all())
@@ -1331,32 +1381,11 @@ impl<S: UnitStore> FMp4Writer<S> {
         Ok(())
     }
 
-    /// The end of every track: its open sample is its last, with its
-    /// duration taken on trust, and the init segment goes out with what is
-    /// known. A track that cannot let its held samples go still holds them
-    /// after the error, so closing again says so again (#816).
+    /// The end of every track ([`Track::close`]), and the init segment goes
+    /// out with what is known.
     fn close(&mut self) -> Result<()> {
         for track in &mut self.tracks {
-            track.ended = true;
-            let mark = track.mark();
-            // The samples still held: a derived lead-in that ended within
-            // its reorder depth, decoded before the earliest frame it has
-            // (#717); a stated track's first sample alone, as it states it,
-            // or a run tied to it, decoded back from the time they state,
-            // the last of them at it (#886).
-            let released = match track.derived {
-                Some(clock) => track.release_lead(clock.lead_in()),
-                None if track.lead_len > 1 => track.untie(None),
-                None => track.release_stated(),
-            };
-            if let Err(e) = released {
-                track.restore(mark);
-                return Err(e);
-            }
-            track.settled = true;
-            if let Some(open) = track.open.take() {
-                track.samples.push(open);
-            }
+            track.close()?;
         }
         if !self.started && !self.try_start()? && self.tracks.iter().any(|t| !t.data.is_empty()) {
             tracing::warn!("fmp4mux: the stream ended before any track said what it is");
@@ -2148,6 +2177,127 @@ mod tests {
             let error = writer.finish().unwrap_err().to_string();
             assert!(error.contains("too far apart"), "{error}");
             assert_eq!(writer.tracks[0].samples.len(), 3);
+        }
+    }
+
+    /// The audio track of the tests that declare one with their video.
+    fn audio_config() -> AdtsConfig {
+        AdtsConfig::lc(48_000, 2).unwrap()
+    }
+
+    /// Frame `n` of it: 1024 samples at 48 kHz, each byte saying which.
+    fn audio_unit(n: u64) -> (Vec<u8>, Metadata) {
+        let at = ClockTime::from_nanos(n * 1_000_000_000 * 1024 / 48_000);
+        (vec![n as u8; 50], Metadata::from_pts(at))
+    }
+
+    /// Once the video has ended, the audio ends the fragments, one each
+    /// fragment duration, and the first of them takes what is left of the
+    /// video (#910). Nothing was cut after the video's end: the audio piled
+    /// up until the end of the stream.
+    #[test]
+    fn audio_ends_the_fragments_once_the_video_has_ended() {
+        // An SPS cut short of its VUI: no reorder depth.
+        let sps = [0x67, 0x42, 0x00, 0x1e, 0xab];
+        let mut writer = FMp4Writer::new(VecStore)
+            .with_video()
+            .with_audio(Some(audio_config()));
+        let mut stream = Vec::new();
+        for n in 0..25u8 {
+            let (au, meta) = access_unit_with(&sps, n, n == 0, u64::from(n) * 40);
+            writer.push(0, &au, &meta).unwrap();
+        }
+        writer.end_track(0);
+        // Ten seconds of audio.
+        let mut cuts = Vec::new();
+        for n in 0..470u64 {
+            let (unit, meta) = audio_unit(n);
+            writer.push(1, &unit, &meta).unwrap();
+            while let Some(unit) = writer.pop() {
+                if !unit.metadata().flags.contains(BufferFlags::HEADER) {
+                    cuts.push(n);
+                }
+                stream.extend_from_slice(unit.as_bytes());
+            }
+        }
+        // 47 frames are the first to last a second, and the 48th says how
+        // long the 47th is.
+        let want: Vec<u64> = (1..10).map(|k| k * 47).collect();
+        assert_eq!(cuts, want, "a fragment a second, as the audio comes");
+
+        loop {
+            writer.finish().unwrap();
+            let Some(unit) = writer.pop() else { break };
+            stream.extend_from_slice(unit.as_bytes());
+        }
+        assert_eq!(writer.stats().samples, 25 + 470);
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        let (video, audio): (Vec<_>, Vec<_>) = read
+            .iter()
+            .map(|(_, unit)| unit)
+            .partition(|u| matches!(u.metadata().format, Some(MediaFormat::Video(_))));
+        let last = |units: Vec<&crate::output::SharedUnit>| -> Vec<u8> {
+            units
+                .iter()
+                .map(|u| *u.as_bytes().last().unwrap())
+                .collect()
+        };
+        let want: Vec<u8> = (0..25).map(|n| 0x80 | n).collect();
+        assert_eq!(last(video), want, "each video frame once");
+        let want: Vec<u8> = (0..470u64).map(|n| n as u8).collect();
+        assert_eq!(last(audio), want, "each audio frame once");
+    }
+
+    /// A video track of one frame, a still picture, that states its decode
+    /// time has no second sample to settle its edit: its end does, and the
+    /// init segment goes out with the next audio (#910). It waited for the
+    /// end of the stream.
+    #[test]
+    fn a_still_picture_that_ends_lets_the_init_segment_go() {
+        let mut writer = FMp4Writer::new(VecStore)
+            .with_video()
+            .with_audio(Some(audio_config()));
+        let (au, mut meta) = access_unit(0, true, 0);
+        meta.dts = meta.pts;
+        writer.push(0, &au, &meta).unwrap();
+        assert!(writer.pop().is_none(), "the edit is not known");
+        writer.end_track(0);
+        let (unit, meta) = audio_unit(0);
+        writer.push(1, &unit, &meta).unwrap();
+        let init = writer.pop().expect("the init segment");
+        assert!(init.metadata().flags.contains(BufferFlags::HEADER));
+        // The picture is in the first fragment, which the audio ends.
+        for n in 1..=47 {
+            let (unit, meta) = audio_unit(n);
+            writer.push(1, &unit, &meta).unwrap();
+        }
+        let mut stream = init.as_bytes().to_vec();
+        stream.extend_from_slice(writer.pop().expect("a fragment").as_bytes());
+        assert_eq!(writer.stats().samples, 1 + 47);
+        let read = FMp4Parser::<VecStore>::new().push_all(&stream).unwrap();
+        assert_eq!(read.len(), 1 + 47);
+    }
+
+    /// Held frames that cannot be let go when their track ends stay held:
+    /// the end of the stream reports them, as if the track had not ended
+    /// before it (#816, #910).
+    #[test]
+    fn a_track_that_cannot_let_its_lead_in_go_is_reported_at_the_end() {
+        let mut writer = FMp4Writer::new(VecStore)
+            .with_video()
+            .with_audio(Some(audio_config()));
+        // Too far apart for a 32-bit offset at 90 kHz.
+        for (n, shown) in [24_000_000u64, 0].into_iter().enumerate() {
+            let (au, meta) = access_unit(n as u8, n == 0, shown);
+            writer.push(0, &au, &meta).unwrap();
+        }
+        writer.end_track(0);
+        assert_eq!(writer.tracks[0].lead_len, 2, "still held");
+        let (unit, meta) = audio_unit(0);
+        writer.push(1, &unit, &meta).unwrap();
+        for _ in 0..2 {
+            let error = writer.finish().unwrap_err().to_string();
+            assert!(error.contains("too far apart"), "{error}");
         }
     }
 
