@@ -232,12 +232,10 @@ both.
 bound that wait themselves, so one whose device or peer falls silent still
 lets the pipeline stop: `V4l2Src` waits for its camera at most 100 ms per
 call (#783), and a sync network source for the network at most 100 ms
-(#572). Not every source does: a client-mode `UnixSrc` still makes a
-blocking `connect()`, which a listener with a full backlog holds, and
-`FdSrc` makes a plain blocking `read()`, so on a pipe or terminal whose
-writer falls silent it is held for as long as that read takes. Nothing in
-the executor can do better without interrupting a call that may be
-mid-syscall.
+(#572), its connect or accept included. Not every source does: `FdSrc`
+makes a plain blocking `read()`, so on a pipe or terminal whose writer
+falls silent it is held for as long as that read takes. Nothing in the
+executor can do better without interrupting a call that may be mid-syscall.
 
 #### You do not need to wrap your sources
 
