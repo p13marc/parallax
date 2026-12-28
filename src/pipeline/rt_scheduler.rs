@@ -899,6 +899,10 @@ pub struct RtReport {
     /// An element failed: the run ends with this error, attributed to the
     /// element by name.
     pub fail: Box<dyn Fn(&str, &Error) + Send>,
+    /// An element asked to quit ([`Error::Shutdown`]): the run winds down as
+    /// it does when one in a task asks (#794). It is called once `stop` is
+    /// up, from this thread, which feeds nothing more by then.
+    pub wind_down: Box<dyn Fn() + Send>,
     /// How the run ended, if it has: what a sink on this thread is told when
     /// the thread is stopped from outside.
     pub outcome: Box<dyn Fn() -> Option<crate::pipeline::EndReason> + Send>,
@@ -934,6 +938,7 @@ impl RtReport {
     pub fn detached() -> Self {
         Self {
             fail: Box::new(|_, _| {}),
+            wind_down: Box::new(|| {}),
             outcome: Box::new(|| None),
             finish_timeout: std::time::Duration::from_secs(2),
             names: HashMap::new(),
@@ -1760,11 +1765,14 @@ pub fn spawn_data_thread(
                     // An element that asked to quit winds the run down, as
                     // it does from a task (#191): the sources in tasks that
                     // feed this thread stop, instead of filling a bridge
-                    // it only discards from now on.
+                    // it only discards from now on, and a paused run is
+                    // resumed. The flag is raised here too, for a report
+                    // whose `wind_down` does nothing.
                     if nodes.quit {
                         report
                             .stop
                             .store(true, std::sync::atomic::Ordering::Release);
+                        (report.wind_down)();
                     }
                     if ended || nodes.quit {
                         crate::pipeline::EndReason::Eos

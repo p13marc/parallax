@@ -432,10 +432,8 @@ impl Shutdown {
     /// The flag outranks the pause gate in every loop that holds on it —
     /// the sources and the source-style demuxers read it bare, the sinks
     /// through this (#746) — so the end of a run never rests on the
-    /// un-pause alone. The flag can be up with the gate still closed: for
-    /// the moment between the two in `begin()`, and for good when an
-    /// element on the RT thread asks to quit, which raises the flag from
-    /// that thread and opens no gate.
+    /// un-pause alone: the flag is up with the gate still closed for the
+    /// moment between the two in `begin()`.
     fn is_stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -1474,11 +1472,7 @@ impl PipelineHandle {
     /// paused: the call does nothing and posts nothing. A held sink or
     /// source ends its hold on the wind-down itself, gate open or not. The
     /// wind-down also un-pauses, so that the sinks pacing against the clock
-    /// see it run again (a pause after it would freeze it for good), with
-    /// one exception: when an element scheduled on an RT thread asks to
-    /// quit, nothing un-pauses. A pipeline paused at that moment stays
-    /// paused ([`is_paused`](Self::is_paused) answers `true`), and a sink
-    /// pacing against the clock waits on it until [`resume`](Self::resume).
+    /// see it run again (a pause after it would freeze it for good).
     ///
     /// Safe from several threads at once: `pause`, [`resume`](Self::resume)
     /// and the wind-down's un-pause each change the gate and the clock and
@@ -2154,6 +2148,10 @@ impl Executor {
                 fail: {
                     let outcome = outcome.clone();
                     Box::new(move |node, error| outcome.fail(node, error))
+                },
+                wind_down: {
+                    let shutdown = outcome.shutdown.clone();
+                    Box::new(move || shutdown.begin())
                 },
                 outcome: {
                     let outcome = outcome.clone();
