@@ -91,70 +91,18 @@ async fn example_plugin_loads_outlives_its_unload_and_reloads() {
         return;
     };
 
-    // The loader refuses a library whose ABI version is not this host's
-    // (`AbiMismatch`) or whose descriptor does not validate, so a load is
-    // both checks; the descriptor then reads as the plugin wrote it.
-    let plugin = unsafe { PluginLoader::new().load_from_path(&library) }
-        .unwrap_or_else(|e| panic!("load {}: {e}", library.display()));
-    let info = plugin.info();
-    assert_eq!(
-        (
-            info.name.as_str(),
-            info.version.as_str(),
-            info.author.as_str()
-        ),
-        ("example", "0.1.0", "Parallax Team")
-    );
-    assert_eq!(
-        info.description,
-        "Example plugin with custom transform elements"
-    );
-    let elements: Vec<_> = info
-        .elements
-        .iter()
-        .map(|e| (e.name.as_str(), e.element_type))
-        .collect();
-    assert_eq!(
-        elements,
-        [
-            ("doubler", ElementType::Transform),
-            ("counter", ElementType::Transform)
-        ]
-    );
-
-    // An element made in the library answers from the library's code.
-    let element = plugin.create_element("counter").expect("create counter");
-    assert_eq!(element.name(), "example_plugin::Counter");
-    assert_eq!(element.element_type(), ElementType::Transform);
-    drop(element);
-    assert!(matches!(
-        plugin.create_element("absent"),
-        Err(PluginError::ElementNotFound(_))
-    ));
-
+    // Through a registry and a factory, into a pipeline. This load comes
+    // first: the reference a direct load takes on the library would keep it
+    // mapped, and hide a registry that closes its own.
+    let registry = Arc::new(PluginRegistry::new());
+    unsafe { registry.load_plugin(&library) }.expect("the registry loads the plugin");
+    assert!(registry.has_plugin("example"));
+    assert!(registry.has_element("counter") && registry.has_element("doubler"));
     let mapped = executable_mappings(&library);
     assert!(
         mapped > 0,
         "no executable mapping of {} after loading it",
         library.display()
-    );
-    drop(plugin);
-    assert_eq!(
-        executable_mappings(&library),
-        mapped,
-        "dropping the Plugin unmapped its library"
-    );
-
-    // Through a registry and a factory, into a pipeline: the second load of
-    // the same path.
-    let registry = Arc::new(PluginRegistry::new());
-    unsafe { registry.load_plugin(&library) }.expect("the registry loads the plugin");
-    assert!(registry.has_plugin("example"));
-    assert!(registry.has_element("counter") && registry.has_element("doubler"));
-    assert_eq!(
-        executable_mappings(&library),
-        mapped,
-        "a reload mapped the library again"
     );
     let factory = ElementFactory::with_plugin_registry(registry.clone());
     let mut pipeline = Pipeline::parse_with_factory(
@@ -193,7 +141,57 @@ async fn example_plugin_loads_outlives_its_unload_and_reloads() {
     assert_eq!(counted.load(Ordering::Relaxed), 50);
     drop(pipeline);
 
-    // The same library again, found by name this time, after an unload:
+    // The same path again, by the loader itself: a second reference on the
+    // library already mapped. The loader refuses a library whose ABI version
+    // is not this host's (`AbiMismatch`) or whose descriptor does not
+    // validate, so a load is both checks; the descriptor then reads as the
+    // plugin wrote it.
+    let plugin = unsafe { PluginLoader::new().load_from_path(&library) }
+        .unwrap_or_else(|e| panic!("load {}: {e}", library.display()));
+    let info = plugin.info();
+    assert_eq!(
+        (
+            info.name.as_str(),
+            info.version.as_str(),
+            info.author.as_str()
+        ),
+        ("example", "0.1.0", "Parallax Team")
+    );
+    assert_eq!(
+        info.description,
+        "Example plugin with custom transform elements"
+    );
+    let elements: Vec<_> = info
+        .elements
+        .iter()
+        .map(|e| (e.name.as_str(), e.element_type))
+        .collect();
+    assert_eq!(
+        elements,
+        [
+            ("doubler", ElementType::Transform),
+            ("counter", ElementType::Transform)
+        ]
+    );
+
+    // An element made in the library answers from the library's code.
+    let element = plugin.create_element("counter").expect("create counter");
+    assert_eq!(element.name(), "example_plugin::Counter");
+    assert_eq!(element.element_type(), ElementType::Transform);
+    drop(element);
+    assert!(matches!(
+        plugin.create_element("absent"),
+        Err(PluginError::ElementNotFound(_))
+    ));
+
+    assert_eq!(
+        executable_mappings(&library),
+        mapped,
+        "a direct load of the same path mapped the library again"
+    );
+    drop(plugin);
+
+    // And once more, found by name in a new registry, after an unload:
     // the path #627 fixed a leak on, a `Box` per load, which is heap and
     // which this cannot see. What it does see is that the elements run, and
     // that the dynamic loader hands back the mapping already there, as
