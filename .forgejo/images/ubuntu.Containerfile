@@ -12,7 +12,7 @@
 # built, and the image job never builds a tag the registry has. To take
 # updates, change this directory; the date is there to be changed.
 # Refreshed: 2026-12-27
-FROM ghcr.io/catthehacker/ubuntu:act-24.04@sha256:7154a5197902e106c298da92907693aa61ca21b632dc4f824098782a64df0741
+FROM ghcr.io/catthehacker/ubuntu:act-24.04@sha256:b16070ea8c32ec0059f729a9951fbfe0377db4666ffcb6958eafb6b9741c5d39
 
 # The union of what the jobs installed: the engine's system libraries
 # (udev, ALSA, VA-API, dav1d, opus, vpx; libclang for bindgen), nasm for

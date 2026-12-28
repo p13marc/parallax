@@ -20,5 +20,5 @@
 # the `msrv` CI job, which overrides this file with `RUSTUP_TOOLCHAIN`. This
 # pin says "what we develop with"; that one says "the oldest we promise".
 [toolchain]
-channel = "1.100"
+channel = "1.101"
 components = ["clippy", "rustfmt"]

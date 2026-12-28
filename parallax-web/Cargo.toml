@@ -23,7 +23,7 @@ parallax-media = { package = "parallax-pipeline-media", version = "0.18.0", path
 # Pinned exactly: the `wasm-bindgen` CLI that generates the JS glue refuses a
 # module built against any other version, and `just build-web` installs the
 # CLI at this one.
-wasm-bindgen = "=0.2.130"
+wasm-bindgen = "=0.2.131"
 
 [dev-dependencies]
 ciborium = "0.2"

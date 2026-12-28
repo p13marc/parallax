@@ -169,7 +169,7 @@ retina = { version = "0.4", optional = true }
 # break in a patch release. Pinned in the manifest, not only in Cargo.lock,
 # because a library's lockfile is not published: every user enabling `rtsp`
 # would resolve 0.4.3 and fail to build retina. Drop it when retina follows.
-pretty-hex = { version = "=0.4.2", optional = true }
+pretty-hex = { version = "=0.5.2", optional = true }
 url = { version = "2", optional = true }
 
 # Display (winit + softbuffer for autovideosink)
@@ -250,12 +250,12 @@ matroska-demuxer = { version = "0.8", optional = true }
 env-libvpx-sys = { version = "5", optional = true, features = ["generate"] }
 
 # Opus audio codec (bindings to libopus)
-opus = { version = "0.3", optional = true }
+opus = { version = "0.4", optional = true }
 
 # AC-3 / E-AC-3 audio decoder (pure Rust; young crate — pin exact).
 # oxideav-core supplies the Packet/Decoder types its API speaks.
-oxideav-ac3 = { version = "=0.0.13", optional = true }
-oxideav-core = { version = "0.1", optional = true }
+oxideav-ac3 = { version = "=0.0.15", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 
 # AAC audio encoder (bindings to FDK-AAC - note license restrictions)
 fdk-aac = { version = "0.8", optional = true }
@@ -276,7 +276,7 @@ v4l = { version = "0.14", optional = true }
 # V4L2 M2M stateful hardware codecs (pinned: 0.0.x API is unstable;
 # builds bindings from kernel headers, needs libclang at build time; 0.0.9
 # needs newer headers than Ubuntu 24.04 has: V4L2_CTRL_WHICH_MIN_VAL)
-v4l2r = { version = "=0.0.8", optional = true }
+v4l2r = { version = "=0.0.9", optional = true }
 
 # udev device monitoring (hotplug)
 udev = { version = "0.9", features = ["send"], optional = true }
