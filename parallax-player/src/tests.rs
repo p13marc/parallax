@@ -199,21 +199,70 @@ fn the_speed_key_cycles_through_every_rate_and_wraps() {
     // The table is deliberately not sorted: 1x first, because that is
     // where a player starts and where a user most wants to get back to.
     // The cycle follows the table's own order.
-    let next = |from: f64| {
-        SPEEDS
-            .iter()
-            .copied()
-            .find(|s| *s > from + 1e-6)
-            .unwrap_or(SPEEDS[0])
-    };
-    assert_eq!(next(1.0), 1.25);
-    assert_eq!(next(1.25), 1.5);
-    assert_eq!(next(1.5), 2.0);
-    // Past the fastest it wraps to the front rather than sticking.
-    assert_eq!(next(2.0), 1.0);
-    // Half speed is below everything, so it steps up into the sequence.
-    assert_eq!(next(0.5), 1.0);
+    let mut speed = 1.0;
+    let mut reached = Vec::new();
+    for _ in SPEEDS {
+        speed = seeking::next_speed(speed);
+        reached.push(speed);
+    }
+    assert_eq!(reached, [1.25, 1.5, 2.0, 0.5, 1.0]);
+    // A rate the desktop's media controls set, between two of these or past
+    // them all.
+    assert_eq!(seeking::next_speed(1.3), 1.5);
+    assert_eq!(seeking::next_speed(3.0), 1.0);
     assert!(SPEEDS.iter().all(|s| *s > 0.0), "no reverse: see SPEEDS");
+}
+
+/// A speed chosen with nothing running to play at it is the next film's
+/// (#939): the readout names a speed that is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_speed_chosen_with_nothing_running_is_kept() {
+    let mut player = idle_player();
+    let _ = player.update(Message::CycleSpeed);
+    assert_eq!(player.speed, 1.25);
+    assert_eq!(player.osd_label(), Some("Speed 1.25×"));
+
+    // The film has run out: its pipeline is there, and its tasks are not.
+    let mut player = playing_file();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !player.ended {
+        assert!(Instant::now() < deadline, "the file never ended");
+        host_turn(&mut player).await;
+    }
+    let _ = player.update(Message::CycleSpeed);
+    assert_eq!(player.speed, 1.25);
+    assert_eq!(last_notice(&player), "");
+}
+
+/// Sound is muted away from 1x, and the readout says so (#939) — for a speed
+/// remembered from the last run too, which nobody has just chosen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_speed_without_sound_says_so() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tiny_h264_aac.mkv");
+    let mut player = idle_player();
+    player.options = Options {
+        hwdec: engine::HwDec::Off,
+        audio_device: "null".into(),
+        sync: false,
+        ..Options::default()
+    };
+    player.speed = 1.5;
+    player.playlist.extend([path.clone()]);
+    let _ = player.update(Message::PlayIndex(0));
+    answer(
+        &mut player,
+        engine::probe(&path).map_err(|e| format!("{e:#}")),
+    );
+    if !player.has_audio() {
+        // No ALSA configuration at all on this machine.
+        eprintln!("skipped: {}", last_notice(&player));
+        return;
+    }
+    assert_eq!(player.osd_label(), Some("Speed 1.5× · no sound"));
+    let _ = player.update(Message::SpeedTo(1.0));
+    assert_eq!(player.osd_label(), Some("Speed 1.0×"));
+    player.engine.take().unwrap().teardown().await;
 }
 
 /// The rule that keeps two pipelines from being alive at once (#276).
@@ -723,9 +772,12 @@ async fn a_live_stream_refuses_what_it_cannot_do_and_says_why() {
     assert_eq!(player.notices.len(), before + 1);
     assert!(last_notice(&player).contains("stepped"));
 
-    let _ = player.update(Message::SpeedTo(2.0));
-    assert_eq!(player.speed, 1.0);
-    assert!(last_notice(&player).contains("speed"));
+    for message in [Message::SpeedTo(2.0), Message::CycleSpeed] {
+        let _ = player.update(message);
+        assert_eq!(player.speed, 1.0);
+        assert!(last_notice(&player).contains("speed"));
+        assert_eq!(player.osd_label(), None, "no speed is announced");
+    }
 
     // Pausing is the one transport control a live stream has.
     let _ = player.update(Message::TogglePause);

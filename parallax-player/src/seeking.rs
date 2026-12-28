@@ -316,24 +316,42 @@ impl Player {
     /// plays at the hardware rate and there is no pitch-preserving
     /// time-stretch in the tree; it keeps writing silence at the running-time
     /// rate so the clock — which that sink provides — stays true and video
-    /// stays locked to it.
+    /// stays locked to it. The readout says so, and only a speed that was set
+    /// gets one.
     pub(super) fn set_speed(&mut self, rate: f64) {
         // 1x is always allowed: it is how a rate carried over from a file
         // is put back.
         if rate != 1.0 && self.refuse_live("it plays at the speed it is sent") {
             return;
         }
-        let Some(engine) = &self.engine else {
-            return;
-        };
-        if engine
-            .handle()
-            .dispatch_seek(SeekEvent::new_instant_rate(rate))
+        // With nothing running to tell, before a film or after its end, it is
+        // the speed the next pipeline is built at.
+        if let Some(engine) = self.engine.as_ref().filter(|_| !self.ended)
+            && !engine
+                .handle()
+                .dispatch_seek(SeekEvent::new_instant_rate(rate))
         {
-            self.speed = rate;
-        } else {
             // A sign flip, or nothing playing yet. Reverse needs a real seek.
             self.note(Level::Warning, format!("cannot play at {rate}x"));
+            return;
         }
+        self.speed = rate;
+        let label = ui::speed_label(rate);
+        self.flash(if rate != 1.0 && self.has_audio() {
+            format!("Speed {label} · no sound")
+        } else {
+            format!("Speed {label}")
+        });
     }
+}
+
+/// The speed `s` goes to from `current`: the next in [`SPEEDS`], round and
+/// round. The desktop's media controls can set a rate that is not there; from
+/// one of those it is the first that is faster.
+pub(super) fn next_speed(current: f64) -> f64 {
+    let next = match SPEEDS.iter().position(|s| (s - current).abs() < 1e-6) {
+        Some(at) => SPEEDS.get(at + 1),
+        None => SPEEDS.iter().find(|s| **s > current),
+    };
+    next.copied().unwrap_or(SPEEDS[0])
 }

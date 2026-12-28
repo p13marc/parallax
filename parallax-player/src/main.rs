@@ -2493,13 +2493,7 @@ impl Player {
             }
             Message::CycleSpeed => {
                 self.activity();
-                let next = SPEEDS
-                    .iter()
-                    .copied()
-                    .find(|s| *s > self.speed + 1e-6)
-                    .unwrap_or(SPEEDS[0]);
-                self.set_speed(next);
-                self.flash(format!("Speed {}", ui::speed_label(next)));
+                self.set_speed(seeking::next_speed(self.speed));
                 Task::none()
             }
             Message::SpeedTo(rate) => {
