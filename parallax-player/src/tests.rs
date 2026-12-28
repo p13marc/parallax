@@ -2284,6 +2284,28 @@ fn seeking_withdraws_the_resume_offer() {
     assert_eq!(player.resume_offer, None);
 }
 
+/// A key that goes nowhere is no answer: a file that does not state its
+/// length has no tenths and no end to go to, and the place it was left at is
+/// still on offer (#940).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_seek_keeps_the_resume_offer() {
+    let mut player = playing_file();
+    let length = player.duration();
+    let offer = Some(1_000_000_000);
+    for key in [Key::Character("5".into()), Key::Named(Named::End)] {
+        player.resume_offer = offer;
+        player.engine.as_mut().unwrap().source.duration = ClockTime::NONE;
+        let _ = player.update(shortcut(&key).unwrap());
+        assert_eq!(last_notice(&player), "this file does not state its length");
+        assert_eq!(player.resume_offer, offer, "{key:?}");
+
+        player.engine.as_mut().unwrap().source.duration = length;
+        let _ = player.update(shortcut(&key).unwrap());
+        assert_eq!(player.resume_offer, None, "{key:?}");
+    }
+    player.engine.take().unwrap().teardown().await;
+}
+
 /// The question can be answered yes from the keyboard too (#940): Space has
 /// always been no.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

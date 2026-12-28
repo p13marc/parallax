@@ -1865,16 +1865,20 @@ impl Player {
 
     fn handle(&mut self, message: Message) -> Task<Message> {
         // Anything that moves the transport answers the resume prompt as
-        // "no, thanks": the user has started using the file.
+        // "no, thanks": the user has started using the file. The end and a
+        // part of the film are nowhere to go in a file of unknown length:
+        // refused below, they answer nothing, or the place would be lost.
         if self.resume_offer.is_some()
-            && matches!(
-                message,
+            && match message {
                 Message::SeekBy(_)
-                    | Message::SeekFine(_)
-                    | Message::JumpTo(_)
-                    | Message::SeekTo(_)
-                    | Message::StepBy(_)
-            )
+                | Message::SeekFine(_)
+                | Message::JumpTo(Edge::Start)
+                | Message::StepBy(_) => true,
+                Message::JumpTo(Edge::End) | Message::SeekTo(_) => {
+                    self.duration().to_option().is_some()
+                }
+                _ => false,
+            }
         {
             self.resume_offer = None;
         }
