@@ -208,10 +208,9 @@ impl<R: Read + Seek + Send> Mp4DemuxSource<R> {
     /// Route a text subtitle track to the `"subtitle"` pad (#327), or stop
     /// routing one.
     ///
-    /// Off unless asked for, as in [`MkvDemux`](super::MkvDemux): nothing
-    /// decodes a cue nobody is showing. The track has to be `tx3g`; each
-    /// buffer on the pad is one cue's UTF-8 text, with the cue's time and
-    /// duration.
+    /// Off unless asked for, as in `MkvDemux`: nothing decodes a cue
+    /// nobody is showing. The track has to be `tx3g`; each buffer on the pad
+    /// is one cue's UTF-8 text, with the cue's time and duration.
     pub fn with_subtitle_track(mut self, subtitle: Option<u32>) -> Result<Self> {
         use crate::element::PadId;
         const PAD: PadId = PadId(2);

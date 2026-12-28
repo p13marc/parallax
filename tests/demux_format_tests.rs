@@ -22,6 +22,7 @@
 
 use parallax::elements::{AppSink, Pulled};
 use parallax::format::{MediaFormat, VideoCodec};
+#[cfg(any(feature = "mkv-demux", feature = "mpeg-ts"))]
 use parallax::metadata::Metadata;
 use parallax::pipeline::{Executor, Pipeline};
 
@@ -32,6 +33,7 @@ fn ms(n: u64) -> parallax::clock::ClockTime {
 }
 
 /// The codec a buffer declares, whichever way it was declared.
+#[cfg(any(feature = "mkv-demux", feature = "mpeg-ts"))]
 fn declared_codec(meta: &Metadata) -> Option<VideoCodec> {
     match meta.format {
         Some(MediaFormat::Video(codec)) => Some(codec),
