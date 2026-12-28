@@ -289,7 +289,9 @@ pub enum MediaFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextCodec {
     /// Plain UTF-8, one cue per buffer. Matroska's `S_TEXT/UTF8`, and what a
-    /// parsed SRT file becomes — Matroska never stores SRT *as* SRT.
+    /// parsed SRT file becomes — Matroska never stores SRT *as* SRT. It may
+    /// still hold SubRip's styling tags (`<i>`), which
+    /// [`srt_payload`](crate::subtitle::text::srt_payload) drops.
     Utf8,
     /// An ASS/SSA event body: everything after `Dialogue:` and its two
     /// timestamps, i.e.

@@ -14,9 +14,9 @@
 //! What arrives from a container is already a cue: Matroska strips the timing
 //! into the block (`BlockDuration` *is* the out-time) and, for ASS, the
 //! `Dialogue:` prefix as well. So there is no subtitle *parser* on the
-//! playback path at all — only [`text::ass_dialogue`] to take the plain words
-//! out of an event body. [`srt`] exists for sidecar `.srt` files, which is
-//! where a downloaded subtitle actually lives.
+//! playback path at all — only [`text`], to take the plain words out of an ASS
+//! event body and the styling tags out of the others. [`srt`] exists for
+//! sidecar `.srt` files, which is where a downloaded subtitle actually lives.
 
 mod cue;
 pub mod srt;

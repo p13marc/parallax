@@ -68,13 +68,13 @@ impl AppSubtitleSink {
             .inspect_err(|e| tracing::warn!("subtitle cue is not UTF-8 ({e}); dropped"))
             .ok()?;
 
-        // What the container said it is. An undeclared payload is treated as
-        // plain text: that is what `S_TEXT/UTF8` is, and it is the only guess
-        // here that cannot lose information.
+        // What the container said it is. An undeclared payload is read as
+        // `S_TEXT/UTF8`, which is plain text but for the tags SubRip left in
+        // it: of the three readings, that one drops the least.
         let plain = match ctx.metadata().format {
             Some(MediaFormat::Text(TextCodec::Ass)) => text::ass_dialogue(body),
             Some(MediaFormat::Text(TextCodec::WebVtt)) => text::webvtt_payload(body),
-            _ => body.to_string(),
+            _ => text::srt_payload(body),
         };
 
         // Running time, not media time: a host draws against the same clock
@@ -140,24 +140,45 @@ impl AsyncSink for AppSubtitleSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::{Buffer, MemoryHandle};
     use crate::clock::ClockTime;
+    use crate::memory::SharedArena;
+    use crate::metadata::Metadata;
+
+    /// What the sink publishes for `body`, declared as `format`.
+    fn shown(format: Option<MediaFormat>, body: &str) -> String {
+        let arena = SharedArena::new(128, 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..body.len()].copy_from_slice(body.as_bytes());
+        let mut metadata = Metadata::default();
+        metadata.format = format;
+        let buffer = Buffer::new(MemoryHandle::with_len(slot, body.len()), metadata);
+        let cue = AppSubtitleSink::new().cue_from(&ConsumeContext::new(&buffer));
+        cue.expect("a cue").text
+    }
 
     /// The codec decides how the payload is read, and an undeclared one is
-    /// plain text — the only guess that cannot lose information.
+    /// read as plain text. The stripping itself is tested in
+    /// `subtitle::text`; what matters here is that the right one is chosen.
     #[test]
     fn the_container_says_how_to_read_the_payload() {
-        let sink = AppSubtitleSink::new();
-        // No segment: media time is running time, which is what an
-        // unseeked stream from zero means.
-        assert!(sink.segment.is_none());
-
-        // The stripping itself is tested in `subtitle::text`; what matters
-        // here is that the right stripper is chosen.
+        let text = |codec| Some(MediaFormat::Text(codec));
         assert_eq!(
-            text::ass_dialogue(r"0,0,Default,,0,0,0,,{\i1}styled"),
-            "styled"
+            shown(
+                text(TextCodec::Ass),
+                r"0,0,Default,,0,0,0,,{\i1}styled <3 you"
+            ),
+            "styled <3 you"
         );
-        assert_eq!(text::webvtt_payload("<b>bold</b>"), "bold");
+        assert_eq!(
+            shown(text(TextCodec::WebVtt), "<v Roger>Hello"),
+            "Hello",
+            "a voice tag is WebVTT's alone"
+        );
+        for plain in [text(TextCodec::Utf8), None] {
+            assert_eq!(shown(plain.clone(), "<i>x</i> <3 you"), "x <3 you");
+            assert_eq!(shown(plain, "<v Roger>Hello"), "<v Roger>Hello");
+        }
     }
 
     #[test]
