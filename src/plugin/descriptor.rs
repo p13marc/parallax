@@ -599,6 +599,59 @@ mod tests {
         assert_eq!(PARALLAX_ABI_VERSION, 24);
     }
 
+    /// The size and alignment of what crosses the boundary besides the
+    /// vtable (#918): `SharedArena` lost two fields (#540) and nothing here
+    /// noticed until a release audit did (#917).
+    ///
+    /// When this fails, a plugin built before the change reads the type at
+    /// the wrong offsets: bump [`PARALLAX_ABI_VERSION`] with a line of
+    /// history, then write the new numbers here. A new compiler can move
+    /// them too, and a plugin is built with the host's, so those need no
+    /// bump. A change that keeps a type's size — two fields swapped, a
+    /// variant added — passes, and is still the reviewer's to see.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn the_types_that_cross_keep_their_layout() {
+        macro_rules! layouts {
+            ($(($t:ty, $size:literal, $align:literal),)*) => {
+                [$((stringify!($t), [size_of::<$t>(), align_of::<$t>()], [$size, $align])),*]
+            };
+        }
+        let moved: Vec<_> = layouts![
+            (crate::buffer::Buffer, 504, 8),
+            (crate::buffer::MemoryHandle, 160, 8),
+            (crate::memory::SharedSlotRef, 144, 8),
+            (crate::memory::SharedArena, 96, 8),
+            (crate::memory::OutputBudget, 16, 8),
+            (crate::memory::MemoryType, 1, 1),
+            (crate::metadata::Metadata, 336, 8),
+            (crate::format::MediaFormat, 20, 4),
+            (crate::format::FormatCaps, 112, 8),
+            (crate::format::ElementMediaCaps, 384, 8),
+            (crate::element::ExecutionHints, 4, 1),
+            (crate::element::Output, 504, 8),
+            (crate::element::SourceResult, 504, 8),
+            (crate::element::DemuxResult, 24, 8),
+            (crate::event::Event, 184, 8),
+            (crate::event::EventResult, 16, 8),
+            (crate::event::PipelineItem, 504, 8),
+            (crate::error::Error, 48, 8),
+            (crate::pipeline::bus::Message, 120, 8),
+            (crate::pipeline::bus::MessageKind, 80, 8),
+            (crate::pipeline::bus::BusHandle, 32, 8),
+            (crate::pipeline::EndReason, 48, 8),
+            (crate::pipeline::SyncBase, 80, 8),
+            (crate::pipeline::seek::SeekTranslation, 32, 8),
+            (crate::pipeline::seek::PositionQuery, 24, 8),
+            (crate::pipeline::seek::DurationQuery, 24, 8),
+            (crate::pipeline::seek::LatencyRange, 16, 8),
+        ]
+        .into_iter()
+        .filter(|(_, is, was)| is != was)
+        .collect();
+        assert!(moved.is_empty(), "(type, [size, align], was): {moved:#?}");
+    }
+
     #[test]
     fn test_element_descriptor_size() {
         // Ensure the struct has a predictable size for C ABI
