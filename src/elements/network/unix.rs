@@ -159,9 +159,11 @@ impl UnixSrc {
 
     /// Connect, or accept the one connection. `Ok(false)`: nobody has
     /// connected within one [`recv::RECV_POLL`], or the listener connected
-    /// to had no room in its accept queue for that long. `accept()` used to
-    /// block until somebody connected (#572), and the connect until the
-    /// server accepted (#763), both out of reach of `stop()`.
+    /// to had no room in its accept queue for that long, or this call made
+    /// the connection: it has waited already, so the first read is the next
+    /// call's (#869). `accept()` used to block until somebody connected
+    /// (#572), and the connect until the server accepted (#763), both out of
+    /// reach of `stop()`.
     fn ensure_connected(&mut self) -> Result<bool> {
         if self.connected {
             return Ok(true);
@@ -193,7 +195,7 @@ impl UnixSrc {
         }
         self.stream = Some(stream);
         self.connected = true;
-        Ok(true)
+        Ok(false)
     }
 }
 
@@ -526,6 +528,8 @@ mod tests {
                             break;
                         }
                     }
+                    // The call that accepts the client answers this (#869).
+                    ProduceResult::WouldBlock => {}
                     _ => break,
                 }
             }
@@ -726,6 +730,33 @@ mod tests {
         match src.produce(&mut ctx) {
             Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
             other => panic!("expected the refusal, got {other:?}"),
+        }
+    }
+
+    /// The call that connects or accepts does not go on to a read: that
+    /// was a second wait of up to 100 ms in one `produce` (#869).
+    #[test]
+    fn the_call_that_connects_does_not_read() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("accepts.sock");
+        let mut accepts = UnixSrc::listen(&path).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(b"early").unwrap();
+
+        let path = dir.path().join("connects.sock");
+        let server = UnixListener::bind(&path).unwrap();
+        let mut connects = UnixSrc::connect(&path).unwrap();
+
+        for src in [&mut accepts, &mut connects] {
+            let mut ctx = ProduceContext::without_buffer();
+            let first = src.produce(&mut ctx).unwrap();
+            assert!(src.connected);
+            assert!(matches!(first, ProduceResult::WouldBlock), "got {first:?}");
+        }
+        let (mut peer, _) = server.accept().unwrap();
+        peer.write_all(b"early").unwrap();
+        for src in [&mut accepts, &mut connects] {
+            assert_eq!(next_buffer(src).0.as_bytes(), b"early");
         }
     }
 

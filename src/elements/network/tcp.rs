@@ -154,10 +154,12 @@ impl TcpSrc {
     }
 
     /// Connect, or accept the one connection. `Ok(false)`: not connected
-    /// within one [`recv::RECV_POLL`], and the next call carries on. Out of
-    /// reach of `stop()`, `accept()` used to block until somebody connected
-    /// (#572), and `connect()` until the kernel gave up on its SYN retries
-    /// against a host that does not answer (#639).
+    /// within one [`recv::RECV_POLL`], and the next call carries on; or
+    /// connected by this call, which has waited already, so the first read is
+    /// the next call's (#869). Out of reach of `stop()`, `accept()` used to
+    /// block until somebody connected (#572), and `connect()` until the
+    /// kernel gave up on its SYN retries against a host that does not answer
+    /// (#639).
     fn ensure_connected(&mut self) -> Result<bool> {
         if self.connected {
             return Ok(true);
@@ -199,7 +201,7 @@ impl TcpSrc {
         }
         self.stream = Some(stream);
         self.connected = true;
-        Ok(true)
+        Ok(false)
     }
 }
 
@@ -700,17 +702,21 @@ mod tests {
             drop(stream);
         });
 
-        // Read from the source using the new context-based API
-        let slot = test_arena().acquire().unwrap();
-        let mut ctx = ProduceContext::new(slot);
-        let result = src.produce(&mut ctx).unwrap();
-
-        match result {
-            ProduceResult::Produced(n) => {
-                let buffer = ctx.finalize(n);
-                assert_eq!(buffer.as_bytes(), b"hello world");
+        // Read from the source using the new context-based API. The calls
+        // that wait for the client and accept it answer `WouldBlock`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let slot = test_arena().acquire().unwrap();
+            let mut ctx = ProduceContext::new(slot);
+            match src.produce(&mut ctx).unwrap() {
+                ProduceResult::Produced(n) => {
+                    let buffer = ctx.finalize(n);
+                    assert_eq!(buffer.as_bytes(), b"hello world");
+                    break;
+                }
+                ProduceResult::WouldBlock if std::time::Instant::now() < deadline => {}
+                other => panic!("expected the data, got {other:?}"),
             }
-            _ => panic!("expected Produced result"),
         }
 
         // Next read should return Eos (connection closed)
@@ -914,6 +920,41 @@ mod tests {
             .unwrap()
             .with_name("my-tcp-source");
         assert_eq!(src.name(), "my-tcp-source");
+    }
+
+    /// The call that connects or accepts does not go on to a read: that
+    /// was a second wait of up to 100 ms in one `produce` (#869).
+    #[test]
+    fn the_call_that_connects_does_not_read() {
+        let mut accepts = TcpSrc::listen("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(accepts.local_addr().unwrap()).unwrap();
+        client.write_all(b"early").unwrap();
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut connects = TcpSrc::connect(server.local_addr().unwrap()).unwrap();
+
+        for src in [&mut accepts, &mut connects] {
+            let mut ctx = ProduceContext::without_buffer();
+            let first = src.produce(&mut ctx).unwrap();
+            assert!(src.connected);
+            assert!(matches!(first, ProduceResult::WouldBlock), "got {first:?}");
+        }
+        let (mut peer, _) = server.accept().unwrap();
+        peer.write_all(b"early").unwrap();
+        for src in [&mut accepts, &mut connects] {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut ctx = ProduceContext::without_buffer();
+                match src.produce(&mut ctx).unwrap() {
+                    ProduceResult::OwnBuffer(buffer) => {
+                        assert_eq!(buffer.as_bytes(), b"early");
+                        break;
+                    }
+                    ProduceResult::WouldBlock if std::time::Instant::now() < deadline => {}
+                    other => panic!("expected the data, got {other:?}"),
+                }
+            }
+        }
     }
 
     /// With a read timeout, each `produce` still comes back within the poll,
