@@ -50,7 +50,8 @@ fn fold(offers: Vec<Offer>, all: bool) -> (Vec<Offer>, usize) {
 }
 
 /// A stream's audio renditions: the original first, then the viewer's
-/// languages in their order, then the rest as the playlist lists them.
+/// languages in their order, then the rest as the playlist lists them. In
+/// none of the viewer's, no part of the list is theirs to open on.
 fn rendition_offers(
     renditions: &[HlsRenditionInfo],
     original: Option<&str>,
@@ -74,6 +75,10 @@ fn rendition_offers(
             .position(|tag| same_language(tag, &language(rendition)))
             .map_or(usize::MAX, |at| at + 1)
     };
+    let any_theirs = renditions.iter().any(|rendition| {
+        let language = language(rendition);
+        languages.iter().any(|tag| same_language(tag, &language))
+    });
     let mut ordered: Vec<&HlsRenditionInfo> = renditions.iter().collect();
     ordered.sort_by_key(|rendition| rank(rendition));
     ordered
@@ -82,7 +87,7 @@ fn rendition_offers(
             label: rendition.name.clone(),
             selected: rendition.selected,
             message: Message::SelectAudio(rendition.name.clone()),
-            first: rank(rendition) != usize::MAX,
+            first: any_theirs && rank(rendition) != usize::MAX,
         })
         .collect()
 }
@@ -521,10 +526,12 @@ mod tests {
             labels(&offers(&[], Some("en")))[0],
             "American English - original"
         );
-        // None the viewer understands, and no original known: nothing to
-        // put first, so nothing is hidden.
-        let (shown, more) = fold(offers(&["sv"], None), false);
-        assert_eq!((shown.len(), more), (6, 0));
+        // None the viewer understands: nothing is hidden, whether or not
+        // the original is known.
+        for original in [None, Some("en-US")] {
+            let (shown, more) = fold(offers(&["sv"], original), false);
+            assert_eq!((shown.len(), more), (6, 0));
+        }
         // Three of six are theirs, two more hidden would not be worth it.
         let (shown, more) = fold(offers(&["ar", "de", "fr"], None), false);
         assert_eq!((shown.len(), more), (6, 0));

@@ -17,6 +17,7 @@ use iced::{Alignment, Element, Font, Length, font, mouse};
 use parallax::clock::ClockTime;
 
 use super::{icons, keys, menus, options, style, timecode};
+use crate::engine::TrackKind;
 use crate::playlist::Repeat;
 use crate::{Menu, Message, Page, Player, thumbnail};
 
@@ -308,7 +309,11 @@ pub fn bottom(player: &Player, alpha: f32) -> Element<'_, Message> {
 
 /// Whether the bar has a subtitles button.
 fn has_subtitles(player: &Player) -> bool {
-    player.subtitles_on().is_some() || !player.subtitles_offered().is_empty()
+    let sidecars = |entry: &crate::playlist::Entry| !entry.sidecars.is_empty();
+    player.subtitles_on().is_some()
+        || player.tracks(TrackKind::Subtitle).next().is_some()
+        || !player.captions().is_empty()
+        || player.playlist.current_entry().is_some_and(sidecars)
 }
 
 /// The title, then repeat, volume, subtitles and options.

@@ -2633,6 +2633,7 @@ impl Player {
                 }
             }
             Message::MenuInto => {
+                self.activity();
                 let opens = self
                     .menu
                     .zip(self.menu_row())
