@@ -450,6 +450,34 @@ mod tests {
         }
     }
 
+    /// `timeout-ms` reaches the element: a parsed `tcpsrc` whose peer sends
+    /// nothing, and a parsed `tcpsink` whose peer takes nothing, end the run
+    /// with the timeout (#830, #829).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parsed_tcp_element_times_out() {
+        // Connections are queued by the kernel, and never accepted or read.
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = peer.local_addr().unwrap();
+        for (description, expected) in [
+            (
+                format!("tcpsrc address={address} timeout-ms=200 ! nullsink"),
+                "nothing received for 200ms",
+            ),
+            (
+                format!("videotestsrc ! tcpsink address={address} timeout-ms=200"),
+                "the peer took nothing for 200ms",
+            ),
+        ] {
+            let mut pipeline = crate::pipeline::Pipeline::parse(&description).unwrap();
+            let error = tokio::time::timeout(std::time::Duration::from_secs(20), pipeline.run())
+                .await
+                .unwrap_or_else(|_| panic!("{description}: still running"))
+                .expect_err(&description)
+                .to_string();
+            assert!(error.contains(expected), "{description}: {error}");
+        }
+    }
+
     /// A UDP or multicast source has no read timeout (#762): a wait that
     /// hears nothing answers `WouldBlock` after the 100 ms poll, and a
     /// `timeout-ms` could only have shortened that poll. A pipeline string

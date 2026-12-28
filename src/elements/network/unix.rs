@@ -515,6 +515,8 @@ mod tests {
             let mut src = UnixSrc::listen(&path_clone)?;
             let mut data = Vec::new();
             loop {
+                // `acquire` alone does not free the slots of the calls before.
+                arena.reclaim();
                 let slot = arena.acquire().unwrap();
                 let mut ctx = ProduceContext::new(slot);
                 match src.produce(&mut ctx)? {

@@ -706,6 +706,8 @@ mod tests {
         // that wait for the client and accept it answer `WouldBlock`.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
+            // `acquire` alone does not free the slots of the calls before.
+            test_arena().reclaim();
             let slot = test_arena().acquire().unwrap();
             let mut ctx = ProduceContext::new(slot);
             match src.produce(&mut ctx).unwrap() {
