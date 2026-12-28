@@ -2646,11 +2646,7 @@ fn seeking_after_the_end_rebuilds_at_the_target() {
 /// End `player`'s run as a failing element does, and let it hear of it.
 fn break_the_run(player: &mut Player) {
     let engine = player.engine.as_ref().expect("playing");
-    engine
-        .handle()
-        .bus_handle()
-        .expect("a bus")
-        .post_error("boom", None);
+    engine.handle().bus_handle().post_error("boom", None);
     let _ = player.update(Message::Tick);
 }
 
