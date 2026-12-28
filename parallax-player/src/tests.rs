@@ -2491,6 +2491,33 @@ async fn a_run_that_fails_on_its_way_to_a_place_keeps_the_place() {
     assert_eq!(player.resume_at, Some(ResumeAt { at, play: true }));
 }
 
+/// A real failure: the seek is taken, and the origin then refuses what is
+/// there (#939) — an address that expired while the film was paused. No
+/// picture came from the new place, so the position does not say where it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_refused_after_a_seek_is_tried_again_at_the_target() {
+    use stream::fixture;
+    let all = fixture::segments(8).await;
+    // The rest is listed, and answers 404.
+    let site = fixture::site(&all[..3]);
+    site.lock().unwrap().insert(
+        "/live/playlist.m3u8".into(),
+        fixture::playlist(0, 8, &[], true),
+    );
+    let mut player = playing(&site, "/live/playlist.m3u8").await;
+    player.aim(5_000_000_000);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !player.ended {
+        assert!(Instant::now() < deadline, "the run never failed");
+        host_turn(&mut player).await;
+    }
+    assert!(player.notices.iter().any(|n| n.level == Level::Error));
+    let at = 5_000_000_000;
+    assert_eq!(player.position.nanos(), at, "which is what is remembered");
+    let _ = player.update(Message::TogglePause);
+    assert_eq!(player.resume_at, Some(ResumeAt { at, play: true }));
+}
+
 /// The resume prompt still means what it says when the run behind it has
 /// failed (#939).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

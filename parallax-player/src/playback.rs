@@ -333,11 +333,13 @@ impl Player {
             .as_ref()
             .is_some_and(|engine| !engine.is_live() && engine.handle().seekable());
         // Where it was headed, if it was on its way: the position is still
-        // the one it was leaving.
+        // the one it was leaving. The same for a seek that was taken and
+        // then found nothing to play: an address that expired answers so.
+        let landed = self.seek.landed.map(ClockTime::from_nanos);
         self.broke_at = match self.seek.target() {
             _ if !seekable => None,
             Some(target) => Some(ClockTime::from_nanos(target)),
-            None => self.position.to_option(),
+            None => self.position.to_option().max(landed),
         };
         self.position = self.broke_at.unwrap_or(self.position);
         // What was waiting for that seek would set a dead pipeline going.
@@ -542,6 +544,7 @@ impl Player {
                     {
                         self.seek.in_flight = None;
                         self.seek.sent = None;
+                        self.seek.landed = Some(target);
                         self.seeks_landed = (self.seeks_landed.0 + 1, (target / 1000) as i64);
                     }
                     if self.resume_after.map(|(s, _)| s) == Some(*seqnum) {

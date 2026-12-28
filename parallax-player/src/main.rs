@@ -880,6 +880,10 @@ struct SeekState {
     in_flight: Option<(u64, u64)>,
     /// When it went out, for the supersede timeout.
     sent: Option<Instant>,
+    /// Where the last seek reported done went. The report comes before
+    /// anything from there does, and until something has, `position()` is the
+    /// old place, then a count from zero.
+    landed: Option<u64>,
     /// Whether the pending seek must land on the frame asked for (#281).
     ///
     /// A scrub wants the nearest keyframe — it is faster and nobody can see
