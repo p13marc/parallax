@@ -2061,7 +2061,7 @@ impl Player {
             Message::LoopMark => {
                 self.activity();
                 self.loop_mark();
-                Task::none()
+                self.restart_if_ended(true)
             }
             Message::CycleRepeat => {
                 self.activity();

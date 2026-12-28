@@ -3594,6 +3594,25 @@ async fn the_loop_key_marks_loops_and_lets_go() {
     assert_eq!(player.ab, AbLoop::Off);
 }
 
+/// The loop's end may be marked once the film has run out (#939): it is
+/// opened again at the loop's start, as any seek after the end does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_loop_key_after_the_end_plays_the_loop() {
+    const MS: u64 = 1_000_000;
+    let mut player = playing_file();
+    player.ab = abloop::AbLoop::From(200 * MS);
+    player.ab_of = player.playlist.current_entry().map(|e| e.location.clone());
+    player.ended = true;
+    player.paused = true;
+    player.position = ClockTime::from_millis(1500);
+
+    let _ = player.update(Message::LoopMark);
+    let at = 200 * MS;
+    assert_eq!(player.resume_at, Some(ResumeAt { at, play: true }));
+    assert!(!player.ended);
+    assert_eq!(player.ab, abloop::AbLoop::Between(at, 1500 * MS));
+}
+
 /// The file plays at decode speed here, until the mailbox nobody is
 /// draining fills — a few frames in, which is past this loop's end: a tick
 /// that finds the position there sends it back.
