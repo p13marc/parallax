@@ -908,8 +908,9 @@ async fn the_last_pictures_of_a_film_with_sound_can_be_stepped_back_from() {
     }
 }
 
-/// A stream whose end takes a moment to come through, as a decoder's does.
-struct LateEnd;
+/// A stream whose end comes through when the test says so, as a decoder's
+/// takes a moment to.
+struct LateEnd(Arc<tokio::sync::Semaphore>);
 
 impl AsyncTransform for LateEnd {
     async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
@@ -917,7 +918,7 @@ impl AsyncTransform for LateEnd {
     }
 
     async fn flush(&mut self) -> Result<Output> {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _released = self.0.acquire().await;
         Ok(Output::None)
     }
 }
@@ -932,7 +933,8 @@ async fn a_pause_between_the_ends_keeps_the_window() {
     let app = AppVideoSink::new().with_sync(true);
     let mailbox = app.mailbox();
     let window = pipeline.add_async_sink("window", app);
-    let late = pipeline.add_async_transform("late", LateEnd);
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let late = pipeline.add_async_transform("late", LateEnd(Arc::clone(&release)));
     let speaker = pipeline.add_async_sink("speaker", ClockAudioSink::new(RATE, 2, 2));
     pipeline.link_pads(demux, "video", window, "sink").unwrap();
     pipeline.link_pads(demux, "other", late, "sink").unwrap();
@@ -941,10 +943,17 @@ async fn a_pause_between_the_ends_keeps_the_window() {
     let screen = host(Arc::clone(&mailbox));
     until(|| on(&screen).len() >= 3, "playback").await;
 
+    // Sent while paused: while playing, the window may have a picture in hand
+    // that it holds until its time, with the flush behind it.
+    pause(&handle).await;
+    let before = mailbox.generation();
     assert!(handle.seek(step_to(60_000)).await);
+    until(|| mailbox.generation() > before, "the window's flush").await;
+    handle.resume();
     until(|| mailbox.end_reason().is_some(), "the window's end").await;
-    handle.pause();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    pause(&handle).await;
+    release.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let shown = paused_seek(&handle, &screen, step_to(2_000)).await;
     assert_eq!(pts_of(&shown), [2_000]);
     handle.resume();

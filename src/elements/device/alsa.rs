@@ -1111,6 +1111,10 @@ struct Written {
 impl Written {
     /// How many of these frames the device has played, when `snd_pcm_delay`
     /// answers `delay`.
+    ///
+    /// The whole delay, latency included, unlike [`held`](Self::held): a
+    /// frame written to an empty device is heard that much later, and the
+    /// clock stands still until it is.
     fn played(&self, delay: i64) -> u64 {
         self.frames.saturating_sub(delay.max(0) as u64)
     }
