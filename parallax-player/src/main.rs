@@ -379,6 +379,12 @@ impl ProbeCell {
     }
 }
 
+/// What the address line was given, if anything. A path by its whole name, as
+/// on the command line: what is opened is remembered.
+fn typed_location(text: &str) -> Option<Location> {
+    (!text.trim().is_empty()).then(|| Location::parse(text).absolute())
+}
+
 /// List the folders among what was opened on a blocking thread, then go on
 /// with `then` (#325). `seq` orders the answers, which come back in the
 /// order they finish.
@@ -2125,10 +2131,10 @@ impl Player {
                 let Some(text) = self.location_input.take() else {
                     return Task::none();
                 };
-                if text.trim().is_empty() {
-                    return Task::none();
+                match typed_location(&text) {
+                    Some(location) => self.handle(Message::Open(vec![location])),
+                    None => Task::none(),
                 }
-                self.handle(Message::Open(vec![Location::parse(&text)]))
             }
             Message::EditLanguages => {
                 self.activity();

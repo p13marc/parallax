@@ -1246,7 +1246,7 @@ fn typing_an_address_does_not_press_the_keys_it_is_made_of() {
     assert_eq!(player.location_input, None);
     // It is opened as anything is: listed on a blocking thread first,
     // since a typed path may be a folder — that answer, given here.
-    let typed = vec![Location::parse(" twitch.tv/somebody ")];
+    let typed = vec![typed_location(" twitch.tv/somebody ").unwrap()];
     let seq = player.listings;
     let _ = player.update(Message::Listed(Then::Play, seq, Ok(folder::expand(typed))));
     let entry = player.playlist.current_entry().expect("it was opened");
@@ -1261,7 +1261,15 @@ fn typing_an_address_does_not_press_the_keys_it_is_made_of() {
     let mut player = idle_player();
     let _ = player.update(Message::OpenLocation);
     let _ = player.update(Message::LocationSubmitted);
-    assert!(player.playlist.is_empty());
+    assert_eq!(player.listings, 0);
+    assert_eq!(typed_location("  "), None);
+
+    // A path typed there is remembered by where it is (#938).
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(
+        typed_location("films/a.mkv"),
+        Some(Location::File(here.join("films/a.mkv")))
+    );
 }
 
 /// A dropped or handed-over address is played, not looked for on disk;
