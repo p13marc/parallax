@@ -181,8 +181,10 @@ without a pause and resume on the way.
 
 At the end of the last file the picture stays up with Play showing: Space
 plays it again, a seek or a click on the bar starts it from there, Esc goes
-back to the start page. A track or output change rebuilds the pipeline where
-it was — paused if it was paused — without a moment of the opening.
+back to the start page. A film that fails half-way stops the same way, with
+the error on screen, and Space tries again from where it was. A track or
+output change rebuilds the pipeline where it was — paused if it was paused —
+without a moment of the opening.
 
 **Subtitles.** A SubRip file next to the film (`film.srt`, `film.en.srt`) is
 offered in ⚙ → Subtitles; opening or dropping a `.srt` while a film plays

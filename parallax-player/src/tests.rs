@@ -2429,6 +2429,96 @@ fn seeking_after_the_end_rebuilds_at_the_target() {
     );
 }
 
+/// End `player`'s run as a failing element does, and let it hear of it.
+fn break_the_run(player: &mut Player) {
+    let engine = player.engine.as_ref().expect("playing");
+    engine
+        .handle()
+        .bus_handle()
+        .expect("a bus")
+        .post_error("boom", None);
+    let _ = player.update(Message::Tick);
+}
+
+/// A run that fails in mid-film is over (#939): it showed Pause and kept the
+/// screen awake, and Space paused nothing. Space tries again from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_fails_stops_and_space_tries_again() {
+    // Nobody takes the frames, so the film cannot reach its end meanwhile.
+    let mut player = playing_file();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while player.position.to_option().is_none_or(|at| at.nanos() == 0) {
+        assert!(Instant::now() < deadline, "nothing was played");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _ = player.update(Message::Tick);
+    }
+    assert!(player.keeps_screen_awake());
+    break_the_run(&mut player);
+    assert!(player.ended);
+    assert!(player.paused, "the transport shows Play");
+    assert!(!player.keeps_screen_awake());
+    assert!(player.notices.iter().any(|n| n.level == Level::Error));
+    assert!(
+        matches!(player.stage, Stage::Playing),
+        "nothing was reopened"
+    );
+
+    let at = player.position.nanos();
+    assert!(at > 0);
+    let _ = player.update(Message::TogglePause);
+    assert_eq!(player.resume_at, Some(ResumeAt { at, play: true }));
+    assert!(!player.ended);
+}
+
+/// The same while the film was still on its way to where it was left (#939):
+/// that is the place to try again from, and to remember.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_fails_on_its_way_to_a_place_keeps_the_place() {
+    let at = 1_000_000_000;
+    let mut player = playing_file();
+    player.paused = true;
+    player.repause_from = Some(0);
+    player.seek.in_flight = Some((u64::MAX, at));
+    // Long enough for the wait for it to be given up on this very tick.
+    player.resume_after = Some((u64::MAX, Instant::now() - SEEK_SUPERSEDE));
+    break_the_run(&mut player);
+    let _ = player.update(Message::Tick);
+    assert!(player.ended && player.paused, "nothing sets it going again");
+    assert_eq!(player.position.nanos(), at);
+    assert_eq!(player.seek.target(), None);
+
+    let _ = player.update(Message::TogglePause);
+    assert_eq!(player.resume_at, Some(ResumeAt { at, play: true }));
+}
+
+/// The resume prompt still means what it says when the run behind it has
+/// failed (#939).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_resume_prompt_outlives_a_run_that_fails() {
+    let offer = 1_000_000_000;
+    for (from_there, at) in [(true, offer), (false, 0)] {
+        let mut player = playing_file();
+        player.paused = true;
+        player.resume_offer = Some(offer);
+        break_the_run(&mut player);
+        assert_eq!(player.resume_offer, Some(offer));
+        let _ = player.update(Message::Resume(from_there));
+        assert_eq!(player.resume_at, Some(ResumeAt { at, play: true }));
+    }
+}
+
+/// A live stream has no place to go back to: it is opened again where the
+/// broadcast is (#939).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_stream_that_fails_is_joined_again_at_the_edge() {
+    let (mut player, _site) = live_player().await;
+    player.position = ClockTime::from_secs(5);
+    break_the_run(&mut player);
+    assert!(player.ended && player.paused);
+    let _ = player.update(Message::TogglePause);
+    assert_eq!(player.resume_at, Some(ResumeAt { at: 0, play: true }));
+}
+
 #[test]
 fn escape_after_the_end_goes_back_to_the_start_page() {
     let mut player = idle_player();

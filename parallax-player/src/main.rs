@@ -961,6 +961,9 @@ struct Player {
     /// kept so the last frame stays up, the transport shows Play, and Space
     /// or a seek rebuilds it at the target.
     ended: bool,
+    /// Where the run was when it failed, which ended it too (#939): Space
+    /// tries again from there. `None` for one with no place to go back to.
+    broke_at: Option<ClockTime>,
     /// The transient readout a key press leaves, and when (#317).
     osd: Option<(String, Instant)>,
     /// A stream that ran dry, paused until it has enough to go on.
@@ -1126,6 +1129,7 @@ impl Player {
             audio_devices: Vec::new(),
             resume_at: None,
             ended: false,
+            broke_at: None,
             osd: None,
             rebuffer: rebuffer::Rebuffer::default(),
             buffering: None,
@@ -2313,7 +2317,8 @@ impl Player {
                     return self.handle(Message::Resume(false));
                 }
                 if self.ended {
-                    return self.restart_at(0, true);
+                    let at = self.broke_at.map_or(0, |at| at.nanos());
+                    return self.restart_at(at, true);
                 }
                 if let Some(engine) = &self.engine {
                     if self.paused {
@@ -2827,6 +2832,10 @@ impl Player {
                 let Some(at) = self.resume_offer.take() else {
                     return Task::none();
                 };
+                // The run failed while the question was up.
+                if self.ended {
+                    return self.restart_at(if from_there { at } else { 0 }, true);
+                }
                 if from_there {
                     // Seek while still held, and play once it lands: resuming
                     // first would play the opening of the file for as long as

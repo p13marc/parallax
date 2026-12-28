@@ -321,6 +321,32 @@ impl Player {
         Task::none()
     }
 
+    /// The run failed: an error is its one last word, and no `Eos` follows
+    /// (#939).
+    ///
+    /// The list is not advanced. The error stays up to be read, with the
+    /// transport showing Play, and Space tries again from the same place.
+    fn run_failed(&mut self) {
+        let seekable = self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| !engine.is_live() && engine.handle().seekable());
+        // Where it was headed, if it was on its way: the position is still
+        // the one it was leaving.
+        self.broke_at = match self.seek.target() {
+            _ if !seekable => None,
+            Some(target) => Some(ClockTime::from_nanos(target)),
+            None => self.position.to_option(),
+        };
+        self.position = self.broke_at.unwrap_or(self.position);
+        // What was waiting for that seek would set a dead pipeline going.
+        self.seek = SeekState::default();
+        self.resume_after = None;
+        self.repause_from = None;
+        self.ended = true;
+        self.paused = true;
+    }
+
     /// One machine-readable line, for `scripts/decode_matrix.py` and #270.
     pub(super) fn report(&self) {
         let stats = self
@@ -436,6 +462,7 @@ impl Player {
         self.cues.clear();
         self.paused = false;
         self.ended = false;
+        self.broke_at = None;
         self.repause_from = None;
         self.hushed = false;
         self.seek = SeekState::default();
@@ -463,7 +490,8 @@ impl Player {
         let Some(engine) = &mut self.engine else {
             return Task::none();
         };
-        self.position = engine.position();
+        // A run that failed on its way to a place never got there.
+        self.position = self.broke_at.unwrap_or_else(|| engine.position());
         // A file that reached the screen is a file that played, whatever
         // happens to it next: that is what stops the failure-skipping.
         if engine.mailbox.stats().presented > 0 {
@@ -502,6 +530,7 @@ impl Player {
         }
 
         let mut ended = false;
+        let mut broke = false;
         let mut resumed = false;
         let messages = engine.poll_bus();
         for message in &messages {
@@ -520,6 +549,7 @@ impl Player {
                 }
                 MessageKind::Error { error, .. } => {
                     self.note(Level::Error, format!("{}: {error}", message.source));
+                    broke = true;
                 }
                 MessageKind::Warning { warning, .. } => {
                     tracing::warn!("{warning}");
@@ -571,6 +601,11 @@ impl Player {
             }
         }
 
+        if broke {
+            self.run_failed();
+            resumed = false;
+        }
+
         if let Some(engine) = &self.engine
             && let Some(reason) = engine.mailbox.end_reason()
         {
@@ -581,7 +616,8 @@ impl Player {
         // Not while a seek is on its way, and once a wrap — the position
         // is the old one until a picture from the new place is shown, which
         // is later than the seek being reported done (`abloop::Wrapper`).
-        if self.seek.target().is_none()
+        if !self.ended
+            && self.seek.target().is_none()
             && let Some(position) = self.position.to_option()
             && let Some(start) =
                 self.ab_wrap
