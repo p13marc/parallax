@@ -183,12 +183,14 @@ impl Player {
         self.seek.pending = Some(start_ns);
         self.seek.due = Some(Instant::now());
         self.seek.accurate = true;
+        self.seek.early = Duration::ZERO;
     }
 
     pub(super) fn aim(&mut self, target_ns: u64) {
         self.seek.pending = Some(target_ns);
         self.seek.due = Some(Instant::now() + SEEK_DEBOUNCE);
         self.seek.accurate = false;
+        self.seek.early = Duration::ZERO;
     }
 
     /// Step one frame, pausing first (#281).
@@ -236,23 +238,48 @@ impl Player {
         self.seek.pending = Some(target);
         self.seek.due = None;
         self.seek.accurate = true;
+        self.seek.early = self.half_a_frame();
         self.dispatch_seek();
         task
     }
 
-    /// Where a step counts from.
+    /// Where a step counts from: the picture on screen, or the one on its
+    /// way.
     ///
     /// The last aim if there is one, for the same reason `seek_relative`
     /// walks from it: `position()` does not move until the seek's Segment
     /// lands, so counting from it would make the second of two quick steps
-    /// undo the first.
+    /// undo the first. And where the last seek landed until its picture has
+    /// been shown: the position is then the place aimed at, which for a step
+    /// is ahead of the picture ([`SeekState::early`]). Otherwise the picture,
+    /// not the sound, which may have run on into the time of the next one: a
+    /// step back from there would show the same picture again.
     pub(super) fn step_origin(&self) -> i64 {
-        self.seek.target().map(|t| t as i64).unwrap_or_else(|| {
-            self.position
-                .to_option()
-                .map(|p| p.nanos() as i64)
-                .unwrap_or(0)
-        })
+        let landed = self
+            .seek
+            .landed
+            .filter(|_| self.shown_since_the_seek() != Some(true));
+        self.seek
+            .target()
+            .or(landed)
+            .or_else(|| Some(self.up_to_the_picture(self.position.to_option()?.nanos())))
+            .unwrap_or(0) as i64
+    }
+
+    /// Whether the picture on screen came after the last seek was sent.
+    /// `None` when there is none on screen.
+    pub(super) fn shown_since_the_seek(&self) -> Option<bool> {
+        let paced = self.engine.as_ref()?.mailbox.last_presented()?;
+        Some(paced.generation > self.seek.left_generation)
+    }
+
+    /// How much ahead of a picture to aim for that picture
+    /// ([`SeekState::early`]).
+    pub(super) fn half_a_frame(&self) -> Duration {
+        self.source()
+            .and_then(|source| source.video.as_ref())
+            .and_then(|video| video.frame_duration())
+            .map_or(Duration::ZERO, |frame| frame / 2)
     }
 
     /// Send the accumulated seek, once the debounce has expired and the last
@@ -268,16 +295,23 @@ impl Player {
         let Some(target) = self.seek.pending else {
             return;
         };
-        // At most one in flight — but do not wait forever for a `SeekDone`
-        // that may have been lost. Dispatching twice is harmless: the engine
-        // takes the newest.
-        if self.seek.in_flight.is_some()
+        // At most one in flight. While paused a seek is not over until its
+        // picture is on screen (#950): sent as fast as they are reported
+        // done, the seeks of a held step key would each throw away the
+        // picture of the one before, and nothing would be seen until the key
+        // was let go. But do not wait forever for a `SeekDone` that may have
+        // been lost, or for the picture of a place that has none.
+        // Dispatching twice is harmless: the engine takes the newest.
+        let has_pictures = engine.source.video.is_some();
+        let unseen = self.paused && has_pictures && self.shown_since_the_seek() != Some(true);
+        if (self.seek.in_flight.is_some() || unseen)
             && self.seek.sent.is_some_and(|at| now - at < SEEK_SUPERSEDE)
         {
             return;
         }
 
-        let mut event = SeekEvent::new_time(ClockTime::from_nanos(target));
+        let aim = target.saturating_sub(self.seek.early.as_nanos() as u64);
+        let mut event = SeekEvent::new_time(ClockTime::from_nanos(aim));
         if self.seek.accurate {
             // `new_time` is FLUSH | KEY_UNIT, and `with_flags` replaces
             // rather than ORs — so the whole set has to be restated.
@@ -307,6 +341,7 @@ impl Player {
         self.seek.pending = None;
         self.seek.due = None;
         self.seek.accurate = false;
+        self.seek.early = Duration::ZERO;
     }
 
     /// Ask the pipeline to play at `rate` (#280).

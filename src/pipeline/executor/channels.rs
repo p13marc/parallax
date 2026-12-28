@@ -266,7 +266,7 @@ impl OutputBranch {
 }
 
 /// One upstream branch of a sink-pad: the receiving end of a link's channel,
-/// plus that link's flow monitor. `recv`/`try_recv` sample occupancy after
+/// plus that link's flow monitor. `recv` samples occupancy after
 /// every receive, which is the half of the monitoring that observes drains.
 pub(super) struct InputBranch {
     pub(super) rx: BranchRx,
@@ -332,18 +332,6 @@ impl InputBranch {
     /// see [`poll_recv`](Self::poll_recv), which this wraps.
     pub(super) async fn recv(&mut self) -> Option<Message> {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await
-    }
-
-    /// Non-blocking receive, for the sink's paused drain.
-    pub(super) fn try_recv(&mut self) -> std::result::Result<Message, TryRecvError> {
-        let msg = match &mut self.rx {
-            BranchRx::Mpsc(rx) => rx.try_recv(),
-            BranchRx::Leaky(rx) => rx.try_recv(),
-        };
-        if let Some(flow) = &self.flow {
-            flow.update(|| self.rx.len());
-        }
-        msg
     }
 }
 

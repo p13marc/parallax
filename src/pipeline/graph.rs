@@ -2253,6 +2253,22 @@ impl Pipeline {
             .map(|cap| cap.memory_type)
     }
 
+    /// Whether raw video reaches `node`: some link into it was negotiated as
+    /// such.
+    ///
+    /// The link's format rather than the element's own declaration, because
+    /// a sink that takes anything (an `AppSink`) is one of pictures behind a
+    /// decoder and one of bytes elsewhere.
+    pub(crate) fn takes_pictures(&self, id: NodeId) -> bool {
+        self.graph
+            .parents(id.0)
+            .iter(&self.graph)
+            .any(|(edge_idx, _)| {
+                self.negotiated(edge_idx)
+                    .is_some_and(|cap| matches!(cap.format, MediaFormat::VideoRaw(_)))
+            })
+    }
+
     /// Get the full negotiation result (if negotiation has been run).
     pub fn negotiation_result(&self) -> Option<&NegotiationResult> {
         self.negotiation.as_ref()

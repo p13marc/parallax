@@ -345,11 +345,7 @@ impl Player {
         // then found nothing to play: an address that expired answers so.
         // Once a picture from there was shown, the position is right again.
         // Without pictures nothing tells the two apart: the later one.
-        let shown = self
-            .engine
-            .as_ref()
-            .and_then(|engine| engine.mailbox.last_presented())
-            .map(|paced| paced.generation > self.seek.left_generation);
+        let shown = self.shown_since_the_seek();
         let landed = self.seek.landed.map(ClockTime::from_nanos);
         self.broke_at = match self.seek.target() {
             _ if !seekable => None,
@@ -364,7 +360,6 @@ impl Player {
         // What was waiting for that seek would set a dead pipeline going.
         self.seek = SeekState::default();
         self.resume_after = None;
-        self.repause_from = None;
         self.ended = true;
         self.paused = true;
     }
@@ -485,8 +480,6 @@ impl Player {
         self.paused = false;
         self.ended = false;
         self.broke_at = None;
-        self.repause_from = None;
-        self.hushed = false;
         self.seek = SeekState::default();
         self.live_jump = None;
         self.resume_offer = None;
@@ -528,17 +521,6 @@ impl Player {
             .map(|clock| clock.now())
             .unwrap_or(ClockTime::NONE);
         self.cues = engine.cues.active(now);
-        if let Some(from) = self.repause_from
-            && engine.mailbox.stats().presented > from
-            && self.resume_after.is_none()
-        {
-            engine.handle().pause();
-            self.paused = true;
-            self.repause_from = None;
-            self.hushed = false;
-            // Fields, not `apply_volume_to`: `engine` borrows `self.engine`.
-            engine.set_volume(volume_factor(self.muted, self.volume_db));
-        }
         // A sidecar is the whole file up front, so it is looked up against
         // the media position — which a seek, a rate change and going
         // backwards all keep honest (#316). Running time drifts from it.
@@ -562,7 +544,6 @@ impl Player {
                         && sent == *seqnum
                     {
                         self.seek.in_flight = None;
-                        self.seek.sent = None;
                         self.seek.landed = Some(target);
                         self.seeks_landed = (self.seeks_landed.0 + 1, (target / 1000) as i64);
                     }
@@ -697,8 +678,7 @@ impl Player {
         }
         let settled = matches!(self.stage, Stage::Playing)
             && self.seek.target().is_none()
-            && self.resume_after.is_none()
-            && self.repause_from.is_none();
+            && self.resume_after.is_none();
         if settled {
             self.buffering = self
                 .rebuffer

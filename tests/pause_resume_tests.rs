@@ -2116,9 +2116,10 @@ async fn seek_lands_while_paused_behind_a_parked_transform() {
     assert!(handle.is_paused());
 
     // What the source sends after the seeks reaches the sink, all of it:
-    // nothing is left discarding once the flush is back. (The pause gates
-    // the source, so none of it arrives before the resume; whether the sink
-    // stopped discarding while still paused is not observable from here.)
+    // nothing is left discarding once the flush is back. (These are no
+    // pictures, so the sink asks for none and the pause gates the source:
+    // none of it arrives before the resume. What a sink of pictures gets
+    // while paused is `paused_seek_tests`' subject.)
     // And nothing from before the seeks does: the
     // buffer it held and the links' backlog went with the flush. (Most of
     // the 30 pushed above never left `AppSrc`'s own queue; that it drops

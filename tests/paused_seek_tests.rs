@@ -1,0 +1,1371 @@
+//! A flushing seek while paused shows its picture (#950).
+//!
+//! A paused film whose viewer steps a frame, or clicks the seek bar, used to
+//! move its position and keep the old picture until the resume: the source
+//! made nothing while paused, and the sink kept what did reach it. Now each
+//! raw-video sink takes one picture for each flush that reaches it while
+//! paused, the source makes just enough for that, and everything holds
+//! again: the clock stands still, no sound is played, and the resume loses
+//! nothing and repeats nothing.
+//!
+//! The host is a task that does what a redraw loop does, and the sound card
+//! is `support/sync.rs`'s [`ClockAudioSink`].
+
+#[allow(dead_code)]
+#[path = "support/sync.rs"]
+mod sync;
+
+use parallax::buffer::{Buffer, MemoryHandle};
+use parallax::clock::ClockTime;
+use parallax::element::{
+    AsyncSink, ConsumeContext, Demuxer, DemuxerProduce, Output, PadAddedCallback, PadId,
+    ProduceContext, ProduceResult, RoutedOutput, Source, Transform,
+};
+use parallax::elements::AppVideoSink;
+use parallax::error::{Error, Result};
+use parallax::event::{Event, EventResult, SeekEvent, SeekFlags, SeekType};
+use parallax::format::{
+    AudioFormat, Caps, ElementMediaCaps, Framerate, MediaFormat, PixelFormat, SampleFormat,
+    VideoCodec, VideoFormat,
+};
+use parallax::memory::SharedArena;
+use parallax::metadata::Metadata;
+use parallax::pipeline::bus::{Bus, MessageKind};
+use parallax::pipeline::probe::{PadRef, ProbeReturn, ProbeType};
+use parallax::pipeline::{
+    EndReason, Executor, ExecutorConfig, LinkPolicy, NodeId, Pipeline, PipelineHandle,
+};
+use parallax::video::FrameMailbox;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use sync::{ClockAudioSink, LogHandle, PacedVideoSink, SlowRestart};
+
+/// 25 fps.
+const FRAME: u64 = 40;
+/// A keyframe every ten pictures, 400 ms.
+const GOP: u64 = 10;
+
+const PICTURE: VideoFormat = VideoFormat::new(16, 16, PixelFormat::Rgba, Framerate::FPS_25);
+
+/// Nothing here may take longer than this, on however slow a machine.
+const LONG: Duration = Duration::from_secs(20);
+
+fn ms(at: u64) -> ClockTime {
+    ClockTime::from_millis(at)
+}
+
+async fn until(mut cond: impl FnMut() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + LONG;
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Raw pictures at 25 fps, stamped from zero, from a "container" that seeks
+/// to the keyframe before the target and sends what follows it as it is: no
+/// decoder in front of the sink drops the lead-in of an ACCURATE seek.
+struct Film {
+    arena: SharedArena,
+    next: u64,
+    pictures: u64,
+    seekable: bool,
+    made: Arc<AtomicU64>,
+}
+
+impl Film {
+    fn new(pictures: u64) -> Self {
+        Self {
+            arena: SharedArena::new(16 * 16 * 4, 200).unwrap(),
+            next: 0,
+            pictures,
+            seekable: true,
+            made: Arc::default(),
+        }
+    }
+
+    fn unseekable(mut self) -> Self {
+        self.seekable = false;
+        self
+    }
+}
+
+fn picture(arena: &SharedArena, pts: ClockTime) -> Option<Buffer> {
+    arena.reclaim();
+    let slot = arena.acquire()?;
+    let mut meta = Metadata::new();
+    meta.pts = pts;
+    meta.format = Some(MediaFormat::VideoRaw(PICTURE));
+    Some(Buffer::new(MemoryHandle::with_len(slot, 16 * 16 * 4), meta))
+}
+
+impl Source for Film {
+    fn produce(&mut self, _ctx: &mut ProduceContext) -> Result<ProduceResult> {
+        if self.next >= self.pictures {
+            return Ok(ProduceResult::Eos);
+        }
+        let Some(buffer) = picture(&self.arena, ms(self.next * FRAME)) else {
+            return Ok(ProduceResult::WouldBlock);
+        };
+        self.next += 1;
+        self.made.fetch_add(1, Ordering::Relaxed);
+        Ok(ProduceResult::OwnBuffer(buffer))
+    }
+
+    fn output_media_caps(&self) -> ElementMediaCaps {
+        Caps::new(MediaFormat::VideoRaw(PICTURE)).into()
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.seekable
+    }
+
+    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+        if !self.seekable {
+            return EventResult::NotHandled;
+        }
+        let Some(target) = target_ms(event) else {
+            return EventResult::NotHandled;
+        };
+        let picture = target / FRAME;
+        self.next = picture - picture % GOP;
+        EventResult::handled_at((self.next * FRAME * 1_000_000) as i64)
+    }
+}
+
+fn target_ms(event: &Event) -> Option<u64> {
+    match event {
+        Event::Seek(seek) if seek.start.seek_type == SeekType::Set => {
+            Some(seek.start.position.max(0) as u64 / 1_000_000)
+        }
+        _ => None,
+    }
+}
+
+const RATE: u32 = 48_000;
+/// 10 ms of sound to a buffer, stamped 5 ms off the pictures, so that one of
+/// them straddles every picture's time as a real packet does.
+const SOUND: u64 = 10;
+const SOUND_BYTES: usize = 480 * 2 * 2;
+
+const VIDEO: PadId = PadId(0);
+const OTHER: PadId = PadId(1);
+
+/// What the second pad of an [`AvFilm`] carries.
+#[derive(Clone, Copy, PartialEq)]
+enum Second {
+    Sound,
+    /// The pictures again, as packets: one per picture, with its stamp.
+    Packets,
+}
+
+/// Pictures and a second stream from one task, interleaved by timestamp, as
+/// a container demuxer sends them.
+struct AvFilm {
+    arena: SharedArena,
+    sound: SharedArena,
+    second: Second,
+    gop: u64,
+    /// The next picture and how many there are.
+    picture: u64,
+    pictures: u64,
+    /// The same, for the second pad.
+    other: u64,
+    others: u64,
+    made: Arc<AtomicU64>,
+    outputs: Vec<(PadId, Caps)>,
+}
+
+impl AvFilm {
+    fn new(pictures: u64) -> Self {
+        Self::with_second(pictures, Second::Sound)
+    }
+
+    fn with_second(pictures: u64, second: Second) -> Self {
+        let other = match second {
+            Second::Sound => MediaFormat::AudioRaw(AudioFormat::new(RATE, 2, SampleFormat::S16Le)),
+            Second::Packets => MediaFormat::Video(VideoCodec::H264),
+        };
+        Self {
+            arena: SharedArena::new(16 * 16 * 4, 200).unwrap(),
+            sound: SharedArena::new(SOUND_BYTES, 400).unwrap(),
+            second,
+            gop: GOP,
+            picture: 0,
+            pictures,
+            other: 0,
+            others: match second {
+                Second::Sound => pictures * FRAME / SOUND,
+                Second::Packets => pictures,
+            },
+            made: Arc::default(),
+            outputs: vec![
+                (VIDEO, Caps::new(MediaFormat::VideoRaw(PICTURE))),
+                (OTHER, Caps::new(other)),
+            ],
+        }
+    }
+
+    fn other_at(&self, index: u64) -> u64 {
+        match self.second {
+            Second::Sound => index * SOUND + SOUND / 2,
+            Second::Packets => index * FRAME,
+        }
+    }
+
+    fn make_other(&self) -> Option<Buffer> {
+        self.sound.reclaim();
+        let slot = self.sound.acquire()?;
+        let mut meta = Metadata::new();
+        meta.pts = ms(self.other_at(self.other));
+        meta.format = self.outputs[1].1.formats().first().cloned();
+        Some(Buffer::new(MemoryHandle::with_len(slot, SOUND_BYTES), meta))
+    }
+}
+
+impl Demuxer for AvFilm {
+    fn demux(&mut self, _buffer: Buffer) -> Result<RoutedOutput> {
+        unreachable!("driven through produce()")
+    }
+
+    fn produce(&mut self) -> Result<DemuxerProduce> {
+        let picture_left = self.picture < self.pictures;
+        let other_left = self.other < self.others;
+        if !picture_left && !other_left {
+            return Ok(DemuxerProduce::Eos);
+        }
+        let other_first = self.other_at(self.other) <= self.picture * FRAME;
+        let (pad, buffer) = if other_left && (other_first || !picture_left) {
+            (OTHER, self.make_other())
+        } else {
+            (VIDEO, picture(&self.arena, ms(self.picture * FRAME)))
+        };
+        let Some(buffer) = buffer else {
+            return Ok(DemuxerProduce::WouldBlock);
+        };
+        if pad == VIDEO {
+            self.picture += 1;
+        } else {
+            self.other += 1;
+        }
+        self.made.fetch_add(1, Ordering::Relaxed);
+        Ok(DemuxerProduce::Routed(RoutedOutput::single(pad, buffer)))
+    }
+
+    fn outputs(&self) -> &[(PadId, Caps)] {
+        &self.outputs
+    }
+
+    fn on_pad_added(&mut self, _callback: PadAddedCallback) {}
+
+    fn pad_name(&self, pad: PadId) -> String {
+        if pad == VIDEO { "video" } else { "other" }.into()
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+        let Some(target) = target_ms(event) else {
+            return EventResult::NotHandled;
+        };
+        let picture = target / FRAME;
+        self.picture = picture - picture % self.gop;
+        let at = self.picture * FRAME;
+        self.other = match self.second {
+            // The packet the keyframe's time falls in, which starts before it.
+            Second::Sound => (at / SOUND).saturating_sub(1),
+            Second::Packets => self.picture,
+        };
+        EventResult::handled_at((at * 1_000_000) as i64)
+    }
+}
+
+/// An [`AppVideoSink`] that keeps a log of what it was given and told.
+struct Logging {
+    inner: AppVideoSink,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Logging {
+    fn new(inner: AppVideoSink) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Self {
+            inner,
+            log: Arc::clone(&log),
+        };
+        (sink, log)
+    }
+}
+
+impl AsyncSink for Logging {
+    async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+        let pts = ctx.metadata().pts.nanos() / 1_000_000;
+        self.log.lock().unwrap().push(pts.to_string());
+        self.inner.consume(ctx).await
+    }
+
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        self.inner.input_media_caps()
+    }
+
+    fn retained_buffers(&self) -> usize {
+        self.inner.retained_buffers()
+    }
+
+    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+        self.inner.handle_upstream_event(event)
+    }
+
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        match &event {
+            Event::Pause => self.log.lock().unwrap().push("pause".into()),
+            Event::Resume => self.log.lock().unwrap().push("resume".into()),
+            Event::FlushStop(_) => self.log.lock().unwrap().push("flush".into()),
+            _ => {}
+        }
+        self.inner.handle_downstream_event(event)
+    }
+
+    async fn finish(&mut self, reason: EndReason) -> Result<()> {
+        self.inner.finish(reason).await
+    }
+}
+
+/// An ACCURATE flushing seek: what the player sends for a step.
+fn step_to(at: u64) -> SeekEvent {
+    let mut seek = SeekEvent::new_time(ms(at));
+    seek.flags = SeekFlags::FLUSH | SeekFlags::ACCURATE;
+    seek
+}
+
+/// What a host took from its mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    /// In milliseconds.
+    pts: u64,
+    /// Whether the clock was held when it was taken.
+    paused: bool,
+    /// The clock reading that means running time zero, going by this
+    /// picture, in nanoseconds.
+    origin: i128,
+}
+
+type Screen = Arc<Mutex<Vec<Shown>>>;
+
+fn pts_of(shown: &[Shown]) -> Vec<u64> {
+    shown.iter().map(|s| s.pts).collect()
+}
+
+/// A redraw loop at 200 Hz or so, until the mailbox ends.
+fn host(mailbox: Arc<FrameMailbox>) -> Screen {
+    let screen = Screen::default();
+    let into = Arc::clone(&screen);
+    tokio::spawn(async move {
+        loop {
+            if let Some(clock) = mailbox.clock() {
+                while let Some(paced) = mailbox.take_due(clock.now(), Duration::from_millis(40)) {
+                    into.lock().unwrap().push(Shown {
+                        pts: paced.frame.data.metadata().pts.nanos() / 1_000_000,
+                        paused: clock.is_paused(),
+                        origin: clock.clock_time().nanos() as i128 - paced.target.nanos() as i128,
+                    });
+                }
+            }
+            if mailbox.end_reason().is_some() && !mailbox.has_frame() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    screen
+}
+
+fn on(screen: &Screen) -> Vec<Shown> {
+    screen.lock().unwrap().clone()
+}
+
+fn landed(bus: &mut Bus) -> usize {
+    std::iter::from_fn(|| bus.poll())
+        .filter(|m| matches!(m.kind, MessageKind::SeekDone { .. }))
+        .count()
+}
+
+/// Seek while paused and wait for the picture; returns what was shown. The
+/// caller says what it should have been.
+async fn paused_seek(handle: &PipelineHandle, screen: &Screen, seek: SeekEvent) -> Vec<Shown> {
+    assert!(handle.is_paused());
+    let before = on(screen).len();
+    assert!(handle.seek(seek).await, "the seek was dispatched");
+    until(|| on(screen).len() > before, "a picture while paused").await;
+    // Long enough for a second one, were there to be one.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    on(screen)[before..].to_vec()
+}
+
+/// Pause, and wait until what the sink had in hand is dealt with.
+async fn pause(handle: &PipelineHandle) {
+    handle.pause();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// The seek must land at all: a sink waiting for its host to make room in a
+/// full mailbox used to wait for as long as the clock stood still, with no
+/// look at the seek behind it. A host that takes nothing keeps it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_reaches_a_sink_that_waits_for_its_host_while_paused() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(500));
+    let sink = AppVideoSink::new()
+        .with_sync(true)
+        .with_shed_after(Duration::from_secs(60));
+    let mailbox = sink.mailbox();
+    let display = pipeline.add_async_sink("display", sink);
+    pipeline.link(src, display).unwrap();
+
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    until(
+        || mailbox.stats().queued == mailbox.capacity(),
+        "the mailbox to fill",
+    )
+    .await;
+    // The sink has the next picture in hand by now, and no room for it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    pause(&handle).await;
+
+    assert!(handle.seek_time(ms(8_000)).await);
+    let mut done = 0;
+    until(
+        || {
+            done += landed(&mut bus);
+            done == 1
+        },
+        "the seek to land while paused",
+    )
+    .await;
+    until(
+        || {
+            mailbox.stats().dropped_stale as usize > mailbox.capacity()
+                && mailbox.stats().queued == 1
+        },
+        "the mailbox to be emptied, and to hold the seek's picture",
+    )
+    .await;
+    let held = mailbox
+        .take_due(mailbox.clock().unwrap().now(), Duration::from_millis(40))
+        .expect("the seek's picture is due at once");
+    assert_eq!(held.frame.data.metadata().pts, ms(8_000));
+    assert!(handle.is_paused());
+    handle.abort_and_wait().await;
+}
+
+/// One picture, and everything holds again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seek_shows_one_picture() {
+    let film = Film::new(500);
+    let made = Arc::clone(&film.made);
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", film);
+    let sink = AppVideoSink::new().with_sync(true);
+    let mailbox = sink.mailbox();
+    let display = pipeline.add_async_sink("display", sink);
+    pipeline.link(src, display).unwrap();
+
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let screen = host(Arc::clone(&mailbox));
+    until(|| on(&screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+
+    let clock = mailbox.clock().unwrap();
+    let (at, presented) = (clock.clock_time(), mailbox.stats().presented);
+    let shown = paused_seek(&handle, &screen, SeekEvent::new_time(ms(8_000))).await;
+    assert_eq!(pts_of(&shown), [8_000]);
+    assert_eq!(handle.position(), ms(8_000), "position is what is shown");
+
+    let count = made.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mailbox.stats().presented, presented + 1, "just the one");
+    assert_eq!(clock.clock_time(), at, "the clock never moved");
+    assert_eq!(
+        made.load(Ordering::Relaxed),
+        count,
+        "the source stopped once the picture was taken"
+    );
+    assert!(handle.is_paused());
+    handle.abort_and_wait().await;
+}
+
+/// An ACCURATE seek lands on the keyframe and asks for a picture after it.
+/// With no decoder in between, the sink is what tells the two apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accurate_paused_seek_shows_the_picture_asked_for() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(500));
+    let sink = AppVideoSink::new().with_sync(true);
+    let mailbox = sink.mailbox();
+    let display = pipeline.add_async_sink("display", sink);
+    pipeline.link(src, display).unwrap();
+
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let screen = host(Arc::clone(&mailbox));
+    until(|| on(&screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+
+    // 8 280 ms is the seventh picture after the keyframe at 8 000.
+    let shown = paused_seek(&handle, &screen, step_to(8_280)).await;
+    assert_eq!(pts_of(&shown), [8_280]);
+    assert_eq!(handle.position(), ms(8_280));
+    handle.abort_and_wait().await;
+}
+
+/// What the resume brings follows what was shown while paused, nothing lost
+/// and nothing twice, and the element hears of one pause and one resume
+/// however many pictures it was given in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_after_paused_seeks_goes_on_from_the_picture_shown() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(500));
+    let sink = AppVideoSink::new().with_sync(true);
+    let mailbox = sink.mailbox();
+    let (sink, log) = Logging::new(sink);
+    let display = pipeline.add_async_sink("display", sink);
+    pipeline.link(src, display).unwrap();
+
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let screen = host(Arc::clone(&mailbox));
+    until(|| on(&screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    for at in [4_000, 2_000, 8_040] {
+        let shown = paused_seek(&handle, &screen, step_to(at)).await;
+        assert_eq!(pts_of(&shown), [at]);
+    }
+    handle.resume();
+    let entries = || log.lock().unwrap().clone();
+    let resumed = || {
+        let log = entries();
+        let at = log.iter().position(|e| e == "resume")?;
+        Some(log[at + 1..].to_vec())
+    };
+    until(
+        || resumed().is_some_and(|after| after.len() >= 10),
+        "playback after the resume",
+    )
+    .await;
+    handle.pause();
+    let log = entries();
+    let paused_at = log.iter().position(|e| e == "pause").unwrap();
+    assert_eq!(
+        log[paused_at..paused_at + 8],
+        [
+            "pause", "flush", "4000", "flush", "2000", "flush", "8040", "resume"
+        ]
+    );
+    let expected: Vec<String> = (1..=10).map(|n| (8_040 + n * FRAME).to_string()).collect();
+    assert_eq!(resumed().unwrap()[..10], expected);
+    handle.abort_and_wait().await;
+}
+
+/// `.` and `,`, again and again, each with its own picture; and of two seeks
+/// sent back to back, the last one's picture is the one that stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_film_can_be_stepped_through_both_ways() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(500));
+    let sink = AppVideoSink::new().with_sync(true);
+    let mailbox = sink.mailbox();
+    let display = pipeline.add_async_sink("display", sink);
+    pipeline.link(src, display).unwrap();
+
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let screen = host(Arc::clone(&mailbox));
+    until(|| on(&screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    let forward = (0..10).map(|n| 4_000 + n * FRAME);
+    let back = (0..10).rev().map(|n| 4_000 + n * FRAME);
+    for at in forward.chain(back) {
+        let shown = paused_seek(&handle, &screen, step_to(at)).await;
+        assert_eq!(pts_of(&shown), [at]);
+        assert!(shown[0].paused);
+    }
+
+    assert!(handle.seek(step_to(12_000)).await);
+    let shown = paused_seek(&handle, &screen, step_to(1_360)).await;
+    assert_eq!(pts_of(&shown).last(), Some(&1_360));
+    assert_eq!(handle.position(), ms(1_360));
+    handle.abort_and_wait().await;
+}
+
+/// An [`AvFilm`] into the two stand-in sinks and an [`AppVideoSink`], as a
+/// player links them, with links of `depth`.
+struct AvGraph {
+    pipeline: Pipeline,
+    made: Arc<AtomicU64>,
+    audio: LogHandle,
+    paced: LogHandle,
+    mailbox: Arc<FrameMailbox>,
+    screen: Screen,
+}
+
+fn av_graph(film: AvFilm, depth: usize) -> AvGraph {
+    let made = Arc::clone(&film.made);
+    let mut pipeline = Pipeline::new();
+    let demux = pipeline.add_demuxer("demux", film);
+    let audio = ClockAudioSink::new(RATE, 2, 2);
+    let audio_log = audio.log();
+    let paced = PacedVideoSink::new();
+    let paced_log = paced.log();
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let decode =
+        pipeline.add_async_transform("decode", SlowRestart::new(Duration::from_millis(30)));
+    let speaker = pipeline.add_async_sink("speaker", audio);
+    let display = pipeline.add_async_sink("display", paced);
+    let window = pipeline.add_async_sink("window", app);
+    let mut link = |from: NodeId, pad: &str, to: NodeId| {
+        pipeline
+            .link_pads_full(from, pad, to, "sink", LinkPolicy::Block, Some(depth))
+            .unwrap();
+    };
+    link(demux, "video", decode);
+    link(demux, "other", speaker);
+    link(decode, "src", display);
+    link(decode, "src", window);
+    let screen = host(Arc::clone(&mailbox));
+    AvGraph {
+        pipeline,
+        made,
+        audio: audio_log,
+        paced: paced_log,
+        mailbox,
+        screen,
+    }
+}
+
+impl AvGraph {
+    /// When each buffer of sound played began, in milliseconds.
+    fn heard(&self) -> Vec<u64> {
+        let log = self.audio.lock().unwrap();
+        log.presented
+            .iter()
+            .map(|p| p.pts.nanos() / 1_000_000)
+            .collect()
+    }
+
+    /// What the stand-in for a window put up.
+    fn seen(&self) -> Vec<u64> {
+        let log = self.paced.lock().unwrap();
+        log.presented
+            .iter()
+            .map(|p| p.pts.nanos() / 1_000_000)
+            .collect()
+    }
+
+    /// Seek while paused: one picture in each sink, and silence.
+    async fn step(&self, handle: &PipelineHandle, at: u64) {
+        let (heard, seen) = (self.heard().len(), self.seen().len());
+        let clock = self.mailbox.clock().unwrap();
+        let clock_at = clock.clock_time();
+        let shown = paused_seek(handle, &self.screen, step_to(at)).await;
+        assert_eq!(pts_of(&shown), [at]);
+        until(|| self.seen().len() > seen, "the paced sink's picture").await;
+        assert_eq!(self.seen()[seen..], [at]);
+        assert_eq!(self.heard().len(), heard, "no sound while paused");
+        assert_eq!(clock.clock_time(), clock_at, "the clock stood still");
+        assert_eq!(handle.position(), ms(at));
+        assert!(handle.is_paused());
+    }
+
+    /// Resume, and check that the sound goes on from `at`, every sample of
+    /// it once, and the pictures with it.
+    async fn resume_from(&self, handle: &PipelineHandle, at: u64) {
+        let heard = self.heard().len();
+        handle.resume();
+        until(|| self.heard().len() >= heard + 40, "sound").await;
+        let expected: Vec<u64> = std::iter::once(at)
+            .chain((0..39).map(|n| at + SOUND / 2 + n * SOUND))
+            .collect();
+        assert_eq!(self.heard()[heard..heard + 40], expected);
+        // Origins of what was shown last, against the sound's.
+        let origin = {
+            let log = self.audio.lock().unwrap();
+            log.presented.last().unwrap().implied_base_ns()
+        };
+        until(
+            || {
+                let paced = self.paced.lock().unwrap();
+                let shown = on(&self.screen);
+                let last = [
+                    paced.presented.last().unwrap().implied_base_ns(),
+                    shown.last().unwrap().origin,
+                ];
+                last.iter().all(|o| (o - origin).abs() < 25_000_000)
+            },
+            "the pictures to be on the sound's timeline",
+        )
+        .await;
+    }
+}
+
+/// With sound: a picture while paused in both kinds of video sink, not one
+/// sample heard, and the resume plays the sound from the seek's place whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seek_with_sound_plays_none_of_it_and_loses_none() {
+    let mut graph = av_graph(AvFilm::new(500), 96);
+    let handle = Executor::new().start(&mut graph.pipeline).unwrap();
+    until(|| on(&graph.screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    graph.step(&handle, 8_280).await;
+    graph.step(&handle, 8_320).await;
+    graph.step(&handle, 4_120).await;
+    graph.resume_from(&handle, 4_120).await;
+    // And again, from playback that began at a seek.
+    pause(&handle).await;
+    graph.step(&handle, 12_000).await;
+    graph.resume_from(&handle, 12_000).await;
+    handle.abort_and_wait().await;
+}
+
+/// The way from the keyframe to the target is many times what the links
+/// hold, in sound as in pictures. A held sound sink that kept the first of
+/// it would stop the demuxer before the picture was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_lead_in_fits_through_short_links() {
+    let mut film = AvFilm::new(1_000);
+    film.gop = 400;
+    let mut graph = av_graph(film, 4);
+    let handle = Executor::new().start(&mut graph.pipeline).unwrap();
+    until(|| on(&graph.screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    let target = (400 + 300) * FRAME;
+    graph.step(&handle, target).await;
+    let made = graph.made.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(graph.made.load(Ordering::Relaxed), made);
+    graph.resume_from(&handle, target).await;
+    handle.abort_and_wait().await;
+}
+
+/// Past the end there is no picture: the run neither ends in front of its
+/// viewer nor plays on. A seek back finds everything still there, and the
+/// resume ends a run that is at its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seek_past_the_end_waits_for_the_resume() {
+    let mut graph = av_graph(AvFilm::new(250), 96);
+    let handle = Executor::new().start(&mut graph.pipeline).unwrap();
+    until(|| on(&graph.screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+
+    let shown = on(&graph.screen).len();
+    assert!(handle.seek(step_to(60_000)).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(handle.is_paused());
+    assert_eq!(handle.end_reason(), None);
+    assert_eq!(on(&graph.screen).len(), shown, "there is nothing to show");
+
+    graph.step(&handle, 2_040).await;
+    graph.resume_from(&handle, 2_040).await;
+
+    pause(&handle).await;
+    assert!(handle.seek(step_to(60_000)).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(handle.end_reason(), None);
+    handle.resume();
+    let ended = tokio::time::timeout(LONG, handle.ended()).await;
+    assert_eq!(ended.expect("the run ends"), EndReason::Eos);
+    handle.wait().await.unwrap();
+}
+
+/// A decoder with a picture of delay: the last one comes out only of its
+/// `flush`.
+struct OneBehind(Option<Buffer>);
+
+impl Transform for OneBehind {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        Ok(self.0.replace(buffer).into())
+    }
+
+    fn flush(&mut self) -> Result<Output> {
+        Ok(self.0.take().into())
+    }
+}
+
+/// A step to the last picture shows it, although only the end of the stream
+/// brings it out of the decoder, and that end does not close the film.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_to_the_last_picture_shows_it_and_does_not_end_the_run() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(100));
+    let decode = pipeline.add_transform("decode", OneBehind(None));
+    let sink = PacedVideoSink::new();
+    let log = sink.log();
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let display = pipeline.add_async_sink("display", app);
+    let second = pipeline.add_async_sink("second", sink);
+    pipeline.link(src, decode).unwrap();
+    pipeline.link(decode, display).unwrap();
+    pipeline.link(decode, second).unwrap();
+
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let screen = host(mailbox);
+    until(|| on(&screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    // Forward to it, back from it, and to it again.
+    for at in [3_920, 3_960, 3_920, 3_960] {
+        let shown = paused_seek(&handle, &screen, step_to(at)).await;
+        assert_eq!(pts_of(&shown), [at]);
+        assert_eq!(handle.end_reason(), None);
+    }
+    assert!(handle.is_paused());
+    handle.resume();
+    let ended = tokio::time::timeout(LONG, handle.ended()).await;
+    assert_eq!(ended.expect("the run ends"), EndReason::Eos);
+    let last = log.lock().unwrap().presented.last().unwrap().pts;
+    assert_eq!(last, ms(3_960));
+}
+
+/// A film whose sound stops short of the picture asked for: the sound's end
+/// is not the sound sink's, and a seek back has sound again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seek_past_the_end_of_the_sound_keeps_the_sound_sink() {
+    let mut film = AvFilm::new(500);
+    film.others = 300;
+    let mut graph = av_graph(film, 96);
+    let handle = Executor::new().start(&mut graph.pipeline).unwrap();
+    until(|| on(&graph.screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    graph.step(&handle, 8_000).await;
+    graph.step(&handle, 1_000).await;
+    graph.resume_from(&handle, 1_000).await;
+    handle.abort_and_wait().await;
+}
+
+/// How a run ends, or goes on, while the picture is still being made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_in_the_making_holds_nothing_up() {
+    /// Takes its time over the first buffer after a flush, then fails if it
+    /// was asked to.
+    struct Slow {
+        first: bool,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl parallax::element::AsyncTransform for Slow {
+        async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            if std::mem::take(&mut self.first) {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(Error::Element("the decoder broke".into()));
+                }
+            }
+            Ok(Output::single(buffer))
+        }
+
+        fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+            self.first |= matches!(event, Event::FlushStart);
+            Some(event)
+        }
+    }
+
+    async fn start(fail: bool) -> (PipelineHandle, Screen) {
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source("film", Film::new(500));
+        let slow = Slow {
+            first: false,
+            fail: Arc::clone(&failing),
+        };
+        let decode = pipeline.add_async_transform("decode", slow);
+        let app = AppVideoSink::new().with_sync(true);
+        let mailbox = app.mailbox();
+        let display = pipeline.add_async_sink("display", app);
+        pipeline.link(src, decode).unwrap();
+        pipeline.link(decode, display).unwrap();
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        let screen = host(mailbox);
+        until(|| on(&screen).len() >= 3, "playback").await;
+        pause(&handle).await;
+        failing.store(fail, Ordering::Relaxed);
+        assert!(handle.seek(step_to(8_000)).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (handle, screen)
+    }
+
+    // Resumed: an ordinary seek from here on.
+    let (handle, screen) = start(false).await;
+    let before = on(&screen).len();
+    handle.resume();
+    until(|| on(&screen).len() >= before + 5, "playback").await;
+    let shown = on(&screen)[before..].to_vec();
+    assert_eq!(shown[0].pts, 8_000);
+    assert!(shown.iter().all(|s| !s.paused));
+    handle.abort_and_wait().await;
+
+    let (handle, _) = start(false).await;
+    let ended = handle.ended();
+    handle.stop();
+    tokio::time::timeout(LONG, handle.wait())
+        .await
+        .expect("a stop ends it")
+        .unwrap();
+    assert_eq!(ended.await, EndReason::Eos);
+
+    let (handle, _) = start(false).await;
+    let ended = handle.ended();
+    tokio::time::timeout(LONG, handle.abort_and_wait())
+        .await
+        .expect("an abort ends it");
+    assert_eq!(ended.await, EndReason::Aborted);
+
+    let (handle, _) = start(true).await;
+    let ended = tokio::time::timeout(LONG, handle.ended())
+        .await
+        .expect("a failure ends it");
+    assert!(matches!(ended, EndReason::Error(_)), "{ended:?}");
+}
+
+/// With no pictures to show, linked nowhere, nothing is made: what a paused
+/// seek did before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seek_makes_nothing_for_a_graph_without_pictures() {
+    let film = AvFilm::new(500);
+    let made = Arc::clone(&film.made);
+    let mut pipeline = Pipeline::new();
+    let demux = pipeline.add_demuxer("demux", film);
+    let audio = ClockAudioSink::new(RATE, 2, 2);
+    let log = audio.log();
+    let speaker = pipeline.add_async_sink("speaker", audio);
+    pipeline.link_pads(demux, "other", speaker, "sink").unwrap();
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    let heard = || log.lock().unwrap().presented.len();
+    until(|| heard() >= 5, "playback").await;
+    pause(&handle).await;
+    let (count, before) = (made.load(Ordering::Relaxed), heard());
+    assert!(handle.seek_time(ms(8_000)).await);
+    let mut done = 0;
+    until(
+        || {
+            done += landed(&mut bus);
+            done == 1
+        },
+        "the seek",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(made.load(Ordering::Relaxed), count);
+    assert_eq!(heard(), before);
+    handle.resume();
+    until(|| heard() > before + 5, "sound").await;
+    assert_eq!(log.lock().unwrap().presented[before].pts, ms(8_000));
+    handle.abort_and_wait().await;
+}
+
+/// A seek of one chain leaves the source of another held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_of_another_chain_stays_held() {
+    let other = Film::new(500).unseekable();
+    let made = Arc::clone(&other.made);
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(500));
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let display = pipeline.add_async_sink("display", app);
+    pipeline.link(src, display).unwrap();
+    let camera = pipeline.add_source("camera", other);
+    let preview = PacedVideoSink::new();
+    let log = preview.log();
+    let preview = pipeline.add_async_sink("preview", preview);
+    pipeline.link(camera, preview).unwrap();
+
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let screen = host(mailbox);
+    until(|| on(&screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    let count = made.load(Ordering::Relaxed);
+    let previewed = log.lock().unwrap().presented.len();
+    for at in [8_000, 4_120] {
+        let shown = paused_seek(&handle, &screen, step_to(at)).await;
+        assert_eq!(pts_of(&shown), [at]);
+    }
+    assert_eq!(made.load(Ordering::Relaxed), count);
+    assert_eq!(log.lock().unwrap().presented.len(), previewed);
+    handle.abort_and_wait().await;
+}
+
+/// Two windows on one film, one of them slower to get its picture.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_picture_sink_gets_its_picture() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(500));
+    let near = AppVideoSink::new().with_sync(true);
+    let far = AppVideoSink::new().with_sync(true);
+    let screens = [near.mailbox(), far.mailbox()].map(host);
+    let near = pipeline.add_async_sink("near", near);
+    let late = pipeline.add_async_transform("late", SlowRestart::new(Duration::from_millis(60)));
+    let far = pipeline.add_async_sink("far", far);
+    pipeline.link(src, near).unwrap();
+    pipeline.link(src, late).unwrap();
+    pipeline.link(late, far).unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    until(|| screens.iter().all(|s| on(s).len() >= 3), "playback").await;
+    pause(&handle).await;
+    for at in [8_280, 4_000] {
+        let before = screens.each_ref().map(|s| on(s).len());
+        assert!(handle.seek(step_to(at)).await);
+        until(
+            || (0..2).all(|n| on(&screens[n]).len() > before[n]),
+            "a picture in both",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for n in 0..2 {
+            assert_eq!(pts_of(&on(&screens[n])[before[n]..]), [at]);
+        }
+    }
+    handle.abort_and_wait().await;
+}
+
+/// A decoder that makes nothing of the stream: the source reads to the end
+/// and no further, nothing ends, and a stop or a resume is heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decoder_that_yields_nothing_does_not_keep_the_run() {
+    /// Swallows everything once told to.
+    struct Swallow(Arc<std::sync::atomic::AtomicBool>);
+    impl Transform for Swallow {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok((!self.0.load(Ordering::Relaxed)).then_some(buffer).into())
+        }
+    }
+
+    for resume in [true, false] {
+        let swallowing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let film = Film::new(500);
+        let made = Arc::clone(&film.made);
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source("film", film);
+        let decode = pipeline.add_transform("decode", Swallow(Arc::clone(&swallowing)));
+        let app = AppVideoSink::new().with_sync(true);
+        let mailbox = app.mailbox();
+        let display = pipeline.add_async_sink("display", app);
+        pipeline.link(src, decode).unwrap();
+        pipeline.link(decode, display).unwrap();
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        let screen = host(mailbox);
+        until(|| on(&screen).len() >= 3, "playback").await;
+        pause(&handle).await;
+        swallowing.store(true, Ordering::Relaxed);
+        let count = made.load(Ordering::Relaxed);
+        assert!(handle.seek(step_to(18_000)).await);
+        until(|| made.load(Ordering::Relaxed) == count + 50, "the rest").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(made.load(Ordering::Relaxed), count + 50);
+        assert_eq!(handle.end_reason(), None, "the end waits for the resume");
+        if resume {
+            handle.resume();
+        } else {
+            handle.stop();
+        }
+        let ended = tokio::time::timeout(LONG, handle.ended()).await;
+        assert_eq!(ended.expect("it ends"), EndReason::Eos);
+    }
+}
+
+/// A picture a probe takes away was the picture: the source does not go
+/// through the whole film for one the probe lets by.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_that_takes_the_picture_settles_it() {
+    let film = Film::new(500);
+    let made = Arc::clone(&film.made);
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", film);
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let display = pipeline.add_async_sink("display", app);
+    pipeline.link(src, display).unwrap();
+    let dropping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drop_now = Arc::clone(&dropping);
+    let _ = pipeline.add_probe(PadRef::sink(display), ProbeType::BUFFER, move |_| {
+        if drop_now.load(Ordering::Relaxed) {
+            ProbeReturn::Drop
+        } else {
+            ProbeReturn::Ok
+        }
+    });
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    let screen = host(mailbox);
+    until(|| on(&screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    dropping.store(true, Ordering::Relaxed);
+    let count = made.load(Ordering::Relaxed);
+    assert!(handle.seek_time(ms(4_000)).await);
+    let mut done = 0;
+    until(
+        || {
+            done += landed(&mut bus);
+            done == 1 && made.load(Ordering::Relaxed) > count
+        },
+        "the seek",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The picture, and what the source sent before it heard: a link-full at
+    // the very most.
+    let after = made.load(Ordering::Relaxed);
+    assert!(after - count < 50, "made {}", after - count);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(made.load(Ordering::Relaxed), after);
+    handle.abort_and_wait().await;
+}
+
+/// A pause that lands between a playing seek and its picture: the viewer
+/// asked for that place, and sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_before_a_seeks_picture_still_shows_it() {
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(500));
+    let late = pipeline.add_async_transform("late", SlowRestart::new(Duration::from_millis(300)));
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let display = pipeline.add_async_sink("display", app);
+    pipeline.link(src, late).unwrap();
+    pipeline.link(late, display).unwrap();
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    let screen = host(mailbox);
+    until(|| on(&screen).len() >= 3, "playback").await;
+    assert!(handle.seek(step_to(8_280)).await);
+    let mut done = 0;
+    until(
+        || {
+            done += landed(&mut bus);
+            done == 1
+        },
+        "the seek",
+    )
+    .await;
+    let before = on(&screen).len();
+    handle.pause();
+    until(|| on(&screen).len() > before, "the picture").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let shown = on(&screen)[before..].to_vec();
+    assert_eq!(pts_of(&shown), [8_280]);
+    assert!(shown[0].paused);
+    handle.abort_and_wait().await;
+}
+
+/// The same, with sound that was heard before the pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_before_a_seeks_picture_shows_it_with_sound_too() {
+    let mut graph = av_graph(AvFilm::new(500), 96);
+    let handle = Executor::new().start(&mut graph.pipeline).unwrap();
+    until(|| on(&graph.screen).len() >= 3, "playback").await;
+    for at in [8_280, 4_000, 12_120] {
+        assert!(handle.seek(step_to(at)).await);
+        handle.pause();
+        until(
+            || on(&graph.screen).last().unwrap().pts == at && graph.seen().last() == Some(&at),
+            "the picture in both",
+        )
+        .await;
+        assert!(handle.is_paused());
+        handle.resume();
+        until(
+            || on(&graph.screen).last().unwrap().pts > at + 3 * FRAME,
+            "playback",
+        )
+        .await;
+    }
+    handle.abort_and_wait().await;
+}
+
+/// Packets are not clipped: one from before the start is what a decoder or a
+/// file still needs, a keyframe among them.
+#[tokio::test(flavor = "multi_thread")]
+async fn packets_from_before_the_target_are_kept() {
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<String>>>);
+    impl AsyncSink for Recorder {
+        async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+            let pts = ctx.metadata().pts.nanos() / 1_000_000;
+            self.0.lock().unwrap().push(pts.to_string());
+            Ok(())
+        }
+
+        fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+            if matches!(event, Event::FlushStop(_)) {
+                self.0.lock().unwrap().push("flush".into());
+            }
+            Some(event)
+        }
+    }
+
+    let mut pipeline = Pipeline::new();
+    let demux = pipeline.add_demuxer("demux", AvFilm::with_second(500, Second::Packets));
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let display = pipeline.add_async_sink("display", app);
+    let recorder = Recorder::default();
+    let log = Arc::clone(&recorder.0);
+    let file = pipeline.add_async_sink("file", recorder);
+    pipeline.link_pads(demux, "video", display, "sink").unwrap();
+    pipeline.link_pads(demux, "other", file, "sink").unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let screen = host(mailbox);
+    until(|| on(&screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    let shown = paused_seek(&handle, &screen, step_to(8_280)).await;
+    assert_eq!(pts_of(&shown), [8_280]);
+    assert_eq!(log.lock().unwrap().last().unwrap(), "flush");
+    handle.resume();
+    let recorded = || {
+        let log = log.lock().unwrap();
+        let flush = log.iter().rposition(|e| e == "flush").unwrap();
+        log[flush + 1..].to_vec()
+    };
+    until(|| recorded().len() >= 12, "packets").await;
+    let expected: Vec<String> = (0..12).map(|n| (8_000 + n * FRAME).to_string()).collect();
+    assert_eq!(recorded()[..12], expected);
+    handle.abort_and_wait().await;
+}
+
+/// A playout delay is a reserve for playback: the picture does not wait for
+/// it, and playback after the resume still has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_seek_does_not_wait_for_the_playout_delay() {
+    let delay = Duration::from_millis(400);
+    let mut graph = av_graph(AvFilm::new(500), 96);
+    let config = ExecutorConfig::default().with_playout_delay(delay);
+    let handle = Executor::with_config(config)
+        .start(&mut graph.pipeline)
+        .unwrap();
+    until(|| on(&graph.screen).len() >= 3, "playback").await;
+    pause(&handle).await;
+    graph.step(&handle, 8_280).await;
+    let heard = graph.heard().len();
+    let resumed = std::time::Instant::now();
+    handle.resume();
+    until(|| graph.heard().len() > heard, "sound").await;
+    assert!(
+        resumed.elapsed() >= delay,
+        "the first sound came after {:?}",
+        resumed.elapsed()
+    );
+    assert_eq!(graph.heard()[heard], 8_280);
+    handle.abort_and_wait().await;
+}
+
+/// Nor does it when the pause comes while the delay is being held, by the
+/// only sink there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_in_the_playout_delay_shows_the_seeks_picture() {
+    let delay = Duration::from_secs(2);
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("film", Film::new(500));
+    let app = AppVideoSink::new().with_sync(true);
+    let mailbox = app.mailbox();
+    let display = pipeline.add_async_sink("display", app);
+    pipeline.link(src, display).unwrap();
+    let config = ExecutorConfig::default().with_playout_delay(delay);
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+    let screen = host(mailbox);
+    until(|| on(&screen).len() >= 3, "playback").await;
+    assert!(handle.seek(step_to(8_280)).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    handle.pause();
+    let paused = std::time::Instant::now();
+    // What was playing until the seek is not this test's.
+    let after = || {
+        let mut shown = pts_of(&on(&screen));
+        shown.retain(|pts| *pts >= 8_000);
+        shown
+    };
+    until(|| !after().is_empty(), "the picture").await;
+    assert!(paused.elapsed() < Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(after(), [8_280]);
+    handle.abort_and_wait().await;
+}
+
+/// Real containers and a real decoder, with pictures that decode in another
+/// order than they show: every picture of the film can be stepped to, both
+/// ways, and is the one that comes up.
+#[cfg(all(feature = "h264", feature = "mp4-demux", feature = "mkv-demux"))]
+mod films {
+    use super::*;
+    use parallax::elements::{H264Decoder, MkvDemux, Mp4Demux, Mp4DemuxSource, NullSink};
+    use std::io::Cursor;
+
+    const MP4: &[u8] = include_bytes!("fixtures/tiny_h264_bframes.mp4");
+    const MKV: &[u8] = include_bytes!("fixtures/tiny_h264_gop5_bframes.mkv");
+
+    /// The film's demuxer, linked to a decoder.
+    fn film(mkv: bool) -> (Pipeline, NodeId) {
+        let mut pipeline = Pipeline::new();
+        let demux = if mkv {
+            pipeline.add_demuxer("demux", MkvDemux::new(Cursor::new(MKV)).unwrap())
+        } else {
+            let mp4 = Mp4Demux::new(Cursor::new(MP4), MP4.len() as u64).unwrap();
+            pipeline.add_demuxer("demux", Mp4DemuxSource::new(mp4))
+        };
+        let decode = pipeline.add_transform("decode", H264Decoder::new().unwrap());
+        pipeline.link_pads(demux, "video", decode, "sink").unwrap();
+        (pipeline, decode)
+    }
+
+    async fn step_through(mkv: bool) {
+        let (mut pipeline, decode) = film(mkv);
+        let sink = pipeline.add_sink("count", NullSink::new());
+        pipeline.link(decode, sink).unwrap();
+        let stamps: Arc<Mutex<Vec<ClockTime>>> = Arc::default();
+        let into = Arc::clone(&stamps);
+        let _ = pipeline.add_probe(PadRef::sink(sink), ProbeType::BUFFER, move |data| {
+            if let parallax::pipeline::probe::ProbeData::Buffer(buffer) = data {
+                into.lock().unwrap().push(buffer.metadata().pts);
+            }
+            ProbeReturn::Ok
+        });
+        pipeline.run().await.unwrap();
+        let stamps = stamps.lock().unwrap().clone();
+        assert!(stamps.len() >= 5, "{stamps:?}");
+        assert!(stamps.is_sorted());
+
+        let (mut pipeline, decode) = film(mkv);
+        let sink = AppVideoSink::new().with_sync(true);
+        let mailbox = sink.mailbox();
+        let display = pipeline.add_async_sink("display", sink);
+        pipeline.link(decode, display).unwrap();
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        let screen = host(Arc::clone(&mailbox));
+        until(|| !on(&screen).is_empty(), "playback").await;
+        pause(&handle).await;
+        for &at in stamps.iter().chain(stamps.iter().rev()) {
+            let mut seek = SeekEvent::new_time(at);
+            // An MKV goes to the cue after the time unless told otherwise.
+            seek.flags = SeekFlags::FLUSH | SeekFlags::ACCURATE | SeekFlags::SNAP_BEFORE;
+            let shown = paused_seek(&handle, &screen, seek).await;
+            assert_eq!(shown.len(), 1, "for {at}");
+            let last = mailbox.last_presented().unwrap();
+            assert_eq!(last.frame.data.metadata().pts, at);
+            assert_eq!(handle.position(), at);
+        }
+        assert_eq!(handle.end_reason(), None);
+        handle.abort_and_wait().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_mp4_can_be_stepped_through_while_paused() {
+        step_through(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_mkv_can_be_stepped_through_while_paused() {
+        step_through(true).await;
+    }
+}

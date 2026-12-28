@@ -28,6 +28,69 @@ fn holds_for_pause(pause_rx: &watch::Receiver<bool>, wind_down: &Shutdown) -> bo
     *pause_rx.borrow() && !wind_down.is_stopping()
 }
 
+/// What a sink task knows of the flush generation it is in.
+struct Generation {
+    /// The newest seek epoch whose flush has arrived (#391), or 0.
+    answered: u64,
+    /// A flush has arrived and nothing from inside its segment has played
+    /// since. While it lasts a held sink sheds what comes before the start
+    /// (#950), and keeps the end of the stream for the resume: the viewer
+    /// is looking at a picture, not at the end of a run.
+    opened: bool,
+    /// The Time segment in force, once one has followed the flush.
+    segment: Option<SegmentEvent>,
+    /// The picture this sink asks the producers for while paused.
+    owed: PictureOwed,
+}
+
+impl Generation {
+    /// A flush of `epoch` arrived. `hop_by_hop` is false in a hybrid run,
+    /// where a held sink does as it did before #950.
+    fn open(&mut self, epoch: u64, hop_by_hop: bool) {
+        self.answered = self.answered.max(epoch);
+        self.opened = hop_by_hop;
+        self.segment = None;
+        self.owed.ask(epoch);
+    }
+
+    /// Whether `buffer` ends before the segment starts: what a seek sends
+    /// ahead of its target, from the keyframe a decoder needs or the packet
+    /// boundary the sound was cut at. Raw media only, which nothing but the
+    /// sink is left to use. An encoded packet from there is one a decoder or
+    /// a file still needs.
+    fn is_lead_in(&self, buffer: &Buffer) -> bool {
+        let metadata = buffer.metadata();
+        let (Some(segment), Some(pts)) = (&self.segment, metadata.pts.to_option()) else {
+            return false;
+        };
+        // In reverse, a timestamp below the start is the end of the walk.
+        if segment.rate <= 0.0 || pts.nanos() as i128 >= segment.start as i128 {
+            return false;
+        }
+        match &metadata.format {
+            Some(MediaFormat::VideoRaw(_)) => true,
+            // The sinks' own arithmetic: a buffer they would play one sample
+            // of is not lead-in.
+            Some(MediaFormat::AudioRaw(format)) => match format.bytes_per_frame() {
+                0 => false,
+                size => {
+                    clip_to_segment(segment, pts, buffer.len() / size, format.sample_rate).1 == 0
+                }
+            },
+            Some(MediaFormat::Text(_)) => metadata.duration.to_option().is_some_and(|duration| {
+                let end = pts.nanos().saturating_add(duration.nanos());
+                duration > ClockTime::ZERO && end as i128 <= segment.start as i128
+            }),
+            _ => false,
+        }
+    }
+}
+
+/// Whether `buffer` is a raw picture, by its own word.
+fn is_picture(buffer: &Buffer) -> bool {
+    matches!(buffer.metadata().format, Some(MediaFormat::VideoRaw(_)))
+}
+
 /// A sink's run ends in error: its goodbye says why, then the run hears it.
 /// Every fatal exit goes this way, the shed limit
 /// (`ExecutorConfig::shed_fatal_after`) included (#535): that exit used to
@@ -59,6 +122,7 @@ pub(super) fn spawn_sink_task(
     position: Arc<AtomicU64>,
     own_epoch: Arc<AtomicU64>,
     pause_rx: watch::Receiver<bool>,
+    owed: PictureOwed,
     upstream: Option<UpstreamHop>,
     bus: BusHandle,
     mut shed: ShedTracker,
@@ -102,13 +166,14 @@ pub(super) fn spawn_sink_task(
         sink_pad: &crate::pipeline::probe::PadRef,
         position: &AtomicU64,
         map: &mut PositionMap,
-        answered: &mut u64,
+        generation: &mut Generation,
+        hop_by_hop: bool,
     ) {
         // The newest seek whose flush has reached this sink (#391), before
         // any probe can swallow the event: the ledger asks about the flush
         // having *arrived*, not about the element having seen it.
         if let Event::FlushStop(stop) = &event {
-            *answered = (*answered).max(stop.epoch);
+            generation.open(stop.epoch, hop_by_hop);
         }
         match probe_registry.invoke_event(sink_pad, &event, true) {
             ProbeReturn::Drop | ProbeReturn::Handled => return,
@@ -131,6 +196,7 @@ pub(super) fn spawn_sink_task(
                 };
                 let anchor = anchor.saturating_add(map.shift).max(0) as u64;
                 position.store(anchor, Ordering::Release);
+                generation.segment = Some(seg.clone());
             }
             _ => {}
         }
@@ -167,10 +233,18 @@ pub(super) fn spawn_sink_task(
             // format and forwards it upstream; cleared when the completion is
             // reported in the format the application asked in.
             let mut pending_translation: Option<PendingTranslation> = None;
-            // #391: the newest seek epoch whose flush has arrived, and a
-            // message taken while holding the end, to go round again.
-            let mut answered: u64 = 0;
+            let mut generation = Generation {
+                answered: 0,
+                opened: false,
+                segment: None,
+                owed,
+            };
+            // #391: a message taken while holding the end, to go round again.
             let mut replay: Option<Message> = None;
+            // Whether the element was told `Pause` and not yet `Resume`. A
+            // picture taken while paused goes through the buffer arm below
+            // with this set, so the two are told once per transition.
+            let mut held = false;
             // The pause gate, which a parked sink also waits on (#615); shut
             // when the executor drops its end, so it never wakes in a loop.
             //
@@ -192,33 +266,52 @@ pub(super) fn spawn_sink_task(
                 // queued stream ahead of this sink playing out (~2.6 s of
                 // audio on a real pipeline), so the sink holds too: tell the
                 // element once (AlsaSink silences its device), then drain
-                // non-blockingly until resume — stale-epoch buffers drop (a
-                // seek can land while paused), events act immediately (its
-                // FlushStart must silence the device now, not at resume), and
-                // the first fresh buffer is *stashed*, because pause is not
-                // flush: it replays right after resume. Eos/Error end the
-                // hold — a run that has ended stays ended, paused or not.
+                // until resume. Stale-epoch buffers drop (a seek can land
+                // while paused), events act immediately (its FlushStart must
+                // silence the device now, not at resume), and the first
+                // fresh buffer is *stashed*, because pause is not flush: it
+                // replays right after resume. Eos/Error end the hold: a run
+                // that has ended stays ended, paused or not.
                 //
-                // So does the stop flag (#746), as in the producer loops: a
-                // run winding down is not held, gate open or not. With a
-                // buffer stashed the drain reads nothing behind it, so the
-                // end of the stream the sources send on seeing the flag
-                // would wait behind the stash for a gate that may not open
-                // (an RT element that quits raises the flag and opens
-                // none). The flag ends the hold at the loop head as well:
-                // otherwise a gate left closed would bring the loop back
-                // into the drain every round, telling the element `Pause`
-                // and `Resume` with nothing in between.
+                // A flush changes what is held for (#950). A sink of raw
+                // video then owes its viewer the picture of the new
+                // position: it asks for one (`PictureOwed`, which the
+                // producers above read), takes the first from inside the
+                // segment out of the hold and consumes it as any other, and
+                // holds again. What comes before the segment is shed as it
+                // arrives, in every sink: held, it would fill the links, and
+                // a demuxer that feeds the sound and the pictures from one
+                // task would never get to the picture. And the end of the
+                // stream waits for the resume, so that a step to the last
+                // picture does not end the run in front of its viewer.
+                //
+                // The stop flag ends the hold (#746), as in the producer
+                // loops: a run winding down is not held, gate open or not.
+                // With a buffer stashed the drain reads nothing behind it,
+                // so the end of the stream the sources send on seeing the
+                // flag would wait behind the stash for a gate that may not
+                // open (an RT element that quits raises the flag and opens
+                // none). The flag is read at the loop head as well: otherwise
+                // a gate left closed would bring the loop back into the
+                // drain every round, telling the element `Pause` and
+                // `Resume` with nothing in between.
                 //
                 // A sink parked on an idle channel wakes for the gate as well
                 // (#615). It used to see the gate only with the next message,
-                // which it consumed first: the first picture after a seek
-                // that landed while paused was presented while paused.
+                // which it consumed first.
+                if held && !holds_for_pause(&pause_rx, &wind_down) {
+                    held = false;
+                    let _ = element.handle_downstream_event(Event::Resume);
+                }
                 let msg = if let Some(msg) = replay.take() {
                     Some(msg)
                 } else if holds_for_pause(&pause_rx, &wind_down) {
-                    let _ = element.handle_downstream_event(Event::Pause);
+                    if !held {
+                        held = true;
+                        let _ = element.handle_downstream_event(Event::Pause);
+                    }
                     let mut stashed: Option<Message> = None;
+                    let mut picture: Option<Message> = None;
                     let mut closed = false;
                     while holds_for_pause(&pause_rx, &wind_down) {
                         // Upstream events must keep moving while paused — a
@@ -247,9 +340,12 @@ pub(super) fn spawn_sink_task(
                                 .await;
                             }
                         }
-                        // A run that has ended stays ended, paused or not.
-                        if matches!(stashed, Some(Message::Eos | Message::Error(_))) {
-                            break;
+                        // A run that has ended stays ended, paused or not,
+                        // unless a seek's viewer is still looking.
+                        match stashed {
+                            Some(Message::Error(_)) => break,
+                            Some(Message::Eos) if !generation.opened => break,
+                            _ => {}
                         }
                         // A flush on its way here (#531): a node above has
                         // handled a seek with one, for a seek this sink sent
@@ -258,7 +354,8 @@ pub(super) fn spawn_sink_task(
                         // sent ahead of it, and the flush would discard it,
                         // so it is discarded now: held, it would keep the
                         // links full, and the flush would queue behind it
-                        // until the resume. A seek that has not been
+                        // until the resume. So is the end of the stream the
+                        // seek goes back from. A seek that has not been
                         // answered yet discards nothing (#606): a task
                         // parked on a full link reads its inbox while it
                         // waits (`Sending`), so the seek gets where it is
@@ -270,11 +367,13 @@ pub(super) fn spawn_sink_task(
                         // the ledger's to answer, not this loop's.
                         let flush_coming = up_marker
                             .as_ref()
-                            .is_some_and(|marker| marker.flush_under_way(answered));
-                        if flush_coming && matches!(stashed, Some(Message::Buffer(..))) {
+                            .is_some_and(|marker| marker.flush_under_way(generation.answered));
+                        if flush_coming {
+                            if matches!(stashed, Some(Message::Buffer(..))) {
+                                count += 1;
+                                tracers.notify_drop(&name);
+                            }
                             stashed = None;
-                            count += 1;
-                            tracers.notify_drop(&name);
                         }
                         // Holding a fresh buffer: stop draining (its
                         // successors keep FIFO order in the channel) and
@@ -283,16 +382,30 @@ pub(super) fn spawn_sink_task(
                             tokio::time::sleep(HOLD_POLL).await;
                             continue;
                         }
-                        match rx.try_recv() {
-                            Ok(Message::Buffer(buffer, epoch)) => {
+                        // Woken by what arrives, not only by the poll: the
+                        // run up to a seek's target can be hundreds of
+                        // buffers through a link of a few.
+                        let Ok(message) = tokio::time::timeout(HOLD_POLL, rx.recv()).await else {
+                            continue;
+                        };
+                        match message {
+                            Some(Message::Buffer(buffer, epoch)) => {
                                 if flush_coming || rx.is_stale(epoch, &own_epoch) {
                                     count += 1;
                                     tracers.notify_drop(&name);
+                                } else if generation.opened && generation.is_lead_in(&buffer) {
+                                    // Clipped, as the element would: not a
+                                    // drop.
+                                    count += 1;
+                                } else if generation.owed.is_asked() && is_picture(&buffer) {
+                                    picture = Some(Message::Buffer(buffer, epoch));
+                                    break;
                                 } else {
+                                    generation.owed.settle();
                                     stashed = Some(Message::Buffer(buffer, epoch));
                                 }
                             }
-                            Ok(Message::Event(event)) => {
+                            Some(Message::Event(event)) => {
                                 deliver_sink_event(
                                     &mut element,
                                     event,
@@ -300,40 +413,47 @@ pub(super) fn spawn_sink_task(
                                     &sink_pad,
                                     &position,
                                     &mut position_map,
-                                    &mut answered,
+                                    &mut generation,
+                                    up_marker.is_some(),
                                 );
                             }
-                            Ok(terminal) => stashed = Some(terminal),
-                            Err(TryRecvError::Empty) => {
-                                tokio::time::sleep(HOLD_POLL).await;
+                            Some(terminal) => {
+                                // No picture is coming any more, only a seek.
+                                generation.owed.settle();
+                                stashed = Some(terminal);
                             }
-                            // Disconnected only fires once the queue is empty
-                            // AND every sender is gone, so buffered messages
-                            // still drain first. The recv below reports the
-                            // close to the normal teardown arm.
-                            Err(TryRecvError::Disconnected) => {
+                            // Every sender is gone, and the queue is empty.
+                            None => {
                                 closed = true;
                                 break;
                             }
                         }
                     }
-                    let _ = element.handle_downstream_event(Event::Resume);
-                    match stashed {
-                        // An abort un-pauses before it cancels the tasks, so
-                        // the drain can end under a cut: the held message
-                        // waits for the cancel like any other (#400).
-                        Some(m) => {
-                            wind_down.hold_if_cut().await;
-                            Some(m)
+                    if let Some(picture) = picture {
+                        // Consumed while held, and the hold goes on after.
+                        wind_down.hold_if_cut().await;
+                        Some(picture)
+                    } else {
+                        held = false;
+                        let _ = element.handle_downstream_event(Event::Resume);
+                        match stashed {
+                            // An abort un-pauses before it cancels the tasks,
+                            // so the drain can end under a cut: the held
+                            // message waits for the cancel like any other
+                            // (#400).
+                            Some(m) => {
+                                wind_down.hold_if_cut().await;
+                                Some(m)
+                            }
+                            // Closed: `None`, for the teardown arm.
+                            None if closed => None,
+                            // Nothing held: round again, to the wait that
+                            // also reads the upstream inbox and the gate. A
+                            // bare `recv()` here left a seek sent after the
+                            // resume waiting for data that would come only
+                            // after it.
+                            None => continue,
                         }
-                        // Closed: the recv answers `None` at once, for the
-                        // teardown arm.
-                        None if closed => rx.recv().await,
-                        // Nothing held: round again, to the wait that also
-                        // reads the upstream inbox and the gate. A bare
-                        // `recv()` here left a seek sent after the resume
-                        // waiting for data that would come only after it.
-                        None => continue,
                     }
                 } else if up_rx.is_some() {
                     // Upstream events enter the graph here (#163): the sink
@@ -415,8 +535,19 @@ pub(super) fn spawn_sink_task(
                             tracers.notify_drop(&name);
                             continue;
                         }
+                        // The element clips it, and goes on waiting for the
+                        // seek's first buffer.
+                        let lead_in = generation.is_lead_in(&buffer);
+                        if !lead_in && !held {
+                            generation.opened = false;
+                        }
                         match probe_registry.invoke_buffer(&sink_pad, &buffer) {
-                            ProbeReturn::Drop | ProbeReturn::Handled => continue,
+                            ProbeReturn::Drop | ProbeReturn::Handled => {
+                                if !lead_in {
+                                    generation.owed.settle();
+                                }
+                                continue;
+                            }
                             _ => {}
                         }
                         tracers.notify_buffer(&name, &buffer);
@@ -431,11 +562,15 @@ pub(super) fn spawn_sink_task(
                                 shed.reset();
                                 tracers.notify_buffer_processed(&name);
                                 present(&position, pts, position_map);
+                                if !lead_in {
+                                    generation.owed.settle();
+                                }
                             }
                             // Same rule as the transform arm (gotcha 13): a sink
                             // that allocates — an encoder-backed sink, a sink
                             // with its own output arena — sheds the frame
-                            // instead of killing a live pipeline.
+                            // instead of killing a live pipeline. A
+                            // picture still owed is asked for again.
                             Err(Error::PoolExhausted) => {
                                 if let Err(e) = shed.record(&name, &tracers) {
                                     return Err(fail_sink(
@@ -507,7 +642,8 @@ pub(super) fn spawn_sink_task(
                             &sink_pad,
                             &position,
                             &mut position_map,
-                            &mut answered,
+                            &mut generation,
+                            up_marker.is_some(),
                         );
                     }
                     Some(Message::Eos) => {
@@ -517,7 +653,7 @@ pub(super) fn spawn_sink_task(
                         // that took the seek is restarting. Until the
                         // ledger says it will not, this end is not the end.
                         if let Some(marker) = up_marker.as_ref()
-                            && marker.awaits_flush(answered)
+                            && marker.awaits_flush(generation.answered)
                         {
                             tracing::debug!(
                                 "sink '{name}': holding the end of the stream for a seek"
@@ -526,7 +662,7 @@ pub(super) fn spawn_sink_task(
                             tokio::pin!(backstop);
                             let resumed = loop {
                                 let changed = marker.changed();
-                                if !marker.awaits_flush(answered) {
+                                if !marker.awaits_flush(generation.answered) {
                                     break None;
                                 }
                                 tokio::select! {
@@ -780,4 +916,99 @@ pub(super) fn spawn_sink_task(
         events.send_node_finished(&name, count);
         Ok(())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{AudioFormat, PixelFormat, SampleFormat, TextCodec, VideoCodec};
+    use crate::memory::SharedArena;
+    use crate::metadata::Metadata;
+
+    fn ms(n: u64) -> ClockTime {
+        ClockTime::from_millis(n)
+    }
+
+    /// A buffer of `len` bytes.
+    fn buffer(len: usize, metadata: Metadata) -> Buffer {
+        let arena = SharedArena::new(len, 1).unwrap();
+        let slot = arena.acquire().unwrap();
+        Buffer::new(crate::buffer::MemoryHandle::with_len(slot, len), metadata)
+    }
+
+    fn at(pts: ClockTime, format: Option<MediaFormat>) -> Metadata {
+        let mut metadata = Metadata::new();
+        metadata.pts = pts;
+        metadata.format = format;
+        metadata
+    }
+
+    fn picture(pts: ClockTime) -> Buffer {
+        let mut metadata = at(pts, None);
+        metadata.set_video_dims(16, 16, PixelFormat::Rgba);
+        buffer(16 * 16 * 4, metadata)
+    }
+
+    /// 10 ms of sound.
+    fn sound(pts: ClockTime) -> Buffer {
+        let format = AudioFormat::new(48_000, 2, SampleFormat::S16Le);
+        buffer(480 * 4, at(pts, Some(MediaFormat::AudioRaw(format))))
+    }
+
+    fn text(pts: ClockTime, duration: ClockTime) -> Buffer {
+        let mut metadata = at(pts, Some(MediaFormat::Text(TextCodec::Utf8)));
+        metadata.duration = duration;
+        buffer(8, metadata)
+    }
+
+    fn from(start: u64, rate: f64) -> Generation {
+        let mut segment = SegmentEvent::new_time(ms(start), None);
+        segment.rate = rate;
+        Generation {
+            answered: 16,
+            opened: true,
+            segment: Some(segment),
+            owed: PictureOwed::new(None),
+        }
+    }
+
+    #[test]
+    fn a_picture_before_the_start_is_lead_in() {
+        let generation = from(1_000, 1.0);
+        assert!(generation.is_lead_in(&picture(ms(960))));
+        assert!(!generation.is_lead_in(&picture(ms(1_000))));
+        assert!(!generation.is_lead_in(&picture(ms(1_040))));
+        assert!(!generation.is_lead_in(&picture(ClockTime::NONE)));
+    }
+
+    /// One sample inside the segment is one the sink plays.
+    #[test]
+    fn sound_is_lead_in_only_when_none_of_it_plays() {
+        let generation = from(1_000, 1.0);
+        assert!(generation.is_lead_in(&sound(ms(980))));
+        assert!(generation.is_lead_in(&sound(ms(990))), "ends at the start");
+        assert!(!generation.is_lead_in(&sound(ms(991))), "straddles it");
+        assert!(!generation.is_lead_in(&sound(ms(1_000))));
+    }
+
+    #[test]
+    fn a_subtitle_is_lead_in_only_when_it_is_known_to_be_over() {
+        let generation = from(1_000, 1.0);
+        assert!(generation.is_lead_in(&text(ms(500), ms(500))));
+        assert!(!generation.is_lead_in(&text(ms(500), ms(600))));
+        for unknown in [ClockTime::ZERO, ClockTime::NONE] {
+            assert!(!generation.is_lead_in(&text(ms(500), unknown)));
+        }
+    }
+
+    #[test]
+    fn what_is_not_raw_or_has_no_start_is_never_lead_in() {
+        let packet = buffer(8, at(ms(0), Some(MediaFormat::Video(VideoCodec::H264))));
+        assert!(!from(1_000, 1.0).is_lead_in(&packet));
+        assert!(!from(1_000, 1.0).is_lead_in(&buffer(8, at(ms(0), None))));
+        assert!(!from(1_000, -1.0).is_lead_in(&picture(ms(960))), "reverse");
+        let mut unanchored = from(1_000, 1.0);
+        unanchored.segment = None;
+        assert!(!unanchored.is_lead_in(&picture(ms(960))));
+    }
 }

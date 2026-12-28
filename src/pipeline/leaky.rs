@@ -32,6 +32,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+#[cfg(test)]
 use tokio::sync::mpsc::error::TryRecvError;
 
 /// Create a leaky channel bounded (for buffers) at `capacity` entries.
@@ -236,7 +237,9 @@ impl<T> LeakyReceiver<T> {
     }
 
     /// Non-blocking receive, mirroring tokio's semantics: `Disconnected` only
-    /// when the queue is empty *and* every sender is gone.
+    /// when the queue is empty *and* every sender is gone. For this module's
+    /// tests, as [`recv`](Self::recv).
+    #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<T, TryRecvError> {
         let mut st = self.shared.state.lock().unwrap();
         match st.queue.pop_front() {

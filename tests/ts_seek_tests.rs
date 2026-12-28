@@ -1094,3 +1094,109 @@ async fn a_refinement_round_after_the_end_still_lands() {
         "{took:?}: the run ended by the backstop, not by the flush it waited for"
     );
 }
+
+/// Stands in for a decoder: a picture for every buffer, stamped as it was.
+struct StubDecoder(parallax::memory::SharedArena);
+
+impl StubDecoder {
+    fn new() -> Self {
+        Self(parallax::memory::SharedArena::new(16 * 16 * 4, 64).unwrap())
+    }
+}
+
+impl parallax::element::Transform for StubDecoder {
+    fn transform(
+        &mut self,
+        buffer: parallax::buffer::Buffer,
+    ) -> parallax::error::Result<parallax::element::Output> {
+        use parallax::format::PixelFormat;
+        self.0.reclaim();
+        let slot = self
+            .0
+            .acquire()
+            .ok_or(parallax::error::Error::PoolExhausted)?;
+        let mut metadata = parallax::metadata::Metadata::new();
+        metadata.pts = buffer.metadata().pts;
+        metadata.set_video_dims(16, 16, PixelFormat::Rgba);
+        let memory = parallax::buffer::MemoryHandle::with_len(slot, 16 * 16 * 4);
+        Ok(parallax::buffer::Buffer::new(memory, metadata).into())
+    }
+}
+
+/// A paused seek through a fed demuxer shows its picture (#950). The demuxer
+/// is not gated; what has to go on is the file source above it, which hears
+/// of a sink two tasks down, whoever answered the seek and however many
+/// rounds it took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_seek_through_a_fed_demuxer_shows_its_picture() {
+    use parallax::elements::AppVideoSink;
+    use parallax::event::{SeekEvent, SeekFlags};
+
+    async fn until(mut cond: impl FnMut() -> bool, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "no {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    let file = fixture();
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", FileSrc::new(file.path()).with_chunk_size(20 * 188));
+    let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::new());
+    let decode = pipeline.add_transform("decode", StubDecoder::new());
+    let sink = AppVideoSink::new().with_sync(true);
+    let mailbox = sink.mailbox();
+    let display = pipeline.add_async_sink("display", sink);
+    pipeline.link(src, demux).unwrap();
+    pipeline.link_pads(demux, "video", decode, "sink").unwrap();
+    pipeline.link(decode, display).unwrap();
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (screen, drained) = (shown.clone(), mailbox.clone());
+    let host = tokio::spawn(async move {
+        while drained.end_reason().is_none() {
+            if let Some(clock) = drained.clock() {
+                while let Some(frame) = drained.take_due(clock.now(), Duration::from_millis(40)) {
+                    screen.lock().unwrap().push(frame.frame.data.metadata().pts);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    let count = || shown.lock().unwrap().len();
+    // Far enough for the demuxer to have measured the byte rate.
+    until(|| count() >= 10, "playback").await;
+    handle.pause();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let accurate = SeekFlags::FLUSH | SeekFlags::KEY_UNIT | SeekFlags::ACCURATE;
+    for (secs, flags) in [(7, None), (3, Some(accurate)), (12, Some(accurate))] {
+        let before = count();
+        let target = ClockTime::from_secs(secs);
+        let mut seek = SeekEvent::new_time(target);
+        if let Some(flags) = flags {
+            seek = seek.with_flags(flags);
+        }
+        assert!(handle.seek(seek).await);
+        until(|| count() > before, "picture while paused").await;
+        // A refinement round is a flush of its own and brings its picture.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let last = *shown.lock().unwrap().last().unwrap();
+        let off = last.nanos().abs_diff(target.nanos());
+        assert!(off <= 1_000_000_000, "{last} for a seek to {target}");
+        let settled = count();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count(), settled, "and then it holds");
+        assert!(handle.is_paused());
+        assert_eq!(handle.position(), last);
+    }
+
+    let before = count();
+    handle.resume();
+    until(|| count() >= before + 5, "playback after the resume").await;
+    handle.stop();
+    handle.wait().await.unwrap();
+    host.await.unwrap();
+}

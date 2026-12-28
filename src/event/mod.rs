@@ -126,6 +126,10 @@ pub enum Event {
     /// sink elements — never enters the data channels — so a device sink can
     /// silence its hardware buffer instead of letting it play out (AlsaSink:
     /// `snd_pcm_pause`, or drop where the hardware cannot pause).
+    ///
+    /// A sink of raw video may be given a buffer before the
+    /// [`Resume`](Self::Resume): the picture of a flushing seek that landed
+    /// while paused (#950), after that seek's `FlushStop` and `Segment`.
     Pause,
 
     /// Runtime resume, the counterpart of [`Pause`](Self::Pause).

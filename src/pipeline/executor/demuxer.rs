@@ -178,6 +178,9 @@ pub(super) fn spawn_demuxer_task(
     upstream: Option<UpstreamHop>,
     own_epoch: Arc<AtomicU64>,
     pause_rx: watch::Receiver<bool>,
+    // Whether a sink below waits for a seek's picture while paused (#950).
+    // For the source-style branch only: a fed demuxer has no gate.
+    mut preroll: PrerollWatch,
     bus: BusHandle,
     warn_unhandled_seek: bool,
     share: TaskGuard,
@@ -904,11 +907,12 @@ pub(super) fn spawn_demuxer_task(
                 // producer, so it takes the same gate as spawn_source_task —
                 // #156's root cause was that it didn't, leaving pause with
                 // nothing to gate in demuxer-rooted pipelines. Control events
-                // still drain so a seek can land while paused. (The fed
+                // still drain so a seek can land while paused, and the gate
+                // opens until its picture is taken (#950), as there. (The fed
                 // branch above is deliberately ungated, like transforms: it
                 // must keep moving for a flush to propagate, and backpressure
                 // parks it once the producer stops.)
-                while *pause_rx.borrow() && !stop.load(Ordering::Acquire) {
+                while *pause_rx.borrow() && !stop.load(Ordering::Acquire) && !preroll.wanted() {
                     while let Some(event) = up_rx.try_recv() {
                         let outcome = handle_upstream_hop(
                             &name,

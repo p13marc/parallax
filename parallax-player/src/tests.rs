@@ -506,6 +506,34 @@ fn a_step_moves_by_exactly_one_frame_and_stops_at_the_ends() {
     );
 }
 
+/// Steps at 23.976 frames a second, over timestamps in nanoseconds and as
+/// Matroska rounds them, to the millisecond: every step is one picture on,
+/// or one back (#950). Aimed at the target itself, a step back from the
+/// picture at 125 ms asks for 83.3 ms, and the picture at 83 is before that:
+/// the same picture came up again, and the key stuck.
+#[test]
+fn a_step_is_one_picture_whatever_the_timestamps_were_rounded_to() {
+    let frame = Duration::from_secs_f64(1_001.0 / 24_000.0);
+    let exact = |n: u64| n * 1_001_000_000_000 / 24_000;
+    let rounded = |n: u64| (exact(n) + 500_000) / 1_000_000 * 1_000_000;
+    let early = (frame / 2).as_nanos() as u64;
+    let mut stuck = 0;
+    for stamps in [
+        (0..5_000).map(exact).collect::<Vec<u64>>(),
+        (0..5_000).map(rounded).collect(),
+    ] {
+        let shown = |aim: u64| stamps.partition_point(|pts| *pts < aim);
+        for (n, &from) in stamps.iter().enumerate().take(4_999).skip(1) {
+            for (frames, to) in [(1, n + 1), (-1, n - 1)] {
+                let target = step_target(from as i64, frame, frames, ClockTime::NONE);
+                assert_eq!(shown(target.saturating_sub(early)), to, "{frames} from {n}");
+                stuck += u32::from(shown(target) != to);
+            }
+        }
+    }
+    assert!(stuck > 0, "the half frame is what this is about");
+}
+
 /// A wheel notch is an arrow key, and a touchpad flick is not a lurch.
 #[test]
 fn the_wheel_moves_the_volume_the_way_the_arrow_keys_do() {
@@ -1986,7 +2014,8 @@ async fn a_recording_opened_again_resumes_where_it_was_left() {
 
 /// Present what the player's pipeline makes until a seek has landed after
 /// `landed` and playing has resumed; then the time of the first picture
-/// after the seek's flush. A test has no widget to drain the mailbox, and
+/// after the seek's flush, which comes up while the pipeline is still held
+/// (#950). A test has no widget to drain the mailbox, and
 /// a full one stops the pipeline; what is taken here ignores the clock, so
 /// what the opening made before the flush comes out too, and is skipped by
 /// its generation.
@@ -1998,18 +2027,23 @@ async fn first_after_the_seek(player: &mut Player, landed: u64) -> ClockTime {
         .mailbox
         .generation();
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut first = None;
     loop {
         assert!(Instant::now() < deadline, "the seek never landed");
-        let settled = player.seeks_landed.0 > landed && !player.paused;
         let engine = player.engine.as_ref().expect("playing");
         while let Some(paced) = engine
             .mailbox
             .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
         {
             if paced.generation > before {
-                assert!(settled, "a picture from after the seek while held");
-                return paced.frame.data.metadata().pts;
+                first.get_or_insert(paced.frame.data.metadata().pts);
             }
+        }
+        if let Some(first) = first
+            && player.seeks_landed.0 > landed
+            && !player.paused
+        {
+            return first;
         }
         let _ = player.update(Message::Tick);
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2028,6 +2062,193 @@ async fn a_held_seek_lands_on_the_frame_it_was_left_at() {
         first_after_the_seek(&mut player, landed).await,
         ClockTime::from_millis(600)
     );
+}
+
+/// One turn of a window: take the pictures that are due, as the video widget
+/// does, wait, and tick.
+async fn window_turn(player: &mut Player) {
+    if let Some(engine) = &player.engine
+        && let Some(clock) = engine.mailbox.clock()
+    {
+        let lateness = parallax_iced::DEFAULT_MAX_LATENESS;
+        while engine.mailbox.take_due(clock.now(), lateness).is_some() {}
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let _ = player.update(Message::Tick);
+}
+
+/// How many pictures have been on screen, and the time of the last one, in
+/// milliseconds.
+fn on_screen(player: &Player) -> (u64, Option<u64>) {
+    let Some(engine) = &player.engine else {
+        return (0, None);
+    };
+    let last = engine.mailbox.last_presented();
+    let pts = last.map(|paced| paced.frame.data.metadata().pts.nanos() / 1_000_000);
+    (engine.mailbox.stats().presented, pts)
+}
+
+/// Turn the window until `count` pictures have been on screen.
+async fn until_shown(player: &mut Player, count: u64, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while on_screen(player).0 < count {
+        assert!(Instant::now() < deadline, "no picture: {what}");
+        window_turn(player).await;
+    }
+}
+
+/// Turn the window for a while.
+async fn look_on(player: &mut Player, ms: u64) {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < until {
+        window_turn(player).await;
+    }
+}
+
+/// The fixture file (ten pictures a second, two seconds of it, a keyframe
+/// every five), played at its own speed for a moment and paused.
+async fn paused_file() -> Player {
+    let mut player = playing_file();
+    player.options.sync = true;
+    let path = player.playlist.entries()[0].location.path().unwrap();
+    let probed = engine::probe(path).expect("the fixture probes");
+    player.engine = Some(Engine::build(probed, &player.options).expect("the pipeline builds"));
+    until_shown(&mut player, 4, "playback").await;
+    let _ = player.update(Message::TogglePause);
+    look_on(&mut player, 60).await;
+    player
+}
+
+/// A seek while paused brings one picture, and the film stays paused (#950):
+/// the step keys, a digit, an arrow, and the bar, which sends what a digit
+/// does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_seek_while_paused_shows_its_picture() {
+    let mut player = paused_file().await;
+    let mut at = on_screen(&player).1.unwrap();
+    for frames in [1, 1, 1, -1, -1, -1, -1, 1] {
+        let (count, _) = on_screen(&player);
+        let _ = player.update(Message::StepBy(frames));
+        until_shown(&mut player, count + 1, "a step").await;
+        look_on(&mut player, 60).await;
+        at = at.saturating_add_signed(100 * i64::from(frames));
+        assert_eq!(on_screen(&player), (count + 1, Some(at)), "by {frames}");
+        assert!(player.paused);
+    }
+    // Which keyframe a coarse seek picks is the container's affair. The
+    // picture is the one the position names.
+    for message in [
+        Message::SeekTo(0.7),
+        Message::SeekTo(0.2),
+        Message::SeekBy(-10),
+        Message::SeekFine(1),
+        Message::JumpTo(Edge::Start),
+    ] {
+        let (count, _) = on_screen(&player);
+        let what = format!("{message:?}");
+        let _ = player.update(message);
+        until_shown(&mut player, count + 1, &what).await;
+        look_on(&mut player, 60).await;
+        let place = player.position.nanos() / 1_000_000;
+        assert_eq!(on_screen(&player), (count + 1, Some(place)), "{what}");
+        assert!(player.paused, "{what}");
+    }
+    let (count, _) = on_screen(&player);
+    let _ = player.update(Message::TogglePause);
+    until_shown(&mut player, count + 3, "playback after the resume").await;
+    player.engine.take().unwrap().teardown().await;
+}
+
+/// The key held down (#950): each step waits for the picture of the one
+/// before, so there is something to see on the way and not only at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_step_key_shows_pictures_on_the_way() {
+    let mut player = paused_file().await;
+    let (count, at) = on_screen(&player);
+    for _ in 0..8 {
+        let _ = player.update(Message::StepBy(1));
+        look_on(&mut player, 30).await;
+    }
+    let (on_the_way, _) = on_screen(&player);
+    assert!(on_the_way > count + 2, "{count} then {on_the_way}");
+    let last = at.unwrap() + 800;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while on_screen(&player).1 != Some(last) {
+        assert!(Instant::now() < deadline, "{:?}", on_screen(&player));
+        window_turn(&mut player).await;
+    }
+    assert!(player.paused);
+    player.engine.take().unwrap().teardown().await;
+}
+
+/// A step from the last picture has none to show. The film stays open and
+/// paused there, the list does not go on, and a step back works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_at_the_last_picture_does_not_open_the_next_film() {
+    let mut player = paused_file().await;
+    player.playlist.extend([Location::File("next.mkv".into())]);
+    let (count, _) = on_screen(&player);
+    let _ = player.update(Message::JumpTo(Edge::End));
+    look_on(&mut player, 400).await;
+    let _ = player.update(Message::StepBy(-1));
+    until_shown(&mut player, count + 1, "a step back from the end").await;
+    for _ in 0..3 {
+        let _ = player.update(Message::StepBy(1));
+        look_on(&mut player, 400).await;
+    }
+    assert_eq!(player.playlist.current(), Some(0));
+    assert!(player.paused && !player.ended);
+    assert!(matches!(player.stage, Stage::Playing));
+    let (count, _) = on_screen(&player);
+    let _ = player.update(Message::SeekTo(0.0));
+    until_shown(&mut player, count + 1, "the start").await;
+    player.engine.take().unwrap().teardown().await;
+}
+
+/// Changing a track of a paused film rebuilds it with its picture on screen,
+/// at a place or at the very start, and nothing of it is ever played (#950):
+/// it used to run for a picture, without sound, and pause again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_rebuild_shows_one_picture_and_never_plays() {
+    for at in [0, 700] {
+        let mut player = paused_file().await;
+        // With a soundtrack this time, on ALSA's device that is none: a sink
+        // that must stay silent. Without ALSA the film is built without one.
+        player.options.audio = true;
+        player.options.audio_device = "null".into();
+        let (count, _) = on_screen(&player);
+        let _ = player.update(Message::StepBy(1));
+        until_shown(&mut player, count + 1, "a step").await;
+        player.engine.take().unwrap().teardown().await;
+        player.engine = None;
+        player.stage = Stage::Idle;
+        let _ = player.restart_at(at * 1_000_000, false);
+        let Stage::Probing(request) = &player.stage else {
+            panic!("not probing: {:?}", player.stage);
+        };
+        let seq = request.seq;
+        let probed = engine::probe(request.location.path().unwrap()).unwrap();
+        let _ = player.update(Message::Probed(seq, ProbeCell::new(Ok(probed))));
+        assert!(player.paused, "from the start");
+        assert!(player.engine.as_ref().unwrap().handle().is_paused());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while on_screen(&player).0 == 0 {
+            assert!(Instant::now() < deadline, "no picture at {at}");
+            window_turn(&mut player).await;
+            assert!(player.paused && player.engine.as_ref().unwrap().handle().is_paused());
+        }
+        look_on(&mut player, 200).await;
+        assert_eq!(on_screen(&player), (1, Some(at)));
+        assert!(player.paused && player.engine.as_ref().unwrap().handle().is_paused());
+        let _ = player.update(Message::TogglePause);
+        // That device's clock races, so the pictures come too late to be
+        // shown: playing is seen by the film getting to its end.
+        while !player.ended {
+            assert!(Instant::now() < deadline, "it does not play from {at}");
+            window_turn(&mut player).await;
+        }
+        player.engine.take().unwrap().teardown().await;
+    }
 }
 
 /// A rebuild that stays paused goes to a place with a picture (#937): the
@@ -2687,7 +2908,6 @@ async fn a_run_that_fails_on_its_way_to_a_place_keeps_the_place() {
     let at = 1_000_000_000;
     let mut player = playing_file();
     player.paused = true;
-    player.repause_from = Some(0);
     player.seek.in_flight = Some((u64::MAX, at));
     // Long enough for the wait for it to be given up on this very tick.
     player.resume_after = Some((u64::MAX, Instant::now() - SEEK_SUPERSEDE));

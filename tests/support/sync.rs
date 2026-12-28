@@ -16,6 +16,9 @@ use parallax::clock::{Clock, ClockProvider, ClockTime};
 use parallax::element::{AsyncSink, ConsumeContext};
 use parallax::error::Result;
 use parallax::event::{Event, SegmentEvent, SegmentFormat};
+use parallax::format::{
+    ElementMediaCaps, FormatCaps, FormatMemoryCap, MemoryCaps, VideoFormatCaps,
+};
 use parallax::pipeline::{
     Anchor, AnchorGate, Pace, StallWatch, clip_to_segment, frames_to_nanos, schedule,
 };
@@ -276,7 +279,7 @@ impl PacedVideoSink {
     pub fn new() -> Self {
         Self {
             segment: None,
-            anchor: AnchorGate::default(),
+            anchor: AnchorGate::for_pictures(),
             max_lateness: Duration::from_millis(40),
             generation_opened: false,
             log: Arc::new(Mutex::new(Log::default())),
@@ -330,12 +333,17 @@ impl AsyncSink for PacedVideoSink {
         let mut pace = schedule(target, ctx.running_time(), self.max_lateness);
         let mut stall = StallWatch::default();
         while let Pace::Wait(delay) = pace {
+            // As `AutoVideoSink`: a seek's picture does not wait for a clock
+            // that is paused.
+            if self.generation_opened && sync.is_paused() {
+                break;
+            }
             tokio::time::sleep(delay.min(Duration::from_millis(10))).await;
             // Same two escapes as `AutoVideoSink`: a seek abandons the frame
             // outright, and a clock going nowhere must not hold this sink
             // forever — because this sink holding on is one of the reasons a
             // clock goes nowhere.
-            if sync.flush_epoch() > entered_at {
+            if self.anchor.superseded(sync, entered_at) {
                 record(&self.log, |l| l.superseded += 1);
                 return Ok(());
             }
@@ -365,6 +373,16 @@ impl AsyncSink for PacedVideoSink {
 
     fn name(&self) -> &str {
         "test-paced-video-sink"
+    }
+
+    /// Raw video, as `AutoVideoSink` declares it: what makes the executor
+    /// give this sink a seek's picture while paused (#950).
+    fn input_media_caps(&self) -> ElementMediaCaps {
+        FormatMemoryCap::new(
+            FormatCaps::VideoRaw(VideoFormatCaps::default()),
+            MemoryCaps::any(),
+        )
+        .into()
     }
 
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {

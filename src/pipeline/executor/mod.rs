@@ -39,6 +39,7 @@ use crate::event::{
     Event, EventResult, FlushStopEvent, SeekEvent, SeekType, SegmentEvent, SegmentFormat,
     StreamStartEvent,
 };
+use crate::format::MediaFormat;
 use crate::memory::{OutputBudget, defaults};
 use crate::pipeline::bus::{Bus, BusHandle, WeakBusHandle};
 use crate::pipeline::flow::{LinkFlowMonitor, WaterMarks};
@@ -51,7 +52,7 @@ use crate::pipeline::seek_ledger::{Did, SeekLedger, SeekMarker};
 use crate::pipeline::tracer::TracerRegistry;
 use crate::pipeline::{
     DriverConfig, EndReason, EventReceiver, EventSender, LinkPolicy, NodeId, Pipeline,
-    PipelineEvent, PipelineState, StreamError, TimerDriver,
+    PipelineEvent, PipelineState, StreamError, TimerDriver, clip_to_segment,
 };
 use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
@@ -62,7 +63,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver as MsgReceiver, Sender as MsgSender, channel as message_channel};
 
 use tokio::sync::watch;
@@ -789,6 +790,9 @@ struct RuntimeControls {
     /// order, so a consumer spawned before its producer would otherwise be
     /// unqueryable.
     holds: HoldSnapshot,
+    /// What each sink of raw video asks for its picture through after a seek
+    /// (#950). Empty in a hybrid run, whose bridges carry no flush.
+    pictures: HashMap<NodeId, PictureCell>,
 }
 
 /// What each consumer does to buffers it receives (#189), snapshotted from
@@ -1304,8 +1308,18 @@ impl PipelineHandle {
     /// once an element has answered it with a flush, the sinks discard what
     /// reaches them until that flush arrives (#531) — it was sent ahead of
     /// the flush, which would discard it anyway. A seek that is refused, or
-    /// passed on as one that does not flush, discards nothing: playback
-    /// resumes where it paused.
+    /// passed on as one that does not flush, discards nothing but a picture
+    /// a sink was waiting to hand over: playback resumes where it paused.
+    ///
+    /// Each sink of raw video then shows **one picture** (#950): the first
+    /// at the new position, or with
+    /// [`ACCURATE`](crate::event::SeekFlags::ACCURATE) the one asked for.
+    /// The clock stands still, no sound is played, and the resume goes on
+    /// from there. It comes after `SeekDone`, and of seeks sent faster than
+    /// pictures are made only the last one's is sure to be seen. Where there
+    /// is none, past the last picture, the run stays open: after such a seek
+    /// the end of the stream waits for the resume. A run with elements on RT
+    /// threads shows the picture at the resume.
     pub async fn seek(&self, seek: SeekEvent) -> bool {
         self.dispatch_seek(seek)
     }
@@ -1450,7 +1464,12 @@ impl PipelineHandle {
     /// once a node upstream has answered a seek with a flush that is on its
     /// way to the sink (#531), what reaches the sink before it was sent
     /// ahead of it, so it is discarded rather than held. A seek still on its
-    /// way up discards nothing, and nothing is lost if it is refused (#606).
+    /// way up discards nothing, and nothing is lost if it is refused (#606),
+    /// but for a picture a sink was waiting to hand over.
+    /// A flushing seek that lands while paused shows one picture (#950, see
+    /// [`seek`](Self::seek)): the producers run until it is there, and a
+    /// sink of raw video consumes that one buffer for each such seek between
+    /// its `Pause` and its `Resume`.
     /// A sink fed by an RT thread holds too, and what it holds waits in the
     /// bridge in front of it, where nothing is dropped (a bridge carries no
     /// seek); a source on an RT thread makes nothing until resumed.
@@ -1520,9 +1539,9 @@ impl PipelineHandle {
     /// almost every source that is the PTS itself. It is not behind `HlsSrc`,
     /// whose transport stream stamps from wherever its encoder's clock was
     /// while the presentation — and so this, the duration, and every seek —
-    /// counts from zero. Monotonic between flushes, frozen while paused
-    /// (nothing is presented), and re-anchored by the `Segment` of a runtime
-    /// seek. Before the first presentation it falls
+    /// counts from zero. Monotonic between flushes, frozen while paused, and
+    /// re-anchored by the `Segment` of a runtime seek, then by the picture
+    /// the seek shows if it lands while paused. Before the first presentation it falls
     /// back to running time (which matches the stream position only for
     /// streams that start at zero), and is `ClockTime::NONE` for a clock-less
     /// pipeline that has not presented anything.
@@ -1843,6 +1862,7 @@ impl Executor {
             // #189: consumer holds (retention + passthrough) pin producer
             // arena slots; snapshot while every element is still in its node.
             holds: HoldSnapshot::capture(pipeline),
+            pictures: HashMap::new(),
         };
 
         // Execute based on scheduling mode
@@ -2439,6 +2459,19 @@ impl Executor {
                 .collect(),
         );
 
+        // #950: which sinks show pictures, before any producer above one is
+        // spawned.
+        runtime.pictures = node_ids
+            .iter()
+            .filter(|id| {
+                pipeline
+                    .get_node(**id)
+                    .is_some_and(|node| node.element_type() == ElementType::Sink)
+                    && pipeline.takes_pictures(**id)
+            })
+            .map(|id| (*id, PictureCell::default()))
+            .collect();
+
         for node_id in node_ids {
             let parents: Vec<(String, tokio::sync::mpsc::UnboundedSender<Event>)> = pipeline
                 .parents(node_id)
@@ -2680,6 +2713,7 @@ impl Executor {
                     }
                 };
                 let bus = pipeline.bus_handle().for_element(&node_name);
+                let preroll = self.preroll_watch(pipeline, node_id, &node_name, runtime);
                 // Snapshotted here, while the element is still in hand —
                 // after spawn it has moved into its task.
                 let seekable = element.is_seekable();
@@ -2701,6 +2735,7 @@ impl Executor {
                     stop.clone(),
                     hop,
                     runtime.pause_rx.clone(),
+                    preroll,
                     channels.epoch_cell(node_id),
                     bus,
                     seekable,
@@ -2727,6 +2762,7 @@ impl Executor {
                     runtime.position.clone(),
                     channels.epoch_cell(node_id),
                     runtime.pause_rx.clone(),
+                    PictureOwed::new(runtime.pictures.get(&node_id).cloned()),
                     hop,
                     bus,
                     ShedTracker::new(self.config.shed_fatal_after),
@@ -2792,6 +2828,7 @@ impl Executor {
                     upstream.map(|(_, hop)| hop)
                 };
                 let bus = pipeline.bus_handle().for_element(&node_name);
+                let preroll = self.preroll_watch(pipeline, node_id, &node_name, runtime);
                 spawn_demuxer_task(
                     node_name,
                     node_id,
@@ -2805,6 +2842,7 @@ impl Executor {
                     hop,
                     channels.epoch_cell(node_id),
                     runtime.pause_rx.clone(),
+                    preroll,
                     bus,
                     source_style && seekable,
                     share,
@@ -2851,6 +2889,25 @@ impl Executor {
         result
     }
 
+    /// What `node` watches while paused (#950): the raw-video sinks its
+    /// buffers can reach, and no others, so a source of another chain makes
+    /// nothing for this one's picture.
+    fn preroll_watch(
+        &self,
+        pipeline: &Pipeline,
+        node: NodeId,
+        name: &str,
+        runtime: &RuntimeControls,
+    ) -> PrerollWatch {
+        let mut below = HashSet::new();
+        self.collect_from(pipeline, node, &mut Vec::new(), &mut below);
+        let cells = below
+            .iter()
+            .filter_map(|id| runtime.pictures.get(id).cloned())
+            .collect();
+        PrerollWatch::new(name, cells)
+    }
+
     fn collect_from(
         &self,
         pipeline: &Pipeline,
@@ -2884,6 +2941,7 @@ mod demuxer;
 mod dispatch;
 mod muxer;
 mod pause;
+mod preroll;
 mod segments;
 mod sink;
 mod source;
@@ -2895,6 +2953,7 @@ use demuxer::*;
 use dispatch::*;
 use muxer::*;
 use pause::PauseControl;
+use preroll::{PictureCell, PictureOwed, PrerollWatch};
 use segments::*;
 use sink::*;
 use source::*;

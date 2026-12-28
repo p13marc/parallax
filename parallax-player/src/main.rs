@@ -911,6 +911,13 @@ struct SeekState {
     /// request while data starts at the keyframe, and the decoder
     /// decodes-but-drops the gap.
     accurate: bool,
+    /// How far ahead of the pending target to aim, for the picture *at* the
+    /// target: half a frame. A target counted in frame durations is a hair
+    /// off the time the container wrote, which Matroska rounds to a
+    /// millisecond, and a target a hair late names the picture after. Zero
+    /// when the frame rate is not known. Only the event carries it: what the
+    /// transport shows and counts from is the target.
+    early: Duration,
 }
 
 impl SeekState {
@@ -1010,11 +1017,6 @@ struct Player {
     /// When the resume position was last written; it is written every
     /// `POSITION_SAVE_EVERY` while playing, not only on quit (#317).
     position_saved: Instant,
-    /// A paused rebuild resumes for one frame so the picture at the target
-    /// is on screen, then pauses again: this is the presented count to wait
-    /// past. The sound is hushed meanwhile (`hushed`).
-    repause_from: Option<u64>,
-    hushed: bool,
     /// Parsed subtitles (#316), a service's among them (#930).
     sidecars: HashMap<Subtitle, Arc<sidecar::Sidecar>>,
 
@@ -1168,8 +1170,6 @@ impl Player {
             settings_touched: Instant::now(),
             windowed_size: saved.window.map(|(w, h)| Size::new(w, h)),
             position_saved: Instant::now(),
-            repause_from: None,
-            hushed: false,
             sidecars: HashMap::new(),
             position: ClockTime::ZERO,
             paused: false,
@@ -1440,41 +1440,41 @@ impl Player {
         self.resume_after = None;
         if let Some(engine) = &self.engine {
             engine.handle().resume();
-            // The rebuild was paused: run just long enough to put the frame
-            // at the target on screen — a paused sink holds the first fresh
-            // buffer rather than presenting it — and keep it quiet.
-            if self.repause_from.is_some() {
-                self.repause_from = Some(engine.mailbox.stats().presented);
-                self.hushed = true;
-                self.apply_volume_to(engine);
-            }
         }
         self.paused = false;
     }
 
     /// Hold the new pipeline, seek it to `at`, and start it only once the
-    /// seek has landed — so nothing of the opening is seen or heard. `play`
-    /// false pauses it again after one frame. The resume prompt and every
-    /// rebuild go through here (#315).
+    /// seek has landed, so that nothing of the opening is seen or heard. With
+    /// `play` false it is not started at all: the seek itself puts the
+    /// picture at `at` on screen (#950), which is why it is sent for the very
+    /// start too. The resume prompt and every rebuild go through here (#315).
     fn seek_held(&mut self, at: u64, play: bool) {
         let Some(engine) = &self.engine else {
             return;
         };
         engine.handle().pause();
         self.paused = true;
-        self.repause_from = (!play).then_some(0);
-        if at == 0 {
+        if at == 0 && play {
             self.release_resume();
             return;
         }
-        self.seek.pending = Some(at);
-        self.seek.due = None;
-        // The place itself, not a keyframe near it (#937): Matroska's is the
-        // one after, and a change of language would skip to it.
-        self.seek.accurate = true;
+        self.seek = SeekState {
+            pending: Some(at),
+            // The place itself, not a keyframe near it (#937): Matroska's is
+            // the one after, and a change of language would skip to it.
+            accurate: true,
+            early: if play {
+                Duration::ZERO
+            } else {
+                self.half_a_frame()
+            },
+            ..SeekState::default()
+        };
         self.dispatch_seek();
         match self.seek.in_flight {
-            Some((seqnum, _)) => self.resume_after = Some((seqnum, Instant::now())),
+            Some((seqnum, _)) if play => self.resume_after = Some((seqnum, Instant::now())),
+            Some(_) => {}
             None => self.release_resume(),
         }
     }
@@ -2504,8 +2504,7 @@ impl Player {
                     else {
                         return Task::none();
                     };
-                    let from = self.up_to_the_picture(self.step_origin().max(0) as u64);
-                    let target = step_target(from as i64, frame, frames, self.duration());
+                    let target = step_target(self.step_origin(), frame, frames, self.duration());
                     return self.restart_at(self.up_to_the_picture(target), false);
                 }
                 self.step(frames)
@@ -2955,7 +2954,7 @@ impl Player {
     }
 
     fn apply_volume_to(&self, engine: &Engine) {
-        engine.set_volume(volume_factor(self.muted || self.hushed, self.volume_db));
+        engine.set_volume(volume_factor(self.muted, self.volume_db));
     }
 
     fn view(&self) -> Element<'_, Message> {

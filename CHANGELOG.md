@@ -41,6 +41,9 @@ commit messages and the Forgejo releases.
 - **Player**: `0` to `9` go to 0 % to 90 % of the film (#940).
 - **Player**: Enter answers the resume prompt with Resume; Space still starts
   again, and the two tiles name their keys (#940).
+- `AnchorGate::for_pictures()` and `AnchorGate::superseded()`, for a sink that
+  shows pictures: with them its waits do not hold back the picture of a seek
+  that lands while paused (#950).
 
 ### Changed
 
@@ -77,6 +80,9 @@ commit messages and the Forgejo releases.
   viewing history therefore stays on disk, in
   `$XDG_STATE_HOME/parallax-player/recent`; the start page still lists five
   (#938).
+- After a flushing seek that lands while paused, the end of the stream waits
+  for the resume, and a sink of raw video is given one buffer between
+  `Event::Pause` and `Event::Resume`: the seek's picture (#950).
 
 ### Fixed
 
@@ -217,6 +223,16 @@ commit messages and the Forgejo releases.
   dismisses the resume prompt and forgets the place on offer (#940).
 - **Player**: ☰ → Show in Files is grey while a stream plays, where it did
   nothing (#940).
+- A flushing seek that lands while paused shows one picture in each video
+  sink: the one asked for if it is `ACCURATE`, else the first at the new
+  place. The clock stands still, no sound is played and the resume loses
+  none. Until now the picture came only with the resume, and behind an
+  `AppVideoSink` whose mailbox was full the seek itself did not land (#950).
+- **Player**: stepping (`.` and `,`), a digit, an arrow and the seek bar show
+  where they went while paused, and a held step key shows the pictures on the
+  way. `,` no longer sticks on a picture whose timestamp the file rounded, as
+  Matroska does at 23.976 frames a second. A change of track while paused no
+  longer plays a moment without sound to find its picture (#950).
 
 ### Removed
 
