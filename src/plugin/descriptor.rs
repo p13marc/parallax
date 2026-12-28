@@ -612,29 +612,33 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn the_types_that_cross_keep_their_layout() {
+        // `smallvec`'s `union` feature, which `rtsp` turns on through a
+        // dependency, takes a word off every type with a `SmallVec` in it:
+        // the case of a plugin not built with the host's features (#858).
+        let union = 4 * size_of::<u64>() - size_of::<smallvec::SmallVec<[u64; 2]>>();
         macro_rules! layouts {
-            ($(($t:ty, $size:literal, $align:literal),)*) => {
+            ($(($t:ty, $size:expr, $align:literal),)*) => {
                 [$((stringify!($t), [size_of::<$t>(), align_of::<$t>()], [$size, $align])),*]
             };
         }
         let moved: Vec<_> = layouts![
-            (crate::buffer::Buffer, 504, 8),
+            (crate::buffer::Buffer, 504 - union, 8),
             (crate::buffer::MemoryHandle, 160, 8),
             (crate::memory::SharedSlotRef, 144, 8),
             (crate::memory::SharedArena, 96, 8),
             (crate::memory::OutputBudget, 16, 8),
             (crate::memory::MemoryType, 1, 1),
-            (crate::metadata::Metadata, 336, 8),
+            (crate::metadata::Metadata, 336 - union, 8),
             (crate::format::MediaFormat, 20, 4),
             (crate::format::FormatCaps, 112, 8),
-            (crate::format::ElementMediaCaps, 384, 8),
+            (crate::format::ElementMediaCaps, 384 - union, 8),
             (crate::element::ExecutionHints, 4, 1),
-            (crate::element::Output, 504, 8),
-            (crate::element::SourceResult, 504, 8),
+            (crate::element::Output, 504 - union, 8),
+            (crate::element::SourceResult, 504 - union, 8),
             (crate::element::DemuxResult, 24, 8),
             (crate::event::Event, 184, 8),
             (crate::event::EventResult, 16, 8),
-            (crate::event::PipelineItem, 504, 8),
+            (crate::event::PipelineItem, 504 - union, 8),
             (crate::error::Error, 48, 8),
             (crate::pipeline::bus::Message, 120, 8),
             (crate::pipeline::bus::MessageKind, 80, 8),
