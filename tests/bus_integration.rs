@@ -575,6 +575,22 @@ async fn test_bus_stream_select() {
     }
 }
 
+/// What the application posts through the run's handle comes out of its bus.
+#[tokio::test]
+async fn the_handle_posts_to_its_own_bus() {
+    let mut pipeline = clean_pipeline();
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    handle.bus_handle().post_info("from the application");
+    handle.wait().await.unwrap();
+
+    let mut heard = false;
+    while let Some(msg) = bus.poll() {
+        heard |= matches!(&msg.kind, MessageKind::Info { info } if info == "from the application");
+    }
+    assert!(heard);
+}
+
 // ---------------------------------------------------------------------------
 // A flush that fails at the end of the stream (#890): the run still ends as
 // `Eos`, and the bus says what was lost and where.

@@ -849,7 +849,7 @@ pub struct PipelineHandle {
     /// Pipeline message bus (moved from Pipeline on start).
     bus: Option<Bus>,
     /// Bus handle for posting pipeline-level messages.
-    bus_handle: Option<BusHandle>,
+    bus_handle: BusHandle,
     /// Cooperative wind-down (#191): the stop flag inside is checked by
     /// source tasks between `produce()` calls (see [`PipelineHandle::stop`]);
     /// `begin()` also un-pauses a paused pipeline.
@@ -1563,8 +1563,8 @@ impl PipelineHandle {
     }
 
     /// Get the bus handle for posting pipeline-level messages.
-    pub fn bus_handle(&self) -> Option<&BusHandle> {
-        self.bus_handle.as_ref()
+    pub fn bus_handle(&self) -> &BusHandle {
+        &self.bus_handle
     }
 }
 
@@ -1925,7 +1925,6 @@ impl Executor {
 
         // Take the bus from the pipeline and store it on the handle.
         let bus = pipeline.take_bus();
-        let bus_handle = Some(pipeline.bus_handle().clone());
 
         // Release the seed share of the live count, now that every task holds
         // its own — but only for an all-async run. RT threads loop until told to
