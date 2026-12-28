@@ -319,6 +319,9 @@ pub struct About {
     /// The subtitles the service has for it: a YouTube video's (#930).
     /// None is on screen until it is chosen.
     pub captions: Vec<crate::youtube::Caption>,
+    /// The language it was made in, when the service says: which of its
+    /// audio renditions is the original's.
+    pub language: Option<String>,
     /// How the service sees the viewer for it (#508): "signed in ·
     /// advertisements · up to 2160p", for the statistics panel.
     pub viewing: Option<String>,

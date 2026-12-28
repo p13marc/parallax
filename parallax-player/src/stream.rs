@@ -749,7 +749,7 @@ impl Service {
                 );
                 Ok(Opening {
                     from_start: resolved.plays_from_start(),
-                    language: resolved.language,
+                    language: resolved.language.clone(),
                     url: resolved.playlist_url,
                     notices: Vec::new(),
                     about: About {
@@ -757,6 +757,7 @@ impl Service {
                         by: resolved.channel.filter(|channel| !channel.is_empty()),
                         chapters: resolved.chapters,
                         captions: resolved.captions,
+                        language: resolved.language,
                         ..About::default()
                     },
                 })

@@ -63,6 +63,12 @@ icons! {
     SKIP_PREVIOUS => "skip_previous.svg",
     /// About the player.
     INFO => "info.svg",
+    /// Subtitles, on or off.
+    SUBTITLES => "closed_caption.svg",
+    /// Back to the page before.
+    CHEVRON_LEFT => "chevron_left.svg",
+    /// There is a page behind this row.
+    CHEVRON_RIGHT => "chevron_right.svg",
     /// The accounts the services see (#506).
     ACCOUNT => "account_circle.svg",
 }

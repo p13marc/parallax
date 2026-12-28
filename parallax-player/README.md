@@ -97,7 +97,7 @@ so rather than offering controls that do nothing:
 - **`→` catches up**: it puts the stream back at its live edge, at once,
   and un-pauses it if it was paused. It is a seek, not a reopening, so
   nothing of the stream's opening is sat through again;
-- the ⚙ menu lists the **qualities** the stream offers, under **Auto** (the
+- **⚙ → Quality** lists the qualities the stream offers, under **Auto** (the
   best there is, and the way back from a choice). Choosing one rebuilds the
   pipeline, as choosing an audio track does — another quality can be
   another codec — and the choice is that stream's: the next address opened
@@ -107,9 +107,9 @@ so rather than offering controls that do nothing:
 - a stream whose sound comes in several languages — a YouTube video with
   dubbed tracks — plays as it was made when you understand that language,
   else dubbed in the first of yours it offers, else as it was made. Yours
-  are the ones set under **☰ → Languages I Understand…** (`fr, en`, best
-  first), or `--audio-lang` for one run (until you set some in it); without
-  either, the system's (`LANGUAGE` then `LANG`). The ⚙ menu lists its **languages** and
+  are the ones set under **⚙ → Audio → Languages I Understand…** (`fr, en`,
+  best first; it is under ⚙ → Subtitles too, for a video in one language), or `--audio-lang` for one run (until you set some in it); without
+  either, the system's (`LANGUAGE` then `LANG`). **⚙ → Audio** lists its languages and
   `a` goes round them; a choice is that stream's, and stays across a
   quality change;
 - a stream that **runs dry** — YouTube serves each request at a fraction of
@@ -160,11 +160,17 @@ open):
 - **centre** — back 10 s, play / pause, forward 10 s.
 - **bottom** — the title, then previous / next file (once the queue holds
   more than one), repeat (off / all / one), volume (a popover
-  with mute and level) and ⚙ (playback speed, audio language, subtitles and
-  their size, audio output); a full-width seek bar; elapsed time on the left
-  and the length on the right — click it for the time remaining.
-- **☰** — open, queue, snapshot, show in files, accounts, the languages you
-  understand, statistics, keyboard shortcuts, about, quit.
+  with mute and level), the subtitles, where there are any (off, and on again
+  to the same ones), and ⚙ (see below); a full-width seek bar; elapsed time on
+  the left and the length on the right — click it for the time remaining.
+- **⚙** — a short list of what there is a choice of, each row saying what is
+  in force and opening a page of its own: speed, quality, audio, subtitles
+  and their size, audio output. A long page opens on what you are likely to
+  want — the original and the languages you understand, a sound card without
+  its dozen speaker layouts, and always what is in force — with the rest
+  behind **More**.
+- **☰** — open, queue, snapshot, show in files, accounts, statistics, keyboard
+  shortcuts, about, quit.
 
 Every button names itself, and its key, on hover. A click on the picture
 pauses once it is clear it was not half of a double-click — so the pause
@@ -263,6 +269,7 @@ this far — the player will not open it at all.
 | `s` | playback speed |
 | `Shift+F10` | playback options (⚙) |
 | `↑` `↓` `Home` `End`, `Enter` | in an open ⚙ or ☰ menu: move through its entries, choose one |
+| `→` `←` | in the ⚙ menu: open the page behind an entry, go back (as `Esc` does) |
 | `?`, `F1` | keyboard shortcuts |
 | `i` | diagnostics |
 | `p` | playlist |
@@ -425,8 +432,9 @@ chat.
 
 ### Subtitles
 
-A video's subtitles are in the ⚙ menu, and `j` goes round them: the ones in
-the languages you understand (☰) first, the one YouTube made
+A video's subtitles are under ⚙ → Subtitles, the button on the bar turns them
+on and off, and `j` goes round them: the ones in the languages you understand
+first, the one YouTube made
 from the sound marked "auto-generated". None is on until you choose it. The
 one chosen is downloaded then, and stays on across a quality or language
 change; the next video starts without. A broadcast's are not offered, nor are

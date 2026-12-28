@@ -14,14 +14,21 @@ commit messages and the Forgejo releases.
 
 - **Player**: a YouTube video's subtitles, uploaded or auto-generated, are in
   the ⚙ menu and on `j`, the languages you understand first (#930).
+- **Player**: a subtitles button on the bar, where there are any: off, and on
+  again to the same ones (#933).
 
 ### Changed
 
 - **Player**: a dubbed YouTube video plays its original sound when you
   understand the language it was made in, whichever of yours that is; it used
   to play the first of yours it was dubbed in. Say which you understand under
-  ☰ → Languages I Understand… (remembered), or with `--audio-lang` for one
-  run (#929).
+  ⚙ → Audio → Languages I Understand… (remembered), or with `--audio-lang`
+  for one run (#929).
+- **Player**: the ⚙ menu is a short list with a page behind each entry, in
+  place of one long scrolling list. A page of many languages opens on the
+  original and the ones you understand, and the audio outputs without each
+  card's speaker layouts; the rest is a row away. → and ← go in and out of a
+  page (#933).
 
 ## [0.18.0] — 2026-12-27
 

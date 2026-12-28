@@ -120,8 +120,8 @@ pub(super) struct Args {
     /// YouTube video with dubbed tracks — the languages you understand,
     /// best first: `fr`, or `pt-BR,en`. A video made in one of them plays
     /// as it was made; another plays dubbed in the first of them it
-    /// offers, else as it was made. Default: the ones set under ☰ →
-    /// Languages I Understand, else the system's (`LANGUAGE`, then
+    /// offers, else as it was made. Default: the ones set under ⚙ →
+    /// Audio → Languages I Understand, else the system's (`LANGUAGE`, then
     /// `LC_ALL`, `LC_MESSAGES`, `LANG`).
     #[arg(
         long,

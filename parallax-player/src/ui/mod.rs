@@ -15,6 +15,7 @@ mod chrome;
 pub mod icons;
 mod keys;
 mod menus;
+mod options;
 pub(crate) mod panels;
 pub mod style;
 mod welcome;
@@ -34,8 +35,9 @@ pub const LOCATION_INPUT: iced::widget::Id = iced::widget::Id::new("open-locatio
 pub const LANGUAGES_INPUT: iced::widget::Id = iced::widget::Id::new("languages");
 
 pub use chrome::TOP_STRIP;
+pub use menus::actions as menu_actions;
 pub use menus::speed_label;
-pub use menus::{OPTIONS_LIST, actions as menu_actions};
+pub use options::OPTIONS_LIST;
 pub use welcome::welcome;
 
 /// One hour, in nanoseconds: where a clock grows an hours field.
