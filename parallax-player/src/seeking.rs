@@ -66,6 +66,10 @@ impl Player {
         };
         let start = chapter.start.nanos();
         let label = crate::chapters::label(chapters, index);
+        // It answers the resume prompt, as every seek does — here and not
+        // with the others in `handle`, where a press that finds no chapter
+        // would withdraw it too.
+        self.resume_offer = None;
         self.aim(start);
         self.seek.accurate = true;
         self.flash(label);

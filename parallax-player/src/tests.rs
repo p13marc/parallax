@@ -2722,6 +2722,33 @@ async fn a_file_that_opens_after_all_is_not_marked_as_failed() {
     assert!(!player.playlist.entries()[0].failed);
 }
 
+/// A language picked while the resume prompt is up (#938) is not an answer to
+/// it: the film comes back asking the same question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_asks_again_whether_to_resume() {
+    let state = tempfile::tempdir().unwrap();
+    recent::keep_state_in(state.path());
+    let mut player = playing_file();
+    let film = player.playlist.entries()[0].location.clone();
+    let probed = || engine::probe(film.path().unwrap()).map_err(|e| format!("{e:#}"));
+    let _ = player.update(Message::PlayIndex(0));
+    recent::set_position(&film, Some(754_321));
+    player.recent = recent::load();
+    answer(&mut player, probed());
+    assert_eq!(player.resume_offer, Some(754_321_000_000));
+
+    let _ = player.update(Message::SelectTrack(engine::TrackKind::Audio, 2));
+    answer(&mut player, probed());
+    assert_eq!(player.resume_offer, Some(754_321_000_000));
+    assert!(player.paused, "held while the viewer decides");
+    assert_eq!(player.resume_at, None);
+    assert_eq!(
+        recent::position_of(&recent::load(), &film),
+        Some(754_321),
+        "and nothing forgot it"
+    );
+}
+
 /// #327: a file's chapters are probed, mark the seek bar, and PgUp/PgDn
 /// step through them to the frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2805,9 +2832,23 @@ async fn chapters_are_probed_and_stepped_through() {
     let _ = player.update(Message::ToChapter(3));
     assert_eq!(player.seek.target(), Some(1_400_000_000), "there is none");
 
+    // Going to one answers the resume prompt, like any other seek (#938); a
+    // press with nowhere to go leaves it up.
+    let offer = Some(45_000_000_000);
+    player.resume_offer = offer;
+    let _ = player.update(Message::ToChapter(3));
+    assert_eq!(player.resume_offer, offer);
+    let _ = player.update(Message::ToChapter(0));
+    assert_eq!(player.resume_offer, None);
+    player.resume_offer = offer;
+    let _ = player.update(Message::Chapter(true));
+    assert_eq!(player.resume_offer, None);
+
     // A file with none says so and aims nowhere.
     let mut plain = playing_file();
+    plain.resume_offer = offer;
     let _ = plain.update(Message::Chapter(true));
+    assert_eq!(plain.resume_offer, offer);
     assert_eq!(plain.seek.target(), None);
     assert_eq!(plain.osd.as_ref().unwrap().0, "No chapters");
     let root = ui::menu_actions(&plain, Menu::Options(Page::Root));

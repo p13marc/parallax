@@ -705,6 +705,12 @@ impl Player {
         {
             entry.audio = Some(name);
         }
+        // Nor is it an answer to the resume prompt: held at zero until there
+        // is one, the film would come back paused there, and forget the
+        // place on offer.
+        if self.resume_offer.is_some() {
+            return self.open(index);
+        }
         self.play(index)
     }
 
