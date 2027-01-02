@@ -18,6 +18,9 @@ commit messages and the Forgejo releases.
   `..Default::default()` (#797).
 - `VideoConvert::converts(input, output)` (`parallax-pipeline-media`) says
   whether there is code to convert one pixel format to another (#943).
+- `TsDemux::with_index` starts a demuxer with the `TsByteIndex` another one
+  built from the same bytes, so that it can place a seek before it has been
+  fed. `TsByteIndex::anchors` shows the times and offsets in it (#947).
 
 ### Changed
 
@@ -43,6 +46,33 @@ commit messages and the Forgejo releases.
   to mix (#812).
 - **Breaking:** `VideoConvert::new` refuses a pair of pixel formats it has no
   code for, such as RGB24 to YUYV. It was built, and `convert` failed (#943).
+- **Breaking:** a seek no longer calls an element's `flush()`, and nothing in
+  the compiler says so. An element of yours that buffers data and overrides
+  only `flush` gives up what it held from before the seek after it. Drop it in
+  `handle_downstream_event` on `Event::FlushStart`, together with any "already
+  drained" latch; `flush()` is for the end of the stream alone. This holds for
+  `Transform`, `AsyncTransform` and `Demuxer`. The executor used to call
+  `flush()` at every flushing seek and throw the answer away, so a seek first
+  finished the work it was about to discard (#832).
+- **Breaking:** `VideoEncoder::reset` has no default. It must drop every frame
+  and packet the encoder holds and leave it taking frames again; an encoder
+  that holds nothing has an empty body (#832).
+- `AudioResampleElement` and `AudioConform` have no `flush` of their own: it
+  only reset the resampler, which `Event::FlushStart` does now (#832).
+- **Breaking:** every sink of a graph with a seekable source stays until the
+  last one has reached its end, not only the sinks of raw video: a sound,
+  subtitle or encoded-stream sink can be given a flush and more buffers after
+  `Event::Eos`. Its `finish()`, which closes a file or sends a WebSocket's
+  Close, now comes when the last sink has ended and not at its own end, and a
+  branch that never ends holds it until `stop()`. A sink behind a muxer still
+  ends with it. A sink that lets something go at its own end does it at
+  `Event::Eos` (#953).
+- **Breaking:** the plugin ABI is 25 (`PARALLAX_ABI_VERSION`). `SyncBase`
+  gained two fields, and a plugin reads the `Arc<SyncBase>` that `set_clock`
+  hands it. Rebuild your plugins (#956).
+- **Breaking:** `MkvDemux::video_only()` is `drop_audio()`, the name
+  `Mp4DemuxSource` uses, and it keeps a subtitle track that was chosen
+  (#945).
 
 ### Fixed
 
@@ -67,6 +97,48 @@ commit messages and the Forgejo releases.
   RUSTSEC-2026-0752: a local program could make the player's D-Bus service use
   up memory, lose its connection or stop answering. An application that uses
   `screen-capture` gets the fix with `cargo update -p zbus`.
+- A seek while an MP4 is being written with `Mp4MuxTransform` no longer costs
+  the file. The seek finished it and threw it away, and the end of the stream
+  gave nothing. The file now holds what follows the last seek. Once it has
+  gone out at the end of the stream, a seek back makes no second file: the
+  frames that follow are dropped with a warning (#832).
+- `HwDecoderElement` resets its decoder at a seek, and after a seek back from
+  the end of the stream the next end is drained too (#832).
+- `V4l2M2mH264Encoder::reset` drops the frames the driver still holds (#832).
+- `HwDecoderElement` gives every frame its decoder still holds at the end of
+  the stream. It gave the first and lost the others (#832).
+- `VpxDecoder` describes each picture by the packet it came from. A packet
+  that shows nothing (a VP8 alt-ref) left its own description behind, so every
+  later picture carried the time of an earlier packet, after a seek too
+  (#832).
+- A seek back while the pictures still play, after the sound or the subtitles
+  have ended, has its sound and subtitles again: their sink had left the run
+  at its own end (#953).
+- `PipeWireSink` lets its clock go at the end of its stream, as `AlsaSink`
+  does, and `AlsaSink` starts a device that a short clip left unstarted
+  there. Both waited for `finish()` (#953).
+- A seek while playing lands as soon as the source has answered it. A video
+  sink could hold an old picture, and then the next ones, until their own time
+  first, for up to a second each, with the flush queued behind them. A refused
+  seek still costs no more than the picture in hand (#956).
+- `MkvDemux::with_subtitle_track` after the audio was dropped brought the
+  default soundtrack back, on a pad nobody had linked. The player, with no
+  sound to play and a subtitle track on, counted every audio packet of a
+  Matroska file as dropped (#945).
+- **Player**: a Windows-1252 (Latin-1) `.srt` file that holds `é`, a
+  non-breaking space and `»` in a row keeps its accents. Those three bytes are
+  also one valid UTF-8 character, and a single one made the whole file be read
+  as damaged UTF-8. Now a file is read as UTF-8 when it has more whole
+  multi-byte sequences than broken ones (#957).
+- **Player**: a subtitle file dropped, or a track or sound output changed,
+  while the film is still being reopened after the change before it no longer
+  sends the film back to its beginning. While the film is first opening, it no
+  longer does away with the offer to resume (#947).
+- **Player**: a `.ts` file resumes where it was left, and comes back to its
+  place after a change of track. The seek is sent as soon as the film opens,
+  and was often refused because nothing of the file had been read yet (#947).
+- `FileSrc` answers a seek that comes before its first read by opening the
+  file. It was an error (#947).
 
 ## [0.19.0] — 2026-12-28
 
