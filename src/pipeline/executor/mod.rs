@@ -1180,7 +1180,9 @@ impl PipelineHandle {
     /// A task inside a synchronous `produce`/`consume` is cancelled when
     /// that call returns. Elements scheduled on RT threads are dropped when
     /// their thread is joined, which this does before it waits on the
-    /// tasks; an RT-scheduled sink finishes the cycle it is in.
+    /// tasks; an RT-scheduled sink finishes the cycle it is in, and a
+    /// thread already at the end of its stream finishes the element call it
+    /// is in, and flushes and delivers nothing more.
     pub async fn abort_and_wait(self) {
         for task in self.cut() {
             // Cancelled, or finished before it could be: either way its

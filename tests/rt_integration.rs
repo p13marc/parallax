@@ -14,7 +14,7 @@ use parallax::error::Result;
 use parallax::pipeline::rt_scheduler::{ActivationRecord, RtConfig, RtScheduler, SchedulingMode};
 use parallax::pipeline::{Executor, ExecutorConfig, Pipeline};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // ============================================================================
 // Tracking allocator for allocation-free verification
@@ -1926,7 +1926,6 @@ fn test_an_abort_seen_between_its_flags_and_the_thread_stop_is_an_abort() {
     use parallax::pipeline::{DriverConfig, EndReason, ManualDriver, RtReport};
     use std::collections::HashMap;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
 
     let seen = Arc::new(AtomicU64::new(0));
     let said = Arc::new(Mutex::new(Vec::new()));
@@ -2002,6 +2001,187 @@ fn test_an_abort_seen_between_its_flags_and_the_thread_stop_is_an_abort() {
     let said = said.lock().unwrap();
     assert_eq!(said.len(), 1, "one goodbye: {said:?}");
     assert!(matches!(said[0], EndReason::Aborted), "{said:?}");
+}
+
+/// Keeps what it is given, then gives up `gives` buffers when the stream
+/// ends, once `open` is raised. On the RT thread.
+struct RtHoarder {
+    first: Option<Buffer>,
+    gives: usize,
+    flushing: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,
+}
+impl Transform for RtHoarder {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        self.first.get_or_insert(buffer);
+        Ok(Output::None)
+    }
+    fn flush(&mut self) -> Result<Output> {
+        self.flushing.store(true, Ordering::Release);
+        while !self.open.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let buffer = self.first.take().expect("the stream had a buffer");
+        Ok(Output::from(vec![buffer; self.gives]))
+    }
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::rt_safe()
+    }
+}
+
+/// Passes buffers on, counting them, and says when it is flushed.
+struct RtTail {
+    seen: Arc<AtomicU64>,
+    flushed: Arc<AtomicBool>,
+}
+impl Transform for RtTail {
+    fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        self.seen.fetch_add(1, Ordering::Release);
+        Ok(Output::from(buffer))
+    }
+    fn flush(&mut self) -> Result<Output> {
+        self.flushed.store(true, Ordering::Release);
+        Ok(Output::None)
+    }
+    fn execution_hints(&self) -> ExecutionHints {
+        ExecutionHints::rt_safe()
+    }
+}
+
+/// Takes one buffer and waits for ever in it, in a task. Says when it has
+/// been dropped, which an abort does after it has raised the cut.
+struct StuckSink {
+    taken: Arc<AtomicU64>,
+    dropped: Arc<AtomicBool>,
+}
+impl parallax::element::AsyncSink for StuckSink {
+    async fn consume(&mut self, _ctx: &parallax::element::ConsumeContext<'_>) -> Result<()> {
+        self.taken.fetch_add(1, Ordering::Release);
+        std::future::pending().await
+    }
+}
+impl Drop for StuckSink {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+async fn until(flag: impl Fn() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !flag() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
+/// #795: an abort that lands while the RT thread is at the end of its
+/// stream ends it there. The thread looked at the cut only before it fed a
+/// sink of its own, so one that fed tasks went on delivering and flushing,
+/// and waited out `end_of_stream_drain` for room in a bridge whose reader
+/// the abort had cancelled, with `abort_and_wait()` waiting on the thread.
+///
+/// The drain is far above the bound asserted, so a slow machine does not
+/// fail this and a thread that waits it out does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abort_inside_the_end_of_the_stream_does_not_wait_out_the_drain() {
+    use std::time::{Duration, Instant};
+
+    const DRAIN: Duration = Duration::from_secs(20);
+    const BOUND: Duration = Duration::from_secs(8);
+
+    /// Where the abort finds the thread: inside an element's flush, or
+    /// waiting for room in the bridge with what the flush gave up.
+    async fn run(inside_the_flush: bool) -> (Duration, u64, u64, bool) {
+        let flushing = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(AtomicBool::new(!inside_the_flush));
+        let seen = Arc::new(AtomicU64::new(0));
+        let flushed = Arc::new(AtomicBool::new(false));
+        let taken = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source("src", NullSource::new(1));
+        let hoarder = pipeline.add_transform(
+            "hoarder",
+            RtHoarder {
+                first: None,
+                gives: 8,
+                flushing: flushing.clone(),
+                open: open.clone(),
+            },
+        );
+        let tail = pipeline.add_transform(
+            "tail",
+            RtTail {
+                seen: seen.clone(),
+                flushed: flushed.clone(),
+            },
+        );
+        let sink = pipeline.add_async_sink(
+            "sink",
+            StuckSink {
+                taken: taken.clone(),
+                dropped: dropped.clone(),
+            },
+        );
+        pipeline.link(src, hoarder).unwrap();
+        pipeline.link(hoarder, tail).unwrap();
+        pipeline.link(tail, sink).unwrap();
+
+        let mut config = ExecutorConfig::hybrid();
+        config.rt.bridge_capacity = 2;
+        config.rt.end_of_stream_drain = DRAIN;
+        let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+
+        if inside_the_flush {
+            until(|| flushing.load(Ordering::Acquire), "the flush").await;
+        } else {
+            // One buffer in the sink and two in the bridge: the fourth is
+            // the one the thread has to wait with.
+            until(
+                || taken.load(Ordering::Acquire) == 1 && seen.load(Ordering::Acquire) == 4,
+                "the bridge to fill",
+            )
+            .await;
+        }
+
+        // The abort joins the thread, which blocks the task it is called
+        // from, so the flush is let go from a thread of its own, once the
+        // cut is up: the sink is dropped after that.
+        let opener = std::thread::spawn({
+            let (open, dropped) = (open.clone(), dropped.clone());
+            move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !dropped.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                open.store(true, Ordering::Release);
+                dropped.load(Ordering::Acquire)
+            }
+        });
+        let start = Instant::now();
+        handle.abort_and_wait().await;
+        let took = start.elapsed();
+        assert!(opener.join().unwrap(), "the abort cancelled the sink");
+        (
+            took,
+            seen.load(Ordering::Acquire),
+            taken.load(Ordering::Acquire),
+            flushed.load(Ordering::Acquire),
+        )
+    }
+
+    let (took, seen, taken, flushed) = run(true).await;
+    assert!(took < BOUND, "the abort waited {took:?} inside a flush");
+    assert_eq!(seen, 0, "what the flush gave up was not handed on");
+    assert_eq!(taken, 0, "and nothing reached the sink");
+    assert!(!flushed, "the element after it was not flushed");
+
+    let (took, seen, taken, flushed) = run(false).await;
+    assert!(took < BOUND, "the abort waited {took:?} on a full bridge");
+    assert_eq!(seen, 4, "nothing was handed on after the abort");
+    assert_eq!(taken, 1, "and nothing more reached the sink");
+    assert!(!flushed, "the element after it was not flushed");
 }
 
 /// The CPU time a thread of this process has used, in clock ticks (USER_HZ,

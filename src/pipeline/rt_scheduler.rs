@@ -880,14 +880,13 @@ struct RtNodes {
     /// The thread was told to stop (`DataThreadHandle::signal_stop`): from
     /// then on a pause no longer holds the end of the stream's wait open.
     told_to_stop: Arc<std::sync::atomic::AtomicBool>,
-    /// The run was aborted (`RtReport::cut`). Looked at by the end of the
-    /// stream before it feeds a sink here: an abort un-pauses, and what was
-    /// held for the resume must not be delivered after it.
+    /// The run was aborted (`RtReport::cut`). The end of the stream looks at
+    /// it between any two steps (`cut_short`).
     cut: Arc<std::sync::atomic::AtomicBool>,
-    /// The end of the stream was given up before a sink here was fed — the
-    /// run was aborted, or the thread told to stop while still paused:
-    /// nothing more is delivered or flushed, and the sinks hear the run's
-    /// own outcome.
+    /// The end of the stream was given up part way — the run was aborted,
+    /// or the thread told to stop while a sink here was still held by a
+    /// pause: nothing more is delivered or flushed, and the sinks hear the
+    /// run's own outcome.
     abandoned: bool,
 }
 
@@ -990,6 +989,19 @@ impl RtNodes {
         }
     }
 
+    /// Whether the end of the stream has been given up, looking at the cut
+    /// first (#795). Asked before every step of it, because an abort can
+    /// land while the thread is in any of them: the reader of an output
+    /// bridge is cancelled by then, and waiting for it to make room would
+    /// hold up the caller of `abort()`, which joins this thread. Only a
+    /// flush already running is waited for. A clean `stop()` raises no cut.
+    fn cut_short(&mut self) -> bool {
+        if self.cut.load(std::sync::atomic::Ordering::Acquire) {
+            self.abandoned = true;
+        }
+        self.abandoned
+    }
+
     /// Whether a sink here may be fed at the end of the stream (#722). Not
     /// while the pipeline is paused: what is left for it waits for the
     /// resume, as what is left in a held sink's bridge does, and an end with
@@ -1005,22 +1017,17 @@ impl RtNodes {
     /// lands while the thread is elsewhere in the end of the stream (inside
     /// a flush, or waiting on a bridge) is first seen here as a resume.
     fn may_feed_sink(&mut self) -> bool {
-        use std::sync::atomic::Ordering;
         loop {
-            if self.abandoned {
-                return false;
-            }
             self.read_gate();
             // Read after the gate: an abort raises the cut before it
             // resumes, so a resume seen with the cut up is an abort's.
-            if self.cut.load(Ordering::Acquire) {
-                self.abandoned = true;
+            if self.cut_short() {
                 return false;
             }
             if !self.paused {
                 return true;
             }
-            if self.told_to_stop.load(Ordering::Acquire) {
+            if self.told_to_stop.load(std::sync::atomic::Ordering::Acquire) {
                 self.abandoned = true;
                 return false;
             }
@@ -1329,7 +1336,7 @@ impl RtNodes {
     /// goes: across each of its bridges, waiting for room, and straight
     /// through each of its RT readers.
     fn emit(&mut self, node: NodeId, buffer: crate::buffer::Buffer) {
-        if self.abandoned {
+        if self.cut_short() {
             return;
         }
         // Cloned out: feeding a reader needs `self`. The end of the stream
@@ -1367,6 +1374,11 @@ impl RtNodes {
         // costs it once.
         let mut deadline = std::time::Instant::now() + self.end_of_stream_drain;
         loop {
+            // The buffer goes with the run: the bridge is not dead, and
+            // nothing was lost that an abort does not throw away.
+            if self.cut_short() {
+                return;
+            }
             match bridge.try_push(buffer) {
                 Ok(()) => return,
                 Err(back) => {
@@ -1396,7 +1408,7 @@ impl RtNodes {
     /// everything it makes of it. A sink is fed only once the pipeline is
     /// not paused (#722, `may_feed_sink`).
     fn feed(&mut self, node: NodeId, input: crate::buffer::Buffer) {
-        if self.abandoned || (self.sinks.contains(&node) && !self.may_feed_sink()) {
+        if self.cut_short() || (self.sinks.contains(&node) && !self.may_feed_sink()) {
             return;
         }
         match self.run(node, Some(input)) {
@@ -1416,13 +1428,13 @@ impl RtNodes {
 
     /// The end of the stream: everything in flight is delivered, then every
     /// element is flushed, upstream first, and what it gives up is delivered
-    /// too — unless an abort, or a stop while a sink holds for a pause, has
-    /// it abandoned before a sink here is fed (`may_feed_sink`).
+    /// too — unless an abort (`cut_short`), or a stop while a sink holds for
+    /// a pause (`may_feed_sink`), has the rest of it abandoned.
     fn finish(&mut self, order: &[NodeId]) {
         // What is in flight, the node nearest the end first: what it holds
         // is older than anything upstream of it will send through it.
         for &node in order.iter().rev() {
-            if self.abandoned {
+            if self.cut_short() {
                 break;
             }
             if let Some(buffer) = self.held.remove(&node) {
@@ -1436,7 +1448,7 @@ impl RtNodes {
         // Then what the elements were keeping for the end. Upstream first:
         // a node is flushed after it has seen everything upstream gave up.
         for &node in order {
-            if self.abandoned {
+            if self.cut_short() {
                 break;
             }
             let Some(element) = self.elements.get_mut(&node) else {
@@ -1670,8 +1682,9 @@ pub fn spawn_data_thread(
                         name
                     );
                     nodes.finish(&processing_order);
-                    // Unless it was abandoned (`may_feed_sink`): then the
-                    // sinks hear the run's outcome, not `Eos`.
+                    // Unless it was abandoned (`cut_short`,
+                    // `may_feed_sink`): then the sinks hear the run's
+                    // outcome, not `Eos`.
                     ended = !nodes.abandoned;
                     break;
                 }
