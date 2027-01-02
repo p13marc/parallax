@@ -98,7 +98,7 @@ fn a_picture_is_described_by_its_own_packet() {
     let packets = || {
         let mut demux = MkvDemux::new(Cursor::new(VP8_VORBIS_WEBM.to_vec()))
             .unwrap()
-            .video_only();
+            .drop_audio();
         let mut packets = Vec::new();
         while let DemuxerProduce::Routed(routed) = demux.produce().unwrap() {
             packets.extend(routed.into_iter().map(|(_, packet)| packet));
