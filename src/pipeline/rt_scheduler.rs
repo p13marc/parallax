@@ -1723,8 +1723,9 @@ pub fn spawn_data_thread(
                     nodes.finish(&processing_order);
                     // Unless it was abandoned (`cut_short`,
                     // `may_feed_sink`): then the sinks hear the run's
-                    // outcome, not `Eos`.
-                    ended = !nodes.abandoned;
+                    // outcome, not `Eos`. Asked once more: an abort inside
+                    // the last flush has no step after it to be seen at.
+                    ended = !nodes.cut_short();
                     break;
                 }
 
@@ -1811,8 +1812,15 @@ pub fn spawn_data_thread(
                     crate::pipeline::EndReason::Error(error)
                 }
                 None => {
-                    for bridge in nodes.output_bridges.values().flatten() {
-                        bridge.signal_eos();
+                    // Under a cut the readers are cancelled, not told of an
+                    // end: one still inside its element would take it for
+                    // the whole stream, and a muxer there would complete a
+                    // file that is not (#795). The thread stops only after
+                    // the cut is up, so it is seen here.
+                    if !report.cut.load(std::sync::atomic::Ordering::Acquire) {
+                        for bridge in nodes.output_bridges.values().flatten() {
+                            bridge.signal_eos();
+                        }
                     }
                     // An element that asked to quit winds the run down, as
                     // it does from a task (#191): the sources in tasks that

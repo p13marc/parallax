@@ -2184,6 +2184,201 @@ async fn an_abort_inside_the_end_of_the_stream_does_not_wait_out_the_drain() {
     assert!(!flushed, "the element after it was not flushed");
 }
 
+/// #795: an abort inside the very last flush, one that gives up nothing, is
+/// an abort too. No step is left after it to see the cut, so the sinks on
+/// the thread heard `Eos` for a run that was `Aborted`.
+///
+/// The thread is driven by hand for the order of its nodes: the flush that
+/// the abort lands in has to be the last.
+#[test]
+fn an_abort_inside_the_last_flush_is_no_end_of_the_stream() {
+    use parallax::pipeline::rt_bridge::{BridgeConfig, shared_bridge};
+    use parallax::pipeline::rt_scheduler::spawn_data_thread;
+    use parallax::pipeline::{DriverConfig, EndReason, ManualDriver, RtReport};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Is aborted while it is being flushed.
+    struct CutInFlush(Arc<AtomicBool>);
+    impl Transform for CutInFlush {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(buffer))
+        }
+        fn flush(&mut self) -> Result<Output> {
+            self.0.store(true, Ordering::Release);
+            Ok(Output::None)
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    let cut = Arc::new(AtomicBool::new(false));
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    let sink = pipeline.add_sink("sink", RtSink(Arc::new(AtomicU64::new(0)), said.clone()));
+    let last = pipeline.add_transform("last", CutInFlush(cut.clone()));
+    let mut elements = HashMap::new();
+    let mut activations = HashMap::new();
+    let mut inputs = HashMap::new();
+    for id in [sink, last] {
+        let element = pipeline.get_node_mut(id).unwrap().take_element().unwrap();
+        elements.insert(id, element);
+        activations.insert(id, Arc::new(ActivationRecord::new().unwrap()));
+        let bridge = shared_bridge(BridgeConfig::default()).unwrap();
+        bridge.signal_eos();
+        inputs.insert(id, vec![bridge]);
+    }
+    let output = shared_bridge(BridgeConfig::default()).unwrap();
+
+    let mut report = RtReport::detached();
+    report.outcome = Box::new(|| Some(EndReason::Aborted));
+    report.cut = cut.clone();
+    let driver = ManualDriver::new(DriverConfig::default()).unwrap();
+    let handle = spawn_data_thread(
+        "test-abort-last".to_string(),
+        RtConfig::hybrid(),
+        vec![sink, last],
+        activations,
+        elements,
+        inputs,
+        HashMap::from([(last, vec![output.clone()])]),
+        HashMap::new(),
+        driver.eventfd().clone(),
+        report,
+    )
+    .unwrap();
+    driver.trigger().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while said.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    handle.signal_stop();
+    handle.join().unwrap();
+
+    assert!(cut.load(Ordering::Acquire), "the last node was flushed");
+    let said = said.lock().unwrap();
+    assert_eq!(said.len(), 1, "one goodbye: {said:?}");
+    assert!(matches!(said[0], EndReason::Aborted), "{said:?}");
+    assert!(
+        !output.is_eos(),
+        "the reader was told of an end of the stream"
+    );
+}
+
+/// #795: what an abort cuts short on the RT thread is not the end of the
+/// stream for the sink in a task behind it. The thread ended its bridges
+/// however it came to stop, and a sink inside `consume` at the abort found
+/// its bridge empty and over when it came out: it heard `Eos` and
+/// `finish(Eos)`, on which a muxer completes a file that is not complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abort_at_the_end_of_an_rt_thread_is_no_eos_for_the_task_behind_it() {
+    use parallax::element::{ConsumeContext, Sink};
+    use parallax::pipeline::EndReason;
+    use std::sync::Mutex;
+
+    /// Passes buffers on. Its flush waits for the abort, and its drop says
+    /// that the thread is over.
+    struct AbortedInFlush {
+        flushing: Arc<AtomicBool>,
+        cut: Arc<AtomicBool>,
+        gone: Arc<AtomicBool>,
+    }
+    impl Transform for AbortedInFlush {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            Ok(Output::from(buffer))
+        }
+        fn flush(&mut self) -> Result<Output> {
+            self.flushing.store(true, Ordering::Release);
+            wait_for(&self.cut);
+            Ok(Output::None)
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+    impl Drop for AbortedInFlush {
+        fn drop(&mut self) {
+            self.gone.store(true, Ordering::Release);
+        }
+    }
+
+    /// Stays in `consume` until the RT thread is over.
+    struct BusySink {
+        busy: Arc<AtomicBool>,
+        thread_gone: Arc<AtomicBool>,
+        said: Arc<Mutex<Vec<EndReason>>>,
+    }
+    impl Sink for BusySink {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            self.busy.store(true, Ordering::Release);
+            // The worker's other tasks, the source's among them, go on.
+            tokio::task::block_in_place(|| wait_for(&self.thread_gone));
+            Ok(())
+        }
+        fn finish(&mut self, reason: EndReason) -> Result<()> {
+            self.said.lock().unwrap().push(reason);
+            Ok(())
+        }
+    }
+
+    /// Bounded, so that a failure is an assertion and not a hang.
+    fn wait_for(flag: &AtomicBool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    let flushing = Arc::new(AtomicBool::new(false));
+    let cut = Arc::new(AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
+    let busy = Arc::new(AtomicBool::new(false));
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", NullSource::new(1));
+    let pass = pipeline.add_transform(
+        "pass",
+        AbortedInFlush {
+            flushing: flushing.clone(),
+            cut: cut.clone(),
+            gone: gone.clone(),
+        },
+    );
+    let sink = pipeline.add_sink(
+        "sink",
+        BusySink {
+            busy: busy.clone(),
+            thread_gone: gone.clone(),
+            said: said.clone(),
+        },
+    );
+    // Only for its drop, which says that the cut is up.
+    let marker = pipeline.add_async_sink(
+        "marker",
+        StuckSink {
+            taken: Arc::new(AtomicU64::new(0)),
+            dropped: cut.clone(),
+        },
+    );
+    pipeline.link(src, pass).unwrap();
+    pipeline.link(pass, sink).unwrap();
+    pipeline.link(src, marker).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+    until(
+        || flushing.load(Ordering::Acquire) && busy.load(Ordering::Acquire),
+        "the flush, with the sink at work",
+    )
+    .await;
+    handle.abort_and_wait().await;
+
+    assert!(cut.load(Ordering::Acquire) && gone.load(Ordering::Acquire));
+    let said = said.lock().unwrap();
+    assert!(said.is_empty(), "a cut sink has no goodbye: {said:?}");
+}
+
 /// #796: a sink on the RT thread hears the end of the stream as an event
 /// before its goodbye, as a sink in a task does. The thread called `finish`
 /// alone, so a sink that acts on `Event::Eos` or `Event::Error`, to let go
