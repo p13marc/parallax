@@ -29,7 +29,6 @@ use crate::error::{Error, Result};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 
-use std::collections::VecDeque;
 use std::ffi::CStr;
 use vpx_sys as ffi;
 
@@ -50,10 +49,6 @@ impl std::fmt::Display for VpxCodec {
         }
     }
 }
-
-/// Bound on the timing queue; mirrors `H264Decoder`'s reasoning — a stream
-/// that never produces a picture must not grow it without bound.
-const MAX_PENDING_METADATA: usize = 64;
 
 /// VP8/VP9 software decoder (libvpx), usable directly as a [`Transform`].
 ///
@@ -82,8 +77,6 @@ pub struct VpxDecoder {
     /// VP9 stream that moves between 8 and 10 bits at the same size)
     /// rebuilds it.
     last_shape: Option<((u32, u32), crate::format::PixelFormat)>,
-    /// Input timings awaiting their decoded frame (FIFO — no reordering).
-    pending: VecDeque<Metadata>,
     frames_out: u64,
     frame_count: u64,
     bytes_decoded: u64,
@@ -145,7 +138,6 @@ impl VpxDecoder {
             frame_buffers_installed: false,
             warned_external_fallback: false,
             last_shape: None,
-            pending: VecDeque::new(),
             frames_out: 0,
             frame_count: 0,
             bytes_decoded: 0,
@@ -523,11 +515,6 @@ impl Transform for VpxDecoder {
     // exhaustion the *output copy* fails after libvpx already consumed the
     // data, and the executor sheds that single frame.
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
-        if self.pending.len() >= MAX_PENDING_METADATA {
-            self.pending.pop_front();
-        }
-        self.pending.push_back(buffer.metadata().clone());
-
         self.install_frame_buffers();
 
         let data = buffer.as_bytes();
@@ -569,7 +556,10 @@ impl Transform for VpxDecoder {
             if img.is_null() {
                 break;
             }
-            let source = self.pending.pop_front().unwrap_or_default();
+            // A frame comes out of the call that took its packet, so this
+            // packet describes it. One that shows nothing (a VP8 alt-ref)
+            // describes none.
+            let source = buffer.metadata().clone();
             // SAFETY: img points at an image valid until the next decode call
             // on this context (or, with caller-supplied buffers, until libvpx
             // releases the frame buffer — which it cannot do before then).

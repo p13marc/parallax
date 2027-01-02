@@ -88,6 +88,55 @@ fn wrong_codec_errors() {
     assert!(saw_error, "VP8 decoder rejects a VP9 stream");
 }
 
+/// A packet may show nothing: VP8 sends its alt-ref pictures as packets of
+/// their own. The next picture is described by its own packet and not by that
+/// one, whether it follows at once or after a seek (#832).
+#[test]
+fn a_picture_is_described_by_its_own_packet() {
+    use parallax::event::Event;
+
+    let packets = || {
+        let mut demux = MkvDemux::new(Cursor::new(VP8_VORBIS_WEBM.to_vec()))
+            .unwrap()
+            .video_only();
+        let mut packets = Vec::new();
+        while let DemuxerProduce::Routed(routed) = demux.produce().unwrap() {
+            packets.extend(routed.into_iter().map(|(_, packet)| packet));
+        }
+        packets
+    };
+    for seek in [false, true] {
+        let mut dec = VpxDecoder::vp8().unwrap();
+        let mut packets = packets().into_iter();
+        let key = packets.next().unwrap();
+        assert!(!dec.transform(key.clone()).unwrap().is_empty());
+
+        // Bit 4 of a VP8 frame's first byte is `show_frame`.
+        let mut hidden = packets.next().unwrap().as_bytes().to_vec();
+        hidden[0] &= !0x10;
+        let arena = parallax::memory::SharedArena::new(hidden.len(), 1).unwrap();
+        let mut slot = arena.acquire().unwrap();
+        slot.data_mut()[..hidden.len()].copy_from_slice(&hidden);
+        let hidden = parallax::buffer::Buffer::new(
+            parallax::buffer::MemoryHandle::with_len(slot, hidden.len()),
+            parallax::metadata::Metadata::default(),
+        );
+        assert!(dec.transform(hidden).unwrap().is_empty(), "not shown");
+
+        let mut next = if seek {
+            dec.handle_downstream_event(Event::FlushStart);
+            key
+        } else {
+            packets.next().unwrap()
+        };
+        next.metadata_mut().stream_id = 7;
+        let pts = next.metadata().pts;
+        let out = dec.transform(next).unwrap().into_single().unwrap();
+        assert_eq!(out.metadata().stream_id, 7, "seek: {seek}");
+        assert_eq!(out.metadata().pts, pts, "seek: {seek}");
+    }
+}
+
 // ------------------------------------------------------------------- #198
 
 /// Decode every frame of a fixture, optionally with External negotiated.
