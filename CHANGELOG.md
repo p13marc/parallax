@@ -63,6 +63,10 @@ commit messages and the Forgejo releases.
   (P010, RGB24 or I420 into a sink that takes only YUYV) fails `prepare()`,
   not its first frame, and a sink that takes several formats is given one the
   source converts to (#943).
+- The lockfile takes `zbus` 6.12.0, which fixes RUSTSEC-2026-0740 and
+  RUSTSEC-2026-0752: a local program could make the player's D-Bus service use
+  up memory, lose its connection or stop answering. An application that uses
+  `screen-capture` gets the fix with `cargo update -p zbus`.
 
 ## [0.19.0] — 2026-12-28
 
