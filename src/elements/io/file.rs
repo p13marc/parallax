@@ -185,10 +185,6 @@ impl Source for FileSrc {
         &self.name
     }
 
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.chunk_size)
-    }
-
     fn is_seekable(&self) -> bool {
         true
     }

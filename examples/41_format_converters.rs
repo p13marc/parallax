@@ -76,10 +76,6 @@ impl Source for YuyvSource {
         );
         Ok(ProduceResult::Produced(frame_size))
     }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some((self.width * self.height * 2) as usize)
-    }
 }
 
 /// A sink that receives RGBA video frames.
@@ -185,10 +181,6 @@ impl Source for S16AudioSource {
             to_produce, bytes_needed
         );
         Ok(ProduceResult::Produced(bytes_needed))
-    }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(((self.sample_rate / 100) * self.channels * 2) as usize)
     }
 }
 

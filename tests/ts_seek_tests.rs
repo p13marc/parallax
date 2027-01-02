@@ -552,10 +552,6 @@ impl parallax::element::Source for Gated {
         self.inner.name()
     }
 
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        self.inner.preferred_buffer_size()
-    }
-
     fn handle_upstream_event(
         &mut self,
         event: &parallax::event::Event,
@@ -698,10 +694,6 @@ impl parallax::element::Source for Stamped {
 
     fn name(&self) -> &str {
         "stamped"
-    }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        self.inner.preferred_buffer_size()
     }
 }
 
@@ -913,10 +905,6 @@ impl parallax::element::Source for Slow {
 
     fn name(&self) -> &str {
         self.0.name()
-    }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        self.0.preferred_buffer_size()
     }
 
     fn handle_upstream_event(

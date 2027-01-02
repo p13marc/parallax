@@ -758,10 +758,6 @@ impl Source for VideoTestSrc {
     fn name(&self) -> &str {
         &self.name
     }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.frame_size())
-    }
 }
 
 /// Convert HSV to RGB color.
@@ -1307,10 +1303,6 @@ impl crate::element::AsyncSource for AsyncVideoTestSrc {
     fn name(&self) -> &str {
         &self.name
     }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.frame_size())
-    }
 }
 
 #[cfg(test)]
@@ -1716,15 +1708,6 @@ mod tests {
     }
 
     #[test]
-    fn test_videotestsrc_preferred_buffer_size() {
-        let src = VideoTestSrc::new()
-            .with_resolution(100, 100)
-            .with_pixel_format(PixelFormat::Rgb24)
-            .unwrap();
-        assert_eq!(src.preferred_buffer_size(), Some(100 * 100 * 3));
-    }
-
-    #[test]
     fn test_hsv_to_rgb() {
         // Red
         let (r, g, b) = hsv_to_rgb(0.0, 1.0, 1.0);
@@ -1981,16 +1964,6 @@ mod tests {
     fn test_async_videotestsrc_with_name() {
         let src = AsyncVideoTestSrc::new().with_name("my-async-video-test");
         assert_eq!(src.name, "my-async-video-test");
-    }
-
-    #[test]
-    fn test_async_videotestsrc_preferred_buffer_size() {
-        use crate::element::AsyncSource;
-        let src = AsyncVideoTestSrc::new()
-            .with_resolution(100, 100)
-            .with_pixel_format(PixelFormat::Rgb24)
-            .unwrap();
-        assert_eq!(src.preferred_buffer_size(), Some(100 * 100 * 3));
     }
 
     /// A source *originates* geometry. If it does not stamp it, every element

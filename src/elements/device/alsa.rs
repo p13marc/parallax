@@ -473,10 +473,6 @@ impl AsyncSource for AlsaSrc {
         self.output.set_budget(budget);
     }
 
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.format.period_frames as usize * self.frame_size)
-    }
-
     fn output_media_caps(&self) -> ElementMediaCaps {
         alsa_media_caps(&self.format)
     }

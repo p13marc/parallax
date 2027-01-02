@@ -81,10 +81,6 @@ impl Source for SimulatedCameraSource {
         pooled.metadata_mut().sequence = self.frame_count;
         Ok(ProduceResult::OwnBuffer(pooled.into_buffer()))
     }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(64)
-    }
 }
 
 /// A sink that consumes slower than the source produces.

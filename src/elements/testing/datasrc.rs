@@ -196,14 +196,6 @@ impl Source for DataSrc {
     fn name(&self) -> &str {
         &self.name
     }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        // Return the chunk size if set, otherwise the full data size
-        Some(match self.chunk_size {
-            Some(size) => size,
-            None => self.data.len().max(1), // At least 1 byte
-        })
-    }
 }
 
 #[cfg(test)]
@@ -327,21 +319,6 @@ mod tests {
     fn test_datasrc_with_name() {
         let src = DataSrc::from_bytes(b"test").with_name("my-data");
         assert_eq!(src.name(), "my-data");
-    }
-
-    #[test]
-    fn test_datasrc_preferred_buffer_size() {
-        // Without chunk size - uses full data length
-        let src = DataSrc::from_bytes(b"hello world");
-        assert_eq!(src.preferred_buffer_size(), Some(11));
-
-        // With chunk size - uses chunk size
-        let src = DataSrc::from_bytes(b"hello world").with_chunk_size(5);
-        assert_eq!(src.preferred_buffer_size(), Some(5));
-
-        // Empty data - returns at least 1
-        let src = DataSrc::from_bytes(b"");
-        assert_eq!(src.preferred_buffer_size(), Some(1));
     }
 
     /// With no slot from an arena, as `Pipeline::parse` builds it, the source

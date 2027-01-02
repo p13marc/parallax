@@ -1195,11 +1195,6 @@ impl Source for V4l2Src {
         Ok(ProduceResult::Produced(len))
     }
 
-    /// The length the driver gave its buffers (#727): no frame is longer.
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.buffer_len)
-    }
-
     fn execution_hints(&self) -> ExecutionHints {
         ExecutionHints::io_bound()
     }
@@ -2246,9 +2241,8 @@ mod tests {
     }
 
     /// An exported buffer is mapped at the length the driver gave it
-    /// ([`map_buffer`]), a buffer given no length is an error, and the
-    /// source's preferred buffer size is that length, whatever the format
-    /// (#727). With no `sizeimage` from the driver an MJPG source took
+    /// ([`map_buffer`]), whatever the format, and a buffer given no length is
+    /// an error (#727). With no `sizeimage` from the driver an MJPG source took
     /// width × height for all of it: a larger frame left the dma-buf path
     /// cut short, as if whole, and ended the run on the CPU path. The open's
     /// query and export, and the slot size the CPU path sets from
@@ -2259,7 +2253,7 @@ mod tests {
         // 640x480 MJPG in 921600-byte buffers: three times width × height.
         let mut src = dmabuf_src(b"MJPG", 640, 480, 0, 921_600);
         assert_eq!(src.dmabuf_segments[0].size(), 921_600);
-        assert_eq!(src.preferred_buffer_size(), Some(921_600));
+        assert_eq!(src.buffer_len, 921_600);
         let frame = src
             .dmabuf_frame(0, &dequeued(400_000, Flags::empty(), 0, 0))
             .expect("a whole frame");
@@ -2280,11 +2274,10 @@ mod tests {
     /// captured frame.
     #[test]
     #[ignore = "needs a V4L2 capture device"]
-    fn preferred_buffer_size_is_the_driver_buffer_length() {
+    fn the_driver_buffer_length_holds_its_sizeimage() {
         let devices = enumerate_devices().expect("enumerate");
         let dev = devices.first().expect("no V4L2 capture device present");
         let src = V4l2Src::new(dev.path.to_str().unwrap()).expect("open");
-        assert_eq!(src.preferred_buffer_size(), Some(src.buffer_len));
         let sizeimage = src
             .device
             .as_ref()

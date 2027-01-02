@@ -188,10 +188,6 @@ impl crate::element::Source for UdpSrc {
     fn name(&self) -> &str {
         &self.name
     }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.buffer_size)
-    }
 }
 
 /// A UDP sink that sends datagrams to a socket.
@@ -414,11 +410,6 @@ impl AsyncUdpSrc {
         self.last_sender
     }
 
-    /// Get the preferred buffer size for this source.
-    pub fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.buffer_size)
-    }
-
     /// Receive a datagram asynchronously (convenience method).
     ///
     /// `None` means no output slot was free — every buffer this source has
@@ -486,10 +477,6 @@ impl crate::element::AsyncSource for AsyncUdpSrc {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.buffer_size)
     }
 }
 

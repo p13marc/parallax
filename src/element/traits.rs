@@ -546,14 +546,6 @@ pub trait Source: Send {
         ElementMediaCaps::any()
     }
 
-    /// Get the preferred buffer size for this source.
-    ///
-    /// The executor uses this hint when allocating pool buffers.
-    /// Return `None` to use the default pool buffer size.
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        None
-    }
-
     /// Get execution hints for automatic scheduling decisions.
     ///
     /// Override this to provide hints about processing characteristics,
@@ -656,11 +648,6 @@ pub trait AsyncSource: Send {
     /// nothing — any format, any memory.
     fn output_media_caps(&self) -> ElementMediaCaps {
         ElementMediaCaps::any()
-    }
-
-    /// Get the preferred buffer size for this source.
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        None
     }
 
     /// Get execution hints for automatic scheduling decisions.

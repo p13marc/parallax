@@ -293,8 +293,6 @@ struct NegotiatedInfo {
     width: u32,
     /// Actual frame height.
     height: u32,
-    /// Frame size in bytes as reported by the stream configuration.
-    frame_size: u32,
     /// Frame duration applied via `FrameDurationLimits` (µs), after
     /// clamping to the camera's advertised bounds. `None` when no rate was
     /// requested.
@@ -540,7 +538,6 @@ impl LibCameraSrc {
         let negotiated = NegotiatedInfo {
             width: stream_config.get_size().width,
             height: stream_config.get_size().height,
-            frame_size: stream_config.get_frame_size(),
             frame_duration_us,
         };
 
@@ -878,15 +875,6 @@ impl AsyncSource for LibCameraSrc {
         }
     }
 
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        if self.negotiated.frame_size > 0 {
-            Some(self.negotiated.frame_size as usize)
-        } else {
-            // Assume worst case (RGB24) for the negotiated size
-            Some((self.negotiated.width * self.negotiated.height * 3) as usize)
-        }
-    }
-
     fn execution_hints(&self) -> ExecutionHints {
         ExecutionHints::io_bound()
     }
@@ -949,7 +937,6 @@ mod tests {
             negotiated: NegotiatedInfo {
                 width: 8,
                 height: 8,
-                frame_size: 64,
                 frame_duration_us: None,
             },
             framerate: None,

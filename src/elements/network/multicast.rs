@@ -170,10 +170,6 @@ impl Source for UdpMulticastSrc {
     fn name(&self) -> &str {
         &self.name
     }
-
-    fn preferred_buffer_size(&self) -> Option<usize> {
-        Some(self.buffer_size)
-    }
 }
 
 impl Drop for UdpMulticastSrc {
