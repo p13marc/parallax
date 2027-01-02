@@ -879,9 +879,8 @@ impl Transform for Queue2 {
 impl Queue2 {
     /// One buffer of what is still held; `None` when there is no more.
     fn flush_one(&mut self) -> Result<Option<Buffer>> {
-        // EOS drain: `flush` calls this until `None`. (On FlushStart
-        // the output is discarded and handle_downstream_event has already
-        // cleared the ring, so this is naturally empty there.)
+        // EOS drain: `flush` calls this until `None`. (A seek does not come
+        // here: handle_downstream_event clears the ring on FlushStart.)
         let buf = self.stream_pop();
         if buf.is_none() {
             self.post_download_progress();

@@ -245,11 +245,10 @@ impl Thumbnailer {
         }
 
         // The decoder is mid-GOP as far as it knows. `FlushStart` is what the
-        // executor sends across a seek, and what makes `H264Decoder` rebuild
-        // its openh264 instance rather than refuse everything until the next
-        // IDR; the output is discarded exactly as the executor discards it.
+        // executor sends across a seek, and where a decoder drops what it
+        // holds and starts over (`H264Decoder` would otherwise refuse
+        // everything until the next IDR).
         let _ = self.decoder.handle_downstream_event(Event::FlushStart);
-        let _ = self.decoder.flush();
         Ok(())
     }
 

@@ -1341,10 +1341,9 @@ pub struct H264Decoder {
     /// Frames drained at end of stream, handed out one per call.
     ///
     /// `None` outside a drain; `Some(remaining)` while one is being handed
-    /// out. Reset once empty, so each flush *cycle* (a seek's FlushStart, the
-    /// real EOS) drains exactly once — the old once-per-lifetime latch meant
-    /// a seek's discarded drain consumed the only one, and the tail of the
-    /// stream was silently lost at EOS.
+    /// out. Reset once empty, so each end of the stream drains exactly once:
+    /// with a once-per-lifetime latch, a seek back from one end would lose
+    /// the tail of the next.
     flushed: Option<VecDeque<DecodedFrame>>,
     /// Buffers emitted so far, the source of the output sequence number.
     frames_out: u64,
@@ -1768,10 +1767,8 @@ impl H264Decoder {
                     return Ok(Some(out));
                 }
                 None => {
-                    // Drain cycle complete: re-arm. A seek's FlushStart runs
-                    // a (discarded) drain through here too, and with a
-                    // once-per-lifetime latch that drain would eat the only
-                    // one, silently dropping the reordering tail at EOS.
+                    // Drain cycle complete: re-arm for the next end of the
+                    // stream, which a seek back from this one leads to.
                     self.flushed = None;
                     return Ok(None);
                 }
@@ -3060,10 +3057,8 @@ mod tests {
         // The cycle terminates: an immediate second call stays None.
         assert!(Transform::flush(&mut decoder).unwrap().is_none());
 
-        // But the latch is per *cycle*, not per lifetime: a seek's FlushStart
-        // runs a discarded drain through this same path, and decoding (plus a
-        // fresh drain) must still work afterwards — with the old
-        // once-per-lifetime latch the post-seek tail was silently lost.
+        // But the latch is per *cycle*, not per lifetime: decoding, and a
+        // fresh drain at the next end, must still work afterwards.
         let mut post_drain_frames = 0;
         for i in 5..10u64 {
             let frame = detailed_frame(width, height, i as u8);

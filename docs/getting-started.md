@@ -102,6 +102,7 @@ Key points:
   - `Eos` — stream finished.
 - Transforms implement `Transform` (`transform(&mut self, Buffer) -> Result<Output>`). It answers none, one or several buffers for each one it is given. There are async variants (`AsyncSource`, `AsyncSink`, `AsyncTransform`) for real I/O.
 - At end-of-stream `flush()` is called — implement it if your element buffers data (encoders, muxers, batchers). A `Transform::flush` is called **once** and returns everything it still holds (`Output::Multiple` for several buffers); a `Muxer` is called repeatedly until it returns `None`.
+- A seek does not call `flush()`. An element that buffers data drops it when `handle_downstream_event` gets `Event::FlushStart`; what it keeps comes out after the seek.
 
 ## Typed pipelines
 

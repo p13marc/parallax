@@ -456,12 +456,13 @@ async fn transform_translates_seek_to_the_source() {
 /// 1. the source's post-seek `Segment`, delivered to
 ///    `Demuxer::handle_downstream_event` — the demuxer's cue that the byte
 ///    cursor moved, carrying the file total so a byte estimate can be clamped;
-/// 2. `Demuxer::flush()` on `FlushStart`, so a half-assembled access unit
-///    from before the seek is dropped rather than welded onto the first
-///    post-seek bytes (the output of *that* call is discarded);
-/// 3. the same `flush()` at EOS, with the output **routed** — a fed demuxer's
-///    `produce()` is never called, so this is its only chance to emit the
-///    tail, and it must land on its own pad rather than every branch.
+/// 2. the seek's `FlushStart`, by the same road, so a half-assembled access
+///    unit from before the seek is dropped rather than welded onto the first
+///    post-seek bytes;
+/// 3. `Demuxer::flush()` at EOS, and only there (#832), with the output
+///    **routed** — a fed demuxer's `produce()` is never called, so this is
+///    its only chance to emit the tail, and it must land on its own pad
+///    rather than every branch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fed_demuxer_is_flushed_and_sees_the_translated_segment() {
     use parallax::element::{Demuxer, PadAddedCallback, PadId, RoutedOutput};
@@ -513,6 +514,7 @@ async fn a_fed_demuxer_is_flushed_and_sees_the_translated_segment() {
     #[derive(Default)]
     struct Record {
         segments: Vec<(SegmentFormat, i64, i64)>,
+        flush_starts: usize,
         flushes: usize,
     }
 
@@ -550,12 +552,13 @@ async fn a_fed_demuxer_is_flushed_and_sees_the_translated_segment() {
         }
 
         fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
-            if let Event::Segment(seg) = &event {
-                self.record
-                    .lock()
-                    .unwrap()
-                    .segments
-                    .push((seg.format, seg.start, seg.stop));
+            let mut record = self.record.lock().unwrap();
+            match &event {
+                Event::Segment(seg) => {
+                    record.segments.push((seg.format, seg.start, seg.stop));
+                }
+                Event::FlushStart => record.flush_starts += 1,
+                _ => {}
             }
             Some(event)
         }
@@ -640,8 +643,8 @@ async fn a_fed_demuxer_is_flushed_and_sees_the_translated_segment() {
     );
 
     wait_until(
-        || record.lock().unwrap().flushes > 0,
-        "the demuxer to be flushed by FlushStart",
+        || record.lock().unwrap().flush_starts > 0,
+        "the FlushStart to reach the demuxer",
     )
     .await;
     wait_until(
@@ -672,15 +675,11 @@ async fn a_fed_demuxer_is_flushed_and_sees_the_translated_segment() {
         "every byte segment carries the total: {:?}",
         record.segments
     );
-    assert!(
-        record.flushes >= 2,
-        "flushed once on FlushStart and once at EOS, got {}",
-        record.flushes
-    );
+    assert_eq!(record.flushes, 1, "flushed at EOS, not at the seek");
     assert_eq!(
         tails.load(Ordering::SeqCst),
         1,
-        "the FlushStart flush is discarded; only the EOS one is routed"
+        "and what it gave is routed"
     );
 }
 

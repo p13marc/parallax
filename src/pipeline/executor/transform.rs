@@ -305,18 +305,14 @@ pub(super) fn spawn_transform_task(
                             _ => {}
                         }
                         if let Event::FlushStart = &event {
-                            // Drain the element's internal state and *discard*
-                            // it: pending reordered frames from before the
-                            // seek must not surface after it. The stale
-                            // backlog ahead of this event was epoch-dropped,
-                            // so this runs before any fresh data arrives.
-                            if let Err(e) = guard(&name, element.flush()).await {
-                                tracing::warn!("flush error in '{}': {}", name, e);
-                            }
                             shed.reset();
                         }
                         // The element sees every event and decides what goes
                         // on: `Some` forwards (the default), `None` consumes.
+                        // A `FlushStart` is where it forgets what it holds
+                        // from before the seek; its `flush` is not called for
+                        // that, which would finish work only to drop it, and
+                        // latch the element as drained (#832).
                         if let Some(fwd) = element.handle_downstream_event(event) {
                             match probe_registry.invoke_event(&src_pad, &fwd, true) {
                                 ProbeReturn::Drop | ProbeReturn::Handled => continue,

@@ -1002,6 +1002,14 @@ pub trait Transform: Send {
     /// buffer at a time (a reorder queue, an encoder's lookahead) into that
     /// one `Output`.
     ///
+    /// A seek does not call it (#832). What is held then must be dropped,
+    /// not returned, and [`handle_downstream_event`] is where the element
+    /// hears of it. A seek back from the end of the stream comes after a
+    /// `flush`, so "already drained" is state to forget there too: the next
+    /// end calls `flush` again.
+    ///
+    /// [`handle_downstream_event`]: Self::handle_downstream_event
+    ///
     /// Default implementation returns `Ok(Output::None)` (no buffered data).
     fn flush(&mut self) -> Result<Output> {
         Ok(Output::None)
@@ -1035,6 +1043,26 @@ pub trait Transform: Send {
     ///
     /// Transform elements can intercept and modify events.
     /// Return `Some(event)` to forward, `None` to consume.
+    ///
+    /// **An element that holds data must drop it on [`Event::FlushStart`]**,
+    /// and take input again afterwards as if the stream began there: a
+    /// flushing seek happened, and everything held comes from before it.
+    /// Nothing else tells the element — [`flush`](Self::flush) is for the end
+    /// of the stream — so what it keeps comes out after the seek:
+    ///
+    /// ```rust,ignore
+    /// fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+    ///     if matches!(event, Event::FlushStart) {
+    ///         self.held.clear();
+    ///         self.drained = false;
+    ///     }
+    ///     Some(event)
+    /// }
+    /// ```
+    ///
+    /// An element that answers a seek itself
+    /// ([`handle_upstream_event`](Self::handle_upstream_event)) is not sent
+    /// the flush it causes, and drops its state there.
     ///
     /// Default implementation forwards all events.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
@@ -1162,8 +1190,9 @@ pub trait AsyncTransform: Send {
 
     /// Flush any buffered data at end-of-stream.
     ///
-    /// Called when EOS is received. Transforms that buffer data
-    /// (like encoders) should emit remaining buffers here.
+    /// Called once, when EOS is received, and never for a seek: see
+    /// [`Transform::flush`]. Transforms that buffer data (like encoders)
+    /// should emit remaining buffers here.
     fn flush(&mut self) -> impl std::future::Future<Output = Result<Output>> + Send {
         async { Ok(Output::None) }
     }
@@ -1172,6 +1201,9 @@ pub trait AsyncTransform: Send {
     ///
     /// Transform elements can intercept and modify events.
     /// Return `Some(event)` to forward, `None` to consume.
+    ///
+    /// An element that holds data must drop it on [`Event::FlushStart`], as
+    /// [`Transform::handle_downstream_event`] says.
     ///
     /// Default implementation forwards all events.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
@@ -1488,6 +1520,14 @@ pub trait Demuxer: Send {
     /// position. That is the demuxer's cue to align its parser with the
     /// new read offset. Return `Some(event)` to forward (the default),
     /// `None` to consume it.
+    ///
+    /// On [`Event::FlushStart`] a fed demuxer must drop its parser state and
+    /// any buffer it holds: a container parser carries partially-assembled
+    /// access units across `demux` calls, and kept, the first post-seek
+    /// buffer arrives welded to bytes from before the seek. Nothing else
+    /// tells it; [`flush`](Self::flush) is for the end of the stream (#832).
+    /// A source-style demuxer, which answers the seek itself, drops them in
+    /// [`handle_upstream_event`](Self::handle_upstream_event).
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
         Some(event)
     }
@@ -1502,12 +1542,13 @@ pub trait Demuxer: Send {
         Vec::new()
     }
 
-    /// Drop parser state that a flush invalidates.
+    /// Give up what is still held at the end of the stream, each buffer on
+    /// its pad.
     ///
-    /// Called on `FlushStart` (output discarded) and again at EOS (output
-    /// routed). A container parser that carries partially-assembled access
-    /// units across `demux` calls must clear them here, or the first
-    /// post-seek buffer arrives welded to bytes from before the seek.
+    /// Called when the input ends, and only then: it is a fed demuxer's one
+    /// chance to emit the access units its parser was still assembling. For a
+    /// seek the state is dropped in
+    /// [`handle_downstream_event`](Self::handle_downstream_event).
     fn flush(&mut self) -> Result<RoutedOutput> {
         Ok(RoutedOutput::new())
     }
@@ -1874,8 +1915,10 @@ pub trait AsyncElementDyn {
 
     /// Flush any buffered data at end-of-stream.
     ///
-    /// Called by the executor when EOS is received. Elements that
-    /// buffer data (like encoders) should emit remaining buffers here.
+    /// Called by the executor when EOS is received, and only then (#832).
+    /// Elements that buffer data (like encoders) should emit remaining
+    /// buffers here. At a seek they drop them, in
+    /// [`handle_downstream_event`](Self::handle_downstream_event).
     ///
     /// Default implementation returns no output.
     fn flush(&mut self) -> impl std::future::Future<Output = Result<Output>> + Send {
@@ -1888,6 +1931,9 @@ pub trait AsyncElementDyn {
     /// - Process the event and return `Some(event)` to forward it
     /// - Consume the event and return `None` to stop propagation
     /// - Modify the event before forwarding
+    ///
+    /// On [`Event::FlushStart`] the element drops every buffer and all
+    /// stream state it holds; nothing calls [`flush`](Self::flush) for it.
     ///
     /// Default implementation forwards all events unchanged.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
@@ -2068,9 +2114,8 @@ pub trait AsyncElementDyn {
     ///
     /// The flat [`flush`](Self::flush) cannot serve a demuxer: it returns
     /// bare buffers, and the executor would have to broadcast a trailing
-    /// video access unit down the audio branch too. Called on `FlushStart`
-    /// (output discarded, the point is the state reset) and at EOS (output
-    /// routed), so a *fed* demuxer — whose `produce` is never called — can
+    /// video access unit down the audio branch too. Called at EOS, and only
+    /// then, so a *fed* demuxer — whose `produce` is never called — can
     /// still emit what its parser was holding.
     ///
     /// Default implementation returns nothing; [`DemuxerAdapter`] overrides
@@ -3371,24 +3416,27 @@ impl<D: Demuxer + Send + 'static> SendAsyncElementDyn for DemuxerAdapter<D> {
     }
 
     async fn flush_demux(&mut self) -> Result<Vec<(String, Buffer)>> {
-        // Routed-but-undelivered buffers are pre-flush data by definition;
-        // keeping them would leak across a seek.
-        self.pending.clear();
-        Ok(self
-            .inner
-            .flush()?
+        // Routed but not delivered yet: they leave ahead of the tail.
+        let waiting = std::mem::take(&mut self.pending);
+        let tail = self.inner.flush()?;
+        Ok(waiting
             .into_iter()
+            .chain(tail)
             .map(|(pad, buffer)| (self.inner.pad_name(pad), buffer))
             .collect())
     }
 
     async fn flush(&mut self) -> Result<Output> {
-        // The executor drives demuxers through `flush_demux`; this exists
-        // so a demuxer reached through the flat path still resets.
-        self.pending.clear();
-        let routed = self.inner.flush()?;
+        // The executor drives demuxers through `flush_demux`; this is the
+        // same answer for a demuxer reached through the flat path.
+        let waiting = std::mem::take(&mut self.pending);
+        let tail = self.inner.flush()?;
         Ok(Output::from(
-            routed.into_iter().map(|(_, b)| b).collect::<Vec<_>>(),
+            waiting
+                .into_iter()
+                .chain(tail)
+                .map(|(_, b)| b)
+                .collect::<Vec<_>>(),
         ))
     }
 
@@ -4241,6 +4289,15 @@ mod tests {
             2
         );
         assert!(SendAsyncElementDyn::take_pending(&mut adapter).is_none());
+
+        // A demuxer's too, each with its pad.
+        let mut adapter = DynAsyncElement::new_box(DemuxerAdapter::new(Twice));
+        SendAsyncElementDyn::process_inline(&mut adapter, Some(numbered(&arena, 7))).unwrap();
+        let routed = SendAsyncElementDyn::flush_demux(&mut adapter)
+            .await
+            .unwrap();
+        let pads: Vec<&str> = routed.iter().map(|(pad, _)| pad.as_str()).collect();
+        assert_eq!(pads, ["src_1"]);
     }
 
     /// Two buffers out of every one, on two pads.

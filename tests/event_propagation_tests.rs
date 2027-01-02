@@ -2,14 +2,15 @@
 //!
 //! FlushStart/FlushStop/Segment must traverse the inter-element channels of a
 //! *running* pipeline, in order relative to buffers, and a flushing seek must
-//! invoke `flush()` on transforms and keep stale buffers from surfacing after
-//! FlushStop.
+//! keep stale buffers from surfacing after FlushStop. `flush()` belongs to the
+//! end of the stream: a seek does not call it (#832).
 
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::ClockTime;
 use parallax::element::{Output, Transform};
 use parallax::elements::{AppSink, AppSrc, FileSrc, NullSink, NullSource, Pulled};
 use parallax::error::Result;
+use parallax::event::Event;
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
 use parallax::pipeline::bus::MessageKind;
@@ -71,7 +72,8 @@ async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
 }
 
 /// Passthrough transform that parks one designated buffer as pending output
-/// (a stand-in for a decoder's reorder queue) and counts `flush()` calls.
+/// (a stand-in for a decoder's reorder queue), drops it at a seek, and counts
+/// `flush()` calls.
 struct HoldingTransform {
     hold_pts: u64,
     pending: Option<Buffer>,
@@ -96,6 +98,13 @@ impl Transform for HoldingTransform {
         })
     }
 
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart) {
+            self.pending = None;
+        }
+        Some(event)
+    }
+
     fn name(&self) -> &str {
         "holding"
     }
@@ -103,8 +112,9 @@ impl Transform for HoldingTransform {
 
 /// The headline test: a flushing seek mid-stream reaches every pad of a
 /// 3-element chain as `flush-start, flush-stop, segment`, strictly between the
-/// pre-seek and post-seek buffers; the transform's `flush()` runs on
-/// FlushStart and its pending output is discarded, not forwarded.
+/// pre-seek and post-seek buffers; the transform is told to drop its pending
+/// output by the FlushStart, and its `flush()` runs at the end of the stream
+/// alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn flush_seek_traverses_chain_in_order() {
     let mut pipeline = Pipeline::new();
@@ -225,7 +235,7 @@ async fn flush_seek_traverses_chain_in_order() {
                 }
             }
         }
-        // The parked pts-2 buffer must have been discarded by the flush, so it
+        // The parked pts-2 buffer must have been dropped at the seek, so it
         // never reaches the wire on any pad past the transform.
         if name != "src" {
             assert!(
@@ -235,8 +245,7 @@ async fn flush_seek_traverses_chain_in_order() {
         }
     }
 
-    // flush() ran once for the FlushStart and once at EOS.
-    assert_eq!(flushes.load(Ordering::SeqCst), 2);
+    assert_eq!(flushes.load(Ordering::SeqCst), 1, "at EOS, not at the seek");
 
     // The bus reported the seek: AppSrc reports no landing position, so
     // the requested target is echoed, tagged with the seek's format.
@@ -252,6 +261,101 @@ async fn flush_seek_traverses_chain_in_order() {
     assert_eq!(
         seek_done,
         Some((parallax::event::SegmentFormat::Time, Some(1_000)))
+    );
+}
+
+/// An H.264 access unit in Annex-B, as an encoder stamps it.
+#[cfg(feature = "mp4-demux")]
+fn access_unit(key: bool, pts_ms: u64) -> Buffer {
+    let mut data: Vec<u8> = Vec::new();
+    if key {
+        data.extend([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f]);
+        data.extend([0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65]);
+    } else {
+        data.extend([0, 0, 0, 1, 0x41]);
+    }
+    data.extend([0x88; 16]);
+    let mut slot = arena().acquire().expect("test arena exhausted");
+    slot.data_mut()[..data.len()].copy_from_slice(&data);
+    let mut metadata = Metadata::from_pts(ClockTime::from_millis(pts_ms));
+    metadata.dts = metadata.pts;
+    metadata.duration = ClockTime::from_millis(40);
+    metadata.set_coded_video_dims(parallax::format::VideoCodec::H264, 64, 48);
+    if key {
+        metadata = metadata.keyframe();
+    }
+    Buffer::new(MemoryHandle::with_len(slot, data.len()), metadata)
+}
+
+/// A seek in the middle of a stream being written to an MP4 does not finish
+/// the file (#832). The executor flushed the muxer at the seek and dropped
+/// the answer, which was the file, and the end of the stream gave nothing.
+/// The file holds what follows the seek.
+#[cfg(feature = "mp4-demux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_does_not_finish_an_mp4() {
+    use parallax::elements::mux::{Mp4MuxTransform, Mp4MuxTransformConfig};
+
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let mux = pipeline.add_transform("mux", Mp4MuxTransform::new(Mp4MuxTransformConfig::new()));
+    let appsink = AppSink::with_max_buffers(4);
+    let sink_handle = appsink.handle();
+    let sink = pipeline.add_async_sink("sink", appsink);
+    pipeline.link(src, mux).unwrap();
+    pipeline.link(mux, sink).unwrap();
+    let mux_log = log_probe(&mut pipeline, PadRef::sink(mux));
+    let out_log = log_probe(&mut pipeline, PadRef::src(mux));
+    let buffers = |log: &PadLog| {
+        let log = log.lock().unwrap();
+        log.iter().filter(|e| e.starts_with("buffer:")).count()
+    };
+
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    for n in 0..5 {
+        src_handle
+            .push_buffer(access_unit(n == 0, n * 40))
+            .await
+            .unwrap();
+    }
+    wait_until(|| buffers(&mux_log) == 5, "five frames at the muxer").await;
+
+    assert!(handle.seek_time(ClockTime::ZERO).await);
+    wait_until(
+        || out_log.lock().unwrap().iter().any(|e| e == "flush-stop"),
+        "the seek's flush through the muxer",
+    )
+    .await;
+    for n in 0..3 {
+        src_handle
+            .push_buffer(access_unit(n == 0, n * 40))
+            .await
+            .unwrap();
+    }
+    src_handle.end_stream();
+
+    let mut files = Vec::new();
+    loop {
+        match sink_handle.pull_buffer().await {
+            Pulled::Buffer(buffer) => files.push(buffer.as_bytes().to_vec()),
+            Pulled::Ended(_) => break,
+            Pulled::Empty | Pulled::Flushing => tokio::task::yield_now().await,
+        }
+    }
+    handle.wait().await.unwrap();
+
+    assert_eq!(files.len(), 1, "one file, at the end of the stream");
+    let len = files[0].len() as u64;
+    let demux =
+        parallax::elements::demux::Mp4Demux::new(std::io::Cursor::new(files.remove(0)), len)
+            .expect("a readable MP4");
+    let track = demux.video_track_id().expect("a video track");
+    assert_eq!(
+        demux.track(track).unwrap().sample_count,
+        3,
+        "since the seek"
     );
 }
 

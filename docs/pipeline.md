@@ -316,6 +316,8 @@ Distinct from bus messages, `Event`s travel *through* the pipeline with the data
 
 Serialized events share channels with buffers via `PipelineItem::{Buffer, Event}` so ordering is preserved; flush events also travel in-band; their immediacy comes from the flush epoch (a seek stamps all pre-seek buffers stale, and consumers shed them at receive speed). Elements handle them in `handle_downstream_event` / `handle_upstream_event` returning `EventResult::{Handled, NotHandled, Error}`.
 
+`FlushStart` is where an element forgets what it holds from before a seek: buffers waiting to leave, a parser's half-read unit, a decoder's reference frames, an "already drained" latch. `flush()` is called only at the end of the stream, so an element that overrides only `flush()` would give up pre-seek data after the seek (#832).
+
 ## Seeking & position
 
 ```rust

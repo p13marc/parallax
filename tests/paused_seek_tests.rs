@@ -788,7 +788,7 @@ async fn a_paused_seek_past_the_end_waits_for_the_resume() {
 }
 
 /// A decoder with a picture of delay: the last one comes out only of its
-/// `flush`.
+/// `flush`, and a seek drops it.
 struct OneBehind(Option<Buffer>);
 
 impl Transform for OneBehind {
@@ -798,6 +798,13 @@ impl Transform for OneBehind {
 
     fn flush(&mut self) -> Result<Output> {
         Ok(self.0.take().into())
+    }
+
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart) {
+            self.0 = None;
+        }
+        Some(event)
     }
 }
 

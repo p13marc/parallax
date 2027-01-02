@@ -559,13 +559,6 @@ pub(super) fn spawn_demuxer_task(
                             ProbeReturn::Drop | ProbeReturn::Handled => continue,
                             _ => {}
                         }
-                        if let Event::FlushStart = &event {
-                            // Discard buffered state; stale inputs ahead of
-                            // this event were already epoch-dropped.
-                            if let Err(e) = guard(&name, element.flush_demux()).await {
-                                tracing::warn!("flush error in '{}': {}", name, e);
-                            }
-                        }
                         // #165: an in-band Segment from upstream marks the
                         // exact boundary where the input timeline changed.
                         // While a translated seek is pending, that boundary
