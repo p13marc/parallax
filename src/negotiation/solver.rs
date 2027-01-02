@@ -2,7 +2,7 @@
 
 use super::converters::{
     CapsConflict, ConversionRequest, ConversionStep, ConvertAxes, ConverterRegistry, FormatType,
-    diff_caps,
+    channel_conflict, diff_caps, every_count,
 };
 use super::error::NegotiationError;
 use crate::format::{
@@ -219,9 +219,15 @@ impl NegotiationSolver {
         let source_caps = self.get_source_caps(link)?;
         let sink_caps = self.get_sink_caps(link)?;
 
-        // Try direct intersection across all format+memory combinations
-        // ElementMediaCaps::intersect already handles finding the best match
-        if let Some(intersected) = source_caps.intersect(&sink_caps) {
+        // Try direct intersection across all format+memory combinations, the
+        // first (highest preference) match winning. Not
+        // `ElementMediaCaps::intersect`: a source that lists channel counts
+        // may deliver one of them the sink does not take (#812).
+        let direct = source_caps
+            .iter()
+            .filter(|source| takes_every_count(source, &sink_caps))
+            .find_map(|source| sink_caps.iter().find_map(|sink| source.intersect(sink)));
+        if let Some(intersected) = direct {
             // Can negotiate directly - fixate the intersected format+memory
             // Use fixate_with_defaults() to handle Any/Any cases gracefully
             let format = intersected.format.fixate_with_defaults();
@@ -335,12 +341,23 @@ impl NegotiationSolver {
             .iter()
             .map(|c| format!("{:?}", c.format))
             .collect();
+        let mut sink_formats = sink_formats.join(" | ");
+        // The two lists overlap, which alone reads as a link that works.
+        if source_caps.iter().any(|source| {
+            sink_caps
+                .iter()
+                .any(|sink| source.intersect(sink).is_some())
+                && !takes_every_count(source, &sink_caps)
+        }) {
+            sink_formats
+                .push_str(" (not every channel count the upstream declares, and it may send any)");
+        }
 
         Err(NegotiationError::no_common_format(
             &link.source_element,
             &link.sink_element,
             &source_formats.join(" | "),
-            &sink_formats.join(" | "),
+            &sink_formats,
         ))
     }
 
@@ -445,30 +462,51 @@ enum LinkResult {
     },
 }
 
+/// Whether the sink takes every channel count a raw-audio source cap
+/// declares, in one of its caps or another: an element is never told the
+/// count a link fixates, so a source that lists 1 and 6 may send either to a
+/// sink that takes mono (#812). Any other cap has no counts to refuse.
+fn takes_every_count(source: &FormatMemoryCap, sink: &ElementMediaCaps) -> bool {
+    let FormatCaps::AudioRaw(audio) = &source.format else {
+        return true;
+    };
+    let any_count = FormatMemoryCap::new(
+        FormatCaps::AudioRaw(crate::format::AudioFormatCaps {
+            channels: CapsValue::Any,
+            ..audio.clone()
+        }),
+        source.memory.clone(),
+    );
+    // The counts of each sink cap that meets this one in everything else.
+    let taken: Vec<CapsValue<u16>> = sink
+        .iter()
+        .filter_map(|sink| match any_count.intersect(sink)?.format {
+            FormatCaps::AudioRaw(shared) => Some(shared.channels),
+            _ => None,
+        })
+        .collect();
+    every_count(&audio.channels, |count| {
+        taken.iter().any(|counts| counts.accepts(&count))
+    })
+}
+
 /// Whether a raw-audio pair's channel counts agree, or disagree only in a
 /// way the inserted `audioconvert` mixes: every count the source declares
 /// is mono or stereo, and the sink takes mono or stereo. A source that
 /// only *may* be mono, such as one declaring 1 or 6 channels, may deliver
 /// 6, which the converter cannot mix (#778); elements are never told the
-/// count a link fixates, so the whole declaration has to fit. Any other
-/// pair (or a pair that is not raw audio) is not this function's to refuse.
+/// count a link fixates, so the whole declaration has to fit, whether or not
+/// the sink takes some of it (#812). Any other pair (or a pair that is not
+/// raw audio) is not this function's to refuse.
 fn channels_mixable(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> bool {
     let (FormatCaps::AudioRaw(a), FormatCaps::AudioRaw(b)) = (&source.format, &sink.format) else {
         return true;
     };
-    if a.channels.intersect(&b.channels).is_some() {
+    if !channel_conflict(&a.channels, &b.channels) {
         return true;
     }
-    let mono_or_stereo = |count: &u16| (1..=2).contains(count);
-    let source_mixed = match &a.channels {
-        CapsValue::Fixed(count) => mono_or_stereo(count),
-        CapsValue::Range { min, max } => mono_or_stereo(min) && mono_or_stereo(max),
-        CapsValue::List(counts) => !counts.is_empty() && counts.iter().all(mono_or_stereo),
-        // Any meets every sink, so it never gets here.
-        CapsValue::Any => false,
-    };
     let sink_mixed = b.channels.intersect(&CapsValue::Range { min: 1, max: 2 });
-    source_mixed && sink_mixed.is_some()
+    every_count(&a.channels, |count| (1..=2).contains(&count)) && sink_mixed.is_some()
 }
 
 /// Whether a raw-video pair's pixel formats agree, or disagree only in a way
@@ -507,7 +545,9 @@ fn scaler_takes(source: &FormatCaps) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{Framerate, MemoryCaps, VideoCodec, VideoFormat, VideoFormatCaps};
+    use crate::format::{
+        Framerate, MemoryCaps, SampleFormat, VideoCodec, VideoFormat, VideoFormatCaps,
+    };
 
     fn video_1080p() -> MediaFormat {
         MediaFormat::VideoRaw(VideoFormat::new(
@@ -731,35 +771,90 @@ mod tests {
 
     // ---- Raw-audio channel conflicts (#653, #778) ----
 
-    /// A solver with the built-in converters over one link from a source
-    /// declaring `source` channels into a sink taking `sink`, both 48 kHz
-    /// S16, so that the channel count is all they disagree on.
-    fn audio_channel_solver(source: CapsValue<u16>, sink: CapsValue<u16>) -> NegotiationSolver {
-        let audio = |channels| {
+    /// A solver over one link from a source declaring `source` channels of
+    /// `sample_format` into an S16 sink with one cap per entry of `sink`, all
+    /// at 48 kHz.
+    fn audio_solver(
+        source: CapsValue<u16>,
+        sample_format: SampleFormat,
+        sink: impl IntoIterator<Item = CapsValue<u16>>,
+    ) -> NegotiationSolver {
+        let audio = |channels, sample_format| {
             FormatMemoryCap::new(
                 FormatCaps::AudioRaw(crate::format::AudioFormatCaps {
+                    sample_rate: CapsValue::Fixed(48_000),
                     channels,
-                    ..crate::format::AudioFormatCaps::s16().with_rate(48_000)
+                    sample_format: CapsValue::Fixed(sample_format),
                 }),
                 MemoryCaps::cpu_only(),
             )
         };
-        let mut solver =
-            NegotiationSolver::new().with_converters(crate::negotiation::builtin_registry());
-        let mut source_caps = ElementCaps::new("source");
-        source_caps.add_source_pad("src", audio(source));
-        solver.add_element(source_caps);
-        let mut sink_caps = ElementCaps::new("sink");
-        sink_caps.add_sink_pad("sink", audio(sink));
-        solver.add_element(sink_caps);
-        solver.add_link(LinkInfo {
-            id: 0,
-            source_element: "source".into(),
-            source_pad: "src".into(),
-            sink_element: "sink".into(),
-            sink_pad: "sink".into(),
-        });
-        solver
+        link_solver(
+            audio(source, sample_format),
+            ElementMediaCaps::new(
+                sink.into_iter()
+                    .map(|channels| audio(channels, SampleFormat::S16Le)),
+            ),
+        )
+    }
+
+    /// [`audio_solver`] with both ends S16, so that the channel count is all
+    /// they disagree on.
+    fn audio_channel_solver(source: CapsValue<u16>, sink: CapsValue<u16>) -> NegotiationSolver {
+        audio_solver(source, SampleFormat::S16Le, [sink])
+    }
+
+    /// A source that lists channel counts may deliver any of them, so a sink
+    /// that takes only some conflicts with it (#812). Meeting on one was
+    /// enough: 1 or 6 channels into a mono sink linked directly, and with the
+    /// sample format in conflict too was planned for the 1, and the converter
+    /// failed on the first 6-channel buffer.
+    #[test]
+    fn a_source_that_may_deliver_a_count_the_sink_refuses_is_a_conflict() {
+        use CapsValue::{Any, Fixed, List, Range};
+
+        for sample_format in [SampleFormat::S16Le, SampleFormat::F32Le] {
+            for (source, sink) in [
+                (List(vec![1, 6]), Fixed(1)),
+                (Range { min: 1, max: 6 }, Fixed(2)),
+                (Range { min: 1, max: 6 }, Range { min: 1, max: 2 }),
+                (List(vec![1, 6]), List(vec![6, 2])),
+            ] {
+                let label = format!("{source:?} {sample_format:?} -> {sink:?} S16");
+                let error = match audio_solver(source, sample_format, [sink]).solve() {
+                    Ok(result) => panic!("{label} negotiated: {result:?}"),
+                    Err(error) => error.to_string(),
+                };
+                // The formats meeting, the error says why that is not enough.
+                assert_eq!(
+                    error.contains("not every channel count"),
+                    sample_format == SampleFormat::S16Le,
+                    "{label}: {error}"
+                );
+            }
+        }
+
+        // Every count it may deliver is taken, or mixed into one that is.
+        for (source, sink, converters) in [
+            (List(vec![1, 2]), vec![Fixed(1)], 1),
+            (Range { min: 1, max: 2 }, vec![Fixed(2)], 1),
+            (List(vec![1, 2]), vec![List(vec![6, 2])], 1),
+            (List(vec![1, 2]), vec![Range { min: 1, max: 8 }], 0),
+            (List(vec![1, 6]), vec![List(vec![6, 2, 1])], 0),
+            (List(vec![1, 6]), vec![Any], 0),
+            (Any, vec![Fixed(2)], 0),
+            // A sink that takes each count in a cap of its own.
+            (List(vec![1, 6]), vec![Fixed(1), Fixed(6)], 0),
+        ] {
+            let label = format!("{source:?} -> {sink:?}");
+            let result = audio_solver(source, SampleFormat::S16Le, sink)
+                .solve()
+                .expect(&label);
+            assert_eq!(result.converters.len(), converters, "{label}");
+            if converters > 0 {
+                assert_eq!(chain_names(&result), ["audioconvert"], "{label}");
+            }
+        }
     }
 
     /// A channel conflict is planned only when `audioconvert` can mix every
@@ -815,7 +910,7 @@ mod tests {
     }
 
     /// A solver with the built-in converters over one link.
-    fn video_solver(
+    fn link_solver(
         source: impl Into<ElementMediaCaps>,
         sink: impl Into<ElementMediaCaps>,
     ) -> NegotiationSolver {
@@ -860,7 +955,7 @@ mod tests {
             (Fixed(I422), Fixed(I420)),
         ] {
             let label = format!("{source:?} -> {sink:?}");
-            let error = match video_solver(pixels(source), pixels(sink.clone())).solve() {
+            let error = match link_solver(pixels(source), pixels(sink.clone())).solve() {
                 Ok(result) => panic!("{label} was planned: {:?}", result.converters),
                 Err(error) => error,
             };
@@ -881,7 +976,7 @@ mod tests {
             (Fixed(I420_10Le), List(vec![P010, I420])),
         ] {
             let label = format!("{source:?} -> {sink:?}");
-            let result = video_solver(pixels(source), pixels(sink))
+            let result = link_solver(pixels(source), pixels(sink))
                 .solve()
                 .expect(&label);
             assert_eq!(chain_names(&result), ["videoconvert"], "{label}");
@@ -903,7 +998,7 @@ mod tests {
         ]);
         for sink in [one_cap, two_caps] {
             let label = format!("{sink:?}");
-            let result = video_solver(pixels(CapsValue::Fixed(Rgb24)), sink)
+            let result = link_solver(pixels(CapsValue::Fixed(Rgb24)), sink)
                 .solve()
                 .expect(&label);
             assert_eq!(chain_names(&result), ["videoconvert"], "{label}");
@@ -939,7 +1034,7 @@ mod tests {
             (PixelFormat::P010, ["videoconvert", "videoscale"]),
             (PixelFormat::I420_10Le, ["videoconvert", "videoscale"]),
         ] {
-            let result = video_solver(sized(640, 480, source), sized(320, 240, PixelFormat::I420))
+            let result = link_solver(sized(640, 480, source), sized(320, 240, PixelFormat::I420))
                 .solve()
                 .unwrap();
             assert_eq!(chain_names(&result), chain, "from {source:?}");

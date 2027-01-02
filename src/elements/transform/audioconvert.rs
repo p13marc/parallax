@@ -25,7 +25,10 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 /// The input's sample format and channel count are read from each buffer's
 /// `Metadata.format` (`AudioRaw`); the constructor's are used only for a
 /// buffer that states none. The output says what it is: `AudioRaw` with the
-/// output sample format (#568) and channel count (#653).
+/// output sample format (#568) and channel count (#653). The input's channel
+/// count has no default: a buffer that states none, in an element told an
+/// output count and no input one ([`with_channels`](Self::with_channels)), is
+/// an error rather than mixed on a guess (#812).
 ///
 /// Told to keep the input's sample format
 /// ([`keep_input_format`](Self::keep_input_format)), it converts no sample
@@ -51,8 +54,9 @@ pub struct AudioConvertElement {
     input_format: SampleFormat,
     /// Output sample format; `None` keeps the input's
     output_format: Option<SampleFormat>,
-    /// Input channel count, for a buffer that states none
-    channels: u16,
+    /// Input channel count, for a buffer that states none; `None` leaves it
+    /// unknown, which only a mix needs
+    channels: Option<u16>,
     /// Output channel count; `None` keeps the input's
     output_channels: Option<u16>,
     /// Cached conversion, rebuilt when a buffer states another input.
@@ -65,10 +69,11 @@ pub struct AudioConvertElement {
     output: OutputArena,
 }
 
-/// The conversion from one input sample format and channel count.
+/// The conversion from one input sample format and channel count (`None` when
+/// neither the buffer nor the element says it).
 struct Stage {
     input: SampleFormat,
-    channels: u16,
+    channels: Option<u16>,
     convert: AudioConvert,
     /// The channel mix after it, in the output sample format, when the
     /// channel count changes.
@@ -78,13 +83,13 @@ struct Stage {
 impl AudioConvertElement {
     /// Create a new audio convert element.
     ///
-    /// Defaults to S16LE input, F32LE output, stereo in and the input's
-    /// channel count out.
+    /// Defaults to S16LE input, F32LE output, and the input's channel count
+    /// out.
     pub fn new() -> Self {
         Self {
             input_format: SampleFormat::S16Le,
             output_format: Some(SampleFormat::F32Le),
-            channels: 2,
+            channels: None,
             output_channels: None,
             stage: None,
             output_buffer: Vec::new(),
@@ -118,7 +123,7 @@ impl AudioConvertElement {
 
     /// Set the input channel count, used for a buffer that states none.
     pub fn with_channels(mut self, channels: u16) -> Self {
-        self.channels = channels;
+        self.channels = Some(channels);
         self
     }
 
@@ -131,25 +136,33 @@ impl AudioConvertElement {
 
     /// The conversion for this input, built (or rebuilt) when the input is
     /// not the one the cached conversion was built for.
-    fn ensure_stage(&mut self, input: SampleFormat, channels: u16) -> Result<()> {
+    fn ensure_stage(&mut self, input: SampleFormat, channels: Option<u16>) -> Result<()> {
         let current = matches!(&self.stage, Some(s) if (s.input, s.channels) == (input, channels));
         if current {
             return Ok(());
         }
         // The sample converter is told no channel count (#740), so a count
         // with no samples in it is refused here.
-        if channels == 0 {
+        if channels == Some(0) {
             return Err(Error::Config(format!(
                 "{}: a stream of 0 channels",
                 self.name
             )));
         }
         let output_format = self.output_format.unwrap_or(input);
-        let output_channels = self.output_channels.unwrap_or(channels);
+        let output_channels = self.output_channels.or(channels);
         let convert = AudioConvert::new(input, output_format);
         let mix = if output_channels == channels {
             None
         } else {
+            let (Some(channels), Some(output_channels)) = (channels, output_channels) else {
+                return Err(Error::Element(format!(
+                    "{}: a buffer that states no format, and no channel count to mix it from: \
+                     the source has to state one in Metadata.format (or give the element one, \
+                     `channels`)",
+                    self.name
+                )));
+            };
             let layout = |count: u16| match count {
                 1 => Some(ChannelLayout::Mono),
                 2 => Some(ChannelLayout::Stereo),
@@ -165,7 +178,7 @@ impl AudioConvertElement {
             Some(AudioChannelMix::new(from, to, output_format))
         };
         tracing::info!(
-            "AudioConvert: {:?} -> {:?} ({} -> {} channels)",
+            "AudioConvert: {:?} -> {:?} ({:?} -> {:?} channels)",
             input,
             output_format,
             channels,
@@ -206,9 +219,8 @@ impl Transform for AudioConvertElement {
             _ => None,
         };
         let input = declared.map_or(self.input_format, |a| a.sample_format);
-        let channels = declared.map_or(self.channels, |a| a.channels);
+        let channels = declared.map(|a| a.channels).or(self.channels);
         let output_format = self.output_format.unwrap_or(input);
-        let output_channels = self.output_channels.unwrap_or(channels);
         self.ensure_stage(input, channels)?;
         let stage = self.stage.as_ref().expect("just built");
 
@@ -242,7 +254,7 @@ impl Transform for AudioConvertElement {
         if let Some(audio) = declared {
             metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
                 audio.sample_rate,
-                output_channels,
+                self.output_channels.unwrap_or(audio.channels),
                 output_format,
             )));
         }
@@ -485,6 +497,24 @@ mod tests {
             .map(|b| f32::from_le_bytes(*b))
             .collect();
         assert_eq!(got, [0.5, -0.5]);
+    }
+
+    /// A buffer that states no channel count, in an element told none, is not
+    /// mixed (#812): it was taken for stereo, so mono bytes went to a stereo
+    /// output as they were. Its samples are still converted when there is no
+    /// mix to make.
+    #[test]
+    fn a_buffer_of_unknown_channels_is_not_mixed() {
+        let mut element = AudioConvertElement::new().with_output_channels(2);
+        let error = element
+            .transform(audio_buffer(&[0u8; 8], None))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Metadata.format"), "{error}");
+
+        let mut element = AudioConvertElement::new().with_output_format(SampleFormat::F32Le);
+        let out = element.transform(audio_buffer(&[0u8; 8], None)).unwrap();
+        assert_eq!(out.into_single().unwrap().len(), 16, "four F32 samples");
     }
 
     /// A buffer stating 0 channels is refused, not passed through. The

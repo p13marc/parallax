@@ -5,7 +5,7 @@
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{AudioResample, ResampleQuality, SampleFormat};
 use crate::element::{Output, Transform};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::format::{
     AudioFormat, AudioFormatCaps, CapsValue, ElementMediaCaps, FormatMemoryCap, MediaFormat,
     MemoryCaps,
@@ -21,6 +21,9 @@ use crate::memory::{OutputArena, OutputBudget, defaults};
 /// buffer's `Metadata.format` (`AudioRaw`); the constructor's are used only
 /// for a buffer that states none. The output says what it is: `AudioRaw` at
 /// the output rate (#568), in the input's channel count and sample format.
+/// The channel count has no default: a buffer that states none, in an element
+/// told none ([`with_channels`](Self::with_channels)), is an error, because
+/// resampling stereo as mono runs both channels through one filter (#812).
 ///
 /// Its caps say the same (#654): it takes any rate, channel count and sample
 /// format, and gives the output rate with any channel count and sample
@@ -43,8 +46,8 @@ pub struct AudioResampleElement {
     input_rate: u32,
     /// Output sample rate
     output_rate: u32,
-    /// Input channel count, for a buffer that states none
-    channels: u16,
+    /// Input channel count, for a buffer that states none; `None` refuses it
+    channels: Option<u16>,
     /// Input sample format, for a buffer that states none
     format: SampleFormat,
     /// Resampling quality
@@ -63,12 +66,13 @@ pub struct AudioResampleElement {
 impl AudioResampleElement {
     /// Create a new audio resample element.
     ///
-    /// Defaults to 48kHz -> 44.1kHz, stereo, F32LE.
+    /// Defaults to 48kHz -> 44.1kHz, F32LE, and no channel count: the
+    /// buffers state it, or [`with_channels`](Self::with_channels) does.
     pub fn new() -> Self {
         Self {
             input_rate: 48000,
             output_rate: 44100,
-            channels: 2,
+            channels: None,
             format: SampleFormat::F32Le,
             quality: ResampleQuality::Medium,
             resampler: None,
@@ -94,7 +98,7 @@ impl AudioResampleElement {
 
     /// Set the input channel count, used for a buffer that states none.
     pub fn with_channels(mut self, channels: u16) -> Self {
-        self.channels = channels;
+        self.channels = Some(channels);
         self
     }
 
@@ -161,7 +165,17 @@ impl Transform for AudioResampleElement {
         // What the buffer says it is wins over what the element was told.
         let input = match buffer.metadata().format {
             Some(MediaFormat::AudioRaw(audio)) => audio,
-            _ => AudioFormat::new(self.input_rate, self.channels, self.format),
+            _ => {
+                let channels = self.channels.ok_or_else(|| {
+                    Error::Element(format!(
+                        "{}: a buffer that states no format, and no channel count to read it \
+                         with: the source has to state one in Metadata.format (or give the \
+                         element one, `channels`)",
+                        self.name
+                    ))
+                })?;
+                AudioFormat::new(self.input_rate, channels, self.format)
+            }
         };
         let output_format = AudioFormat::new(self.output_rate, input.channels, input.sample_format);
         self.ensure_resampler(input)?;
@@ -299,6 +313,28 @@ mod tests {
             format(element.output_media_caps()),
             AudioFormatCaps::any().with_rate(44_100)
         );
+    }
+
+    /// A buffer that states no format, in an element told no channel count,
+    /// is refused (#812). It was resampled as stereo, whatever it was.
+    #[test]
+    fn a_buffer_of_unknown_channels_is_refused() {
+        let unstamped = || {
+            let arena = SharedArena::new(1_920, 1).unwrap();
+            let slot = arena.acquire().unwrap();
+            Buffer::new(
+                MemoryHandle::with_len(slot, 1_920),
+                Metadata::from_sequence(0),
+            )
+        };
+
+        let mut element = AudioResampleElement::new();
+        let error = element.transform(unstamped()).unwrap_err().to_string();
+        assert!(error.contains("Metadata.format"), "{error}");
+
+        let mut element = AudioResampleElement::new().with_channels(1);
+        let out = element.transform(unstamped()).unwrap().into_single();
+        assert!(out.is_some(), "told a count, it reads the buffer with it");
     }
 
     #[test]

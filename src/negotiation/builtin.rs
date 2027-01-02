@@ -23,7 +23,7 @@
 
 use super::converters::{
     ConversionRequest, ConvertAxes, ConverterElement, ConverterRegistry, ConverterSpec, FormatType,
-    audio_format_conflict,
+    audio_format_conflict, channel_conflict, every_count,
 };
 use crate::buffer::Buffer;
 use crate::element::{Output, Transform};
@@ -370,36 +370,33 @@ fn audioconvert_input_format(request: &ConversionRequest) -> SampleFormat {
 /// into (#778): a sink taking 6 or 2 channels gets 2, not its first.
 fn target_channels(request: &ConversionRequest) -> Option<u16> {
     let (input, output) = audio_ends(request)?;
-    match input.channels.intersect(&output.channels) {
-        None => output
+    if channel_conflict(&input.channels, &output.channels) {
+        return output
             .channels
             .intersect(&CapsValue::Range { min: 1, max: 2 })
             .and_then(|mixed| mixed.fixate())
-            .or_else(|| output.channels.fixate()),
-        Some(CapsValue::Fixed(channels)) => Some(channels),
-        Some(_) => None,
+            .or_else(|| output.channels.fixate());
     }
+    only_count(&input.channels.intersect(&output.channels)?)
 }
 
-/// The channel count `audioconvert` assumes for a buffer that states none
-/// (#742). The count the link delivers, when the input can already be it:
-/// a stream the sink takes is then converted, never mixed on a guess (a
-/// stereo stream from a source declaring 1 or 2 channels into a stereo sink
-/// stays stereo, and one declaring any count into a 6-channel sink is not
-/// read as stereo). Otherwise the input's own count, which is exact when
-/// there is a mix to make: the planner mixes only from an input that
-/// declares nothing but mono, or nothing but stereo (#778). With no count
-/// to deliver, nothing is mixed.
+/// The one channel count a declaration leaves, when it leaves one.
+fn only_count(channels: &CapsValue<u16>) -> Option<u16> {
+    let first = channels.fixate()?;
+    every_count(channels, |count| count == first).then_some(first)
+}
+
+/// The channel count `audioconvert` takes a buffer that states none to have.
+/// The input's, when it declares one (#742); what the link delivers, when it
+/// leaves the count open, as it is then the only count anybody has named. An
+/// input that lists several may have sent any of them: `None`, and the
+/// element refuses such a buffer if it has to mix it (#812).
 fn assumed_input_channels(request: &ConversionRequest) -> Option<u16> {
     let (input, _) = audio_ends(request)?;
-    target_channels(request)
-        .filter(|&target| {
-            input
-                .channels
-                .intersect(&CapsValue::Fixed(target))
-                .is_some()
-        })
-        .or_else(|| input.channels.fixate())
+    if input.channels.is_any() {
+        return target_channels(request);
+    }
+    only_count(&input.channels)
 }
 
 // ============================================================================
@@ -506,18 +503,16 @@ pub fn builtin_registry() -> ConverterRegistry {
             // needs one too (it runs first: the planner breaks the tie on
             // cost), the input's otherwise. The resampler changes neither.
             // An `audioconvert` that keeps the input's sample format (#741)
-            // delivers the one it read the buffer as.
+            // delivers the one it read the buffer as. With no one channel
+            // count, the element is told none, and refuses such a buffer
+            // (#812).
             let format = target_sample_format(request).or_else(|| {
                 needs_audioconvert(request).then(|| audioconvert_input_format(request))
             });
             if let Some(format) = format {
                 element = element.with_format(format);
             }
-            let channels = target_channels(request).or_else(|| match &request.input {
-                FormatCaps::AudioRaw(caps) => caps.channels.fixate(),
-                _ => None,
-            });
-            if let Some(channels) = channels {
+            if let Some(channels) = target_channels(request) {
                 element = element.with_channels(channels);
             }
             Box::new(element)
@@ -718,7 +713,9 @@ mod tests {
     /// source takes any, and mixed from that guess to the sink's count: a
     /// stereo stream from a source declaring 1 or 2 was read as mono with
     /// every sample doubled, and a 6-channel stream from a source declaring
-    /// any was "2 channels" that cannot be mixed into 6.
+    /// any was "2 channels" that cannot be mixed into 6. Of a source that
+    /// lists several counts there is nothing to read it as, and the buffer is
+    /// refused (#812).
     #[test]
     fn an_unstamped_buffer_is_mixed_only_from_a_pinned_count() {
         let mono_or_stereo = AudioFormatCaps {
@@ -727,20 +724,30 @@ mod tests {
         };
         let mut convert = audio_converter(
             "audioconvert",
-            &audio_request(mono_or_stereo, AudioFormatCaps::s16().with_channels(2)),
+            &audio_request(
+                mono_or_stereo.clone(),
+                AudioFormatCaps::s16().with_channels(2),
+            ),
         );
         let four_stereo_frames: Vec<u8> = [0.5f32, -0.5, 0.25, -0.25, 0.0, 1.0, -1.0, 0.0]
             .iter()
             .flat_map(|s| s.to_le_bytes())
             .collect();
-        let out = convert
+        let error = convert
             .transform(audio_buffer(&four_stereo_frames, None))
+            .expect_err("mono or stereo: nothing says which")
+            .to_string();
+        assert!(error.contains("Metadata.format"), "{error}");
+        let stereo = crate::format::AudioFormat::new(48_000, 2, SampleFormat::F32Le);
+        let out = convert
+            .transform(audio_buffer(&four_stereo_frames, Some(stereo)))
             .unwrap()
             .into_single()
             .unwrap();
+        let converted = [16384, -16384, 8192, -8192, 0, 32767, -32768, 0];
         assert_eq!(
             s16_samples(&out),
-            [16384, -16384, 8192, -8192, 0, 32767, -32768, 0],
+            converted,
             "a stereo stream the sink takes is converted, not mixed"
         );
         // A buffer that states mono is still upmixed: what it states wins.
@@ -755,6 +762,19 @@ mod tests {
             .into_single()
             .unwrap();
         assert_eq!(s16_samples(&out), [16384, 16384, -16384, -16384]);
+
+        // A sink that takes both counts asks for no mix, and then the count
+        // is nothing the converter needs.
+        let mut convert = audio_converter(
+            "audioconvert",
+            &audio_request(mono_or_stereo, AudioFormatCaps::s16()),
+        );
+        let out = convert
+            .transform(audio_buffer(&four_stereo_frames, None))
+            .unwrap()
+            .into_single()
+            .unwrap();
+        assert_eq!(s16_samples(&out), converted);
 
         let mut convert = audio_converter(
             "audioconvert",
@@ -839,18 +859,14 @@ mod tests {
     /// reach it, which are what an `audioconvert` ahead of it delivers when
     /// the link needs one too, and the source's otherwise. The resampler
     /// stamps its output with what it assumed at the output rate, so the
-    /// stamp says which fallback it used. Left to its defaults it reads
-    /// every such buffer as F32 stereo.
+    /// stamp says which fallback it used. Where the link names no one count
+    /// it is told none, and refuses the buffer.
     #[test]
     fn the_audioresample_factory_says_what_an_unstamped_buffer_is() {
         let resampled = |input: AudioFormatCaps, output: AudioFormatCaps| {
             let mut resample = audio_converter("audioresample", &audio_request(input, output));
-            let out = resample
-                .transform(audio_buffer(&[0u8; 4_800], None))
-                .unwrap()
-                .into_single()
-                .unwrap();
-            out.metadata().format.clone()
+            let out = resample.transform(audio_buffer(&[0u8; 4_800], None))?;
+            Ok::<_, crate::error::Error>(out.into_single().unwrap().metadata().format.clone())
         };
         let stated = |rate, channels, format| {
             Some(crate::format::MediaFormat::AudioRaw(
@@ -863,7 +879,8 @@ mod tests {
             resampled(
                 AudioFormatCaps::s16().with_rate(44_100).with_channels(1),
                 AudioFormatCaps::s16().with_rate(48_000).with_channels(1),
-            ),
+            )
+            .unwrap(),
             stated(48_000, 1, SampleFormat::S16Le)
         );
         // Behind an `audioconvert` (a FORMAT | RATE chain): what it
@@ -872,26 +889,37 @@ mod tests {
             resampled(
                 AudioFormatCaps::f32().with_rate(48_000).with_channels(2),
                 AudioFormatCaps::s16().with_rate(44_100).with_channels(1),
-            ),
+            )
+            .unwrap(),
             stated(44_100, 1, SampleFormat::S16Le)
         );
-        // A source that lists its counts into a sink that takes any: the
-        // count it lists first. That is a guess, and a harmful one here:
-        // an unstamped stereo buffer from such a source is resampled as
-        // mono, its two channels through one filter. A source is not told
-        // which count the plan fixated, so it may deliver another (#812);
-        // until it is, a source that lists counts must stamp its buffers.
-        // `audioconvert` takes the same guess but never mixes on it (#742).
+        // A source that leaves its count open into a sink that pins one: the
+        // only count the link names.
         assert_eq!(
             resampled(
+                AudioFormatCaps::s16().with_rate(44_100),
+                AudioFormatCaps::s16().with_rate(48_000).with_channels(6),
+            )
+            .unwrap(),
+            stated(48_000, 6, SampleFormat::S16Le)
+        );
+        // A source that lists its counts into a sink that takes any may have
+        // sent either (#812). It was read as the count listed first, so an
+        // unstamped stereo buffer was resampled as mono, its two channels
+        // through one filter. Nor is there a count to read it as when
+        // neither end names one.
+        for channels in [CapsValue::List(vec![1, 2]), CapsValue::Any] {
+            let error = resampled(
                 AudioFormatCaps {
-                    channels: CapsValue::List(vec![1, 2]),
+                    channels,
                     ..AudioFormatCaps::s16().with_rate(44_100)
                 },
                 AudioFormatCaps::s16().with_rate(48_000),
-            ),
-            stated(48_000, 1, SampleFormat::S16Le)
-        );
+            )
+            .expect_err("no channel count to read the buffer as")
+            .to_string();
+            assert!(error.contains("Metadata.format"), "{error}");
+        }
     }
 
     /// The audio factories change a property only where the ends disagree
@@ -921,6 +949,11 @@ mod tests {
             // A sink that lists a count no converter mixes into gets the
             // one it can mix into (#778), not the one it lists first.
             (CapsValue::Fixed(1), CapsValue::List(vec![6, 2]), Some(2)),
+            // A source that may deliver a count the sink refuses is mixed
+            // into one it takes (#812), whatever else the two share.
+            (mono_or_stereo(), CapsValue::Fixed(1), Some(1)),
+            (mono_or_stereo(), CapsValue::List(vec![6, 2]), Some(2)),
+            (mono_or_stereo(), mono_or_stereo(), None),
         ];
         for (input, output, expected) in cases {
             let label = format!("{input:?} -> {output:?}");

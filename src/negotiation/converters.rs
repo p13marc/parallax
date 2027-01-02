@@ -16,7 +16,7 @@
 //! emitted: it would leave a running pipeline quietly producing wrong frames.
 
 use crate::element::Transform;
-use crate::format::{AudioFormatCaps, FormatCaps, FormatMemoryCap, MediaFormat};
+use crate::format::{AudioFormatCaps, CapsValue, FormatCaps, FormatMemoryCap, MediaFormat};
 use crate::memory::MemoryType;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -178,22 +178,46 @@ pub enum CapsConflict {
     Incompatible,
 }
 
+/// Whether `test` holds for every channel count this declaration names. `Any`
+/// names none: what such a source delivers is checked per buffer.
+pub(crate) fn every_count(channels: &CapsValue<u16>, test: impl Fn(u16) -> bool) -> bool {
+    match channels {
+        CapsValue::Fixed(count) => test(*count),
+        CapsValue::Range { min, max } => (*min..=*max).all(test),
+        CapsValue::List(counts) => counts.iter().all(|count| test(*count)),
+        CapsValue::Any => true,
+    }
+}
+
+/// Whether a source declaring `source` channels may deliver a count the sink
+/// does not take. An element is never told the count a link fixates, so a
+/// source that lists several may deliver any of them, and meeting the sink on
+/// one is not enough (#812).
+pub(crate) fn channel_conflict(source: &CapsValue<u16>, sink: &CapsValue<u16>) -> bool {
+    source.intersect(sink).is_none() || !every_count(source, |count| sink.accepts(&count))
+}
+
 /// Whether two raw-audio caps disagree on the [`ConvertAxes::FORMAT`]
 /// axis: on the sample format or on the channel count, both of which
 /// `audioconvert` changes. The one rule for `diff_caps` and for the
 /// `audioresample` factory, which has to know whether an `audioconvert`
 /// runs ahead of it to say what a buffer that states no format reaches it
 /// as (#741).
-pub(crate) fn audio_format_conflict(a: &AudioFormatCaps, b: &AudioFormatCaps) -> bool {
-    a.sample_format.intersect(&b.sample_format).is_none()
-        || a.channels.intersect(&b.channels).is_none()
+pub(crate) fn audio_format_conflict(source: &AudioFormatCaps, sink: &AudioFormatCaps) -> bool {
+    source
+        .sample_format
+        .intersect(&sink.sample_format)
+        .is_none()
+        || channel_conflict(&source.channels, &sink.channels)
 }
 
-/// Report which axes prevent `source` and `sink` caps from intersecting.
+/// Report which axes `source` and `sink` caps disagree on.
 ///
-/// Returns `None` when they already intersect — no converter is needed.
-/// `Any` never conflicts, and `Fixed(1920)` against `Range { 1280..=1920 }`
-/// does not conflict either (it fixates to 1920).
+/// Returns `None` when they agree — no converter is needed. `Any` never
+/// conflicts, and `Fixed(1920)` against `Range { 1280..=1920 }` does not
+/// conflict either (it fixates to 1920). Audio channel counts are stricter: a
+/// source that declares several may deliver any of them, so `List([1, 6])`
+/// against `Fixed(1)` is a `FORMAT` conflict.
 pub fn diff_caps(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> Option<CapsConflict> {
     let mut axes = ConvertAxes::NONE;
 
