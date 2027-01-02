@@ -349,10 +349,6 @@ impl<E: AudioEncoder + 'static> Transform for AudioEncoderElement<E> {
     /// Everything the encoder still holds, in one output: at the end of
     /// the stream this is called once, and what it does not return is
     /// lost.
-    ///
-    /// It is also called on every flushing seek, where the answer is
-    /// thrown away; `handle_downstream_event` is what makes it answer
-    /// again afterwards.
     fn flush(&mut self) -> Result<Output> {
         if self.flushed {
             return Ok(Output::None);
@@ -370,12 +366,10 @@ impl<E: AudioEncoder + 'static> Transform for AudioEncoderElement<E> {
     /// - the sample clock. Kept, it would count on from the old position
     ///   whenever the new one cannot be told from "unstamped" — and after
     ///   a seek to the start it cannot: the buffers are stamped zero;
-    /// - the `flushed` latch. The executor calls `flush()` on every
-    ///   `FlushStart` and discards the answer, so the first seek of a run
-    ///   used the drain up and the real end of stream lost its tail —
-    ///   what `AudioDecoderElement` had until #265;
-    /// - what the encoder holds. That discarded `flush()` has normally
-    ///   drained it, but not if it failed, and not the codec's own state.
+    /// - the `flushed` latch. A seek back from the end of the stream finds
+    ///   it set, and the next end needs its drain;
+    /// - what the encoder holds: samples short of a frame, and the codec's
+    ///   own state.
     fn handle_downstream_event(
         &mut self,
         event: crate::event::Event,
@@ -491,10 +485,8 @@ mod tests {
         }
     }
 
-    /// What the executor does to a transform on a flushing seek: the
-    /// drain, thrown away, and then the event.
+    /// What the executor does to a transform on a flushing seek.
     fn seek(element: &mut AudioEncoderElement<Framer>) {
-        let _ = element.flush();
         let event = element.handle_downstream_event(crate::event::Event::FlushStart);
         assert!(event.is_some(), "the flush goes on downstream");
     }
@@ -632,21 +624,22 @@ mod tests {
         // too.
         assert_eq!(
             read(element.transform(pcm(960, at(0))).unwrap()),
-            [(2, 0, 20, false)]
+            [(1, 0, 20, false)]
         );
         assert_eq!(
             read(element.transform(pcm(960, at(20))).unwrap()),
-            [(3, 20, 20, false)]
+            [(2, 20, 20, false)]
         );
     }
 
-    /// The executor drains a transform on every flushing seek and throws
-    /// the answer away. The end of the stream still gets its own.
+    /// A seek in the middle drops the samples held, and one back from the end
+    /// of the stream re-arms the drain: the next end gets its own.
     #[test]
     fn a_seek_does_not_eat_the_end_of_stream_drain() {
         let mut element = AudioEncoderElement::new_s16(Framer::new(), RATE, 2).unwrap();
         let _ = element.transform(pcm(100, at(0))).unwrap();
         seek(&mut element);
+        assert!(read(element.flush().unwrap()).is_empty(), "all dropped");
         seek(&mut element);
 
         assert!(read(element.transform(pcm(100, at(5_000))).unwrap()).is_empty());

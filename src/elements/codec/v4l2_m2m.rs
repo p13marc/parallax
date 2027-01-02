@@ -555,6 +555,21 @@ fn deliver(
     written
 }
 
+/// Where the packets of a drain go that nobody wants: a seek has left the
+/// frames they are of.
+struct Discarded;
+
+impl PacketSink for Discarded {
+    fn write(
+        &mut self,
+        _capacity: usize,
+        _of: PacketOf,
+        _fill: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
 impl Streaming {
     /// Return finished OUTPUT buffers to the free pool.
     fn reclaim_output_buffers(&self) {
@@ -829,6 +844,21 @@ impl VideoEncoder for V4l2M2mH264Encoder {
         streaming.reclaim_output_buffers();
         streaming.drained = true;
         Ok(())
+    }
+
+    /// The driver is holding frames the element has forgotten (#832): left
+    /// in there, their packets would come out after the seek with no frame
+    /// to be described by. So they are drained and dropped, which also leaves
+    /// the queues as a [`flush`](VideoEncoder::flush) does — the next frame
+    /// restarts them.
+    fn reset(&mut self) {
+        if let Err(e) = VideoEncoder::flush(self, &mut Discarded) {
+            // What the driver still holds cannot be told from what follows.
+            // Without queues the next frame configures them from scratch.
+            tracing::warn!("V4L2 M2M: the drain for a seek failed, restarting the queues: {e}");
+            self.streaming = None;
+        }
+        self.held.clear();
     }
 
     fn codec_data(&self) -> Option<Vec<u8>> {
@@ -1205,6 +1235,41 @@ mod tests {
         assert_eq!(out.packets.len(), 1);
     }
 
+    /// A seek's drain runs through the packets without asking for memory to
+    /// put them in, and leaves no parameter sets waiting (#832).
+    #[test]
+    fn a_discarded_packet_is_never_written() {
+        let of = PacketOf {
+            frame: FrameId(1),
+            keyframe: None,
+        };
+        Discarded
+            .write(usize::MAX, of, &mut |_| panic!("asked for the packet"))
+            .unwrap();
+
+        let (mut found, mut held) = (None, Vec::new());
+        let mut codec_data = CodecData {
+            h264: true,
+            found: &mut found,
+            held: &mut held,
+        };
+        let headers: &[u8] = &[
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+        ];
+        for packet in [headers, &[0, 0, 0, 1, 0x65, 0x88]] {
+            deliver(
+                packet,
+                BufferFlags::empty(),
+                FrameId(1),
+                &mut codec_data,
+                &mut Discarded,
+            )
+            .unwrap();
+        }
+        assert!(held.is_empty());
+        assert!(found.is_some(), "what they said is kept");
+    }
+
     /// What the encoder still held.
     fn flush(encoder: &mut V4l2M2mH264Encoder) -> Result<Vec<Vec<u8>>> {
         let mut out = crate::elements::codec::OwnedPackets::default();
@@ -1494,6 +1559,24 @@ mod tests {
 
         // Repeated flush without new input is a no-op.
         assert!(flush(&mut encoder).expect("idempotent flush").is_empty());
+
+        // A seek (#832): what the driver holds is dropped, and the next
+        // frames' packets are theirs alone, each naming its own frame.
+        for seq in 0..4 {
+            let frame = test_frame(640, 480, input_format, seq);
+            encode(&mut encoder, frame.as_view()).expect("encode before the seek");
+        }
+        encoder.reset();
+        let mut out = crate::elements::codec::OwnedPackets::default();
+        for id in [100, 101, 102] {
+            let frame = test_frame(640, 480, input_format, id);
+            encoder
+                .encode(frame.as_view(), FrameId(id), &mut out)
+                .expect("encode after the seek");
+        }
+        VideoEncoder::flush(&mut encoder, &mut out).expect("flush after the seek");
+        let ids: Vec<u64> = out.packets.iter().map(|(of, _)| of.frame.0).collect();
+        assert_eq!(ids, [100, 101, 102], "nothing from before the seek");
     }
 
     /// Hardware-gated: live bitrate and GOP changes on a *streaming* encoder.

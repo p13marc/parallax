@@ -5,6 +5,7 @@
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{Output, Transform};
 use crate::error::Result;
+use crate::event::Event;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -329,6 +330,15 @@ impl Transform for Chunk {
         self.process_all(buffer).map(Output::from)
     }
 
+    /// A flush is a seek: what is held comes from before it (#832).
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart) {
+            self.pending.clear();
+            self.pending_metadata = None;
+        }
+        Some(event)
+    }
+
     /// The bytes that did not fill a chunk, as a last short one.
     fn flush(&mut self) -> Result<Output> {
         self.take_remaining().map(Output::from)
@@ -565,6 +575,27 @@ mod tests {
         // Flush remainder
         let remainder = chunk.take_remaining().unwrap().unwrap();
         assert_eq!(remainder.as_bytes(), &[4, 5]);
+    }
+
+    /// The bytes waiting for a full chunk are from before a seek, and so is
+    /// the metadata they would lend it (#832).
+    #[test]
+    fn a_seek_drops_the_unfinished_chunk() {
+        let mut chunk = Chunk::new(3);
+        assert!(
+            chunk
+                .transform(create_test_buffer(&[1, 2], 0))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(chunk.handle_downstream_event(Event::FlushStart).is_some());
+        assert!(chunk.flush().unwrap().is_empty());
+
+        let mut after = create_test_buffer(&[7, 8, 9], 1);
+        after.metadata_mut().stream_id = 5;
+        let out = chunk.transform(after).unwrap().into_single().unwrap();
+        assert_eq!(out.as_bytes(), &[7, 8, 9]);
+        assert_eq!(out.metadata().stream_id, 5);
     }
 
     #[test]

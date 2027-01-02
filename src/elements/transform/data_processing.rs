@@ -11,6 +11,7 @@
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{Output, Transform};
 use crate::error::Result;
+use crate::event::Event;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use crate::metadata::Metadata;
 use std::collections::HashSet;
@@ -766,6 +767,15 @@ impl Transform for BufferJoin {
         Ok(Output::none())
     }
 
+    /// A flush is a seek: what is held comes from before it (#832).
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart) {
+            self.pending.clear();
+            self.pending_size = 0;
+        }
+        Some(event)
+    }
+
     /// What is still waiting to be joined, joined.
     fn flush(&mut self) -> Result<Output> {
         self.take_remaining().map(Output::from)
@@ -928,6 +938,15 @@ impl Transform for BufferConcat {
         Ok(Output::none())
     }
 
+    /// A flush is a seek: what is held comes from before it (#832).
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart) {
+            self.pending.clear();
+            self.pending_count = 0;
+        }
+        Some(event)
+    }
+
     /// What is still waiting to be concatenated, as one buffer.
     fn flush(&mut self) -> Result<Output> {
         self.take_remaining().map(Output::from)
@@ -969,6 +988,34 @@ mod tests {
         }
         let handle = MemoryHandle::with_len(slot, data.len());
         Buffer::new(handle, Metadata::from_sequence(seq))
+    }
+
+    /// What waits to be joined is from before a seek (#832).
+    #[test]
+    fn a_seek_drops_what_waits_to_be_joined() {
+        let mut join = BufferJoin::new(b"-".to_vec()).with_count(3);
+        join.transform(make_buffer(b"old", 0)).unwrap();
+        assert!(join.handle_downstream_event(Event::FlushStart).is_some());
+        assert!(join.flush().unwrap().is_empty());
+
+        join.transform(make_buffer(b"a", 1)).unwrap();
+        join.transform(make_buffer(b"b", 2)).unwrap();
+        let out = join.flush().unwrap().into_single().unwrap();
+        assert_eq!(out.as_bytes(), b"a-b");
+    }
+
+    /// What waits to be concatenated is from before a seek, and no longer
+    /// counts towards the next buffer (#832).
+    #[test]
+    fn a_seek_drops_what_waits_to_be_concatenated() {
+        let mut concat = BufferConcat::new().with_max_count(2);
+        concat.transform(make_buffer(b"old", 0)).unwrap();
+        assert!(concat.handle_downstream_event(Event::FlushStart).is_some());
+        assert!(concat.flush().unwrap().is_empty());
+
+        assert!(concat.transform(make_buffer(b"a", 1)).unwrap().is_empty());
+        let out = concat.transform(make_buffer(b"b", 2)).unwrap();
+        assert_eq!(out.into_single().unwrap().as_bytes(), b"ab");
     }
 
     // DuplicateFilter tests

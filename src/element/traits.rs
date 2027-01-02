@@ -2734,6 +2734,10 @@ impl<T: Transform + Send + 'static> SendAsyncElementDyn for TransformAdapter<T> 
 
     // #164: without this override the dyn default swallowed the call.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        // What waits here was made from data before the flush (#832).
+        if matches!(event, Event::FlushStart) {
+            self.pending.clear();
+        }
         self.inner.handle_downstream_event(event)
     }
 
@@ -3169,6 +3173,10 @@ impl<T: AsyncTransform + Send + 'static> SendAsyncElementDyn for AsyncTransformA
 
     // #164: without this override the dyn default swallowed the call.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        // What waits here was made from data before the flush (#832).
+        if matches!(event, Event::FlushStart) {
+            self.pending.clear();
+        }
         self.inner.handle_downstream_event(event)
     }
 
@@ -3343,6 +3351,10 @@ impl<D: Demuxer + Send + 'static> SendAsyncElementDyn for DemuxerAdapter<D> {
     }
 
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        // What waits here was made from data before the flush (#832).
+        if matches!(event, Event::FlushStart) {
+            self.pending.clear();
+        }
         self.inner.handle_downstream_event(event)
     }
 
@@ -4229,6 +4241,48 @@ mod tests {
             2
         );
         assert!(SendAsyncElementDyn::take_pending(&mut adapter).is_none());
+    }
+
+    /// Two buffers out of every one, on two pads.
+    struct Twice;
+    impl Demuxer for Twice {
+        fn demux(&mut self, buffer: Buffer) -> Result<RoutedOutput> {
+            let mut routed = RoutedOutput::new();
+            routed.push(PadId(0), buffer.clone());
+            routed.push(PadId(1), buffer);
+            Ok(routed)
+        }
+        fn outputs(&self) -> &[(PadId, Caps)] {
+            &[]
+        }
+        fn on_pad_added(&mut self, _callback: PadAddedCallback) {}
+    }
+
+    /// The outputs waiting in an adapter are from before a seek: every
+    /// adapter that keeps some drops them on `FlushStart` (#832). Only the
+    /// flush at a seek used to, which nothing calls any more.
+    #[tokio::test]
+    async fn a_seek_empties_the_adapters() {
+        let arena = SharedArena::new(64, 8).unwrap();
+        let adapters: [Box<DynAsyncElement<'static>>; 3] = [
+            DynAsyncElement::new_box(TransformAdapter::new(Triple)),
+            DynAsyncElement::new_box(AsyncTransformAdapter::new(AsyncTriple)),
+            DynAsyncElement::new_box(DemuxerAdapter::new(Twice)),
+        ];
+        for (n, mut adapter) in adapters.into_iter().enumerate() {
+            let first = SendAsyncElementDyn::process(&mut adapter, Some(numbered(&arena, 7)))
+                .await
+                .unwrap();
+            assert!(first.is_some());
+            let event =
+                SendAsyncElementDyn::handle_downstream_event(&mut adapter, Event::FlushStart);
+            assert!(event.is_some(), "adapter {n}");
+            assert!(SendAsyncElementDyn::take_pending(&mut adapter).is_none());
+            let waiting = SendAsyncElementDyn::process(&mut adapter, None).await;
+            assert!(waiting.unwrap().is_none(), "adapter {n}");
+            let flushed = SendAsyncElementDyn::flush(&mut adapter).await.unwrap();
+            assert!(flushed.is_empty(), "adapter {n}");
+        }
     }
 
     /// A drain that runs out of output slots part-way hands over what it

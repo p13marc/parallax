@@ -5,6 +5,7 @@
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{Output, Transform};
 use crate::error::Result;
+use crate::event::Event;
 use crate::memory::{OutputArena, OutputBudget, defaults};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -229,6 +230,16 @@ impl Transform for Batch {
         }
     }
 
+    /// A flush is a seek: what is held comes from before it (#832).
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart) {
+            self.pending.clear();
+            self.pending_bytes = 0;
+            self.batch_start = None;
+        }
+        Some(event)
+    }
+
     /// The buffers still waiting for a full batch, as a last short one.
     fn flush(&mut self) -> Result<Output> {
         self.take_remaining().map(Output::from)
@@ -388,6 +399,24 @@ mod tests {
     }
 
     // Batch tests
+
+    /// The buffers of an unfinished batch are from before a seek (#832).
+    #[test]
+    fn a_seek_drops_the_unfinished_batch() {
+        let mut batch = Batch::by_count(3).with_timeout(Duration::from_secs(3600));
+        for n in 0..2 {
+            let out = batch.transform(create_test_buffer(&[1], n)).unwrap();
+            assert!(out.is_none());
+        }
+        assert!(batch.handle_downstream_event(Event::FlushStart).is_some());
+        assert_eq!((batch.pending_count(), batch.pending_bytes()), (0, 0));
+        assert!(batch.batch_start.is_none(), "the timeout starts again");
+        assert!(batch.flush().unwrap().is_empty());
+
+        batch.transform(create_test_buffer(&[7, 8], 2)).unwrap();
+        let out = batch.flush().unwrap().into_single().unwrap();
+        assert_eq!(out.as_bytes(), &[7, 8]);
+    }
 
     #[test]
     fn test_batch_by_count() {

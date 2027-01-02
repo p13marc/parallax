@@ -568,6 +568,9 @@ impl Transform for Dav1dDecoder {
         event: crate::event::Event,
     ) -> Option<crate::event::Event> {
         self.clip.observe(&event);
+        if matches!(event, crate::event::Event::FlushStart) {
+            self.discard_held();
+        }
         Some(event)
     }
 
@@ -581,6 +584,18 @@ impl Transform for Dav1dDecoder {
 }
 
 impl Dav1dDecoder {
+    /// Forget everything from before a flushing seek: the pictures dav1d was
+    /// still working on, the ones waiting to leave, and the metadata of the
+    /// packets they came from (#832).
+    fn discard_held(&mut self) {
+        self.decoder.flush();
+        // `dav1d_flush` is documented to drop what is queued. Asking until it
+        // answers `Again` makes sure of it, and copies nothing.
+        while self.decoder.get_picture().is_ok() {}
+        self.ready.clear();
+        self.pending_meta.clear();
+    }
+
     /// Drain the pictures dav1d still holds (its frame-delay pipeline) at
     /// EOS, one per call until empty.
     fn flush_one(&mut self) -> Result<Option<Buffer>> {

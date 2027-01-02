@@ -31,6 +31,7 @@
 use crate::buffer::Buffer;
 use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
+use crate::event::Event;
 use crate::metadata::RtpMeta;
 
 use std::collections::BTreeMap;
@@ -733,6 +734,15 @@ impl Transform for RtpJitterBuffer {
         self.push(buffer)
     }
 
+    /// A flush is a seek: the packets held are from before it, and so is the
+    /// numbering — the next packet is the first of a stream (#832).
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart) {
+            self.reset();
+        }
+        Some(event)
+    }
+
     /// The packets still held back, in order, gaps counted as lost.
     fn flush(&mut self) -> Result<Output> {
         Ok(Output::from(self.take_remaining()))
@@ -1210,6 +1220,27 @@ mod tests {
             Transform::flush(&mut jb).unwrap().is_empty(),
             "flushed once"
         );
+    }
+
+    /// A seek drops the packets held and the numbering with them (#832): the
+    /// next packet starts a stream, whatever its number, and is not held
+    /// back as one that jumped.
+    #[test]
+    fn a_seek_drops_the_packets_held() {
+        let mut jb = RtpJitterBuffer::new();
+        for seq in [1_000u16, 1_001, 1_003, 30_000] {
+            let out = Transform::transform(&mut jb, create_rtp_buffer(seq, 0, &[0])).unwrap();
+            assert!(out.is_empty(), "still filling");
+        }
+        assert!(jb.handle_downstream_event(Event::FlushStart).is_some());
+        assert_eq!(jb.stats().buffer_level, 0);
+        assert!(Transform::flush(&mut jb).unwrap().is_empty());
+
+        for seq in [20u16, 21] {
+            Transform::transform(&mut jb, create_rtp_buffer(seq, 0, &[0])).unwrap();
+        }
+        let out: Vec<Buffer> = Transform::flush(&mut jb).unwrap().into_iter().collect();
+        assert_eq!(seqs(&out), [20, 21]);
     }
 
     #[test]

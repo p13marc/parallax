@@ -19,6 +19,10 @@
 //!     fn flush(&mut self, out: &mut dyn PacketSink) -> Result<()> {
 //!         // Whatever is still inside, at end of stream.
 //!     }
+//!
+//!     fn reset(&mut self) {
+//!         // A seek: drop whatever is still inside, and take frames again.
+//!     }
 //! }
 //! ```
 
@@ -102,21 +106,22 @@ pub trait VideoEncoder: Send {
 
     /// Forget the stream so far: called when the pipeline flushes (a seek).
     ///
-    /// The executor calls [`flush`](Self::flush) on every `FlushStart` and
-    /// discards what it returns, so an encoder is drained mid-stream and
-    /// must take frames again afterwards; whatever it still holds belongs
-    /// to the position being left. [`AudioEncoder::reset`] is the same hook
-    /// for audio.
+    /// Every frame and every packet still held belongs to the position being
+    /// left and must be dropped here: nothing drains the encoder first, and a
+    /// packet that comes out later names a frame the element has forgotten.
+    /// Afterwards the encoder takes frames again, also when it was drained
+    /// before — a seek back from the end of the stream resets an encoder
+    /// whose [`flush`](Self::flush) has run. [`AudioEncoder::reset`] is the
+    /// same hook for audio.
     ///
-    /// The default does nothing, which is right for an encoder that holds
-    /// nothing and takes frames after a drain (openh264, V4L2 M2M, which
-    /// restarts itself). One that refuses frames after a drain — rav1e —
-    /// must start over here. The first frame after the reset is a keyframe
+    /// There is no default, so that an encoder with a lookahead cannot
+    /// inherit one that does nothing (#832); an encoder that holds nothing
+    /// has an empty body. The first frame after the reset is a keyframe
     /// either way: `EncoderElement` asks for one through
     /// [`force_keyframe`](Self::force_keyframe).
     ///
     /// [`AudioEncoder::reset`]: super::AudioEncoder::reset
-    fn reset(&mut self) {}
+    fn reset(&mut self);
 
     /// Get codec-specific header data (optional).
     ///

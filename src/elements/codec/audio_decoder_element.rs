@@ -234,11 +234,8 @@ impl<D: AudioDecoder + 'static> Transform for AudioDecoderElement<D> {
     ///   Vorbis's MDCT priming) that belongs to the position being left;
     /// - `current_pts` is a running counter, and continuing it across a seek
     ///   stamps the new position with the old one's timeline;
-    /// - `flushed` is a one-shot latch, and the executor calls `flush()` on
-    ///   every `FlushStart` with the output *discarded* — so the first seek
-    ///   of a run consumed the drain and the real EOS tail was lost. Exactly
-    ///   the per-cycle latch `H264Decoder` documents; the audio side never
-    ///   got it.
+    /// - `flushed` is a one-shot latch: a seek back from the end of the
+    ///   stream finds it set, and the next end would lose its tail.
     fn handle_downstream_event(
         &mut self,
         event: crate::event::Event,
@@ -413,7 +410,6 @@ mod tests {
     fn a_flush_resets_the_decoder_every_time_not_just_once() {
         let mut el = AudioDecoderElement::new(SpyDecoder::default());
         for _ in 0..3 {
-            let _ = el.flush();
             el.handle_downstream_event(Event::FlushStart);
         }
         assert_eq!(el.decoder.resets, 3);
@@ -421,23 +417,22 @@ mod tests {
 
     #[test]
     fn a_seek_does_not_eat_the_eos_drain() {
-        // The executor calls `flush()` on FlushStart and discards it. The
-        // `flushed` latch used to survive that, so after the first seek of a
-        // run the real EOS tail was silently dropped.
+        // The `flushed` latch used to survive a seek back from the end of the
+        // stream, so the tail of the next end was silently dropped.
         let mut el = AudioDecoderElement::new(SpyDecoder::default());
         let _ = el.transform(packet(Some(ClockTime::ZERO))).unwrap();
 
-        // The seek's discarded drain.
+        // The end, and a seek back from it.
         assert!(matches!(el.flush().unwrap(), Output::Single(_)));
         el.handle_downstream_event(Event::FlushStart);
 
-        // The real one, after fresh data.
+        // The next end, after fresh data.
         let _ = el
             .transform(packet(Some(ClockTime::from_secs(30))))
             .unwrap();
         assert!(
             matches!(el.flush().unwrap(), Output::Single(_)),
-            "EOS drain was consumed by the seek's flush"
+            "the first end consumed the second one's drain"
         );
         assert!(matches!(el.flush().unwrap(), Output::None));
     }

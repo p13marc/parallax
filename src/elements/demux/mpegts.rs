@@ -945,13 +945,33 @@ impl crate::element::Demuxer for TsDemuxElement {
                     .set_stream_total(u64::try_from(seg.stop).ok().filter(|_| seg.stop >= 0));
             }
         }
+        if matches!(event, Event::FlushStart) {
+            self.reset();
+        }
         Some(event)
     }
 
-    /// Drop the half-assembled access unit and the PSI state, keeping the
-    /// byte index — that index is what makes the *next* seek possible.
+    /// The access units still being assembled, each to its pad, and then a
+    /// clean slate: a seek back from the end starts from it.
     fn flush(&mut self) -> Result<crate::element::RoutedOutput> {
         let routed = Self::route(self.demux.flush());
+        self.reset();
+        Ok(routed)
+    }
+
+    fn take_upstream_event(&mut self) -> Option<Event> {
+        self.refined_out.take()
+    }
+
+    fn take_downstream_event(&mut self) -> Option<Event> {
+        self.staged_down.take()
+    }
+}
+
+impl TsDemuxElement {
+    /// Drop the half-assembled access units and the PSI state, keeping the
+    /// byte index — that index is what makes the *next* seek possible.
+    fn reset(&mut self) {
         self.demux.reset_parser();
         // The rendition forgets its position with the stream it goes with,
         // and what waited is on the far side of the seek.
@@ -975,15 +995,6 @@ impl crate::element::Demuxer for TsDemuxElement {
         self.staged_down = None;
         // And every break so far is behind the flush.
         self.anchored = self.demux.discontinuities();
-        Ok(routed)
-    }
-
-    fn take_upstream_event(&mut self) -> Option<Event> {
-        self.refined_out.take()
-    }
-
-    fn take_downstream_event(&mut self) -> Option<Event> {
-        self.staged_down.take()
     }
 }
 
@@ -1178,7 +1189,7 @@ mod tests {
 
         // The flush trio arrives; the demuxer arms itself to judge the next
         // PTS. The source's Segment reports where it actually resumed.
-        el.flush().unwrap();
+        el.handle_downstream_event(Event::FlushStart);
         el.handle_downstream_event(Event::Segment(crate::event::SegmentEvent::new_bytes(
             first_offset,
             None,
@@ -1202,7 +1213,7 @@ mod tests {
 
         // Round 2 lands within the threshold: refinement ends, nothing more
         // is staged, and the executor is free to post SeekDone.
-        el.flush().unwrap();
+        el.handle_downstream_event(Event::FlushStart);
         el.maybe_refine(&[frame_with_pts(ClockTime::from_millis(4_800))]);
         assert!(el.take_upstream_event().is_none());
         assert!(el.refine.is_none(), "the seek is no longer in flight");
@@ -1630,13 +1641,36 @@ mod tests {
         use crate::elements::streaming::m3u8::AUDIO_RENDITION_STREAM as RENDITION;
         use breaks::*;
         let mut el = TsDemuxElement::new();
-        feed_from(&mut el, &packed(1_000, 4), RENDITION, false, Some(0));
-        Demuxer::flush(&mut el).unwrap();
+        // Not ahead of the first picture after the seek, where `trim_lead`
+        // would let it go.
+        feed_from(&mut el, &packed(5_020, 4), RENDITION, false, Some(0));
+        el.handle_downstream_event(Event::FlushStart);
         let mut ts = mux();
         let mut out = feed_from(&mut el, &video(&mut ts, 5_000), 0, false, Some(0)).0;
         out.extend(feed_from(&mut el, &video(&mut ts, 5_040), 0, false, None).0);
         out.extend(drain(&mut el).0);
         assert!(out.iter().all(|u| u.video), "{out:#?}");
+    }
+
+    /// A seek drops the access unit still being assembled (#832): a picture
+    /// has no end of its own, so one is always held, and it would come out
+    /// after the seek, or at the end of the stream.
+    #[test]
+    fn a_seek_drops_the_unit_being_assembled() {
+        use crate::element::Demuxer;
+        use breaks::*;
+        let held = |seek: bool| {
+            let mut el = TsDemuxElement::new();
+            let mut ts = mux();
+            feed(&mut el, &video(&mut ts, 1_000), false);
+            feed(&mut el, &video(&mut ts, 1_040), false);
+            if seek {
+                el.handle_downstream_event(Event::FlushStart);
+            }
+            el.flush().unwrap().0.len()
+        };
+        assert_eq!(held(false), 1, "the last picture is held until the end");
+        assert_eq!(held(true), 0, "and not past a seek");
     }
 
     /// At end of stream whatever waits leaves, and sound the pictures never
@@ -1727,7 +1761,7 @@ mod tests {
         // The seek: a flush, then the same stream from somewhere else in it.
         // A fresh muxer stands in for "somewhere else": the tables again,
         // then pictures and sound arriving in different calls.
-        el.flush().unwrap();
+        el.handle_downstream_event(Event::FlushStart);
         let mut later = mux();
         let calls = [
             feed(&mut el, &video(&mut later, 950_000), false),
@@ -1814,7 +1848,7 @@ mod tests {
             el.handle_upstream_event(&Event::Seek(seek)),
             EventResult::Forward(_)
         ));
-        el.flush().unwrap();
+        el.handle_downstream_event(Event::FlushStart);
         el.maybe_refine(&[frame_with_pts(ClockTime::from_secs(2))]);
         assert!(el.take_upstream_event().is_none());
     }

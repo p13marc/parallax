@@ -239,14 +239,16 @@ pub trait AudioEncoder: Send {
 
     /// Forget the stream so far: called when the pipeline flushes (a seek).
     ///
-    /// The samples still waiting to make a frame belong to the position
-    /// being left, and so does whatever the codec carries from one frame
-    /// into the next. [`AudioDecoder::reset`] is the same hook on the
-    /// other side.
+    /// Every sample and packet still held belongs to the position being
+    /// left, and so does whatever the codec carries from one frame into the
+    /// next: all of it must be dropped here, because nothing drains the
+    /// encoder first, and kept samples would open the first packet after
+    /// the seek. Afterwards the encoder takes samples again, also when it
+    /// was drained before (a seek back from the end of the stream).
+    /// [`AudioDecoder::reset`] is the same hook on the other side.
     ///
-    /// The default does nothing, which is right for an encoder that holds
-    /// nothing between calls. One that accumulates samples must drop them
-    /// here: they would otherwise open the first packet after the seek.
+    /// The default does nothing, which is right only for an encoder that
+    /// holds nothing between calls.
     fn reset(&mut self) {}
 
     /// Get the required frame size in samples per channel.
@@ -529,9 +531,12 @@ pub trait AudioDecoder: Send {
     /// rebuilding its openh264 instance on a flush; the audio wrappers never
     /// had a hook to do it through.
     ///
-    /// The default is a no-op, so a stateless decoder (and any out-of-tree
-    /// one) is unaffected. Codecs with inter-packet state — Opus's overlap,
-    /// Vorbis's MDCT priming, AAC's window — should override it.
+    /// Samples still held are dropped too: nothing drains the decoder first,
+    /// and its next [`flush`](Self::flush) is the end of the stream.
+    ///
+    /// The default is a no-op, for a stateless decoder. Codecs with
+    /// inter-packet state — Opus's overlap, Vorbis's MDCT priming, AAC's
+    /// window — override it.
     fn reset(&mut self) {}
 }
 

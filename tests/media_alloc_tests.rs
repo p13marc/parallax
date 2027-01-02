@@ -752,6 +752,8 @@ mod heap_share {
         ) -> parallax::error::Result<()> {
             Ok(())
         }
+
+        fn reset(&mut self) {}
     }
 
     #[cfg(feature = "h264")]

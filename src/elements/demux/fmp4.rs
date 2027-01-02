@@ -136,6 +136,14 @@ impl FMp4Demux {
         self.parser.discontinuity();
     }
 
+    /// Forget the position, keep the tracks: a box cut in half by a seek is
+    /// not the start of anything.
+    fn reset(&mut self) {
+        self.parser.reset();
+        self.started = false;
+        self.staged_down = None;
+    }
+
     /// Route what the parser staged: one arena slot for the lot, a slice of
     /// it per sample.
     fn take(&mut self) -> Result<RoutedOutput> {
@@ -218,17 +226,18 @@ impl Demuxer for FMp4Demux {
         if let Event::Segment(segment) = &event {
             self.source_axis = Some(segment.format);
         }
+        if matches!(event, Event::FlushStart) {
+            self.reset();
+        }
         Some(event)
     }
 
-    /// Whatever is staged, and then a clean slate for what comes next: a
-    /// box cut in half by a seek is not the start of anything.
+    /// Whatever is staged, and then a clean slate: a seek back from the end
+    /// starts from it.
     fn flush(&mut self) -> Result<RoutedOutput> {
         // A refusal is reported after the reset: the slate is clean either way.
         let routed = self.take();
-        self.parser.reset();
-        self.started = false;
-        self.staged_down = None;
+        self.reset();
         routed
     }
 
@@ -338,10 +347,26 @@ mod tests {
         }
 
         // After a flush nothing is anchored, so nothing is re-anchored.
-        Demuxer::flush(&mut demux).unwrap();
+        let _ = demux.handle_downstream_event(Event::FlushStart);
         demux.discontinuity();
         assert!(!demux.push(H264[1]).unwrap().0.is_empty());
         assert!(demux.take_downstream_event().is_none());
+    }
+
+    /// A seek in the middle of a box drops the half of it (#832): read on
+    /// from, the next segment would be taken for the rest of that box. The
+    /// tracks stay, so no init segment is asked for.
+    #[test]
+    fn a_seek_drops_the_half_read_box() {
+        let mut demux = FMp4Demux::new();
+        feed(&mut demux, &H264[..2], usize::MAX);
+        let half = H264[2].len() / 2;
+        assert!(demux.push(&H264[2][..half]).unwrap().0.is_empty());
+
+        assert!(demux.handle_downstream_event(Event::FlushStart).is_some());
+        let after = demux.push(H264[1]).unwrap().0;
+        assert_eq!(on_pad(&after, VIDEO).len(), 25, "the whole segment");
+        assert!(after.iter().all(|(_, b)| !b.metadata().is_discont()));
     }
 
     /// A TIME seek is the source's when the source counts in time.

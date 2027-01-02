@@ -1646,6 +1646,7 @@ impl std::fmt::Debug for Mp4FileSink {
 
 use crate::buffer::{Buffer, MemoryHandle};
 use crate::element::{Output, Transform};
+use crate::event::Event;
 use crate::memory::SharedArena;
 use crate::metadata::Metadata;
 use std::io::Cursor;
@@ -1691,6 +1692,10 @@ impl Mp4MuxTransformConfig {
 /// input frames in memory and outputs the complete MP4 file on `flush()`.
 /// For streaming use cases, consider using fragmented MP4 (fMP4) or MPEG-TS.
 ///
+/// A flushing seek starts the file over: it holds what follows the seek. Once
+/// the file has gone out, at the end of the stream, there is no second one,
+/// and the frames of a seek back from there are dropped with a warning.
+///
 /// # Example
 ///
 /// ```rust,ignore
@@ -1705,8 +1710,11 @@ impl Mp4MuxTransformConfig {
 pub struct Mp4MuxTransform {
     config: Mp4MuxTransformConfig,
     track: H264Track<Cursor<Vec<u8>>>,
-    /// Whether we've already flushed
-    flushed: bool,
+    /// The file has gone out, at an end of the stream. There is one per
+    /// element: a second would be appended to it by whatever writes them.
+    handed_out: bool,
+    /// Frames that came after that have been warned about.
+    warned_late: bool,
 }
 
 impl Mp4MuxTransform {
@@ -1715,7 +1723,8 @@ impl Mp4MuxTransform {
         Self {
             config,
             track: H264Track::new(),
-            flushed: false,
+            handed_out: false,
+            warned_late: false,
         }
     }
 
@@ -1727,6 +1736,15 @@ impl Mp4MuxTransform {
 
 impl Transform for Mp4MuxTransform {
     fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        if self.handed_out {
+            if !std::mem::replace(&mut self.warned_late, true) {
+                tracing::warn!(
+                    "MP4 mux: the file went out at the end of the stream; the frames of a \
+                     seek back from there are dropped"
+                );
+            }
+            return Ok(Output::none());
+        }
         self.track.take(
             &buffer,
             (&self.config.sps, &self.config.pps),
@@ -1741,8 +1759,23 @@ impl Transform for Mp4MuxTransform {
         Ok(Output::none())
     }
 
+    /// A flushing seek starts the file over, so it holds what follows the
+    /// seek (#832) — unless it has already gone out.
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart) && !self.handed_out {
+            self.track = H264Track::new();
+        }
+        Some(event)
+    }
+
+    /// The file: its `moov` can be written once every frame has come.
     fn flush(&mut self) -> Result<Output> {
-        Output::drain(|| self.flush_one())
+        if self.handed_out {
+            return Ok(Output::none());
+        }
+        let file = self.finished_file()?;
+        self.handed_out = file.is_some();
+        Ok(file.into())
     }
 
     fn input_media_caps(&self) -> crate::format::ElementMediaCaps {
@@ -1767,13 +1800,8 @@ impl Transform for Mp4MuxTransform {
 }
 
 impl Mp4MuxTransform {
-    /// One buffer of what is still held; `None` when there is no more.
-    fn flush_one(&mut self) -> Result<Option<Buffer>> {
-        if self.flushed {
-            return Ok(None);
-        }
-        self.flushed = true;
-
+    /// The track closed and in one buffer; `None` if no frame was written.
+    fn finished_file(&mut self) -> Result<Option<Buffer>> {
         let Some(cursor) = self.track.finish()? else {
             tracing::warn!("MP4 mux: no muxer initialized, no output");
             return Ok(None);
@@ -1815,7 +1843,7 @@ impl std::fmt::Debug for Mp4MuxTransform {
             .field("frame_count", &self.track.frames)
             .field("skipped", &self.track.skipped)
             .field("initialized", &self.track.muxer.is_some())
-            .field("flushed", &self.flushed)
+            .field("handed_out", &self.handed_out)
             .finish()
     }
 }
@@ -2070,6 +2098,54 @@ mod tests {
         assert_eq!(reader.moov.mvhd.duration, samples, "the movie header");
         let track = reader.tracks().get(&1).expect("the video track");
         assert_eq!(track.trak.tkhd.duration, samples, "the track header");
+    }
+
+    /// How many frames the one file `mux` gives at the end of the stream
+    /// holds, or `None` if it gives none.
+    fn frames_in_the_file(mux: &mut Mp4MuxTransform) -> Option<u32> {
+        let file = mux.flush().unwrap().into_single()?;
+        let bytes = file.as_bytes().to_vec();
+        let reader = mp4::Mp4Reader::read_header(Cursor::new(&bytes), bytes.len() as u64)
+            .expect("a readable MP4");
+        Some(reader.tracks()[&1].sample_count())
+    }
+
+    /// A seek starts the file over (#832): it holds what follows, from the
+    /// next keyframe on, and the end of the stream still gives it.
+    #[test]
+    fn a_seek_starts_the_file_over() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        for n in 0..4 {
+            mux.transform(access_unit(n == 0, n * 40, n * 40)).unwrap();
+        }
+        assert!(mux.handle_downstream_event(Event::FlushStart).is_some());
+        assert_eq!(frames_in_the_file(&mut mux), None, "nothing since the seek");
+
+        // Back to the start, which the track written so far would refuse.
+        mux.handle_downstream_event(Event::FlushStart);
+        for n in 0..3 {
+            mux.transform(access_unit(n == 0, n * 40, n * 40)).unwrap();
+        }
+        assert_eq!(frames_in_the_file(&mut mux), Some(3));
+    }
+
+    /// Once the file has gone out, a seek back from the end of the stream
+    /// makes no second one: whatever writes them would append it to the
+    /// first (#832).
+    #[test]
+    fn a_seek_back_after_the_file_went_out_makes_no_second_file() {
+        let mut mux = Mp4MuxTransform::new(Mp4MuxTransformConfig::new());
+        mux.transform(access_unit(true, 0, 0)).unwrap();
+        mux.transform(access_unit(false, 40, 40)).unwrap();
+        assert_eq!(frames_in_the_file(&mut mux), Some(2));
+
+        mux.handle_downstream_event(Event::FlushStart);
+        for n in 0..3 {
+            let out = mux.transform(access_unit(n == 0, n * 40, n * 40));
+            assert!(out.unwrap().is_empty());
+        }
+        assert_eq!(frames_in_the_file(&mut mux), None);
+        assert_eq!(mux.frame_count(), 2, "and holds none of it in memory");
     }
 
     /// A stream whose producer stamps no picture size is sized by its SPS

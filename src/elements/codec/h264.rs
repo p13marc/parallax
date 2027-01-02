@@ -1261,6 +1261,11 @@ impl super::traits::VideoEncoder for H264Encoder {
         Ok(())
     }
 
+    /// Nothing to drop: openh264 gives each frame's packet back at once. Its
+    /// references are of no more use, and the keyframe `EncoderElement` asks
+    /// for next leaves them behind.
+    fn reset(&mut self) {}
+
     fn codec_data(&self) -> Option<Vec<u8>> {
         // H.264 codec data (SPS/PPS) would be extracted from the first encoded frame
         // For now, return None - the first keyframe contains the headers inline

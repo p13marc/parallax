@@ -6,6 +6,7 @@ use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{AudioResample, ResampleQuality, SampleFormat};
 use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
+use crate::event::Event;
 use crate::format::{
     AudioFormat, AudioFormatCaps, CapsValue, ElementMediaCaps, FormatMemoryCap, MediaFormat,
     MemoryCaps,
@@ -210,8 +211,17 @@ impl Transform for AudioResampleElement {
         Ok(Output::single(output))
     }
 
-    fn flush(&mut self) -> Result<Output> {
-        Output::drain(|| self.flush_one())
+    /// What follows a seek is not continuous with what came before, so the
+    /// resampler's history must not be carried into it. There is no `flush`
+    /// beside this: at the end of the stream the resampler holds no output,
+    /// only the few input samples its kernel was still waiting to see past.
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart)
+            && let Some((resampler, _)) = self.resampler.as_mut()
+        {
+            resampler.reset();
+        }
+        Some(event)
     }
 
     fn name(&self) -> &str {
@@ -234,17 +244,6 @@ impl Transform for AudioResampleElement {
             sample_format: CapsValue::Any,
         };
         ElementMediaCaps::single(FormatMemoryCap::new(caps.into(), MemoryCaps::cpu_only()))
-    }
-}
-
-impl AudioResampleElement {
-    /// One buffer of what is still held; `None` when there is no more.
-    fn flush_one(&mut self) -> Result<Option<Buffer>> {
-        // Reset resampler state for next stream
-        if let Some((resampler, _)) = self.resampler.as_mut() {
-            resampler.reset();
-        }
-        Ok(None)
     }
 }
 
@@ -335,6 +334,40 @@ mod tests {
         let mut element = AudioResampleElement::new().with_channels(1);
         let out = element.transform(unstamped()).unwrap().into_single();
         assert!(out.is_some(), "told a count, it reads the buffer with it");
+    }
+
+    /// After a seek the resampler starts from silence, as at the start of a
+    /// stream: its history is of samples from before the seek (#832).
+    #[test]
+    fn a_seek_forgets_the_resamplers_history() {
+        let arena = SharedArena::new(4_096, 8).unwrap();
+        let level = |value: f32| {
+            let bytes: Vec<u8> = [value; 480].iter().flat_map(|s| s.to_le_bytes()).collect();
+            let mut slot = arena.acquire().unwrap();
+            slot.data_mut()[..bytes.len()].copy_from_slice(&bytes);
+            let mut metadata = Metadata::from_sequence(0);
+            metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
+                48_000,
+                1,
+                SampleFormat::F32Le,
+            )));
+            Buffer::new(MemoryHandle::with_len(slot, bytes.len()), metadata)
+        };
+        let second = |element: &mut AudioResampleElement| {
+            let out = element.transform(level(0.0)).unwrap();
+            out.into_single().unwrap().as_bytes().to_vec()
+        };
+        let element = || AudioResampleElement::new().with_output_rate(44_100);
+
+        let fresh = second(&mut element());
+        let mut carried_on = element();
+        carried_on.transform(level(1.0)).unwrap();
+        assert_ne!(second(&mut carried_on), fresh, "the history is audible");
+
+        let mut sought = element();
+        sought.transform(level(1.0)).unwrap();
+        assert!(sought.handle_downstream_event(Event::FlushStart).is_some());
+        assert_eq!(second(&mut sought), fresh);
     }
 
     #[test]

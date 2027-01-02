@@ -195,7 +195,11 @@ pub trait HwVideoDecoder: Send {
     /// Flush any buffered frames at end-of-stream.
     fn flush(&mut self) -> Result<Vec<GpuFrame>>;
 
-    /// Reset decoder state (e.g., after seek).
+    /// Forget the stream so far: called when the pipeline flushes (a seek).
+    ///
+    /// Frames still held are dropped, not returned, and the decoder takes
+    /// packets again afterwards, from a keyframe on — also after a
+    /// [`flush`](Self::flush).
     fn reset(&mut self) -> Result<()>;
 
     /// Get the codec this decoder handles.

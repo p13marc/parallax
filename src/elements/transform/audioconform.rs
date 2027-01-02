@@ -4,6 +4,7 @@ use crate::buffer::{Buffer, MemoryHandle};
 use crate::converters::{AudioChannelMix, AudioResample, ChannelLayout};
 use crate::element::{Output, Transform};
 use crate::error::{Error, Result};
+use crate::event::Event;
 use crate::format::{AudioFormat, MediaFormat};
 use crate::memory::{OutputArena, OutputBudget, defaults};
 
@@ -208,28 +209,22 @@ impl Transform for AudioConform {
         )))
     }
 
-    fn flush(&mut self) -> Result<Output> {
-        Output::drain(|| self.flush_one())
+    /// What follows a seek is not continuous with what came before, so the
+    /// resampler's history must not be carried into it. There is no `flush`
+    /// beside this: at the end of the stream the resampler holds back at
+    /// most the two input samples its kernel was still waiting to see past —
+    /// 40 microseconds at 48 kHz — and they go.
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::FlushStart)
+            && let Some(resample) = self.stage.as_mut().and_then(|s| s.resample.as_mut())
+        {
+            resample.reset();
+        }
+        Some(event)
     }
 
     fn name(&self) -> &str {
         &self.name
-    }
-}
-
-impl AudioConform {
-    /// Called at end of stream to drain, and on a seek's flush with the
-    /// result discarded. There is nothing worth draining: the resampler
-    /// holds back at most the two input samples its kernel was still
-    /// waiting to see past — 40 microseconds at 48 kHz — and they go. What
-    /// does matter is the other case: after a seek, what follows is not
-    /// continuous with what came before, and the resampler's history must
-    /// not be carried into it.
-    fn flush_one(&mut self) -> Result<Option<Buffer>> {
-        if let Some(resample) = self.stage.as_mut().and_then(|s| s.resample.as_mut()) {
-            resample.reset();
-        }
-        Ok(None)
     }
 }
 
@@ -413,6 +408,30 @@ mod tests {
             .map(|w| (w[1] - w[0]).abs())
             .fold(0f32, f32::max);
         assert!(step < 0.05, "a jump of {step} between samples");
+    }
+
+    /// After a seek the resampler starts from silence, as at the start of a
+    /// stream: its history is of samples from before the seek (#832).
+    #[test]
+    fn a_seek_forgets_the_resamplers_history() {
+        let arena = SharedArena::new(64 * 1024, 8).unwrap();
+        let from = AudioFormat::new(44_100, 2, SampleFormat::F32Le);
+        let start = |conform: &mut AudioConform| {
+            let out = conform.transform(tone(&arena, from, 0, 1024)).unwrap();
+            samples(&out.into_single().expect("a buffer"))
+        };
+        // Cut where the tone is well away from zero.
+        let before = || tone(&arena, from, 0, 1_030);
+
+        let fresh = start(&mut AudioConform::new(TARGET));
+        let mut carried_on = AudioConform::new(TARGET);
+        carried_on.transform(before()).unwrap();
+        assert_ne!(start(&mut carried_on), fresh, "the history is audible");
+
+        let mut sought = AudioConform::new(TARGET);
+        sought.transform(before()).unwrap();
+        assert!(sought.handle_downstream_event(Event::FlushStart).is_some());
+        assert_eq!(start(&mut sought), fresh);
     }
 
     #[test]

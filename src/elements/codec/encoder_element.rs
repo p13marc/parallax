@@ -542,17 +542,14 @@ impl<E: VideoEncoder + 'static> Transform for EncoderElement<E> {
 
     /// A flush starts the encoder over (#565).
     ///
-    /// The executor calls [`flush`](Self::flush) on every `FlushStart` and
-    /// discards the answer, so without this the first seek of a run used up
-    /// the `flushed` latch and the real end of stream lost its tail, and a
-    /// drained encoder that takes no more frames (rav1e) failed on the first
-    /// frame after the seek. As `AudioEncoderElement` does: the encoder's
-    /// [`reset`](VideoEncoder::reset), the frames waiting for their packets
-    /// and any packets a failed drain left behind forgotten, the latch
-    /// re-armed.
+    /// As in `AudioEncoderElement`: the encoder's
+    /// [`reset`](VideoEncoder::reset) drops what it holds, the frames waiting
+    /// for their packets and any packets a failed drain left behind are
+    /// forgotten, and the `flushed` latch is re-armed — a seek back from the
+    /// end of the stream finds it set, and the next end needs its drain.
     ///
     /// And the first frame after it is a keyframe. The packets in flight
-    /// were dropped by the flush, so a decoder downstream has lost what the
+    /// were dropped by the seek, so a decoder downstream has lost what the
     /// next delta frame refers to; an encoder that keeps its GOP across a
     /// reset (openh264, V4L2 M2M) would otherwise send deltas until its next
     /// scheduled keyframe, which by default never comes.
@@ -682,6 +679,7 @@ mod tests {
         fn flush(&mut self, _out: &mut dyn PacketSink) -> Result<()> {
             Ok(())
         }
+        fn reset(&mut self) {}
         fn accepts_strided_input(&self) -> bool {
             true
         }
@@ -738,6 +736,7 @@ mod tests {
             // A tail that belongs to no frame the element still knows of.
             out.copy(&[0, 0, 0, 1, 0x41, 0x88], unsaid(FrameId(u64::MAX)))
         }
+        fn reset(&mut self) {}
     }
 
     /// `SYNC_POINT` on the output says what the *packet* is (#344).
@@ -922,6 +921,7 @@ mod tests {
             fn flush(&mut self, _out: &mut dyn PacketSink) -> Result<()> {
                 Ok(())
             }
+            fn reset(&mut self) {}
         }
 
         let strided = EncoderElement::new(RecordingEncoder { frames: vec![] });
@@ -1055,7 +1055,6 @@ mod tests {
         let frame = || frame_buffer(Some(video_format(64, 48, PixelFormat::I420)));
         element.transform(frame()).unwrap();
         assert_eq!(element.encoder.forced, 0);
-        let _ = element.flush();
         element.handle_downstream_event(crate::event::Event::FlushStart);
         element.transform(frame()).unwrap();
         assert_eq!(element.encoder.forced, 1, "asked for at the first frame");
@@ -1063,9 +1062,9 @@ mod tests {
         assert_eq!(element.encoder.forced, 1, "and only that one");
     }
 
-    /// Packets a drain wrote before it failed are not handed out after the
-    /// seek (#565, before review): the executor discards that drain, and
-    /// they carry times from before the seek.
+    /// Packets a drain wrote before it failed are not handed out after a seek
+    /// back from that end of the stream (#565, before review): they carry
+    /// times from before it.
     #[test]
     fn a_failed_drain_leaves_nothing_for_after_the_seek() {
         let mut element = EncoderElement::new(Lookahead {
@@ -1084,39 +1083,41 @@ mod tests {
         );
     }
 
-    /// A seek's flush does not use up the drain at the end of the stream
-    /// (#565). The executor calls `flush` on `FlushStart` and throws the
-    /// answer away; the element latched `flushed`, so the real drain at EOS
-    /// returned nothing, and the drained encoder was handed the frames
-    /// after the seek.
+    /// The drain at the end of the stream gives the frames since the last
+    /// seek, all of them and no others (#565, #832) — after a seek in the
+    /// middle, where the encoder still holds a frame, and after one back from
+    /// an end of the stream, which has drained it.
     #[test]
     fn a_seek_leaves_the_end_of_stream_drain_whole() {
-        let mut element = EncoderElement::new(lookahead());
-        let frame = || frame_buffer(Some(video_format(64, 48, PixelFormat::I420)));
-        assert!(element.transform(frame()).unwrap().is_empty());
+        for from_the_end in [false, true] {
+            let mut element = EncoderElement::new(lookahead());
+            let frame = || frame_buffer(Some(video_format(64, 48, PixelFormat::I420)));
+            assert!(element.transform(frame()).unwrap().is_empty());
+            if from_the_end {
+                assert_eq!(element.flush().unwrap().into_iter().count(), 1);
+            }
 
-        // The seek: a drain thrown away, then the event.
-        let _ = element.flush();
-        assert!(
-            element
-                .handle_downstream_event(crate::event::Event::FlushStart)
-                .is_some(),
-            "the flush goes on downstream"
-        );
-
-        for _ in 0..2 {
             assert!(
                 element
-                    .transform(frame())
-                    .expect("a frame after the seek")
-                    .is_empty()
+                    .handle_downstream_event(crate::event::Event::FlushStart)
+                    .is_some(),
+                "the flush goes on downstream"
+            );
+
+            for _ in 0..2 {
+                assert!(
+                    element
+                        .transform(frame())
+                        .expect("a frame after the seek")
+                        .is_empty()
+                );
+            }
+            assert_eq!(
+                element.flush().unwrap().into_iter().count(),
+                2,
+                "the frames after the seek come out at the end"
             );
         }
-        assert_eq!(
-            element.flush().unwrap().into_iter().count(),
-            2,
-            "the frames after the seek come out at the end"
-        );
     }
 
     /// Holds two frames and lets them go the other way round: what an
@@ -1153,6 +1154,9 @@ mod tests {
             }
             Ok(())
         }
+        fn reset(&mut self) {
+            self.held.clear();
+        }
     }
 
     /// A packet that cannot be written takes its frame's description with
@@ -1180,6 +1184,7 @@ mod tests {
             fn flush(&mut self, _out: &mut dyn PacketSink) -> Result<()> {
                 Ok(())
             }
+            fn reset(&mut self) {}
         }
 
         let mut element = EncoderElement::new(Failing);

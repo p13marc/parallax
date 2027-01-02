@@ -127,6 +127,48 @@ fn av1_track_decodes() {
     }
 }
 
+/// A seek drops the pictures dav1d holds and the metadata waiting for them
+/// (#832): the end of the stream after it gives the pictures decoded since,
+/// described by the packets sent since.
+#[cfg(feature = "av1-decode")]
+#[test]
+fn a_seek_drops_what_dav1d_holds() {
+    use parallax::element::Transform;
+    use parallax::elements::Dav1dDecoder;
+    use parallax::event::Event;
+
+    // Frame threading is what makes dav1d hold pictures back.
+    let mut dec = Dav1dDecoder::new()
+        .and_then(|dec| dec.with_threads(4))
+        .and_then(|dec| dec.with_max_frame_delay(4))
+        .unwrap();
+    // The fixture from its start, each packet marked as `stream_id`.
+    let feed = |dec: &mut Dav1dDecoder, stream_id: u32| {
+        let mut demux = open();
+        let video_id = demux.video_track_id().unwrap();
+        let mut out = Vec::new();
+        while let Some(mut sample) = demux.read_sample(video_id).unwrap() {
+            sample.buffer.metadata_mut().stream_id = stream_id;
+            out.extend(dec.transform(sample.buffer).unwrap());
+        }
+        out
+    };
+
+    let before = feed(&mut dec, 1).len();
+    assert!(before < 10, "the decoder holds none of its pictures back");
+    assert!(dec.handle_downstream_event(Event::FlushStart).is_some());
+    assert!(
+        dec.flush().unwrap().is_empty(),
+        "nothing from before the seek"
+    );
+
+    dec.handle_downstream_event(Event::FlushStart);
+    let mut out = feed(&mut dec, 2);
+    out.extend(dec.flush().unwrap());
+    assert_eq!(out.len(), 10);
+    assert!(out.iter().all(|b| b.metadata().stream_id == 2));
+}
+
 /// #194: with External negotiated, the decoder emits its dav1d Pictures
 /// zero-copy — strided planes declared in metadata — and layout-directed
 /// reads reconstruct EXACTLY the frames the packed Cpu path copies out.
