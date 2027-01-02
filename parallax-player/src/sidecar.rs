@@ -109,18 +109,28 @@ pub fn label(sidecar: &Path, video: Option<&Path>) -> String {
 /// the bytes: UTF-16 announces itself with a byte-order mark, and what is not
 /// UTF-8 is most often Windows-1252 (Latin-1 with its gaps filled).
 ///
-/// Bytes that are not UTF-8 may also be a damaged UTF-8 file. One valid
-/// multi-byte sequence is taken as the sign of that, and the file then loses
-/// its damaged characters and keeps the rest: read as Windows-1252 it would
-/// lose every accent.
+/// Bytes that are not all UTF-8 may also be a damaged UTF-8 file, so the
+/// multi-byte sequences are counted: the file is read as UTF-8 when more of
+/// them are whole than broken, and then loses only the broken ones. A damaged
+/// file has a few of those among many whole. A Windows-1252 file has the
+/// reverse, with a whole one here and there by accident: `é`, a non-breaking
+/// space and `»` in a row are also U+983B (#957). A file with too few accents
+/// to tell may still be read wrong.
 fn decode(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => return decode_utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => return decode_utf16(rest, u16::from_be_bytes),
         _ => {}
     }
+    // A UTF-8 mark is counted with the rest and decides nothing alone: an
+    // editor may have put one in front of text that is not UTF-8.
+    let (mut whole, mut broken) = (0usize, 0usize);
+    for chunk in bytes.utf8_chunks() {
+        whole += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        broken += usize::from(!chunk.invalid().is_empty());
+    }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    if bytes.utf8_chunks().any(|chunk| !chunk.valid().is_ascii()) {
+    if whole > broken {
         String::from_utf8_lossy(bytes).into_owned()
     } else {
         // Plain ASCII comes this way too, and reads the same either way.
@@ -323,6 +333,22 @@ mod tests {
         assert_eq!(loaded("cp1252", &bytes), "À l\u{2019}œuvre, 5 €");
     }
 
+    /// "é", a non-breaking space and "»" are the bytes of one UTF-8 character
+    /// (#957), as French typography closes a quotation.
+    #[test]
+    fn one_lucky_sequence_does_not_make_a_windows_1252_file_utf8() {
+        let bytes = [
+            TIMING,
+            b"Il a \xE9t\xE9 tr\xE8s g\xEAn\xE9.\r\n",
+            b"\xAB\xA0Je suis arriv\xE9\xA0\xBB\r\n",
+        ]
+        .concat();
+        assert_eq!(
+            loaded("lucky", &bytes),
+            "Il a été très gêné.\n«\u{a0}Je suis arrivé\u{a0}»"
+        );
+    }
+
     #[test]
     fn a_utf16_file_is_read() {
         let text = format!(
@@ -346,5 +372,14 @@ mod tests {
         ]
         .concat();
         assert_eq!(loaded("damaged", &bytes), "Été caf\u{fffd}");
+    }
+
+    #[test]
+    fn a_damaged_utf8_file_without_a_mark_loses_only_the_damaged_character() {
+        let bytes = [TIMING, "Été très gêné, caf".as_bytes(), b"\xC3\r\n"].concat();
+        assert_eq!(
+            loaded("damaged-unmarked", &bytes),
+            "Été très gêné, caf\u{fffd}"
+        );
     }
 }
