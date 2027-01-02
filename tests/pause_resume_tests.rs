@@ -1360,6 +1360,22 @@ async fn an_rt_thread_past_its_tail_is_stopped() {
     assert_eq!(consumed, ["buf:1000"], "what was past the tail was dropped");
 }
 
+/// #797: a tail with no end to it, for a caller who never wants the thread
+/// stopped. Added to the time now, it overflowed, and `wait()` panicked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rt_tail_without_end_is_waited_for() {
+    let Tail { handle, log, open } = a_tail_on_the_rt_thread(Duration::MAX).await;
+    open.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(30), handle.wait())
+        .await
+        .expect("the pipeline never finished")
+        .unwrap();
+    assert_eq!(
+        snapshot(&log),
+        ["buf:1000", "buf:2000", "buf:3000", "ev:eos"]
+    );
+}
+
 /// #722: a sink scheduled on the RT thread holds for a pause, as a sink fed
 /// by an RT bridge does (#658). The thread handed it its input with no look
 /// at the gate: it was never told `Pause`, and what was queued in the bridge

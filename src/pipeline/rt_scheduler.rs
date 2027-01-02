@@ -165,7 +165,9 @@ pub struct RtConfig {
     /// How long [`PipelineHandle::wait`](crate::pipeline::PipelineHandle::wait)
     /// lets a data thread work through what the tasks left in its input
     /// bridges, once they have all ended, before it stops the thread (#797).
-    /// What the thread had not reached by then is dropped, with a warning.
+    /// What the thread had not reached by then is dropped, with a warning;
+    /// one that has come to the end of its inputs by then is left to deliver
+    /// and flush the rest.
     ///
     /// The bound is for the whole of it, not per buffer. It applies only to
     /// a thread fed by tasks alone: one with a source of its own is waited

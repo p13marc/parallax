@@ -991,7 +991,9 @@ impl PipelineHandle {
         // failure can resume it now: this call has the handle.)
         let mut gate = self.pause.watch_gate();
         let mut gate_open = true;
-        let mut deadline = tokio::time::Instant::now() + self.rt_tail;
+        // `None` for a tail too long to have an end, `Duration::MAX` say.
+        let allowance = || tokio::time::Instant::now().checked_add(self.rt_tail);
+        let mut deadline = allowance();
         'tail: for handle in self
             .rt_handles
             .iter()
@@ -1005,10 +1007,15 @@ impl PipelineHandle {
                     changed = gate.changed(), if gate_open => {
                         gate_open = changed.is_ok();
                         if paused {
-                            deadline = tokio::time::Instant::now() + self.rt_tail;
+                            deadline = allowance();
                         }
                     }
-                    () = tokio::time::sleep_until(deadline), if !paused => {
+                    () = async {
+                        match deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if !paused => {
                         tracing::warn!(
                             "an RT thread had not reached the end of its inputs {:?} after \
                              the tasks ended; stopping it",
