@@ -60,9 +60,10 @@ use crate::{twitch, youtube};
 /// frame means there is none coming. Bounded, because the alternative to an
 /// answer here is not a better answer — it is not starting.
 const HEAD_BYTES: usize = 3 << 20;
-/// How much of a file's end is read for the time it ends at: several clock
-/// references (they come every 100 ms) at any rate a film has.
-const TAIL_BYTES: u64 = 1 << 20;
+/// How much of a file is read at its middle, and at its end, for the time
+/// there: several clock references (they come every 100 ms) at any rate a
+/// film has.
+const SAMPLE_BYTES: u64 = 1 << 20;
 /// And how long, for a stream that trickles.
 const HEAD_TIME: Duration = Duration::from_secs(15);
 
@@ -226,7 +227,7 @@ pub(crate) enum TsFront {
     /// A file on disk.
     File {
         path: std::path::PathBuf,
-        /// Where its times are, from reading its two ends. With it the
+        /// Where its times are, from reading parts of it. With it the
         /// demuxer can place a seek that comes before any data has (#947).
         index: TsByteIndex,
     },
@@ -281,35 +282,63 @@ pub(crate) fn probe_file(path: &Path) -> anyhow::Result<(TsSource, SourceDescrip
     Ok((source, description))
 }
 
-/// The index `demux` has of the first `read` bytes of `file`, and of its end.
+/// The index `demux` has of the first `read` bytes of `file`, and of its
+/// middle and its end.
 ///
 /// The head alone gives the rate of its first pictures, and the first is a
 /// keyframe: a seek placed by that lands too far on, past the last keyframe
 /// if the film is short, where there is nothing to show and nothing to
 /// correct it by. Between the head and the end it is the film's own rate.
 ///
-/// `None` when the end cannot be read, or the clock jumps in it, after which
-/// the demuxer's index no longer knows the head.
+/// `None` when that cannot be had. The file may also be several recordings
+/// joined, or one whose clock was set while it ran: the time at its end is
+/// then no measure of how far the first goes, and a seek placed by it may not
+/// move at all. What gives that away is the middle.
 fn index_to_the_end(
     file: &mut std::fs::File,
     demux: &mut TsDemux,
     read: u64,
     size: u64,
 ) -> Option<TsByteIndex> {
-    let from = read.max(size.saturating_sub(TAIL_BYTES));
+    /// How many times the byte rate of one half may be that of the other.
+    const UNEVEN: f64 = 3.0;
+
+    let rest = size.saturating_sub(read);
+    let sample = SAMPLE_BYTES.min(rest / 2);
+    let head = *demux.index().anchors().first()?;
+    let middle = time_at(file, demux, read + (rest - sample) / 2, sample)?;
+    let end = time_at(file, demux, size - sample, sample)?;
+    let rate = |from: (u64, u64), to: (u64, u64)| (to.1 - from.1) as f64 / (to.0 - from.0) as f64;
+    let ratio = rate(head, middle) / rate(middle, end);
+    (1.0 / UNEVEN..=UNEVEN)
+        .contains(&ratio)
+        .then(|| demux.index().clone())
+}
+
+/// Read `len` bytes of `file` at `from` into `demux`, and give the last clock
+/// reference in them, as the index has it: its time and its offset.
+///
+/// `None` when there is none, or it is not later than all before it.
+fn time_at(
+    file: &mut std::fs::File,
+    demux: &mut TsDemux,
+    from: u64,
+    len: u64,
+) -> Option<(u64, u64)> {
     let breaks = demux.discontinuities();
     demux.reset_parser();
     demux.set_stream_position(from);
     file.seek(SeekFrom::Start(from)).ok()?;
-    let mut tail = file.take(TAIL_BYTES);
+    let mut sample = file.take(len);
     let mut block = vec![0u8; 64 * 1024];
     loop {
-        match tail.read(&mut block).ok()? {
+        match sample.read(&mut block).ok()? {
             0 => break,
             n => drop(demux.push(&block[..n]).ok()?),
         }
     }
-    (demux.discontinuities() == breaks).then(|| demux.index().clone())
+    let last = *demux.index().anchors().last()?;
+    (last.1 >= from && demux.discontinuities() == breaks).then_some(last)
 }
 
 /// Segments downloaded at once ahead of the one playing. YouTube caps the
@@ -1563,6 +1592,65 @@ pub(crate) mod tests {
     use parallax::elements::EndReason;
     use parallax::pipeline::bus::MessageKind;
     use parallax_iced::DEFAULT_MAX_LATENESS;
+
+    /// Transport packets with a clock reference every half second, and
+    /// `stretches` of them: from which second, how many, at what byte rate.
+    fn clocked(stretches: &[(u64, u64, usize)]) -> Vec<u8> {
+        let mut stream = Vec::new();
+        for &(from, seconds, rate) in stretches {
+            for half in 0..seconds * 2 {
+                let clock = (from * 2 + half) * 45_000;
+                let mut packet = [0xFF; 188];
+                // PID 256, an adaptation field alone, with a clock in it.
+                packet[..6].copy_from_slice(&[0x47, 0x01, 0x00, 0x20, 183, 0x10]);
+                packet[6..10].copy_from_slice(&((clock >> 1) as u32).to_be_bytes());
+                packet[10..12].copy_from_slice(&[((clock & 1) as u8) << 7, 0]);
+                stream.extend_from_slice(&packet);
+                // Null packets.
+                packet[1..4].copy_from_slice(&[0x1F, 0xFF, 0x10]);
+                for _ in 1..rate / 2 / 188 {
+                    stream.extend_from_slice(&packet);
+                }
+            }
+        }
+        stream
+    }
+
+    /// Where the index of a probed file places `second`, as a byte offset.
+    fn placed(stream: &[u8], second: u64) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("film.ts");
+        std::fs::write(&path, stream).unwrap();
+        let (source, _) = probe_file(&path).unwrap();
+        let TsFront::File { index, .. } = source.front else {
+            panic!("a file");
+        };
+        let target = ClockTime::from_secs(second).nanos();
+        index.estimate_byte_offset(target).unwrap() as usize
+    }
+
+    /// The film's own rate places a seek (#947), not that of its first
+    /// seconds: here the rest has half of it.
+    #[test]
+    fn a_files_index_goes_from_end_to_end() {
+        let film = clocked(&[(0, 40, 100_000), (40, 120, 50_000)]);
+        let at = placed(&film, 100);
+        assert!(at.abs_diff(7_000_000) < 300_000, "{at}");
+    }
+
+    /// Recordings joined into one file: the clock at its end is another one,
+    /// and says nothing about where the times of the first are.
+    #[test]
+    fn the_end_of_another_recording_places_nothing() {
+        // The second starts ten hours on, ten hours back, and at the same
+        // time as the first. Second 50 of the first is at 5 MB in each.
+        let first = 36_000;
+        for second in [2 * first, 0, first] {
+            let film = clocked(&[(first, 60, 100_000), (second, 60, 100_000)]);
+            let at = placed(&film, first + 50);
+            assert!(at.abs_diff(5_000_000) < 300_000, "{second}: {at}");
+        }
+    }
 
     /// A clip's files as the options menu offers them (#504): every one,
     /// by name and height, the one chosen marked — and none of the signed

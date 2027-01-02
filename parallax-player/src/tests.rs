@@ -2016,20 +2016,14 @@ async fn a_recording_opened_again_resumes_where_it_was_left() {
     assert_eq!(player.resume_offer, Some(14_000_000_000));
 }
 
-/// Present what the player's pipeline makes until a seek has landed after
-/// `landed` and playing has resumed; then the time of the first picture
-/// after the seek's flush, which comes up while the pipeline is still held
-/// (#950). A test has no widget to drain the mailbox, and
-/// a full one stops the pipeline; what is taken here ignores the clock, so
-/// what the opening made before the flush comes out too, and is skipped by
-/// its generation.
+/// Present what the player's pipeline makes until its first seek has landed,
+/// after `landed` of other pipelines, and playing has resumed; then the time
+/// of the first picture after the seek's flush, which comes up while the
+/// pipeline is still held (#950). A test has no widget to drain the mailbox,
+/// and a full one stops the pipeline; what is taken here ignores the clock,
+/// so what the opening made before the flush comes out too, and is skipped by
+/// its generation, which is zero until a flush.
 async fn first_after_the_seek(player: &mut Player, landed: u64) -> ClockTime {
-    let before = player
-        .engine
-        .as_ref()
-        .expect("playing")
-        .mailbox
-        .generation();
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut first = None;
     loop {
@@ -2039,7 +2033,7 @@ async fn first_after_the_seek(player: &mut Player, landed: u64) -> ClockTime {
             .mailbox
             .take_due(ClockTime::NONE, parallax_iced::DEFAULT_MAX_LATENESS)
         {
-            if paced.generation > before {
+            if paced.generation > 0 {
                 first.get_or_insert(paced.frame.data.metadata().pts);
             }
         }

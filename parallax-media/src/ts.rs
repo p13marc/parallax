@@ -183,6 +183,15 @@ impl TsByteIndex {
         self.anchors.is_empty()
     }
 
+    /// The anchors, as `(time in ns, byte offset)` in order of time.
+    ///
+    /// For whoever indexes a file by reading parts of it: a clock that jumps
+    /// between two of them goes unseen by the demuxer, and shows here, as a
+    /// time earlier than it should be or a byte rate no stream has.
+    pub fn anchors(&self) -> &[(u64, u64)] {
+        &self.anchors
+    }
+
     /// Record the stream's total size, learned from a byte-format segment.
     pub fn set_total(&mut self, total: Option<u64>) {
         if let Some(t) = total.filter(|t| *t > 0) {
@@ -247,14 +256,6 @@ impl TsByteIndex {
             return;
         }
         if pos < self.anchors.len() && crowded(&self.anchors[pos]) {
-            return;
-        }
-        // Later in time is further into the stream. What says otherwise is on
-        // another timeline, reached by a seek rather than by reading over the
-        // jump, and between the others it would place times anywhere.
-        let before = pos.checked_sub(1).map(|i| self.anchors[i].1);
-        let after = self.anchors.get(pos).map(|(_, o)| *o);
-        if before.is_some_and(|o| o >= offset) || after.is_some_and(|o| o <= offset) {
             return;
         }
         self.anchors.insert(pos, (time_ns, offset));
@@ -2144,9 +2145,10 @@ impl<S: UnitStore + Default> TsDemux<S> {
     /// seek with it before it has been fed anything. An index of the head alone
     /// has only the rate of the first pictures, which in a stream of variable
     /// rate can place a seek far off; push the end of the file too, after
-    /// [`set_stream_position`](Self::set_stream_position). The offsets must be those
-    /// of the same source. Not for a demuxer behind a source that seeks in
-    /// time, which has no use for a byte offset.
+    /// [`set_stream_position`](Self::set_stream_position), but use that only
+    /// if it is on the same clock as the head ([`TsByteIndex::anchors`]). The
+    /// offsets must be those of the same source. Not for a demuxer behind a
+    /// source that seeks in time, which has no use for a byte offset.
     pub fn with_index(mut self, index: TsByteIndex) -> Self {
         self.index = index;
         // That demuxer stopped somewhere; this one starts at the beginning.
@@ -2675,27 +2677,27 @@ mod tests {
         );
     }
 
-    /// Two recordings joined into one file: a seek into the second, whose
-    /// clock started lower, tells nothing about where times of the first are.
+    /// Two recordings joined into one file, and a seek that lands in the
+    /// second, whose clock started lower: what is read there places times
+    /// there, as the next seek back from there needs.
     #[test]
-    fn an_anchor_out_of_order_is_not_taken() {
+    fn a_seek_into_another_recording_places_times_in_it() {
+        let recording = |from: u64| {
+            let mut bytes = Vec::new();
+            for second in from..from + 5 {
+                bytes.extend(pcr_packet(0x100, second * 90_000));
+                bytes.extend((0..99).flat_map(|_| plain_packet(0x100)));
+            }
+            bytes
+        };
         let mut demux = TsDemux::new();
-        for second in 10..13u64 {
-            let mut chunk = pcr_packet(0x100, second * 90_000);
-            chunk.extend((0..99).flat_map(|_| plain_packet(0x100)));
-            demux.push(&chunk).unwrap();
-        }
-        let places = [0, 10, 11, 12, 20].map(ClockTime::from_secs);
-        let placed = places.map(|at| demux.estimate_byte_offset(at));
-
+        demux.push(&recording(10)).unwrap();
         demux.reset_parser();
         demux.set_stream_position(800 * TS_PACKET_SIZE as u64);
-        demux.push(&pcr_packet(0x100, 2 * 90_000)).unwrap();
-        assert_eq!(demux.index().len(), 3);
+        demux.push(&recording(2)).unwrap();
         assert_eq!(
-            places.map(|at| demux.estimate_byte_offset(at)),
-            placed,
-            "the first recording's times are where they were"
+            demux.estimate_byte_offset(ClockTime::from_secs(3)),
+            Some(900 * TS_PACKET_SIZE as u64)
         );
     }
 
