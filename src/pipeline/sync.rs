@@ -187,6 +187,10 @@ pub struct SyncBase {
     /// Once it rises a flush is on its way, and what a sink on its path
     /// still holds from before is abandoned for certain.
     flushed: AtomicU64,
+    /// How many such answers there have been. Each source of the graph gives
+    /// its own to one seek, and `flushed` rises with the first only: a
+    /// subtitle file's, say, while the film's is still to come.
+    answers: AtomicU64,
     /// The node index of the sync master, if the graph elected one.
     /// `None` means nobody is coming, so a slave anchors immediately instead
     /// of burning [`ANCHOR_GRACE`] first.
@@ -212,6 +216,7 @@ impl SyncBase {
             paused: AtomicBool::new(false),
             flush_epoch: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
+            answers: AtomicU64::new(0),
             master,
             playout_delay_ns: AtomicU64::new(0),
             state: Mutex::new(AnchorState {
@@ -267,6 +272,8 @@ impl SyncBase {
     /// about to send. Monotonic, as [`note_flush`](Self::note_flush) is.
     pub(crate) fn note_flushed(&self, epoch: u64) {
         self.flushed.fetch_max(epoch, Ordering::AcqRel);
+        // After: whoever reads the new count sees the epoch that goes with it.
+        self.answers.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Whether any element in this pipeline is the sync master.
@@ -446,6 +453,11 @@ impl SyncHandle {
     #[inline]
     pub(crate) fn flushed(&self) -> u64 {
         self.base.flushed.load(Ordering::Acquire)
+    }
+
+    /// How many answers of that kind there have been.
+    fn answers(&self) -> u64 {
+        self.base.answers.load(Ordering::Acquire)
     }
 
     /// The same base, bound to the role the node at graph index `node`
@@ -784,10 +796,11 @@ pub struct AnchorGate {
     /// The newest seek a buffer was given up for while paused
     /// ([`superseded`](Self::superseded)).
     given_up_for: u64,
-    /// The newest flush on its way when a buffer was given up with the clock
-    /// running. Apart from `given_up_for`: a buffer given up while paused
-    /// leaves the next old one, after the resume, to be given up as well.
-    given_up_to: u64,
+    /// How many seeks had been answered with a flush, one source at a time,
+    /// when a buffer was given up with the clock running. Apart from
+    /// `given_up_for`: a buffer given up while paused leaves the next old
+    /// one, after the resume, to be given up as well.
+    given_up_at: u64,
     /// A picture of this generation went up while paused and left the
     /// playout delay to be held. The buffers behind it are for after the
     /// resume, and wait out a further pause.
@@ -803,7 +816,7 @@ impl Default for AnchorGate {
             claimed: None,
             pictures: false,
             given_up_for: INITIAL_GENERATION,
-            given_up_to: INITIAL_GENERATION,
+            given_up_at: 0,
             shown_early: false,
         }
     }
@@ -879,17 +892,18 @@ impl AnchorGate {
     /// may still be refused, and the buffer's time comes. Ask again at every
     /// slice of a wait, because that answer can arrive during it; the flush
     /// itself is queued behind the buffer. Here too one buffer is given up
-    /// for each flush, which may be one that never reaches this sink. The
-    /// older ones behind it the executor drops, by the epoch they were made
-    /// in.
+    /// for each answer, which may be one whose flush never reaches this
+    /// sink. For each, and not for each seek: of two sources, the one this
+    /// sink is not behind may answer first. The older buffers behind it the
+    /// executor drops, by the epoch they were made in.
     pub fn superseded(&mut self, sync: &SyncHandle, entered_at: u64) -> bool {
         let epoch = sync.flush_epoch();
         if !sync.is_paused() {
-            let flushed = sync.flushed();
-            let abandoned =
-                epoch > entered_at || (flushed > self.generation && flushed > self.given_up_to);
+            let answers = sync.answers();
+            let abandoned = epoch > entered_at
+                || (answers > self.given_up_at && sync.flushed() > self.generation);
             if abandoned {
-                self.given_up_to = flushed;
+                self.given_up_at = answers;
             }
             return abandoned;
         }
@@ -936,8 +950,8 @@ impl AnchorGate {
     /// seek leaves the epoch permanently ahead, and every buffer thereafter
     /// would be dropped. The exception is a gate of
     /// [pictures](Self::for_pictures): a seek from before the buffer
-    /// supersedes too, once for each seek, if its flush is on its way, or
-    /// while paused if it has only not come yet
+    /// supersedes too: once for each source that answers it with a flush,
+    /// or while paused, once, if that flush has only not come yet
     /// ([`superseded`](Self::superseded)).
     pub async fn settle(&mut self, sync: &SyncHandle, entered_at: u64) -> Anchor {
         // Already dealt with by this sink: the common path, and the reason it
@@ -1472,7 +1486,14 @@ mod tests {
         base.note_flushed(16);
         assert!(!opened.superseded(&sync, 16), "its flush has come");
         assert!(gate.superseded(&sync, 16), "its flush is on its way");
-        assert!(!gate.superseded(&sync, 16), "one for each flush");
+        assert!(!gate.superseded(&sync, 16), "one for each answer");
+        base.note_flushed(16);
+        assert!(!opened.superseded(&sync, 16), "its flush has come");
+        assert!(
+            gate.superseded(&sync, 16),
+            "another source's may be its own"
+        );
+        assert!(!gate.superseded(&sync, 16));
         gate.open(16);
         assert!(!gate.superseded(&sync, 16));
 

@@ -1128,10 +1128,9 @@ struct LateAnswer {
 }
 
 impl LateAnswer {
-    /// Plays the first picture, takes the second in hand, then seeks to
-    /// `target`. The sink gives up the picture it holds at the dispatch and
-    /// takes the next, all before the source hears of the seek.
-    async fn sought(film: Film, target: u64, lose_flush_stop: bool) -> Self {
+    /// Plays the first picture, and has the sink take the second in hand.
+    /// `more` adds to the graph; it is given the source.
+    async fn playing(film: Film, more: impl FnOnce(&mut Pipeline, NodeId)) -> Self {
         let mut pipeline = Pipeline::new();
         let clock = Arc::new(HandClock::default());
         pipeline.set_clock(Arc::clone(&clock) as Arc<dyn Clock>);
@@ -1160,24 +1159,9 @@ impl LateAnswer {
             }
             ProbeReturn::Ok
         });
-        if lose_flush_stop {
-            let _ = pipeline.add_probe(
-                PadRef::src(src),
-                ProbeType::EVENT_FLUSH,
-                |data| match data {
-                    ProbeData::Event(Event::FlushStop(_)) => ProbeReturn::Drop,
-                    _ => ProbeReturn::Ok,
-                },
-            );
-        }
+        more(&mut pipeline, src);
         let handle = Executor::new().start(&mut pipeline).unwrap();
         until(|| taken.lock().unwrap().len() == 2, "a picture in hand").await;
-        assert!(handle.seek_time(ms(target)).await);
-        until(|| taken.lock().unwrap().len() == 3, "the next one in hand").await;
-        assert_eq!(*taken.lock().unwrap(), [0, 40, 80]);
-        // Long enough for a sink that gives this one up as well.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(log.lock().unwrap().superseded, 1, "the one at the dispatch");
         Self {
             handle,
             clock,
@@ -1185,6 +1169,39 @@ impl LateAnswer {
             taken,
             release,
         }
+    }
+
+    /// [`playing`](Self::playing), then seeks to `target`. The sink gives up
+    /// the picture it holds at the dispatch and takes the next, all before
+    /// the source hears of the seek.
+    async fn sought(film: Film, target: u64, lose_flush_stop: bool) -> Self {
+        let run =
+            Self::playing(film, |pipeline, src| {
+                if lose_flush_stop {
+                    let _ = pipeline.add_probe(PadRef::src(src), ProbeType::EVENT_FLUSH, |data| {
+                        match data {
+                            ProbeData::Event(Event::FlushStop(_)) => ProbeReturn::Drop,
+                            _ => ProbeReturn::Ok,
+                        }
+                    });
+                }
+            })
+            .await;
+        assert!(run.handle.seek_time(ms(target)).await);
+        until(
+            || run.taken.lock().unwrap().len() == 3,
+            "the next one in hand",
+        )
+        .await;
+        assert_eq!(*run.taken.lock().unwrap(), [0, 40, 80]);
+        // Long enough for a sink that gives this one up as well.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            run.log.lock().unwrap().superseded,
+            1,
+            "the one at the dispatch"
+        );
+        run
     }
 
     /// Lets the seek through to the source.
@@ -1213,6 +1230,34 @@ async fn a_running_sink_lets_an_old_picture_go_when_the_source_answers() {
     assert_eq!(run.shown(), [0, 8_000]);
     assert_eq!(run.taken.lock().unwrap()[..4], [0, 40, 80, 8_000]);
     assert_eq!(run.log.lock().unwrap().superseded, 2);
+    run.handle.abort_and_wait().await;
+}
+
+/// Another source of the run answers first, one this sink is not behind, as
+/// a subtitle file beside a film does. The sink may give a picture up for
+/// that, and takes the next; when its own source answers, that one goes too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_picture_goes_at_each_source_that_answers() {
+    let beside = PacedVideoSink::new();
+    let beside_log = beside.log();
+    let run = LateAnswer::playing(Film::new(1_000), |pipeline, _| {
+        let src = pipeline.add_source("beside", Film::new(1_000));
+        let sink = pipeline.add_async_sink("beside-sink", beside);
+        pipeline.link(src, sink).unwrap();
+    })
+    .await;
+    assert!(run.handle.seek_time(ms(8_000)).await);
+    until(
+        || beside_log.lock().unwrap().generations.len() == 1,
+        "the other source's flush",
+    )
+    .await;
+    // Long enough for the sink to take the next picture in hand.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run.answer();
+    // The clock has not moved: no old picture is ever due.
+    until(|| run.shown().len() == 2, "the new place's picture").await;
+    assert_eq!(run.shown(), [0, 8_000]);
     run.handle.abort_and_wait().await;
 }
 

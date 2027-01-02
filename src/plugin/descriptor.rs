@@ -17,9 +17,10 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// bump is not a compatibility inconvenience — it is undefined behaviour.
 ///
 /// History:
-/// - **25**: `SyncBase` grew the epoch of the newest flush on its way (#956)
-///   — a plugin sink reads it inline through the `Arc<SyncBase>` `set_clock`
-///   hands it (`AnchorGate::superseded`), the 23 reason.
+/// - **25**: `SyncBase` grew the epoch of the newest flush on its way and a
+///   count of them (#956) — a plugin sink reads both inline through the
+///   `Arc<SyncBase>` `set_clock` hands it (`AnchorGate::superseded`), the 23
+///   reason.
 /// - **24**: `SharedArena` holds one per-process `Arc<ArenaMapping>` (#540,
 ///   #917) — it replaced the `fd` and `doorbell` fields, and the unmap moved
 ///   from `SharedArena`'s `Drop` (which counted in the arena's shared header)
@@ -647,7 +648,7 @@ mod tests {
             (crate::pipeline::bus::MessageKind, 80, 8),
             (crate::pipeline::bus::BusHandle, 32, 8),
             (crate::pipeline::EndReason, 48, 8),
-            (crate::pipeline::SyncBase, 88, 8),
+            (crate::pipeline::SyncBase, 96, 8),
             (crate::pipeline::seek::SeekTranslation, 32, 8),
             (crate::pipeline::seek::PositionQuery, 24, 8),
             (crate::pipeline::seek::DurationQuery, 24, 8),
