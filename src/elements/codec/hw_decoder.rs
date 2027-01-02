@@ -33,7 +33,6 @@ use crate::error::Result;
 use crate::event::Event;
 use crate::gpu::{GpuFrame, HwVideoDecoder};
 use crate::memory::{OutputArena, OutputBudget, defaults};
-use std::collections::VecDeque;
 
 /// Wraps a [`HwVideoDecoder`] to work as a pipeline [`Transform`] element.
 ///
@@ -70,11 +69,7 @@ use std::collections::VecDeque;
 pub struct HwDecoderElement<D: HwVideoDecoder> {
     /// The underlying hardware decoder.
     decoder: D,
-    /// Queue of pending output frames (for multiple outputs per packet).
-    pending_frames: VecDeque<GpuFrame>,
-    /// Whether we've started flushing.
-    flushing: bool,
-    /// Whether flush is complete.
+    /// The decoder has been drained, at an end of the stream.
     flushed: bool,
     /// Statistics: packets received.
     packets_in: u64,
@@ -97,8 +92,6 @@ impl<D: HwVideoDecoder> HwDecoderElement<D> {
     pub fn new(decoder: D) -> Self {
         Self {
             decoder,
-            pending_frames: VecDeque::new(),
-            flushing: false,
             flushed: false,
             packets_in: 0,
             frames_out: 0,
@@ -213,50 +206,31 @@ impl<D: HwVideoDecoder + 'static> Transform for HwDecoderElement<D> {
         Ok(Output::from(buffers))
     }
 
+    /// Every frame the decoder still holds, in one output: this is called
+    /// once, and what it does not return is lost.
     fn flush(&mut self) -> Result<Output> {
-        if self.flushed {
+        if std::mem::replace(&mut self.flushed, true) {
             return Ok(Output::None);
         }
-
-        // Check for pending frames from previous flush call
-        if let Some(frame) = self.pending_frames.pop_front() {
+        let mut frames = self.decoder.flush()?.into_iter();
+        Output::drain(|| {
+            let Some(frame) = frames.next() else {
+                return Ok(None);
+            };
+            let buffer = self.frame_to_buffer(frame, None)?;
             self.frames_out += 1;
-            return Ok(Output::single(self.frame_to_buffer(frame, None)?));
-        }
-
-        // First flush call: get all remaining frames
-        if !self.flushing {
-            self.flushing = true;
-            let frames = self.decoder.flush()?;
-
-            for frame in frames {
-                self.pending_frames.push_back(frame);
-            }
-        }
-
-        // Return next pending frame
-        match self.pending_frames.pop_front() {
-            Some(frame) => {
-                self.frames_out += 1;
-                Ok(Output::single(self.frame_to_buffer(frame, None)?))
-            }
-            None => {
-                self.flushed = true;
-                Ok(Output::None)
-            }
-        }
+            Ok(Some(buffer))
+        })
     }
 
     /// A flushing seek: the decoder starts over and the frames it was still
-    /// to give are dropped (#832). The latches are re-armed, or a seek back
+    /// to give are dropped (#832). The latch is re-armed, or a seek back
     /// from the end of the stream would leave its next end without a drain.
     fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
         if matches!(event, Event::FlushStart) {
             if let Err(e) = self.decoder.reset() {
                 tracing::warn!("HwDecoderElement: the decoder reset failed: {e}");
             }
-            self.pending_frames.clear();
-            self.flushing = false;
             self.flushed = false;
         }
         Some(event)
@@ -280,7 +254,6 @@ impl<D: HwVideoDecoder> std::fmt::Debug for HwDecoderElement<D> {
             .field("frames_out", &self.frames_out)
             .field("width", &self.width)
             .field("height", &self.height)
-            .field("flushing", &self.flushing)
             .field("flushed", &self.flushed)
             .finish()
     }
@@ -477,34 +450,40 @@ mod tests {
         assert!(matches!(element.flush().unwrap(), Output::None));
     }
 
-    /// A seek drops what the decoder and the drain still hold, and the end
-    /// of the stream after it is drained again (#832). Nothing told the
-    /// decoder of a seek, and the drain's latch was never re-armed.
+    /// The end of the stream gives every frame the decoder held: `flush` is
+    /// called once, and it used to hand over the first alone.
+    #[test]
+    fn flush_gives_every_frame_at_once() {
+        let size = GpuPixelFormat::Nv12.frame_size(16, 16);
+        let mut mock = MockDecoder::new();
+        for pts in [1, 2, 3] {
+            mock.queue_flush(gpu_frame(pts, false, 16, 16), vec![9; size]);
+        }
+        let mut element = HwDecoderElement::new(mock);
+        let out = buffers(element.flush().unwrap());
+        let ptss: Vec<u64> = out.iter().map(|b| b.metadata().pts.nanos()).collect();
+        assert_eq!(ptss, [1, 2, 3]);
+        assert_eq!(element.frames_out(), 3);
+    }
+
+    /// A seek drops what the decoder still holds, and the end of the stream
+    /// after it is drained again (#832). Nothing told the decoder of a seek,
+    /// and the drain's latch was never re-armed.
     #[test]
     fn a_seek_drops_the_held_frames_and_re_arms_the_drain() {
         let size = GpuPixelFormat::Nv12.frame_size(16, 16);
-        let frame = |pts| (gpu_frame(pts, false, 16, 16), vec![9; size]);
         let mut mock = MockDecoder::new();
-        for pts in [1, 2] {
-            let (frame, pixels) = frame(pts);
-            mock.queue_flush(frame, pixels);
-        }
+        mock.queue_flush(gpu_frame(1, false, 16, 16), vec![9; size]);
         let mut element = HwDecoderElement::new(mock);
-        // The first of two is out, the second waits in the element.
-        assert_eq!(buffers(element.flush().unwrap()).len(), 1);
-        let (held, pixels) = frame(3);
-        element.decoder_mut().queue_flush(held, pixels);
 
         assert!(element.handle_downstream_event(Event::FlushStart).is_some());
-        assert!(
-            buffers(element.flush().unwrap()).is_empty(),
-            "neither the element's nor the decoder's"
-        );
+        assert!(buffers(element.flush().unwrap()).is_empty());
 
         // That was an end of the stream, and this is a seek back from it.
         element.handle_downstream_event(Event::FlushStart);
-        let (tail, pixels) = frame(4);
-        element.decoder_mut().queue_flush(tail, pixels);
+        element
+            .decoder_mut()
+            .queue_flush(gpu_frame(4, false, 16, 16), vec![9; size]);
         let out = buffers(element.flush().unwrap());
         assert_eq!(out.len(), 1, "the next end of the stream is drained too");
         assert_eq!(out[0].metadata().pts.nanos(), 4);
