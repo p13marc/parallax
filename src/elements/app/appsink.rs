@@ -136,9 +136,10 @@ impl AppSinkInner {
         // teardown (the same reasoning as `AppSrc::produce`).
         //
         // Ended: the application has been told, and may have stopped
-        // pulling. A sink of pictures is kept for a seek that comes after its
-        // end (`executor/ends.rs`), and what that seek brings must not fill a
-        // queue nobody empties and stop the other branches with it.
+        // pulling. A sink is kept for a seek that comes after its end while
+        // another one plays (`executor/ends.rs`), and what that seek brings
+        // must not fill a queue nobody empties and stop the other branches
+        // with it.
         if state.flushing || state.end.is_some() {
             state.total_dropped += 1;
             return Enqueued::Accepted;

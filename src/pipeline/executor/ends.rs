@@ -1,16 +1,20 @@
-//! Which sinks still have something to play, once one of them does not (#950).
+//! Which sinks still have something to play, once one of them does not (#950,
+//! #953).
 //!
 //! The sinks end the run, each at its own end of the stream, and they do not
 //! get there together: the last pictures of a film are in the window's queue
-//! while the sound still has a while to go. A sink of pictures that left then
-//! was missed by the next seek. The film played on from the new place without
-//! a picture, and a step back while paused showed nothing.
+//! while the sound still has a while to go, or the sound stops first. A sink
+//! that left then was missed by the next seek: the film played on from the
+//! new place without its picture, its sound or its subtitles.
 //!
-//! So a sink of pictures at its end stays while another sink of the same
-//! graph plays, and a flush finds it there. "The same graph" is what a seek
-//! can reach: nodes linked to each other in any direction, with a source
-//! among them that can seek. In a graph that cannot, and in a hybrid run,
-//! which tells its sinks of no flush, every sink ends when its stream does.
+//! So a sink at its end stays while another sink of the same graph plays, and
+//! a flush finds it there. Its element has heard `Event::Eos`, and what it
+//! does for the end of its own stream it does then: its `finish` comes when
+//! the last sink is at its end, which with a branch that never ends is when
+//! the run is stopped. "The same graph" is what a seek can reach: nodes
+//! linked to each other in any direction, with a source among them that can
+//! seek. In a graph that cannot, and in a hybrid run, which tells its sinks
+//! of no flush, every sink ends when its stream does.
 
 use super::*;
 

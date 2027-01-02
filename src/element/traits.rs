@@ -806,6 +806,12 @@ pub trait Sink: Send {
     /// instead loses the error (a `Drop` cannot return one) and, for anything
     /// that blocks, strands a Tokio worker (gotcha 15).
     ///
+    /// In a graph with a source that can seek and several sinks, that is when
+    /// the *last* of them has reached its end (#953). Until then a seek can
+    /// bring this one back: it hears `Event::Eos` at its own end, and may be
+    /// given a flush and more buffers after it. What the other sinks need of
+    /// it at its own end, a clock let go for one, belongs in that event.
+    ///
     /// Called at most once, and not at all on two exits that kill the tasks
     /// outright: when the pipeline is `abort()`ed (a sink on a real-time
     /// thread excepted: the thread tells it `Aborted` on its way out), and

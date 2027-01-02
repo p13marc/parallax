@@ -44,13 +44,19 @@ mod sync;
 
 use parallax::buffer::{Buffer, MemoryHandle};
 use parallax::clock::{AudioClock, Clock, ClockTime};
-use parallax::element::{AsyncSource, ProduceContext, ProduceResult, Source};
+use parallax::element::{
+    AsyncSource, Demuxer, DemuxerProduce, PadAddedCallback, PadId, ProduceContext, ProduceResult,
+    RoutedOutput, Source,
+};
 use parallax::elements::{PipeWireSink, VideoTestSrc};
 use parallax::error::Result;
-use parallax::format::{AudioFormat, MediaFormat, SampleFormat};
+use parallax::event::{Event, EventResult, SeekEvent, SeekType};
+use parallax::format::{
+    AudioFormat, Caps, Framerate, MediaFormat, PixelFormat, SampleFormat, VideoFormat,
+};
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
-use parallax::pipeline::{Executor, ExecutorConfig, LinkPolicy, Pipeline};
+use parallax::pipeline::{EndReason, Executor, ExecutorConfig, LinkPolicy, Pipeline};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use sync::{LogHandle, PacedVideoSink};
@@ -418,4 +424,166 @@ async fn a_playout_delay_holds_the_pipewire_sink_first() {
         took < Duration::from_millis(SECONDS * 1000) + DELAY + Duration::from_millis(1500),
         "the clock dragged after the hold: {took:?}"
     );
+}
+
+const SOUND: PadId = PadId(0);
+const PICTURES: PadId = PadId(1);
+
+/// A film whose sound stops before its pictures, from one task that can
+/// seek.
+struct ShortSound {
+    silence: Silence,
+    arena: SharedArena,
+    /// The next picture and how many there are, at 25 fps.
+    picture: u64,
+    pictures: u64,
+    outputs: Vec<(PadId, Caps)>,
+}
+
+impl ShortSound {
+    const PICTURE: VideoFormat = VideoFormat::new(16, 16, PixelFormat::Rgba, Framerate::FPS_25);
+
+    fn new(sound_seconds: u64, pictures: u64) -> Self {
+        Self {
+            silence: Silence::lasting(sound_seconds),
+            arena: SharedArena::new(16 * 16 * 4, 200).unwrap(),
+            picture: 0,
+            pictures,
+            outputs: vec![
+                (
+                    SOUND,
+                    Caps::new(MediaFormat::AudioRaw(AudioFormat::new(
+                        48_000,
+                        2,
+                        SampleFormat::S16Le,
+                    ))),
+                ),
+                (PICTURES, Caps::new(MediaFormat::VideoRaw(Self::PICTURE))),
+            ],
+        }
+    }
+
+    /// When the next picture is due.
+    fn picture_at(&self) -> ClockTime {
+        ClockTime::from_millis(self.picture * 40)
+    }
+}
+
+impl Demuxer for ShortSound {
+    fn demux(&mut self, _buffer: Buffer) -> Result<RoutedOutput> {
+        unreachable!("driven through produce()")
+    }
+
+    fn produce(&mut self) -> Result<DemuxerProduce> {
+        let sound_left = self.silence.sent < self.silence.total;
+        if sound_left && self.silence.sent * AUDIO_NS <= self.picture_at().nanos() {
+            return Ok(match self.silence.next() {
+                ProduceResult::OwnBuffer(buffer) => {
+                    DemuxerProduce::Routed(RoutedOutput::single(SOUND, buffer))
+                }
+                _ => DemuxerProduce::WouldBlock,
+            });
+        }
+        if self.picture >= self.pictures {
+            return Ok(DemuxerProduce::Eos);
+        }
+        self.arena.reclaim();
+        let Some(slot) = self.arena.acquire() else {
+            return Ok(DemuxerProduce::WouldBlock);
+        };
+        let mut metadata = Metadata::default();
+        metadata.pts = self.picture_at();
+        metadata.format = Some(MediaFormat::VideoRaw(Self::PICTURE));
+        self.picture += 1;
+        let buffer = Buffer::new(MemoryHandle::with_len(slot, 16 * 16 * 4), metadata);
+        Ok(DemuxerProduce::Routed(RoutedOutput::single(
+            PICTURES, buffer,
+        )))
+    }
+
+    fn outputs(&self) -> &[(PadId, Caps)] {
+        &self.outputs
+    }
+
+    fn on_pad_added(&mut self, _callback: PadAddedCallback) {}
+
+    fn pad_name(&self, pad: PadId) -> String {
+        if pad == SOUND { "sound" } else { "pictures" }.into()
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
+        match event {
+            Event::Seek(seek) if seek.start.seek_type == SeekType::Set => {
+                let at = seek.start.position.max(0) as u64;
+                self.picture = at / 40_000_000;
+                self.silence.sent = self.picture_at().nanos() / AUDIO_NS;
+                EventResult::handled_at(self.picture_at().nanos() as i64)
+            }
+            _ => EventResult::NotHandled,
+        }
+    }
+}
+
+/// The sound ends and the pictures go on, paced by the clock the sink has
+/// let go at its own end: its `finish` waits for theirs (#953). A seek back
+/// into the sound then finds the sink, and its device drives the clock
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PARALLAX_PIPEWIRE_SINK: a PipeWire sink to play to"]
+async fn a_seek_back_finds_the_pipewire_sink_after_the_sound_has_ended() {
+    let sink = target();
+    let mut pipeline = Pipeline::new();
+    // One second of sound, three of pictures.
+    let film = pipeline.add_demuxer("film", ShortSound::new(1, 75));
+    let speaker = PipeWireSink::audio(Some(&sink)).expect("the PipeWire daemon");
+    let device = speaker.clock();
+    let speaker = pipeline.add_async_sink("speaker", speaker);
+    let paced = PacedVideoSink::new();
+    let log = paced.log();
+    let display = pipeline.add_async_sink("display", paced);
+    for (pad, sink) in [("sound", speaker), ("pictures", display)] {
+        pipeline
+            .link_pads_full(film, pad, sink, "sink", LinkPolicy::Block, Some(200))
+            .unwrap();
+    }
+    let handle = Executor::new().start(&mut pipeline).unwrap();
+    let shown = |at: u64| {
+        let log = log.lock().unwrap();
+        let last = log.presented.last().map(|p| p.pts);
+        last.is_some_and(|pts| pts >= ClockTime::from_millis(at))
+    };
+    let until = async |at: u64| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !shown(at) {
+            assert!(Instant::now() < deadline, "no picture from {at} ms on");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    until(2_000).await;
+    let played = device.position().frames_played();
+    assert!(handle.seek(SeekEvent::new_time(ClockTime::ZERO)).await);
+    while shown(2_000) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    until(500).await;
+    let again = device.position().frames_played();
+    until(2_000).await;
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), handle.ended()).await;
+    assert_eq!(ended.expect("the run ends"), EndReason::Eos);
+    handle.wait().await.unwrap();
+    let log = log.lock().unwrap();
+    eprintln!(
+        "played {played} frames, {again} after the seek; presented {}, late {}, stalled {}",
+        log.presented.len(),
+        log.late,
+        log.stalled
+    );
+    assert!(again > played, "the sound sink was given the sound again");
+    assert_eq!(log.stalled, 0, "the clock never stopped");
+    assert!(log.late <= 2, "{} frames late", log.late);
 }

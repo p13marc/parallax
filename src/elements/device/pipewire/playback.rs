@@ -1406,13 +1406,22 @@ impl PipeWireSink {
             }
         }
 
+        Ok(Self::over(commands, Some(thread), shared))
+    }
+
+    /// The sink in front of a playback thread.
+    fn over(
+        commands: pw::channel::Sender<Command>,
+        thread: Option<thread::JoinHandle<()>>,
+        shared: Arc<Shared>,
+    ) -> Self {
         let clock_provider = AudioClockProvider::new(Arc::new(AudioClock::new(
             Arc::clone(&shared.position),
             "pipewire-audio-clock",
         )));
-        Ok(Self {
+        Self {
             commands,
-            thread: Some(thread),
+            thread,
             shared,
             pinned: None,
             configured: None,
@@ -1424,7 +1433,7 @@ impl PipeWireSink {
             expected_rt: ClockTime::NONE,
             gap_fill: true,
             max_gap: MAX_GAP,
-        })
+        }
     }
 
     /// Whether a gap in the incoming stream is filled with silence (default
@@ -1907,14 +1916,14 @@ impl AsyncSink for PipeWireSink {
             Event::Segment(seg) if seg.format == SegmentFormat::Time => {
                 self.segment = Some(seg.clone());
             }
-            // A failed stream plays nothing more: the clock runs on at the
-            // wall's rate from here, so other paced branches still move. The
-            // end of the stream releases it in `finish` instead, once the
-            // device has played what it holds: the process callback reports
-            // all through the drain, so until then the clock counts what is
-            // heard. (`AlsaSink` releases at the event: nothing reports its
-            // position while it plays out.)
-            Event::Error(_) => self.shared.position.release(Instant::now()),
+            // Nothing follows what is queued, or a failed stream plays
+            // nothing more: the clock runs on at the wall's rate from here,
+            // so other paced branches still move. The end of the stream too,
+            // and not in `finish`, which comes when the other branches are
+            // at their end (#953) and would have them wait for a clock that
+            // stopped with the sound. What is queued plays at the wall's
+            // rate as well, so the clock still says what is heard.
+            Event::Eos | Event::Error(_) => self.shared.position.release(Instant::now()),
             // Pause freezes the clock at what has been heard — the device
             // hears silence from here — and resume lets it run on from there.
             // What was already in the graph (a quantum or so, plus its delay)
@@ -1947,9 +1956,9 @@ impl AsyncSink for PipeWireSink {
     async fn finish(&mut self, reason: EndReason) -> Result<()> {
         if matches!(reason, EndReason::Eos) {
             self.play_out().await;
-            // The stream ending is not a stall: other paced branches still
-            // need time to move, so the clock runs on at the wall's rate from
-            // where the device got to.
+            // Released at `Event::Eos` already, as a rule, which makes this
+            // a no-op. A run wound down by an element that asked to quit
+            // finishes a sink that never heard that event.
             self.shared.position.release(Instant::now());
         } else {
             lock(&self.shared.fifo).clear();
@@ -2051,6 +2060,33 @@ mod tests {
         // A new stream shows again whether it reports.
         reported.reset_time_reports();
         assert!(!reported.time_reported.load(Ordering::Acquire));
+    }
+
+    /// The clock goes on at the end of the stream, not at the sink's
+    /// `finish`: that one comes when the other sinks of the graph are at
+    /// their end too (#953), and pictures that are still to play are paced
+    /// by this clock. A seek back gives it to the device again, from where
+    /// it got to.
+    #[tokio::test]
+    async fn the_clock_runs_on_from_the_end_of_the_stream() {
+        let (commands, _thread) = pw::channel::channel();
+        let shared = Arc::new(Shared::new());
+        let mut sink = PipeWireSink::over(commands, None, Arc::clone(&shared));
+        let now = Instant::now();
+        let second = u64::from(CLOCK_RATE);
+        shared.position.update(second, now);
+        let in_ten = now + Duration::from_secs(10);
+        assert!(shared.position.now_at(now) < ClockTime::from_secs(2));
+
+        sink.handle_downstream_event(Event::Eos);
+        let ran_on = shared.position.now_at(in_ten);
+        assert!(ran_on > ClockTime::from_secs(10), "it stopped at {ran_on}");
+        sink.finish(EndReason::Eos).await.unwrap();
+        assert_eq!(shared.position.now_at(in_ten), ran_on, "released once");
+
+        sink.handle_downstream_event(Event::FlushStart);
+        assert!(lock(&shared.fifo).base > 10 * second);
+        assert_eq!(shared.position.unrelease(now), None, "the device's again");
     }
 
     fn fifo_of(chunks: &[&[u8]]) -> Fifo {

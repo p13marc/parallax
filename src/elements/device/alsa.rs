@@ -1048,6 +1048,15 @@ impl AlsaSink {
         }
     }
 
+    /// Start a device that was written to and never started: a
+    /// configuration's start threshold was not reached, and with no more to
+    /// come it never will be.
+    fn start_what_is_held(&self) {
+        if must_start(self.pcm.state(), self.held()) {
+            let _ = self.pcm.start();
+        }
+    }
+
     /// Wait until the device has played what it holds, so that closing it
     /// does not cut the end of the stream (#571).
     ///
@@ -1065,15 +1074,10 @@ impl AlsaSink {
             rate,
         ));
         loop {
+            self.start_what_is_held();
             let queued = self.held();
-            match self.pcm.state() {
-                State::Running if queued > 0 => {}
-                // Written but never started: a configuration's start
-                // threshold was not reached. Start it, or it plays nothing.
-                State::Prepared if queued > 0 => {
-                    let _ = self.pcm.start();
-                }
-                _ => return,
+            if queued == 0 || self.pcm.state() != State::Running {
+                return;
             }
             let step = Duration::from_nanos(frames_to_nanos(queued, rate)).min(left);
             if step.is_zero() {
@@ -1091,6 +1095,11 @@ impl AlsaSink {
     pub fn create_clock(&self) -> AudioClock {
         AudioClock::new(Arc::clone(&self.position), "alsa-audio-clock")
     }
+}
+
+/// Whether a device in `state` that holds `held` frames waits to be started.
+fn must_start(state: State, held: u64) -> bool {
+    state == State::Prepared && held > 0
 }
 
 /// The count of frames handed to a device, and what a discontinuity makes of
@@ -1512,6 +1521,7 @@ impl AsyncSink for AlsaSink {
                 // it plays what it holds at the wall clock's rate, which is
                 // the rate a released clock runs at, while `finish` waits
                 // for it (#571).
+                self.start_what_is_held();
                 self.publish_position();
                 self.position().release(std::time::Instant::now());
             }
@@ -1697,6 +1707,38 @@ mod tests {
     fn test_is_available() {
         let available = is_available();
         println!("ALSA available: {}", available);
+    }
+
+    /// A clip too short to start the device is started at its end.
+    #[test]
+    fn a_device_is_started_at_the_end_only_when_it_waits_to_be() {
+        assert!(must_start(State::Prepared, 480));
+        assert!(!must_start(State::Prepared, 0), "nothing to play");
+        assert!(!must_start(State::Running, 480));
+        // Played out: an underrun is what the end of a stream looks like.
+        assert!(!must_start(State::XRun, 480));
+    }
+
+    /// The clock goes on at the end of the stream, for the pictures still to
+    /// play, and nothing touches the device again until `finish` or a flush.
+    #[tokio::test]
+    async fn the_clock_runs_on_from_the_end_of_the_stream() {
+        let Ok(mut sink) = AlsaSink::new("null", AlsaFormat::default()) else {
+            eprintln!("skipping: no ALSA null device");
+            return;
+        };
+        sink.write_all(&[0u8; 4096]).await.unwrap();
+        sink.handle_downstream_event(crate::event::Event::Eos);
+        let now = std::time::Instant::now();
+        let in_ten = sink.position.now_at(now + Duration::from_secs(10));
+        assert!(in_ten >= ClockTime::from_secs(10), "it stopped at {in_ten}");
+        let written = sink.written.frames;
+        sink.finish(EndReason::Eos).await.unwrap();
+        assert_eq!(sink.written.frames, written);
+
+        sink.handle_downstream_event(crate::event::Event::FlushStart);
+        assert!(sink.position.unrelease(now).is_none(), "the device's again");
+        assert!(sink.written.frames >= 10 * u64::from(sink.format.sample_rate));
     }
 
     /// A device that did not resume after a system suspend is stopped and

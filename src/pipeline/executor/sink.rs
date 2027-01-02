@@ -680,10 +680,17 @@ pub(super) fn spawn_sink_task(
                         // that took the seek is restarting. Until the
                         // ledger says it will not, this end is not the end.
                         //
-                        // And when it is, the element hears so, but a sink
-                        // of pictures stays while another sink of the graph
-                        // plays (#950, `ends.rs`): a seek is still possible
-                        // then, and its flush has to find this one.
+                        // And when it is, the element hears so, but the sink
+                        // stays while another sink of the graph plays (#950,
+                        // #953, `ends.rs`): a seek is still possible then,
+                        // and its flush has to find this one.
+                        //
+                        // A pause while it waits here is not told to the
+                        // element. It has nothing left to hold back, and a
+                        // sound sink has let its clock go: freezing that one
+                        // and unfreezing it would move it on by the length
+                        // of the pause, which `PausableClock` takes out of
+                        // the pipeline's time already.
                         let backstop = tokio::time::sleep(HOLD_BACKSTOP);
                         tokio::pin!(backstop);
                         let mut holding = false;
@@ -725,7 +732,7 @@ pub(super) fn spawn_sink_task(
                                     let _ =
                                         element.handle_downstream_event(crate::event::Event::Eos);
                                 }
-                                if !generation.owed.takes_pictures() || !ends.others_playing() {
+                                if !ends.others_playing() {
                                     break None;
                                 }
                             }

@@ -968,6 +968,92 @@ async fn a_pause_between_the_ends_keeps_the_window() {
     handle.abort_and_wait().await;
 }
 
+/// A sink with no raw video to show, what it was given and told.
+#[derive(Default)]
+struct Recording {
+    log: Arc<Mutex<Recorded>>,
+}
+
+#[derive(Default)]
+struct Recorded {
+    /// In milliseconds.
+    pts: Vec<u64>,
+    /// `Event::Eos`.
+    ends: usize,
+    finished: Vec<EndReason>,
+}
+
+impl AsyncSink for Recording {
+    async fn consume(&mut self, ctx: &ConsumeContext<'_>) -> Result<()> {
+        let pts = ctx.metadata().pts.nanos() / 1_000_000;
+        self.log.lock().unwrap().pts.push(pts);
+        Ok(())
+    }
+
+    fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::Eos) {
+            self.log.lock().unwrap().ends += 1;
+        }
+        Some(event)
+    }
+
+    async fn finish(&mut self, reason: EndReason) -> Result<()> {
+        self.log.lock().unwrap().finished.push(reason);
+        Ok(())
+    }
+}
+
+/// A sink of sound or packets is at its end while the pictures still play. A
+/// seek back then finds it, as it finds a window (#953), and its `finish`
+/// comes once, when every sink is at its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_back_reaches_a_sink_that_had_ended() {
+    for second in [Second::Packets, Second::Sound] {
+        let mut pipeline = Pipeline::new();
+        // Room for the whole film, which the recording sink takes at once
+        // and the window at 25 pictures a second.
+        let film = AvFilm::with_second(180, second);
+        let others = film.others;
+        let demux = pipeline.add_demuxer("demux", film);
+        let window = PacedVideoSink::new();
+        let shown = window.log();
+        let window = pipeline.add_async_sink("window", window);
+        let recording = Recording::default();
+        let log = Arc::clone(&recording.log);
+        let recording = pipeline.add_async_sink("recording", recording);
+        for (pad, sink) in [("video", window), ("other", recording)] {
+            pipeline
+                .link_pads_full(demux, pad, sink, "sink", LinkPolicy::Block, Some(500))
+                .unwrap();
+        }
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        let pictures = || shown.lock().unwrap().presented.len();
+        until(|| log.lock().unwrap().ends == 1, "the recording sink's end").await;
+        assert_eq!(log.lock().unwrap().pts.len() as u64, others);
+        // Long enough for a sink that leaves at its end to have left.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(log.lock().unwrap().finished, []);
+
+        let seen = pictures();
+        assert!(handle.seek(step_to(2_000)).await);
+        until(|| log.lock().unwrap().ends == 2, "its end after the seek").await;
+        {
+            let log = log.lock().unwrap();
+            let from = log.pts[others as usize];
+            assert!((1_990..=2_000).contains(&from), "from {from}");
+            assert_eq!(log.finished, [], "the pictures still play");
+        }
+        until(|| pictures() > seen + 5, "pictures after the seek").await;
+
+        assert!(handle.seek(step_to(7_000)).await);
+        let ended = tokio::time::timeout(LONG, handle.ended()).await;
+        assert_eq!(ended.expect("the run ends"), EndReason::Eos);
+        handle.wait().await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!((log.ends, &log.finished[..]), (3, &[EndReason::Eos][..]));
+    }
+}
+
 /// The sound goes on for longer than a seek has to be answered (10 s): the
 /// first seek after that is not taken for one nobody answered.
 #[tokio::test(flavor = "multi_thread")]
