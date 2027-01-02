@@ -1231,6 +1231,135 @@ async fn a_bridge_full_past_the_end_of_stream_drain_is_given_up() {
     assert_eq!(consumed, expected, "the buffer past the bound was dropped");
 }
 
+/// Three buffers left on the RT thread's input bridge by tasks that have all
+/// ended, in front of a latch that is still shut, with `RtConfig::tail` set.
+/// For the two tests below.
+struct Tail {
+    handle: parallax::pipeline::PipelineHandle,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn a_tail_on_the_rt_thread(tail: Duration) -> Tail {
+    use parallax::pipeline::{ExecutorConfig, PipelineEvent};
+    use std::sync::atomic::AtomicBool;
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let through = Arc::new(AtomicU64::new(0));
+    let open = Arc::new(AtomicBool::new(false));
+    let mut pipeline = Pipeline::new();
+    let appsrc = AppSrc::with_max_buffers(32);
+    let src_handle = appsrc.handle();
+    let src = pipeline.add_source("src", appsrc);
+    let latch = pipeline.add_transform(
+        "latch",
+        RtLatch {
+            through: through.clone(),
+            at: 1,
+            open: open.clone(),
+        },
+    );
+    let sink = pipeline.add_sink(
+        "sink",
+        RtSink(RecordingSink {
+            log: log.clone(),
+            first_block: None,
+        }),
+    );
+    pipeline.link(src, latch).unwrap();
+    pipeline.link(latch, sink).unwrap();
+    let mut config = ExecutorConfig::hybrid();
+    config.rt.tail = tail;
+    let handle = Executor::with_config(config).start(&mut pipeline).unwrap();
+
+    let mut events = handle.subscribe();
+    for pts in [1_000u64, 2_000, 3_000] {
+        src_handle.push_buffer(buffer_with_pts(pts)).await.unwrap();
+    }
+    src_handle.end_stream();
+    wait_until(
+        || through.load(Ordering::Acquire) == 1,
+        "the RT thread to take the first buffer",
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let PipelineEvent::NodeFinished { node, .. } =
+                events.recv().await.expect("the run is still going")
+                && node == "src"
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the source never finished");
+    Tail { handle, log, open }
+}
+
+/// #797, for #722: `wait()` gives an RT thread `RtConfig::tail` for what the
+/// ended tasks left it, and a pause does not use that time up. Counting it
+/// stopped the thread under a sink holding for the pause, which lost what
+/// was left. The allowance was a fixed five seconds, and nobody waits out a
+/// pause longer than that in a test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_longer_than_the_rt_tail_loses_nothing() {
+    use parallax::pipeline::EndReason;
+
+    // Above what a busy machine needs for three buffers after the resume.
+    const TAIL: Duration = Duration::from_millis(500);
+
+    let Tail { handle, log, open } = a_tail_on_the_rt_thread(TAIL).await;
+    handle.pause();
+    open.store(true, Ordering::Release);
+    wait_until(
+        || log.lock().unwrap().iter().any(|e| e == "ev:pause"),
+        "the sink on the RT thread to see the pause",
+    )
+    .await;
+
+    let stopper = handle.stopper();
+    let ended = handle.ended();
+    let wait = tokio::spawn(handle.wait());
+    tokio::time::sleep(TAIL * 2).await;
+    assert!(!wait.is_finished(), "the run ended while paused");
+    stopper.stop();
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("the pipeline never finished")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(ended.await, EndReason::Eos);
+    let expected: Vec<String> = (1..=3).map(|i| format!("buf:{}", i * 1_000)).collect();
+    assert_held_once(&snapshot(&log), &expected);
+}
+
+/// #797: the allowance is the one set. Not paused, a thread still at work
+/// past it is stopped, and what it had not reached is dropped; without this,
+/// the test above would pass if the field were read by nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rt_thread_past_its_tail_is_stopped() {
+    let Tail { handle, log, open } = a_tail_on_the_rt_thread(Duration::from_millis(50)).await;
+
+    let wait = tokio::spawn(handle.wait());
+    // Twenty times the tail. At the five-second default the thread would be
+    // let go in time to reach the rest.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    open.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("the pipeline never finished")
+        .unwrap()
+        .unwrap();
+
+    let consumed: Vec<String> = snapshot(&log)
+        .into_iter()
+        .filter(|e| e.starts_with("buf:"))
+        .collect();
+    assert_eq!(consumed, ["buf:1000"], "what was past the tail was dropped");
+}
+
 /// #722: a sink scheduled on the RT thread holds for a pause, as a sink fed
 /// by an RT bridge does (#658). The thread handed it its input with no look
 /// at the gate: it was never told `Pause`, and what was queued in the bridge

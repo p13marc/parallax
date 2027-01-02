@@ -143,7 +143,7 @@ impl PauseControl {
     }
 
     /// A watcher of the gate, for a wait that must not count paused time
-    /// (`PipelineHandle::wait`'s `RT_TAIL`, #722). It reads the pause state
+    /// (`RtConfig::tail` in `PipelineHandle::wait`, #722). It reads the pause state
     /// and cannot change it.
     pub(super) fn watch_gate(&self) -> watch::Receiver<bool> {
         self.gate.subscribe()

@@ -893,19 +893,17 @@ pub struct PipelineHandle {
     /// Aggregate declared latency (#184), snapshotted at start; `None`
     /// when no element declared one.
     latency: Option<crate::pipeline::seek::LatencyRange>,
+    /// `RtConfig::tail`, which [`wait`](Self::wait) gives an RT thread.
+    rt_tail: Duration,
 }
-
-/// How long [`PipelineHandle::wait`] lets an RT thread work through what the
-/// tasks left in its input bridges before stopping it. Time spent paused does
-/// not count (#722): a sink on the thread holds for the pause.
-const RT_TAIL: Duration = Duration::from_secs(5);
 
 impl PipelineHandle {
     /// Wait for the pipeline to complete.
     ///
     /// A paused run whose RT thread still has work left, for a sink on it
     /// that holds for the pause, does not complete on its own. The thread
-    /// is given a bounded time to finish what the tasks left it, but paused
+    /// is given a bounded time to finish what the tasks left it
+    /// ([`RtConfig::tail`](crate::pipeline::RtConfig::tail)), but paused
     /// time does not count against it, so the thread is not stopped while
     /// the run stays paused. `wait` then returns only once the run is
     /// stopped through a [`Stopper`] taken beforehand
@@ -993,7 +991,7 @@ impl PipelineHandle {
         // failure can resume it now: this call has the handle.)
         let mut gate = self.pause.watch_gate();
         let mut gate_open = true;
-        let mut deadline = tokio::time::Instant::now() + RT_TAIL;
+        let mut deadline = tokio::time::Instant::now() + self.rt_tail;
         'tail: for handle in self
             .rt_handles
             .iter()
@@ -1007,14 +1005,14 @@ impl PipelineHandle {
                     changed = gate.changed(), if gate_open => {
                         gate_open = changed.is_ok();
                         if paused {
-                            deadline = tokio::time::Instant::now() + RT_TAIL;
+                            deadline = tokio::time::Instant::now() + self.rt_tail;
                         }
                     }
                     () = tokio::time::sleep_until(deadline), if !paused => {
                         tracing::warn!(
                             "an RT thread had not reached the end of its inputs {:?} after \
                              the tasks ended; stopping it",
-                            RT_TAIL
+                            self.rt_tail
                         );
                         break 'tail;
                     }
@@ -2020,6 +2018,7 @@ impl Executor {
             flush_reaches_a_sink: runtime.flush_reaches_a_sink,
             position: runtime.position,
             latency,
+            rt_tail: self.config.rt.tail,
         })
     }
 

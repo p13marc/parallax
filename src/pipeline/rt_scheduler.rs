@@ -161,6 +161,20 @@ pub struct RtConfig {
     ///
     /// Default is 2 seconds.
     pub end_of_stream_drain: std::time::Duration,
+
+    /// How long [`PipelineHandle::wait`](crate::pipeline::PipelineHandle::wait)
+    /// lets a data thread work through what the tasks left in its input
+    /// bridges, once they have all ended, before it stops the thread (#797).
+    /// What the thread had not reached by then is dropped, with a warning.
+    ///
+    /// The bound is for the whole of it, not per buffer. It applies only to
+    /// a thread fed by tasks alone: one with a source of its own is waited
+    /// for as long as its stream lasts. Time spent paused does not count
+    /// (#722): a sink on the thread holds for the pause, and the allowance
+    /// starts again, whole, at the resume.
+    ///
+    /// Default is 5 seconds.
+    pub tail: std::time::Duration,
 }
 
 impl Default for RtConfig {
@@ -172,6 +186,7 @@ impl Default for RtConfig {
             data_threads: 1,
             bridge_capacity: 16,
             end_of_stream_drain: std::time::Duration::from_secs(2),
+            tail: std::time::Duration::from_secs(5),
         }
     }
 }

@@ -51,6 +51,7 @@ let config = ExecutorConfig {
         data_threads: 1,                  // 0 = off, 1 = single, -1 = per-core
         bridge_capacity: 16,              // async↔RT ring size
         end_of_stream_drain: std::time::Duration::from_secs(2), // end of stream: wait this long for room in a full bridge
+        tail: std::time::Duration::from_secs(5), // wait(): give an RT thread this long for what the ended tasks left it
         ..Default::default()
     },
     driver: None,                         // Some(DriverConfig) for explicit pacing
