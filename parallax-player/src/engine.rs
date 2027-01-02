@@ -1359,9 +1359,13 @@ impl Engine {
                     container,
                 } = *ts;
                 hls = handle;
-                let front = match front {
-                    TsFront::File(path) => pipeline.add_source("file", FileSrc::new(path)),
-                    TsFront::Hls(src) => pipeline.add_async_source("hls", *src),
+                // No index for HLS: its source seeks in time, and the
+                // demuxer would ask it for a byte offset.
+                let (front, index) = match front {
+                    TsFront::File { path, index } => {
+                        (pipeline.add_source("file", FileSrc::new(path)), Some(index))
+                    }
+                    TsFront::Hls(src) => (pipeline.add_async_source("hls", *src), None),
                 };
                 // With nothing to play the sound through, the audio stream is
                 // not demuxed at all: an unlinked pad would warn about every
@@ -1374,6 +1378,10 @@ impl Engine {
                             TsDemux::new()
                         } else {
                             TsDemux::video_only()
+                        };
+                        let demux = match index {
+                            Some(index) => demux.with_index(index),
+                            None => demux,
                         };
                         pipeline.add_demuxer("demux", TsDemuxElement::with_demux(demux))
                     }

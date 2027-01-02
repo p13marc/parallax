@@ -11,7 +11,8 @@
 //!
 //! So the head of the stream is read first, off any pipeline — from the
 //! file, or by driving the `HlsSrc` by hand — through a `TsDemux` that is
-//! then thrown away. For HLS those bytes have been taken out of a live
+//! then thrown away, but for a file's byte index, which the pipeline's own
+//! demuxer starts with. For HLS those bytes have been taken out of a live
 //! stream that cannot be rewound, so [`Replayed`] hands them back before
 //! anything new.
 //!
@@ -21,7 +22,7 @@
 //! [`PackedAudio`], usually, the way `TsDemuxElement` will read it.
 
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -37,7 +38,9 @@ use parallax::elements::streaming::m3u8::{AUDIO_RENDITION_STREAM, Container};
 use parallax::elements::streaming::{
     AudioSelect, HlsMaster, HlsRejoin, HlsSrc, HlsSrcConfig, HlsSrcHandle, HlsStart, VariantSelect,
 };
-use parallax::elements::{FMp4Demux, HttpClient, PackedAudio, TsDemux, TsFrame, TsStreamType};
+use parallax::elements::{
+    FMp4Demux, HttpClient, PackedAudio, TsByteIndex, TsDemux, TsFrame, TsStreamType,
+};
 use parallax::memory::{OutputArena, OutputBudget, defaults};
 use parallax::metadata::Metadata;
 use parallax::pipeline::bus::{Bus, MessageKind};
@@ -57,6 +60,9 @@ use crate::{twitch, youtube};
 /// frame means there is none coming. Bounded, because the alternative to an
 /// answer here is not a better answer — it is not starting.
 const HEAD_BYTES: usize = 3 << 20;
+/// How much of a file's end is read for the time it ends at: several clock
+/// references (they come every 100 ms) at any rate a film has.
+const TAIL_BYTES: u64 = 1 << 20;
 /// And how long, for a stream that trickles.
 const HEAD_TIME: Duration = Duration::from_secs(15);
 
@@ -218,7 +224,12 @@ impl Head {
 /// The source in front of the demuxer.
 pub(crate) enum TsFront {
     /// A file on disk.
-    File(std::path::PathBuf),
+    File {
+        path: std::path::PathBuf,
+        /// Where its times are, from reading its two ends. With it the
+        /// demuxer can place a seek that comes before any data has (#947).
+        index: TsByteIndex,
+    },
     /// An HLS presentation, with the bytes already read out of it.
     Hls(Box<Replayed>),
 }
@@ -238,10 +249,13 @@ pub(crate) fn probe_file(path: &Path) -> anyhow::Result<(TsSource, SourceDescrip
     let mut file =
         std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut demux = TsDemux::new();
+    let size = file.metadata()?.len();
+    demux.set_stream_total(Some(size));
     let mut head = Head::default();
     let mut block = vec![0u8; 64 * 1024];
     let mut read = 0;
-    while read < HEAD_BYTES && !head.settled() {
+    // Two places in the index make a byte rate, which is what places a seek.
+    while read < HEAD_BYTES && !(head.settled() && demux.index().len() >= 2) {
         let n = file.read(&mut block)?;
         if n == 0 {
             break;
@@ -252,13 +266,50 @@ pub(crate) fn probe_file(path: &Path) -> anyhow::Result<(TsSource, SourceDescrip
     }
     head.take(&demux.flush());
 
+    let index = demux.index().clone();
+    let index = index_to_the_end(&mut file, &mut demux, read as u64, size).unwrap_or(index);
+
     let description = head.describe(path.into(), None, None, ClockTime::NONE);
     let source = TsSource {
         container: Container::MpegTs,
-        front: TsFront::File(path.to_path_buf()),
+        front: TsFront::File {
+            path: path.to_path_buf(),
+            index,
+        },
         hls: None,
     };
     Ok((source, description))
+}
+
+/// The index `demux` has of the first `read` bytes of `file`, and of its end.
+///
+/// The head alone gives the rate of its first pictures, and the first is a
+/// keyframe: a seek placed by that lands too far on, past the last keyframe
+/// if the film is short, where there is nothing to show and nothing to
+/// correct it by. Between the head and the end it is the film's own rate.
+///
+/// `None` when the end cannot be read, or the clock jumps in it, after which
+/// the demuxer's index no longer knows the head.
+fn index_to_the_end(
+    file: &mut std::fs::File,
+    demux: &mut TsDemux,
+    read: u64,
+    size: u64,
+) -> Option<TsByteIndex> {
+    let from = read.max(size.saturating_sub(TAIL_BYTES));
+    let breaks = demux.discontinuities();
+    demux.reset_parser();
+    demux.set_stream_position(from);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut tail = file.take(TAIL_BYTES);
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        match tail.read(&mut block).ok()? {
+            0 => break,
+            n => drop(demux.push(&block[..n]).ok()?),
+        }
+    }
+    (demux.discontinuities() == breaks).then(|| demux.index().clone())
 }
 
 /// Segments downloaded at once ahead of the one playing. YouTube caps the

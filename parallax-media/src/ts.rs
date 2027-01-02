@@ -249,6 +249,14 @@ impl TsByteIndex {
         if pos < self.anchors.len() && crowded(&self.anchors[pos]) {
             return;
         }
+        // Later in time is further into the stream. What says otherwise is on
+        // another timeline, reached by a seek rather than by reading over the
+        // jump, and between the others it would place times anywhere.
+        let before = pos.checked_sub(1).map(|i| self.anchors[i].1);
+        let after = self.anchors.get(pos).map(|(_, o)| *o);
+        if before.is_some_and(|o| o >= offset) || after.is_some_and(|o| o <= offset) {
+            return;
+        }
         self.anchors.insert(pos, (time_ns, offset));
         if self.anchors.len() > Self::MAX_ANCHORS {
             let mut keep = false;
@@ -2129,6 +2137,23 @@ impl<S: UnitStore + Default> TsDemux<S> {
         &self.index
     }
 
+    /// Start with the index another demuxer built from the same bytes.
+    ///
+    /// An application that read the head of a file to learn what is in it has
+    /// an index of it, and the demuxer that then plays the file can answer a
+    /// seek with it before it has been fed anything. An index of the head alone
+    /// has only the rate of the first pictures, which in a stream of variable
+    /// rate can place a seek far off; push the end of the file too, after
+    /// [`set_stream_position`](Self::set_stream_position). The offsets must be those
+    /// of the same source. Not for a demuxer behind a source that seeks in
+    /// time, which has no use for a byte offset.
+    pub fn with_index(mut self, index: TsByteIndex) -> Self {
+        self.index = index;
+        // That demuxer stopped somewhere; this one starts at the beginning.
+        self.index.expect_any_pcr();
+        self
+    }
+
     /// Estimate the byte offset holding `target` of stream time.
     ///
     /// Shorthand for [`TsByteIndex::estimate_byte_offset`]; `None` when the
@@ -2597,6 +2622,30 @@ mod tests {
         assert!(demux.index().is_empty(), "a full reset starts over");
     }
 
+    /// An index carried over from a demuxer that read the head places a seek
+    /// before this one is fed (#947), and reading the head again is no jump
+    /// of the clock, however far the other had got.
+    #[test]
+    fn an_index_carried_over_answers_at_once_and_survives_the_head() {
+        let mut head = Vec::new();
+        for second in 0..60u64 {
+            head.extend(pcr_packet(0x100, second * 90_000));
+            head.extend((0..99).flat_map(|_| plain_packet(0x100)));
+        }
+        let mut probe = TsDemux::new();
+        probe.push(&head).unwrap();
+
+        let mut demux = TsDemux::new().with_index(probe.index().clone());
+        let at100 = Some(10_000 * TS_PACKET_SIZE as u64);
+        let target = ClockTime::from_secs(100);
+        assert_eq!(demux.estimate_byte_offset(target), at100);
+
+        demux.push(&head[..TS_PACKET_SIZE * 200]).unwrap();
+        assert_eq!(demux.discontinuities(), 0);
+        assert_eq!(demux.index().len(), 60);
+        assert_eq!(demux.estimate_byte_offset(target), at100);
+    }
+
     #[test]
     fn post_seek_anchors_land_at_their_real_offsets() {
         let mut demux = TsDemux::new();
@@ -2623,6 +2672,30 @@ mod tests {
         assert_eq!(
             demux.estimate_byte_offset(ClockTime::from_secs(4)),
             Some(400 * TS_PACKET_SIZE as u64)
+        );
+    }
+
+    /// Two recordings joined into one file: a seek into the second, whose
+    /// clock started lower, tells nothing about where times of the first are.
+    #[test]
+    fn an_anchor_out_of_order_is_not_taken() {
+        let mut demux = TsDemux::new();
+        for second in 10..13u64 {
+            let mut chunk = pcr_packet(0x100, second * 90_000);
+            chunk.extend((0..99).flat_map(|_| plain_packet(0x100)));
+            demux.push(&chunk).unwrap();
+        }
+        let places = [0, 10, 11, 12, 20].map(ClockTime::from_secs);
+        let placed = places.map(|at| demux.estimate_byte_offset(at));
+
+        demux.reset_parser();
+        demux.set_stream_position(800 * TS_PACKET_SIZE as u64);
+        demux.push(&pcr_packet(0x100, 2 * 90_000)).unwrap();
+        assert_eq!(demux.index().len(), 3);
+        assert_eq!(
+            places.map(|at| demux.estimate_byte_offset(at)),
+            placed,
+            "the first recording's times are where they were"
         );
     }
 

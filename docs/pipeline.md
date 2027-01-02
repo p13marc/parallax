@@ -451,7 +451,7 @@ Two completions reach the bus for one user seek, sharing a seqnum: the source's,
 
 `TsDemux` places the seek with a `TsByteIndex`: sparse `(time, offset)` anchors harvested from the PCR clock as data flows past, interpolated linearly. Exact for CBR, approximate for VBR or ad-spliced streams. Known limits:
 
-- an index with fewer than two anchors (under ~200 ms of stream seen, or no usable PCR) **refuses** the seek rather than guessing;
+- an index with fewer than two anchors (under ~200 ms of stream seen, or no usable PCR) **refuses** the seek rather than guessing. An application that read the head of the file to probe it can hand over the index it got that way, and a seek sent right after `start()` is then placed too: `TsDemuxElement::with_demux(TsDemux::new().with_index(probe.index().clone()))`. Feed the probe the end of the file too: the rate of the first pictures alone can place a seek far off;
 - a TS with head-only PSI is unseekable — a seek resets the parser, and a stream that never repeats its PAT/PMT never recovers (`TsMuxElement` repeats them ahead of every video keyframe; a stream written with bare `TsMux::write_pes` needs `psi_interval`);
 - `duration()` stays `NONE` for a fed TS: the last PCR seen is a floor, not a total.
 

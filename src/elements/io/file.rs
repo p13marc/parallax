@@ -55,7 +55,8 @@ impl FileSrc {
 
     /// Create a new FileSrc that will read from the given path.
     ///
-    /// The file is not opened until the first call to `produce()`.
+    /// The file is not opened until the first call to `produce()`, or the
+    /// first seek.
     pub fn new<P: AsRef<Path>>(path: P) -> Self {
         let path = path.as_ref().to_path_buf();
         let name = format!("filesrc:{}", path.display());
@@ -218,11 +219,6 @@ impl FileSrc {
             return EventResult::NotHandled;
         }
 
-        let file = match &mut self.file {
-            Some(f) => f,
-            None => return EventResult::Error,
-        };
-
         let seek_pos = match seek.start.seek_type {
             SeekType::Set => {
                 if seek.start.position < 0 {
@@ -235,6 +231,15 @@ impl FileSrc {
             SeekType::None => return EventResult::handled(), // No position change
         };
 
+        // A seek may come before the first `produce`, which is what opens the
+        // file otherwise.
+        let file = match self.ensure_open() {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::warn!("filesrc: cannot open the file to seek in it: {e}");
+                return EventResult::Error;
+            }
+        };
         match file.seek(seek_pos) {
             Ok(new_pos) => {
                 self.bytes_read = new_pos;
@@ -487,6 +492,29 @@ mod tests {
         // FileSrc::new doesn't open the file immediately
         let src = FileSrc::new("/nonexistent/path/file.bin");
         assert!(src.file.is_none());
+    }
+
+    /// Nothing says a seek comes after the first read (#947): a file that is
+    /// to start in its middle gets one first.
+    #[test]
+    fn a_seek_before_the_first_produce_opens_the_file() {
+        let mut temp = NamedTempFile::new().unwrap();
+        temp.write_all(b"Hello, Parallax!").unwrap();
+        temp.flush().unwrap();
+        let seek = Event::Seek(SeekEvent::new_bytes(7));
+
+        let mut src = FileSrc::new(temp.path());
+        assert!(matches!(
+            src.handle_upstream_event(&seek),
+            EventResult::Handled { .. }
+        ));
+        assert_eq!(produce_buffer(&mut src).unwrap(), b"Parallax!");
+
+        let mut missing = FileSrc::new("/nonexistent/path/file.bin");
+        assert!(matches!(
+            missing.handle_upstream_event(&seek),
+            EventResult::Error
+        ));
     }
 
     #[test]

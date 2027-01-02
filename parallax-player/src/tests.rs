@@ -1032,6 +1032,10 @@ async fn a_quality_change_stays_in_the_streams_session() {
     let session = request.session.expect("the playlist it was opened from");
     assert_eq!(session.playlist().variants.len(), 2);
 
+    // Nor does a second rebuild leave it, asked for before the first is done.
+    let _ = player.reopen_current();
+    assert!(next(&player).session.is_some(), "the same session");
+
     let _ = player.update(Message::PlayIndex(0));
     assert!(next(&player).session.is_none(), "an opening, not a rebuild");
 
@@ -2048,6 +2052,54 @@ async fn first_after_the_seek(player: &mut Player, landed: u64) -> ClockTime {
         let _ = player.update(Message::Tick);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// A `.ts` file opens at its place too (#947). The seek is sent before the
+/// demuxer has read anything, so what it goes by is what the probe read: with
+/// nothing to go by it was refused, and the film started at its beginning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transport_stream_opens_at_its_place() {
+    // Null packets bring each second to 1.5 MB, a broadcast's rate. As the
+    // encoder writes it, the first read would hold seconds of the film, and
+    // the demuxer could place the seek after that one read.
+    let mut null = [0xFF; 188];
+    null[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
+    let mut stream = Vec::new();
+    for second in stream::fixture::segments(8).await {
+        let packets = second.as_chunks::<188>().0;
+        for packet in packets {
+            stream.extend_from_slice(packet);
+            for _ in 0..8_000 / packets.len() {
+                stream.extend_from_slice(&null);
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let film = dir.path().join("film.ts");
+    std::fs::write(&film, stream).unwrap();
+
+    let mut player = idle_player();
+    player.options = Options {
+        hwdec: engine::HwDec::Off,
+        audio: false,
+        sync: false,
+        ..Options::default()
+    };
+    player.playlist.extend([film.clone()]);
+    let _ = player.play(0);
+    let at = 5_000_000_000;
+    player.resume_at = Some(ResumeAt { at, play: true });
+    answer(
+        &mut player,
+        engine::probe(&film).map_err(|e| format!("{e:#}")),
+    );
+    assert!(matches!(player.stage, Stage::Playing));
+
+    let shown = first_after_the_seek(&mut player, 0).await;
+    assert_eq!(player.seeks_landed.1, 5_000_000);
+    // Placed by byte rate, to the nearest keyframe of one a second.
+    let off = shown.nanos().abs_diff(at);
+    assert!(off <= 1_500_000_000, "{shown} is the first picture");
 }
 
 /// Resuming, or changing a track, goes on where it was (#937) and not at the
@@ -3465,6 +3517,30 @@ async fn the_place_of_a_rebuild_is_not_the_next_films() {
     assert_eq!(player.resume_at, None);
 }
 
+/// A rebuild asked for while another is still on its way (#947) — a subtitle
+/// file dropped just after a change of track — finds no engine to ask where
+/// the film was, and comes back to the place the first was coming back to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_rebuild_keeps_the_place_of_the_first() {
+    let place = Some(ResumeAt {
+        at: 1_000_000_000,
+        play: true,
+    });
+    let mut player = playing_file();
+    player.position = ClockTime::from_secs(1);
+    let _ = player.reopen_current();
+    assert_eq!(player.resume_at, place);
+
+    assert!(matches!(player.stage, Stage::TearingDown { .. }));
+    let _ = player.reopen_current();
+    assert_eq!(player.resume_at, place);
+
+    let _ = player.update(Message::TornDown);
+    assert!(matches!(player.stage, Stage::Probing(_)));
+    let _ = player.reopen_current();
+    assert_eq!(player.resume_at, place);
+}
+
 /// The list may change while an entry is opening (#938): one removed does not
 /// play, and what is learnt of another is not said of its neighbour.
 #[test]
@@ -3597,6 +3673,14 @@ async fn a_rebuild_asks_again_whether_to_resume() {
     assert_eq!(player.resume_offer, Some(754_321_000_000));
     assert!(player.paused, "held while the viewer decides");
     assert_eq!(player.resume_at, None);
+
+    // Nor is one picked before the question could be asked (#947).
+    let _ = player.update(Message::PlayIndex(0));
+    let _ = player.reopen_current();
+    let _ = player.update(Message::TornDown);
+    let _ = player.reopen_current();
+    answer(&mut player, probed());
+    assert_eq!(player.resume_offer, Some(754_321_000_000));
     assert_eq!(
         recent::position_of(&recent::load(), &film),
         Some(754_321),

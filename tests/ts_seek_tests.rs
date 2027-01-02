@@ -371,6 +371,69 @@ async fn a_seek_before_any_pcr_is_refused_rather_than_guessed() {
     }
 }
 
+/// The same seek, with an index of the head carried over from a demuxer that
+/// read it (#947) — as an application has that probed the file first. It is
+/// answered before this demuxer has been fed, and before the file is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_before_any_data_lands_with_an_index_from_the_probe() {
+    use parallax::elements::TsDemux;
+
+    let file = fixture();
+    let bytes = std::fs::read(file.path()).unwrap();
+    let mut probe = TsDemux::new();
+    probe.push(&bytes[..64 * 1024]).unwrap();
+    probe.set_stream_total(Some(bytes.len() as u64));
+    let demux = TsDemux::new().with_index(probe.index().clone());
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source("src", FileSrc::new(file.path()).with_chunk_size(100 * 188));
+    let demux = pipeline.add_demuxer("tsdemux", TsDemuxElement::with_demux(demux));
+    let sink = AppSink::with_max_buffers(4);
+    let sink_handle = sink.handle();
+    let snk = pipeline.add_async_sink("sink", sink);
+    pipeline.link(src, demux).unwrap();
+    pipeline.link_pads(demux, "video", snk, "sink").unwrap();
+
+    let mut handle = Executor::new().start(&mut pipeline).unwrap();
+    let mut bus = handle.take_bus().unwrap();
+    handle.pause();
+    let target = ClockTime::from_secs(5);
+    assert!(handle.seek_time(target).await, "the seek was dispatched");
+    handle.resume();
+
+    // Read on until the landing is reported. What was made before the seek
+    // arrived comes first, if anything was.
+    let landed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            while let Some(msg) = bus.poll() {
+                if let MessageKind::SeekDone {
+                    format: SegmentFormat::Time,
+                    position,
+                    ..
+                } = msg.kind
+                {
+                    return position;
+                }
+            }
+            match sink_handle.pull_buffer().await {
+                Pulled::Buffer(_) | Pulled::Flushing => {}
+                Pulled::Empty => tokio::task::yield_now().await,
+                Pulled::Ended(reason) => panic!("ended with no landing: {reason:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the seek lands");
+    let landed = landed.expect("a measured landing") as u64;
+    assert!(
+        landed.abs_diff(target.nanos()) <= 1_000_000_000,
+        "landed at {landed} ns"
+    );
+    handle.stop();
+    while !matches!(sink_handle.pull_buffer().await, Pulled::Ended(_)) {}
+    handle.wait().await.unwrap();
+}
+
 /// #165: a fed demuxer's pads re-anchor with the translated seek's shape.
 ///
 /// Two regressions pinned here. A flushing rate-2.0 TIME seek must come back

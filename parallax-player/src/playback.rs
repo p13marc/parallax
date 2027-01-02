@@ -691,6 +691,24 @@ impl Player {
         let Some(index) = self.playlist.current() else {
             return Task::none();
         };
+        if self.engine.is_none() {
+            // The film is still on its way, from an opening or from another
+            // rebuild: there is nothing to read a place from, and what it was
+            // to come back to stands (#947).
+            let pending = match &self.stage {
+                Stage::Probing(request)
+                | Stage::TearingDown {
+                    next: Some(request),
+                } => Some(request),
+                _ => None,
+            };
+            let offer = pending.is_some_and(|request| request.offer);
+            self.session = pending.and_then(|request| {
+                let master = request.session.clone()?;
+                Some((request.location.clone(), master))
+            });
+            return self.play_with(index, offer);
+        }
         // A paused film stays paused across a track or device change, and
         // nothing of its opening is seen or heard on the way (#315).
         let play = !self.paused && !self.ended;
