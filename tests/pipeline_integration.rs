@@ -996,7 +996,9 @@ fn test_plugin_abi_version() {
     //     Arc<SyncBase> set_clock hands it inline
     // 24: SharedArena holds one per-process mapping (#540, #917) — it sits
     //     inside every Buffer, which crosses by value, and its Drop changed
-    assert_eq!(PARALLAX_ABI_VERSION, 24);
+    // 25: SyncBase grew the epoch of the newest flush on its way (#956), the
+    //     reason of 23
+    assert_eq!(PARALLAX_ABI_VERSION, 25);
 }
 
 /// Test plugin descriptor struct sizes are non-zero.

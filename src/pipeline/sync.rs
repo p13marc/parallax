@@ -180,6 +180,13 @@ pub struct SyncBase {
     /// GStreamer unschedules the sink's clock wait on flush for the same
     /// reason.
     flush_epoch: AtomicU64,
+    /// The epoch of the newest seek a node has answered with a flush.
+    ///
+    /// Behind `flush_epoch` until a source, or a demuxer in the middle of
+    /// the graph, has repositioned, and for good where the seek was refused.
+    /// Once it rises a flush is on its way, and what a sink on its path
+    /// still holds from before is abandoned for certain.
+    flushed: AtomicU64,
     /// The node index of the sync master, if the graph elected one.
     /// `None` means nobody is coming, so a slave anchors immediately instead
     /// of burning [`ANCHOR_GRACE`] first.
@@ -204,6 +211,7 @@ impl SyncBase {
             anchored_generation: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             flush_epoch: AtomicU64::new(0),
+            flushed: AtomicU64::new(0),
             master,
             playout_delay_ns: AtomicU64::new(0),
             state: Mutex::new(AnchorState {
@@ -253,6 +261,12 @@ impl SyncBase {
     #[inline]
     pub fn flush_epoch(&self) -> u64 {
         self.flush_epoch.load(Ordering::Acquire)
+    }
+
+    /// A node has answered the seek of `epoch` with a flush, which it is
+    /// about to send. Monotonic, as [`note_flush`](Self::note_flush) is.
+    pub(crate) fn note_flushed(&self, epoch: u64) {
+        self.flushed.fetch_max(epoch, Ordering::AcqRel);
     }
 
     /// Whether any element in this pipeline is the sync master.
@@ -425,6 +439,13 @@ impl SyncHandle {
     #[inline]
     pub fn flush_epoch(&self) -> u64 {
         self.base.flush_epoch()
+    }
+
+    /// The epoch of the newest seek answered with a flush, anywhere in the
+    /// graph. Always 0 in a hybrid run, which keeps no account of it.
+    #[inline]
+    pub(crate) fn flushed(&self) -> u64 {
+        self.base.flushed.load(Ordering::Acquire)
     }
 
     /// The same base, bound to the role the node at graph index `node`
@@ -763,6 +784,10 @@ pub struct AnchorGate {
     /// The newest seek a buffer was given up for while paused
     /// ([`superseded`](Self::superseded)).
     given_up_for: u64,
+    /// The newest flush on its way when a buffer was given up with the clock
+    /// running. Apart from `given_up_for`: a buffer given up while paused
+    /// leaves the next old one, after the resume, to be given up as well.
+    given_up_to: u64,
     /// A picture of this generation went up while paused and left the
     /// playout delay to be held. The buffers behind it are for after the
     /// resume, and wait out a further pause.
@@ -778,6 +803,7 @@ impl Default for AnchorGate {
             claimed: None,
             pictures: false,
             given_up_for: INITIAL_GENERATION,
+            given_up_to: INITIAL_GENERATION,
             shown_early: false,
         }
     }
@@ -848,13 +874,24 @@ impl AnchorGate {
     /// of its hands the sink is back in its task, which takes the flush
     /// whenever it comes.
     ///
-    /// While the clock runs, a seek from before the buffer was taken does not
-    /// count: the buffer's time comes, and the flush is behind it. That can
-    /// take a second when the seek lands far from where the buffer belongs.
+    /// While the clock runs, a seek from before the buffer was taken counts
+    /// once a source has answered it with a flush (#956), and not before: it
+    /// may still be refused, and the buffer's time comes. Ask again at every
+    /// slice of a wait, because that answer can arrive during it; the flush
+    /// itself is queued behind the buffer. Here too one buffer is given up
+    /// for each flush, which may be one that never reaches this sink. The
+    /// older ones behind it the executor drops, by the epoch they were made
+    /// in.
     pub fn superseded(&mut self, sync: &SyncHandle, entered_at: u64) -> bool {
         let epoch = sync.flush_epoch();
         if !sync.is_paused() {
-            return epoch > entered_at;
+            let flushed = sync.flushed();
+            let abandoned =
+                epoch > entered_at || (flushed > self.generation && flushed > self.given_up_to);
+            if abandoned {
+                self.given_up_to = flushed;
+            }
+            return abandoned;
         }
         let abandoned =
             epoch > entered_at || (epoch > self.generation && epoch > self.given_up_for);
@@ -898,8 +935,9 @@ impl AnchorGate {
     /// be a trap — an element that declares seekability and then declines the
     /// seek leaves the epoch permanently ahead, and every buffer thereafter
     /// would be dropped. The exception is a gate of
-    /// [pictures](Self::for_pictures) while paused: a seek whose flush has
-    /// not come yet supersedes too, once for each seek
+    /// [pictures](Self::for_pictures): a seek from before the buffer
+    /// supersedes too, once for each seek, if its flush is on its way, or
+    /// while paused if it has only not come yet
     /// ([`superseded`](Self::superseded)).
     pub async fn settle(&mut self, sync: &SyncHandle, entered_at: u64) -> Anchor {
         // Already dealt with by this sink: the common path, and the reason it
@@ -1426,6 +1464,45 @@ mod tests {
         opened.open(16);
         assert!(!opened.superseded(&sync, 16), "its flush has come");
         assert!(gate.superseded(&sync, 16), "its flush is still to come");
+
+        // Resumed, and the source answers: the next old picture goes too,
+        // although one was given up for this seek while paused.
+        base.set_paused(false);
+        assert!(!gate.superseded(&sync, 16), "nobody has answered");
+        base.note_flushed(16);
+        assert!(!opened.superseded(&sync, 16), "its flush has come");
+        assert!(gate.superseded(&sync, 16), "its flush is on its way");
+        assert!(!gate.superseded(&sync, 16), "one for each flush");
+        gate.open(16);
+        assert!(!gate.superseded(&sync, 16));
+
+        // Taken after the dispatch: kept until the answer.
+        base.note_flush(32);
+        assert!(!gate.superseded(&sync, 32));
+        base.note_flushed(32);
+        assert!(gate.superseded(&sync, 32));
+    }
+
+    /// The same while a slave waits for the master to fix the origin: a gate
+    /// of pictures gives its buffer up when the source answers, not at the
+    /// end of the grace.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_the_master_ends_when_the_source_answers() {
+        let base = delayed(Some(0), Duration::ZERO);
+        let sync = slave_of(&base);
+        let mut gate = AnchorGate {
+            pictures: true,
+            ..AnchorGate::with_grace(Duration::from_secs(60))
+        };
+        base.note_flush(16);
+        let answer = Arc::clone(&base);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            answer.note_flushed(16);
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(gate.settle(&sync, 16).await, Anchor::Superseded);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// A seek whose flush never comes, refused or gone another way, costs

@@ -17,6 +17,9 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// bump is not a compatibility inconvenience — it is undefined behaviour.
 ///
 /// History:
+/// - **25**: `SyncBase` grew the epoch of the newest flush on its way (#956)
+///   — a plugin sink reads it inline through the `Arc<SyncBase>` `set_clock`
+///   hands it (`AnchorGate::superseded`), the 23 reason.
 /// - **24**: `SharedArena` holds one per-process `Arc<ArenaMapping>` (#540,
 ///   #917) — it replaced the `fd` and `doorbell` fields, and the unmap moved
 ///   from `SharedArena`'s `Drop` (which counted in the arena's shared header)
@@ -92,7 +95,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 /// - **3**: `AsyncElementDyn::process_demux` (demuxer routing).
 /// - **2**: `AsyncElementDyn::set_output_budget` (executor-sized output arenas).
 /// - **1**: initial hand-rolled `#[repr(C)]` descriptor ABI.
-pub const PARALLAX_ABI_VERSION: u32 = 24;
+pub const PARALLAX_ABI_VERSION: u32 = 25;
 
 /// Function pointer type for creating element instances.
 ///
@@ -595,8 +598,8 @@ mod tests {
         // input_caps/output_caps are gone (#474). 22: MessageKind::Chapters
         // (#327) — bus messages cross by value. 23: SyncBase's playout delay
         // (#347). 24: SharedArena holds one per-process mapping (#540, #917)
-        // — inside every Buffer.
-        assert_eq!(PARALLAX_ABI_VERSION, 24);
+        // — inside every Buffer. 25: SyncBase's newest flush under way (#956).
+        assert_eq!(PARALLAX_ABI_VERSION, 25);
     }
 
     /// The size and alignment of what crosses the boundary besides the
@@ -644,7 +647,7 @@ mod tests {
             (crate::pipeline::bus::MessageKind, 80, 8),
             (crate::pipeline::bus::BusHandle, 32, 8),
             (crate::pipeline::EndReason, 48, 8),
-            (crate::pipeline::SyncBase, 80, 8),
+            (crate::pipeline::SyncBase, 88, 8),
             (crate::pipeline::seek::SeekTranslation, 32, 8),
             (crate::pipeline::seek::PositionQuery, 24, 8),
             (crate::pipeline::seek::DurationQuery, 24, 8),

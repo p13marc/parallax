@@ -16,7 +16,7 @@
 mod sync;
 
 use parallax::buffer::{Buffer, MemoryHandle};
-use parallax::clock::ClockTime;
+use parallax::clock::{Clock, ClockTime};
 use parallax::element::{
     AsyncSink, AsyncTransform, ConsumeContext, Demuxer, DemuxerProduce, Output, PadAddedCallback,
     PadId, ProduceContext, ProduceResult, RoutedOutput, Source, Transform,
@@ -31,7 +31,7 @@ use parallax::format::{
 use parallax::memory::SharedArena;
 use parallax::metadata::Metadata;
 use parallax::pipeline::bus::{Bus, MessageKind};
-use parallax::pipeline::probe::{PadRef, ProbeReturn, ProbeType};
+use parallax::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
 use parallax::pipeline::{
     EndReason, Executor, ExecutorConfig, LinkPolicy, NodeId, Pipeline, PipelineHandle,
 };
@@ -76,6 +76,7 @@ struct Film {
     seekable: bool,
     /// Says it can seek, and answers no seek.
     refuses: bool,
+    refusals: Arc<AtomicU64>,
     made: Arc<AtomicU64>,
 }
 
@@ -87,6 +88,7 @@ impl Film {
             pictures,
             seekable: true,
             refuses: false,
+            refusals: Arc::default(),
             made: Arc::default(),
         }
     }
@@ -134,6 +136,7 @@ impl Source for Film {
 
     fn handle_upstream_event(&mut self, event: &Event) -> EventResult {
         if !self.seekable || self.refuses {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
             return EventResult::NotHandled;
         }
         let Some(target) = target_ms(event) else {
@@ -950,13 +953,9 @@ async fn a_pause_between_the_ends_keeps_the_window() {
     let screen = host(Arc::clone(&mailbox));
     until(|| on(&screen).len() >= 3, "playback").await;
 
-    // Sent while paused: while playing, the window may have a picture in hand
-    // that it holds until its time, with the flush behind it.
-    pause(&handle).await;
     let before = mailbox.generation();
     assert!(handle.seek(step_to(60_000)).await);
     until(|| mailbox.generation() > before, "the window's flush").await;
-    handle.resume();
     until(|| mailbox.end_reason().is_some(), "the window's end").await;
     pause(&handle).await;
     release.add_permits(1);
@@ -1077,6 +1076,184 @@ async fn a_seek_long_after_the_last_picture_is_not_warned_about() {
         );
     }
     handle.abort_and_wait().await;
+}
+
+/// A clock the test moves. A reading also moves it on by a nanosecond: it is
+/// never taken for one that has stopped, and brings nothing closer.
+#[derive(Default)]
+struct HandClock(AtomicU64);
+
+impl HandClock {
+    fn set(&self, at: ClockTime) {
+        self.0.fetch_max(at.nanos(), Ordering::AcqRel);
+    }
+}
+
+impl Clock for HandClock {
+    fn now(&self) -> ClockTime {
+        ClockTime::from_nanos(self.0.fetch_add(1, Ordering::AcqRel))
+    }
+}
+
+/// Passes so many buffers on, and holds the next until it is let go. Its
+/// task reads no seek meanwhile, so the source's answer comes when the test
+/// wants it.
+struct Hold {
+    pass: usize,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl AsyncTransform for Hold {
+    async fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+        if self.pass == 0 {
+            let _released = self.release.acquire().await;
+        } else {
+            self.pass -= 1;
+        }
+        Ok(Output::single(buffer))
+    }
+}
+
+/// A film whose clock the test moves, into a [`PacedVideoSink`], over short
+/// links with a stand-in for a decoder between: `film ! hold ! decode !
+/// display`. Old pictures are in hand, in the links, and in a decoder that
+/// waits for room, each due some time ahead.
+struct LateAnswer {
+    handle: PipelineHandle,
+    clock: Arc<HandClock>,
+    log: LogHandle,
+    /// The pictures given to the sink, in milliseconds.
+    taken: Arc<Mutex<Vec<u64>>>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl LateAnswer {
+    /// Plays the first picture, takes the second in hand, then seeks to
+    /// `target`. The sink gives up the picture it holds at the dispatch and
+    /// takes the next, all before the source hears of the seek.
+    async fn sought(film: Film, target: u64, lose_flush_stop: bool) -> Self {
+        let mut pipeline = Pipeline::new();
+        let clock = Arc::new(HandClock::default());
+        pipeline.set_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let src = pipeline.add_source("film", film);
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let hold = Hold {
+            pass: 10,
+            release: Arc::clone(&release),
+        };
+        let hold = pipeline.add_async_transform("hold", hold);
+        let decode = pipeline.add_async_transform("decode", SlowRestart::new(Duration::ZERO));
+        let sink = PacedVideoSink::new();
+        let log = sink.log();
+        let display = pipeline.add_async_sink("display", sink);
+        for (from, to) in [(src, hold), (hold, decode), (decode, display)] {
+            pipeline
+                .link_pads_full(from, "src", to, "sink", LinkPolicy::Block, Some(4))
+                .unwrap();
+        }
+        let taken: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let into = Arc::clone(&taken);
+        let _ = pipeline.add_probe(PadRef::sink(display), ProbeType::BUFFER, move |data| {
+            if let ProbeData::Buffer(buffer) = data {
+                let pts = buffer.metadata().pts.nanos() / 1_000_000;
+                into.lock().unwrap().push(pts);
+            }
+            ProbeReturn::Ok
+        });
+        if lose_flush_stop {
+            let _ = pipeline.add_probe(
+                PadRef::src(src),
+                ProbeType::EVENT_FLUSH,
+                |data| match data {
+                    ProbeData::Event(Event::FlushStop(_)) => ProbeReturn::Drop,
+                    _ => ProbeReturn::Ok,
+                },
+            );
+        }
+        let handle = Executor::new().start(&mut pipeline).unwrap();
+        until(|| taken.lock().unwrap().len() == 2, "a picture in hand").await;
+        assert!(handle.seek_time(ms(target)).await);
+        until(|| taken.lock().unwrap().len() == 3, "the next one in hand").await;
+        assert_eq!(*taken.lock().unwrap(), [0, 40, 80]);
+        // Long enough for a sink that gives this one up as well.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(log.lock().unwrap().superseded, 1, "the one at the dispatch");
+        Self {
+            handle,
+            clock,
+            log,
+            taken,
+            release,
+        }
+    }
+
+    /// Lets the seek through to the source.
+    fn answer(&self) {
+        self.release.add_permits(1);
+    }
+
+    fn shown(&self) -> Vec<u64> {
+        let log = self.log.lock().unwrap();
+        log.presented
+            .iter()
+            .map(|p| p.pts.nanos() / 1_000_000)
+            .collect()
+    }
+}
+
+/// A seek while playing (#956): the sink takes an old picture after the
+/// dispatch, and lets it go when the source answers. It used to hold it until
+/// its time, the next one too, and the flush waited behind them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_sink_lets_an_old_picture_go_when_the_source_answers() {
+    let run = LateAnswer::sought(Film::new(1_000), 8_000, false).await;
+    run.answer();
+    // The clock has not moved: no old picture is ever due.
+    until(|| run.shown().len() == 2, "the new place's picture").await;
+    assert_eq!(run.shown(), [0, 8_000]);
+    assert_eq!(run.taken.lock().unwrap()[..4], [0, 40, 80, 8_000]);
+    assert_eq!(run.log.lock().unwrap().superseded, 2);
+    run.handle.abort_and_wait().await;
+}
+
+/// A refused seek brings no flush, and the picture taken after it was sent
+/// keeps its place, with every one behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_seek_while_playing_costs_only_the_picture_in_hand() {
+    let film = Film::new(1_000).refusing();
+    let refusals = Arc::clone(&film.refusals);
+    let run = LateAnswer::sought(film, 8_000, false).await;
+    run.answer();
+    until(|| refusals.load(Ordering::Relaxed) == 1, "the refusal").await;
+    let mut expected = vec![0];
+    for at in (80..2_000).step_by(FRAME as usize) {
+        run.clock.set(ms(at + 1));
+        expected.push(at);
+        until(|| run.shown().len() == expected.len(), "the next picture").await;
+    }
+    assert_eq!(run.shown(), expected);
+    assert_eq!(run.log.lock().unwrap().superseded, 1);
+    run.handle.abort_and_wait().await;
+}
+
+/// A probe takes the `FlushStop`, so the sink never hears that the flush is
+/// over. It discards what was made before the seek, and nothing made after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_that_never_arrives_costs_no_buffer_made_after_the_seek() {
+    let run = LateAnswer::sought(Film::new(1_000), 8_000, true).await;
+    run.answer();
+    let mut expected = vec![0];
+    for at in (8_000..10_000).step_by(FRAME as usize) {
+        run.clock.set(ms(at - 8_000 + 1));
+        expected.push(at);
+        until(|| run.shown().len() == expected.len(), "the next picture").await;
+    }
+    assert_eq!(run.shown(), expected);
+    assert!(
+        run.log.lock().unwrap().generations.is_empty(),
+        "it was lost"
+    );
+    run.handle.abort_and_wait().await;
 }
 
 /// How many pictures are missing from `shown`, in which each should be
@@ -1735,7 +1912,7 @@ mod films {
         let stamps: Arc<Mutex<Vec<ClockTime>>> = Arc::default();
         let into = Arc::clone(&stamps);
         let _ = pipeline.add_probe(PadRef::sink(sink), ProbeType::BUFFER, move |data| {
-            if let parallax::pipeline::probe::ProbeData::Buffer(buffer) = data {
+            if let ProbeData::Buffer(buffer) = data {
                 into.lock().unwrap().push(buffer.metadata().pts);
             }
             ProbeReturn::Ok

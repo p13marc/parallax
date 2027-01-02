@@ -31,6 +31,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::pipeline::SyncBase;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
@@ -40,6 +41,9 @@ pub(crate) struct SeekLedger {
     /// Each node's parents, by index into `marks`.
     parents: Box<[Box<[usize]>]>,
     changed: Notify,
+    /// Told of each flush as it is recorded: a sink inside a clock wait
+    /// reads that, and not this ledger (#956). `None` without a clock.
+    sync: Option<Arc<SyncBase>>,
 }
 
 #[derive(Default)]
@@ -63,11 +67,12 @@ pub(crate) enum Did {
 
 impl SeekLedger {
     /// A ledger for nodes `0..parents.len()`, `parents[n]` being node `n`'s.
-    pub(crate) fn new(parents: Vec<Vec<usize>>) -> Arc<Self> {
+    pub(crate) fn new(parents: Vec<Vec<usize>>, sync: Option<Arc<SyncBase>>) -> Arc<Self> {
         Arc::new(Self {
             marks: parents.iter().map(|_| Mark::default()).collect(),
             parents: parents.into_iter().map(Vec::into_boxed_slice).collect(),
             changed: Notify::new(),
+            sync,
         })
     }
 
@@ -116,22 +121,21 @@ impl SeekLedger {
             .any(|&parent| self.open(parent, onward, answered))
     }
 
-    /// Whether `node` or a live ancestor of it has handled a seek with a
-    /// flush newer than `answered`: the half of [`open`](Self::open) that
-    /// says a flush *is* on its way, without the half that says a seek may
-    /// still bring one. A finished node ends the walk, as there; its own
-    /// flush, sent before it finished, still counts.
-    fn flushing(&self, node: usize, answered: u64) -> bool {
+    /// The newest seek `node` or a live ancestor of it has handled with a
+    /// flush, or 0: the half of [`open`](Self::open) that says a flush *is*
+    /// on its way, without the half that says a seek may still bring one. A
+    /// finished node ends the walk, as there; its own flush, sent before it
+    /// finished, still counts.
+    fn flushed(&self, node: usize) -> u64 {
         let mark = &self.marks[node];
-        if mark.flushed.load(Ordering::Acquire) > answered {
-            return true;
-        }
+        let own = mark.flushed.load(Ordering::Acquire);
         if mark.seen.load(Ordering::Acquire) == FINISHED {
-            return false;
+            return own;
         }
         self.parents[node]
             .iter()
-            .any(|&parent| self.flushing(parent, answered))
+            .map(|&parent| self.flushed(parent))
+            .fold(own, u64::max)
     }
 }
 
@@ -154,6 +158,10 @@ impl SeekMarker {
             }
             Did::Flushed => {
                 mark.flushed.fetch_max(epoch, Ordering::AcqRel);
+                // After: a sink that reads it here looks for it above.
+                if let Some(sync) = &self.ledger.sync {
+                    sync.note_flushed(epoch);
+                }
             }
             Did::Ended => {}
         }
@@ -172,18 +180,21 @@ impl SeekMarker {
             .any(|&parent| self.ledger.open(parent, sent, answered))
     }
 
-    /// Whether a flush newer than the one this node last saw (`answered`)
-    /// is on its way to it: a node above it has handled a seek with one
-    /// (#606). Unlike [`awaits_flush`](Self::awaits_flush), a seek that has
+    /// The epoch of the newest flush on its way to this node, if it is newer
+    /// than the one this node last saw (`answered`): a node above it has
+    /// handled a seek with one (#606). Unlike [`awaits_flush`](Self::awaits_flush), a seek that has
     /// not been answered yet does not count: it may still be refused, or
     /// passed on as one that does not flush, and then no flush comes. A
     /// node records the flush before it sends it, so once this answers
-    /// `true`, whatever reaches this node until that flush arrives was sent
-    /// ahead of it.
-    pub(crate) fn flush_under_way(&self, answered: u64) -> bool {
+    /// `Some`, whatever reaches this node until that flush arrives was sent
+    /// ahead of it. That one may be lost on the way, to a probe for one;
+    /// what was made before it is stamped with an older epoch.
+    pub(crate) fn flush_under_way(&self, answered: u64) -> Option<u64> {
         self.ledger.parents[self.me]
             .iter()
-            .any(|&parent| self.ledger.flushing(parent, answered))
+            .map(|&parent| self.ledger.flushed(parent))
+            .max()
+            .filter(|&flushed| flushed > answered)
     }
 
     /// A future that completes at the next change anywhere in the ledger.
@@ -223,7 +234,7 @@ mod tests {
 
     /// source(0) → demux(1) → decoder(2) → sink(3)
     fn chain() -> (Arc<SeekLedger>, Vec<SeekMarker>) {
-        let ledger = SeekLedger::new(vec![vec![], vec![0], vec![1], vec![2]]);
+        let ledger = SeekLedger::new(vec![vec![], vec![0], vec![1], vec![2]], None);
         let marks = (0..4).map(|n| ledger.marker(n)).collect();
         (ledger, marks)
     }
@@ -338,7 +349,7 @@ mod tests {
     #[test]
     fn in_a_diamond_any_flushing_branch_keeps_it_open() {
         // a(0), b(1) → mix(2) → sink(3)
-        let ledger = SeekLedger::new(vec![vec![], vec![], vec![0, 1], vec![2]]);
+        let ledger = SeekLedger::new(vec![vec![], vec![], vec![0, 1], vec![2]], None);
         let marks: Vec<_> = (0..4).map(|n| ledger.marker(n)).collect();
         marks[3].record(32, Did::Forwarded(32));
         marks[2].record(32, Did::Forwarded(32));
@@ -358,10 +369,37 @@ mod tests {
         marks[2].record(16, Did::Forwarded(16));
         marks[1].record(16, Did::Forwarded(16));
         assert!(marks[3].awaits_flush(0), "the source has not answered");
-        assert!(!marks[3].flush_under_way(0), "and has flushed nothing");
+        assert_eq!(marks[3].flush_under_way(0), None, "and has flushed nothing");
         marks[0].record(16, Did::Flushed);
-        assert!(marks[3].flush_under_way(0), "its flush is on the way");
-        assert!(!marks[3].flush_under_way(16), "and once seen, it has come");
+        assert_eq!(marks[3].flush_under_way(0), Some(16), "it is on the way");
+        assert_eq!(marks[3].flush_under_way(16), None, "and seen, it has come");
+    }
+
+    /// Of several on their way, the newest: what a node in between made for
+    /// an older one is from before it.
+    #[test]
+    fn the_newest_flush_is_the_one_under_way() {
+        let (_ledger, marks) = chain();
+        marks[1].record(16, Did::Flushed);
+        marks[0].record(32, Did::Flushed);
+        assert_eq!(marks[3].flush_under_way(0), Some(32));
+        assert_eq!(marks[3].flush_under_way(16), Some(32));
+    }
+
+    /// A sink that waits on the clock cannot look at the ledger, and reads
+    /// the base instead (#956): told of a flush, and of nothing else.
+    #[test]
+    fn the_sync_base_hears_of_a_flush_and_of_nothing_else() {
+        let base = Arc::new(SyncBase::default());
+        let sync =
+            crate::pipeline::SyncHandle::new(Arc::clone(&base), crate::pipeline::SyncRole::Slave);
+        let ledger = SeekLedger::new(vec![vec![], vec![0]], Some(base));
+        let [source, sink] = [0, 1].map(|n| ledger.marker(n));
+        sink.record(16, Did::Forwarded(16));
+        source.record(16, Did::Ended);
+        assert_eq!(sync.flushed(), 0);
+        source.record(32, Did::Flushed);
+        assert_eq!(sync.flushed(), 32);
     }
 
     /// #606: a refusal never starts a flush, wherever it happens.
@@ -370,7 +408,7 @@ mod tests {
         let (_ledger, marks) = chain();
         marks[3].record(16, Did::Forwarded(16));
         marks[2].record(16, Did::Ended);
-        assert!(!marks[3].flush_under_way(0));
+        assert_eq!(marks[3].flush_under_way(0), None);
         assert!(!marks[3].awaits_flush(0));
     }
 
@@ -381,16 +419,18 @@ mod tests {
         let (_ledger, marks) = chain();
         let [source, demux, decoder, sink] = <[SeekMarker; 4]>::try_from(marks).ok().unwrap();
         source.record(16, Did::Flushed);
-        assert!(sink.flush_under_way(0), "the source's flush is on its way");
+        assert_eq!(sink.flush_under_way(0), Some(16), "the source's");
         decoder.record(32, Did::Flushed);
         drop(decoder);
-        assert!(
+        assert_eq!(
             sink.flush_under_way(16),
+            Some(32),
             "the decoder's flush was sent before it finished"
         );
         source.record(48, Did::Flushed);
-        assert!(
-            !sink.flush_under_way(32),
+        assert_eq!(
+            sink.flush_under_way(32),
+            None,
             "a flush above the finished decoder cannot get past it"
         );
         drop((source, demux));

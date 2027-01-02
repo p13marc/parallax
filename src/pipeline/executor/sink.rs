@@ -135,6 +135,7 @@ pub(super) fn spawn_sink_task(
     pause_rx: watch::Receiver<bool>,
     owed: PictureOwed,
     mut ends: EndWatch,
+    sync: Option<crate::pipeline::SyncHandle>,
     upstream: Option<UpstreamHop>,
     bus: BusHandle,
     mut shed: ShedTracker,
@@ -371,9 +372,9 @@ pub(super) fn spawn_sink_task(
                         // `a_seek_refused_while_paused_loses_nothing`). A
                         // second seek sent before the first flush came is
                         // the ledger's to answer, not this loop's.
-                        let flush_coming = up_marker
-                            .as_ref()
-                            .is_some_and(|marker| marker.flush_under_way(generation.answered));
+                        let flush_coming = up_marker.as_ref().is_some_and(|marker| {
+                            marker.flush_under_way(generation.answered).is_some()
+                        });
                         // A run that has ended stays ended, paused or not,
                         // unless a seek's viewer is still looking, or
                         // another sink is not at its end. An end that waits
@@ -556,6 +557,26 @@ pub(super) fn spawn_sink_task(
                         // Pre-seek data: queued ahead of the flush trio, shed
                         // at receive speed instead of presented (#157).
                         if rx.is_stale(epoch, &own_epoch) {
+                            tracers.notify_drop(&name);
+                            continue;
+                        }
+                        // So is this (#956), and the producer next to this
+                        // sink does not know yet: a decoder parked on the
+                        // full link here has not taken the flush, and its
+                        // old pictures would each be held until their time,
+                        // with the flush behind them. Judged by the epoch
+                        // the buffer was made in, and not by a flush being
+                        // on its way: one that gets lost must not cost the
+                        // rest of the run.
+                        //
+                        // `flushed` first, a plain load: the walk up the
+                        // graph is for the moments after a seek.
+                        if let (Some(sync), Some(marker)) = (&sync, &up_marker)
+                            && sync.flushed() > generation.answered
+                            && marker
+                                .flush_under_way(generation.answered)
+                                .is_some_and(|flush| epoch < flush)
+                        {
                             tracers.notify_drop(&name);
                             continue;
                         }

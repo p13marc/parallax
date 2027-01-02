@@ -2493,6 +2493,7 @@ impl Executor {
                         .collect()
                 })
                 .collect(),
+            clock_info.map(|(_, sync)| Arc::clone(sync.base())),
         );
 
         // #950: which sinks show pictures, before any producer above one is
@@ -2802,6 +2803,7 @@ impl Executor {
                     runtime.pause_rx.clone(),
                     PictureOwed::new(runtime.pictures.get(&node_id).cloned()),
                     EndWatch::new(runtime.ends.get(&node_id).cloned()),
+                    clock_info.map(|(_, sync)| sync.clone()),
                     hop,
                     bus,
                     ShedTracker::new(self.config.shed_fatal_after),
