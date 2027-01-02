@@ -10,6 +10,60 @@ commit messages and the Forgejo releases.
 
 ## [Unreleased]
 
+### Added
+
+- **Breaking:** `RtConfig::tail` sets how long `PipelineHandle::wait` gives an
+  RT thread for what the ended tasks left it: five seconds by default, as
+  before. A `RtConfig` written out in full needs the field, or
+  `..Default::default()` (#797).
+- `VideoConvert::converts(input, output)` (`parallax-pipeline-media`) says
+  whether there is code to convert one pixel format to another (#943).
+
+### Changed
+
+- **Breaking:** `Source::preferred_buffer_size` and
+  `AsyncSource::preferred_buffer_size` are gone, with every implementation and
+  `AsyncUdpSrc`'s method of the same name. They were documented as a hint for
+  the executor's pools, and nothing read them. Delete the override; a source
+  gets its memory from `add_source_with_arena`, `add_source_with_pool` or an
+  arena of its own (#849).
+- **Breaking:** a sink on an RT thread is told `Event::Eos` or `Event::Error`
+  before its `finish`, as a sink in a task is. An abort has no event, and a
+  sink that failed or asked to quit itself gets none (#796).
+- **Breaking:** `AudioConvertElement::new()`, and `audioconvert` without `to`
+  in a pipeline string, keep the input's sample format instead of converting
+  it to F32. Ask for F32 with `with_output_format` or `to=f32`.
+  `keep_input_format()` is gone: it is what `new()` does (#810).
+- An `AudioConvertElement` forwards a buffer with nothing to change instead of
+  copying it (#810).
+- **Breaking:** `AudioResampleElement` and `AudioConvertElement` have no
+  default input channel count; they took a buffer that states no format for
+  stereo. Such a buffer, in an element not told a count (`with_channels`,
+  `channels`), is now an error, for `audioconvert` only when it has channels
+  to mix (#812).
+- **Breaking:** `VideoConvert::new` refuses a pair of pixel formats it has no
+  code for, such as RGB24 to YUYV. It was built, and `convert` failed (#943).
+
+### Fixed
+
+- An abort that lands while an RT thread is at the end of its stream ends it
+  there: the thread went on delivering and flushing, and could hold `abort()`
+  up for two seconds for each full bridge, waiting for room nobody was left to
+  make (#795).
+- A sink behind an RT thread is no longer told `Event::Eos` and `finish(Eos)`
+  when the run is aborted while it is inside `consume`: a muxer there could
+  complete a file that was cut short (#795).
+- **Breaking:** a source that declares several channel counts, in a list or a
+  range, may send any of them, so a sink that takes only some conflicts with
+  it: `prepare()` plans an `audioconvert` when every count can be mixed, and
+  fails otherwise. A source of 1 or 6 channels was linked directly to a mono
+  sink. An `audioresample` inserted after such a source no longer reads a
+  buffer that states no format as the count listed first (#812).
+- **Breaking:** a link whose pixel formats `videoconvert` has no code between
+  (P010, RGB24 or I420 into a sink that takes only YUYV) fails `prepare()`,
+  not its first frame, and a sink that takes several formats is given one the
+  source converts to (#943).
+
 ## [0.19.0] — 2026-12-28
 
 The player shows the right picture when you seek or step while paused, plays
