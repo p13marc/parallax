@@ -24,10 +24,10 @@ Always available:
 | `datasrc` | `DataSrc` | `data` (req), `chunk-size`, `repeat` (bool), `repeat-count` |
 | `testsrc` | `TestSrc` | `pattern` = zero\|ones\|counter\|random\|alternating\|sequence, `num-buffers`, `buffer-size`, `rate` (bytes/s), `seed` |
 | `videotestsrc` | `VideoTestSrc` | `pattern` = smpte\|checkerboard\|solid\|ball\|gradient\|black\|white\|red\|green\|blue\|circular\|snow, `width`+`height`, `num-buffers`, `framerate` (int or `"num/den"`), `format` = rgba\|rgb\|bgra\|bgr, `is-live` (pace at the framerate; default false = as fast as downstream takes them) |
-| `videoconvert` | `VideoConvertElement` | `in-format`/`out-format` = rgb\|rgba\|bgr\|bgra\|i420\|nv12\|yuyv\|uyvy\|gray8, `width`+`height` |
+| `videoconvert` | `VideoConvertElement` | `in-format`/`out-format` = rgb\|rgba\|bgr\|bgra\|i420\|nv12\|yuyv\|uyvy\|gray8, `width`+`height`; nothing is converted *to* yuyv, uyvy or gray8 |
 | `videoscale` | `VideoScale` | `width`+`height` (target), `max-width`, `max-height`, `method` = bilinear\|nearest; no props = passthrough |
 | `audioconvert` | `AudioConvertElement` | `from`/`to` = u8\|s16\|s16be\|s32\|s32be\|f32\|f32be, `channels`, `out-channels` (mixes mono ↔ stereo); without `to` the samples keep their format, without `out-channels` their channel count |
-| `audioresample` | `AudioResampleElement` | `in-rate` (req), `out-rate` (req), `channels`, `format`, `quality` = fast\|medium |
+| `audioresample` | `AudioResampleElement` | `in-rate` (req), `out-rate` (req), `channels` (req when the buffers state no format), `format`, `quality` = fast\|medium |
 | `audiodownmix` | `AudioDownmix` | — |
 | `gain` | `Gain` | `gain` (req, linear factor) |
 | `valve` | `Valve` | `open` (default true) |
