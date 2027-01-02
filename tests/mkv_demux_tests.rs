@@ -152,7 +152,7 @@ async fn mkv_seeks_at_runtime() {
     use parallax::clock::ClockTime;
     use parallax::pipeline::bus::MessageKind;
 
-    let demux = open(H264_AAC_MKV).video_only();
+    let demux = open(H264_AAC_MKV).drop_audio();
 
     let mut pipeline = Pipeline::new();
     let video_sink = AppSink::with_max_buffers(2);
@@ -229,7 +229,7 @@ async fn mkv_snap_before_seeks_at_runtime() {
     use parallax::event::{SeekEvent, SeekFlags};
     use parallax::pipeline::bus::MessageKind;
 
-    let demux = open(H264_AAC_MKV).video_only();
+    let demux = open(H264_AAC_MKV).drop_audio();
 
     let mut pipeline = Pipeline::new();
     let video_sink = AppSink::with_max_buffers(2);
@@ -297,7 +297,7 @@ async fn mkv_snap_before_seeks_at_runtime() {
 /// with_loop: the stream rewinds at EOS instead of ending, until stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn mkv_video_only_loops_at_eos() {
-    let demux = open(VP9_OPUS_WEBM).video_only().with_loop(true);
+    let demux = open(VP9_OPUS_WEBM).drop_audio().with_loop(true);
 
     let mut pipeline = Pipeline::new();
     let sink = AppSink::with_max_buffers(4);
@@ -356,7 +356,7 @@ fn mkv_loop_switches_at_runtime() {
         panic!("produce() made no progress");
     }
 
-    let mut demux = open(VP9_OPUS_WEBM).video_only();
+    let mut demux = open(VP9_OPUS_WEBM).drop_audio();
     let control = demux.control();
     assert!(!control.is_enabled(), "off unless asked for");
 
@@ -734,7 +734,7 @@ mod cue_seek {
 /// (#162).
 #[tokio::test(flavor = "multi_thread")]
 async fn demuxer_rooted_pipeline_reports_seekable() {
-    let demux = open(H264_AAC_MKV).video_only();
+    let demux = open(H264_AAC_MKV).drop_audio();
 
     let mut pipeline = Pipeline::new();
     let sink = AppSink::with_max_buffers(4);
@@ -786,7 +786,7 @@ async fn mkv_fast_forward_emits_keyframes_only() {
     use parallax::clock::ClockTime;
     use parallax::event::SeekEvent;
 
-    let demux = open(H264_AAC_MKV).video_only().with_loop(true);
+    let demux = open(H264_AAC_MKV).drop_audio().with_loop(true);
 
     let mut pipeline = Pipeline::new();
     let video_sink = AppSink::with_max_buffers(2);
@@ -870,7 +870,7 @@ async fn mkv_seek_with_stop_ends_at_stop() {
     use parallax::clock::ClockTime;
     use parallax::event::{SeekEvent, SeekPosition};
 
-    let demux = open(H264_AAC_MKV).video_only();
+    let demux = open(H264_AAC_MKV).drop_audio();
 
     let mut pipeline = Pipeline::new();
     // Small queue + Block link so startup playback stalls a few frames in
@@ -940,7 +940,7 @@ async fn mkv_reverse_seek_walks_cue_keyframes_backward() {
     use parallax::pipeline::probe::{PadRef, ProbeData, ProbeReturn, ProbeType};
     use std::sync::{Arc, Mutex};
 
-    let demux = open(H264_AAC_MKV).video_only();
+    let demux = open(H264_AAC_MKV).drop_audio();
 
     let mut pipeline = Pipeline::new();
     let video_sink = AppSink::with_max_buffers(2);
@@ -1131,7 +1131,7 @@ async fn mkv_rotation_reaches_the_frames() {
     );
 
     let mut pipeline = Pipeline::new();
-    let node = pipeline.add_demuxer("demux", demux.video_only());
+    let node = pipeline.add_demuxer("demux", demux.drop_audio());
     let sink = AppSink::with_max_buffers(64);
     let frames = sink.handle();
     let sink = pipeline.add_async_sink("sink", sink);

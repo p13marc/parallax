@@ -179,8 +179,96 @@ fn no_audio_is_not_the_same_as_the_default_audio() {
     let explicit_none = open()
         .with_tracks(None, None)
         .expect("defaults route")
-        .video_only();
+        .drop_audio();
     assert_eq!(pads(&explicit_none), 1, "video only, and no audio pad");
+}
+
+/// The pads a demuxer declares and the pads a whole read puts buffers on,
+/// each in pad order.
+fn declared_and_fed(mut demux: MkvDemux<Cursor<Vec<u8>>>) -> (Vec<u32>, Vec<u32>) {
+    use parallax::element::DemuxerProduce;
+    use std::collections::BTreeSet;
+
+    let declared: BTreeSet<u32> = demux.outputs().iter().map(|(pad, _)| pad.0).collect();
+    let mut fed = BTreeSet::new();
+    loop {
+        match demux.produce().expect("the fixture reads") {
+            DemuxerProduce::Routed(routed) => fed.extend(routed.into_iter().map(|(pad, _)| pad.0)),
+            DemuxerProduce::Eos => break,
+            DemuxerProduce::WouldBlock => panic!("MkvDemux never blocks"),
+        }
+    }
+    (declared.into_iter().collect(), fed.into_iter().collect())
+}
+
+fn two_audio_and_its_subtitle() -> (MkvDemux<Cursor<Vec<u8>>>, u64) {
+    let demux = MkvDemux::new(Cursor::new(TWO_AUDIO_MKV.to_vec())).expect("fixture parses");
+    let subtitle = demux
+        .tracks()
+        .iter()
+        .find(|t| t.track_type == MkvTrackType::Subtitle)
+        .expect("a subtitle track")
+        .id;
+    (demux, subtitle)
+}
+
+/// Choosing a subtitle used to choose the soundtrack again, and the default
+/// one came back on a pad nobody had linked (#945).
+#[test]
+fn a_subtitle_track_after_dropping_audio_brings_no_sound_back() {
+    let (demux, subtitle) = two_audio_and_its_subtitle();
+    let demux = demux
+        .drop_audio()
+        .with_subtitle_track(Some(subtitle))
+        .expect("a text subtitle track");
+    assert_eq!(declared_and_fed(demux), (vec![0, 2], vec![0, 2]));
+
+    // Taking the subtitle off again is no reason to bring the sound back.
+    let (demux, subtitle) = two_audio_and_its_subtitle();
+    let demux = demux
+        .drop_audio()
+        .with_subtitle_track(Some(subtitle))
+        .and_then(|demux| demux.with_subtitle_track(None))
+        .expect("no subtitle track");
+    assert_eq!(declared_and_fed(demux), (vec![0], vec![0]));
+}
+
+/// The other order: the subtitle that was chosen stays (#945).
+#[test]
+fn dropping_audio_after_a_subtitle_track_keeps_the_subtitle() {
+    let (demux, subtitle) = two_audio_and_its_subtitle();
+    let demux = demux
+        .with_subtitle_track(Some(subtitle))
+        .expect("a text subtitle track")
+        .drop_audio();
+    assert_eq!(declared_and_fed(demux), (vec![0, 2], vec![0, 2]));
+}
+
+/// Choosing the picture and the sound again keeps the subtitle, and leaves
+/// one track on each pad.
+#[test]
+fn choosing_the_sound_again_keeps_the_subtitle() {
+    use parallax::format::{AudioCodec, Caps, MediaFormat};
+
+    let (demux, subtitle) = two_audio_and_its_subtitle();
+    let aac = demux
+        .tracks()
+        .iter()
+        .find(|t| t.codec_id == "A_AAC")
+        .expect("an AAC track")
+        .id;
+    let demux = demux
+        .with_subtitle_track(Some(subtitle))
+        .and_then(|demux| demux.with_tracks(None, Some(aac)))
+        .expect("tracks the file has");
+    assert_eq!(demux.outputs().len(), 3);
+    let (_, sound) = demux
+        .outputs()
+        .iter()
+        .find(|(pad, _)| pad.0 == 1)
+        .expect("an audio pad");
+    assert_eq!(*sound, Caps::new(MediaFormat::Audio(AudioCodec::Aac)));
+    assert_eq!(declared_and_fed(demux), (vec![0, 1, 2], vec![0, 1, 2]));
 }
 
 /// One rule says which track is the default (#937): what `audio_track()`

@@ -71,7 +71,7 @@ fn drive_all(mut dec: impl Transform, files: &[&[u8]]) -> Vec<Frame> {
     for webm in files {
         let mut demux = MkvDemux::new(Cursor::new(webm.to_vec()))
             .expect("fixture parses")
-            .video_only();
+            .drop_audio();
         loop {
             match demux.produce().expect("demux") {
                 DemuxerProduce::Routed(routed) => {
@@ -245,7 +245,7 @@ fn hold_newest(
     for _ in 0..passes {
         let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
             .expect("fixture parses")
-            .video_only();
+            .drop_audio();
         loop {
             match demux.produce().expect("demux") {
                 DemuxerProduce::Routed(routed) => {
@@ -388,7 +388,7 @@ fn a_full_queue_resumes_once_the_consumer_lets_go() {
     for _ in 0..4 {
         let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
             .expect("fixture parses")
-            .video_only();
+            .drop_audio();
         loop {
             match demux.produce().expect("demux") {
                 DemuxerProduce::Routed(routed) => {
@@ -447,7 +447,7 @@ fn units_queued_behind_a_dry_pool_are_decoded_by_the_flush() {
     'feed: for _ in 0..4 {
         let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
             .expect("fixture parses")
-            .video_only();
+            .drop_audio();
         loop {
             match demux.produce().expect("demux") {
                 DemuxerProduce::Routed(routed) => {
@@ -511,7 +511,7 @@ fn read_back(
     let (mut pts, mut most_at_once) = (Vec::new(), 0);
     let mut demux = MkvDemux::new(Cursor::new(file.to_vec()))
         .expect("fixture parses")
-        .video_only();
+        .drop_audio();
     loop {
         match demux.produce().expect("demux") {
             DemuxerProduce::Routed(routed) => {
@@ -833,7 +833,7 @@ fn hevc_reaches_the_same_elementary_stream_from_both_containers() {
     fn from_mkv(data: &[u8]) -> Vec<Vec<u8>> {
         let mut demux = MkvDemux::new(Cursor::new(data.to_vec()))
             .expect("fixture parses")
-            .video_only();
+            .drop_audio();
         let mut aus = Vec::new();
         loop {
             match demux.produce().expect("demux") {

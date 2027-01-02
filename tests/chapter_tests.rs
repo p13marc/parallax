@@ -79,7 +79,7 @@ where
 async fn a_demuxer_tells_the_bus_its_chapters_once() {
     let mkv = MkvDemux::new(Cursor::new(MKV.to_vec()))
         .unwrap()
-        .video_only();
+        .drop_audio();
     assert_eq!(chapters_on_the_bus(mkv).await, [expected()]);
 
     let source = Mp4DemuxSource::video_only(mp4(MP4));
@@ -88,6 +88,6 @@ async fn a_demuxer_tells_the_bus_its_chapters_once() {
     // And a file with none says nothing.
     let plain = MkvDemux::new(Cursor::new(PLAIN_MKV.to_vec()))
         .unwrap()
-        .video_only();
+        .drop_audio();
     assert!(chapters_on_the_bus(plain).await.is_empty());
 }

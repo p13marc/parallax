@@ -143,7 +143,7 @@ impl Thumbnailer {
                 // Nothing here wants sound, and an unrouted audio pad would
                 // hand us buffers to throw away on every produce().
                 Source::Mkv {
-                    demux: Box::new(demux.video_only()),
+                    demux: Box::new(demux.drop_audio()),
                 }
             }
             // A transport stream has no index to jump by, and a live one
@@ -262,7 +262,7 @@ impl Thumbnailer {
             Source::Mkv { demux } => loop {
                 match demux.produce().context("demuxing")? {
                     DemuxerProduce::Routed(routed) => {
-                        // Video is `PadId(0)`; `video_only()` should mean it is
+                        // Video is `PadId(0)`; `drop_audio()` should mean it is
                         // the only one, and an empty `Routed` is how the
                         // demuxer yields while discarding a post-seek skip.
                         if let Some((_, buf)) = routed.into_iter().find(|(pad, _)| pad.0 == 0) {

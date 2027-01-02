@@ -474,8 +474,6 @@ pub struct MkvDemux<R: Read + Seek> {
     /// Whether the stream collection has gone out. Once per pipeline: the
     /// track table is fixed at construction, so repeating it says nothing.
     reported: bool,
-    /// Subtitle track to route, if any (#279). Off unless asked for.
-    subtitle_pick: Option<u64>,
     /// Reusable frame to avoid a fresh allocation per block.
     frame: Frame,
     looping: crate::control::LoopControl,
@@ -677,7 +675,6 @@ impl<R: Read + Seek> MkvDemux<R> {
                 .grow_to_fit(),
             bus: None,
             reported: false,
-            subtitle_pick: None,
             frame: Frame::default(),
             looping: crate::control::LoopControl::new(false),
             staged_segment: None,
@@ -843,11 +840,31 @@ impl<R: Read + Seek> MkvDemux<R> {
         self
     }
 
-    /// Drop the audio pad so nothing is routed to it (for video-only players;
-    /// beats leaving the pad unlinked, which warns per dropped sample).
-    pub fn video_only(mut self) -> Self {
-        self.routed.retain(|(_, pad)| pad.0 == 0);
-        self.outputs.retain(|(pad, _)| pad.0 == 0);
+    /// Take whatever is routed to `pad` off it, with everything
+    /// [`route`](Self::route) recorded for that track: a track chosen next
+    /// must not inherit its parameter sets or header-stripping prefix.
+    fn unroute(&mut self, pad: crate::element::PadId) {
+        self.outputs.retain(|(p, _)| *p != pad);
+        let gone: Vec<u64> = self
+            .routed
+            .extract_if(.., |(_, p)| *p == pad)
+            .map(|(track, _)| track)
+            .collect();
+        self.nal_configs.retain(|(track, _)| !gone.contains(track));
+        self.stripped_prefix
+            .retain(|(track, _)| !gone.contains(track));
+        self.default_duration_ns
+            .retain(|(track, _)| !gone.contains(track));
+    }
+
+    /// Drop the audio pad, keeping the picture and a subtitle track that was
+    /// chosen.
+    ///
+    /// For a player with no audio branch: an unlinked pad warns per dropped
+    /// buffer. Distinct from `with_tracks(video, None)`, which means "the
+    /// container's default audio track".
+    pub fn drop_audio(mut self) -> Self {
+        self.unroute(crate::element::PadId(1));
         self
     }
 
@@ -878,41 +895,9 @@ impl<R: Read + Seek> MkvDemux<R> {
     /// and an E-AC-3 track need different decoder elements, and the graph is
     /// fixed at `start()`. An application changes tracks by building again —
     /// which is what the player does, resuming where it was.
-    pub fn with_tracks(self, video: Option<u64>, audio: Option<u64>) -> Result<Self> {
-        let subtitle = self.subtitle_pick;
-        self.with_all_tracks(video, audio, subtitle)
-    }
+    pub fn with_tracks(mut self, video: Option<u64>, audio: Option<u64>) -> Result<Self> {
+        use crate::element::PadId;
 
-    /// Route a subtitle track as well (#279).
-    ///
-    /// `None` routes none: subtitles are off by default, which is what a
-    /// player does until somebody asks for them. There is no "the
-    /// container's default subtitle" here for the same reason — a file's
-    /// forced-subtitle flag is a hint for a *language preference* the engine
-    /// does not have.
-    pub fn with_subtitle_track(mut self, subtitle: Option<u64>) -> Result<Self> {
-        self.subtitle_pick = subtitle;
-        let (video, audio) = self.current_picks();
-        self.with_all_tracks(video, audio, subtitle)
-    }
-
-    /// The video and audio tracks currently routed.
-    fn current_picks(&self) -> (Option<u64>, Option<u64>) {
-        let at = |pad: u32| {
-            self.routed
-                .iter()
-                .find(|(_, p)| p.0 == pad)
-                .map(|(id, _)| *id)
-        };
-        (at(0), at(1))
-    }
-
-    fn with_all_tracks(
-        mut self,
-        video: Option<u64>,
-        audio: Option<u64>,
-        subtitle: Option<u64>,
-    ) -> Result<Self> {
         let video = match video {
             Some(id) => Some(self.require_track(id, MkvTrackType::Video)?),
             None => self.video_track().map(|t| t.id),
@@ -921,47 +906,52 @@ impl<R: Read + Seek> MkvDemux<R> {
             Some(id) => Some(self.require_track(id, MkvTrackType::Audio)?),
             None => self.audio_track().map(|t| t.id),
         };
-        let subtitle = match subtitle {
-            Some(id) => {
-                let id = self.require_track(id, MkvTrackType::Subtitle)?;
-                let codec_id = self
-                    .tracks
-                    .iter()
-                    .find(|t| t.id == id)
-                    .map(|t| t.codec_id.clone())
-                    .unwrap_or_default();
-                if Self::text_codec(&codec_id).is_none() {
-                    return Err(Error::Config(format!(
-                        "MKV track {id} is {codec_id}, which is a bitmap subtitle \
-                         format parallax cannot draw"
-                    )));
-                }
-                Some(id)
-            }
-            None => None,
-        };
-        self.subtitle_pick = subtitle;
 
-        // Everything `route` accumulated for the previous pick has to go, or
-        // the old track's parameter sets and header-stripping prefixes follow
-        // the new one around.
-        self.routed.clear();
-        self.outputs.clear();
-        self.nal_configs.clear();
-        self.stripped_prefix.clear();
-        self.default_duration_ns.clear();
-
+        // The picture and the sound are chosen again; a subtitle track that
+        // was routed stays routed.
+        self.unroute(PadId(0));
+        self.unroute(PadId(1));
         if let Some(id) = video {
-            self.route(id, crate::element::PadId(0))?;
+            self.route(id, PadId(0))?;
         }
         if let Some(id) = audio {
-            self.route(id, crate::element::PadId(1))?;
-        }
-        if let Some(id) = subtitle {
-            self.route(id, crate::element::PadId(2))?;
+            self.route(id, PadId(1))?;
         }
         self.index_cues();
         Ok(self)
+    }
+
+    /// Route a subtitle track as well (#279), or stop routing one.
+    ///
+    /// `None` routes none: subtitles are off by default, which is what a
+    /// player does until somebody asks for them. There is no "the
+    /// container's default subtitle" here for the same reason — a file's
+    /// forced-subtitle flag is a hint for a *language preference* the engine
+    /// does not have. The video and audio pads stay as they are, dropped
+    /// ones included.
+    pub fn with_subtitle_track(mut self, subtitle: Option<u64>) -> Result<Self> {
+        const PAD: crate::element::PadId = crate::element::PadId(2);
+        let subtitle = subtitle.map(|id| self.require_text_track(id)).transpose()?;
+        self.unroute(PAD);
+        if let Some(id) = subtitle {
+            self.route(id, PAD)?;
+        }
+        Ok(self)
+    }
+
+    /// Check that `id` names a subtitle track parallax can draw, and return it.
+    fn require_text_track(&self, id: u64) -> Result<u64> {
+        let id = self.require_track(id, MkvTrackType::Subtitle)?;
+        match self.tracks.iter().find(|t| t.id == id) {
+            Some(track) if Self::text_codec(&track.codec_id).is_none() => {
+                Err(Error::Config(format!(
+                    "MKV track {id} is {}, which is a bitmap subtitle \
+                     format parallax cannot draw",
+                    track.codec_id
+                )))
+            }
+            _ => Ok(id),
+        }
     }
 
     /// Check that `id` names a track of `kind`, and return it.

@@ -14,7 +14,7 @@ const VP8_VORBIS_WEBM: &[u8] = include_bytes!("fixtures/tiny_vp8_vorbis.webm");
 fn decode_fixture(webm: &[u8], codec: VpxCodec) -> Vec<(u64, (u32, u32), usize)> {
     let mut demux = MkvDemux::new(Cursor::new(webm.to_vec()))
         .expect("fixture parses")
-        .video_only();
+        .drop_audio();
     let mut dec = VpxDecoder::for_codec(codec).unwrap();
     let mut frames = Vec::new();
     loop {
@@ -67,7 +67,7 @@ fn vp8_decodes_webm_fixture() {
 fn wrong_codec_errors() {
     let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
         .unwrap()
-        .video_only();
+        .drop_audio();
     let mut dec = VpxDecoder::vp8().unwrap();
     let mut saw_error = false;
     for _ in 0..10 {
@@ -145,7 +145,7 @@ fn decode_buffers(webm: &[u8], codec: VpxCodec, external: bool) -> Vec<parallax:
 
     let mut demux = MkvDemux::new(Cursor::new(webm.to_vec()))
         .expect("fixture parses")
-        .video_only();
+        .drop_audio();
     let mut dec = VpxDecoder::for_codec(codec).unwrap();
     if external {
         dec.set_negotiated_memory(MemoryType::External);
@@ -331,7 +331,7 @@ fn releasing_each_frame_promptly_keeps_the_pool_small() {
 
     let mut demux = MkvDemux::new(Cursor::new(VP9_OPUS_WEBM.to_vec()))
         .expect("fixture parses")
-        .video_only();
+        .drop_audio();
     let mut dec = VpxDecoder::vp9().unwrap();
     dec.set_negotiated_memory(MemoryType::External);
 

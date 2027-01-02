@@ -227,7 +227,7 @@ mod vp9 {
     fn decoded(external: bool) -> parallax::Result<Vec<Buffer>> {
         let mut demux = MkvDemux::new(Cursor::new(FIXTURE.to_vec()))
             .expect("fixture parses")
-            .video_only();
+            .drop_audio();
         let mut dec = VpxDecoder::vp9().unwrap();
         if external {
             dec.set_negotiated_memory(MemoryType::External);

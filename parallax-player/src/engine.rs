@@ -1335,7 +1335,7 @@ impl Engine {
                 let selected = if audio.is_some() {
                     selected
                 } else {
-                    selected.video_only()
+                    selected.drop_audio()
                 };
                 let selected = match chosen.subtitle {
                     Some(id) => {
