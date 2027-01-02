@@ -1460,7 +1460,14 @@ async fn the_end_of_the_stream_waits_for_a_held_rt_sink_to_resume() {
         .unwrap();
     assert_eq!(
         snapshot(&log),
-        ["ev:pause", "ev:resume", "buf:1000", "buf:2000", "buf:3000"]
+        [
+            "ev:pause",
+            "ev:resume",
+            "buf:1000",
+            "buf:2000",
+            "buf:3000",
+            "ev:eos"
+        ]
     );
 }
 
@@ -1552,7 +1559,10 @@ async fn a_held_rt_sink_with_nothing_left_ends_with_the_stream() {
         .await
         .expect("a paused run whose stream is over did not end")
         .unwrap();
-    assert_eq!(snapshot(&log), ["buf:1000", "ev:pause", "ev:resume"]);
+    assert_eq!(
+        snapshot(&log),
+        ["buf:1000", "ev:pause", "ev:resume", "ev:eos"]
+    );
 }
 
 /// #722: an abort that lands while the RT thread is inside the end of the

@@ -862,6 +862,10 @@ struct RtNodes {
     failed: Option<(NodeId, Error)>,
     /// An element answered `Error::Shutdown`: the thread ends cleanly.
     quit: bool,
+    /// The elements that ended the run themselves, by an error or by
+    /// `Error::Shutdown`. A sink among them is told nothing it does not
+    /// know: it gets its goodbye without the event before it.
+    gave_up: std::collections::HashSet<NodeId>,
     /// The sources that have said the stream is over. A source is not
     /// called again once it has.
     ended: std::collections::HashSet<NodeId>,
@@ -1173,8 +1177,12 @@ impl RtNodes {
             Error::PoolExhausted => {
                 tracing::debug!("node {:?}: no output slot, buffer shed", node);
             }
-            Error::Shutdown => self.quit = true,
+            Error::Shutdown => {
+                self.quit = true;
+                self.gave_up.insert(node);
+            }
             error => {
+                self.gave_up.insert(node);
                 tracing::error!("node {:?}: {} failed: {}", node, what, error);
                 if self.failed.is_none() {
                     self.failed = Some((node, error));
@@ -1201,6 +1209,11 @@ impl RtNodes {
     /// The last act of every sink on this thread (#480): `finish(reason)`,
     /// as a sink's task awaits it from every exit. Bounded, and an `Err`
     /// from it changes nothing — the run has already ended.
+    ///
+    /// Before it, the end as an event (#796), which is what a sink with a
+    /// consumer of its own acts on: `Eos`, or `Error` with the failure. As
+    /// in a task, an abort has no event, and neither has a sink that failed
+    /// or asked to quit itself.
     fn goodbye(
         &mut self,
         order: &[NodeId],
@@ -1213,6 +1226,16 @@ impl RtNodes {
             };
             if element.element_type() != crate::element::ElementType::Sink {
                 continue;
+            }
+            let event = match reason {
+                crate::pipeline::EndReason::Eos => Some(crate::event::Event::Eos),
+                crate::pipeline::EndReason::Error(e) => Some(crate::event::Event::Error(e.clone())),
+                crate::pipeline::EndReason::Aborted => None,
+            };
+            if let Some(event) = event
+                && !self.gave_up.contains(&node)
+            {
+                let _ = element.handle_downstream_event(event);
             }
             let bounded =
                 async { tokio::time::timeout(limit, element.finish(reason.clone())).await };
@@ -1602,6 +1625,7 @@ pub fn spawn_data_thread(
                 fallback: None,
                 failed: None,
                 quit: false,
+                gave_up: std::collections::HashSet::new(),
                 // Sized now: the insert at a source's end is on the RT path.
                 ended: std::collections::HashSet::with_capacity(elements.len()),
                 // Set just below, so that a run paused already is told.

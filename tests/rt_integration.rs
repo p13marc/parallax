@@ -2184,6 +2184,149 @@ async fn an_abort_inside_the_end_of_the_stream_does_not_wait_out_the_drain() {
     assert!(!flushed, "the element after it was not flushed");
 }
 
+/// #796: a sink on the RT thread hears the end of the stream as an event
+/// before its goodbye, as a sink in a task does. The thread called `finish`
+/// alone, so a sink that acts on `Event::Eos` or `Event::Error`, to let go
+/// of a consumer of its own, did not when it was scheduled there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sink_on_the_rt_thread_hears_the_end_before_its_finish() {
+    use parallax::element::{ConsumeContext, Sink};
+    use parallax::event::Event;
+    use parallax::pipeline::EndReason;
+    use std::sync::Mutex;
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// What the logging sink does with its third buffer.
+    #[derive(Clone, Copy)]
+    enum Third {
+        Takes,
+        Fails,
+        Quits,
+    }
+
+    struct LoggingSink {
+        seen: Arc<AtomicU64>,
+        log: Log,
+        third: Third,
+    }
+    impl Sink for LoggingSink {
+        fn consume(&mut self, _ctx: &ConsumeContext) -> Result<()> {
+            if self.seen.fetch_add(1, Ordering::Release) + 1 == 3 {
+                match self.third {
+                    Third::Takes => {}
+                    Third::Fails => {
+                        return Err(parallax::error::Error::Element("the sink's own".into()));
+                    }
+                    Third::Quits => return Err(parallax::error::Error::Shutdown),
+                }
+            }
+            Ok(())
+        }
+        fn handle_downstream_event(&mut self, event: Event) -> Option<Event> {
+            let entry = match &event {
+                Event::Error(e) => format!("error: {}", e.message()),
+                other => other.name().to_string(),
+            };
+            self.log.lock().unwrap().push(entry);
+            Some(event)
+        }
+        fn finish(&mut self, reason: EndReason) -> Result<()> {
+            let entry = match reason {
+                EndReason::Eos => "finish: eos",
+                EndReason::Error(_) => "finish: error",
+                EndReason::Aborted => "finish: aborted",
+            };
+            self.log.lock().unwrap().push(entry.into());
+            Ok(())
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    struct FailsOnTheFourth(u32);
+    impl Transform for FailsOnTheFourth {
+        fn transform(&mut self, buffer: Buffer) -> Result<Output> {
+            self.0 += 1;
+            if self.0 == 4 {
+                return Err(parallax::error::Error::Element("the fourth buffer".into()));
+            }
+            Ok(Output::from(buffer))
+        }
+        fn execution_hints(&self) -> ExecutionHints {
+            ExecutionHints::rt_safe()
+        }
+    }
+
+    async fn run(third: Third, bad_transform: bool) -> Vec<String> {
+        let log = Log::default();
+        let mut pipeline = Pipeline::new();
+        let src = pipeline.add_source("src", NullSource::new(50));
+        let sink = pipeline.add_sink(
+            "sink",
+            LoggingSink {
+                seen: Arc::new(AtomicU64::new(0)),
+                log: log.clone(),
+                third,
+            },
+        );
+        if bad_transform {
+            let bad = pipeline.add_transform("bad", FailsOnTheFourth(0));
+            pipeline.link(src, bad).unwrap();
+            pipeline.link(bad, sink).unwrap();
+        } else {
+            pipeline.link(src, sink).unwrap();
+        }
+        let handle = Executor::with_config(ExecutorConfig::hybrid())
+            .start(&mut pipeline)
+            .unwrap();
+        // The log is what is tested; how the run ends is tested elsewhere.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), handle.wait())
+            .await
+            .expect("the run ends");
+        log.lock().unwrap().clone()
+    }
+
+    assert_eq!(run(Third::Takes, false).await, ["eos", "finish: eos"]);
+
+    let log = run(Third::Takes, true).await;
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(
+        log[0].starts_with("error: ") && log[0].contains("the fourth buffer"),
+        "the failure of the element before it: {log:?}"
+    );
+    assert_eq!(log[1], "finish: error");
+
+    // A sink that ended the run itself is not told of it, as in a task.
+    assert_eq!(run(Third::Fails, false).await, ["finish: error"]);
+    assert_eq!(run(Third::Quits, false).await, ["finish: eos"]);
+
+    // An abort has no event of its own.
+    let log = Log::default();
+    let seen = Arc::new(AtomicU64::new(0));
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add_source(
+        "src",
+        RtSource(parallax::memory::SharedArena::new(64, 16).unwrap()),
+    );
+    let sink = pipeline.add_sink(
+        "sink",
+        LoggingSink {
+            seen: seen.clone(),
+            log: log.clone(),
+            third: Third::Takes,
+        },
+    );
+    pipeline.link(src, sink).unwrap();
+    let handle = Executor::with_config(ExecutorConfig::hybrid())
+        .start(&mut pipeline)
+        .unwrap();
+    until(|| seen.load(Ordering::Acquire) > 3, "the sink to run").await;
+    handle.abort_and_wait().await;
+    assert_eq!(*log.lock().unwrap(), ["finish: aborted"]);
+}
+
 /// The CPU time a thread of this process has used, in clock ticks (USER_HZ,
 /// 100 a second on Linux), found by its name.
 fn thread_cpu_ticks(name: &str) -> Option<u64> {
