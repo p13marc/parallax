@@ -323,6 +323,7 @@ fn create_ratelimiter(props: &Props) -> Result<Box<DynAsyncElement<'static>>> {
 mod tests {
     use super::*;
     use crate::pipeline::Pipeline;
+    use std::collections::HashMap;
 
     /// The table is what a parse string can name; every entry is a format
     /// the converter reads. Not each is one it converts to: `out-format=yuyv`
@@ -361,6 +362,46 @@ mod tests {
                 let error = Pipeline::parse(&line).expect_err(&line).to_string();
                 assert!(error.contains("accepted: rgb"), "{line}: {error}");
             }
+        }
+    }
+
+    /// `audioconvert` without `to` keeps the samples in the format they came
+    /// in (#810): `out-channels=2` turned an S16 stream into F32 as well as
+    /// into stereo.
+    #[tokio::test]
+    async fn an_audioconvert_told_only_channels_keeps_the_sample_format() {
+        use crate::buffer::{Buffer, MemoryHandle};
+        use crate::element::SendAsyncElementDyn;
+        use crate::format::{AudioFormat, MediaFormat, SampleFormat};
+        use crate::metadata::Metadata;
+        use crate::pipeline::parser::PropertyValue;
+
+        for (to, expected) in [
+            (None, SampleFormat::S16Le),
+            (Some("f32"), SampleFormat::F32Le),
+        ] {
+            let mut properties =
+                HashMap::from([("out-channels".to_string(), PropertyValue::Integer(2))]);
+            if let Some(to) = to {
+                properties.insert("to".to_string(), PropertyValue::String(to.to_string()));
+            }
+            let mut element = create_audioconvert(&Props::new("audioconvert", properties)).unwrap();
+
+            let arena = crate::memory::SharedArena::new(4, 1).unwrap();
+            let slot = arena.acquire().unwrap();
+            let mut metadata = Metadata::from_sequence(0);
+            metadata.format = Some(MediaFormat::AudioRaw(AudioFormat::new(
+                48_000,
+                1,
+                SampleFormat::S16Le,
+            )));
+            let mono = Buffer::new(MemoryHandle::with_len(slot, 4), metadata);
+            let out = element.process(Some(mono)).await.unwrap().unwrap();
+            assert_eq!(
+                out.metadata().format,
+                Some(MediaFormat::AudioRaw(AudioFormat::new(48_000, 2, expected))),
+                "to={to:?}"
+            );
         }
     }
 

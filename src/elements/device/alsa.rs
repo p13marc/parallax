@@ -1235,7 +1235,7 @@ impl AsyncSink for AlsaSink {
         // bytes are written as they come, so mono into a stereo device
         // played at double speed, and F32 into an S16 one as noise. A link
         // `prepare()` passes can still carry it, since `audioconvert`
-        // without `out-channels` or with `keep_input_format()`, and
+        // without `out-channels` or without `to` (#810), and
         // `audioresample`, pass the channel count or the sample format
         // through (#653's review).
         if let Some(MediaFormat::AudioRaw(stated)) = ctx.metadata().format {
@@ -1247,7 +1247,8 @@ impl AsyncSink for AlsaSink {
                 return Err(crate::error::Error::Element(format!(
                     "alsasink: the buffer is {} Hz, {} channel(s), {:?}, and the device plays \
                      {} Hz, {} channel(s), {:?}: convert in front of it (audioconvert with \
-                     out-channels for the channel count, audioresample for the rate)",
+                     out-channels for the channel count and `to` for the sample format, \
+                     audioresample for the rate)",
                     stated.sample_rate,
                     stated.channels,
                     stated.sample_format,

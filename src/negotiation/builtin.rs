@@ -459,10 +459,9 @@ pub fn builtin_registry() -> ConverterRegistry {
             }
             // When neither end pins a sample format, the link needs it for
             // the channels alone, and it converts none (#741).
-            element = match target_sample_format(request) {
-                Some(format) => element.with_output_format(format),
-                None => element.keep_input_format(),
-            };
+            if let Some(format) = target_sample_format(request) {
+                element = element.with_output_format(format);
+            }
             if let Some(channels) = target_channels(request) {
                 element = element.with_output_channels(channels);
             }
