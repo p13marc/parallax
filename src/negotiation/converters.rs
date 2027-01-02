@@ -15,8 +15,11 @@
 //! ([`ConverterRegistry::plan`] returns `None`). A partial chain is never
 //! emitted: it would leave a running pipeline quietly producing wrong frames.
 
+use crate::converters::VideoConvert;
 use crate::element::Transform;
-use crate::format::{AudioFormatCaps, CapsValue, FormatCaps, FormatMemoryCap, MediaFormat};
+use crate::format::{
+    AudioFormatCaps, CapsValue, FormatCaps, FormatMemoryCap, MediaFormat, PixelFormat,
+};
 use crate::memory::MemoryType;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -209,6 +212,42 @@ pub(crate) fn audio_format_conflict(source: &AudioFormatCaps, sink: &AudioFormat
         .intersect(&sink.sample_format)
         .is_none()
         || channel_conflict(&source.channels, &sink.channels)
+}
+
+/// The pixel format a `videoconvert` between these two ends emits: one of the
+/// sink's that it has code to convert the source's to (#943), the sink's first
+/// where there are several (#807). Of a source that lists several formats, one
+/// that all of them convert to if there is one, as it may deliver any.
+/// `None` when it converts none of the source's to any of the sink's.
+pub(crate) fn conversion_target(
+    source: &CapsValue<PixelFormat>,
+    sink: &CapsValue<PixelFormat>,
+) -> Option<PixelFormat> {
+    // `caps` first: two lists meet in the order of the first, and the
+    // preference is the sink's.
+    let handled = |caps: &CapsValue<PixelFormat>| -> Vec<PixelFormat> {
+        let engine = PixelFormat::CONVERTIBLE
+            .into_iter()
+            .chain(PixelFormat::HIGH_BIT_DEPTH)
+            .collect();
+        match caps.intersect(&CapsValue::List(engine)) {
+            Some(CapsValue::List(formats)) => formats,
+            Some(CapsValue::Fixed(format)) => vec![format],
+            _ => Vec::new(),
+        }
+    };
+    let (inputs, outputs) = (handled(source), handled(sink));
+    let from = |output: PixelFormat| {
+        inputs
+            .iter()
+            .filter(move |&&input| VideoConvert::converts(input, output))
+            .count()
+    };
+    let all = outputs
+        .iter()
+        .find(|&&output| !inputs.is_empty() && from(output) == inputs.len());
+    all.or_else(|| outputs.iter().find(|&&output| from(output) > 0))
+        .copied()
 }
 
 /// Report which axes `source` and `sink` caps disagree on.

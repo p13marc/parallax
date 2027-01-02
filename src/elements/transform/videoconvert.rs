@@ -118,10 +118,11 @@ impl VideoConvertElement {
     /// Set the output pixel format, or say why not.
     ///
     /// Refused for the same formats as
-    /// [`try_with_input_format`](Self::try_with_input_format). A
-    /// high-bit-depth format is accepted: the converter writes it for an
-    /// input of the same format and no other, which only the first frame
-    /// can tell — it says so then, as it always has.
+    /// [`try_with_input_format`](Self::try_with_input_format). YUYV, UYVY,
+    /// Gray8 and the high-bit-depth formats are accepted: the converter
+    /// writes them for an input of the same format and no other, which only
+    /// the first frame can tell
+    /// ([`VideoConvert::converts`](crate::converters::VideoConvert::converts)).
     pub fn try_with_output_format(mut self, format: PixelFormat) -> Result<Self> {
         if !format.is_convertible() {
             return Err(crate::converters::UnsupportedPixelFormat(format).into());

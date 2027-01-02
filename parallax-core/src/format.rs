@@ -1125,13 +1125,18 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    /// Every format the conversion and scaling engines can both read and
-    /// write.
+    /// Every 8-bit format the conversion engine reads, and every format the
+    /// scaling engine resizes.
     ///
     /// The vocabulary is deliberately wider than this — it can *name* 4:2:2
     /// and 4:4:4 planar formats that no engine handles. This is the subset
-    /// an element should advertise if it delegates to the converters; the
-    /// [`HIGH_BIT_DEPTH`](Self::HIGH_BIT_DEPTH) formats are not in it.
+    /// an element should advertise on its input if it delegates to the
+    /// converters; the [`HIGH_BIT_DEPTH`](Self::HIGH_BIT_DEPTH) formats are
+    /// not in it.
+    ///
+    /// Not all of them are written: the conversion engine turns nothing into
+    /// YUYV, UYVY or Gray8, and its `VideoConvert::converts` says which pairs
+    /// it has code for.
     pub const CONVERTIBLE: [PixelFormat; 9] = [
         PixelFormat::I420,
         PixelFormat::Nv12,

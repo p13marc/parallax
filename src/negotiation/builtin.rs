@@ -23,7 +23,7 @@
 
 use super::converters::{
     ConversionRequest, ConvertAxes, ConverterElement, ConverterRegistry, ConverterSpec, FormatType,
-    audio_format_conflict, channel_conflict, every_count,
+    audio_format_conflict, channel_conflict, conversion_target, every_count,
 };
 use crate::buffer::Buffer;
 use crate::element::{Output, Transform};
@@ -284,23 +284,18 @@ impl ConverterElement for Identity {
 // ============================================================================
 
 /// The pixel format the downstream element wants, if it names one the
-/// converter can write — it reads 10-bit and does not write it (#324). Of a
-/// downstream end that lists several, the first it can write (#807): a sink
-/// taking P010 or I420 gets I420.
+/// converter can turn the input into: a sink taking P010 or I420 gets I420,
+/// as the converter writes no 10-bit format (#807, #943).
 fn target_pixel_format(request: &ConversionRequest) -> Option<crate::converters::PixelFormat> {
-    let FormatCaps::VideoRaw(caps) = &request.output else {
+    let (FormatCaps::VideoRaw(input), FormatCaps::VideoRaw(output)) =
+        (&request.input, &request.output)
+    else {
         return None;
     };
-    if matches!(caps.pixel_format, CapsValue::Any) {
+    if output.pixel_format.is_any() {
         return None;
     }
-    // The sink's caps first: a list met with a list keeps the order of the
-    // first, and the preference is the sink's.
-    caps.pixel_format
-        .intersect(&CapsValue::List(
-            crate::converters::PixelFormat::CONVERTIBLE.to_vec(),
-        ))?
-        .fixate()
+    conversion_target(&input.pixel_format, &output.pixel_format)
 }
 
 /// The geometry the downstream element wants, if it pins one.
@@ -420,7 +415,7 @@ pub fn builtin_registry() -> ConverterRegistry {
         factory: Arc::new(|request: &ConversionRequest| {
             let mut element = crate::elements::transform::VideoConvertElement::new();
             // `target_pixel_format` answers only with a format the
-            // converter writes, which is a subset of what this accepts.
+            // converter handles, and this panics on no other.
             if let Some(format) = target_pixel_format(request) {
                 element = element.with_output_format(format);
             }

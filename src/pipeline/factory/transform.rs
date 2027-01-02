@@ -325,9 +325,10 @@ mod tests {
     use crate::pipeline::Pipeline;
 
     /// The table is what a parse string can name; every entry is a format
-    /// the converter writes from any input.
+    /// the converter reads. Not each is one it converts to: `out-format=yuyv`
+    /// passes YUYV through and refuses the first frame of anything else.
     #[test]
-    fn every_pixel_format_a_parse_string_can_name_is_one_the_converter_writes() {
+    fn every_pixel_format_a_parse_string_can_name_is_one_the_converter_reads() {
         for (name, format) in PIXEL_FORMATS {
             assert!(
                 format.is_convertible() && !format.is_high_bit_depth(),

@@ -2,7 +2,7 @@
 
 use super::converters::{
     CapsConflict, ConversionRequest, ConversionStep, ConvertAxes, ConverterRegistry, FormatType,
-    channel_conflict, diff_caps, every_count,
+    channel_conflict, conversion_target, diff_caps, every_count,
 };
 use super::error::NegotiationError;
 use crate::format::{
@@ -277,10 +277,10 @@ impl NegotiationSolver {
                     if !channels_mixable(source_cap, sink_cap) {
                         continue;
                     }
-                    // The same for `videoconvert`, which reads 10-bit and
-                    // does not write it, and has no code for 4:2:2 or 4:4:4
-                    // planar: planned anyway, it emitted its default RGBA
-                    // (#807).
+                    // The same for `videoconvert`, which writes fewer
+                    // formats than it reads, and not each from every other:
+                    // planned anyway, it emitted its default RGBA (#807) or
+                    // failed on its first frame (#943).
                     if !pixels_convertible(source_cap, sink_cap) {
                         continue;
                     }
@@ -510,24 +510,15 @@ fn channels_mixable(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> bool {
 }
 
 /// Whether a raw-video pair's pixel formats agree, or disagree only in a way
-/// the inserted `videoconvert` covers: it reads one of the source's and writes
-/// one of the sink's (#807). Any other pair (or a pair that is not raw video)
-/// is not this function's to refuse.
+/// the inserted `videoconvert` covers: it converts one of the source's to one
+/// of the sink's (#807, #943). Any other pair (or a pair that is not raw
+/// video) is not this function's to refuse.
 fn pixels_convertible(source: &FormatMemoryCap, sink: &FormatMemoryCap) -> bool {
     let (FormatCaps::VideoRaw(a), FormatCaps::VideoRaw(b)) = (&source.format, &sink.format) else {
         return true;
     };
-    if a.pixel_format.intersect(&b.pixel_format).is_some() {
-        return true;
-    }
-    let written = CapsValue::List(PixelFormat::CONVERTIBLE.to_vec());
-    let read = CapsValue::List(
-        PixelFormat::CONVERTIBLE
-            .into_iter()
-            .chain(PixelFormat::HIGH_BIT_DEPTH)
-            .collect(),
-    );
-    a.pixel_format.intersect(&read).is_some() && b.pixel_format.intersect(&written).is_some()
+    a.pixel_format.intersect(&b.pixel_format).is_some()
+        || conversion_target(&a.pixel_format, &b.pixel_format).is_some()
 }
 
 /// Whether the inserted `videoscale` takes a pixel format this source
@@ -946,13 +937,19 @@ mod tests {
     #[test]
     fn a_pixel_format_conflict_is_planned_only_when_the_converter_covers_it() {
         use CapsValue::{Fixed, List};
-        use PixelFormat::{I420, I420_10Le, I422, P010, Rgb24};
+        use PixelFormat::{Bgra, Gray8, I420, I420_10Le, I422, P010, Rgb24, Uyvy, Yuyv};
 
         for (source, sink) in [
             (Fixed(I420), Fixed(P010)),
             (Fixed(I420), List(vec![P010, I420_10Le, I422])),
             (Fixed(P010), Fixed(I420_10Le)),
             (Fixed(I422), Fixed(I420)),
+            // Each format is one the converter handles, and the pair is not.
+            (Fixed(Rgb24), Fixed(Yuyv)),
+            (Fixed(P010), Fixed(Yuyv)),
+            (Fixed(I420), Fixed(Yuyv)),
+            (Fixed(Uyvy), Fixed(Bgra)),
+            (List(vec![Gray8, Uyvy]), List(vec![Yuyv, Bgra])),
         ] {
             let label = format!("{source:?} -> {sink:?}");
             let error = match link_solver(pixels(source), pixels(sink.clone())).solve() {
@@ -974,6 +971,8 @@ mod tests {
             (Fixed(Rgb24), Fixed(I420)),
             (Fixed(P010), Fixed(I420)),
             (Fixed(I420_10Le), List(vec![P010, I420])),
+            (Fixed(Uyvy), List(vec![Bgra, I420])),
+            (List(vec![Gray8, Uyvy]), Fixed(I420)),
         ] {
             let label = format!("{source:?} -> {sink:?}");
             let result = link_solver(pixels(source), pixels(sink))
@@ -984,23 +983,33 @@ mod tests {
     }
 
     /// Of a sink that takes several pixel formats, the converter emits one
-    /// it can write, whether the sink lists them in one cap or in several
-    /// (#807). It took the first, P010, which it cannot write, and emitted
-    /// its default RGBA instead.
+    /// it can convert the source to, whether the sink lists them in one cap
+    /// or in several. It took the first, P010, which it cannot write, and
+    /// emitted its default RGBA instead (#807); or YUYV, which it writes from
+    /// YUYV alone, and failed on its first frame (#943).
     #[test]
     fn the_converter_emits_a_format_of_the_sinks_it_can_write() {
-        use PixelFormat::{I420, P010, Rgb24};
+        use PixelFormat::{Bgra, I420, P010, Rgb24, Uyvy, Yuyv};
 
-        let one_cap = ElementMediaCaps::single(pixels(CapsValue::List(vec![P010, I420])));
-        let two_caps = ElementMediaCaps::new(vec![
-            pixels(CapsValue::Fixed(P010)),
-            pixels(CapsValue::Fixed(I420)),
-        ]);
-        for sink in [one_cap, two_caps] {
-            let label = format!("{sink:?}");
-            let result = link_solver(pixels(CapsValue::Fixed(Rgb24)), sink)
-                .solve()
-                .expect(&label);
+        let one_cap = |first| ElementMediaCaps::single(pixels(CapsValue::List(vec![first, I420])));
+        let two_caps = |first| {
+            ElementMediaCaps::new(vec![
+                pixels(CapsValue::Fixed(first)),
+                pixels(CapsValue::Fixed(I420)),
+            ])
+        };
+        let fixed = CapsValue::Fixed;
+        for (source, sink) in [
+            (fixed(Rgb24), one_cap(P010)),
+            (fixed(Rgb24), two_caps(P010)),
+            (fixed(Rgb24), one_cap(Yuyv)),
+            (fixed(Rgb24), two_caps(Yuyv)),
+            (fixed(Uyvy), one_cap(Bgra)),
+            // Of a source that lists several, what every one converts to.
+            (CapsValue::List(vec![Yuyv, Uyvy]), one_cap(Bgra)),
+        ] {
+            let label = format!("{source:?} -> {sink:?}");
+            let result = link_solver(pixels(source), sink).solve().expect(&label);
             assert_eq!(chain_names(&result), ["videoconvert"], "{label}");
             let insertion = &result.converters[0];
             let converter = (insertion.chain[0].factory)(&insertion.request);

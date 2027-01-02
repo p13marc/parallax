@@ -293,7 +293,36 @@ fn downshift_plane(
 }
 
 impl VideoConvert {
-    /// Create a new video converter.
+    /// Whether there is code to convert `input` to `output` (#943).
+    ///
+    /// Both being [convertible](PixelFormat::is_convertible) is not enough:
+    /// YUYV, UYVY, Gray8 and the 10-bit formats are read and never written,
+    /// and not every format read goes to every format written. A convertible
+    /// format always goes to itself. [`new`](Self::new) refuses the pairs
+    /// this answers `false` for.
+    pub fn converts(input: PixelFormat, output: PixelFormat) -> bool {
+        use PixelFormat::*;
+        if input == output {
+            return input.is_convertible();
+        }
+        match input {
+            I420 => matches!(output, Nv12 | Rgb24 | Rgba | Bgr24 | Bgra),
+            Nv12 => matches!(output, I420 | Rgb24 | Rgba | Bgr24 | Bgra),
+            Yuyv | I420_10Le | P010 => {
+                matches!(output, I420 | Nv12 | Rgb24 | Rgba | Bgr24 | Bgra)
+            }
+            Uyvy => matches!(output, I420 | Nv12 | Rgb24 | Rgba),
+            Rgb24 => matches!(output, I420 | Nv12 | Bgr24 | Rgba),
+            Bgr24 => matches!(output, I420 | Nv12 | Rgb24 | Bgra),
+            Rgba => matches!(output, I420 | Nv12 | Bgra | Rgb24),
+            Bgra => matches!(output, I420 | Nv12 | Rgba | Bgr24),
+            Gray8 => matches!(output, Rgb24 | Rgba),
+            I422 | I444 | Argb | Gray16Le => false,
+        }
+    }
+
+    /// Create a new video converter, or say why there is none for this pair
+    /// of formats ([`converts`](Self::converts)) or for this size.
     pub fn new(
         input_format: PixelFormat,
         output_format: PixelFormat,
@@ -311,23 +340,15 @@ impl VideoConvert {
             }
         }
 
-        // 10-bit is read, not written (#324): there is no arm that writes it
-        // and no consumer in the tree that would take it.
-        if output_format.is_high_bit_depth() && output_format != input_format {
+        // Said here, not by the first frame `convert` has no arm for (#943).
+        if !Self::converts(input_format, output_format) {
+            let outputs: Vec<_> = PixelFormat::CONVERTIBLE
+                .into_iter()
+                .filter(|&output| Self::converts(input_format, output))
+                .collect();
             return Err(Error::Config(format!(
-                "{output_format:?} is an input format only: the converter reads more than 8 \
-                 bits a sample and writes 8"
-            )));
-        }
-        // And it is read into 4:2:0 or RGB — said here, not by the first
-        // frame `convert` has no arm for.
-        if input_format.is_high_bit_depth()
-            && output_format != input_format
-            && !matches!(output_format, PixelFormat::I420 | PixelFormat::Nv12)
-            && !output_format.is_rgb()
-        {
-            return Err(Error::Config(format!(
-                "{input_format:?} converts to I420, NV12 or RGB, not {output_format:?}"
+                "no conversion from {input_format:?} to {output_format:?}: {input_format:?} \
+                 converts to {outputs:?}"
             )));
         }
 
@@ -659,11 +680,8 @@ impl VideoConvert {
                 self.gray_to_rgba(p0.data, p0.stride, output);
             }
 
-            _ => {
-                return Err(Error::Config(format!(
-                    "Unsupported conversion: {:?} -> {:?}",
-                    self.input_format, self.output_format
-                )));
+            (input, output) => {
+                unreachable!("`new` refuses {input:?} -> {output:?}: see `converts`")
             }
         }
 
@@ -2536,6 +2554,51 @@ mod tests {
         }
     }
 
+    /// `converts` is what negotiation asks before it plans a converter, and
+    /// what `new` refuses by; a pair it allows has an arm in `convert`
+    /// (#943). RGB24 to YUYV had none, was built, and failed on its first
+    /// frame.
+    #[test]
+    fn converts_says_what_convert_does() {
+        const W: u32 = 8;
+        const H: u32 = 4;
+        let formats = || {
+            PixelFormat::CONVERTIBLE
+                .into_iter()
+                .chain(PixelFormat::HIGH_BIT_DEPTH)
+                .chain([
+                    PixelFormat::I422,
+                    PixelFormat::I444,
+                    PixelFormat::Argb,
+                    PixelFormat::Gray16Le,
+                ])
+        };
+        let mut converted = 0;
+        for input in formats() {
+            for output in formats() {
+                let pair = format!("{input:?} -> {output:?}");
+                let converter = VideoConvert::new(input, output, W, H);
+                assert_eq!(
+                    converter.is_ok(),
+                    VideoConvert::converts(input, output),
+                    "{pair}: {:?}",
+                    converter.err()
+                );
+                let Ok(converter) = converter else { continue };
+                let frame = vec![0x40; input.buffer_size(W, H)];
+                // A value no conversion of this frame is made of throughout,
+                // so an arm that writes nothing is seen.
+                let mut out = vec![0xA5; converter.output_size()];
+                converter
+                    .convert(&frame, converter.packed_input_layout(), &mut out)
+                    .expect(&pair);
+                assert!(out.iter().any(|&byte| byte != 0xA5), "{pair}: no output");
+                converted += 1;
+            }
+        }
+        assert_eq!(converted, 11 + 50, "each to itself, and the conversions");
+    }
+
     // ========================================================================
     // Packed 4:2:2 -> 4:2:0 (#34)
     // ========================================================================
@@ -2997,7 +3060,7 @@ mod tests {
             let Err(err) = VideoConvert::new(PixelFormat::I420, format, 4, 4) else {
                 panic!("{format:?} was accepted as an output");
             };
-            assert!(err.to_string().contains("input format only"), "{err}");
+            assert!(err.to_string().contains("no conversion from"), "{err}");
             assert!(crate::converters::ScaleEngine::new(4, 4, 2, 2, format).is_err());
         }
         // And what it is read into: 4:2:0 in either layout, or RGB.
@@ -3025,7 +3088,10 @@ mod tests {
             let Err(err) = VideoConvert::new(input, output, 4, 4) else {
                 panic!("{input:?}->{output:?} was accepted");
             };
-            assert!(err.to_string().contains("I420, NV12 or RGB"), "{err}");
+            assert!(
+                err.to_string().contains("[I420, Nv12, Rgb24,"),
+                "what it does convert to: {err}"
+            );
         }
     }
 
